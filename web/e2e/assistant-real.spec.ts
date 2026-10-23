@@ -2,8 +2,9 @@ import { expect, test, type APIRequestContext } from "@playwright/test";
 import { MANAGED_HEADERS, MEMORY_HEADERS } from "./betas";
 import { workspaceId } from "./workspace";
 import { typedAgentTools } from "../test-support/agent-tools.mjs";
+import { openAgentConfiguration } from "./agent-editor-journey";
 
-// Real-model e2e for the Admin Assistant's authoring. The assistant runs on a real model
+// Real-model e2e for the Console Assistant's authoring. The assistant runs on a real model
 // (KIMI, submitted through the credential API — no server env), and authors a FULL agent
 // config from plain English INCLUDING a data-plane resource binding. This proves "the
 // assistant can fill in every part of an agent config": it drafts the agent (persisted
@@ -72,7 +73,7 @@ async function runTurn(request: APIRequestContext, sessionId: string, prompt: st
   throw new Error(`session ${sessionId} did not settle within 90s`);
 }
 
-test("Admin Assistant authors an agent with tools + a memory-store binding (real model)", async ({ page, request }) => {
+test("Console Assistant authors an agent with tools + a memory-store binding (real model)", async ({ page, request }) => {
   await configureKimi(request);
   const ms = (await (await request.post("/v1/memory_stores", {
     headers: MEMORY_HEADERS,
@@ -94,7 +95,7 @@ test("Admin Assistant authors an agent with tools + a memory-store binding (real
   const open = page.getByRole("button", { name: /Open in editor|在编辑器打开/ }).first();
   const failed = page.getByText(/Run failed|运行失败|session\.error|retries_exhausted/).first();
   await expect(open.or(failed)).toBeVisible({ timeout: 90_000 });
-  if (await failed.isVisible()) throw new Error(`Admin Assistant failed before drafting: ${await failed.textContent()}`);
+  if (await failed.isVisible()) throw new Error(`Console Assistant failed before drafting: ${await failed.textContent()}`);
 
   // The full config round-trips: the agent has the tools AND the resource binding.
   const cfg = await (await request.get(`/v1/config/agents/${agentId}`)).json();
@@ -129,7 +130,7 @@ test("KIMI writes and recalls an Agent-bound memory store across fresh sessions"
 
   await page.goto(`/w/default/agents/${agent}`);
   await page.getByRole("tab", { name: "Build", exact: true }).click();
-  await page.getByRole("tab", { name: "Memory & resources", exact: true }).click();
+  await openAgentConfiguration(page, "knowledge");
   await page.getByRole("button", { name: /bind a store/ }).click();
   await page.locator("select").nth(1).selectOption({ label: store.name });
   await page.getByRole("button", { name: /Save draft/ }).click();
@@ -156,7 +157,7 @@ test("KIMI writes and recalls an Agent-bound memory store across fresh sessions"
   expect(recalled).toContain(secret);
 });
 
-test("Admin Assistant authors an official self-hosted environment from plain English (real model)", async ({ request }) => {
+test("Console Assistant authors an official self-hosted environment from plain English (real model)", async ({ request }) => {
   await configureKimi(request);
   // Drive the assistant via its session API (no browser) — it should call
   // admin_draft_environment and persist a real environment through /v1/environments.
@@ -187,7 +188,7 @@ test("Admin Assistant authors an official self-hosted environment from plain Eng
   expect(env!.config.type).toBe("self_hosted");
 });
 
-test("Admin Assistant answers a how-to question as an in-console manual (real model)", async ({ page, request }) => {
+test("Console Assistant answers a how-to question as an in-console manual (real model)", async ({ page, request }) => {
   await configureKimi(request);
   await page.goto("/w/default/assistant");
   const composer = page.getByPlaceholder(/Describe the agent you want|描述你想要的 agent/);
@@ -198,13 +199,13 @@ test("Admin Assistant answers a how-to question as an in-console manual (real mo
   const answer = page.getByText("⬡ agent").last();
   const failed = page.getByText(/Run failed|运行失败|session\.error|retries_exhausted/).first();
   await expect(answer.or(failed)).toBeVisible({ timeout: 90_000 });
-  if (await failed.isVisible()) throw new Error(`Admin Assistant failed before answering: ${await failed.textContent()}`);
+  if (await failed.isVisible()) throw new Error(`Console Assistant failed before answering: ${await failed.textContent()}`);
   const visibleAnswer = page.locator("main").getByText(/Models|Credentials|provider|offering/i).filter({ visible: true }).last();
   await expect(visibleAnswer).toBeVisible();
   await expect(page.locator("main")).not.toContainText(/Already answered above/i);
 });
 
-test("Admin Assistant authors a repeat-safe read-before-write machine (real model)", async ({ request }) => {
+test("Console Assistant authors a repeat-safe read-before-write machine (real model)", async ({ request }) => {
   await configureKimi(request);
   const id = `sm-generated-${Date.now()}`;
   const session = await (await request.post("/v1/sessions", {

@@ -6,6 +6,9 @@ test("service key form supports automatic principals and reports selected-princi
   // R1 blank or whitespace + idle -> enabled button, POST omits principal_id;
   // R2 pending -> disabled button until that request settles; R3 named -> send
   // the trimmed principal, preserve the server's 403 and keep the form usable.
+  // R4 acknowledged one-time secret -> Create stays disabled until the human
+  // explicitly dismisses it; dismissal makes no extra mint request. This is
+  // the current owner law, not a reason to bypass its once-secret guard.
   // Controlled route responses prove UI behavior only. The real Control test
   // selected_service_principals_require_org_credential_management owns the PDP.
   const requests: Record<string, unknown>[] = [];
@@ -41,7 +44,7 @@ test("service key form supports automatic principals and reports selected-princi
 
   try {
     await page.goto("/w/default/access");
-    const principal = page.getByLabel("Service principal · optional", { exact: true });
+    const principal = page.getByLabel("Service principal", { exact: true });
     const create = page.getByRole("button", { name: "Create key", exact: true });
     await expect(principal).toHaveValue("");
     await expect(create).toBeEnabled();
@@ -51,20 +54,33 @@ test("service key form supports automatic principals and reports selected-princi
     expect(requests[0]).toHaveProperty("workspace_id", workspace);
     await expect(create).toBeDisabled();
     releaseFirst();
+    const dismiss = page.getByRole("button", { name: "Dismiss secret", exact: true });
+    await expect(dismiss).toBeVisible();
+    await expect(create).toBeDisabled();
+    await dismiss.click();
     await expect(create).toBeEnabled();
+    expect(requests).toHaveLength(1);
 
     await principal.fill("   ");
     await create.click();
     await expect.poll(() => requests.length).toBe(2);
     expect(requests[1]).not.toHaveProperty("principal_id");
+    await expect(dismiss).toBeVisible();
+    await expect(create).toBeDisabled();
+    await dismiss.click();
     await expect(create).toBeEnabled();
+    expect(requests).toHaveLength(2);
 
     await principal.fill("  selected-ui-fixture  ");
     await create.click();
     await expect.poll(() => requests.length).toBe(3);
     expect(requests[2]).toHaveProperty("principal_id", "selected-ui-fixture");
-    await expect(page.locator(".err").filter({ hasText: refusal }).first()).toBeVisible();
+    const notice = page.getByRole("alert");
+    await expect(notice).toBeVisible();
+    await notice.locator("summary").click();
+    await expect(notice.getByText(refusal, { exact: true })).toBeVisible();
     await expect(create).toBeEnabled();
+    expect(requests).toHaveLength(3);
   } finally {
     releaseFirst();
   }
