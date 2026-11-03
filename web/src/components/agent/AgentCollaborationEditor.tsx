@@ -1,9 +1,11 @@
 // @formal surface requirement=runtime.pending_input_delegation.delegation_delivery
 // @formal reason: The collaboration editor authors delegation relationships and routes; UI tests do not
 // @formal reason: prove delivery semantics.
+import { text as uiText, useTranslationUpdates, RichText as UiText } from "../../i18n";
+import ApiProblemNotice from "../app/ApiProblemNotice";
 import { ExternalLink, Info, Plus, TriangleAlert, X } from "@awaken/ui/icons";
 import { InlineNotice, Button, Card, Switch } from "@awaken/ui";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router";
 import type {
@@ -17,10 +19,11 @@ import type {
 import { api, ws } from "../../lib/api/client";
 import {
   DEFAULT_DELEGATION_LIMITS,
-  AUXILIARY_PARENT_KEY,
   CONSERVATIVE_DELEGATION_LIMITS,
   agentTarget,
+  collaborationIssues,
   delegateTargetView,
+  isAdvisorTarget,
   withRoster,
 } from "../../lib/agent-collaboration";
 import { useApp } from "../../lib/app-state";
@@ -46,12 +49,11 @@ function isSelf(target: MultiagentTarget): boolean {
 export default function AgentCollaborationEditor({
   config,
   onChange,
-  onValidityChange,
 }: {
   config: AgentConfig;
   onChange: (patch: Partial<AgentConfig>) => void;
-  onValidityChange: (valid: boolean) => void;
 }) {
+  useTranslationUpdates();
   const app = useApp();
   const [candidateId, setCandidateId] = useState("");
   const authored = useQuery({
@@ -72,40 +74,20 @@ export default function AgentCollaborationEditor({
     [published.data?.data],
   );
   const roster = config.multiagent?.agents ?? [];
-  const delegates = roster.filter((target) => !isSelf(target));
+  const advisors = roster.filter(isAdvisorTarget);
+  const delegates = roster.filter((target) => !isSelf(target) && !isAdvisorTarget(target));
   const recursive = roster.some(isSelf);
   const selectedIds = new Set(delegates.map((target) => targetId(target, config.id)));
   const available = catalog.filter((agent) =>
-    agent.metadata?.[AUXILIARY_PARENT_KEY] === config.id
+    agent.id !== config.id
     && agent.published === true
     && !selectedIds.has(agent.id));
-  const validationErrors = useMemo(() => {
-    if (roster.length > 20) return [app.t("A coordinator can contain at most 20 entries.", "一个协调 Agent 最多包含 20 个条目。")];
-    const seen = new Set<string>();
-    const errors: string[] = [];
-    for (const target of roster) {
-      const view = delegateTargetView(target, config.id);
-      // `{ type: "self" }` is a valid built-in auxiliary even before a new
-      // primary Agent receives its id. Only external Agent references own ids.
-      if (!view.recursiveSelf && !view.id.trim()) errors.push(app.t("Every auxiliary Agent needs an id.", "每个辅助 Agent 都需要 ID。"));
-      if (!view.recursiveSelf && view.id === config.id) errors.push(app.t("Use the recursive switch instead of selecting this Agent directly.", "请使用递归开关，不要直接选择当前 Agent。"));
-      if (view.version !== undefined && view.version < 1) errors.push(app.t("Pinned versions must be at least 1.", "固定版本必须至少为 1。"));
-      if (!view.recursiveSelf) {
-        if (seen.has(view.id)) errors.push(app.t(`Agent ${view.id} is duplicated.`, `Agent ${view.id} 重复。`));
-        seen.add(view.id);
-      }
-    }
-    return errors;
-  }, [app, config.id, roster]);
-
-  useEffect(() => {
-    onValidityChange(validationErrors.length === 0);
-  }, [onValidityChange, validationErrors.length]);
+  const validationErrors = collaborationIssues(config).map((issue) => uiText(issue.message, { values: issue.values }));
 
   const replaceDelegate = (index: number, replacement: MultiagentTarget) => {
     let delegateIndex = -1;
     const next = roster.map((target) => {
-      if (isSelf(target)) return target;
+      if (isSelf(target) || isAdvisorTarget(target)) return target;
       delegateIndex += 1;
       return delegateIndex === index ? replacement : target;
     });
@@ -114,7 +96,7 @@ export default function AgentCollaborationEditor({
   const removeDelegate = (index: number) => {
     let delegateIndex = -1;
     const next = roster.filter((target) => {
-      if (isSelf(target)) return true;
+      if (isSelf(target) || isAdvisorTarget(target)) return true;
       delegateIndex += 1;
       return delegateIndex !== index;
     });
@@ -122,7 +104,7 @@ export default function AgentCollaborationEditor({
   };
   const addDelegate = () => {
     if (!candidateId || roster.length >= 20) return;
-    const next = [...delegates, agentTarget(candidateId), ...(recursive ? [{ type: "self" } as const] : [])];
+    const next = [...delegates, agentTarget(candidateId), ...advisors, ...(recursive ? [{ type: "self" } as const] : [])];
     onChange({
       multiagent: withRoster(next),
       ...(config.multiagent == null && config.delegation_limits == null
@@ -133,8 +115,8 @@ export default function AgentCollaborationEditor({
   };
   const setRecursive = (enabled: boolean) => {
     const next = enabled
-      ? [...delegates, { type: "self" } as const]
-      : delegates;
+      ? [...delegates, ...advisors, { type: "self" } as const]
+      : [...delegates, ...advisors];
     onChange({
       multiagent: withRoster(next),
       ...(enabled && config.multiagent == null && config.delegation_limits == null
@@ -156,22 +138,19 @@ export default function AgentCollaborationEditor({
   };
 
   return (
-    <Card className="agent-config-card collaboration-editor">
+    <Card className="agent-config-card collaboration-editor" data-config-path="multiagent">
       <div className="row collaboration-card-head">
         <div>
-          <h2>{app.t("Auxiliary Agents", "辅助 Agent")}</h2>
-          <p className="hint">{app.t(
-            "Every primary Agent has a built-in auxiliary that inherits its configuration. Add parent-owned specialists here when they need different instructions or models.",
-            "每个主 Agent 默认包含一个继承自身配置的内置辅助 Agent。需要不同提示词或模型时，可在这里添加归属于当前主 Agent 的专属辅助 Agent。",
-          )}</p>
+          <h2>{uiText("Auxiliary Agents")}</h2>
+          <p className="hint">{uiText("Choose published Agents or enable self copies. The roster determines which Agents this coordinator may delegate to.")}</p>
         </div>
         <Pill tone={roster.length > 0 ? "agent" : "neutral"}>
-          {roster.length > 0 ? app.t(`${roster.length} entries`, `${roster.length} 个条目`) : app.t("disabled", "未启用")}
+          {(roster.length > 0 ? uiText("{value0} entries", { values: { value0: roster.length } }) : uiText("disabled"))}
         </Pill>
       </div>
 
       {delegates.length > 0 && (
-        <div role="list" aria-label={app.t("Auxiliary Agent roster", "辅助 Agent 清单")} className="delegate-roster">
+        <div role="list" aria-label={uiText("Auxiliary Agent roster")} className="delegate-roster">
           {delegates.map((target, index) => {
             const view = delegateTargetView(target, config.id);
             const item = catalogById.get(view.id);
@@ -184,29 +163,25 @@ export default function AgentCollaborationEditor({
                   <span className="mono mut">{view.id}</span>
                   <span className="row" style={{ gap: 6 }}>
                     <Pill tone={item?.published ? "ok" : item ? "warn" : "danger"}>
-                      {item?.published
-                        ? app.t("published", "已发布")
-                        : item
-                          ? app.t("draft only", "仅草稿")
-                          : app.t("missing", "缺失")}
+                      {(item?.published ? uiText("published") : (item ? uiText("draft only") : uiText("missing")))}
                     </Pill>
-                    {release?.version !== undefined && <span className="mut mono">v{release.version}</span>}
+                    {release?.version !== undefined && <span className="mut mono"><UiText message="v{value0}" values={{ value0: release.version }} /></span>}
                   </span>
                 </div>
                 <SelectField
-                  label={app.t("Version policy", "版本策略")}
+                  label={uiText("Version policy")}
                   value={pinned ? "pinned" : "publish-time"}
                   onChange={(event) => replaceDelegate(index, event.target.value === "pinned"
                     ? agentTarget(view.id, release?.version ?? 1)
                     : agentTarget(view.id))}
                 >
-                  <option value="publish-time">{app.t("Resolve when parent publishes", "发布主 Agent 时解析")}</option>
-                  <option value="pinned">{app.t("Pin a version", "固定版本")}</option>
+                  <option value="publish-time">{uiText("Resolve when parent publishes")}</option>
+                  <option value="pinned">{uiText("Pin a version")}</option>
                 </SelectField>
                 {pinned && (
                   <TextField
-                    label={app.t("Published version", "发布版本")}
-                    aria-label={`${app.t("Published version", "发布版本")} ${index + 1}`}
+                    label={uiText("Published version")}
+                    aria-label={uiText("{value0} {value1}", { values: { value0: uiText("Published version"), value1: index + 1 } })}
                     type="number"
                     min={1}
                     value={view.version}
@@ -215,7 +190,7 @@ export default function AgentCollaborationEditor({
                 )}
                 <Button
                   variant="ghost"
-                  aria-label={app.t(`Remove ${view.id}`, `移除 ${view.id}`)}
+                  aria-label={uiText("Remove {value0}", { values: { value0: view.id } })}
                   onClick={() => removeDelegate(index)}
                 ><X /></Button>
               </div>
@@ -226,50 +201,53 @@ export default function AgentCollaborationEditor({
 
       <div className="delegate-add-row">
         <SelectField
-          label={app.t("Add a published specialist", "添加已发布的专属辅助 Agent")}
+          label={uiText("Add a published specialist")}
           value={candidateId}
           disabled={roster.length >= 20}
           onChange={(event) => setCandidateId(event.target.value)}
         >
-          <option value="">{authored.isLoading
-            ? app.t("Loading Agents…", "正在加载 Agent…")
-            : app.t("Choose an attached specialist…", "选择专属辅助 Agent…")}</option>
+          <option value="">{(authored.isLoading ? uiText("Loading Agents…") : uiText("Choose a published Agent…"))}</option>
           {available.map((agent) => (
             <option key={agent.id} value={agent.id}>{agent.name || agent.id} · {agent.id}</option>
           ))}
         </SelectField>
         <Button disabled={!candidateId || roster.length >= 20} onClick={addDelegate}>
-          <Plus /> {app.t("Add", "添加")}
+          <Plus /> {uiText("Add")}
         </Button>
         {config.id.trim() && config.generation !== undefined && (
           <Link className="ui-button" to={`/w/${app.workspaceId}/agents/new?parent=${encodeURIComponent(config.id.trim())}`}>
-            <Plus /> {app.t("New specialist", "新建专属辅助 Agent")}
+            <Plus /> {uiText("New specialist")}
           </Link>
         )}
         <Link className="mut" to={`/w/${app.workspaceId}/agents?view=collaborations`}>
-          {app.t("View all relationships", "查看全部关系")} <ExternalLink />
+          {uiText("View all relationships")} <ExternalLink />
         </Link>
       </div>
-      {authored.error instanceof Error && <div className="err">{app.t("Agent catalog could not load.", "无法加载 Agent 目录。")} {authored.error.message}</div>}
+      {authored.error instanceof Error && <ApiProblemNotice error={authored.error} title={uiText("Agent catalog could not load.")} />}
       {!authored.isLoading && available.length === 0 && delegates.length === 0 && (
         <InlineNotice tone="info" icon={<Info />}>
-          <span>{app.t(
-            "The built-in auxiliary is ready. Create a specialist here only when it needs a different model, prompt, tools, or permissions.",
-            "内置辅助 Agent 已可使用。仅在需要不同模型、提示词、工具或权限时，再创建专属辅助 Agent。",
-          )}</span>
+          <span>{uiText("Use a published Agent for specialized work, or create one with its own model, prompt, tools and permissions.")}</span>
         </InlineNotice>
       )}
 
+      <section className="ui-field" aria-label={uiText("Advisor")}>
+        <strong>{uiText("Advisor")}</strong>
+        <p className="hint">{uiText("The primary thread can consult this model. An Advisor is not a delegate Agent. Publication checks the exact model and Runtime support.")}</p>
+        {roster.map((target, index) => isAdvisorTarget(target) ? <div className="row" key={index}>
+          <TextField data-config-path={`multiagent.agents.${roster.indexOf(target)}.model`} label={uiText("Advisor model")} value={target.model}
+            onChange={(event) => onChange({ multiagent: withRoster(roster.map((entry, position) => position === index ? { type: "advisor", model: event.target.value } : entry)) })} />
+          <Button variant="ghost" aria-label={uiText("Remove Advisor")} onClick={() => onChange({ multiagent: withRoster(roster.filter((_, position) => position !== index)) })}><X /></Button>
+        </div> : null)}
+        {!advisors.length && <Button disabled={roster.length >= 20} onClick={() => onChange({ multiagent: withRoster([...roster, { type: "advisor", model: "" }]) })}><Plus /> {uiText("Add Advisor")}</Button>}
+      </section>
+
       <div className="recursive-control">
         <div>
-          <strong>{app.t("Built-in auxiliary Agent", "内置辅助 Agent")}</strong>
-          <p className="hint">{app.t(
-            "It inherits this primary Agent's published configuration and runs as a child. Safety limits prevent unbounded recursion.",
-            "它继承当前主 Agent 的已发布配置，并作为子运行执行；安全预算会阻止无限递归。",
-          )}</p>
+          <strong>{uiText("Built-in auxiliary Agent")}</strong>
+          <p className="hint">{uiText("It inherits this primary Agent's published configuration and runs as a child. Safety limits prevent unbounded recursion.")}</p>
         </div>
         <Switch
-          aria-label={app.t("Built-in auxiliary Agent", "内置辅助 Agent")}
+          aria-label={uiText("Built-in auxiliary Agent")}
           checked={recursive}
           onChange={(event) => setRecursive(event.target.checked)}
         />
@@ -277,14 +255,11 @@ export default function AgentCollaborationEditor({
 
       <div className="delegation-budget">
         <div>
-          <h3>{app.t("Delegation safety budget", "委托安全预算")}</h3>
-          <p className="hint">{app.t(
-            "These limits bound recursive depth, simultaneous child runs, and total delegations in one run.",
-            "这些限制约束单次运行中的递归层级、并行子运行数和委托总次数。",
-          )}</p>
+          <h3>{uiText("Delegation safety budget")}</h3>
+          <p className="hint">{uiText("These limits bound recursive depth, simultaneous child runs, and total delegations in one run.")}</p>
         </div>
         <SelectField
-          label={app.t("Budget profile", "预算方案")}
+          label={uiText("Budget profile")}
           value={profile}
           onChange={(event) => {
             if (event.target.value === "system") onChange({ delegation_limits: undefined });
@@ -293,28 +268,31 @@ export default function AgentCollaborationEditor({
             else onChange({ delegation_limits: { ...limits } });
           }}
         >
-          <option value="system">{app.t("System default · 8 / 8 / 64", "系统默认 · 8 / 8 / 64")}</option>
-          <option value="conservative">{app.t("Conservative · 2 / 2 / 8 (recommended)", "保守 · 2 / 2 / 8（推荐）")}</option>
-          <option value="balanced">{app.t("Balanced · 3 / 4 / 16", "均衡 · 3 / 4 / 16")}</option>
-          <option value="custom">{app.t("Custom", "自定义")}</option>
+          <option value="system">{uiText("System default · 8 / 8 / 64")}</option>
+          <option value="conservative">{uiText("Conservative · 2 / 2 / 8 (recommended)")}</option>
+          <option value="balanced">{uiText("Balanced · 3 / 4 / 16")}</option>
+          <option value="custom">{uiText("Custom")}</option>
         </SelectField>
         <div className="delegation-limit-fields">
           <TextField
-            label={app.t("Maximum depth", "最大委托层级")}
+            data-config-path="delegation_limits.max_depth"
+            label={uiText("Maximum depth")}
             type="number"
             min={1}
             value={limits.max_depth}
             onChange={(event) => setLimit("max_depth", Number(event.target.value))}
           />
           <TextField
-            label={app.t("Maximum parallel", "最大并行辅助 Agent")}
+            data-config-path="delegation_limits.max_parallel"
+            label={uiText("Maximum parallel")}
             type="number"
             min={1}
             value={limits.max_parallel}
             onChange={(event) => setLimit("max_parallel", Number(event.target.value))}
           />
           <TextField
-            label={app.t("Maximum total", "单次运行最多委托次数")}
+            data-config-path="delegation_limits.max_total"
+            label={uiText("Maximum total")}
             type="number"
             min={1}
             value={limits.max_total}
@@ -326,10 +304,7 @@ export default function AgentCollaborationEditor({
       {validationErrors.map((error) => <div role="alert" className="err" key={error}>{error}</div>)}
       {delegates.some((target) => catalogById.get(targetId(target, config.id))?.published !== true) && (
         <InlineNotice tone="warning" icon={<TriangleAlert />}>
-          <span>{app.t(
-            "One or more referenced Agents are missing or not published. The existing reference is preserved, but publish validation may reject it.",
-            "一个或多个被引用的 Agent 缺失或尚未发布。现有引用会保留，但发布校验可能拒绝它。",
-          )}</span>
+          <span>{uiText("One or more referenced Agents are missing or not published. The existing reference is preserved, but publish validation may reject it.")}</span>
         </InlineNotice>
       )}
     </Card>

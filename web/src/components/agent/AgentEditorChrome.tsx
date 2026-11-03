@@ -1,18 +1,18 @@
 // @formal surface requirement=control.agent_profiles.immutable_profile
 // @formal reason: The existing editor chrome owns pure draft-request and model-readiness derivation for
 // @formal reason: the Agent authoring surface; browser behavior remains a product boundary.
-import { ArrowRight, CornerDownRight, Play, Sparkles } from "@awaken/ui/icons";
-import { Tab, TabList, InlineNotice, Button } from "@awaken/ui";
-import type { AgentConfig, Capabilities, RuntimeCap, ValidationIssue } from "../../lib/api/types";
+import { text as uiText, useTranslationUpdates } from "../../i18n";
+import { ArrowRight, CornerDownRight } from "@awaken/ui/icons";
+import { InlineNotice, Button } from "@awaken/ui";
+import type { AgentConfig, Capabilities, ExecutableModelOption, RuntimeCap, ValidationIssue } from "../../lib/api/types";
 import { effectiveAgentToolPermission, selectedAgentToolIds } from "../../lib/agent-toolsets";
-import { labelForPath } from "../../lib/config-diff";
+import { diffConfig, labelForPath } from "../../lib/config-diff";
 import { CONSERVATIVE_DELEGATION_LIMITS } from "../../lib/agent-collaboration";
-import { useApp } from "../../lib/app-state";
 
-import type { AuthorStage } from "./agent-editor-navigation";
 import { acpWorkingDirectoryIssue } from "../../lib/agent-runtime-capabilities";
 import { runtimeStatus } from "../../lib/readiness";
 import { webSearchProviderOptions } from "./WebSearchBehaviorEditor";
+import { modelMatchesExecutable } from "../../lib/agent-model-selection";
 
 export const BLANK_AGENT_CONFIG: AgentConfig = {
   id: "",
@@ -64,7 +64,26 @@ export function agentModelIsRunnable(
   readyModels: readonly string[],
   runtimes: readonly RuntimeCap[],
   requiresToolBridge = false,
+  options?: readonly ExecutableModelOption[],
 ): boolean {
+  const backend = typeof model === "object" && "backend_ref" in model ? model.backend_ref : undefined;
+  if (typeof model === "object" && backend?.startsWith("acp:") && "configuration" in model
+    && acpWorkingDirectoryIssue(model.configuration?.working_directory ?? "") !== null) return false;
+  const bridgeReady = (backendRef: string) => !requiresToolBridge || backendRef === "genai"
+    || runtimes.some((runtime) => runtime.id === backendRef && runtimeStatus(runtime) === "ready" && runtime.features?.awaken_tool_bridge === "supported");
+  // Public endpoint names are resolved only by Control. The executable DTO
+  // exposes internal endpoint ids; retain this intent for canonical validation
+  // instead of rejecting a correct input or guessing its endpoint from a label.
+  if (typeof model === "object" && "mode" in model && model.mode === "target" && model.target.endpoint_name) {
+    const knownCoordinates = { ...model, target: { ...model.target, endpoint_name: undefined } };
+    return (options ? options.some((option) => option.readiness === "ready" && modelMatchesExecutable(knownCoordinates, option))
+      : readyModels.includes(model.target.model_id)) && bridgeReady(model.backend_ref);
+  }
+  if (options && (typeof model === "string" || "id" in model || model.mode === "target")) {
+    const matches = options.filter((option) => option.readiness === "ready" && modelMatchesExecutable(model, option));
+    if (matches.length !== 1) return false;
+    return bridgeReady(matches[0].backend_ref);
+  }
   if (typeof model === "string") return readyModels.includes(model);
   if ("id" in model) return readyModels.includes(model.id);
   if (model.mode === "backend_default" || model.mode === "backend_exact") {
@@ -82,6 +101,7 @@ export function agentPublicationReadiness(
   config: AgentConfig,
   readyModels: readonly string[],
   capabilities?: Capabilities,
+  options?: readonly ExecutableModelOption[],
 ): { modelIsRunnable: boolean; providerApprovalConflict: boolean } {
   const agentToolset = capabilities?.toolsets?.find(
     (toolset) => toolset.type === "agent_toolset_20260401",
@@ -100,6 +120,7 @@ export function agentPublicationReadiness(
       readyModels,
       capabilities?.runtimes ?? [],
       agentNeedsToolBridge(config, providerServerTools, selectedToolIds),
+      options,
     ),
     providerApprovalConflict: providerServerTools.some((toolId) =>
       selectedToolIds.includes(toolId)
@@ -111,50 +132,35 @@ export function agentPublicationReadiness(
   };
 }
 
-const STAGES: Array<{
-  key: AuthorStage;
-  label: string;
-  zh: string;
-  description: string;
-  descriptionZh: string;
-}> = [
-  { key: "quickstart", label: "Quickstart", zh: "快速开始", description: "Template to first real run", descriptionZh: "从模板到首次真实运行" },
-  { key: "build", label: "Build", zh: "构建", description: "Prompt, capabilities and knowledge", descriptionZh: "提示词、能力与知识" },
-  { key: "advanced", label: "Advanced", zh: "高级", description: "Orchestration, plugins and source", descriptionZh: "编排、Plugin 与原始配置" },
-];
-
-export function AgentEditorStageNavigation({
-  changed,
-  canTry,
-  onTry,
-}: {
-  changed: (stage: AuthorStage) => boolean;
-  canTry: boolean;
-  onTry: () => void;
+export function AgentConfigurationSummary({ config, resourceCount, onOpen }: {
+  config: AgentConfig;
+  resourceCount: number;
+  onOpen: (path: string) => void;
 }) {
-  const app = useApp();
-  return (
-    <div className="author-stage-controls">
-    <TabList className="author-stage-nav" aria-label={app.t("Authoring stages", "创作阶段")}>
-      {STAGES.map((item, index) => (
-        <Tab
-          key={item.key}
-          className="author-stage-button"
-          value={item.key}
-          aria-label={app.t(item.label, item.zh)}
-        >
-          <span className="author-stage-index">{index + 1}</span>
-          <span>
-            <strong>{app.t(item.label, item.zh)}</strong>
-            <small>{app.t(item.description, item.descriptionZh)}</small>
-          </span>
-          {changed(item.key) && <Sparkles className="agent-change-dot" label={app.t("Changed", "已修改")} />}
-        </Tab>
-      ))}
-    </TabList>
-      {canTry && <Button variant="ghost" onClick={onTry}><Play /> {app.t("Try draft", "试运行草稿")}</Button>}
+  useTranslationUpdates();
+  // This is a projection of the existing draft/default and diff owner, never
+  // another configuration schema. Only field labels are exposed, not values
+  // that could contain private metadata or credential references.
+  const core = new Set(["id", "name", "description", "model", "system", "generation", "published", "type", "disabled_at", "archived_at"]);
+  const paths = [...new Set(diffConfig(BLANK_AGENT_CONFIG, config)
+    .map((change) => change.path.split(".")[0]).filter((path) => !core.has(path)))];
+  if (resourceCount > 0) paths.push("resources");
+  if (paths.length === 0) return null;
+  return <details className="agent-configuration-summary">
+    <summary>{uiText("Additional configuration")}</summary>
+    <p className="hint">{uiText("Custom settings are retained in this draft. Review their permissions, execution and recovery effects before running. The selected Runtime determines availability.")}</p>
+    <div className="row" style={{ flexWrap: "wrap" }}>
+      {paths.map((path) => <Button key={path} variant="ghost" onClick={() => onOpen(path)}>{labelForPath(path)} <ArrowRight /></Button>)}
     </div>
-  );
+  </details>;
+}
+
+export function AgentCreatedSessionNotice({ href }: { href: string }) {
+  useTranslationUpdates();
+  return <InlineNotice tone="info">
+    <p>{uiText("Session created from the reviewed draft. Your newer edits are still unsaved.")}</p>
+    <a className="ui-button" href={href} target="_blank" rel="noreferrer">{uiText("Open created Session")}</a>
+  </InlineNotice>;
 }
 
 export function AgentValidationIssues({
@@ -164,14 +170,14 @@ export function AgentValidationIssues({
   issues: ValidationIssue[];
   onOpen: (path: string) => void;
 }) {
-  const app = useApp();
+  useTranslationUpdates();
   if (issues.length === 0) return null;
   return (
     <InlineNotice tone="warning" className="issue-banner">
       {issues.map((issue, index) => (
         <div className="row" key={`${issue.path}-${index}`} style={{ justifyContent: "space-between" }}>
-          <span><strong>{labelForPath(issue.path) || app.t("Config", "配置")}</strong>{" — "}{issue.message}</span>
-          <Button variant="ghost" onClick={() => onOpen(issue.path)}>{app.t("Open field", "打开对应字段")} <ArrowRight /></Button>
+          <span><strong>{labelForPath(issue.path) || uiText("Config")}</strong>{" — "}{issue.message}</span>
+          <Button variant="ghost" onClick={() => onOpen(issue.path)}>{uiText("Open field")} <ArrowRight /></Button>
         </div>
       ))}
     </InlineNotice>
@@ -179,7 +185,7 @@ export function AgentValidationIssues({
 }
 
 export function AttachedAgentContext({ parentId, onBack }: { parentId: string; onBack: () => void }) {
-  const app = useApp();
+  useTranslationUpdates();
   if (!parentId) return null;
   return (
     <InlineNotice
@@ -189,17 +195,14 @@ export function AttachedAgentContext({ parentId, onBack }: { parentId: string; o
       actions={
         <>
           <Button variant="ghost" style={{ marginLeft: "auto" }} onClick={onBack}>
-            {app.t("Back to primary Agent", "返回主 Agent")}
+            {uiText("Back to primary Agent")}
           </Button>
         </>
       }
     >
       <span>
-        <strong>{app.t(`Specialist for ${parentId}`, `${parentId} 的专属辅助 Agent`)}</strong><br />
-        {app.t(
-          "This Agent belongs to the primary Agent above. Publish it first, then the parent roster will be updated for review.",
-          "此 Agent 归属于上方主 Agent。请先发布它，随后系统会更新主 Agent 清单供你审阅。",
-        )}
+        <strong>{uiText("Specialist for {value0}", { values: { value0: parentId } })}</strong><br />
+        {uiText("Publish this reusable Agent first, then review its addition to the original Agent's roster.")}
       </span>
     </InlineNotice>
   );

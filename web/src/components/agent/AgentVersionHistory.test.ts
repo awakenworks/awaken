@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Agent } from "../../lib/api/types";
-import { agentVersionModel, orderedAgentVersions } from "./AgentVersionHistory";
+import { orderedAgentVersions } from "../../lib/agent-versions";
+import { modelSelectionLabel } from "../../lib/agent-model-selection";
 
 function version(version: number, model: Agent["model"] = { id: "provider/model" }): Agent {
   return {
@@ -27,7 +28,7 @@ describe("Agent version history presentation", () => {
   });
 
   it("renders both official model coordinate representations", () => {
-    expect(agentVersionModel(version(1, "provider/model"))).toBe("provider/model");
-    expect(agentVersionModel(version(1, { id: "provider/model", speed: "fast" }))).toBe("provider/model");
+    expect(modelSelectionLabel(version(1, "provider/model").model)).toBe("provider/model");
+    expect(modelSelectionLabel(version(1, { id: "provider/model", speed: "fast" }).model)).toBe("provider/model");
   });
 });

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   PRESETS,
+  asSmConfig,
   fromList,
   machineStates,
   triggerKind,
@@ -9,6 +10,15 @@ import {
 } from "./state-machine-presets";
 
 describe("state-machine presets", () => {
+  it("shares one policy projection between editor and publication review", () => {
+    // C1 null or malformed machines -> E1 bounded empty projection; C2 a
+    // complete authored policy -> E2 preserve the exact machine and optional
+    // continuation without a second interpretation or hidden default.
+    expect(asSmConfig(null)).toEqual({ machines: [], continuation: undefined });
+    expect(asSmConfig({ machines: "invalid" })).toEqual({ machines: [], continuation: undefined });
+    const authored = { machines: [PRESETS[0].machine], continuation: { max_continuations: 2 } };
+    expect(asSmConfig(authored)).toEqual(authored);
+  });
   it("ships the three user intents", () => {
     expect(PRESETS.map((preset) => preset.key)).toEqual([
       "read-before-write",

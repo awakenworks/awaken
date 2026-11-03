@@ -1,18 +1,22 @@
 // @formal surface requirement=control.admin_publication.audited_publication
 // @formal reason: Header actions initiate Agent publication mutations; the browser is an unproved effect
 // @formal reason: adapter.
-import { ArrowLeft, ArrowRight, Check, Sparkles } from "@awaken/ui/icons";
+import { text as uiText, useTranslationUpdates } from "../../i18n";
+import { ArrowLeft, Check, Play, Sparkles } from "@awaken/ui/icons";
 import { Button } from "@awaken/ui";
+import AgentIntegrationLink from "./AgentIntegrationLink";
+import { ASSISTANT_REQUEST_EVENT } from "../../lib/assistant-events";
 import { Pill, TechnicalId } from "../ui";
-import { useApp } from "../../lib/app-state";
 import { entityDisplayName, identifierLabel } from "../../lib/presentation";
 import type { ReviewStatus } from "./useAgentDraftReview";
+import { AgentCreatedSessionNotice } from "./AgentEditorChrome";
 
 export default function AgentEditorHeader({
   id,
   name,
   isNew,
   dirty,
+  createdSession,
   status,
   canSave,
   canPublish,
@@ -21,14 +25,18 @@ export default function AgentEditorHeader({
   savePending,
   publishPending,
   onBack,
-  onValidate,
   onSave,
   onPublish,
+  onTest,
+  assistantAvailable = false,
+  blockers = [],
+  integration,
 }: {
   id: string;
   name?: string | null;
   isNew: boolean;
   dirty: boolean;
+  createdSession?: string;
   status: ReviewStatus;
   canSave: boolean;
   canPublish: boolean;
@@ -37,42 +45,53 @@ export default function AgentEditorHeader({
   savePending: boolean;
   publishPending: boolean;
   onBack: () => void;
-  onValidate: () => void;
   onSave: () => void;
   onPublish: () => void;
+  onTest?: () => void;
+  assistantAvailable?: boolean;
+  /** Context-panel rows that need attention, named in the subtitle. */
+  blockers?: readonly string[];
+  integration?: {environmentId?:string};
 }) {
-  const app = useApp();
-  const busy = ["saving", "validating", "fixing"].includes(status);
+  useTranslationUpdates();
+  const busy = savePending || validatePending || publishPending || ["saving", "validating", "fixing"].includes(status);
   return (
-    <div className="row" style={{ justifyContent: "space-between" }}>
-      <span className="row">
-        <Button variant="ghost" style={{ height: 26 }} onClick={onBack}><ArrowLeft /> {app.t("Agents", "Agent")}</Button>
-        <span className="crumb-title">
-          {isNew
-            ? app.t("New Agent", "新建 Agent")
-            : entityDisplayName(name, identifierLabel(id))}
+    <><div className="agent-editor-header">
+      <span className="agent-editor-header__title">
+        <Button variant="ghost" style={{ height: 26 }} onClick={onBack}><ArrowLeft /> {uiText("Agents")}</Button>
+        <span className="row">
+          <h1 className="entity-title">
+            {(isNew ? uiText("Create Agent") : entityDisplayName(name, identifierLabel(id)))}
+          </h1>
+          {!isNew && <TechnicalId value={id} />}
         </span>
-        {!isNew && <TechnicalId value={id} />}
-        {dirty && <Pill tone="warn">{app.t("unsaved", "未保存")}</Pill>}
-        {status === "saving" && <Pill tone="neutral">{app.t("Saving draft…", "正在保存草稿…")}</Pill>}
-        {status === "validating" && <Pill tone="agent">{app.t("Validating…", "正在校验…")}</Pill>}
-        {status === "fixing" && <Pill tone="agent"><Sparkles /> {app.t("Agent is fixing the draft…", "Agent 正在修复草稿…")}</Pill>}
-        {status === "ready" && <Pill tone="ok"><Check /> {app.t("Draft checked", "草稿检查通过")}</Pill>}
-        {status === "needs_input" && <Pill tone="danger">{app.t("Needs input", "需要处理")}</Pill>}
-        {canSave && !canPublish && <Pill tone="danger" title={publishBlockedReason}>{app.t("Publication blocked", "发布受阻")}</Pill>}
+        <span className="row agent-editor-header__status">
+          {blockers.length > 0
+            ? <span className="agent-editor-header__blockers">{uiText("{value0} left: {value1}", { values: { value0: blockers.length, value1: blockers.join(", ") } })}</span>
+            : status === "ready" ? <Pill tone="ok"><Check /> {uiText("Draft checked")}</Pill> : null}
+          {dirty && <Pill tone="warn">{uiText("unsaved")}</Pill>}
+          {dirty && <Button variant="ghost" disabled={!canSave || savePending} onClick={onSave} title={uiText("Optional: keep this draft for later")}>{uiText("Save draft")}</Button>}
+          {status === "saving" && <Pill tone="neutral">{uiText("Saving draft…")}</Pill>}
+          {status === "validating" && <Pill tone="agent">{uiText("Validating…")}</Pill>}
+          {status === "fixing" && <Pill tone="agent"><Sparkles /> {uiText("Agent is fixing the draft…")}</Pill>}
+          {status === "needs_input" && <Pill tone="warn">{uiText("Needs input")}</Pill>}
+          {canSave && !canPublish && <Pill tone="warn" title={publishBlockedReason}>{uiText("Publication blocked")}</Pill>}
+        </span>
       </span>
-      <span className="row">
-        <Button variant="ghost" disabled={!canSave || validatePending} onClick={onValidate}>{app.t("Check draft", "检查草稿")}</Button>
-        <Button disabled={!canSave || savePending} onClick={onSave} title={app.t("Optional: keep this draft for later", "可选：保存草稿供稍后继续")}>{app.t("Save draft", "保存草稿")}</Button>
+      <span className="row agent-editor-header__actions">
+        {integration ? <AgentIntegrationLink id={id} isNew={isNew} environmentId={integration.environmentId} /> : null}
+        {assistantAvailable ? <Button variant={isNew && !dirty ? "primary" : "secondary"} disabled={busy} onClick={() => window.dispatchEvent(new CustomEvent(ASSISTANT_REQUEST_EVENT, { detail: { requestId: crypto.randomUUID() } }))}><Sparkles /> {uiText(isNew ? "Create with Assistant" : "Ask Console Assistant")}</Button> : null}
+        {onTest ? <Button variant="secondary" onClick={onTest}><Play /> {uiText("Try run")}</Button> : null}
         <Button
-          variant="primary"
+          variant={isNew && !dirty && assistantAvailable ? "secondary" : "primary"}
           disabled={!canPublish || publishPending || busy}
-          title={publishBlockedReason ?? app.t("Saves and checks the draft, then shows the exact changes before publishing", "保存并检查草稿，然后在发布前展示确切差异")}
+          title={publishBlockedReason ?? uiText("Saves and checks the draft, then shows the exact changes before publishing")}
           onClick={onPublish}
         >
-          {app.t("Review & publish", "审阅并发布")} <ArrowRight />
+          {uiText("Publish")}
         </Button>
       </span>
     </div>
+    {createdSession ? <AgentCreatedSessionNotice href={createdSession} /> : null}</>
   );
 }

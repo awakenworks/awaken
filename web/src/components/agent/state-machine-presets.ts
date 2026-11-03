@@ -1,3 +1,4 @@
+import { text as uiText } from "../../i18n";
 // Valid starter machines for the runtime State Machine DSL. The domain stays
 // generic: TODO/background semantics enter as adapter facts, never hard-coded
 // operations in the machine engine.
@@ -55,6 +56,12 @@ export interface SmConfig {
   continuation?: { max_continuations?: number; message?: string };
 }
 
+/** One frontend projection of the authored policy for editor and publication review. */
+export function asSmConfig(value: unknown): SmConfig {
+  const config = (value ?? {}) as SmConfig;
+  return { ...config, machines: Array.isArray(config.machines) ? config.machines : [], continuation: config.continuation };
+}
+
 export interface Preset {
   key: string;
   label: string;
@@ -69,11 +76,11 @@ export interface Preset {
 export const PRESETS: Preset[] = [
   {
     key: "read-before-write",
-    label: "Read before write",
+    get label() { return uiText("Read before write"); },
     labelZh: "先读后写",
-    hint: "Block a write before execution until the same path has been read.",
+    get hint() { return uiText("Block a write before execution until the same path has been read."); },
     hintZh: "写工具执行前拦截；同一路径成功读取后才允许写。",
-    value: "Prevent destructive guesses while allowing repeated edits after one read.",
+    get value() { return uiText("Prevent destructive guesses while allowing repeated edits after one read."); },
     valueZh: "避免盲写；一次读取后仍可连续编辑。",
     machine: {
       name: "read-before-write",
@@ -96,11 +103,11 @@ export const PRESETS: Preset[] = [
   },
   {
     key: "background-task-reminder",
-    label: "Background-task reminder",
+    get label() { return uiText("Background-task reminder"); },
     labelZh: "后台任务提醒",
-    hint: "Use generic background.started/completed facts to remind only while work is active.",
+    get hint() { return uiText("Use generic background.started/completed facts to remind only while work is active."); },
     hintZh: "消费通用 background.started/completed 事实，仅在后台工作活跃时提醒。",
-    value: "Completion delivery stays automatic; the machine only controls state and reminders.",
+    get value() { return uiText("Completion delivery stays automatic; the machine only controls state and reminders."); },
     valueZh: "完成消息仍自动投递；状态机只控制状态和提醒。",
     machine: {
       name: "background-task",
@@ -144,11 +151,11 @@ export const PRESETS: Preset[] = [
   },
   {
     key: "todo-reminder",
-    label: "Todo reminder",
+    get label() { return uiText("Todo reminder"); },
     labelZh: "待办提醒",
-    hint: "Capture todo.changed facts and inject the latest snapshot as request-only context.",
+    get hint() { return uiText("Capture todo.changed facts and inject the latest snapshot as request-only context."); },
     hintZh: "捕获 todo.changed 事实，将最新清单作为仅当前请求可见的上下文注入。",
-    value: "Keeps the model oriented without polluting the conversation transcript.",
+    get value() { return uiText("Keeps the model oriented without polluting the conversation transcript."); },
     valueZh: "保持模型方向感，同时不污染对话历史。",
     machine: {
       name: "todo",

@@ -1,31 +1,31 @@
 // @formal surface requirement=resource.shared_state.logical_addressing
 // @formal reason: The resource tab selects logical attachments and mutations; mount enforcement remains
 // @formal reason: outside the browser.
+import { text as uiText, useTranslationUpdates } from "../../i18n";
+import ApiProblemNotice from "../app/ApiProblemNotice";
 import { ArrowRight, Plus, TriangleAlert, X } from "@awaken/ui/icons";
 import { InlineNotice, Button } from "@awaken/ui";
 // Agent default inputs (ADR-0063): typed File/Memory/Repository identities composed
 // with temporary Session attachments. Skills are configured under Build / Skills & MCP and
 // outputs belong to the Environment, so neither appears in this input editor.
 
-import { useQuery } from "@tanstack/react-query";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
-import { useNavigate } from "react-router";
+import CreateMemoryStoreModal from "../memory/CreateMemoryStoreModal";
 import { EmptyState, SelectField, TextAreaField, TextField } from "../ui";
 import { useToast } from "../ui/Toast";
-import { api, ws } from "../../lib/api/client";
+import { api, memoryStoresQuery, ws } from "../../lib/api/client";
 import type {
   InputBinding,
   InputResourceKind,
-  MemoryStore,
-  Page,
   ResourceInputDefaultMounts,
   ResourceAccess,
 } from "../../lib/api/types";
-import { useApp } from "../../lib/app-state";
 import {
   createDefaultResourceBinding,
   switchResourceBindingKind,
 } from "../../lib/resource-input-defaults";
+import type { AttachAgentResourceFile } from "./useAgentResourceDraft";
 
 // One editable row = a binding plus a client-only label (a file's filename, shown after
 // upload since the binding stores only the opaque blob id).
@@ -35,33 +35,50 @@ export default function ResourcesTab({
   inputs,
   defaultMounts,
   onChange,
+  onFileUploaded,
 }: {
   inputs: InputBinding[];
   defaultMounts?: ResourceInputDefaultMounts;
   onChange: (inputs: InputBinding[]) => void;
+  onFileUploaded: AttachAgentResourceFile;
 }) {
-  const app = useApp();
-  const navigate = useNavigate();
+  useTranslationUpdates();
   const toast = useToast();
   const fileInput = useRef<HTMLInputElement>(null);
-  const uploadingRow = useRef<number | null>(null);
+  const uploadingBinding = useRef<string | null>(null);
+  const uploadChoices = useRef(new Map<string, symbol>());
 
   const stores = useQuery({
-    queryKey: ["memory-stores"],
-    queryFn: () => api.get<Page<MemoryStore>>(ws("/v1/memory_stores")),
+    ...memoryStoresQuery(),
   });
   const storeList = stores.data?.data ?? [];
   const rows = inputs as Row[];
-  const [fileLabels, setFileLabels] = useState<Record<string, string>>({});
-  const setRow = (i: number, patch: Partial<Row>) =>
+  const qc = useQueryClient();
+  const [creatingMemory, setCreatingMemory] = useState(false);
+  const filesPath = ws("/v1/files");
+  const fileMetadata = useQueries({ queries: rows.filter((row) => row.target.kind === "file" && row.target.id).map((row) => ({
+    queryKey: ["file", filesPath, row.target.id],
+    queryFn: () => api.get<{ id: string; filename: string }>(`${filesPath}/${encodeURIComponent(row.target.id)}`),
+    retry: false, staleTime: 60_000,
+  })) });
+  const repositories = useQuery({
+    queryKey: ["repositories", ws("/v1/awaken/repositories")],
+    queryFn: () => api.getAll<{ id: string; name: string; state: string }>(ws("/v1/awaken/repositories")), retry: false,
+  });
+  const setRow = (i: number, patch: Partial<Row>) => {
+    if (patch.target && rows[i]) uploadChoices.current.delete(rows[i].binding_id);
     onChange(rows.map((r, j) => (j === i ? { ...r, ...patch } : r)).map(({ label: _label, ...binding }) => binding));
-  const removeRow = (i: number) => onChange(rows.filter((_, j) => j !== i));
-  const addRow = (kind: InputResourceKind) => {
+  };
+  const removeRow = (i: number) => {
+    if (rows[i]) uploadChoices.current.delete(rows[i].binding_id);
+    onChange(rows.filter((_, j) => j !== i));
+  };
+  const addRow = (kind: InputResourceKind, target = "") => {
     const candidate = createDefaultResourceBinding(
       defaultMounts,
       kind,
       `input-${crypto.randomUUID()}`,
-      kind === "memory_store" ? (storeList[0]?.id ?? "") : "",
+      target,
     );
     if (candidate) onChange([...rows, candidate]);
   };
@@ -69,22 +86,28 @@ export default function ResourcesTab({
   // A file binding stores a blob id, so uploading is a two-step: pick a file → POST it to
   // the Files API → stamp the returned id (and its filename, for display) onto the row.
   const pickFile = (i: number) => {
-    uploadingRow.current = i;
+    uploadingBinding.current = rows[i]?.binding_id ?? null;
     fileInput.current?.click();
   };
   const onFileChosen = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    const i = uploadingRow.current;
+    const bindingId = uploadingBinding.current;
+    uploadingBinding.current = null;
     e.target.value = "";
-    if (!file || i == null) return;
+    const original = rows.find(row => row.binding_id === bindingId);
+    if (!file || !bindingId || original?.target.kind !== "file") return;
+    const choice = Symbol("file choice");
+    uploadChoices.current.set(bindingId, choice);
     try {
-      const meta = await api.upload<{ id: string; filename?: string }>(ws("/v1/files"), file);
-      const bindingId = rows[i]?.binding_id;
-      if (bindingId) setFileLabels((current) => ({ ...current, [bindingId]: file.name }));
-      setRow(i, { target: { kind: "file", id: meta.id }, mount_path: `/mnt/files/${file.name}` });
-      toast.ok(app.t("File uploaded.", "文件已上传。"));
+      const meta = await api.upload<{ id: string; filename?: string }>(filesPath, file);
+      if (uploadChoices.current.get(bindingId) !== choice) return;
+      const filename = meta.filename || file.name;
+      if (!onFileUploaded(bindingId, original.target.id, { id: meta.id, filename }, defaultMounts)) return;
+      qc.setQueryData(["file", filesPath, meta.id], { ...meta, filename });
+      toast.ok(uiText("File uploaded."));
     } catch (err) {
-      toast.err(err instanceof Error ? err.message : "upload failed");
+      if (!fileInput.current?.isConnected || uploadChoices.current.get(bindingId) !== choice) return;
+      toast.err(err instanceof Error ? err : "upload failed");
     }
   };
 
@@ -92,28 +115,22 @@ export default function ResourcesTab({
     <>
       <input ref={fileInput} type="file" style={{ display: "none" }} onChange={onFileChosen} />
       <div className="ui-field">
-        <label>{app.t("Resources mounted for this agent", "本 agent 挂载的资源")}</label>
+        <label>{uiText("Resources mounted for this agent")}</label>
         <span className="mut">
-          {app.t(
-            "Bind memory stores, immutable files, and managed repositories as Agent defaults. Add Skills under Build / Skills & MCP; outputs are configured by the Environment.",
-            "把记忆库、不可变文件和平台管理的代码仓绑定为 Agent 默认输入。技能在构建 / Skills 与 MCP 中配置；输出由 Environment 配置。",
-          )}
+          {uiText("Bind memory stores, immutable files, and managed repositories as Agent defaults. Add Skills under Build / Skills & MCP; outputs are configured by the Environment.")}
         </span>
       </div>
 
       {!defaultMounts && (
         <InlineNotice tone="warning" icon={<TriangleAlert />}>
-          <span>{app.t(
-            "Resource mount defaults are unavailable. Adding resources and changing kinds are disabled.",
-            "资源挂载默认值不可用；已禁用新增资源和切换类型。",
-          )}</span>
+          <span>{uiText("Resource mount defaults are unavailable. Adding resources and changing kinds are disabled.")}</span>
         </InlineNotice>
       )}
 
       {rows.length === 0 && (
         <EmptyState
-          title={app.t("No resources bound yet.", "尚未绑定资源。")}
-          hint={app.t("Add one below to mount it in every session this agent runs.", "在下方添加,让它在本 agent 的每个会话中挂载。")}
+          title={uiText("No resources bound yet.")}
+          hint={uiText("Add one below to mount it in every session this agent runs.")}
         />
       )}
 
@@ -121,7 +138,7 @@ export default function ResourcesTab({
         <div key={r.binding_id} className="stack" style={{ gap: 6, padding: "10px 0", borderBottom: "1px solid var(--line)" }}>
         <div className="row" style={{ alignItems: "flex-end", gap: 8 }}>
           <SelectField
-            label={app.t("Kind", "类型")}
+            label={uiText("Kind")}
             value={r.target.kind}
             disabled={!defaultMounts}
             onChange={(e) => {
@@ -137,13 +154,14 @@ export default function ResourcesTab({
               }
             }}
           >
-            <option value="memory_store">memory_store</option>
-            <option value="file">file</option>
-            <option value="repository">repository</option>
+            <option value="memory_store">{uiText("Memory store")}</option>
+            <option value="file">{uiText("File")}</option>
+            <option value="repository">{uiText("Repository")}</option>
           </SelectField>
 
           {r.target.kind === "memory_store" && (
-            <SelectField label={app.t("Store", "记忆库")} value={r.target.id} onChange={(e) => setRow(i, { target: { kind: "memory_store", id: e.target.value } })}>
+            <SelectField label={uiText("Store")} value={r.target.id} onChange={(e) => setRow(i, { target: { kind: "memory_store", id: e.target.value } })}>
+              <option value="">{uiText("Choose a memory store")}</option>
               {storeList.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.name || s.id}
@@ -153,34 +171,31 @@ export default function ResourcesTab({
           )}
           {r.target.kind === "file" && (
             <div className="ui-field">
-              <label>{app.t("File", "文件")}</label>
+              <label>{uiText("File")}</label>
               <Button style={{ height: 26 }} onClick={() => pickFile(i)}>
-                {fileLabels[r.binding_id] || r.target.id || app.t("Upload…", "上传…")}
+                {fileMetadata.find((query) => query.data?.id === r.target.id)?.data?.filename || uiText("Upload…")}
               </Button>
             </div>
           )}
           {r.target.kind === "repository" && (
-            <TextField
-              label={app.t("Repository id", "代码仓 ID")}
-              mono
-              placeholder="repo-…"
-              value={r.target.id}
-              onChange={(e) => setRow(i, { target: { kind: "repository", id: e.target.value } })}
-            />
+            <SelectField label={uiText("Code repository")} value={r.target.id} onChange={(e) => setRow(i, { target: { kind: "repository", id: e.target.value } })}>
+              <option value="">{uiText("Choose a code repository")}</option>
+              {repositories.data?.filter((repository) => repository.state === "active").map((repository) => <option key={repository.id} value={repository.id}>{repository.name}</option>)}
+            </SelectField>
           )}
 
-          <TextField label={app.t("Mount path", "挂载路径")} mono placeholder="/mnt/…" value={r.mount_path} onChange={(e) => setRow(i, { mount_path: e.target.value })} />
-          <SelectField label={app.t("Access", "访问")} value={r.access} onChange={(e) => setRow(i, { access: e.target.value as ResourceAccess })}>
-            <option value="read_write">read_write</option>
-            <option value="read_only">read_only</option>
+          <TextField label={uiText("Mount path")} mono placeholder="/mnt/…" value={r.mount_path} onChange={(e) => setRow(i, { mount_path: e.target.value })} />
+          <SelectField label={uiText("Access")} value={r.access} onChange={(e) => setRow(i, { access: e.target.value as ResourceAccess })}>
+            <option value="read_write">{uiText("Read and write")}</option>
+            <option value="read_only">{uiText("Read only")}</option>
           </SelectField>
-          <Button variant="ghost" aria-label={app.t(`Remove resource ${i + 1}`, `移除资源 ${i + 1}`)} style={{ height: 26 }} onClick={() => removeRow(i)}>
+          <Button variant="ghost" aria-label={uiText("Remove resource {value0}", { values: { value0: i + 1 } })} style={{ height: 26 }} onClick={() => removeRow(i)}>
             <X />
           </Button>
         </div>
         <TextAreaField
-          label={app.t("Instructions for this resource (optional)", "该资源的注入提示词（可选）")}
-          hint={app.t("Tell the Agent what this resource contains and how to use it. This text is injected with the mounted resource at session preparation.", "说明该资源包含什么、应如何使用；会话准备时会随挂载资源一起注入。")}
+          label={uiText("Instructions for this resource (optional)")}
+          hint={uiText("Tell the Agent what this resource contains and how to use it. This text is injected with the mounted resource at session preparation.")}
           rows={2}
           value={r.instructions ?? ""}
           onChange={(event) => setRow(i, { instructions: event.target.value || undefined })}
@@ -190,24 +205,23 @@ export default function ResourcesTab({
 
       <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
         <Button
-          disabled={!defaultMounts || stores.isLoading || storeList.length === 0}
-          title={storeList.length === 0 ? app.t("Create a Memory Store first", "请先创建记忆库") : undefined}
+          disabled={!defaultMounts || stores.isLoading}
+          title={(storeList.length === 0 ? uiText("Create a Memory Store first") : undefined)}
           onClick={() => addRow("memory_store")}
-        ><Plus /> {app.t("bind a store", "绑定记忆库")}</Button>
-        <Button disabled={!defaultMounts} onClick={() => addRow("file")}><Plus /> {app.t("attach a file", "附加文件")}</Button>
-        <Button disabled={!defaultMounts} onClick={() => addRow("repository")}><Plus /> {app.t("connect a repo", "连接仓库")}</Button>
+        ><Plus /> {uiText("bind a store")}</Button>
+        <Button disabled={!defaultMounts} onClick={() => addRow("file")}><Plus /> {uiText("attach a file")}</Button>
+        <Button disabled={!defaultMounts} onClick={() => addRow("repository")}><Plus /> {uiText("connect a repo")}</Button>
         {!stores.isLoading && storeList.length === 0 && !stores.error && (
-          <Button variant="ghost" onClick={() => navigate(`/w/${app.workspaceId}/memory`)}>
-            {app.t("Create a Memory Store", "创建记忆库")} <ArrowRight />
+          <Button variant="ghost" onClick={() => setCreatingMemory(true)}>
+            {uiText("Create a Memory Store")} <ArrowRight />
           </Button>
         )}
-        <span className="mut">{app.t("Resource changes are part of this Agent draft and are used by Try immediately.", "资源改动属于当前 Agent 草稿，试运行会立即使用。")}</span>
+        <span className="mut">{uiText("Resource changes are part of this Agent draft and are used by Try immediately.")}</span>
       </div>
+      {creatingMemory && <CreateMemoryStoreModal onClose={() => setCreatingMemory(false)} onCreated={(store) => addRow("memory_store", store.id)} />}
+      {repositories.error instanceof Error && <ApiProblemNotice error={repositories.error} />}
       {stores.error instanceof Error && (
-        <div className="err">
-          {stores.error.message}{" "}
-          <Button variant="ghost" onClick={() => void stores.refetch()}>{app.t("Try again", "重试")}</Button>
-        </div>
+        <ApiProblemNotice error={stores.error} actions={<Button variant="ghost" onClick={() => void stores.refetch()}>{uiText("Try again")}</Button>} />
       )}
     </>
   );

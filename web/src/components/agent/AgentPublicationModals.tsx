@@ -2,10 +2,10 @@
 // @formal reason: The publication dialogs over the existing Agent editor: they gather a publish or
 // @formal reason: rollback intent and show what the config plane answered, without owning versioning or
 // @formal reason: the audit the server writes. Classification only, not formal evidence.
+import { text as uiText, useTranslationUpdates } from "../../i18n";
 import { ArrowRight, Check, Info } from "@awaken/ui/icons";
 import { InlineNotice, Button, Card } from "@awaken/ui";
 import type { AgentConfig, AgentToolsetMemberCap, InputBinding, PluginCap, RuntimeCap } from "../../lib/api/types";
-import { useApp } from "../../lib/app-state";
 import { Modal } from "../ui";
 import type { OutcomeDraft } from "../../lib/session-outcome";
 import ConfigDiff from "./ConfigDiff";
@@ -56,34 +56,29 @@ export default function AgentPublicationModals({
   plugins: PluginCap[];
   toolMembers: AgentToolsetMemberCap[];
 }) {
-  const app = useApp();
+  useTranslationUpdates();
   const { generation: _generation, ...reviewedConfig } = config;
   const { generation: _baselineGeneration, ...reviewedBaseline } = baseline;
   return (
     <>
       {quickRunIntent && (
         <Modal
-          title={app.t("Review the first real run", "审阅首次真实运行")}
+          title={uiText("Review the first real run")}
           width="min(780px, 92vw)"
           onClose={() => !quickRunPending && onCloseQuickRun()}
           footer={
             <>
-              <Button disabled={quickRunPending} onClick={onCloseQuickRun}>{app.t("Cancel", "取消")}</Button>
+              <Button disabled={quickRunPending} onClick={onCloseQuickRun}>{uiText("Cancel")}</Button>
               <Button variant="primary" disabled={quickRunPending} onClick={() => onConfirmQuickRun(quickRunIntent)}>
-                {quickRunPending
-                  ? app.t("Publishing & starting…", "正在发布并启动…")
-                  : app.t("Publish & run", "发布并运行")} <ArrowRight />
+                {(quickRunPending ? uiText("Publishing & starting…") : uiText("Publish & run"))} <ArrowRight />
               </Button>
             </>
           }
         >
           <InlineNotice tone="info" icon={<Info />}>
-            <span>{app.t(
-              "Awaken will check your draft, publish this reviewed version, create a Session, and send the first task. Later edits will not change this Session.",
-              "Awaken 将检查草稿、发布当前审阅版本、创建 Session 并发送首次任务。后续编辑不会改变本次 Session。",
-            )}</span>
+            <span>{uiText("Awaken will check your draft, publish this reviewed version, create a Session, and send the first task. Later edits will not change this Session.")}</span>
           </InlineNotice>
-          {quickRunIntent.vaultIds?.length ? <p>{app.t("First-run Vaults", "首次运行 Vault")}: {quickRunIntent.vaultIds.join(", ")}</p> : null}
+          {(quickRunIntent.vaultIds?.length ? <p>{uiText("First-run Vaults")}: {quickRunIntent.vaultIds.join(", ")}</p> : null)}
           <PublicationSnapshotSummary
             sourceRevision={config.generation}
             resourceRevision={resourceRevision}
@@ -94,18 +89,15 @@ export default function AgentPublicationModals({
             toolMembers={toolMembers}
           />
           <Card style={{ marginTop: 12 }}>
-            <div><strong>{app.t("Environment", "Environment")}</strong> · <code>{quickRunIntent.environmentId}</code></div>
-            <div style={{ marginTop: 8 }}><strong>{app.t("First task", "首次任务")}</strong></div>
+            <div><strong>{uiText("Environment")}</strong> · <code>{quickRunIntent.environmentId}</code></div>
+            <div style={{ marginTop: 8 }}><strong>{uiText("First task")}</strong></div>
             <p style={{ whiteSpace: "pre-wrap" }}>{quickRunIntent.task}</p>
             {quickRunIntent.outcome && (
               <>
                 <div style={{ marginTop: 8 }}>
-                  <strong>{app.t("Outcome", "结果标准")}</strong>{" "}
+                  <strong>{uiText("Outcome")}</strong>{" "}
                   <span className="mut">
-                    {app.t(
-                      `at most ${quickRunIntent.outcome.maxIterations} revisions`,
-                      `最多 ${quickRunIntent.outcome.maxIterations} 轮修订`,
-                    )}
+                    {uiText("at most {value0} revisions", { values: { value0: quickRunIntent.outcome.maxIterations } })}
                   </span>
                 </div>
                 <p style={{ whiteSpace: "pre-wrap" }}>{quickRunIntent.outcome.description}</p>
@@ -114,7 +106,7 @@ export default function AgentPublicationModals({
             )}
           </Card>
           <div style={{ marginTop: 14 }}>
-            <strong>{app.t("Agent configuration changes", "Agent 配置差异")}</strong>
+            <strong>{uiText("Agent configuration changes")}</strong>
             <div style={{ marginTop: 8 }}><ConfigDiff before={reviewedBaseline} after={reviewedConfig} /></div>
           </div>
           {quickRunError && <div className="err">{quickRunError.message}</div>}
@@ -123,23 +115,20 @@ export default function AgentPublicationModals({
 
       {showPublish && (
         <Modal
-          title={app.t("Publish changes?", "发布改动？")}
+          title={uiText("Publish changes?")}
           width="min(760px, 92vw)"
           onClose={onClosePublish}
           footer={
             <>
-              <Button onClick={onClosePublish}>{app.t("Cancel", "取消")}</Button>
+              <Button onClick={onClosePublish}>{uiText("Cancel")}</Button>
               <Button variant="primary" disabled={publishPending} onClick={onConfirmPublish}>
-                {app.t("Publish", "发布")} <ArrowRight />
+                {uiText("Publish")} <ArrowRight />
               </Button>
             </>
           }
         >
           <InlineNotice tone="success" icon={<Check />}>
-            <span>{app.t(
-              "The draft passed all checks. Review the changes below before making this version available for new Sessions.",
-              "草稿已通过全部检查。请在下方审阅改动，再将此版本用于新的 Session。",
-            )}</span>
+            <span>{uiText("The draft passed all checks. Review the changes below before making this version available for new Sessions.")}</span>
           </InlineNotice>
           <PublicationSnapshotSummary
             sourceRevision={config.generation}
@@ -151,7 +140,7 @@ export default function AgentPublicationModals({
             toolMembers={toolMembers}
           />
           <div style={{ marginTop: 16 }}>
-            <strong>{app.t("Agent configuration changes", "Agent 配置差异")}</strong>
+            <strong>{uiText("Agent configuration changes")}</strong>
             <div style={{ marginTop: 10 }}><ConfigDiff before={reviewedBaseline} after={reviewedConfig} /></div>
           </div>
         </Modal>

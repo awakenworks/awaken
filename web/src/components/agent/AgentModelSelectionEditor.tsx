@@ -1,13 +1,20 @@
 // @formal surface requirement=model.routing.exact_binding
 // @formal reason: The model selector authors route intent but cannot prove provider binding or
 // @formal reason: availability.
+import { text as uiText, useTranslationUpdates, RichText as UiText } from "../../i18n";
 import { ExternalLink, LoaderCircle, TriangleAlert } from "@awaken/ui/icons";
 import { InlineNotice, Button as SharedButton } from "@awaken/ui";
-import type { AgentConfig, ModelSelection, RuntimeCap } from "../../lib/api/types";
+import type { AgentConfig, ExecutableModelOption, ModelSelection, RuntimeCap } from "../../lib/api/types";
 import {
   acpModelChoices,
   defaultSelectionForRuntime,
   executionRuntimeId,
+  executableModelSelection,
+  modelSourceLabel,
+  modelOptionLabel,
+  modelMatchesExecutable,
+  isAcpModelSelection,
+  selectedModelId,
 } from "../../lib/agent-model-selection";
 import { useApp } from "../../lib/app-state";
 import { protocolHelpPath } from "../../lib/navigation/paths";
@@ -21,6 +28,8 @@ interface Props {
   model: AgentConfig["model"];
   readyModels: string[];
   allModels: string[];
+  modelOptions?: ExecutableModelOption[];
+  modelStatus?: "loading" | "error" | "ready";
   runtimes: RuntimeCap[];
   onChange: (model: AgentConfig["model"]) => void;
   onManage: () => void;
@@ -28,14 +37,9 @@ interface Props {
   runtimeUpdatedAt?: number;
 }
 
-function providerModelId(model: AgentConfig["model"]): string {
-  if (typeof model === "string") return model;
-  return "id" in model ? model.id : "";
-}
-
 function selectionValue(model: AgentConfig["model"]): string {
   if (typeof model === "string") return JSON.stringify({ id: model });
-  if ("id" in model) return JSON.stringify({ id: model.id });
+  if ("id" in model) return JSON.stringify(model);
   return JSON.stringify(model);
 }
 
@@ -51,27 +55,32 @@ export default function AgentModelSelectionEditor({
   model,
   readyModels,
   allModels,
+  modelOptions = [],
+  modelStatus = "ready",
   runtimes,
   onChange,
   onManage,
   onRefreshRuntimes,
   runtimeUpdatedAt,
 }: Props) {
+  useTranslationUpdates();
   const app = useApp();
   const runtimeSelectId = useId();
   const modelSelectId = useId();
   const workingDirectoryId = useId();
   const workingDirectoryHelpId = useId();
   const workingDirectoryErrorId = useId();
-  const current = providerModelId(model);
-  const providerModels =
-    current && !readyModels.includes(current) ? [current, ...readyModels] : readyModels;
+  const current = selectedModelId(model);
   const runtimeId = executionRuntimeId(model);
+  const providerChoices = modelOptions.filter((option) => option.readiness === "ready"
+    && option.backend_ref === (runtimeId === "awaken" ? "genai" : runtimeId));
+  const matched = providerChoices.filter((option) => modelMatchesExecutable(model, option));
+  const sourceValue = (option: ExecutableModelOption) => selectionValue(matched.length === 1 && matched[0] === option ? model : executableModelSelection(option));
   const selectedRuntime = runtimes.find((candidate) => candidate.id === runtimeId);
   const choices = acpModelChoices(selectedRuntime ? [selectedRuntime] : []);
   const selected =
-    typeof model === "object" && "mode" in model
-      && (model.mode === "backend_default" || model.mode === "backend_exact")
+    isAcpModelSelection(model) && typeof model === "object" && "mode" in model
+      && (model.mode === "backend_default" || model.mode === "backend_exact" || model.mode === "target")
       ? model
       : null;
   const runtime = selected
@@ -92,24 +101,50 @@ export default function AgentModelSelectionEditor({
   };
 
   return (
-    <div className="runtime-selection-editor">
+    <div className="runtime-selection-editor" data-config-path="model">
       <div className="ui-field runtime-selection-field">
       <div className="row" style={{ justifyContent: "space-between" }}>
-        <label htmlFor={runtimeSelectId}>{app.t("Execution runtime", "执行 Runtime")}</label>
-        {runtimeId === "awaken" ? (
-          <button type="button" className="manage-link" onClick={onManage}>
-            {app.t("Manage models", "管理模型")} <ExternalLink />
-          </button>
-        ) : (
+        <label htmlFor={modelSelectId}>{uiText("Model")}</label>
+        <button type="button" className="manage-link" onClick={onManage}>{uiText("Manage models")} <ExternalLink /></button>
+      </div>
+      <select data-config-path="model" id={modelSelectId} className="ui-input mono" aria-label={uiText("Model")} disabled={modelStatus !== "ready"}
+        value={selected ? selected.mode === "target" ? selectionValue(model) : harnessModelValue(model) : selectionValue(model)}
+        onChange={(event) => {
+          const next = JSON.parse(event.target.value) as AgentConfig["model"];
+          onChange(selected?.configuration && typeof next === "object" && "configuration" in selected && "mode" in next
+            && ["target", "backend_default", "backend_exact"].includes(next.mode)
+            ? { ...next, configuration: selected.configuration } as AgentConfig["model"] : next);
+        }}>
+        {!matched.length && current && <option value={selectionValue(model)}>{current} · {uiText("Current selection")}</option>}
+        {runtimeId === "awaken" && <option value={selectionValue({ mode: "auto" })}>{uiText("Automatically choose a ready model")}</option>}
+        {providerChoices.map((option) => <option key={sourceValue(option)} value={sourceValue(option)}>
+          {modelOptionLabel(option, providerChoices)}
+        </option>)}
+        {choices.map((choice) => <option key={choice.key} value={harnessModelValue(choice.selection)}>{choice.label}</option>)}
+      </select>
+      {matched.length === 1 && <span className="mut" role="status">{modelSourceLabel(matched[0])}</span>}
+      {modelStatus === "loading" && <InlineNotice tone="neutral" icon={<LoaderCircle />}>{uiText("Loading…")}</InlineNotice>}
+      {modelStatus === "error" && <InlineNotice tone="warning">{uiText("Model availability could not be loaded. Open Models to retry without changing this draft.")}</InlineNotice>}
+      {modelStatus === "ready" && !providerChoices.length && !choices.length && <InlineNotice tone="neutral" icon={<LoaderCircle />}>
+        <span>{uiText("No model is ready to use. Open Models to review access and availability.")}</span>
+      </InlineNotice>}
+      </div>
+      <details open={runtimeId !== "awaken" || undefined}>
+      <summary>{uiText("Execution settings")}</summary>
+      <div className="ui-field runtime-selection-field">
+      <div className="row" style={{ justifyContent: "space-between" }}>
+        <label htmlFor={runtimeSelectId}>{uiText("Execution runtime")}</label>
+        {runtimeId !== "awaken" && (
           <Link className="manage-link" to={protocolHelpPath(app.workspaceId, "acp")}>
-            {app.t("ACP setup", "ACP 设置")} <ExternalLink />
+            {uiText("ACP setup")} <ExternalLink />
           </Link>
         )}
       </div>
       <select
+        data-config-path="model.backend_ref"
         id={runtimeSelectId}
         className="ui-input"
-        aria-label={app.t("Execution runtime", "执行 Runtime")}
+        aria-label={uiText("Execution runtime")}
         value={runtimeId}
         onChange={(event) => {
           rememberedSelections.current.set(runtimeId, model);
@@ -128,99 +163,41 @@ export default function AgentModelSelectionEditor({
           if (selection) onChange(selection);
         }}
       >
-        <option value="awaken">{app.t("Native Awaken", "Native Awaken")}</option>
+        <option value="awaken">{uiText("Native Awaken")}</option>
         {runtimes.filter((candidate) => candidate.kind === "acp").map((candidate) => {
           const status = runtimeStatus(candidate);
           const suffix = status === "ready"
-            ? app.t("ready", "就绪")
+            ? uiText("ready")
             : status === "login_required"
-              ? app.t("login required", "需要登录")
-              : app.t("not detected", "未检测到");
+              ? uiText("login required")
+              : uiText("not detected");
           return (
-            <option key={candidate.id} value={candidate.id} disabled={status !== "ready"}>
-              {candidate.label} · ACP · {suffix}
-            </option>
+            <option key={candidate.id} value={candidate.id} disabled={status !== "ready"}><UiText message="{value0} · ACP · {value1}" values={{ value0: candidate.label, value1: suffix }} /></option>
           );
         })}
       </select>
       <span className="mut" style={{ fontSize: 12 }}>
-        {runtimeId === "awaken"
-          ? app.t(
-              "Awaken runs the model loop directly. Environment and governance stay the same when you switch Harnesses.",
-              "Awaken 直接运行模型循环；切换 Harness 时，Environment 与治理能力保持不变。",
-            )
-          : app.t(
-              "The selected ACP Harness runs the model loop inside the same Awaken Session and Environment.",
-              "所选 ACP Harness 在同一个 Awaken Session 与 Environment 中运行模型循环。",
-            )}
+        {(runtimeId === "awaken" ? uiText("Awaken runs the model loop directly. Environment and governance stay the same when you switch Harnesses.") : uiText("The selected ACP Harness runs the model loop inside the same Awaken Session and Environment."))}
       </span>
       </div>
 
-      <div className="ui-field runtime-selection-field">
-      <label htmlFor={modelSelectId}>
-        {runtimeId === "awaken" ? app.t("Model", "模型") : app.t("Harness model", "Harness 模型")}
-      </label>
-      {runtimeId === "awaken" && (providerModels.length > 0) ? (
-        <select
-          id={modelSelectId}
-          className="ui-input mono"
-          aria-label={app.t("Model", "模型")}
-          value={selectionValue(model)}
-          onChange={(event) => onChange(JSON.parse(event.target.value) as AgentConfig["model"])}
-        >
-          <option value="">{app.t("— select a model —", "— 选择模型 —")}</option>
-          <option value={selectionValue({ mode: "auto" })}>
-            {app.t("Automatically choose a ready model", "自动选择可用模型")}
-          </option>
-          {providerModels.map((id) => (
-            <option key={`provider:${id}`} value={selectionValue({ id })}>
-              {id}{!readyModels.includes(id) ? app.t("  ⚠ no credential", "  ⚠ 无凭证") : ""}
-            </option>
-          ))}
-        </select>
-      ) : runtimeId !== "awaken" && choices.length > 0 ? (
-        <select
-          id={modelSelectId}
-          className="ui-input mono"
-          aria-label={app.t("Harness model", "Harness 模型")}
-          value={harnessModelValue(model)}
-          onChange={(event) => {
-            const next = JSON.parse(event.target.value) as Extract<ModelSelection, { mode: "backend_default" | "backend_exact" }>;
-            onChange(selected?.configuration ? { ...next, configuration: selected.configuration } : next);
-          }}
-        >
-          {choices.map((choice) => (
-            <option key={choice.key} value={harnessModelValue(choice.selection)}>{choice.label}</option>
-          ))}
-        </select>
-      ) : (
-        <InlineNotice tone="neutral" icon={<LoaderCircle />}>
-          <span>{app.t(
-            runtimeId === "awaken"
-              ? "No runnable model is available. Open Models, connect a provider, and verify a real response before continuing."
-              : "This ACP Harness is not ready. Install it, sign in, and refresh its capability probe.",
-            runtimeId === "awaken"
-              ? "没有可运行模型。请打开“模型”，连接供应商并验证一次真实响应后继续。"
-              : "该 ACP Harness 尚未就绪。请完成安装和登录，再刷新能力探测。",
-          )}</span>
-        </InlineNotice>
-      )}
-      </div>
+</details>
       {selected && runtime?.local?.negotiated && (
         <div className="row" style={{ marginTop: 10, alignItems: "flex-start" }}>
           {runtime.local.negotiated.modes.length > 0 && (
             <div className="ui-field" style={{ flex: 1 }}>
-              <label>{app.t("ACP mode", "ACP 模式")}</label>
+              <label>{uiText("ACP mode")}</label>
               <select
+                data-config-path="model.configuration.mode"
                 className="ui-input mono"
-                aria-label={app.t("ACP mode", "ACP 模式")}
+                aria-label={uiText("ACP mode")}
                 value={selected.configuration?.mode ?? ""}
                 onChange={(event) => setConfiguration({
                   ...(selected.configuration ?? {}),
                   mode: event.target.value || null,
                 })}
               >
-                <option value="">{app.t("CLI default", "CLI 默认")}</option>
+                <option value="">{uiText("CLI default")}</option>
                 {runtime.local.negotiated.modes.map((mode) => (
                   <option key={mode.native_id} value={mode.native_id}>{mode.name}</option>
                 ))}
@@ -233,6 +210,7 @@ export default function AgentModelSelectionEditor({
               <div className="ui-field" style={{ flex: 1 }} key={option.native_id}>
                 <label>{option.name}</label>
                 <select
+                  data-config-path={`model.configuration.options.${option.native_id}`}
                   className="ui-input mono"
                   aria-label={option.name}
                   value={selected.configuration?.options?.[option.native_id] ?? ""}
@@ -243,7 +221,7 @@ export default function AgentModelSelectionEditor({
                     setConfiguration({ ...(selected.configuration ?? {}), options });
                   }}
                 >
-                  <option value="">{app.t("CLI default", "CLI 默认")}</option>
+                  <option value="">{uiText("CLI default")}</option>
                   {option.choices.map((choice) => (
                     <option key={choice.native_value} value={choice.native_value}>
                       {choice.name}
@@ -257,15 +235,16 @@ export default function AgentModelSelectionEditor({
       {selected && (
         <div className="ui-field acp-working-directory" style={{ marginTop: 10 }}>
           <div className="field-label-row">
-            <label htmlFor={workingDirectoryId}>{app.t("ACP working directory", "ACP 工作目录")}</label>
-            <span className="field-optional">{app.t("Optional", "可选")}</span>
+            <label htmlFor={workingDirectoryId}>{uiText("ACP working directory")}</label>
+            <span className="field-optional">{uiText("Optional")}</span>
           </div>
           <div className="input-with-action">
             <input
+              data-config-path="model.configuration.working_directory"
               id={workingDirectoryId}
               className="ui-input mono"
-              aria-label={app.t("ACP working directory", "ACP 工作目录")}
-              placeholder="repo/subdirectory"
+              aria-label={uiText("ACP working directory")}
+              placeholder={uiText("repo/subdirectory")}
               value={workingDirectory}
               aria-invalid={workingDirectoryIssue !== null}
               aria-describedby={workingDirectoryIssue ? `${workingDirectoryHelpId} ${workingDirectoryErrorId}` : workingDirectoryHelpId}
@@ -282,37 +261,22 @@ export default function AgentModelSelectionEditor({
                 type="button"
                 className="ui-button compact" data-variant="ghost"
                 onClick={() => setConfiguration({ ...(selected.configuration ?? {}), working_directory: null })} variant="ghost"
-              >{app.t("Use workspace root", "使用工作区根目录")}</SharedButton>
+              >{uiText("Use workspace root")}</SharedButton>
             )}
           </div>
           <span id={workingDirectoryHelpId} className="mut" style={{ fontSize: 12 }}>
-            {workingDirectory
-              ? app.t(`Resolved inside Session workspace: /${workingDirectory}`, `Session 工作区内的解析位置：/${workingDirectory}`)
-              : app.t("The Harness starts at the Session workspace root.", "Harness 将从 Session 工作区根目录启动。")}
+            {(workingDirectory ? uiText("Resolved inside Session workspace: /{value0}", { values: { value0: workingDirectory } }) : uiText("The Harness starts at the Session workspace root."))}
           </span>
           {workingDirectoryIssue && (
             <InlineNotice id={workingDirectoryErrorId} tone="warning" icon={<TriangleAlert />} role="alert">
-              <span>{workingDirectoryIssue === "too_long"
-                ? app.t("Keep the working directory at 512 characters or fewer.", "工作目录不能超过 512 个字符。")
-                : workingDirectoryIssue === "absolute"
-                  ? app.t("Use a path relative to the Session workspace, such as repo/src.", "请使用相对于 Session 工作区的路径，例如 repo/src。")
-                  : workingDirectoryIssue === "traversal"
-                    ? app.t("Remove . or .. segments. The working directory cannot leave its Session workspace.", "请移除 . 或 .. 路径段；工作目录不能离开 Session 工作区。")
-                    : workingDirectoryIssue === "backslash"
-                      ? app.t("Use forward slashes, for example repo/src.", "请使用正斜杠，例如 repo/src。")
-                      : workingDirectoryIssue === "empty_segment"
-                        ? app.t("Remove repeated or trailing slashes.", "请移除重复或末尾的斜杠。")
-                        : app.t("Colons are not allowed in a portable Session working directory.", "可移植的 Session 工作目录中不允许使用冒号。")}</span>
+              <span>{(workingDirectoryIssue === "too_long" ? uiText("Keep the working directory at 512 characters or fewer.") : (workingDirectoryIssue === "absolute" ? uiText("Use a path relative to the Session workspace, such as repo/src.") : (workingDirectoryIssue === "traversal" ? uiText("Remove . or .. segments. The working directory cannot leave its Session workspace.") : (workingDirectoryIssue === "backslash" ? uiText("Use forward slashes, for example repo/src.") : (workingDirectoryIssue === "empty_segment" ? uiText("Remove repeated or trailing slashes.") : uiText("Colons are not allowed in a portable Session working directory."))))))}</span>
             </InlineNotice>
           )}
         </div>
       )}
       {allModels.length > readyModels.length && (
         <span className="mut" style={{ fontSize: 12 }}>
-          {app.t(
-            `${allModels.length - readyModels.length} model(s) hidden — no credential for their provider.`,
-            `${allModels.length - readyModels.length} 个模型因缺凭证已隐藏。`,
-          )}
+          {uiText("{value0} model(s) unavailable — open Models for details.", { values: { value0: allModels.length - readyModels.length } })}
         </span>
       )}
       <RuntimeCapabilitySummary
