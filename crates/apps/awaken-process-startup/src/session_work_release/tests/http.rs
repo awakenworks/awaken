@@ -478,8 +478,119 @@ async fn live_postgres_http_cap_one_checkpoint_and_recovery_keep_exact_fences() 
     // erasing the previously committed checkpoint. No second product pool.
     use awaken_agent_contract::stream::checkpoint::StreamCheckpoint;
     use awaken_dispatch_contract::ClaimedCheckpointTransport as _;
+    use awaken_dispatch_contract::SettleOutcome;
     let fixture = Fixture::new(1, true, true).await;
     let http = HttpFixture::new(&fixture).await;
+    // R3 ordinary partition migrated from Coordinator's Independent HTTP fixture.
+    // C1 actual typed PG ports + the same cap1 allocation; C2 an authenticated
+    // ordinary Run needs no Session Work. The five original verbs retain their
+    // exact payload/absence effects and independent five-second bounds below.
+    {
+        use awaken_dispatch::DispatchClaims as _;
+        let ordinary_tag = format!("{}-ordinary-checkpoint", fixture.tag);
+        let ordinary_request = RunDispatch::new(awaken_dispatch_testkit::worker_http::activation(
+            &ordinary_tag,
+        ))
+        .with_placement(awaken_dispatch::PlacementRequirements::remote_preferred())
+        .with_worker_codec_requirements();
+        assert!(
+            !ordinary_request.requires_session_work_authority(),
+            "R3 ordinary scope"
+        );
+        let ordinary_run = ordinary_request.run_id().clone();
+        let ordinary_thread = ordinary_request.thread_id().clone();
+        fixture.dispatch.enqueue(ordinary_request).await.unwrap();
+        let ordinary_client = awaken_coordinator_client::HttpDispatchQueue::new(
+            http.upstream.base_url(),
+            http.identity.clone(),
+        )
+        .with_worker_manifest(
+            awaken_dispatch_testkit::worker_http::current_dispatch_codec_manifest(),
+        );
+        let ordinary_claimed = fixture
+            .dispatch
+            .claim_run(
+                &ordinary_run,
+                &http.identity.lease_owner(),
+                60_000,
+                &Default::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ordinary_claimed.request.run_id(),
+            &ordinary_run,
+            "R3 exact claim"
+        );
+        assert!(
+            !ordinary_claimed.request.requires_session_work_authority(),
+            "R3 no Work receipt"
+        );
+        assert!(
+            ordinary_claimed.session_work_authority.is_none(),
+            "R3 no Work grant"
+        );
+        let ordinary_claim = RunClaim::from(&ordinary_claimed.lease);
+        let checkpoint = awaken_agent_contract::stream::checkpoint::StreamCheckpoint {
+            run_id: ordinary_claim.run_id.0.clone(),
+            thread_id: ordinary_thread.0.clone(),
+            model: "checkpoint-fixture".into(),
+            partial_text: "retained".into(),
+            partial_tools: Vec::new(),
+            retry_count: 0,
+        };
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                ordinary_client.load_stream_checkpoint(&ordinary_claim)
+            )
+            .await
+            .expect("R3 same-source checkpoint get progress")
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                ordinary_client.put_stream_checkpoint(&ordinary_claim, checkpoint.clone())
+            )
+            .await
+            .expect("R3 same-source checkpoint put progress")
+            .unwrap(),
+            SettleOutcome::Applied
+        );
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                ordinary_client.load_stream_checkpoint(&ordinary_claim)
+            )
+            .await
+            .expect("R3 committed checkpoint read progress")
+            .unwrap(),
+            Some(checkpoint)
+        );
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                ordinary_client.delete_stream_checkpoint(&ordinary_claim)
+            )
+            .await
+            .expect("R3 same-source checkpoint delete progress")
+            .unwrap(),
+            SettleOutcome::Applied
+        );
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                ordinary_client.load_stream_checkpoint(&ordinary_claim)
+            )
+            .await
+            .expect("R3 checkpoint absence progress")
+            .unwrap(),
+            None
+        );
+    }
     let entry = fixture.entry_for(&http.identity.lease_owner()).await;
     let receipt = http.receipt(&fixture, &entry).await;
     let checkpoint = StreamCheckpoint {
@@ -711,4 +822,217 @@ async fn live_postgres_http_legacy_checkpoint_null_rechecks_exact_claim() {
     );
     drop((old, new));
     fixture.cleanup().await;
+}
+
+/// Pin one Session's Work row for the terminal-control rows below.
+async fn set_session_work_row(
+    fixture: &Fixture,
+    id: &SessionId,
+    state: &str,
+    owner: Option<&str>,
+    expires_ms: Option<i64>,
+) {
+    sqlx::query(
+        "UPDATE work_queue_item SET state = $2, lease_owner = $3, lease_expires_ms = $4 \
+         WHERE data_type = 'session' AND data_id = $1",
+    )
+    .bind(id.as_str())
+    .bind(state)
+    .bind(owner)
+    .bind(expires_ms)
+    .execute(&fixture.work)
+    .await
+    .unwrap();
+}
+
+/// Claim the row again after its durable cancellation: terminal control.
+async fn reclaim_cancelled(fixture: &Fixture, entry: &Entry, owner: &str) -> RunClaim {
+    fixture
+        .dispatch
+        .cancel(&entry.claim.run_id)
+        .await
+        .unwrap()
+        .expect("cancellable row");
+    let claimed = fixture
+        .dispatch
+        .claim_run(&entry.claim.run_id, owner, 60_000, &Default::default())
+        .await
+        .unwrap()
+        .expect("the cancelled row is claimable");
+    assert!(claimed.cancellation_requested, "terminal control claim");
+    RunClaim::from(&claimed.lease)
+}
+
+/// A NotRequired receipt naming `id`, re-addressed from a genuine one minted
+/// for another terminal Session: rows whose preconditions forbid minting.
+fn not_required_for(
+    genuine: &SessionWorkAuthorityReceipt,
+    id: &SessionId,
+) -> SessionWorkAuthorityReceipt {
+    let mut wire = serde_json::to_value(genuine).unwrap();
+    wire["session_id"] = serde_json::json!(id.as_str());
+    serde_json::from_value(wire).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "live PostgreSQL terminal-control Work waiver qualification"]
+async fn live_postgres_terminal_control_recovery_waives_only_the_retired_work_of_a_terminal_root() {
+    // The PostgreSQL claimed-persistence copy of the terminal-control waiver,
+    // through actual HTTP recovery and resume, for borrowed and independent
+    // Work connections. C0 the same revision is stored as full JSON or compact
+    // components, and the exact Session terminal classification is identical.
+    // A NotRequired receipt is accepted only for a recovery read of a cancelled
+    // row of a terminal root whose Work row is retired, in either format.
+    // | Rule | root     | row       | Work row          | operation | Effect   |
+    // | P1   | terminal | cancelled | stopped           | recovery  | accepted, Work untouched |
+    // | R1   | terminal | cancelled | stopped           | resume    | refused  |
+    // | R2   | terminal | claimed   | stopped           | recovery  | refused  |
+    // | R3   | live     | cancelled | stopped           | recovery  | refused, Work untouched |
+    // | R4   | terminal | cancelled | active, this owner (renewable) | recovery | refused |
+    // | R5   | terminal | cancelled | stopping, live previous holder | recovery | refused |
+    use awaken_dispatch_contract::ClaimedCheckpointTransport as _;
+    for (work_shared, compact) in [(true, false), (false, false), (true, true), (false, true)] {
+        let fixture = Fixture::new(2, true, work_shared).await;
+        if compact {
+            sqlx::query("SELECT managed_session_enable_compact_storage()")
+                .execute(&fixture.roots)
+                .await
+                .expect("compact storage fixture");
+        }
+        let http = HttpFixture::new(&fixture).await;
+        let owner = http.identity.lease_owner();
+        let refused = |rule: &str, result: Result<_, awaken_dispatch::DispatchError>| {
+            assert!(
+                result.is_err(),
+                "{rule} (work_shared={work_shared}, compact={compact}) must be refused"
+            );
+        };
+
+        // P1
+        let entry = fixture.entry_without_attempt_for(&owner).await;
+        fixture
+            .managed
+            .archive_session(entry.id.as_str())
+            .await
+            .expect("P1 terminal root");
+        set_session_work_row(&fixture, &entry.id, "stopped", None, None).await;
+        let claim = reclaim_cancelled(&fixture, &entry, &owner).await;
+        let receipt = acquire_session_work_receipt(
+            fixture.assignments.as_ref(),
+            &entry.id,
+            &owner,
+            SessionWorkAcquisition::ClaimedTerminalControl,
+        )
+        .await
+        .unwrap()
+        .expect("P1 terminal control mints a receipt");
+        assert!(
+            receipt.matches_observation(&SessionWorkOwnership::NotRequired),
+            "P1 NotRequired Work"
+        );
+        let before = fixture.work_row(&entry.id).await;
+        tokio::time::timeout(
+            PROGRESS,
+            http.queue.load_recovery_snapshot(&claim, Some(&receipt)),
+        )
+        .await
+        .expect("P1 progress")
+        .expect("P1 recovery accepts terminal control");
+        assert_eq!(
+            fixture.work_row(&entry.id).await,
+            before,
+            "P1 the waiver reads the Work row and changes nothing"
+        );
+
+        // R1
+        let resumed = tokio::time::timeout(
+            PROGRESS,
+            http.client.resume_session(
+                &http.identity,
+                &claim,
+                entry.id.as_str(),
+                Some(&receipt),
+                None,
+            ),
+        )
+        .await
+        .expect("R1 progress");
+        assert!(
+            !matches!(resumed, Ok(Some(_))),
+            "R1 terminal control never realizes the Session: {resumed:?}"
+        );
+
+        // R4, R5, then the retired row is accepted again.
+        set_session_work_row(
+            &fixture,
+            &entry.id,
+            "active",
+            Some(&owner),
+            Some(i64::MAX / 2),
+        )
+        .await;
+        refused(
+            "R4",
+            http.queue
+                .load_recovery_snapshot(&claim, Some(&receipt))
+                .await,
+        );
+        set_session_work_row(
+            &fixture,
+            &entry.id,
+            "stopping",
+            Some("previous-worker"),
+            Some(i64::MAX / 2),
+        )
+        .await;
+        refused(
+            "R5",
+            http.queue
+                .load_recovery_snapshot(&claim, Some(&receipt))
+                .await,
+        );
+        set_session_work_row(&fixture, &entry.id, "stopped", None, None).await;
+        http.queue
+            .load_recovery_snapshot(&claim, Some(&receipt))
+            .await
+            .expect("P1 again once the row is retired");
+
+        // R2
+        let ordinary = fixture.entry_without_attempt_for(&owner).await;
+        fixture
+            .managed
+            .archive_session(ordinary.id.as_str())
+            .await
+            .expect("R2 terminal root");
+        set_session_work_row(&fixture, &ordinary.id, "stopped", None, None).await;
+        refused(
+            "R2",
+            http.queue
+                .load_recovery_snapshot(
+                    &ordinary.claim,
+                    Some(&not_required_for(&receipt, &ordinary.id)),
+                )
+                .await,
+        );
+
+        // R3
+        let live = fixture.entry_without_attempt_for(&owner).await;
+        set_session_work_row(&fixture, &live.id, "stopped", None, None).await;
+        let live_claim = reclaim_cancelled(&fixture, &live, &owner).await;
+        let before = fixture.work_row(&live.id).await;
+        refused(
+            "R3",
+            http.queue
+                .load_recovery_snapshot(&live_claim, Some(&not_required_for(&receipt, &live.id)))
+                .await,
+        );
+        assert_eq!(
+            fixture.work_row(&live.id).await,
+            before,
+            "R3 a refused NotRequired receipt never touches Work"
+        );
+
+        drop(http);
+        fixture.cleanup().await;
+    }
 }

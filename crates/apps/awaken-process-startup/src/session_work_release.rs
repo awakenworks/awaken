@@ -38,7 +38,10 @@ pub fn conditional_session_work_release(
 ) -> Arc<dyn ConditionalSessionWorkRelease> {
     match persistence {
         SessionWorkReleasePersistence::Independent => Arc::new(
-            awaken_dispatch::ClaimGuardedSessionWorkRelease::new(dispatch, work),
+            awaken_dispatch::ClaimGuardedSessionWorkRelease::new(dispatch, work)
+                .with_committed_remote_operation(
+                    awaken_run_executor_a2a::has_accepted_remote_operation,
+                ),
         ),
         SessionWorkReleasePersistence::Postgres {
             pool,
@@ -83,11 +86,19 @@ impl PostgresSessionWorkRelease {
 
 #[async_trait::async_trait]
 impl ConditionalSessionWorkRelease for PostgresSessionWorkRelease {
+    fn has_accepted_remote_operation(
+        &self,
+        activation: &awaken_runtime_contract::RunActivation,
+        snapshot: &awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot,
+    ) -> bool {
+        awaken_run_executor_a2a::has_accepted_remote_operation(activation, snapshot)
+    }
+
     async fn release(
         &self,
         claim: &RunClaim,
         observed: &PhysicalAttempt,
-        model_only: bool,
+        outside_environment_only: bool,
     ) -> Result<bool, DispatchError> {
         let mut tx = self
             .pool
@@ -101,7 +112,10 @@ impl ConditionalSessionWorkRelease for PostgresSessionWorkRelease {
                 return Ok(false);
             };
             if !awaken_dispatch::session_work_release_is_authorized(
-                &current, claim, observed, model_only,
+                &current,
+                claim,
+                observed,
+                outside_environment_only,
             ) {
                 return Ok(false);
             }

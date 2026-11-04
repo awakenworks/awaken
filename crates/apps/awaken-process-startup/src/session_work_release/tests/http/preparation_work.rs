@@ -68,13 +68,17 @@ struct SecondWorkAcquire {
     proceed: Semaphore,
 }
 
-#[async_trait::async_trait]
-impl SessionWorkerLeaseAuthority for SecondWorkAcquire {
-    async fn acquire_session_work(
+impl SecondWorkAcquire {
+    /// The same cut for either acquisition entry: the original ordinary port
+    /// or the claimed per-call persistence port the canonical owner selects.
+    async fn observe_second_acquire(
         &self,
         session: &SessionId,
         owner: &str,
         cause: SessionWorkAcquisition,
+        acquire: impl std::future::Future<
+            Output = Result<SessionWorkOwnership, awaken_runtime_contract::runs::RunError>,
+        >,
     ) -> Result<SessionWorkOwnership, awaken_runtime_contract::runs::RunError> {
         assert_eq!(cause, SessionWorkAcquisition::ClaimedPreparation);
         assert_eq!(self.calls.fetch_add(1, Ordering::SeqCst), 0);
@@ -84,16 +88,48 @@ impl SessionWorkerLeaseAuthority for SecondWorkAcquire {
             "canonical application already acquired its Work"
         );
         assert_eq!(before.1.as_deref(), Some(owner));
-        let ownership = self
-            .inner
-            .acquire_session_work(session, owner, cause)
-            .await?;
+        let ownership = acquire.await?;
         assert!(ownership.permits_effect_for(owner));
         let after = work_row_on(&self.pool, session).await;
         *self.rows.lock().unwrap() = Some((before, after));
         self.reached.notify_one();
         self.proceed.acquire().await.unwrap().forget();
         Ok(ownership)
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionWorkerLeaseAuthority for SecondWorkAcquire {
+    async fn acquire_session_work(
+        &self,
+        session: &SessionId,
+        owner: &str,
+        cause: SessionWorkAcquisition,
+    ) -> Result<SessionWorkOwnership, awaken_runtime_contract::runs::RunError> {
+        self.observe_second_acquire(
+            session,
+            owner,
+            cause,
+            self.inner.acquire_session_work(session, owner, cause),
+        )
+        .await
+    }
+
+    async fn acquire_claimed_session_work(
+        &self,
+        sources: &awaken_session_application_contract::ClaimedSessionPersistence,
+        session: &SessionId,
+        owner: &str,
+        cause: SessionWorkAcquisition,
+    ) -> Result<SessionWorkOwnership, awaken_runtime_contract::runs::RunError> {
+        self.observe_second_acquire(
+            session,
+            owner,
+            cause,
+            self.inner
+                .acquire_claimed_session_work(sources, session, owner, cause),
+        )
+        .await
     }
 
     async fn release_session_work(

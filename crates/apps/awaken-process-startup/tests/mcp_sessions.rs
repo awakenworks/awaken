@@ -39,6 +39,7 @@ use awaken_agent_contract::credential::{CredentialRefreshAccess, TokenEndpointAu
 use awaken_control::ExtMcpProbe;
 use awaken_control::VaultRefresher;
 use awaken_credential_contract::CredentialSourceId;
+use awaken_credential_vault::CredentialSourceRead as _;
 use awaken_credential_vault::repo::{CredentialRepo, InMemoryCredentialRepo};
 use awaken_credential_vault::{
     CredentialKind, CredentialSource, CredentialStatus, InMemorySecretStore,
@@ -1207,6 +1208,9 @@ async fn published_agent_mcp_binding_takes_effect_without_session_inline_servers
 
 #[tokio::test(flavor = "multi_thread")]
 async fn missing_vault_credential_fails_initial_mcp_realization_loudly() {
+    // M1: local create + no Vault credential -> the handshake refuses,
+    // create awaits terminal cleanup on the default request stack and returns
+    // the MCP error without exposing a healthy Session.
     let url = mock_calc_mcp().await;
     let app = build_local_placement_router().await;
 
@@ -1305,6 +1309,8 @@ async fn create_mcp_session(app: &Router, vault_id: &str, url: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn expired_mcp_oauth_token_is_refreshed_mid_connect_and_resealed() {
+    // M4: local create + expired bearer + accepted grant -> normal realization
+    // and a resealed credential. This is the successful counterpart to M1–M3.
     // Test design — Causes: an expired bearer receives one OAuth challenge and
     // the refresh endpoint returns a usable replacement; each POST receipt may
     // precede lifecycle projection. Effects: the current Run retries with the
@@ -1413,6 +1419,9 @@ async fn expired_mcp_oauth_token_is_refreshed_mid_connect_and_resealed() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn refused_refresh_exchange_fails_initial_realization_with_the_challenge() {
+    // M2: local create + expired bearer + refused refresh -> one grant attempt,
+    // terminal cleanup on the default request stack, and the original 401
+    // challenge in the create error. The successful refresh case is M4.
     // `token_response: None` = the token endpoint answers 400 invalid_grant.
     let mock = Arc::new(Mutex::new(OauthMock::default()));
     let url = mock_oauth_calc_mcp(mock.clone()).await;
@@ -1569,6 +1578,8 @@ async fn expired_token_run_succeeds_with_client_secret_post_refresh() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn wrong_client_secret_refuses_initial_realization_and_surfaces_the_challenge() {
+    // M3: the confidential exchange follows the same terminal cleanup as M1
+    // and M2, within the default request stack.
     // Test design — Causes: an expired bearer is paired with a Basic client
     // secret that does not satisfy the token endpoint. Effects: realization
     // fails with the original MCP authentication challenge after one exchange.

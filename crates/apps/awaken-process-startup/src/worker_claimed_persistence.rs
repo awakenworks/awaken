@@ -16,7 +16,7 @@ use awaken_session_application::{
     SessionAdmissionFailure, SessionApplication, SessionMutationError,
 };
 use awaken_session_application_contract::{
-    SessionWorkAuthorityReceipt, SessionWorkGrant, SessionWorkOwnership,
+    SessionWorkAcquisition, SessionWorkAuthorityReceipt, SessionWorkGrant, SessionWorkOwnership,
 };
 use awaken_session_contract::SessionRepositoryError;
 use awaken_session_types::SessionId;
@@ -206,8 +206,13 @@ impl PostgresWorkerClaims {
         &self,
         connection: &mut PgConnection,
         session: &SessionId,
-    ) -> Result<(awaken_session_types::SessionRevision, Option<String>), SessionRepositoryError>
-    {
+    ) -> Result<
+        (
+            awaken_session_types::SessionRevision,
+            Option<(String, bool)>,
+        ),
+        SessionRepositoryError,
+    > {
         match self.roots {
             ClaimConnectionUse::Borrowed => {
                 awaken_session_store::postgres_session_fence_on(connection, session, false).await
@@ -215,9 +220,27 @@ impl PostgresWorkerClaims {
             ClaimConnectionUse::Independent => self.views.roots.get(session).await.map(|root| {
                 (
                     root.revision,
-                    root.baseline.work_environment_id().map(str::to_owned),
+                    awaken_session_application::session_work_environment(&root),
                 )
             }),
+        }
+    }
+
+    /// The cause re-observing a claim's Work receipt for one purpose. Only a
+    /// recovery read of a cancelled row is terminal control; Resume realizes
+    /// the Session and therefore always keeps realization renewal.
+    fn work_observation_cause(
+        purpose: ClaimPurpose,
+        observation: &CommitEpochObservation,
+    ) -> SessionWorkAcquisition {
+        match purpose {
+            ClaimPurpose::Recovery => SessionWorkAcquisition::for_claimed_dispatch_recheck(
+                observation.cancellation_requested,
+            ),
+            ClaimPurpose::Resume
+            | ClaimPurpose::ResumeBegin
+            | ClaimPurpose::Model
+            | ClaimPurpose::Activity(_) => SessionWorkAcquisition::RealizationRenewal,
         }
     }
 
@@ -227,6 +250,7 @@ impl PostgresWorkerClaims {
         dispatch: &RunDispatch,
         asserted: &SessionWorkAuthorityReceipt,
         owner: &str,
+        acquisition: SessionWorkAcquisition,
     ) -> Result<(), RunError> {
         let session = SessionId::from(dispatch.session_thread_id().0.clone());
         if asserted.session_id() != session || asserted.worker_owner() != owner {
@@ -239,11 +263,53 @@ impl PostgresWorkerClaims {
             Err(SessionRepositoryError::NotFound) => None,
             Err(error) => return Err(unavailable(error)),
         };
-        let observed = if let Some(environment) = environment {
-            let lease = asserted
-                .lease_for_renewal()
-                .filter(|lease| lease.environment_id() == environment)
-                .ok_or_else(|| RunError::bad_request("Session Work authority is stale"))?;
+        let observed = if let Some((environment, terminal)) = environment {
+            let Some(lease) = asserted.lease_for_renewal() else {
+                // A NotRequired receipt on a self-hosted root is valid only as
+                // terminal control of a terminal root whose Work row is
+                // retired, decided by the same contract rule as the Session
+                // application. Every other cause is refused before Work is
+                // touched; terminal control only reads the row.
+                let acquisition = acquisition.for_session(terminal);
+                if !asserted.matches_observation(&SessionWorkOwnership::NotRequired)
+                    || !awaken_session_application_contract::terminal_control_needs_work_row(
+                        acquisition,
+                        terminal,
+                        false,
+                    )
+                {
+                    return Err(RunError::bad_request("Session Work authority is stale"));
+                }
+                let work = match self.work {
+                    ClaimConnectionUse::Borrowed => {
+                        awaken_work_store::observe_postgres_session_work_on(
+                            connection,
+                            &environment,
+                            &session,
+                        )
+                        .await
+                        .map_err(unavailable)?
+                    }
+                    ClaimConnectionUse::Independent => self
+                        .views
+                        .leases
+                        .observe_session_work(&environment, &session)
+                        .await
+                        .map_err(unavailable)?,
+                };
+                if awaken_session_application_contract::terminal_control_waives_session_work(
+                    acquisition,
+                    terminal,
+                    false,
+                    work,
+                ) {
+                    return Ok(());
+                }
+                return Err(RunError::bad_request("Session Work authority is stale"));
+            };
+            if lease.environment_id() != environment {
+                return Err(RunError::bad_request("Session Work authority is stale"));
+            }
             let transfer = match self.work {
                 ClaimConnectionUse::Borrowed => {
                     awaken_work_store::renew_exact_postgres_session_work_on(
@@ -404,6 +470,7 @@ impl PostgresWorkerClaims {
                 &observation.request,
                 receipt,
                 &claim.owner,
+                Self::work_observation_cause(purpose, &observation),
             )
             .await?;
         }

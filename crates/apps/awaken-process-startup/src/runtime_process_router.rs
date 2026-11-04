@@ -413,6 +413,7 @@ async fn assemble_control_component(
 /// queue. They share the exact durable store opened by process startup; split
 /// Control neither mirrors it nor owns a fallback token directory.
 struct ExecutionStores {
+    claimed_persistence: Arc<dyn awaken_session_application_contract::SessionPersistenceSource>,
     sessions: Arc<dyn awaken_session_application::SessionStore>,
     session_persistence: awaken_session_application::SessionPersistence,
     application_access: Arc<awaken_coordinator::application_access_store::ApplicationAccessStore>,
@@ -438,6 +439,7 @@ async fn assemble_execution_stores(
         capture_sink,
         captured_content_eraser: _,
         environment_work,
+        claimed_persistence,
     } = base
         .stores
         .coordinator
@@ -471,6 +473,7 @@ async fn assemble_execution_stores(
         None => awaken_session_application::SessionPersistence::new(sessions.clone(), clock),
     };
     Ok(ExecutionStores {
+        claimed_persistence,
         sessions,
         session_persistence,
         application_access,
@@ -719,13 +722,14 @@ fn assemble_session_plane(
             execution.roles.clone(),
             execution.dispatch.clone(),
             execution.dispatch_observation.clone()
-                as Arc<dyn awaken_dispatch::DispatchOperationalFeed>,
+                as Arc<dyn awaken_session_application::SessionExecutionDispatch>,
             execution.capture_policy.clone(),
         ),
         SelectedExecution::Registered(execution) => (
             execution.sessions.session_execution_roles(),
             execution.dispatch.clone(),
-            execution.owner.clone() as Arc<dyn awaken_dispatch::DispatchOperationalFeed>,
+            execution.owner.clone()
+                as Arc<dyn awaken_session_application::SessionExecutionDispatch>,
             execution.capture_policy.clone(),
         ),
     };
@@ -758,6 +762,7 @@ fn assemble_session_plane(
         ),
         std::sync::Arc::new(awaken_ext_builtin_tools::WebToolConfigurationCompiler),
     )
+    .claimed_persistence_sources(execution.claimed_persistence.clone())
     .configuration(
         awaken_session_application::SessionApplicationConfiguration {
             execution_placement: base.placement,

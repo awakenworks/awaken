@@ -59,7 +59,13 @@ impl RootGate {
         }
         if let WorkAdmission::Asserted(receipt) = &self.work {
             self.selected
-                .work(connection, &observation.request, receipt, &self.claim.owner)
+                .work(
+                    connection,
+                    &observation.request,
+                    receipt,
+                    &self.claim.owner,
+                    super::PostgresWorkerClaims::work_observation_cause(self.purpose, &observation),
+                )
                 .await
                 .map_err(SessionMutationError::admission)?;
         }

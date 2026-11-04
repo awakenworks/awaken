@@ -17,6 +17,8 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
+const FIXTURE_TOKEN: &str = "fixture-token";
+
 struct Facts {
     pod: Mutex<(StatusCode, Value)>,
     reviews: AtomicUsize,
@@ -46,6 +48,14 @@ fn model_only_activation(tag: &str) -> awaken_runtime_contract::activation::RunA
     // Compile before enqueue so Dispatch and Runtime consume identical bytes.
     activation.snapshot.recompute_fingerprint().unwrap();
     activation
+}
+
+fn remote_dispatch(
+    activation: awaken_runtime_contract::activation::RunActivation,
+) -> awaken_dispatch::RunDispatch {
+    awaken_dispatch::RunDispatch::new(activation)
+        .with_placement(awaken_dispatch::PlacementRequirements::remote_required())
+        .with_worker_codec_requirements()
 }
 
 /// Generate closure history through the actual Runtime journal, shared by the
@@ -143,6 +153,27 @@ fn fixture() -> (WorkerTransport, Arc<Facts>) {
     (transport, facts)
 }
 
+impl WorkerTransport {
+    /// Reuse this exact controlled API and the production Pod authorizer in
+    /// cross-owner persistence tests. This is not live-Pod/provider evidence.
+    pub(crate) fn controlled_kubernetes_fixture_for_test(
+        projected_identity: &std::path::Path,
+    ) -> Self {
+        let (transport, facts) = fixture();
+        std::fs::create_dir_all(projected_identity).unwrap();
+        let pod = facts.pod.lock().unwrap();
+        for name in ["namespace", "name", "uid"] {
+            std::fs::write(
+                projected_identity.join(name),
+                pod.1["metadata"][name].as_str().unwrap(),
+            )
+            .unwrap();
+        }
+        std::fs::write(projected_identity.join("token"), FIXTURE_TOKEN).unwrap();
+        transport
+    }
+}
+
 fn fixture_with_client() -> (WorkerTransport, Arc<Facts>, kube::Client) {
     let facts = Arc::new(Facts {
         pod: Mutex::new((StatusCode::OK, running())),
@@ -154,7 +185,7 @@ fn fixture_with_client() -> (WorkerTransport, Arc<Facts>, kube::Client) {
         update_failure: AtomicBool::new(false),
     });
     async fn review(State(facts): State<Arc<Facts>>, Json(body): Json<Value>) -> Json<Value> {
-        assert_eq!(body["spec"]["token"], "fixture-token");
+        assert_eq!(body["spec"]["token"], FIXTURE_TOKEN);
         assert_eq!(body["spec"]["audiences"], json!(["awaken-worker"]));
         facts.reviews.fetch_add(1, Ordering::SeqCst);
         Json(
@@ -566,11 +597,7 @@ async fn legacy_closed_idle_worker_without_a_frozen_create_ledger_never_retires_
         let mut occupied_run = None;
         if matches!(case, "occupied" | "foreign-slot") {
             store
-                .enqueue(
-                    awaken_dispatch::RunDispatch::new(model_only_activation("idle-retirement"))
-                        .with_placement(awaken_dispatch::PlacementRequirements::remote_required())
-                        .with_worker_codec_requirements(),
-                )
+                .enqueue(remote_dispatch(model_only_activation("idle-retirement")))
                 .await
                 .unwrap();
             let mut snapshot = record.snapshot.clone();
@@ -728,10 +755,7 @@ async fn independent_stop_consumes_only_original_closed_binding_and_preserves_di
         let store = awaken_dispatch::MemoryDispatchStore::new(clock.clone());
         let activation = model_only_activation("cli-stop");
         let model_activation = activation.clone();
-        let request = awaken_dispatch::RunDispatch::new(activation)
-            .with_placement(awaken_dispatch::PlacementRequirements::remote_required())
-            .with_worker_codec_requirements();
-        store.enqueue(request).await.unwrap();
+        store.enqueue(remote_dispatch(activation)).await.unwrap();
         let mut snapshot = old.snapshot;
         snapshot.state = awaken_dispatch::WorkerState::Ready;
         clock.set(100);

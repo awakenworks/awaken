@@ -591,8 +591,14 @@ async fn serve_prepared_process(
         }
         eprintln!("  Data      {}", deployment.data_dir.display());
         eprintln!("  Stop      Ctrl+C\n");
+        let browser_entry = local_console_browser_url(
+            &url,
+            (deployment.mode == crate::config::OperatingMode::Local)
+                .then(|| local_setup.as_ref().map(|setup| setup.setup_token.as_str()))
+                .flatten(),
+        );
         if !deployment.no_browser
-            && let Err(error) = open_browser(&url)
+            && let Err(error) = open_browser(&browser_entry)
         {
             eprintln!("awaken: could not open a browser ({error}); open {url} manually");
         }
@@ -765,7 +771,7 @@ async fn bind_application_listeners(
     Ok((public, private))
 }
 
-async fn wait_for_surface_shutdown(mut receiver: tokio::sync::watch::Receiver<bool>) {
+pub(crate) async fn wait_for_surface_shutdown(mut receiver: tokio::sync::watch::Receiver<bool>) {
     if *receiver.borrow() {
         return;
     }
@@ -799,14 +805,20 @@ async fn serve_application_surfaces<Shutdown>(
 where
     Shutdown: std::future::Future<Output = ()> + Send + 'static,
 {
+    let (stop, receiver) = tokio::sync::watch::channel(false);
+    let public_app = public_app.layer(axum::Extension(crate::process_admin::SurfaceShutdown(
+        receiver.clone(),
+    )));
     let Some((private_listener, private_app)) = private else {
         return axum::serve(public_listener, public_app)
-            .with_graceful_shutdown(shutdown)
+            .with_graceful_shutdown(async move {
+                shutdown.await;
+                let _ = stop.send(true);
+            })
             .await
             .map_err(|error| format!("public server stopped: {error}"));
     };
 
-    let (stop, receiver) = tokio::sync::watch::channel(false);
     let public = std::future::IntoFuture::into_future(
         axum::serve(public_listener, public_app)
             .with_graceful_shutdown(wait_for_surface_shutdown(receiver.clone())),
@@ -1032,6 +1044,20 @@ fn browser_url(bind: &str) -> Result<String, String> {
     Ok(format!("http://{host}:{}", address.port()))
 }
 
+/// Transport the existing IAM challenge privately to the browser. Public
+/// startup/failure messages keep the ordinary Console address, never this URL.
+pub(crate) fn local_console_browser_url(console_url: &str, setup_token: Option<&str>) -> String {
+    let Some(token) = setup_token else {
+        return console_url.to_owned();
+    };
+    let fragment = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("local-setup", token)
+        .finish();
+    let mut entry = url::Url::parse(console_url).expect("validated console URL");
+    entry.set_fragment(Some(&fragment));
+    entry.to_string()
+}
+
 #[cfg_attr(
     all(unix, not(target_os = "macos")),
     expect(
@@ -1039,7 +1065,7 @@ fn browser_url(bind: &str) -> Result<String, String> {
         reason = "opening a browser on Linux first checks for a display server"
     )
 )]
-fn open_browser(url: &str) -> Result<(), String> {
+pub(crate) fn open_browser(url: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let mut command = {
         let mut command = std::process::Command::new("cmd");
@@ -1062,6 +1088,8 @@ fn open_browser(url: &str) -> Result<(), String> {
         command
     };
     command
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .map(|_| ())
         .map_err(|error| error.to_string())
@@ -1097,6 +1125,29 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_browser_handoff_uses_only_an_encoded_fragment() {
+        // DT-HANDOFF: H1 no local challenge -> ordinary address; H2 challenge
+        // with reserved characters -> exact one-time value in the fragment,
+        // never query/userinfo. H3 server/public logging keeps the original
+        // secret-free address; this adapter issues no token or session.
+        let console = "http://127.0.0.1:8080";
+        assert_eq!(local_console_browser_url(console, None), console, "H1");
+        let token = "one-time+/=?&value"; // awaken-allow(secret): inert fragment-encoding test value, never an IAM-issued challenge
+        let entry = local_console_browser_url(console, Some(token));
+        let parsed = url::Url::parse(&entry).unwrap();
+        assert!(parsed.query().is_none(), "H2");
+        assert!(parsed.username().is_empty(), "H2");
+        assert_eq!(
+            url::form_urlencoded::parse(parsed.fragment().unwrap().as_bytes())
+                .map(|(key, value)| (key.into_owned(), value.into_owned()))
+                .collect::<Vec<_>>(),
+            vec![("local-setup".to_owned(), token.to_owned())],
+            "H2"
+        );
+        assert!(!console.contains(token), "H3");
+    }
 
     type DirectorySnapshot = (
         bool,
@@ -1790,6 +1841,96 @@ mod tests {
 
         shutdown.send(()).unwrap();
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_observation_stream_does_not_block_surface_shutdown() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        struct ResidentBody(bool);
+        impl http_body::Body for ResidentBody {
+            type Data = bytes::Bytes;
+            type Error = std::convert::Infallible;
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>>
+            {
+                if self.0 {
+                    return std::task::Poll::Pending;
+                }
+                self.0 = true;
+                std::task::Poll::Ready(Some(Ok(http_body::Frame::data(bytes::Bytes::from_static(
+                    b"data: ready\n\n",
+                )))))
+            }
+        }
+        // DT-HTTP-STOP: S1 an admitted resident SSE + no final surface stop ->
+        // stays active. S2 final surface stop -> EOF, response guard released,
+        // and a successful server return even while the browser socket stays
+        // open. S3 public-only and split-listener roles share the same signal.
+        // Existing Worker-before-surface tests retain receipt/drain ordering;
+        // closing observation is not a Run cancellation or a terminal receipt.
+        for split in [false, true] {
+            let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = public.local_addr().unwrap();
+            let controller = crate::DrainController::new();
+            let app = crate::with_connection_metric(
+                axum::Router::new().route(
+                    "/events",
+                    axum::routing::get(|| async {
+                        axum::response::Response::builder()
+                            .header("content-type", "text/event-stream")
+                            .body(axum::body::Body::new(ResidentBody(false)))
+                            .unwrap()
+                    }),
+                ),
+                controller.clone(),
+            );
+            let private = if split {
+                Some((
+                    tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+                    axum::Router::new(),
+                ))
+            } else {
+                None
+            };
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(serve_application_surfaces(
+                public,
+                app,
+                private,
+                async move {
+                    let _ = stopped.await;
+                },
+            ));
+            let mut browser = tokio::net::TcpStream::connect(address).await.unwrap();
+            browser
+                .write_all(b"GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let mut received = Vec::new();
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                let mut buffer = [0_u8; 1024];
+                while !received
+                    .windows(b"data: ready".len())
+                    .any(|part| part == b"data: ready")
+                {
+                    let count = browser.read(&mut buffer).await.unwrap();
+                    assert!(count > 0, "S1 resident response");
+                    received.extend_from_slice(&buffer[..count]);
+                }
+            })
+            .await
+            .expect("S1 response is readable");
+            assert_eq!(controller.active_streams(), 1, "S1 active response");
+            stop.send(()).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(2), server)
+                .await
+                .expect("S2 an observation cannot hold process shutdown open")
+                .unwrap()
+                .unwrap();
+            assert_eq!(controller.active_streams(), 0, "S2 guard released");
+        }
     }
 
     #[tokio::test]

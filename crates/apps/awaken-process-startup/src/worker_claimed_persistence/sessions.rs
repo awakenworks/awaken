@@ -13,8 +13,79 @@ use awaken_session_execution_contract::{
 };
 use std::sync::Arc;
 
+impl PostgresWorkerClaims {
+    async fn resume_gate<T: Send>(
+        &self,
+        command: &WorkerSessionResumeCommand,
+        capture: impl FnOnce(
+            &awaken_dispatch_contract::CommitEpochObservation,
+            Option<awaken_session_configuration_contract::resource::SessionResourceManifest>,
+        ) -> T
+        + Send,
+    ) -> Result<
+        (RootGate, T, super::SessionWorkAuthorityReceipt),
+        awaken_dispatch_http::RealizationHttpError,
+    > {
+        // Validate affinity before the original Work renewal can be committed.
+        async {
+            let mut transaction = self.transaction(ClaimPurpose::Resume).await?;
+            let current = self
+                .observe(&mut transaction, &command.claim, ClaimPurpose::Resume)
+                .await?;
+            let expected_resources = command.resources_for(&current.request)?;
+            let receipt = command.work_receipt()?.clone();
+            self.work(
+                &mut transaction,
+                &current.request,
+                &receipt,
+                &command.claim.owner,
+                Self::work_observation_cause(ClaimPurpose::Resume, &current),
+            )
+            .await?;
+            command.validate_continuation()?;
+            let captured = capture(&current, expected_resources);
+            let gate = RootGate {
+                selected: Arc::new(self.clone()),
+                claim: command.claim.clone(),
+                original: current.request,
+                purpose: ClaimPurpose::Resume,
+                work: WorkAdmission::Asserted(receipt.clone()),
+                committed: None,
+            };
+            transaction.commit().await.map_err(unavailable)?;
+            Ok::<_, RunError>((gate, captured, receipt))
+        }
+        .await
+        .map_err(awaken_dispatch_http::RealizationHttpError::worker_boundary)
+    }
+}
+
 #[async_trait::async_trait]
 impl WorkerSessionClaims for PostgresWorkerClaims {
+    async fn observe_remote_reattachment(
+        &self,
+        command: WorkerSessionResumeCommand,
+        control: &dyn awaken_session_execution_contract::SessionRealizationControl,
+    ) -> Result<bool, awaken_dispatch_http::RealizationHttpError> {
+        let capture =
+            |observation: &awaken_dispatch_contract::CommitEpochObservation, _| observation.clone();
+        let (_, original, _) = self.resume_gate(&command, capture).await?;
+        // The read can use the selected Root pool, which may have one
+        // connection. Release D first and verify the original fence again.
+        let now = || awaken_time::WallClockExt::now_ms(self.clock.as_ref());
+        if !command
+            .observe_remote_reattachment(&original, control, now())
+            .await?
+        {
+            return Ok(false);
+        }
+        let (_, final_observation, _) = self.resume_gate(&command, capture).await?;
+        Ok(final_observation
+            .request
+            .same_original_dispatch(&original.request)
+            && command.admits_remote_reattachment(&final_observation, now())?)
+    }
+
     async fn settlement_snapshot(
         &self,
         claim: &RunClaim,
@@ -25,11 +96,11 @@ impl WorkerSessionClaims for PostgresWorkerClaims {
             .await
             .map_err(super::internal)?
         else {
-            transaction.rollback().await.map_err(super::internal)?;
+            transaction.rollback().await.map_err(super::unavailable)?;
             return Ok(None);
         };
         if !current.physical_slot.permits_settlement() {
-            transaction.rollback().await.map_err(super::internal)?;
+            transaction.rollback().await.map_err(super::unavailable)?;
             return Ok(None);
         }
         // Settlement closes exact Ended work; it grants no execution and must
@@ -37,7 +108,11 @@ impl WorkerSessionClaims for PostgresWorkerClaims {
         let loaded = self
             .recovery_on(&mut transaction, &current.request, None)
             .await?;
-        transaction.rollback().await.map_err(super::internal)?;
+        #[cfg(test)]
+        if let Some(cut) = &self.cut {
+            cut.after_settlement_read(&mut transaction).await;
+        }
+        transaction.rollback().await.map_err(super::unavailable)?;
         match loaded {
             super::LoadedRunRecovery::Full { snapshot, .. } => Ok(Some(*snapshot)),
             super::LoadedRunRecovery::Reuse { .. } => Err(RunError::internal(
@@ -54,35 +129,9 @@ impl WorkerSessionClaims for PostgresWorkerClaims {
     {
         // Existing Runtime refusals keep the original selected-PG Boundary
         // envelope. Do not route them through From<RunError>'s Binding variant.
-        let (mut gate, expected_resources, receipt) = async {
-            // Validate affinity before the original Work renewal can be committed.
-            let mut transaction = self.transaction(ClaimPurpose::Resume).await?;
-            let current = self
-                .observe(&mut transaction, &command.claim, ClaimPurpose::Resume)
-                .await?;
-            let expected_resources = command.resources_for(&current.request)?;
-            let receipt = command.work_receipt()?.clone();
-            self.work(
-                &mut transaction,
-                &current.request,
-                &receipt,
-                &command.claim.owner,
-            )
+        let (mut gate, expected_resources, receipt) = self
+            .resume_gate(&command, |_, expected_resources| expected_resources)
             .await?;
-            command.validate_continuation()?;
-            let gate = RootGate {
-                selected: Arc::new(self.clone()),
-                claim: command.claim.clone(),
-                original: current.request,
-                purpose: ClaimPurpose::Resume,
-                work: WorkAdmission::Asserted(receipt.clone()),
-                committed: None,
-            };
-            transaction.commit().await.map_err(unavailable)?;
-            Ok::<_, RunError>((gate, expected_resources, receipt))
-        }
-        .await
-        .map_err(awaken_dispatch_http::RealizationHttpError::worker_boundary)?;
         let control = self.application.realizations();
         if let Some(asserted) = &command.continuation {
             let renewed = control

@@ -41,6 +41,13 @@ const POSTGRES_READINESS_TIMEOUT: std::time::Duration = std::time::Duration::fro
 
 struct ActiveRequestGuard(Arc<DrainController>);
 
+/// Borrow the surface lifecycle's existing stop signal; admission drain alone
+/// does not close a previously admitted observation.
+#[derive(Clone)]
+pub(crate) struct SurfaceShutdown(pub(crate) tokio::sync::watch::Receiver<bool>);
+
+type SurfaceStop = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
 impl Drop for ActiveRequestGuard {
     fn drop(&mut self) {
         self.0.active.fetch_sub(1, Ordering::Release);
@@ -50,6 +57,8 @@ impl Drop for ActiveRequestGuard {
 struct ActiveResponseBody {
     inner: Body,
     _guard: ActiveRequestGuard,
+    stop: Option<SurfaceStop>,
+    ended: bool,
 }
 
 impl http_body::Body for ActiveResponseBody {
@@ -60,15 +69,31 @@ impl http_body::Body for ActiveResponseBody {
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        http_body::Body::poll_frame(std::pin::Pin::new(&mut self.get_mut().inner), cx)
+        let this = self.get_mut();
+        if this.ended {
+            return std::task::Poll::Ready(None);
+        }
+        if this
+            .stop
+            .as_mut()
+            .is_some_and(|stop| stop.as_mut().poll(cx).is_ready())
+        {
+            this.ended = true;
+            return std::task::Poll::Ready(None);
+        }
+        http_body::Body::poll_frame(std::pin::Pin::new(&mut this.inner), cx)
     }
 
     fn is_end_stream(&self) -> bool {
-        http_body::Body::is_end_stream(&self.inner)
+        self.ended || http_body::Body::is_end_stream(&self.inner)
     }
 
     fn size_hint(&self) -> http_body::SizeHint {
-        http_body::Body::size_hint(&self.inner)
+        if self.ended {
+            http_body::SizeHint::with_exact(0)
+        } else {
+            http_body::Body::size_hint(&self.inner)
+        }
     }
 }
 
@@ -252,13 +277,35 @@ async fn count_active(
     else {
         return awaken_coordinator::admin::readyz(false).into_response();
     };
+    let stop = req.extensions().get::<SurfaceShutdown>().cloned();
     let response = next.run(req).await;
     let (parts, body) = response.into_parts();
+    let event_stream = parts
+        .headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .eq_ignore_ascii_case("text/event-stream")
+        });
+    let stop = if event_stream {
+        stop.map(|SurfaceShutdown(receiver)| -> SurfaceStop {
+            Box::pin(crate::service::wait_for_surface_shutdown(receiver))
+        })
+    } else {
+        None
+    };
     Response::from_parts(
         parts,
         Body::new(ActiveResponseBody {
             inner: body,
             _guard: guard,
+            stop,
+            ended: false,
         }),
     )
 }

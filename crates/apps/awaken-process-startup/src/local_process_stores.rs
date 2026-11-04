@@ -1,3 +1,9 @@
+// @formal surface exclude=test_only
+// @formal owner crates/apps/awaken-process-startup/src/process_stores.rs
+// @formal reason: This module is reached only through cfg(any(test, feature = "test-support")).
+// @formal reason: Its original colocated/test-support callers assemble fixture stores and delegate
+// @formal reason: opening to process_stores; the feature branch is not a strict cfg(test) guarantee.
+// @formal reason: This classifies fixture wiring, not proof of storage or startup authority.
 //! Local and ephemeral stores for product-process startup.
 
 #[cfg_attr(not(test), expect(clippy::wildcard_imports))]
@@ -30,6 +36,7 @@ pub(super) async fn in_memory_process_stores() -> ProcessStores {
             .await
             .expect("open config store"),
     );
+    let work = Arc::new(awaken_work_store::InMemoryWorkQueue::new(clock.clone()));
     ProcessStores {
         agent_governance: None,
         workspace_root: None,
@@ -54,6 +61,10 @@ pub(super) async fn in_memory_process_stores() -> ProcessStores {
             ),
         }),
         coordinator: Some(CoordinatorStores {
+            claimed_persistence: crate::process_stores::independent_session_persistence(
+                sessions.clone(),
+                awaken_environment_application::execution::session_worker_leases(work.clone()),
+            ),
             resources: crate::process_stores::ProcessResources::ephemeral(clock.clone()).await,
             sessions: sessions.clone(),
             conditional_sessions: None,
@@ -69,7 +80,7 @@ pub(super) async fn in_memory_process_stores() -> ProcessStores {
             dream_process_store: sessions,
             capture_sink: captured_content.clone(),
             captured_content_eraser: captured_content,
-            environment_work: Arc::new(awaken_work_store::InMemoryWorkQueue::new(clock.clone())).into(),
+            environment_work: work.into(),
         }),
     }
 }
@@ -166,6 +177,15 @@ pub(super) async fn process_stores_for_runtime_storage(
         .as_mut()
         .expect("test startup owns Coordinator");
     coordinator.sessions = sessions.clone();
+    coordinator.claimed_persistence = crate::process_stores::independent_session_persistence(
+        sessions.clone(),
+        coordinator
+            .claimed_persistence
+            .prepare_session_persistence(None)
+            .expect("fixture has its actual source pair")
+            .leases()
+            .expect("fixture has its actual Work owner"),
+    );
     coordinator.application_access = Arc::new(
         awaken_coordinator::application_access_store::ApplicationAccessStore::open_sqlite_for_test(
             &dir.join("sessions.db").to_string_lossy(),

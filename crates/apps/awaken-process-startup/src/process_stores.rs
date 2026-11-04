@@ -155,6 +155,87 @@ pub(super) async fn open_admin_store_views(
     }
 }
 
+pub(super) type ClaimedRepositoryFactory = Arc<
+    dyn Fn(
+            Option<Arc<dyn std::any::Any + Send + Sync>>,
+        ) -> Result<
+            Arc<dyn awaken_session_contract::SessionRepository>,
+            awaken_runtime_contract::runs::RunError,
+        > + Send
+        + Sync,
+>;
+pub(super) type ClaimedLeaseFactory = Arc<
+    dyn Fn(
+            Option<Arc<dyn std::any::Any + Send + Sync>>,
+        ) -> Result<
+            Arc<dyn awaken_session_application_contract::SessionWorkerLeases>,
+            awaken_runtime_contract::runs::RunError,
+        > + Send
+        + Sync,
+>;
+
+mod postgres_participation;
+pub use postgres_participation::postgres_session_persistence_sources;
+use postgres_participation::{
+    postgres_lease_factory, postgres_participation, postgres_repository_factory,
+};
+
+struct CoordinatorSessionSources {
+    repository: ClaimedRepositoryFactory,
+    leases: ClaimedLeaseFactory,
+}
+
+fn combine_session_persistence_sources(
+    repository: ClaimedRepositoryFactory,
+    leases: ClaimedLeaseFactory,
+) -> Arc<dyn awaken_session_application_contract::SessionPersistenceSource> {
+    Arc::new(CoordinatorSessionSources { repository, leases })
+}
+
+/// Non-PG fixture stores still provide their exact original pair. A live known
+/// PG resource is independent of these owners; unknown/closed resources fail
+/// before either source can perform I/O, just as in the concrete openers.
+#[cfg(any(test, feature = "test-support"))]
+pub fn independent_session_persistence(
+    repository: Arc<dyn awaken_session_contract::SessionRepository>,
+    leases: Arc<dyn awaken_session_application_contract::SessionWorkerLeases>,
+) -> Arc<dyn awaken_session_application_contract::SessionPersistenceSource> {
+    combine_session_persistence_sources(
+        Arc::new(move |resource| {
+            let _ = postgres_participation(resource)?;
+            Ok(repository.clone())
+        }),
+        Arc::new(move |resource| {
+            let _ = postgres_participation(resource)?;
+            Ok(leases.clone())
+        }),
+    )
+}
+impl awaken_session_application_contract::SessionPersistenceSource for CoordinatorSessionSources {
+    fn prepare_session_persistence(
+        &self,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<
+        awaken_session_application_contract::ClaimedSessionPersistence,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        let guarded = resource.is_some();
+        let repository = (self.repository)(resource.clone())?;
+        let leases = (self.leases)(resource)?;
+        let selected = awaken_session_application_contract::ClaimedSessionPersistence::session(
+            repository, leases,
+        );
+        // This is the actual validated technical call scope, not a Thread
+        // cursor or lifecycle inference. Independent Root sources in this
+        // guarded scope also conservatively omit this one lossy diagnostic.
+        Ok(if guarded {
+            selected.defer_root_observation()
+        } else {
+            selected
+        })
+    }
+}
+
 pub(super) struct CoordinatorStores {
     /// Resources is a sibling component. Coordinator mounts its ports but never
     /// opens or receives Control's Resource-authoring/admin store.
@@ -181,11 +262,14 @@ pub(super) struct CoordinatorStores {
     /// authenticated erasure command.
     pub(super) captured_content_eraser: Arc<dyn awaken_data_governance_contract::ContentEraser>,
     pub(super) environment_work: awaken_environment_application::execution::WorkQueue,
+    pub(super) claimed_persistence:
+        Arc<dyn awaken_session_application_contract::SessionPersistenceSource>,
 }
 
 /// Every typed port backed by the one canonical Managed Session repository.
 /// Process assembly retains these views and never opens the shared store twice.
 pub(super) struct SessionStoreViews {
+    pub(super) claimed_repository: ClaimedRepositoryFactory,
     pub(super) sessions: Arc<dyn awaken_session_application::SessionStore>,
     pub(super) deployments: Arc<dyn awaken_deployment_contract::DeploymentRepository>,
     pub(super) memory_extractions: Arc<dyn awaken_ext_memory::MemoryExtractionRepository>,
@@ -225,7 +309,15 @@ pub(super) async fn open_session_store_views(
                     .await
                     .map_err(|error| format!("open sessions SQLite {}: {error}", path.display()))?,
             );
+            let original = repository.clone();
+            let claimed_repository: ClaimedRepositoryFactory = Arc::new(move |resource| {
+                let _participation = postgres_participation(resource)?;
+                // A SQLite owner is an actual independent source, not a
+                // same-URL inference about PostgreSQL connection ownership.
+                Ok(original.clone() as Arc<dyn awaken_session_contract::SessionRepository>)
+            });
             Ok(SessionStoreViews {
+                claimed_repository,
                 sessions: repository.clone(),
                 deployments: repository.clone(),
                 memory_extractions: repository.clone(),
@@ -250,7 +342,9 @@ pub(super) async fn open_session_store_views(
                 }
                 .map_err(|error| format!("connect sessions Postgres: {error}"))?,
             );
+            let claimed_repository = postgres_repository_factory(repository.clone());
             Ok(SessionStoreViews {
+                claimed_repository,
                 sessions: repository.clone(),
                 deployments: repository.clone(),
                 memory_extractions: repository.clone(),
@@ -265,37 +359,58 @@ pub(super) async fn open_environment_work(
     postgres_schema: PostgresSchemaMode,
     clock: Arc<dyn awaken_time::WallClock>,
     postgres_pools: &mut crate::postgres_pools::ProcessPostgresPools,
-) -> Result<awaken_environment_application::execution::WorkQueue, String> {
+) -> Result<
+    (
+        awaken_environment_application::execution::WorkQueue,
+        ClaimedLeaseFactory,
+    ),
+    String,
+> {
     use awaken_control::StoreBackend;
-
     ensure_store_parent(backend)?;
     match backend {
-        StoreBackend::Sqlite(path) => Ok(Arc::new(
-            awaken_work_store::SqliteWorkQueue::open(&path.to_string_lossy(), clock)
-                .await
-                .map_err(|error| format!("open work queue SQLite: {error}"))?,
-        )
-        .into()),
-        StoreBackend::Postgres(url) => Ok(Arc::new(
-            match postgres_schema {
-                PostgresSchemaMode::Migrate => {
-                    awaken_work_store::PostgresWorkQueue::with_pool(
-                        postgres_pools.get(url).await?,
-                        clock,
-                    )
+        StoreBackend::Sqlite(path) => {
+            let queue = Arc::new(
+                awaken_work_store::SqliteWorkQueue::open(&path.to_string_lossy(), clock)
                     .await
+                    .map_err(|error| {
+                        format!("open work queue SQLite {}: {error}", path.display())
+                    })?,
+            );
+            let original = queue.clone();
+            let factory: ClaimedLeaseFactory = Arc::new(move |resource| {
+                let _participation = postgres_participation(resource)?;
+                Ok(
+                    awaken_environment_application::execution::session_worker_leases(
+                        original.clone(),
+                    ),
+                )
+            });
+            Ok((queue.into(), factory))
+        }
+        StoreBackend::Postgres(url) => {
+            let queue = Arc::new(
+                match postgres_schema {
+                    PostgresSchemaMode::Migrate => {
+                        awaken_work_store::PostgresWorkQueue::with_pool(
+                            postgres_pools.get(url).await?,
+                            clock,
+                        )
+                        .await
+                    }
+                    PostgresSchemaMode::Verify => {
+                        awaken_work_store::PostgresWorkQueue::with_existing_pool(
+                            postgres_pools.get(url).await?,
+                            clock,
+                        )
+                        .await
+                    }
                 }
-                PostgresSchemaMode::Verify => {
-                    awaken_work_store::PostgresWorkQueue::with_existing_pool(
-                        postgres_pools.get(url).await?,
-                        clock,
-                    )
-                    .await
-                }
-            }
-            .map_err(|error| format!("connect work queue Postgres: {error}"))?,
-        )
-        .into()),
+                .map_err(|error| format!("connect work queue Postgres: {error}"))?,
+            );
+            let factory = postgres_lease_factory(queue.clone());
+            Ok((queue.into(), factory))
+        }
     }
 }
 
@@ -523,6 +638,7 @@ pub(super) async fn open_process_stores(
         )
         .await?;
         let SessionStoreViews {
+            claimed_repository,
             sessions,
             deployments,
             memory_extractions,
@@ -561,6 +677,8 @@ pub(super) async fn open_process_stores(
                 (store.clone(), store)
             }
         };
+        let (environment_work, claimed_leases) =
+            environment_work.expect("Coordinator role opens WorkQueue");
         Some(CoordinatorStores {
             resources: resources
                 .ok_or_else(|| "Coordinator stores require Resources application".to_owned())?,
@@ -572,7 +690,11 @@ pub(super) async fn open_process_stores(
             dream_process_store,
             capture_sink,
             captured_content_eraser,
-            environment_work: environment_work.expect("Coordinator role opens WorkQueue"),
+            environment_work,
+            claimed_persistence: combine_session_persistence_sources(
+                claimed_repository,
+                claimed_leases,
+            ),
         })
     } else {
         None
@@ -837,6 +959,46 @@ pub(super) const fn role_hosts_resources(role: config::Role) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn claimed_source_selection_preserves_the_actual_pair_and_refuses_unknown_resource() {
+        // P1 original independent sources with no held resource -> the exact
+        // original Root and Work Arcs. P2 unknown technical resource -> typed
+        // refusal before participant I/O, never an ordinary-source fallback.
+        // P3 P2 cannot mutate the selection: the next P1 still returns both
+        // original Arcs. Closed PG resources are covered by the live resource
+        // and PG participant cases; this table does not substitute a fake PG.
+        let stores = crate::local_process_stores::in_memory_process_stores().await;
+        let coordinator = stores.coordinator.unwrap();
+        let original: Arc<dyn awaken_session_contract::SessionRepository> =
+            coordinator.sessions.clone();
+        let first = coordinator
+            .claimed_persistence
+            .prepare_session_persistence(None)
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&first.repository().unwrap(), &original),
+            "P1 Root"
+        );
+        let error = coordinator
+            .claimed_persistence
+            .prepare_session_persistence(Some(Arc::new(())))
+            .err()
+            .expect("P2 unknown resource");
+        assert_eq!(error.code, "session_persistence_source_misconfigured", "P2");
+        let after = coordinator
+            .claimed_persistence
+            .prepare_session_persistence(None)
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&after.repository().unwrap(), &original),
+            "P3 Root"
+        );
+        assert!(
+            Arc::ptr_eq(&first.leases().unwrap(), &after.leases().unwrap()),
+            "P3 Work"
+        );
+    }
 
     #[test]
     fn migration_manifest_follows_bounded_context_ownership() {

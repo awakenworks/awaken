@@ -138,6 +138,7 @@ async fn memory_observer(
         awaken_memory_store::VolatileMemoryRepository::new(f.clock.clone()),
     ));
     let sessions = WorkerPlacedSessions::new(WorkerPlacement {
+        persistence: f.managed.session_application(),
         projections,
         publication: process.publication(),
         owner,
@@ -311,11 +312,13 @@ impl awaken_dispatch::DispatchSettlementObserver for PauseAfterMemory {
         claim: &RunClaim,
         state: &awaken_agent_contract::agent::run::RunState,
         cancelled: bool,
+        prefix: Option<Arc<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>>,
     ) -> Result<(), awaken_dispatch::DispatchSettlementError> {
         // Decorate the actual original observer; do not replace its committed
-        // reads, binding compiler, intent CAS or extraction controller.
+        // reads, binding compiler, intent CAS or extraction controller. Forward
+        // its actual complete prefix unchanged; the cut is still after Memory.
         self.inner
-            .before_settle(dispatch, claim, state, cancelled)
+            .before_settle(dispatch, claim, state, cancelled, prefix)
             .await?;
         self.reached.notify_one();
         self.proceed

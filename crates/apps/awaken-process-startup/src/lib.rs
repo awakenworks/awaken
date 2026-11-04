@@ -49,6 +49,7 @@ mod executable_projection_refresh;
 mod hosted_model_publication;
 mod identity;
 mod installation_binding;
+pub mod local_console;
 #[cfg(any(test, feature = "test-support"))]
 mod local_process_stores;
 mod observation_reconcile;
@@ -56,6 +57,9 @@ mod postgres_pools;
 mod process_admin;
 mod process_startup;
 mod process_stores;
+#[cfg(any(test, feature = "test-support"))]
+pub use process_stores::independent_session_persistence;
+pub use process_stores::postgres_session_persistence_sources;
 mod process_surface;
 mod runtime_process_router;
 #[cfg(any(test, feature = "test-support"))]

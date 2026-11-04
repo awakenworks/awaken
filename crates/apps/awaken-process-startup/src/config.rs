@@ -1050,7 +1050,7 @@ mod tests {
         //
         // | Rule | product | explicit identity | explicit supply | Result |
         // |---|---|---|---|---|
-        // | F1 | interactive | absent | absent | Cloud login + brokered supply |
+        // | F1 | interactive | absent | absent | embedded IAM + BYOK, no Cloud |
         // | F2 | interactive | no-login/self-managed | absent | local/BYOK only |
         // | F3 | interactive | awaken-cloud | disabled | Cloud login + local/BYOK only |
         // | F4 | any | non-Cloud | enabled | startup configuration error |
@@ -1058,10 +1058,21 @@ mod tests {
         let local = resolve(FileConfig::default(), ConfigOverrides::default());
         assert_eq!(
             local.identity_mode,
-            awaken_control::ManagementIdentityMode::AwakenCloud,
+            awaken_control::ManagementIdentityMode::SelfManaged,
             "F1"
         );
-        assert_eq!(local.cloud_models, CloudModelMode::Enabled, "F1");
+        assert_eq!(local.cloud_models, CloudModelMode::Disabled, "F1");
+
+        // F1b explicitly choosing Cloud retains its existing interactive
+        // brokered-supply default; the local default is never a failure fallback.
+        let explicit_cloud = resolve(
+            FileConfig {
+                identity_mode: Some("awaken-cloud".into()),
+                ..FileConfig::default()
+            },
+            ConfigOverrides::default(),
+        );
+        assert_eq!(explicit_cloud.cloud_models, CloudModelMode::Enabled, "F1b");
 
         for identity in ["no-login", "self-managed"] {
             let bypass = resolve(

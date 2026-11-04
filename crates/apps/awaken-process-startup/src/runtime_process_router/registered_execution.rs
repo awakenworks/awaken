@@ -98,6 +98,7 @@ impl RegisteredExecution {
                 ),
             ));
         let sessions = Arc::new(WorkerPlacedSessions::new(WorkerPlacement {
+            persistence: execution.claimed_persistence.clone(),
             projections,
             publication: dispatch.publication(),
             owner: owner.clone(),
@@ -174,7 +175,11 @@ impl RegisteredExecution {
         ));
         let memory = self.sessions.worker_memory_settlement_observer();
         let effects = Arc::new(CoordinatorBoundaryEffects {
-            sessions: Arc::new(SessionDispatchObserver::new(application.coordination())),
+            sessions: Arc::new(SessionDispatchObserver::new(
+                application.coordination(),
+                application.clone(),
+                self.reads.clone(),
+            )),
             memory: memory.clone(),
         });
         let binding = self.binding;
@@ -186,6 +191,9 @@ impl RegisteredExecution {
                     awaken_dispatch_erasure::runtime_persistence_transport(
                         authority,
                         self.completion.clone(),
+                        application.clone(),
+                        application.work_assignments(),
+                        self.clock.clone(),
                     ),
                 )
             })
@@ -279,12 +287,13 @@ impl DispatchSettlementObserver for CoordinatorBoundaryEffects {
         claim: &RunClaim,
         state: &awaken_agent_contract::agent::run::RunState,
         cancelled: bool,
+        prefix: Option<Arc<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>>,
     ) -> Result<(), DispatchSettlementError> {
         self.memory
-            .before_settle(dispatch, claim, state, cancelled)
+            .before_settle(dispatch, claim, state, cancelled, prefix.clone())
             .await?;
         self.sessions
-            .before_settle(dispatch, claim, state, cancelled)
+            .before_settle(dispatch, claim, state, cancelled, prefix)
             .await
     }
 

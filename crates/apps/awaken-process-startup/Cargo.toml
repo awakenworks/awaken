@@ -85,11 +85,13 @@ awaken-webhook = { workspace = true }
 awaken-resource-contract = { workspace = true }
 awaken-resource-application = { workspace = true }
 awaken-resource-persistence.workspace = true
+awaken-run-executor-a2a.workspace = true
 awaken-session-application-contract.workspace = true
 awaken-session-contract.workspace = true
 awaken-session-dream-contract.workspace = true
 awaken-environment-contract.workspace = true
 awaken-service-auth-contract = { workspace = true }
+awaken-outbound-http.workspace = true
 awaken-session-application.workspace = true
 awaken-deployment-application = { workspace = true }
 awaken-deployment-contract = { workspace = true }

@@ -88,6 +88,7 @@ pub(super) async fn control_component_for_process(
             web_search_providers,
         );
     awaken_control::build_control_component(awaken_control::ControlDependencies {
+        skill_bundle_preparer: Arc::new(awaken_resource_application::CanonicalSkillBundlePreparer),
         credential_execution_authority,
         tool_configuration_compiler: std::sync::Arc::new(
             awaken_ext_builtin_tools::WebToolConfigurationCompiler,

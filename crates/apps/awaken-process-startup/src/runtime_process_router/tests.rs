@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+mod postgres_participants;
 mod private_ingress;
 
 async fn fixture(role: Role) -> (ProcessStores, ProcessStartup, Arc<dyn SessionStore>) {
@@ -282,7 +283,16 @@ struct ExecutionFixture {
 }
 
 async fn execution_fixture(role: Role, registered: bool) -> ExecutionFixture {
-    let (stores, mut process, sessions) = fixture(role).await;
+    let (stores, process, sessions) = fixture(role).await;
+    execution_fixture_from_inputs(stores, process, sessions, registered).await
+}
+
+async fn execution_fixture_from_inputs(
+    stores: ProcessStores,
+    mut process: ProcessStartup,
+    sessions: Arc<dyn SessionStore>,
+    registered: bool,
+) -> ExecutionFixture {
     let deployment = process.deployment.as_mut().unwrap();
     deployment.disable_local_pool = registered;
     deployment.durable = true;
@@ -321,11 +331,18 @@ fn process_placement_selects_shared_worker_delivery_and_releases_process_service
     // dispatch and preparation compiler. P3=P1+C3 => ProcessDispatch releases:
     // neither publication, placement, reads nor settlement closes a back edge.
     // P4 either placement => original start/drain law, no Session is created by
-    // construction. The four C1 x C2 rows exercise production stage functions.
+    // construction. P5 the original stores have already been consumed; the
+    // same selected source must travel through ExecutionStores, never be
+    // rediscovered from the emptied construction container. The four C1 x C2
+    // rows exercise production stage functions.
     awaken_service_lifecycle::run_composed_async_test(|| async {
         for role in [Role::AllInOne, Role::Coordinator] {
             for registered in [false, true] {
                 let mut f = execution_fixture(role, registered).await;
+                assert!(
+                    f.base.stores.coordinator.is_none(),
+                    "P5 source ownership moved once"
+                );
                 let original = f.base.runtime_authority.as_ref().unwrap().dispatch_store();
                 let lifecycle = f.base.process.service_lifecycle.clone();
                 let prepared = super::assemble_execution_host(
@@ -435,6 +452,9 @@ impl awaken_dispatch::DispatchSettlementObserver for BoundaryMemoryProbe {
         claim: &awaken_dispatch::RunClaim,
         _: &awaken_agent_contract::agent::run::RunState,
         cancelled: bool,
+        _prefix: Option<
+            std::sync::Arc<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
+        >,
     ) -> Result<(), awaken_dispatch::DispatchSettlementError> {
         self.observe("before", dispatch, claim, cancelled)
     }
@@ -504,6 +524,8 @@ fn registered_boundary_observation_preserves_original_memory_and_session_refusal
                         sessions: Arc::new(
                             awaken_session_run_delivery::SessionDispatchObserver::new(
                                 plane.session_application.coordination(),
+                                plane.session_application.clone(),
+                                plane.execution.worker_recovery.clone(),
                             ),
                         ),
                         memory: memory.clone(),
@@ -527,7 +549,7 @@ fn registered_boundary_observation_preserves_original_memory_and_session_refusal
                     assert!(!observer.owns_dispatch_fence());
                     let result = if phase == "before" {
                         observer
-                            .before_settle(&dispatch, &claim, &state, true)
+                            .before_settle(&dispatch, &claim, &state, true, None)
                             .await
                     } else {
                         observer.after_settle(&dispatch, &claim, &state, true).await

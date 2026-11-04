@@ -40,14 +40,20 @@ async fn deployment_run_creates_session_and_executes_initial_events() {
     // C1 published Agent + valid Deployment -> Agent latest version is frozen;
     // C2 manual run -> ordinary Session with Deployment id;
     // C3 initial user Event -> ordinary Event executor commits the model response.
+    // C6 named Deployment -> its ordinary Session initially has that same
+    // human title; this changes no Run identity or replay/initial-Event owner.
     // C4 a projection read may observe the exact committed-prefix conflict;
+    // C7 paced observation stays inside the process's Org Read bucket; the
+    // same durable fact and original deadline still decide completion.
     // C5 lifecycle admission reconciles Resources on the default Tokio worker
     // stack. Effects: E1-E3 are the respective durable results above; E4 retries
     // only the unchanged GET; E5 the complete production recovery/admission chain
-    // returns without aborting its worker for stack exhaustion. K1 the sole
+    // returns without aborting its worker for stack exhaustion; E6 the ordinary
+    // Session initially displays the admitted Deployment name. K1 the sole
     // lifecycle recovery cycle enters
     // through a production task boundary, never a test-only stack override; K2
-    // C4 retries only the unchanged GET. D1: C1+C2+C3+C4+C5 -> E1+E2+E3+E4+E5.
+    // C4 retries only the unchanged GET.
+    // D1: C1+C2+C3+C4+C5+C6+C7 -> E1+E2+E3+E4+E5+E6.
     // The deterministic router owns an explicit
     // local sandbox, independent of optional host capabilities such as bwrap.
     // Sessions run on the co-located registered Worker over loopback, the
@@ -102,16 +108,13 @@ async fn deployment_run_creates_session_and_executes_initial_events() {
     let (status, session) = call(&app, "GET", &format!("/v1/sessions/{session_id}"), None).await;
     assert_eq!(status, StatusCode::OK, "C2");
     assert_eq!(session["deployment_id"], deployment_id);
+    assert_eq!(session["title"], "release-check", "C6");
 
-    let uri = format!("/v1/sessions/{session_id}/events");
     let observed = awaken_protocol_managed_testkit::wait_for_session_events(
         DurableFact::committed_event("agent.message"),
         std::time::Duration::from_secs(10),
         "Deployment initial Event response",
-        || async {
-            let (status, events) = call(&app, "GET", &uri, None).await;
-            (status.as_u16(), events)
-        },
+        || paced_events(&app, session_id),
         |events| {
             events.iter().any(|event| {
                 event["type"] == "agent.message"

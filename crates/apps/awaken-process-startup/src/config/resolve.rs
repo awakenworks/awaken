@@ -460,11 +460,7 @@ impl ResolvedDeployment {
                     })
                 })
                 .transpose()?)
-            .unwrap_or(if interactive_product {
-                awaken_control::ManagementIdentityMode::AwakenCloud
-            } else {
-                awaken_control::ManagementIdentityMode::SelfManaged
-            });
+            .unwrap_or(awaken_control::ManagementIdentityMode::SelfManaged);
         let cloud_models = overrides
             .cloud_models
             .or(file

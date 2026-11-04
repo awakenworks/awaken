@@ -2,7 +2,7 @@
 // @formal owner crates/apps/awaken-process-startup/src/worker_claimed_persistence/gate.rs
 // @formal reason: A per-instance one-shot poll cut exposes an existing final-admission boundary; it authorizes nothing.
 //! Controlled cuts only for this crate's original actual-HTTP fixtures.
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use tokio::sync::{Notify, Semaphore};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,6 +10,20 @@ pub(crate) enum FinalAdmissionCutKind {
     AbsentActivityReceipt,
     PreparedResumeReadValidation,
     PreparedResumeRootCommit,
+    /// After the typed settlement read returns its full prefix, before its
+    /// read-only transaction finishes. Armed by [`SettlementReadFault`].
+    SettlementAfterRead,
+}
+
+/// What the typed settlement read does after its real full-prefix read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettlementReadFault {
+    /// Unarmed: the original read finishes normally.
+    None = 0,
+    /// Hold the sole transaction connection until the request is aborted.
+    Hold = 1,
+    /// Lose the owned connection, so the original ROLLBACK reports failure.
+    LoseConnection = 2,
 }
 
 pub(crate) struct FinalAdmissionTestCut {
@@ -19,6 +33,9 @@ pub(crate) struct FinalAdmissionTestCut {
     read_basis_moves: AtomicUsize,
     reached: Notify,
     proceed: Semaphore,
+    settlement_fault: AtomicU8,
+    settlement_reads: AtomicUsize,
+    operator_reads: AtomicUsize,
 }
 impl FinalAdmissionTestCut {
     pub(crate) fn new(kind: FinalAdmissionCutKind) -> Self {
@@ -32,6 +49,9 @@ impl FinalAdmissionTestCut {
             read_basis_moves: AtomicUsize::new(0),
             reached: Notify::new(),
             proceed: Semaphore::new(0),
+            settlement_fault: AtomicU8::new(SettlementReadFault::None as u8),
+            settlement_reads: AtomicUsize::new(0),
+            operator_reads: AtomicUsize::new(0),
         }
     }
     pub(super) async fn pause(&self, kind: FinalAdmissionCutKind) {
@@ -80,5 +100,44 @@ impl FinalAdmissionTestCut {
     }
     pub(crate) fn release(&self) {
         self.proceed.add_permits(1);
+    }
+    pub(crate) fn arm_settlement(&self, fault: SettlementReadFault) {
+        self.settlement_fault.store(fault as u8, Ordering::SeqCst);
+    }
+    /// Typed settlement reads that completed their real full-prefix read
+    /// while a fault was armed.
+    pub(crate) fn settlement_reads(&self) -> usize {
+        self.settlement_reads.load(Ordering::SeqCst)
+    }
+    /// Operator-input reads whose own transaction committed.
+    pub(crate) fn operator_reads(&self) -> usize {
+        self.operator_reads.load(Ordering::SeqCst)
+    }
+    pub(super) async fn after_settlement_read(&self, connection: &mut sqlx::PgConnection) {
+        if self.kind != FinalAdmissionCutKind::SettlementAfterRead {
+            return;
+        }
+        match self.settlement_fault.load(Ordering::SeqCst) {
+            1 => {
+                self.settlement_reads.fetch_add(1, Ordering::SeqCst);
+                self.reached.notify_one();
+                std::future::pending::<()>().await;
+            }
+            2 => {
+                self.settlement_reads.fetch_add(1, Ordering::SeqCst);
+                // A statement error would only roll back the read; terminate
+                // this owned backend so the original ROLLBACK itself fails.
+                assert!(
+                    sqlx::query("SELECT pg_terminate_backend(pg_backend_pid())")
+                        .execute(connection)
+                        .await
+                        .is_err()
+                );
+            }
+            _ => {}
+        }
+    }
+    pub(super) fn observe_operator_read(&self) {
+        self.operator_reads.fetch_add(1, Ordering::SeqCst);
     }
 }

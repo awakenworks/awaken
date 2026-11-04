@@ -12,6 +12,13 @@ pub struct ServiceArgs {
     pub cloud_models: Option<crate::config::CloudModelMode>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConsoleArgs {
+    pub service: ServiceArgs,
+    pub token_file: Option<std::path::PathBuf>,
+    pub path: String,
+}
+
 /// One validated operator migration request shared by the product and
 /// role-specific binaries. Each reference is present only when the operator
 /// supplied its complete explicit authorization pair.
@@ -27,6 +34,7 @@ pub struct DatabaseMigrateArgs {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Command {
+    Console(ConsoleArgs),
     AllInOne(ServiceArgs),
     Control(ServiceArgs),
     Coordinator(ServiceArgs),
@@ -63,10 +71,18 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, Str
     if args.is_empty() {
         return Ok(Command::AllInOne(ServiceArgs::default()));
     }
+    if args[0].starts_with("--") && !matches!(args[0].as_str(), "--help" | "--version") {
+        if args.iter().any(|arg| is_help(arg)) {
+            return Ok(Command::Help);
+        }
+        return parse_service_args(&args).map(Command::AllInOne);
+    }
     let command = args.remove(0);
     match command.as_str() {
         "all-in-one" if args.iter().any(|arg| is_help(arg)) => Ok(Command::Help),
         "all-in-one" => parse_service_args(&args).map(Command::AllInOne),
+        "console" if args.iter().any(|arg| is_help(arg)) => Ok(Command::Help),
+        "console" => parse_console_args(&args).map(Command::Console),
         "control" => parse_control_args(&args),
         "coordinator" if args.iter().any(|arg| is_help(arg)) => Ok(Command::Help),
         "coordinator" => parse_service_args(&args).map(Command::Coordinator),
@@ -77,6 +93,43 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, Str
         "help" | "-h" | "--help" if args.is_empty() => Ok(Command::Help),
         other => Err(format!("unknown command {other:?}; run `awaken --help`")),
     }
+}
+
+fn parse_console_args(args: &[String]) -> Result<ConsoleArgs, String> {
+    let mut service = Vec::new();
+    let mut token_file = None;
+    let mut path = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(a, b)| (a, Some(b)));
+        if matches!(flag, "--path" | "--token-file") {
+            let value = if let Some(value) = inline {
+                value
+            } else {
+                index += 1;
+                args.get(index)
+                    .map(String::as_str)
+                    .ok_or_else(|| format!("{flag} requires a value"))?
+            };
+            let value = parse_exact_value(Some(value), flag)?;
+            match flag {
+                "--path" if path.is_none() => path = Some(value),
+                "--token-file" if token_file.is_none() => token_file = Some(value.into()),
+                _ => return Err(format!("duplicate console option {flag}")),
+            }
+        } else {
+            service.push(arg.clone());
+        }
+        index += 1;
+    }
+    Ok(ConsoleArgs {
+        service: parse_service_args(&service)?,
+        token_file,
+        path: path.unwrap_or_else(|| "/".into()),
+    })
 }
 
 fn parse_control_args(args: &[String]) -> Result<Command, String> {
@@ -375,7 +428,7 @@ fn is_help(value: &str) -> bool {
 
 pub fn print_help() {
     println!(
-        "Awaken\n\nUSAGE:\n    awaken [COMMAND] [OPTIONS]\n\nRunning `awaken` without a command is the same as `awaken all-in-one`.\n\nCOMMANDS:\n    all-in-one                      Run Control, Coordinator, and the local Worker together\n    control                         Run only the authoring and publication service\n    coordinator                     Run only Session, Run, Dispatch, and Worker coordination\n    control iam profile             Print the compiled Workspace IAM profile\n    control iam profile runtime     Print the compiled Hosted Runtime IAM profile\n    control surface profile runtime Print the hosted Control-to-Coordinator route profile\n    database migrate                Verify installation identity, apply deployment schema migrations, and exit\n                                    (a Local all-in-one with an empty data directory initializes itself)\n    doctor [--json]                 Check configuration, storage, and listener readiness\n    doctor acp [--json] [--probe] [--config PATH]\n                                    Discover local agents; optionally negotiate an installed adapter\n    config [--json]                 Print effective, redacted configuration\n    version                         Print the installed version\n\nOPTIONS:\n    --config PATH                  Read typed configuration from PATH\n    --port PORT                    Override the listen port\n    --data-dir PATH                Override the persistent data root (default ~/.awaken; also database migrate)\n    --no-browser                   Do not open the browser\n    --identity-mode MODE           no-login, self-managed, or awaken-cloud\n    --cloud-models MODE            disabled or enabled (requires awaken-cloud identity)\n    --initialize-installation      Database-migrate-only first-install switch\n    --initialization-reference REF Required operator reference authorizing initialization\n    --adopt-unbound-existing       Database-migrate-only legacy adoption switch\n    --adoption-reference REF       Required operator reference authorizing legacy adoption\n    -h, --help                     Print this help\n\nThe execution service is the separate `awaken-worker` binary."
+        "Awaken\n\nUSAGE:\n    awaken [COMMAND] [OPTIONS]\n\nRunning `awaken` without a command is the same as `awaken all-in-one`.\nLocal startup defaults to embedded IAM and BYOK; Cloud access is explicitly selected.\n\nCOMMANDS:\n    console                         Reopen and authorize the running local console (no restart)\n    all-in-one                      Run Control, Coordinator, and the local Worker together\n    control                         Run only the authoring and publication service\n    coordinator                     Run only Session, Run, Dispatch, and Worker coordination\n    control iam profile             Print the compiled Workspace IAM profile\n    control iam profile runtime     Print the compiled Hosted Runtime IAM profile\n    control surface profile runtime Print the hosted Control-to-Coordinator route profile\n    database migrate                Verify installation identity, apply deployment schema migrations, and exit\n                                    (a Local all-in-one with an empty data directory initializes itself)\n    doctor [--json]                 Check configuration, storage, and listener readiness\n    doctor acp [--json] [--probe] [--config PATH]\n                                    Discover local agents; optionally negotiate an installed adapter\n    config [--json]                 Print effective, redacted configuration\n    version                         Print the installed version\n\nOPTIONS:\n    --config PATH                  Read typed configuration from PATH\n    --port PORT                    Override the listen port\n    --data-dir PATH                Override the persistent data root (default ~/.awaken; also database migrate)\n    --no-browser                   Do not open the browser; console prints a one-time handoff\n    --path PATH                    Console-only target page (default /)\n    --token-file PATH              Console-only current Org administrator credential file\n    --identity-mode MODE           no-login, self-managed, or awaken-cloud\n    --cloud-models MODE            disabled or enabled (requires awaken-cloud identity)\n    --initialize-installation      Database-migrate-only first-install switch\n    --initialization-reference REF Required operator reference authorizing initialization\n    --adopt-unbound-existing       Database-migrate-only legacy adoption switch\n    --adoption-reference REF       Required operator reference authorizing legacy adoption\n    -h, --help                     Print this help\n\nThe execution service is the separate `awaken-worker` binary."
     );
 }
 
@@ -408,12 +461,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn console_recovery_reuses_service_options_without_starting_a_service() {
+        // DT-CONSOLE parser: R1 omitted target -> /; R2 config/data/port plus
+        // target/operator file -> one Console command. R3 missing or duplicate
+        // recovery values/unknown flags -> refuse, never start AllInOne.
+        let Command::Console(default) = parse_args(["console".into()]).unwrap() else {
+            panic!("console command");
+        };
+        assert_eq!(default.path, "/");
+        let args = [
+            "console",
+            "--port",
+            "8081",
+            "--data-dir",
+            "/local",
+            "--path=/w/default/overview?tab=active",
+            "--token-file",
+            "/operator",
+            "--no-browser",
+        ];
+        let Command::Console(parsed) = parse_args(args.map(str::to_owned)).unwrap() else {
+            panic!("console command");
+        };
+        assert_eq!(parsed.service.port, Some(8081));
+        assert_eq!(parsed.service.data_dir, Some("/local".into()));
+        assert!(parsed.service.no_browser);
+        assert_eq!(parsed.token_file, Some("/operator".into()));
+        assert_eq!(parsed.path, "/w/default/overview?tab=active");
+        for args in [
+            vec!["console", "--path"],
+            vec!["console", "--path=/", "--path=/other"],
+            vec!["console", "--unknown"],
+        ] {
+            assert!(parse_args(args.into_iter().map(str::to_owned)).is_err());
+        }
+    }
+
+    #[test]
     fn command_line_modes_are_explicit() {
         // Cause/effect decision table:
         // R1 no command -> the canonical all-in-one role; R2 each service name ->
         // exactly that service role; R3 Control IAM suffix -> the matching report;
         // R4 retired overlapping names -> reject instead of preserving a second
-        // command path; R5 service options -> stay attached to the selected role;
+        // command path; R5 service options -> stay attached to the selected role,
+        // including the implicit all-in-one role. Initialization flags still
+        // require the explicit database command and cannot authorize startup;
         // R6 bare/configured doctor -> deployment checks; R7 doctor acp -> the
         // existing runtime-specific diagnostic owner; invalid mixtures -> reject.
         assert_eq!(
@@ -518,6 +610,16 @@ mod tests {
                 port: Some(9123),
                 ..Default::default()
             })
+        );
+        assert_eq!(
+            parse_args(["--port".into(), "9123".into()]).unwrap(),
+            parse_args(["all-in-one".into(), "--port".into(), "9123".into()]).unwrap()
+        );
+        assert!(parse_args(["--initialize-installation".into()]).is_err());
+        assert!(parse_args(["--unknown-option".into()]).is_err());
+        assert_eq!(
+            parse_args(["--port".into(), "9123".into(), "--help".into()]).unwrap(),
+            Command::Help
         );
         assert_eq!(
             parse_args([

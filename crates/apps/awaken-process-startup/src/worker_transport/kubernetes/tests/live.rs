@@ -8,10 +8,8 @@ use awaken_container_contract::{K8sLedgerBinding, RequestJoin};
 use awaken_lease_testkit::ManualClock;
 use awaken_worker_contract::{WorkerCurrentSource, WorkerIncarnationSource};
 
-use awaken_coordinator_client::{WorkerControlClient, dispatch_transport_with_upstream};
-use awaken_dispatch::{
-    AttemptAdmission, RunClaim, RunDispatch, SqliteDispatchStore, WorkerHeartbeat,
-};
+use awaken_coordinator_client::{WorkerControlClient, worker_transports_with_upstream};
+use awaken_dispatch::{AttemptAdmission, RunClaim, SqliteDispatchStore, WorkerHeartbeat};
 use awaken_dispatch_http::{
     RegisteredDispatchDependencies, WorkerDispatchService, dispatch_transport_router_with_service,
 };
@@ -169,7 +167,7 @@ async fn coordinator(
         authenticator: transport.authenticator(),
         lease_policy: Arc::new(FixedWorkerLeasePolicy::new(TTL)),
         registry_ttl_ms: TTL,
-        recovery,
+        recovery: Arc::new(awaken_dispatch_erasure::LocalCommitAdapter::projected_shared(recovery)),
         execution_bindings: Some(transport.binding_source().unwrap()),
         execution_stops: Some(transport.stop_source().unwrap()),
         ..worker_dispatch_dependencies(store.clone(), directory, clock)
@@ -205,6 +203,9 @@ async fn real_pod_identity_survives_reopen_and_complete_evidence_retires_exact_a
     // stop OLD Pod using independent Coordinator credentials, no old token;
     // L5 C5 => the original physical slot is retired through the canonical exact
     // finish transition; L6 C6 => successor enters only on a fresh admission.
+    // L1b a current remote Native request publishes its compiled journal demand
+    // before enqueue. The claim decoder requires the same codec in the immutable
+    // manifest the Worker registered, for both the original and successor.
     // This covers real identity/retention/stop/retirement composition, NOT an
     // actual Native Worker process crash; the distributed k3d scenario owns that.
     if std::env::var("AWAKEN_K8S_E2E").as_deref() != Ok("1") {
@@ -488,14 +489,14 @@ async fn real_pod_identity_survives_reopen_and_complete_evidence_retires_exact_a
     let activation = model_only_activation("live-pod-stop");
     let model_activation = activation.clone();
     store
-        .enqueue(
-            RunDispatch::new(activation)
-                .with_placement(awaken_dispatch::PlacementRequirements::remote_required()),
-        )
+        .enqueue(remote_dispatch(activation))
         .await
-        .unwrap();
-    let old_dispatch =
-        dispatch_transport_with_upstream(&old_upstream, worker.snapshot.identity.clone());
+        .expect("L1b current remote Native request carries its journal demand");
+    let (old_dispatch, _) = worker_transports_with_upstream(
+        &old_upstream,
+        worker.snapshot.identity.clone(),
+        worker.snapshot.manifest.clone(),
+    );
     clock.set(100);
     let claimed = old_dispatch
         .claim(
@@ -594,13 +595,12 @@ async fn real_pod_identity_survives_reopen_and_complete_evidence_retires_exact_a
     );
     std::fs::write(&next_token, token(&accounts, &created[1], audience).await).unwrap();
     let next_upstream = upstream(&address, &created[1], &next_token);
-    let successor = WorkerControlClient::new(next_upstream.clone())
+    let next_registration = WorkerControlClient::new(next_upstream.clone())
         .register_classified("next-boot", manifest())
         .await
         .unwrap()
-        .worker
-        .snapshot
-        .identity;
+        .worker;
+    let successor = next_registration.snapshot.identity;
     let next_upstream = next_upstream.with_worker_identity(successor.clone());
     ready(
         &WorkerControlClient::new(next_upstream.clone()),
@@ -608,7 +608,11 @@ async fn real_pod_identity_survives_reopen_and_complete_evidence_retires_exact_a
         1,
     )
     .await;
-    let next_dispatch = dispatch_transport_with_upstream(&next_upstream, successor.clone());
+    let (next_dispatch, _) = worker_transports_with_upstream(
+        &next_upstream,
+        successor.clone(),
+        next_registration.snapshot.manifest,
+    );
     let next = RunClaim::from(
         &next_dispatch
             .claim(&successor.lease_owner(), TTL, &Default::default())
@@ -1059,6 +1063,4 @@ async fn real_pod_identity_survives_reopen_and_complete_evidence_retires_exact_a
         .unwrap();
 }
 
-use awaken_dispatch::{
-    DispatchClaims as _, DispatchControlReads as _, DispatchEnqueue as _, DispatchExecution as _,
-};
+use awaken_dispatch::{DispatchControlReads as _, DispatchEnqueue as _};

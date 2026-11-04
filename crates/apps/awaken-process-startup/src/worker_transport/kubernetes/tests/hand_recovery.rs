@@ -160,11 +160,7 @@ async fn lost_hand_result_keeps_opaque_occupied_but_exact_contained_exit_retires
         let run = activation.run_id.clone();
         let thread = activation.thread_id.clone();
         store
-            .enqueue(
-                awaken_dispatch::RunDispatch::new(activation.clone())
-                    .with_placement(awaken_dispatch::PlacementRequirements::remote_required())
-                    .with_worker_codec_requirements(),
-            )
+            .enqueue(remote_dispatch(activation.clone()))
             .await
             .unwrap();
         let mut snapshot = registered.snapshot;
