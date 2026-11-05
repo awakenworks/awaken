@@ -5,13 +5,14 @@ import { chmodSync, copyFileSync, mkdtempSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { initializeRecordingInstallation, recordingServiceEnvironment, releaseBinary } from "./support/all-in-one.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, "../..");
 // Installation proof must exercise the same optimized artifact we ship. Using
 // a debug binary here would make the recording slower and would not validate
 // the release packaging path requested by operators.
-const sourceBinary = resolve(repo, "target/release/awaken");
+const sourceBinary = releaseBinary(repo);
 const root = mkdtempSync(join(tmpdir(), "awaken-install-recording-"));
 const binary = join(root, "awaken");
 const config = join(root, "all-in-one.toml");
@@ -24,12 +25,7 @@ const origin = `http://127.0.0.1:${port}`;
 // but forwarding them into a freshly launched Awaken process both weakens the
 // boundary and triggers Awaken's ambient-secret fail-closed check. Provider
 // credentials must enter through provider-connections after startup.
-const serviceEnvironment = { ...process.env };
-for (const name of Object.keys(serviceEnvironment)) {
-  if (/(?:^|_)(?:API_KEY|ACCESS_TOKEN)$/i.test(name) || /^(?:GOOGLE_APPLICATION_CREDENTIALS|AZURE_OPENAI_API_KEY)$/i.test(name)) {
-    delete serviceEnvironment[name];
-  }
-}
+const serviceEnvironment = recordingServiceEnvironment();
 
 copyFileSync(sourceBinary, binary);
 chmodSync(binary, 0o755);
@@ -45,16 +41,17 @@ writeFileSync(config, [
 ].join("\n"));
 
 let output = "";
-const host = spawn(binary, ["all-in-one", "--config", config], {
-  cwd: root,
-  env: serviceEnvironment,
-  stdio: ["ignore", "pipe", "pipe"],
-});
-host.stdout.on("data", (chunk) => { output += chunk; });
-host.stderr.on("data", (chunk) => { output += chunk; });
-
+let host;
 let harness;
 try {
+  await initializeRecordingInstallation({ binary, config, root });
+  host = spawn(binary, ["all-in-one", "--config", config], {
+    cwd: root,
+    env: serviceEnvironment,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  host.stdout.on("data", (chunk) => { output += chunk; });
+  host.stderr.on("data", (chunk) => { output += chunk; });
   await waitForReady(host, origin, () => output);
   const receipt = output.split("\n").filter((line) =>
     /Awaken is ready|Console\s+http|Data\s+|Stop\s+Ctrl\+C/.test(line)
@@ -78,7 +75,7 @@ try {
   if (code !== 0) process.exitCode = code || 1;
 } finally {
   if (harness && harness.exitCode == null) harness.kill("SIGINT");
-  if (host.exitCode == null) {
+  if (host && host.exitCode == null) {
     host.kill("SIGINT");
     await Promise.race([exitCode(host), new Promise((resolveWait) => setTimeout(resolveWait, 3000))]);
   }

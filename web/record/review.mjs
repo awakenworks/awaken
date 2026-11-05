@@ -1,26 +1,32 @@
-// Deterministic 100-round review gate for product videos. Each round rotates a
-// different UX/marketing/testability lens across every flow and prints actionable
-// feedback on failure. This complements (not replaces) real recording + frame review.
+// Deterministic source review for product videos. Each declared rule runs once
+// against the current corpus and reports its actual result. Static source
+// checks complement, but never replace, live recording, frame review or user testing.
 
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { MARKETING_STORIES, PRODUCT_PROOFS } from "./catalog.mjs";
+import { readStorySource } from "./support/story-source.mjs";
+import { CAPTION_MAX_CPS, captionDuration } from "./support/video-quality.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const flowDir = resolve(here, "flows");
 const proofDir = resolve(here, "proofs");
 const flowNames = readdirSync(flowDir).filter((name) => name.endsWith(".mjs")).sort();
 const flows = new Map(flowNames.map((name) => [name, readFileSync(resolve(flowDir, name), "utf8")]));
+const stories = new Map([...flows.values()].map((source) => [source, readStorySource(source)]));
 const proofs = new Map(PRODUCT_PROOFS.map((slug) => [`${slug}.mjs`, readFileSync(resolve(proofDir, `${slug}.mjs`), "utf8")]));
 const harness = readFileSync(resolve(here, "harness.mjs"), "utf8");
 const readme = readFileSync(resolve(here, "README.md"), "utf8");
 
 const checks = [
   ["story order", () => eachFlow((name, source) => {
-    const intro = source.indexOf("await intro(");
-    const firstOperation = firstIndex(source, ["await click(", "await type(", "await say("]);
+    // Definitions of reusable UI helpers are not executed before the story.
+    // Check the filmed entry, rather than lexical order across the module.
+    const run = source.slice(source.indexOf("export async function run"));
+    const intro = run.indexOf("await intro(");
+    const firstOperation = firstIndex(run, ["await click(", "await type(", "await say("]);
     assert.ok(intro >= 0 && intro < firstOperation, `${name}: explain intent/function before UI operations`);
   })],
   ["executable claim", () => eachFlow((name, source) => {
@@ -38,7 +44,7 @@ const checks = [
   ["intent and function copy", () => eachFlow((name, source) => {
     const intro = source.match(/await intro\(\s*"([^"]+)",\s*"([^"]+)"/s);
     assert.ok(intro, `${name}: intro needs literal intent and capability copy`);
-    assert.ok(intro[1].length >= 35 && intro[2].length >= 35, `${name}: intro is too vague`);
+    assert.ok(intro.slice(1).every(text => /\p{Script=Han}/u.test(text) ? [...text].length >= 12 : text.length >= 35), `${name}: intro is too vague`);
   })],
   ["first-viewer task stakes", () => eachFlow((name, source) => {
     const job = storyLiteral(source, "job");
@@ -48,7 +54,7 @@ const checks = [
     assert.ok(job.length >= 8, `${name}: name the concrete job, not a fictional person`);
     assert.ok(stakes.length >= 55, `${name}: state a consequential failure, not a generic benefit`);
     assert.ok(handoff.length >= 55, `${name}: state what the result enables and where human authority remains`);
-    assert.ok(intro.length >= 55, `${name}: open with the job or risk instead of invented biography`);
+    assert.ok(/\p{Script=Han}/u.test(intro) ? [...intro].length >= 14 : intro.length >= 55, `${name}: open with the job or risk instead of invented biography`);
     assert.doesNotMatch(intro, /\b(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\b|\b\d{1,2}:\d{2}\b/i, `${name}: do not manufacture calendar pressure`);
   })],
   ["humanized story copy", () => eachFlow((name, source) => {
@@ -65,10 +71,9 @@ const checks = [
   })],
   ["brand close", () => {
     assert.match(harness, /Awaken Agents · work that can continue/);
-    assert.match(harness, /The conversation can end\. The work stays ready for whoever comes next\./);
-    assert.match(harness, /M14\.2 6h3\.6l8\.6 20h-3L16 8\.4 8\.6 26h-3Z/);
-    assert.match(harness, /#68ced9/);
-    assert.match(harness, /#a392ff/);
+    assert.match(harness, /showBrand\(activeStory\.aha, activeStory\.next_step\)/);
+    assert.match(harness, /renderBrandMarkSvg\("agents", "on-dark"\)/);
+    assert.doesNotMatch(harness, /data-silhouette=|data-role="decision"/);
     assert.match(harness, /cursor\.style\.opacity = "0"/);
     assert.match(harness, /cursor\.style\.opacity = "1"/);
     assert.doesNotMatch(harness, /rec-brand-mark::before|linear-gradient\(145deg,rgba\(205,80,108/);
@@ -76,7 +81,9 @@ const checks = [
   }],
   ["subtitle deliverables", () => {
     for (const extension of ["captions.json", ".vtt", ".srt"]) assert.ok(harness.includes(extension), `harness: missing ${extension}`);
-    assert.match(harness, /readingMs/);
+    assert.match(harness, /captionDuration\(text, holdMs\)/);
+    assert.equal(CAPTION_MAX_CPS, 17);
+    assert.equal(captionDuration("x".repeat(100), 3000), 5883);
   }],
   ["visible verification", () => {
     assert.match(harness, /Live verification/);
@@ -90,7 +97,9 @@ const checks = [
     assert.match(harness, /Recording stopped/);
   }],
   ["recording composition", () => {
-    assert.match(harness, /width: 1920, height: 1200/);
+    assert.match(harness, /width: VIDEO_QUALITY_FLOOR\.width, height: VIDEO_QUALITY_FLOOR\.height/);
+    assert.match(harness, /recordVideo: \{ dir: rawDir, size: SIZE \}/);
+    assert.match(harness, /scale=\$\{OUTPUT_SIZE\.width\}:\$\{OUTPUT_SIZE\.height\}:flags=lanczos/);
     assert.match(harness, /videoStartedAt/);
     assert.match(harness, /classList\.toggle\("top", targetIsLow\)/);
     assert.match(harness, /AWAKEN_RECORD_KEEP_WEBM/);
@@ -109,14 +118,14 @@ const checks = [
     assert.doesNotMatch(source, /mock|fake response/i, `${name}: scripted model result presented as real`);
   })],
   ["state runtime proof", () => {
-    const source = requiredProof("06-ai-state-machine.mjs");
-    assert.match(source, /Try draft\|试运行草稿/);
+    const source = requiredFlow("09-read-before-write.mjs");
+    assert.match(source, /Start published test\|启动已发布版本测试/);
     assert.match(source, /State Machine blocks the unread write at runtime/);
-    assert.match(source, /details\[data-tool="write"\]/);
-    assert.match(source, /writeCard\.locator\("summary"\)\.click\(\)/);
+    assert.match(source, /getByRole\("region", \{ name: \/Tool write\|工具 write\//);
+    assert.doesNotMatch(source, /details\[data-tool="write"\]/);
   }],
   ["repeat-safe state", () => {
-    const source = requiredProof("06-ai-state-machine.mjs");
+    const source = requiredFlow("09-read-before-write.mjs");
     assert.match(source, /from: \["read", "written"\]/);
     assert.match(source, /arrayContaining\(\["read", "written"\]\)/);
   }],
@@ -128,7 +137,7 @@ const checks = [
     assert.match(source, /deniedResult\?\.is_error\)\.toBe\(true\)/);
     assert.match(source, /latestIdle\?\.stop_reason\?\.type/);
     assert.match(source, /not\.toContain\("AWAKEN_APPROVAL_PROOF"\)/);
-    assert.doesNotMatch(requiredProof("06-ai-state-machine.mjs"), /\bRead\(|\bWrite\(/);
+    assert.doesNotMatch(requiredFlow("09-read-before-write.mjs"), /\bRead\(|\bWrite\(/);
   }],
   ["credential safety", () => {
     const source = requiredProof("01-connect-model.mjs");
@@ -143,7 +152,8 @@ const checks = [
   ["single model-connection workflow", () => {
     const source = requiredProof("01-connect-model.mjs");
     for (const claim of [
-      "Provider connections",
+      "Add model access",
+      "Configure model access",
       "Verify & import models",
       "connected model is immediately discoverable for Agent authoring",
       "/v1/config/provider-connections",
@@ -169,19 +179,31 @@ const checks = [
     }
   }],
   ["interaction pacing", () => eachFlow((name, source) => {
-    assert.match(source, /await wait\(/, `${name}: add a visual settle after interaction`);
+    // A measured narration beat already owns reading/settling time. Requiring
+    // an extra arbitrary sleep would duplicate that owner in tutorial flows.
+    assert.match(source, /await (?:wait|beat)\(/, `${name}: allow the viewer to inspect an interaction`);
   })],
   ["caption-scene coupling", () => {
     const overview = requiredFlow("00-awaken-agents-overview.mjs");
-    const focusedBeats = matches(overview, /await beat\(/g);
-    assert.ok(
-      focusedBeats >= 3 && focusedBeats <= 4,
-      "overview: focus the few pieces of evidence that close one human story",
-    );
+    // The original reviewer owns this source gate. A short beat count did not
+    // expose tasks completed before capture; visible submission must precede
+    // waiting for the model. Frame/user review still owns comprehensibility.
+    const preparation = overview.slice(overview.indexOf("export async function prepare"), overview.indexOf("async function waitForCustomerReply"));
+    const visible = overview.slice(overview.indexOf("export async function run"));
+    assert.doesNotMatch(preparation, /\/events|sendManagedEvents|waitForCustomerReply/,
+      "overview: preparation must not complete the task before capture");
+    // With two turns, the later send must not conceal a missing first send.
+    // Bound the original submission check to the first result wait.
+    const firstResult = visible.indexOf("await waitForCustomerReply(");
+    assert.ok(firstResult >= 0, "overview: record the first model result checkpoint");
+    assert.match(visible.slice(0, firstResult), /await type\(composer,[\s\S]*?await composer\.press\("Enter"\);/,
+      "overview: record task submission before the model result");
     assert.match(harness, /\.rec-focus/);
   }],
   ["no static pauses", () => {
-    assert.match(harness, /Math\.min\(5200,/);
+    // Reading dwell belongs to the measured caption, not an arbitrary cap;
+    // only unexplained product waits are constrained here.
+    assert.doesNotMatch(harness, /Math\.min\(5200,/);
     eachFlow((name, source) => {
       for (const match of source.matchAll(/await wait\(([0-9_]+)\)/g)) {
         const milliseconds = Number(match[1].replaceAll("_", ""));
@@ -195,7 +217,7 @@ const checks = [
     assert.match(authoring, /status\(\)\)\.toBe\(404\)/);
     assert.match(authoring, /publication\.source_revision/);
     assert.match(authoring, /Message to agent over AG-UI/);
-    assert.match(authoring, /protocols#protocol-ag-ui/);
+    assert.match(authoring, /protocols(?:\(\?:\\\?\[\^#\]\*\)\?)?#protocol-ag-ui/);
     assert.match(authoring, /RUN_FINISHED/);
     assert.doesNotMatch(authoring, /Memory & resources|Memory 与资源/);
   }],
@@ -207,11 +229,11 @@ const checks = [
     assert.match(tools, /config\.mcp_servers/);
   }],
   ["Memory effect proof", () => {
-    const memory = requiredProof("04-resources-transparency.mjs");
+    const memory = requiredFlow("08-durable-memory.mjs");
     assert.ok(matches(memory, /createManagedSession\(/g) >= 2, "memory: use two fresh sessions");
     assert.match(memory, /memory\.content/);
-    assert.match(memory, /Human approval is required before every external side effect/);
-    assert.match(memory, /release-policy\.txt/);
+    assert.match(memory, /durablePolicy, hasWritingPreferenceFacts/);
+    assert.match(memory, /customer-preferences\.txt/);
     assert.match(memory, /publication\.agent_inputs\.inputs/);
     assert.doesNotMatch(memory, /Save resources|保存资源/);
   }],
@@ -226,29 +248,28 @@ const checks = [
   }],
   ["customer relationship objective", () => eachFlow((name, source) => {
     for (const field of ["loyalty", "satisfaction", "advocacy"]) {
-      assert.match(source, new RegExp(`${field}:\\s*["']`), `${name}: explain how this story strengthens ${field}`);
+      assert.ok(storyLiteral(source, field), `${name}: explain how this story strengthens ${field}`);
     }
   })],
   ["complete close and bounded capture", () => {
     assert.match(harness, /MAX_FLOW_MS = 480_000/);
     assert.match(harness, /Runtime waits are editorially cut only after their real checkpoint succeeds/);
-    assert.match(harness, /await showBrand\("The conversation can end/);
+    assert.match(harness, /await showBrand\(activeStory\.aha, activeStory\.next_step\)/);
   }],
 ];
 
-for (let round = 1; round <= 100; round += 1) {
-  const [name, check] = checks[(round - 1) % checks.length];
+for (const [index, [name, check]] of checks.entries()) {
   try {
     check();
-    console.log(`[review ${String(round).padStart(3, "0")}/100] PASS · ${name}`);
+    console.log(`[review ${String(index + 1).padStart(3, "0")}/${checks.length}] PASS · ${name}`);
   } catch (error) {
-    console.error(`[review ${String(round).padStart(3, "0")}/100] FIX · ${name} · ${error.message}`);
+    console.error(`[review ${String(index + 1).padStart(3, "0")}/${checks.length}] FIX · ${name} · ${error.message}`);
     process.exitCode = 1;
     break;
   }
 }
 
-if (!process.exitCode) console.log("[review] 100/100 UX and product-claim rounds passed");
+if (!process.exitCode) console.log(`[review] ${checks.length}/${checks.length} static source checks passed; live recording and frame/user review remain required`);
 
 function eachFlow(check) {
   for (const [name, source] of flows) check(name, source);
@@ -267,7 +288,7 @@ function requiredProof(name) {
 }
 
 function storyLiteral(source, field) {
-  const value = source.match(new RegExp(`${field}:\\s*(["'])(.*?)\\1`))?.[2];
+  const value = stories.get(source)?.[field];
   assert.ok(value, `missing story.${field}`);
   return value;
 }

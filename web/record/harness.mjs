@@ -10,21 +10,35 @@
 // viewer can follow the clicks. Usage: node harness.mjs <flow-slug>
 
 import { chromium, expect } from "@playwright/test";
+import { renderBrandMarkSvg } from "@awaken/ui/brand";
 import { createHash } from "node:crypto";
-import { mkdirSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
+import { MARKETING_STORIES, RECORDING_EDITION, VALUE_STORIES, recordingEvidence } from "./catalog.mjs";
+import { initializeRecordingInstallation, recordingServiceEnvironment, releaseBinary } from "./support/all-in-one.mjs";
+import { VIDEO_QUALITY_FLOOR, captionDuration, cursorMoveDuration, editorialDetailCut, hasVisibleStreamGrowth, inspectVideoProbe, observeLivePreview, runtimeWaitCuts, videoProbeArgs } from "./support/video-quality.mjs";
+import { replaceRecordingValue } from "./support/typing.mjs";
+import { validateStory } from "./support/story-source.mjs";
+import { installTrajectoryCapture } from "./support/trajectory.mjs";
+import { replayConversation, replayStory } from "./support/trajectory-replay.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const slug = process.argv[2];
-if (!slug) {
+if (!slug || !MARKETING_STORIES.includes(slug)) {
   console.error("usage: harness.mjs <flow-slug>  (e.g. 01-connect-model)");
   process.exit(1);
 }
-const OWNS_RESTARTABLE_ALL_IN_ONE = slug === "05-survive-restart";
+const OWNS_RESTARTABLE_ALL_IN_ONE = ["05-survive-restart", "19-resume-local-session"].includes(slug);
+const replayBundle = process.env.AWAKEN_RECORD_REPLAY_BUNDLE
+  ? JSON.parse(readFileSync(process.env.AWAKEN_RECORD_REPLAY_BUNDLE, "utf8")) : null;
+if (replayBundle && replayBundle.source.story !== slug) throw new Error("Replay source story does not match the selected recording");
+const artifactSlug = replayBundle ? `${slug}-ui-replay` : slug;
+const evidence = recordingEvidence(slug, { replay: Boolean(replayBundle) });
+const provenanceLabel = `Source preview · ${evidence.label}`;
 const RESTART_PORT = Number(process.env.AWAKEN_RECORD_RESTART_PORT ?? 38083);
 const OWNED_ORIGIN = `http://127.0.0.1:${RESTART_PORT}`;
 const BACKEND = OWNS_RESTARTABLE_ALL_IN_ONE ? OWNED_ORIGIN : process.env.BACKEND_URL ?? "http://127.0.0.1:38080";
@@ -36,21 +50,33 @@ if (OWNS_RESTARTABLE_ALL_IN_ONE) {
   process.env.BACKEND_URL = BACKEND;
   process.env.CONSOLE_URL = CONSOLE;
 }
-// Match the existing Remotion demo baseline instead of quietly downgrading the
-// release artifact to the smaller browser-recording default.
-const SIZE = { width: 1920, height: 1200 };
+// A laptop-sized logical viewport makes the task and result readable when a
+// finished film is viewed below full resolution. The separate media contract
+// still exports the original 1920×1200 deliverable; focus/cursor math follows
+// the actual viewport rather than those output pixels.
+const SIZE = { width: 1280, height: 800 };
+let cursorPosition = { x: SIZE.width / 2, y: SIZE.height / 2 };
+const OUTPUT_SIZE = { width: VIDEO_QUALITY_FLOOR.width, height: VIDEO_QUALITY_FLOOR.height };
+const brandMark = renderBrandMarkSvg("agents", "on-dark");
+if (SIZE.width * OUTPUT_SIZE.height !== SIZE.height * OUTPUT_SIZE.width) {
+  throw new Error("recording viewport and output must share an aspect ratio");
+}
 const outDir = resolve(here, "out");
 const repoRoot = resolve(here, "../..");
 const browserState = resolve(here, "../../.recording-awaken/browser-state.json");
 mkdirSync(outDir, { recursive: true });
-const rawDir = resolve(outDir, `.raw-${slug}`);
+const rawDir = resolve(outDir, `.raw-${artifactSlug}`);
 rmSync(rawDir, { recursive: true, force: true });
-for (const artifact of [slug, `${slug}.failed`]) {
-  for (const extension of ["mp4", "webm", "captions.json", "vtt", "srt", "story.json", "png"]) {
+// Retain previously accepted media until the new take has passed every product
+// checkpoint and video probe. The release manifest still rejects stale hashes.
+for (const artifact of [`${artifactSlug}.failed`]) {
+  for (const extension of ["mp4", "webm", "captions.json", "vtt", "srt", "story.json", "png", "poster.png", "end.png"]) {
     rmSync(resolve(outDir, `${artifact}.${extension}`), { force: true });
   }
   rmSync(resolve(outDir, `${artifact}.mp4.tmp.mp4`), { force: true });
 }
+rmSync(resolve(outDir, `${artifactSlug}.webm`), { force: true });
+rmSync(resolve(outDir, `${artifactSlug}.mp4.tmp.mp4`), { force: true });
 const captions = [];
 // Chromium's screencast clock and the subtitle wall clock do not preserve a
 // laptop sleep in the same way. Keep macOS awake for the whole harness process
@@ -80,6 +106,8 @@ const MAX_PROCESS_MS = 1_200_000;
 let activeStory;
 let flowSourceSha256;
 const harnessSha256 = sha256(readFileSync(fileURLToPath(import.meta.url)));
+const trajectorySupportHashes = Object.fromEntries(["trajectory.mjs", "trajectory-replay.mjs"].map(name =>
+  [name, sha256(readFileSync(resolve(here, "support", name)))]));
 let failureReason;
 let videoStartedAt = 0;
 let videoStartedActiveAt = 0;
@@ -87,6 +115,9 @@ let suspendedWallMs = 0;
 let suspensionFailure;
 let editorialCutMs = 0;
 const videoCuts = [];
+const detailCuts = [];
+const livePreviews = [];
+const cursorMotions = [];
 
 // A laptop sleep or suspended desktop task must not turn a healthy 45-second
 // story into an immediate timeout on resume. Count responsive event-loop time;
@@ -237,14 +268,16 @@ try {
   process.exit(1);
 }
 
-const browser = await chromium.launch({ args: ["--force-color-profile=srgb"] });
+const browser = await chromium.launch({ args: ["--force-color-profile=srgb"], ignoreDefaultArgs: ["--hide-scrollbars"] });
 const contextOptions = {
   viewport: SIZE,
   deviceScaleFactor: 1,
-  colorScheme: "dark",
+  colorScheme: process.env.AWAKEN_RECORD_COLOR_SCHEME ?? "dark",
+  // Playwright pads rather than upscales when recordVideo exceeds viewport.
+  // Capture exact product pixels here; the one encoder below owns upscaling.
   recordVideo: { dir: rawDir, size: SIZE },
 };
-const setupToken = process.env.AWAKEN_RECORD_SETUP_TOKEN?.trim();
+const setupToken = ownedAllInOne?.setupToken ?? process.env.AWAKEN_RECORD_SETUP_TOKEN?.trim();
 let ctx;
 if (setupToken) {
   const handoff = await browser.newContext(contextOptions);
@@ -253,6 +286,7 @@ if (setupToken) {
   });
   if (exchange.ok()) {
     await handoff.storageState({ path: browserState });
+    chmodSync(browserState, 0o600);
     ctx = handoff;
   } else if (exchange.status() === 401) {
     await handoff.close();
@@ -267,15 +301,16 @@ ctx ??= await browser.newContext({
 ctx.setDefaultTimeout(15_000);
 ctx.setDefaultNavigationTimeout(20_000);
 // Default scope — go straight to the local Workspace after browser authentication.
-await ctx.addInitScript(() => {
+await ctx.addInitScript((theme) => {
   try {
     localStorage.setItem("awaken.console.locale", "en");
-    localStorage.setItem("awaken.theme", "dark");
+    localStorage.setItem("awaken.theme", theme);
   } catch {
     /* first navigation may run before storage is available */
   }
-});
+}, process.env.AWAKEN_RECORD_COLOR_SCHEME ?? "dark");
 let page;
+let trajectory, trajectoryReceipt;
 let introCount = 0;
 let checkpointCount = 0;
 let ahaCount = 0;
@@ -297,8 +332,7 @@ async function authenticateBrowser() {
 
 // ---- injected demo chrome: caption bar + fake cursor (not product DOM) ----
 async function installChrome() {
-  await page.addStyleTag({
-    content: `
+  const styles = `
       #rec-cap{position:fixed;left:50%;bottom:36px;transform:translateX(-50%);z-index:2147483646;
         max-width:78%;padding:14px 22px;border-radius:12px;font:500 20px/1.4 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto;
         color:#f1f6f8;background:rgba(14,23,28,.9);border:1px solid rgba(87,195,209,.38);
@@ -306,6 +340,10 @@ async function installChrome() {
         opacity:0;transition:opacity .35s ease;pointer-events:none;letter-spacing:.2px}
       #rec-cap.on{opacity:1}
       #rec-cap.top{top:36px;bottom:auto}
+      #rec-provenance{position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:2147483646;
+        max-width:45%;padding:4px 8px;border-radius:6px;pointer-events:none;
+        font:500 11px/1.3 var(--aw-font-body);color:var(--aw-muted);background:var(--aw-surface);
+        border:1px solid var(--aw-border)}
       #rec-proof{position:fixed;right:28px;top:72px;z-index:2147483646;max-width:520px;
         padding:9px 13px;border-radius:9px;font:600 14px/1.35 ui-sans-serif,system-ui;
         color:#d6dde1;background:rgba(19,30,35,.94);border:1px solid rgba(87,195,209,.38);
@@ -331,18 +369,32 @@ async function installChrome() {
         opacity:0;transition:opacity .45s ease;pointer-events:none}
       #rec-brand.on{opacity:1}
       #rec-brand-lockup{display:flex;align-items:center;gap:20px;color:#f1f6f8;text-shadow:0 12px 50px rgba(0,0,0,.45)}
-      #rec-brand-lockup svg{width:92px;height:92px;filter:drop-shadow(0 8px 30px rgba(63,179,194,.16))}
-      #rec-brand-copy{font:800 76px/.84 ui-sans-serif,system-ui,-apple-system,"Segoe UI";letter-spacing:-3px}
-      #rec-brand-copy small{display:block;margin-top:12px;color:#93a0a7;font:650 19px/1 ui-sans-serif,system-ui;
+      #rec-brand-lockup svg{width:44px;height:44px;filter:drop-shadow(0 8px 30px rgba(63,179,194,.16))}
+      #rec-brand-copy{font:750 36px/.95 ui-sans-serif,system-ui,-apple-system,"Segoe UI";letter-spacing:-1px}
+      #rec-brand-copy small{display:block;margin-top:7px;color:#93a0a7;font:650 12px/1 ui-sans-serif,system-ui;
         letter-spacing:8px;text-transform:uppercase}
-      #rec-brand-line{max-width:980px;color:#d6dde1;font:500 30px/1.45 ui-sans-serif,system-ui;
-        text-align:center;letter-spacing:.1px}
+      #rec-brand-line{max-width:980px;color:#f1f6f8;font:700 46px/1.2 ui-sans-serif,system-ui;
+        text-align:center;letter-spacing:.1px;text-wrap:balance}
+      #rec-brand-next{max-width:980px;color:#93a0a7;font:500 20px/1.4 ui-sans-serif,system-ui;text-align:center}
       @keyframes rec-tap{0%{transform:scale(1)}40%{transform:scale(.7)}100%{transform:scale(1)}}
       @keyframes rec-pulse{0%,100%{opacity:.35;transform:scale(.8)}50%{opacity:1;transform:scale(1.2)}}
       @keyframes rec-focus{from{box-shadow:0 0 0 0 rgba(87,195,209,.08)}to{box-shadow:0 0 0 9px rgba(87,195,209,.16)}}
-    `,
-  });
-  await page.evaluate(() => {
+    `;
+  await page.evaluate(({ initialX, initialY, brandMark, provenanceLabel, styles }) => {
+    // Caption/target/navigation calls share one stylesheet in this document.
+    if (!document.getElementById("rec-chrome-style")) {
+      const style = document.createElement("style");
+      style.id = "rec-chrome-style";
+      style.textContent = styles;
+      document.head.appendChild(style);
+    }
+    if (!document.getElementById("rec-provenance")) {
+      const provenance = document.createElement("div");
+      provenance.id = "rec-provenance";
+      provenance.setAttribute("aria-hidden", "true");
+      provenance.textContent = provenanceLabel;
+      document.body.appendChild(provenance);
+    }
     if (!document.getElementById("rec-cap")) {
       const c = document.createElement("div");
       c.id = "rec-cap";
@@ -351,8 +403,8 @@ async function installChrome() {
     if (!document.getElementById("rec-cur")) {
       const k = document.createElement("div");
       k.id = "rec-cur";
-      k.style.left = "960px";
-      k.style.top = "600px";
+      k.style.left = `${Math.min(innerWidth - 12, Math.max(12, initialX))}px`;
+      k.style.top = `${Math.min(innerHeight - 12, Math.max(12, initialY))}px`;
       document.body.appendChild(k);
     }
     if (!document.getElementById("rec-proof")) {
@@ -363,10 +415,10 @@ async function installChrome() {
     if (!document.getElementById("rec-brand")) {
       const brand = document.createElement("div");
       brand.id = "rec-brand";
-      brand.innerHTML = '<div id="rec-brand-lockup"><svg viewBox="0 0 32 32" fill="none" aria-hidden="true"><path data-silhouette="A" d="M14.2 6h3.6l8.6 20h-3L16 8.4 8.6 26h-3Z" fill="#68ced9"></path><circle data-role="decision" cx="16" cy="20.2" r="2.5" fill="#a392ff"></circle></svg><div id="rec-brand-copy">Awaken<small>Agents</small></div></div><div id="rec-brand-line"></div>';
+      brand.innerHTML = `<div id="rec-brand-lockup">${brandMark}<div id="rec-brand-copy">Awaken<small>Agents</small></div></div><div id="rec-brand-line"></div><div id="rec-brand-next"></div>`;
       document.body.appendChild(brand);
     }
-  });
+  }, { initialX: cursorPosition.x, initialY: cursorPosition.y, brandMark, provenanceLabel, styles });
 }
 // Re-install after every full navigation (the injected nodes are wiped on reload).
 function attachPageNavigationHook() {
@@ -377,16 +429,19 @@ function attachPageNavigationHook() {
 
 const wait = (ms) => page.waitForTimeout(ms);
 
-function captionDuration(text, holdMs) {
-  const readingMs = Math.min(4800, 850 + [...text].length * 28);
-  return Math.min(5200, Math.max(holdMs ?? 0, readingMs));
-}
-
 async function trackSubtitle(text, holdMs) {
   const duration = captionDuration(text, holdMs);
   const startMs = timelineNow() - videoStartedActiveAt;
-  captions.push({ start_ms: startMs, end_ms: startMs + duration, text });
-  await wait(duration);
+  const caption = { start_ms: startMs, end_ms: startMs, text };
+  captions.push(caption);
+  // The active capture clock owns the visible interval. A timer can wake
+  // early; keep holding instead of declaring a future end that was not shown.
+  let remaining = duration;
+  while (remaining > 0) {
+    await wait(Math.ceil(remaining));
+    remaining = startMs + duration - (timelineNow() - videoStartedActiveAt);
+  }
+  caption.end_ms = timelineNow() - videoStartedActiveAt;
 }
 
 /** Show a caption ("narration") and hold for reading time proportional to length. */
@@ -409,16 +464,18 @@ async function clearCaption() {
   await wait(250);
 }
 
-async function showBrand(line) {
+async function showBrand(line, nextStep = "") {
   await installChrome().catch(() => {});
-  await page.evaluate((text) => {
+  await page.evaluate(({ text, nextStep }) => {
     const brand = document.getElementById("rec-brand");
     const subtitle = document.getElementById("rec-brand-line");
     const cursor = document.getElementById("rec-cur");
     if (subtitle) subtitle.textContent = text;
+    const next = document.getElementById("rec-brand-next");
+    if (next) next.textContent = nextStep;
     if (cursor) cursor.style.opacity = "0";
     brand?.classList.add("on");
-  }, line);
+  }, { text: line, nextStep });
   await wait(500);
 }
 
@@ -437,13 +494,17 @@ async function focus(locator) {
   await locator.waitFor({ state: "visible", timeout: 10_000 });
   await locator.scrollIntoViewIfNeeded({ timeout: 10_000 });
   await page.evaluate(() => document.querySelectorAll(".rec-focus").forEach((node) => node.classList.remove("rec-focus")));
-  await locator.evaluate((node) => node.classList.add("rec-focus"));
+  // Native input focus already highlights the whole shared composer. Narration
+  // must not add a second pulsing rectangle around its inner textarea.
+  await locator.evaluate((node) => {
+    if (!node.matches("input, textarea, select") && !node.classList.contains("ui-chat-composer")) node.classList.add("rec-focus");
+  });
   const box = await locator.boundingBox();
   await page.evaluate((targetIsLow) => {
     document.getElementById("rec-cap")?.classList.toggle("top", targetIsLow);
     document.getElementById("rec-proof")?.classList.toggle("low", targetIsLow);
   }, Boolean(box && box.y + box.height / 2 > SIZE.height * 0.58));
-  await cursorTo(locator);
+  await cursorTo(locator, "edge");
 }
 
 async function beat(text, locator, holdMs) {
@@ -454,10 +515,20 @@ async function beat(text, locator, holdMs) {
 /** Establish the story before operating the UI: why this matters, then what Awaken does. */
 async function intro(intent, capability) {
   introCount += 1;
-  await showBrand(intent);
+  const title = activeStory.title ?? intent;
+  await showBrand(title);
+  await expect(page.locator("#rec-brand")).toHaveCSS("opacity", "1");
+  await settleFrame();
+  // The first encoded frame starts on the ready title card, not navigation or
+  // an empty browser canvas. This uses the same cut and subtitle clock owner.
+  if (introCount === 1) {
+    const end = Date.now() - videoStartedAt;
+    videoCuts.push({ start_ms: 0, end_ms: end });
+    editorialCutMs += end;
+  }
   // The story is already the hero line on the brand canvas. Keep it in the
   // exported subtitle tracks without repeating it in a second on-screen box.
-  await trackSubtitle(intent, 3200);
+  await trackSubtitle(title, activeStory.title ? 2200 : 3200);
   await hideBrand();
   await say(capability, 3800);
   await clearCaption();
@@ -465,7 +536,7 @@ async function intro(intent, capability) {
 
 /** A recording is also a test: the named product claim must be observable or the run fails. */
 async function checkpoint(name, assertion) {
-  await showProof(`Live verification · ${name}`, "busy");
+  await showProof(replayBundle ? `Replay verification · ${name}` : `Live verification · ${name}`, "busy");
   try {
     await assertion();
     checkpointCount += 1;
@@ -478,37 +549,48 @@ async function checkpoint(name, assertion) {
 }
 
 /** A runtime claim must fail as soon as the product reports a terminal run error. */
-async function runtimeCheckpoint(name, assertion) {
-  const startedActive = activeNow();
+async function runtimeCheckpoint(name, assertion, { requireStreaming = false } = {}) {
   const startedWall = Date.now();
-  const result = await checkpoint(name, async () => {
-    const terminalFailure = page.locator('.ui-inline-notice[data-tone="warning"]').filter({
-      hasText: /Run failed|运行失败|retries_exhausted/,
-    }).first();
-    await Promise.race([
-      assertion(),
-      terminalFailure.waitFor({ state: "visible", timeout: 0 }).then(async () => {
-        const detail = (await terminalFailure.innerText()).replace(/\s+/g, " ").trim();
-        throw new Error(`runtime failed before the claimed effect: ${detail}`);
-      }),
-    ]);
-  });
-  const endedActive = activeNow();
-  const endedWall = Date.now();
-  const activeDuration = endedActive - startedActive;
-  if (activeDuration > 8_000) {
-    const cutStart = startedWall - videoStartedAt + 4_000;
-    const cutEnd = endedWall - videoStartedAt - 2_000;
-    if (cutEnd > cutStart) {
-      videoCuts.push({ start_ms: cutStart, end_ms: cutEnd });
-      editorialCutMs += activeDuration - 6_000;
-      console.log(`[record] editorial cut: removed ${Math.round(activeDuration - 6_000)}ms of runtime waiting`);
-    }
+  const finishObservation = await observeLivePreview(page, videoStartedAt);
+  let previews;
+  let result;
+  try {
+    result = await checkpoint(name, async () => {
+      const terminalFailure = page.locator('.ui-inline-notice[data-tone="warning"]').filter({
+        hasText: /Run failed|运行失败|retries_exhausted/,
+      }).first();
+      await Promise.race([
+        assertion(),
+        terminalFailure.waitFor({ state: "visible", timeout: 0 }).then(async () => {
+          const detail = (await terminalFailure.innerText()).replace(/\s+/g, " ").trim();
+          throw new Error(`runtime failed before the claimed effect: ${detail}`);
+        }),
+      ]);
+      previews = await finishObservation();
+      livePreviews.push({ checkpoint: name, required: requireStreaming, observations: previews });
+      if (requireStreaming && !hasVisibleStreamGrowth(previews)) {
+        throw new Error("the product did not paint visible progressive message text; no streaming claim is recorded");
+      }
+    });
+  } finally {
+    await finishObservation().catch(() => {});
   }
+  const endedWall = Date.now();
+  const cuts = runtimeWaitCuts(startedWall - videoStartedAt, endedWall - videoStartedAt, previews);
+  for (const cut of cuts) {
+    videoCuts.push(cut);
+    editorialCutMs += cut.end_ms - cut.start_ms;
+  }
+  if (cuts.length) console.log(`[record] editorial cut: removed ${cuts.reduce((sum, cut) => sum + cut.end_ms - cut.start_ms, 0)}ms of empty waiting; all observed live text retained`);
+  if (trajectory) await trajectory.checkpoint(name);
   return result;
 }
 
 async function showProof(text, tone, holdMs = 0) {
+  // DT-PRESENTATION: flagship success checks still execute and persist their
+  // receipts, but technical verification banners do not cover its story.
+  // Failures remain visible and block publication through the original gate.
+  if (VALUE_STORIES.includes(slug) && ["busy", "ok"].includes(tone)) return;
   await installChrome().catch(() => {});
   await page.evaluate(({ text, tone }) => {
     const proof = document.getElementById("rec-proof");
@@ -531,27 +613,48 @@ async function aha(text, holdMs = 4200) {
   await say(text, holdMs);
 }
 
-/** Glide the fake cursor to an element's centre (best-effort, purely visual). */
-async function cursorTo(locator) {
-  try {
-    await locator.scrollIntoViewIfNeeded({ timeout: 3000 });
-    const box = await locator.boundingBox();
-    if (box) {
-      await page.evaluate(
-        ([x, y]) => {
-          const k = document.getElementById("rec-cur");
-          if (k) {
-            k.style.left = `${x}px`;
-            k.style.top = `${y}px`;
-          }
-        },
-        [box.x + box.width / 2, box.y + box.height / 2],
-      );
-      await wait(560);
-    }
-  } catch {
-    /* cursor is best-effort */
-  }
+/** The existing CSS transition owns motion; calls await its actual end before
+ * a short dwell/click. Evidence and typing park beside, not over, the text. */
+async function cursorTo(locator, anchor = "center") {
+  await locator.scrollIntoViewIfNeeded({ timeout: 3000 });
+  const box = await locator.boundingBox();
+  const cursor = page.locator("#rec-cur");
+  const current = await cursor.boundingBox();
+  if (!box || !current) throw new Error("recording target or cursor has no visible geometry");
+  await expect(cursor).toHaveCSS("opacity", "1");
+  const viewport = page.viewportSize() ?? SIZE;
+  // Right of an inline heading is often the next sentence, not a blank margin.
+  // Park reading/typing in the leading gutter; clicks still target the center.
+  const x = Math.min(viewport.width - 12, Math.max(12, anchor === "edge" ? box.x - 20 : box.x + box.width / 2));
+  const y = Math.min(viewport.height - 12, Math.max(12, anchor === "edge" ? box.y + Math.min(24, box.height / 2) : box.y + box.height / 2));
+  const from = { x: current.x + current.width / 2, y: current.y + current.height / 2 };
+  const duration = cursorMoveDuration(Math.hypot(x - from.x, y - from.y));
+  const samples = await page.evaluate(async ({ x, y, duration, origin }) => {
+    const node = document.getElementById("rec-cur");
+    const positions = [];
+    let frame;
+    const sample = () => {
+      const rect = node.getBoundingClientRect();
+      positions.push({ at_ms: Date.now() - origin, x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 });
+      frame = requestAnimationFrame(sample);
+    };
+    sample();
+    try {
+      node.style.transitionDuration = `${duration}ms`;
+      node.style.left = `${x}px`;
+      node.style.top = `${y}px`;
+      await new Promise(requestAnimationFrame);
+      await Promise.all(node.getAnimations().filter(animation =>
+        "transitionProperty" in animation && ["left", "top"].includes(animation.transitionProperty),
+      ).map(animation => animation.finished));
+    } finally { cancelAnimationFrame(frame); }
+    const rect = node.getBoundingClientRect();
+    positions.push({ at_ms: Date.now() - origin, x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 });
+    return positions;
+  }, { x, y, duration, origin: videoStartedAt });
+  cursorPosition = { x, y };
+  cursorMotions.push({ from, to: cursorPosition, duration_ms: duration, anchor, samples });
+  await wait(150);
 }
 async function tap() {
   await page.evaluate(() => {
@@ -571,25 +674,34 @@ async function click(locator) {
   // outline before targeting the next control so a large focused container
   // cannot alter stacking or hit-testing for its sibling tabs and buttons.
   await page.evaluate(() => document.querySelectorAll(".rec-focus").forEach((node) => node.classList.remove("rec-focus")));
+  // Wait for the real control's visibility, stability and enabled state before
+  // placing the editorial cursor. Trial click performs no product command.
+  await locator.click({ trial: true, timeout: 15_000 });
   await cursorTo(locator);
   await tap();
   await locator.click();
-  await wait(400);
+  await settleFrame();
 }
-/** Type short labels visibly; fill long evidence atomically so recording cannot
+/** Type labels and ordinary task requests visibly; fill large evidence atomically so recording cannot
  * fail because a browser spends the interaction budget synthesizing keystrokes. */
 async function type(locator, text, opts = {}) {
   await page.evaluate(() => document.querySelectorAll(".rec-focus").forEach((node) => node.classList.remove("rec-focus")));
+  await locator.waitFor({ state: "visible", timeout: 15_000 });
+  await expect(locator).toBeEditable({ timeout: 15_000 });
   await cursorTo(locator);
   await tap();
   await locator.click();
-  await locator.fill("");
-  if (text.length <= (opts.sequentialLimit ?? 80)) {
-    await locator.pressSequentially(text, { delay: opts.delay ?? 28 });
-  } else {
-    await locator.fill(text);
-  }
-  await wait(text.length > (opts.sequentialLimit ?? 80) ? 700 : 300);
+  await cursorTo(locator, "edge");
+  await replaceRecordingValue(locator, text, opts);
+  await settleFrame();
+}
+
+/** Frame settling is visual pacing, never proof that a command completed. */
+async function settleFrame() {
+  await page.evaluate(async () => {
+    await document.fonts.ready;
+    await new Promise((resolveFrame) => requestAnimationFrame(() => requestAnimationFrame(resolveFrame)));
+  });
 }
 
 const api = {
@@ -611,6 +723,17 @@ const api = {
   tap,
   CONSOLE,
   SIZE,
+  omitDetails: async (label, action) => {
+    if (!VALUE_STORIES.includes(slug)) return action();
+    const start = Date.now() - videoStartedAt;
+    const before = { captions: captions.length, previews: livePreviews.length };
+    const result = await action();
+    const cut = editorialDetailCut(start, Date.now() - videoStartedAt,
+      captions.length - before.captions, livePreviews.length - before.previews);
+    videoCuts.push(cut); detailCuts.push({ label, ...cut });
+    editorialCutMs += cut.end_ms - cut.start_ms;
+    return result;
+  },
   restartAllInOne: async () => {
     if (!ownedAllInOne) throw new Error("this story does not own a restartable all-in-one process");
     return ownedAllInOne.restart();
@@ -624,7 +747,7 @@ async function goto(path) {
   await page.goto(`${CONSOLE}${path}`, { waitUntil: "domcontentloaded" });
   await installChrome();
   await page.locator("main").waitFor({ state: "visible", timeout: 10_000 });
-  await wait(500);
+  await settleFrame();
 }
 api.goto = goto;
 
@@ -635,11 +758,11 @@ try {
   const flowPath = resolve(here, "flows", `${slug}.mjs`);
   flowSourceSha256 = sha256(readFileSync(flowPath));
   const mod = await import(pathToFileURL(flowPath).href);
-  activeStory = validateStory(mod.story);
+  activeStory = validateStory(replayBundle ? replayStory : mod.story);
   // Playwright begins a page's video at newPage(), not at the first navigation.
   // Perform deterministic control-plane preparation against the authenticated
   // context first so setup latency and a blank canvas never enter the release.
-  if (typeof mod.prepare === "function") {
+  if (!replayBundle && typeof mod.prepare === "function") {
     await stage("pre-record Provider and fixture preparation", MAX_PREPARE_MS, () =>
       mod.prepare({ page: { request: ctx.request }, ctx, BACKEND }));
   }
@@ -647,11 +770,19 @@ try {
   api.page = page;
   videoStartedAt = Date.now();
   videoStartedActiveAt = activeNow();
+  const apiContract = sha256(readFileSync(resolve(here, "../src/lib/api/types.ts")));
+  if (!replayBundle && process.env.AWAKEN_RECORD_TRAJECTORY_DIR) {
+    trajectory = await installTrajectoryCapture(page, { directory: process.env.AWAKEN_RECORD_TRAJECTORY_DIR,
+      origin: videoStartedAt, source: { story: slug, product_revision: recordedProductRevision,
+        harness_sha256: harnessSha256, flow_source_sha256: flowSourceSha256,
+        trajectory_support_sha256: trajectorySupportHashes,
+        api_contract_sha256: apiContract, evidence_kind: evidence.kind } });
+  }
   attachPageNavigationHook();
   await installChrome();
   let flowTimer;
   try {
-    flowRun = Promise.resolve(mod.run(api));
+    flowRun = Promise.resolve(replayBundle ? replayConversation(page, replayBundle, apiContract, api) : mod.run(api));
     await stage("recorded story", MAX_FLOW_MS, () => flowRun, () => page?.close());
   } finally {
     clearTimeout(flowTimer);
@@ -659,23 +790,30 @@ try {
   if (introCount === 0) throw new Error("story contract failed: flow has no intent/capability intro");
   if (checkpointCount === 0) throw new Error("test contract failed: flow has no passing checkpoint");
   if (ahaCount !== 1) throw new Error(`story contract failed: expected exactly one AHA, got ${ahaCount}`);
-  await showBrand("The conversation can end. The work stays ready for whoever comes next.");
-  await say("Awaken Agents · work that can continue.", 3000);
+  await expect(page.locator("#rec-provenance")).toBeVisible();
+  await expect(page.locator("#rec-provenance")).toHaveText(provenanceLabel);
+  await showBrand(activeStory.aha, activeStory.next_step);
+  await trackSubtitle("Awaken Agents · work that can continue.", 3000);
+  if (activeStory.next_step) await trackSubtitle(activeStory.next_step, 2200);
   await clearCaption();
-  await hideBrand();
+  // Leave the closing card visible through context close and the final frame.
 } catch (e) {
   failed = true;
   failureReason = e instanceof Error ? e.message : String(e);
   console.error(`[record] flow ${slug} failed:`, failureReason);
   await installChrome().catch(() => {});
   await showProof(`✕ Recording stopped · ${failureReason}`, "", 1800).catch(() => {});
-  await page?.screenshot({ path: resolve(outDir, `${slug}.failed.png`), fullPage: false }).catch(() => {});
+  await page?.screenshot({ path: resolve(outDir, `${artifactSlug}.failed.png`), fullPage: false }).catch(() => {});
 } finally {
   // A timer cannot cancel an arbitrary flow Promise. Attach its terminal error
   // before closing Playwright so late page-closed failures cannot escape as an
   // unhandled rejection and suppress the failed-run video diagnostics.
   flowRun?.catch(() => {});
   await page?.waitForTimeout(600).catch(() => {});
+  if (trajectory) {
+    try { trajectoryReceipt = await trajectory.finish({ complete: !failed }); }
+    catch (error) { failed = true; failureReason = `trajectory capture failed: ${error.message}`; }
+  }
   const video = page?.video();
   await stage("browser context close", MAX_CONTEXT_CLOSE_MS, () => ctx.close()).catch((error) => {
     console.warn(`[record] graceful context close did not finish; browser close will finalize video: ${error.message}`);
@@ -698,8 +836,9 @@ try {
   }
   if (video) {
     const src = await stage("recorded video path", MAX_CLOSE_MS, () => video.path());
-    let artifact = failed ? `${slug}.failed` : slug;
+    let artifact = failed ? `${artifactSlug}.failed` : artifactSlug;
     let webm = resolve(outDir, `${artifact}.webm`);
+    let measuredDurationMs;
     if (existsSync(src)) renameSync(src, webm);
     rmSync(rawDir, { recursive: true, force: true });
     // Mux atomically so a partial MP4 can never masquerade as a successful run.
@@ -713,7 +852,10 @@ try {
       // rate, and High profile. It spends a little more disk to keep dense UI
       // recordings inside the encode timeout on machines where `veryfast` can
       // fall below real time.
-      const encoder = ["-c:v", "libx264", "-crf", "14", "-preset", "superfast", "-profile:v", "high"];
+      // Bound the existing encoder instead of letting a many-core host create
+      // dozens of frame buffers and exhaust shared memory under concurrent builds.
+      // Decoder/filter/encoder budgets change resource use, never the media floor.
+      const encoder = ["-c:v", "libx264", "-threads", "2", "-crf", "14", "-preset", "superfast", "-profile:v", "high"];
       const cuts = mergedVideoCuts();
       const suspensionShift = cuts
         .map(({ start_ms, end_ms }) =>
@@ -726,10 +868,10 @@ try {
           return `not(between(t\\,${start}\\,${end}))`;
         })
         .join("*");
-      const videoFilter = `${suspensionFilter ? `select=${suspensionFilter},` : ""}setpts=PTS${suspensionShift},fps=30`;
+      const videoFilter = `${suspensionFilter ? `select=${suspensionFilter},` : ""}setpts=PTS${suspensionShift},fps=30,scale=${OUTPUT_SIZE.width}:${OUTPUT_SIZE.height}:flags=lanczos`;
       await execFileActive(
         "ffmpeg",
-        ["-y", "-i", webm, "-vf", videoFilter, ...encoder,
+        ["-y", "-threads", "2", "-filter_threads", "1", "-i", webm, "-vf", videoFilter, ...encoder,
          "-level", "4.2", "-g", "60",
          "-pix_fmt", "yuv420p", "-movflags", "+faststart", temporaryMp4],
         MAX_ENCODE_MS,
@@ -737,23 +879,34 @@ try {
       console.log(`[record] ← video encode (${activeNow() - encodeStarted}ms)`);
       const probeStarted = activeNow();
       console.log(`[record] → video quality probe (timeout ${MAX_PROBE_MS}ms)`);
-      await verifyFinalVideo(temporaryMp4);
+      const quality = await verifyFinalVideo(temporaryMp4);
+      measuredDurationMs = Math.round(quality.duration_seconds * 1000);
       console.log(`[record] ← video quality probe (${activeNow() - probeStarted}ms)`);
+      const frameDirectory = mkdtempSync(join(outDir, ".edge-frames-"));
+      try {
+        const lastFrame = Math.max(0, Math.round(quality.duration_seconds * VIDEO_QUALITY_FLOOR.fps) - 1);
+        await execFileActive("ffmpeg", ["-y", "-threads", "2", "-filter_threads", "1", "-i", temporaryMp4,
+          "-vf", `select=eq(n\\,0)+eq(n\\,${lastFrame})`, "-fps_mode", "vfr", "-frames:v", "2",
+          join(frameDirectory, "%d.png")], MAX_ENCODE_MS);
+        for (const [number, extension] of [[1, "poster.png"], [2, "end.png"]]) {
+          renameSync(join(frameDirectory, `${number}.png`), resolve(outDir, `${artifact}.${extension}`));
+        }
+      } finally { rmSync(frameDirectory, { recursive: true, force: true }); }
       renameSync(temporaryMp4, mp4);
       if (process.env.AWAKEN_RECORD_KEEP_WEBM !== "1") rmSync(webm, { force: true });
       console.log(`[record] ✓ ${artifact}.mp4`);
     } catch (e) {
-      const detail = String(e?.stderr ?? e?.message ?? e).trim().split("\n").slice(-4).join(" | ");
+      const detail = String(e?.stderr ?? e?.message ?? e).trim().split(/[\r\n]+/).slice(-4).join(" | ");
       failureReason = `ffmpeg failed: ${detail}`;
       if (!failed) {
-        const failedWebm = resolve(outDir, `${slug}.failed.webm`);
+        const failedWebm = resolve(outDir, `${artifactSlug}.failed.webm`);
         if (existsSync(webm)) renameSync(webm, failedWebm);
         webm = failedWebm;
-        artifact = `${slug}.failed`;
+        artifact = `${artifactSlug}.failed`;
       }
       failed = true;
-      rmSync(resolve(outDir, `${slug}.mp4.tmp.mp4`), { force: true });
-      rmSync(resolve(outDir, `${slug}.failed.mp4.tmp.mp4`), { force: true });
+      rmSync(resolve(outDir, `${artifactSlug}.mp4.tmp.mp4`), { force: true });
+      rmSync(resolve(outDir, `${artifactSlug}.failed.mp4.tmp.mp4`), { force: true });
       console.error(`[record] kept ${webm}; ${failureReason}`);
     }
     writeCaptionArtifacts(artifact, captions);
@@ -762,23 +915,21 @@ try {
       flow_source_sha256: flowSourceSha256,
       harness_sha256: harnessSha256,
       product_revision: recordedProductRevision,
+      source_edition: RECORDING_EDITION,
+      evidence_kind: evidence.kind,
       recorded_at: new Date().toISOString(),
-      duration_ms: timelineNow() - videoStartedActiveAt,
+      editorial_cuts: mergedVideoCuts(),
+      shortened_detail_sections: detailCuts,
+      live_previews: livePreviews,
+      cursor_motions: cursorMotions,
+      ...(trajectoryReceipt ? { trajectory: trajectoryReceipt } : {}),
+      trajectory_support_sha256: trajectorySupportHashes,
+      ...(replayBundle ? { replay_source: replayBundle.source, replay_scope: "Historical UI rendering; no fresh model or external-operation qualification" } : {}),
+      ...(measuredDurationMs !== undefined ? { duration_ms: measuredDurationMs } : {}),
       passed: !failed,
       ...(failureReason ? { failure: failureReason } : {}),
     }, null, 2)}\n`);
   }
-}
-
-function validateStory(story) {
-  const fields = ["job", "stakes", "handoff", "promise", "effect", "aha", "loyalty", "satisfaction", "advocacy"];
-  if (!story || typeof story !== "object") throw new Error("flow must export one story contract");
-  for (const field of fields) {
-    if (typeof story[field] !== "string" || story[field].trim().length < 20) {
-      throw new Error(`story.${field} must explain a concrete customer outcome`);
-    }
-  }
-  return story;
 }
 
 function sha256(content) {
@@ -803,9 +954,7 @@ async function preflightAllInOne() {
 
 async function createOwnedAllInOne() {
   const repository = resolve(here, "../..");
-  const binary = process.env.AWAKEN_RECORD_RELEASE_BINARY?.trim()
-    ? resolve(process.env.AWAKEN_RECORD_RELEASE_BINARY)
-    : resolve(repository, process.env.CARGO_TARGET_DIR?.trim() || "target", "release", "awaken");
+  const binary = releaseBinary(repository);
   if (!existsSync(binary)) {
     throw new Error(`restart story requires the release binary at ${binary}; build it first or set AWAKEN_RECORD_RELEASE_BINARY`);
   }
@@ -816,7 +965,7 @@ async function createOwnedAllInOne() {
     `bind = "127.0.0.1:${RESTART_PORT}"`,
     `data_dir = ${JSON.stringify(join(root, "data"))}`,
     "no_browser = true",
-    'identity_mode = "no-login"',
+    ...(slug === "19-resume-local-session" ? [] : ['identity_mode = "no-login"']),
     // This story executes a protected write. Use the same OS-enforced
     // recording boundary as the other marketing stories so Worker placement
     // can truthfully satisfy their read-only and write-policy requirements.
@@ -825,16 +974,11 @@ async function createOwnedAllInOne() {
     "",
   ].join("\n"));
 
-  const serviceEnvironment = { ...process.env };
-  for (const name of Object.keys(serviceEnvironment)) {
-    if (/(?:^|_)(?:API_KEY|ACCESS_TOKEN)$/i.test(name)
-      || /^(?:GOOGLE_APPLICATION_CREDENTIALS|AZURE_OPENAI_API_KEY)$/i.test(name)) {
-      delete serviceEnvironment[name];
-    }
-  }
+  const serviceEnvironment = recordingServiceEnvironment();
   let host;
   let generation = 0;
   let output = "";
+  const publicOutput = () => output.replace(/\bSetup\s+\S+/g, "Setup [private]").replace(/#local-setup=[^\s]+/g, "#local-setup=[private]");
 
   const exitCode = (processHandle) => processHandle.exitCode != null
     ? Promise.resolve(processHandle.exitCode)
@@ -852,7 +996,7 @@ async function createOwnedAllInOne() {
     host.stderr.on("data", append);
     const deadline = Date.now() + 45_000;
     while (Date.now() < deadline) {
-      if (host.exitCode != null) throw new Error(`owned all-in-one exited before readiness:\n${output}`);
+      if (host.exitCode != null) throw new Error(`owned all-in-one exited before readiness:\n${publicOutput()}`);
       try {
         const ready = await fetch(`${OWNED_ORIGIN}/readyz`, { signal: AbortSignal.timeout(700) });
         if (ready.ok) {
@@ -864,7 +1008,7 @@ async function createOwnedAllInOne() {
       }
       await new Promise((resolveWait) => setTimeout(resolveWait, 200));
     }
-    throw new Error(`owned all-in-one did not become ready within 45000ms:\n${output}`);
+    throw new Error(`owned all-in-one did not become ready within 45000ms:\n${publicOutput()}`);
   };
 
   const stopHost = async () => {
@@ -883,9 +1027,17 @@ async function createOwnedAllInOne() {
     }
   };
 
-  await start();
+  try {
+    await initializeRecordingInstallation({ binary, config, root });
+    await start();
+  } catch (error) {
+    await stopHost();
+    rmSync(root, { recursive: true, force: true });
+    throw error;
+  }
   let closed = false;
   return {
+    get setupToken() { return output.match(/\bSetup\s+(\S+)/)?.[1]; },
     get generation() { return generation; },
     async restart() {
       if (closed) throw new Error("owned all-in-one is already closed");
@@ -908,30 +1060,10 @@ async function createOwnedAllInOne() {
 }
 
 async function verifyFinalVideo(path) {
-  const probe = await execFileActive(
-    "ffprobe",
-    ["-v", "error", "-select_streams", "v:0", "-show_entries",
-     "stream=codec_name,profile,width,height,pix_fmt,avg_frame_rate", "-show_entries",
-     "format=duration", "-of", "json", path],
-    MAX_PROBE_MS,
-  );
-  const result = JSON.parse(probe.stdout);
-  const stream = result.streams?.[0];
-  const [numerator, denominator] = String(stream?.avg_frame_rate ?? "0/1").split("/").map(Number);
-  const fps = denominator ? numerator / denominator : 0;
-  const duration = Number(result.format?.duration ?? 0);
-  const defects = [
-    stream?.codec_name !== "h264" && `codec=${stream?.codec_name}`,
-    stream?.profile !== "High" && `profile=${stream?.profile}`,
-    stream?.width !== SIZE.width && `width=${stream?.width}`,
-    stream?.height !== SIZE.height && `height=${stream?.height}`,
-    stream?.pix_fmt !== "yuv420p" && `pix_fmt=${stream?.pix_fmt}`,
-    Math.abs(fps - 30) > 0.01 && `fps=${fps}`,
-    (!Number.isFinite(duration) || duration <= 0) && `duration=${duration}`,
-    Math.max(0, ...captions.map((caption) => caption.end_ms)) > duration * 1000 &&
-      `captions exceed video duration (${Math.max(0, ...captions.map((caption) => caption.end_ms))}ms > ${duration * 1000}ms)`,
-  ].filter(Boolean);
+  const probe = await execFileActive("ffprobe", videoProbeArgs(path), MAX_PROBE_MS);
+  const { quality, defects } = inspectVideoProbe(JSON.parse(probe.stdout), captions);
   if (defects.length > 0) throw new Error(`video quality gate failed: ${defects.join(", ")}`);
+  return quality;
 }
 
 function writeCaptionArtifacts(artifact, entries) {

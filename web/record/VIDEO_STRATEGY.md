@@ -10,59 +10,76 @@ Every public video follows one line:
 consequential task -> real input -> Agent action -> useful deliverable -> human control -> clear handoff
 ```
 
-The target release set contains six complementary stories. They follow one operating
+The executable set is selected only by [`catalog.mjs`](catalog.mjs). Its stories follow one operating
 journey from first decision to repeated, governed work, rather than slicing the product
 into settings tours. Technical checks remain in `proofs/`. They protect the claims
 without asking a customer to watch setup, protocol handshakes, denial tests, or infrastructure receipts as marketing content.
 
-## What the strongest official examples do
+## Product and audience
 
-Reviewed on 2026-08-16 against primary sources:
+Awaken Agents helps developers build, run and control Agents. Awaken Workforce
+helps teams advance business work and review its results. Cloud is a hosted
+way to use these products. Objects, Workflow and Automation remain capabilities
+inside Workforce, not extra products a customer must learn or purchase.
 
-- [Anthropic, Agents for financial services](https://www.anthropic.com/news/finance-agents)
-- [Anthropic, Scaling Managed Agents](https://www.anthropic.com/engineering/managed-agents)
-- [LangChain, Build a data analysis agent](https://docs.langchain.com/oss/python/deepagents/data-analysis)
-- [LangChain, Deep Agents overview](https://docs.langchain.com/oss/python/deepagents/overview)
-- [DeerFlow official case studies](https://deerflow.tech/)
+| Viewer | Lead with | Explain through the recording |
+| --- | --- | --- |
+| Business user or team lead | A specific task and its deliverable | Supplied information, progress, a needed decision, correction and acceptance |
+| Developer or platform team | The Agent their application needs | Authoring, an actual call, supported controls, version review and recovery |
+| Workspace administrator | Who may use which capability | Model access, scoped credentials, actual usage, replacement and revocation |
 
-Anthropic names familiar jobs and finished work: a pitchbook, a KYC escalation package,
-a month-end close report. The examples also say where a person reviews and approves the
-work before it reaches a client or is acted on.
+Use familiar work: customer follow-up, customer feedback, an onboarding board
+or a team writing procedure. A developer tutorial may use an API review or a
+source checkout when that is its actual job. Explain the role before showing
+the configuration it needs.
 
-LangChain's strongest tutorial begins with a CSV and ends with analysis, visualizations,
-and a Slack delivery. Planning, sandbox execution, and tracing explain why the result is
-credible, but the result remains the center of the story.
+The main film closes a recognizable task. Focused tutorials explain how to
+configure, connect, govern or reuse the capability. Examples may share a
+fictional customer context so viewers can compare different controls. They are
+independent recordings, not one invented Session or customer implementation.
 
-DeerFlow leads with artifacts people can see: a forecast webpage, a generated video, an
-explanatory comic, and a Titanic analysis with charts. The visible artifact makes the
-Agent's work legible before the viewer studies the harness.
+## Audience and scenario admission
 
-The transferable pattern is work input and useful result first, mechanism second.
-Awaken applies it to reproducible technical work: a named evidence file, an auditable
-decision, a reviewed Agent revision, an existing SDK client, a protected action, a
-restart, and a scheduled repository check. Awaken does
-not present these demonstration scenarios as deployed customer cases.
+Main films show a useful work result. Configuration and runtime-recovery films
+are labelled tutorials; a protocol receipt, PASS flag, UUID or PONG is never
+presented as a business deliverable. Fictional input is disclosed and may contain
+the names and dates needed for the task; it is not a claimed customer case.
+
+Before a replacement is delivered, check its real input, need for Agent work,
+clarification or human decision, readable result, truthful next action and
+evidence scope. A title change alone cannot qualify old footage. Full result
+views must use the same Session rather than a second run or an invented overlay.
 
 ## Public release set
 
-Awaken is a development platform, but the videos do not invent operators to prove that
-point. Each video begins with a recognizable technical job. A role appears only where
+The Agents tutorials explain a development platform through concrete work. Each
+main film begins with a useful result; developer tutorials name their technical job. A role appears only where
 the product enforces a real responsibility boundary, such as final release approval.
 
-| Video | Status | Task and content | Complete loop | What the viewer learns |
-| --- | --- | --- | --- | --- |
-| 00 · Evidence to decision | Executable | Mount specified material read-only, inspect the real read trace, and receive a reviewable decision | Exact source → Agent read → HOLD and actions → durable Session → human approval remains required | Awaken delivers traceable work rather than an ungrounded chat answer |
-| 02 · Build entirely in UI | Executable | Configure an API compatibility reviewer in Console, Preview it against a breaking contract diff, review the configuration diff, and publish the exact revision | Visible configuration → isolated Preview → real compatibility finding → review → immutable publication for new Sessions | Agent behavior is configurable, testable, and reviewable without editing code |
-| 03 · Connect with Anthropic SDK | Executable | Use an existing Managed Agents client to create and continue work | SDK request → Awaken Session → committed result → same Session in Console | A technical team can connect an existing client without adopting a second history model |
-| 04 · Human-controlled action | Executable | Investigate a real local repository and prepare a protected change | Repository evidence → Agent plan → permission wait → human decision → inspectable artifact | Automation can reach consequential work without hiding the authority boundary |
-| 05 · Survive restart | Executable | Start work, restart Awaken, and continue the same Session | Accepted input → committed progress → service restart → same Session resumes → final result | Durable Session and recovery have a visible operational meaning |
-| 06 · Scheduled operation | Executable | Capture a real repository snapshot and schedule an exception-only maintenance brief | Repository facts → read-only snapshot → Deployment → Run once → separate result Session → human next action | A verified Agent can become repeatable work without turning each run into an opaque cron job |
+The [capability map](FEATURE_COVERAGE.md) points to every relevant Journey.
+Their exported story metadata owns the task and handoff; this standard does not
+maintain another per-film status table. Actual acceptance remains in the original
+source-bound manifest and media review.
 
 Video 00 is the outcome flagship. Video 02 is the product-control flagship. If a viewer
 cannot answer “what file did the Agent read, what decision did it reach, and who still
 approves?” after video 00, it does not ship. If a viewer cannot answer “what can I
 control, how do I test it, and how do I know the published Agent is the one I reviewed?”
 after video 02, it does not ship.
+
+The developer acquisition story is `20-build-call-controlled-agent`: describe an
+expense reviewer, upload the policy, test, refine and retest, publish, then execute
+the displayed SDK against that exact version. It composes the original tutorial
+journeys and assertions; it does not prepare a replacement Agent or answer between
+chapters. Video 00 remains the independent customer-email outcome example.
+Technical success banners stay in tutorials and receipts; the acquisition story
+keeps the useful result and consequential choices as its visible evidence.
+
+Its explicitly shortened detail section executes the same model/read-only
+configuration actions as tutorial02, with no caption or observed output removed.
+The existing encoder records the cut and its label. Natural-language creation,
+on-camera upload, trial, correction, publication and actual SDK result remain
+visible. Every tutorial retains the full configuration choreography.
 
 ## Video 02: complete UI control without a settings tour
 
@@ -74,15 +91,13 @@ become a reviewed Agent without editing code or trusting hidden defaults.”
 2. Choose the model route and visible execution policy: reasoning level, speed,
    processing geography, and exact fallback identities.
 3. Write the job and bound its work: system instructions, step limit, and context policy.
-4. Grant only the work inputs and actions it needs: Resources, Memory, Skills, MCP,
-   catalog tools, client tools, dynamic tool patterns, permissions, presentation, and
-   recovery policy.
-5. Define how work proceeds: State Machine, specialist roster, delegation budgets,
-   runtime extensions, and metadata.
+4. Verify that this text-only reviewer grants no tools. Show where Skills, MCP,
+   permissions, and Resources would be reviewed without implying they ran.
+5. Keep delegation off and set only the context policy needed for this task.
 6. Run the unsaved draft against the real model. The result must identify both client
    breaks and state the migration work required before publication.
-7. Review the exact configuration and Resource snapshot, publish it, then read the
-   immutable revision back from the API.
+7. Review the exact configuration, publish it, read the immutable revision back,
+   and complete the same task through a separate published-version Session.
 
 The edit is selective. The camera shows one consequential choice from each control
 layer, then uses the review diff to prove the whole authored configuration. Long lists,
@@ -90,50 +105,13 @@ credentials, and waits do not become footage. Raw JSON remains a lossless inspec
 and migration escape hatch, not the primary way a user must configure a supported
 Agent capability.
 
-## Cross-video capability coverage
+## Capability and proof admission
 
-`P` means planned coverage: the story design makes the capability understandable. `E`
-means a current executable recording visibly proves the real product behavior. A planned
-cell is not evidence. The matching proof test still runs when a mechanism is not narrated.
-
-| Capability | 00 | 02 | 03 | 04 | 05 | 06 |
-| --- | --- | --- | --- | --- | --- | --- |
-| Real model and provider route | P/E | P/E | P/E | P/E | P/E | P/E |
-| Agent instructions, limits, context, inference, fallback |  | P/E | P/E | P/E | P/E | P/E |
-| Tools, permissions, and protected effects | P/E | P/E |  | P/E | P/E | P/E |
-| Files, repositories, Memory, and provenance | P/E | P/E |  | P/E | P/E | P/E |
-| Skills, MCP, and multi-Agent configuration |  | P/E |  | P |  |  |
-| Draft, Preview, diff, and publication snapshot |  | P/E |  | P |  | P/E |
-| Managed Agents client compatibility |  |  | P/E |  |  |  |
-| Session execution, trace, and committed history | P/E | P/E | P/E | P/E | P/E | P/E |
-| Restart and recovery |  | P/E |  |  | P/E |  |
-| Deployment, Run once, and schedule |  |  |  |  |  | P/E |
-| Human authority and actionable handoff | P/E | P/E | P/E | P/E | P/E | P/E |
-
-No row is complete merely because a control is rendered. The release gate for every
-`E` cell is `UI input -> saved readback -> published snapshot -> runtime effect` where
-the capability has a runtime effect. Failure at any edge blocks the video.
-
-## Proofs that do not become videos
-
-The following remain executable release gates:
-
-- 01 Provider connection
-- 03 Tool denial
-- 04 Cross-Session Memory recall
-- 05 AI-assisted authoring
-- 06 State Machine enforcement
-- 07 Clean all-in-one startup
-- 10 Skill activation
-- 11 Resource provenance
-- 13 Managed API ingress
-- 14 Session interrupt and archive
-- 15 A2A discovery
-- 16 Access issue and revoke
-- 17 AI SDK and AG-UI history
-- 18 MCP server export
-- 19 Codex ACP execution
-- 20 Tool identity and deferred loading
+[FEATURE_COVERAGE.md](FEATURE_COVERAGE.md) maps mechanisms to existing story and
+proof owners. `MARKETING_STORIES`, `LIVE_PROVIDER_STORIES` and `PRODUCT_PROOFS`
+in [`catalog.mjs`](catalog.mjs) are the sole selection/classification authority.
+A planned script is not a qualified movie; source, runtime, captions, media and
+frame review must all agree for the same take. A rendered control is insufficient.
 
 A proof returns to the public series only when it gains all five elements:
 
@@ -160,7 +138,7 @@ evidence. They are not complete marketing stories.
 - Keep setup below 40 percent of runtime.
 - Show only operations that change the decision or establish trust in the result.
 - Explain why an action matters. Never narrate where the cursor clicks.
-- Use the real model for every claimed Agent result.
+- Use the real model for every claimed live-model result.
 - Pair each important claim with visible UI and independent API readback.
 
 ### Ending
@@ -177,9 +155,9 @@ review, publish, schedule, inspect.
 
 Write:
 
-- “NO-GO. The brief names both blockers.”
-- “The conversation ends. The operating rule does not.”
-- “The meeting starts with a decision, not a search for status.”
+- "Confirm the delivery date before promising it."
+- "Review the revised brief, then accept the result."
+- "The replacement key works; the old key is refused."
 
 Avoid:
 
@@ -198,14 +176,36 @@ that the recording cannot prove.
 - Use only the time needed to close the story. Remove dead waits and repeated setup,
   but never cut the evidence, human boundary, result, or handoff to meet a time quota.
 - Keep subtitles to one thought, no more than 12 English words or 100 characters.
-- Focus the exact evidence named by the subtitle.
+- Focus the input, decision or deliverable named by the subtitle.
 - Never leave a spinner, blank canvas, setup wait, or retry loop in the story.
 - A stale source or harness hash blocks publication.
 - A failed assertion produces a diagnostic artifact, never a polished MP4.
 
-The brand close is:
+## Publication and viewing paths
 
-> The conversation can end. The work stays ready for whoever comes next.
+Use the current product brand, type and colors. Keep one clear focal point per
+beat. The opening and closing titles should be readable; the body should leave
+room for the actual work. Disclose sample data and model evidence, with the
+full scope in the accompanying review. Internal narrative roles do not need to
+compete with the headline.
 
-This line is a summary of what the viewer has already seen. It is not a substitute for
-showing the result.
+Input is visibly typed with the real keyboard. The mouse follows real input
+and moves smoothly. Restore its actual position after document navigation.
+Frame the complete useful answer, not a clipped preview or a technical PASS.
+
+Show real streaming when claiming progressive output. Do not rewrite, replay
+or slow a provider response. Retain observed preview intervals when removing
+verified dead waits. Caption reading time uses the capture clock; retain an
+actual closing frame before stopping. Do not shorten a cue, relax reading
+speed or relabel an old take to make it pass.
+
+Group the existing films by the viewer's next job: a complete example, first
+use, work delivery, building and integration, or runtime and access control.
+Use the existing reviewed audience field as the grouping authority. Product
+catalogs, qualified manifests and source-bound reviews continue to own selection
+and publication; a navigation page does not create another release gate.
+
+Each film ends with its actual result and one next action. Its script,
+subtitles, prerequisites and handoff must make sense without another film.
+Keep only the latest qualified public edition. Source checks, infrastructure
+readiness, live model output and customer acceptance remain separate evidence.

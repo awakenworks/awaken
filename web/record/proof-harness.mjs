@@ -5,13 +5,14 @@ import { chromium, expect } from "@playwright/test";
 import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { proofDeadlineMs } from "./support/proof-deadline.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const slug = process.argv[2];
 if (!slug) throw new Error("usage: node proof-harness.mjs <proof-slug>");
 const BACKEND = process.env.BACKEND_URL ?? "http://127.0.0.1:38080";
 const browserState = resolve(here, "../../.recording-awaken/browser-state.json");
-const deadlineMs = 180_000;
+const deadlineMs = proofDeadlineMs(slug);
 
 const ready = await fetch(`${BACKEND}/readyz`, { signal: AbortSignal.timeout(4_000) });
 if (!ready.ok) throw new Error(`all-in-one readyz returned HTTP ${ready.status}`);

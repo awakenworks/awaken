@@ -12,6 +12,55 @@ This directory has two deliberately different artifacts:
 technical capability supports a human story that is clear without prior product knowledge.
 A failed assertion produces a diagnostic artifact and exits non-zero.
 
+Current candidate films keep a visible Source preview label and distinguish live
+from controlled model demonstrations through the catalog's existing classification.
+The same edition/evidence fields enter each story receipt and release admission.
+Content review remains separate from runtime and media checks: a contradictory
+model conclusion requires prompt/test repair and a real retake, never a UI rewrite.
+Artifact stories use the product Download control and validate the resulting bytes.
+
+Design, Test and Review are modes of the same mounted workbench. The Agent
+story verifies its unsaved fields after returning from Test. Cursor choreography
+waits for Playwright actionability before moving; font/frame settling controls
+presentation only, while checkpoints own runtime evidence. A failed replacement
+retains the previous accepted video and writes separate diagnostic artifacts;
+the manifest still rejects recordings whose source or product revision is stale.
+
+The shared media owner gives English on-screen captions at least their measured
+reading time (at most 17 characters per second), and both capture and release
+reject a faster exported cue. A longer caption extends the visible evidence
+beat instead of being cut off by a fixed hold ceiling; static source review does
+not substitute for this measured MP4 check or for watching the finished video.
+The camera uses a 1280×800 logical product viewport so task text stays legible
+at ordinary playback sizes, while the media encoder and release probe retain
+the 1920×1200 output contract. Playwright captures the exact viewport and the
+existing ffmpeg encoder upscales it; recording straight into a larger WebM
+would pad gray space instead. Cursor/focus placement uses the product viewport.
+
+Visible user requests up to 384 characters use real keyboard events. Longer
+instructions may raise the existing `type` helper's `sequentialLimit`; large evidence stays
+on the existing fill path. Session text previews come from the product's actual
+Managed SSE subscription. Runtime checks observe painted preview growth and
+protect those intervals from waiting cuts. A story using `requireStreaming`
+fails if it only receives a whole answer at once; no synthetic typing replays it.
+
+The opening trims navigation/blank frames only after the canonical title card
+is fully ready. Optional `story.title` and `story.next_step` supply the task title
+and the closing action. The closing card remains visible through the final
+frame. The original encoder exports `.poster.png` and `.end.png` from the exact
+first/last encoded frames, keeping cover, title, and film on one render path.
+
+The existing cursor transition eases in and out, takes 320–1000ms according to
+distance, and settles before the 150ms target dwell and click feedback. Full
+navigation restores its last screen position. Caption focus and typing park
+the pointer in the leading gutter, leaving inline continuation text clear.
+One stylesheet owns the chrome; observed cursor
+positions enter the original story receipt for actual frame review.
+
+Headless capture omits Playwright's default `--hide-scrollbars`, preserving the
+product's native history/input scrollbars. Narration does not add a pulse outline
+to inputs or the shared composer, whose native focus ring owns that emphasis.
+
 Every public story must follow the same contract:
 
 1. `intro(intent, capability)`: explain the user's desired outcome, then how Awaken
@@ -26,13 +75,29 @@ multiple Aha moments. Runtime phases keep hard timeouts so a failed integration 
 hang the batch, but a complete, well-paced story is not rejected by an arbitrary final
 duration ceiling.
 
+Use Node 22.18 or later for recording. Recordings and browser acceptance share
+`web/e2e/agent-editor-journey.ts`; Node's native type stripping loads that same
+public navigation helper, with the recorder's cursor/pacing callback. Do not
+recreate removed Build/Advanced stages in recording-only helpers.
+
 Run the fast structural contract before recording:
 
 ```sh
 pnpm install --frozen-lockfile
 npm ci --prefix e2e
 pnpm record:test
+pnpm record:review
 ```
+
+Source review runs each declared rule once and reports the actual static-check
+count. Repeating the same corpus does not add evidence; passing this check does
+not certify product behavior, video quality, task usability or user preference.
+The live checkpoints, media manifest and frame/user review retain those roles.
+The structural contract and source review share `support/story-source.mjs` for
+literal metadata: it reads the exported story object without executing code,
+rejects duplicate fields, and never treats `missing_job` as `job`.
+`catalog.mjs` also owns which stories require a live Provider; capture admission
+and missing-media diagnostics consume that same classification, including SDK use.
 
 The official Anthropic SDK remains owned by the independently locked `e2e`
 package. The batch checks that dependency before recording its first frame, so a
@@ -68,9 +133,18 @@ recorder also recognizes `DEEPSEEK_API_KEY` and `OPENAI_API_KEY` so an existing,
 operator-selected recording environment can be reused without copying secrets into
 the repository:
 
+Set `AWAKEN_RECORD_LIVE_MODEL` when selecting a model for a recording. The
+Provider's discovered active catalog is authoritative; a renamed or unavailable
+model fails before the first frame rather than silently choosing another model.
+
 ```sh
 pnpm -C web build
-cargo build --release -p awaken-cli --bin awaken
+cargo build --release -p awaken-cli -p awaken-sandbox --features awaken-sandbox/hand --bins
+# First installation only, using the same data_dir declared in the config.
+# For an existing installation use database migrate without these two switches.
+target/release/awaken database migrate \
+  --config web/record/recording-all-in-one.toml \
+  --initialize-installation --initialization-reference isolated-recording-installation
 CLOUDSDK_CORE_ACCOUNT=you@example.com target/release/awaken all-in-one \
   --config web/record/recording-all-in-one.toml \
   --data-dir .recording-awaken/data --no-browser --identity-mode no-login
@@ -102,49 +176,28 @@ receives HTTP 401, pass the one-time setup token printed by `awaken all-in-one` 
 `AWAKEN_RECORD_SETUP_TOKEN`. The harness exchanges it for the normal HttpOnly browser
 session; it never copies the long-lived management service credential into browser storage.
 
-The target public series contains six complementary stories (see
-`VIDEO_STRATEGY.md` for the user-value and capability matrix):
+Namespace recording requires the matching release `awaken-sandbox` companion
+beside `awaken`; missing Worker authority is not a ready recording host. Unset
+ambient Provider API keys in the service process (not the recorder). The clean
+installation and restart launchers use one shared release-path, sanitized
+environment and explicit initialization helper. Only a fresh recording root is
+initialized; subsequent process incarnations reuse its exact installation identity.
 
-| Story | Status | Complete job |
-| --- | --- | --- |
-| `00-awaken-agents-overview` | executable | Read one controlled evidence packet and return a traceable decision while a person retains approval. |
-| `02-build-agent` | executable | Configure, Preview, review, and publish the exact Agent entirely in Console. |
-| `03-connect-anthropic-sdk` | executable | Start work through the official Anthropic SDK and inspect the same request and result in Console. |
-| `04-human-controlled-action` | executable | Inspect a source snapshot from the current checkout, approve one protected write, then download the reviewed artifact. |
-| `05-survive-restart` | executable | Replace the release all-in-one process over one data root, then approve and finish the same pending Session. |
-| `06-scheduled-operation` | executable | Capture a real repository snapshot, run an exception-only maintenance brief, and retain a separate Session for the result. |
+The public stories and proof commands are selected by the one
+[`catalog.mjs`](catalog.mjs) authority. [FEATURE_COVERAGE.md](FEATURE_COVERAGE.md)
+maps capabilities to their executable owners; [VIDEO_STRATEGY.md](VIDEO_STRATEGY.md)
+sets editorial admission. An executable script becomes a finished video only
+after the exact clean source, runtime checkpoints, subtitles, media probe and
+frame review pass. Uncommitted source is refused before the browser opens.
 
-`TARGET_MARKETING_STORIES` owns this six-story roadmap. `MARKETING_STORIES`
-contains only executable scripts. A planned row is not publication evidence, and an
-executable script becomes a finished video only after its current source hash, live
-checkpoints, subtitles, and quality probe all pass. Each story artifact also records the
-exact clean Awaken Git revision used to build and operate the product. A recording from
-uncommitted tracked source is rejected before the browser opens.
+Capture and release admission share `support/video-quality.mjs`. Chapter duration
+is measured from the accepted MP4, not browser shutdown or encoding time. Missing,
+invalid or overlong captions block release along with invalid media properties.
 
-The following capabilities remain product proofs and do not generate marketing video:
-
-- `01-connect-model` verifies provider authentication, catalog import, and a real model response.
-- `03-tools-permissions` verifies that a typed `always_ask` shell call pauses before execution,
-  one explicit human Deny produces the matching blocked result and terminal `end_turn`, and the
-  command's stdout marker never appears.
-- `04-resources-transparency` verifies cross-Session Memory write, extraction, recall, and trace; any runtime read failure blocks the proof.
-- `05-ai-authoring` verifies Assistant drafting and human publication authority.
-- `06-ai-state-machine` verifies read-before-write enforcement against a hostile instruction.
-- `07-all-in-one-startup` verifies a clean release binary, readiness, API, and embedded Console on one listener.
-- `10-skill-optimized-agent` verifies Skill activation through the real model.
-- `11-resource-provenance` verifies exact Resource source ids and mount paths in Session Inputs.
-- `13-managed-api-ingress`: public-wire Session identity matches the console.
-- `14-session-control` verifies interrupt, archive, and rejection of a late write.
-- `15-a2a-discovery`: the live public Agent Card matches the console readback.
-- `16-access-boundary` verifies issue, use, revoke, and immediate denial of the same key.
-- `17-frontend-protocols`: AI SDK and AG-UI share committed history.
-- `18-mcp-server-export`: authenticated MCP initialization and explicit tool discovery.
-- `19-codex-acp-agent`: real Codex ACP execution returns one committed Session reply.
-- `20-tool-presentation` verifies native and deferred MCP tool aliases without adding setup footage to the governance story.
-
-There are intentionally no standalone videos for any case under `proofs/`. Their
-mechanisms remain tested, but they do not return to the public series until one named
-person receives a useful deliverable, a human control point, and a complete handoff.
+`PRODUCT_PROOFS` retains technical checks without standalone films. Shared
+Memory, State Machine, Skill and Session-control proof commands forward to their
+public Journeys. Other proof prerequisites and boundaries are recorded in the
+[capability map](FEATURE_COVERAGE.md); they cannot qualify a different story.
 
 Provider API credentials and ACP CLI credentials remain separate:
 
@@ -202,6 +255,56 @@ Every published MP4 must pass the inherited demo-video visual-quality floor: H.2
 1920×1200, yuv420p, 30 fps, and CRF 14. Story length is determined by clarity and a
 complete value loop, while verified model waits are removed as dead time. Encoding and
 `ffprobe` validation happen before the temporary artifact is atomically published.
+# Grouped standalone tutorial course
+
+The six current standalone tutorials are grouped in `catalog.mjs` under
+`TUTORIAL_GROUPS`; advanced existing stories remain in `ADVANCED_GROUPS`.
+`COURSE_GUIDE.md` owns the startup commands, private credential steps, sample,
+practice work and the handoff to the separate Workforce recording authority.
+Each episode still uses this recorder, real UI and its own complete story.
+
+After recording, run the existing release manifest, then use the original
+reviewed-edition exporter and unified Agents/Workforce/Cloud gallery. That
+existing delivery pipeline owns playback admission and learning navigation.
+Historical films keep their actual age and evidence boundary; grouping cannot
+certify a newer UI or turn a pending tutorial script into a finished movie.
+
+The standalone release set contains the value story and all six tutorials.
+`node record/release-manifest.mjs --collection standalone` inspects that exact
+catalog-owned set. The default invocation continues to require the whole catalog.
+The manifest names its collection and the full catalog count; a course release
+does not claim that older library films were retaken or that a product release
+was qualified. The same reviewed-edition exporter consumes either manifest.
+
+## Retain a real run and replay it through the current UI
+
+Set `AWAKEN_RECORD_TRAJECTORY_DIR` to a new private directory when running this
+same harness. It retains permitted UI HTTP responses, original public SSE chunks
+and relative clocks, visible checkpoints, API-contract and source hashes. The
+archive is private (directory 0700, file 0600) and stays outside public media.
+Authorization headers, cookies, credential mutations and known secret values are
+excluded. This does not widen the Runtime content-capture policy or recover a
+full provider request from the compact conversation projection.
+
+For an editorial rendering proof, run the original harness with
+`AWAKEN_RECORD_REPLAY_BUNDLE=/private/run/<story>.trajectory.json`. The first
+recorded text-only Managed conversation is replayed through the normal current
+SessionLog and stream renderer; it does not clone the rest of the story's writes,
+uploads, SDK calls or external effects. `AWAKEN_RECORD_COLOR_SCHEME=light` can
+demonstrate another supported theme using identical historical content.
+
+Replay uses a separate `<story>-ui-replay` artifact and the explicit
+`recorded_run_replay` evidence class. It forwards no API requests; unknown reads,
+writes, binary File contents and incompatible contracts stop playback. Failed
+stories retain safe incomplete diagnostics, which the replay reader refuses.
+The original live-film publisher remains the only marketing admission owner and
+cannot admit a replay as a newly executed business operation.
+
+UI-only layout changes can reuse a compatible tape. Prompt, model, protocol,
+permissions, tools or business behavior changes need a new real run. Older MP4s
+and `live_previews` text-length samples do not contain the original stream and
+cannot be converted into a complete trajectory. Record those topics again or
+retain their original dated films.
 
 ## Recording effect contracts
 

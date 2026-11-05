@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { MARKETING_STORIES, PRODUCT_PROOFS, PROOF_REENTRY_RULE } from "./catalog.mjs";
+import { LIVE_PROVIDER_STORIES, MARKETING_STORIES, PRODUCT_PROOFS, PROOF_REENTRY_RULE, RECORDING_EDITION, recordingEvidence, publicationStories } from "./catalog.mjs";
+import { VIDEO_QUALITY_FLOOR, inspectVideoProbe, videoProbeArgs } from "./support/video-quality.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, "../..");
@@ -13,16 +14,18 @@ const currentProductRevision = execFileSync("git", ["rev-parse", "HEAD"], {
   encoding: "utf8",
 }).trim();
 const harnessSha256 = createHash("sha256").update(readFileSync(resolve(here, "harness.mjs"))).digest("hex");
-const slugs = MARKETING_STORIES;
-const live = new Set([
-  "00-awaken-agents-overview", "02-build-agent", "06-scheduled-operation",
-]);
+const args = process.argv.slice(2);
+if (args.length && (args.length !== 2 || args[0] !== "--collection")) throw new Error("usage: release-manifest.mjs [--collection <catalog collection>]");
+const collection = args[1] ?? "all";
+const slugs = publicationStories(collection);
 
 const chapters = slugs.map((slug) => inspect(slug));
 const productRevisions = [...new Set(chapters.flatMap((chapter) => chapter.product_revision ?? []))];
 const manifest = {
   generated_at: new Date().toISOString(),
-  quality_floor: { codec: "h264", profile: "High", width: 1920, height: 1200, pixel_format: "yuv420p", fps: 30 },
+  collection,
+  catalog_count: MARKETING_STORIES.length,
+  quality_floor: VIDEO_QUALITY_FLOOR,
   passed: chapters.filter((chapter) => chapter.status === "passed").length,
   blocked: chapters.filter((chapter) => chapter.status !== "passed").length,
   all_publishable: chapters.every((chapter) => chapter.status === "passed")
@@ -49,6 +52,9 @@ function inspect(slug) {
   }
   const story = JSON.parse(readFileSync(storyPath, "utf8"));
   if (story.passed !== true) return { slug, status: "blocked", reason: story.failure ?? "story contract did not pass" };
+  if (story.source_edition !== RECORDING_EDITION || story.evidence_kind !== recordingEvidence(slug).kind) {
+    return { slug, status: "blocked", reason: "finished video lacks the current edition and evidence classification" };
+  }
   if (!/^[0-9a-f]{40}$/.test(story.product_revision ?? "")) {
     return { slug, status: "blocked", reason: "finished video is not bound to an exact Awaken revision" };
   }
@@ -63,35 +69,19 @@ function inspect(slug) {
   if (story.flow_source_sha256 !== flowSha256 || story.harness_sha256 !== harnessSha256) {
     return { slug, status: "blocked", reason: "finished video was recorded from an older story or harness" };
   }
-  const probe = JSON.parse(execFileSync("ffprobe", [
-    "-v", "error", "-select_streams", "v:0", "-show_entries",
-    "stream=codec_name,profile,width,height,pix_fmt,avg_frame_rate", "-show_entries",
-    "format=duration,size", "-of", "json", mp4,
-  ], { encoding: "utf8" }));
-  const stream = probe.streams?.[0] ?? {};
-  const [n, d] = String(stream.avg_frame_rate ?? "0/1").split("/").map(Number);
-  const fps = d ? n / d : 0;
-  const quality = {
-    codec: stream.codec_name,
-    profile: stream.profile,
-    width: stream.width,
-    height: stream.height,
-    pixel_format: stream.pix_fmt,
-    fps,
-    duration_seconds: Number(probe.format?.duration ?? 0),
-    bytes: Number(probe.format?.size ?? 0),
-  };
-  const valid = quality.codec === "h264" && quality.profile === "High"
-    && quality.width === 1920 && quality.height === 1200
-    && quality.pixel_format === "yuv420p" && Math.abs(quality.fps - 30) < 0.01
-    && quality.duration_seconds > 0;
-  if (!valid) return { slug, status: "blocked", reason: "finished video is below the inherited quality floor", quality };
+  const captionsPath = resolve(outDir, `${slug}.captions.json`);
+  if (!existsSync(captionsPath)) return { slug, status: "blocked", reason: "caption timeline is missing" };
+  const probe = JSON.parse(execFileSync("ffprobe", videoProbeArgs(mp4), { encoding: "utf8", timeout: 15_000, killSignal: "SIGKILL" }));
+  const { quality, defects } = inspectVideoProbe(probe, JSON.parse(readFileSync(captionsPath, "utf8")));
+  if (defects.length) return { slug, status: "blocked", reason: `video quality gate failed: ${defects.join(", ")}`, quality };
   return {
     slug,
     status: "passed",
     promise: story.promise,
     effect: story.effect,
     product_revision: story.product_revision,
+    source_edition: story.source_edition,
+    evidence_kind: story.evidence_kind,
     recorded_at: story.recorded_at,
     quality,
     sha256: createHash("sha256").update(readFileSync(mp4)).digest("hex"),
@@ -99,6 +89,6 @@ function inspect(slug) {
 }
 
 function blockedReason(slug) {
-  if (live.has(slug)) return "external live-model traffic requires explicit operator authorization for an available Provider credential";
+  if (LIVE_PROVIDER_STORIES.includes(slug)) return "external live-model traffic requires explicit operator authorization for an available Provider credential";
   return "recording has not completed its real all-in-one checkpoints";
 }

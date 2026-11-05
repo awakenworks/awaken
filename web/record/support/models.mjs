@@ -3,9 +3,21 @@ import http from "node:http";
 import os from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { BACKEND } from "./control-plane.mjs";
+import { customerCall } from "./customer-follow-up.mjs";
+
+const RESTART_MARKER = "RESTART-CONTINUITY-41";
+const RESTART_FILENAME = "customer-follow-up.md";
+export const restartWork = Object.freeze({
+  model: "recording-restart-continuity-model", marker: RESTART_MARKER,
+  filename: RESTART_FILENAME, path: `/mnt/session/outputs/${RESTART_FILENAME}`,
+  content: customerCall.draftSample + `\n<!-- Request reference: ${RESTART_MARKER} -->\n`,
+  result: `Draft ready\nYour customer email is ready for review.\n\nArtifact\n${RESTART_FILENAME}\n\nDelivery\nDraft only. Not sent.`,
+});
 
 const SYNTHETIC_KEY = "recording-fixture-only"; // awaken-allow(secret): (synthetic fixture)
-const SYNTHETIC_PORT = Number(process.env.AWAKEN_RECORD_SYNTHETIC_PORT ?? 38088);
+// A recording owns its fixture, but another recording may run concurrently.
+// Let the kernel reserve an available port unless the operator pins one.
+const SYNTHETIC_PORT = Number(process.env.AWAKEN_RECORD_SYNTHETIC_PORT ?? 0);
 let syntheticDirectory;
 let syntheticModel = "recording-model";
 let syntheticResponsesDirectory;
@@ -77,37 +89,63 @@ function sendAnthropicToolUse(response, id, name, input) {
   finishAnthropicMessage(response, "tool_use", 8);
 }
 
+// Pure branch of this SAME controlled model fixture, exposed to its original
+// tests. Actual readonly bytes are independently checked by the filmed journey;
+// this deterministic response is not semantic/model/provider review evidence.
+export function repositoryReviewResponse(payload) {
+  const system = typeof payload.system === "string" ? payload.system
+    : (payload.system ?? []).filter((block) => block.type === "text").map((block) => block.text).join("\n");
+  const encoded = system.match(/^Source packet: (.+)$/m)?.[1];
+  if (!encoded) throw new Error("controlled source fixture requires its frozen source packet");
+  const packet = JSON.parse(encoded);
+  if (!/^[0-9a-f]{12}$/.test(packet.revision) || packet.entry !== REVIEW_SOURCE.entry
+    || !Array.isArray(packet.files) || packet.files.length !== REVIEW_SOURCE.files.length
+    || packet.files.some((file, index) => file.path !== REVIEW_SOURCE.files[index].path
+      || file.toolPath !== REVIEW_SOURCE.files[index].toolPath || !/^[0-9a-f]{64}$/.test(file.sha256))) {
+    throw new Error("controlled source fixture requires every exact readonly source path and digest");
+  }
+  const results = (payload.messages ?? []).flatMap((message) => Array.isArray(message.content)
+    ? message.content.filter((block) => block.type === "tool_result") : []);
+  const resultFor = (id) => {
+    const matching = results.filter((result) => result.tool_use_id === id);
+    if (matching.length > 1) throw new Error("controlled source fixture has ambiguous tool results");
+    if (matching[0]?.is_error === true) throw new Error("controlled source fixture read/write failed");
+    return matching[0];
+  };
+  const writeId = "toolu_recording_review_write";
+  const writeResult = resultFor(writeId);
+  const readResults = packet.files.map((_, index) => resultFor(`toolu_recording_source_read_${index}`));
+  for (const [index, file] of packet.files.entries()) {
+    const readId = `toolu_recording_source_read_${index}`;
+    if (!readResults[index]) {
+      if (writeResult || readResults.slice(index + 1).some(Boolean)) throw new Error("controlled source fixture lacks the earlier read result");
+      return { id: readId, name: "read", input: { file_path: file.toolPath } };
+    }
+  }
+  if (writeResult) return { text: "Repository checked\nBoth pinned protocol source files were read before any output.\n\nApproval\nOne human approval released the protected write.\n\nArtifact\nprotocol-onboarding-review.md is attached to this Session." };
+  const sourceEvidence = packet.files.map((file) => `Source path ${file.path}; source SHA-256 ${file.sha256}.`).join("\n");
+  return { id: writeId, name: "write", input: {
+    file_path: "/mnt/session/outputs/protocol-onboarding-review.md",
+    content: `# Protocol onboarding verification\n\n## Source checked\nRepository revision ${packet.revision}; entry ${packet.entry}.\n${sourceEvidence}\n\n## Verified path\nThe runnable backend and its support module use @anthropic-ai/sdk to create a Session, send an Event and read committed history.\n\n## Application handoff\nThe backend prints an Open in Console Session link and the accepted input receipt.\n\n## Approval boundary\nThis artifact is written only after approval; both mounted sources remain read-only.\n\n## Result\nprotocol-onboarding-review.md records the verified onboarding path.\n`,
+  } };
+}
+
 function controlledToolResponse(response, payloadText) {
   if (syntheticModel === "recording-repository-action-model") {
-    const readId = "toolu_recording_source_read";
-    const writeId = "toolu_recording_review_write";
-    if (payloadText.includes(writeId)) {
-      sendAnthropicText(response, "Repository checked\nThe pinned protocol source was read before any output.\n\nApproval\nOne human approval released the protected write.\n\nArtifact\nprotocol-onboarding-review.md is attached to this Session.");
-      return true;
-    }
-    if (payloadText.includes(readId)) {
-      const revision = payloadText.match(/repository revision ([0-9a-f]{12})/i)?.[1] ?? "unknown";
-      const digest = payloadText.match(/source SHA-256 ([0-9a-f]{64})/i)?.[1] ?? "unknown";
-      sendAnthropicToolUse(response, writeId, "write", {
-        file_path: "/mnt/session/outputs/protocol-onboarding-review.md",
-        content: `# Protocol onboarding verification\n\n## Source checked\nRepository revision ${revision}; source path ${REVIEW_SOURCE.path}; source SHA-256 ${digest}.\n\n## Verified path\nThe runnable backend uses @anthropic-ai/sdk to create a Session, send an Event and read committed history.\n\n## Application handoff\nThe backend prints an Open in Console Session link and the accepted input receipt.\n\n## Approval boundary\nThis artifact is written only after approval; the mounted source remains read-only.\n\n## Result\nprotocol-onboarding-review.md records the verified onboarding path.\n`,
-      });
-      return true;
-    }
-    sendAnthropicToolUse(response, readId, "read", {
-      file_path: `/mnt/session/uploads${REVIEW_SOURCE.mount}`,
-    });
+    const next = repositoryReviewResponse(JSON.parse(payloadText));
+    if (next.text) sendAnthropicText(response, next.text);
+    else sendAnthropicToolUse(response, next.id, next.name, next.input);
     return true;
   }
-  if (syntheticModel === "recording-restart-continuity-model") {
+  if (syntheticModel === restartWork.model) {
     const writeId = "toolu_recording_restart_write";
     if (payloadText.includes(writeId)) {
-      sendAnthropicText(response, "Work resumed\nThe accepted work continued after process restart.\n\nArtifact\nrestart-continuity.md was created once.\n\nMarker\nRESTART-CONTINUITY-41");
+      sendAnthropicText(response, restartWork.result);
       return true;
     }
     sendAnthropicToolUse(response, writeId, "write", {
-      file_path: "/mnt/session/outputs/restart-continuity.md",
-      content: "# Work item\nContinue accepted Agent work after service restart.\n\n## Accepted marker\nRESTART-CONTINUITY-41\n\n## Durable handoff\nThe original Session resumed after restart and produced this artifact once. The recovered handoff preserved marker RESTART-CONTINUITY-41.\n",
+      file_path: restartWork.path,
+      content: restartWork.content,
     });
     return true;
   }
@@ -131,9 +169,17 @@ function recordingHostAddress() {
   throw new Error("container recording fixture needs a non-loopback host address");
 }
 
+export function boundFixturePort(server) {
+  const address = server.address();
+  if (!address || typeof address === "string") {
+    throw new Error("synthetic model directory did not bind");
+  }
+  return address.port;
+}
+
 async function ensureSyntheticResponsesDirectory() {
   if (syntheticResponsesDirectory) return syntheticResponsesDirectory;
-  const port = Number(process.env.AWAKEN_RECORD_RESPONSES_PORT ?? 38089);
+  const port = Number(process.env.AWAKEN_RECORD_RESPONSES_PORT ?? 0);
   const server = http.createServer((request, response) => {
     const path = request.url?.split("?", 1)[0] ?? "";
     if (process.env.AWAKEN_RECORD_DEBUG_FIXTURE === "1") {
@@ -228,7 +274,7 @@ async function ensureSyntheticResponsesDirectory() {
     server.listen(port, "0.0.0.0", resolve);
   });
   server.unref();
-  syntheticResponsesDirectory = `http://${recordingHostAddress()}:${port}`;
+  syntheticResponsesDirectory = `http://${recordingHostAddress()}:${boundFixturePort(server)}`;
   return syntheticResponsesDirectory;
 }
 
@@ -262,12 +308,11 @@ async function ensureSyntheticDirectory() {
         "",
         "",
       ].join("\n"));
-      if (syntheticModel !== "session-control-recording-model") {
-        // Metadata/provenance stories need one real realization cycle, but do
-        // not claim a long-running model turn. Close their Anthropic stream
-        // legally before the per-chapter fixture process exits; otherwise the
-        // runtime retries a provider that has disappeared after recording.
-        response.end([
+      // Every fixture response has a legal terminal envelope. An older
+      // Session-control-only branch kept this stream open until cancellation,
+      // leaving the durable physical attempt without a provider receipt and
+      // preventing safe archive or subsequent Session admission.
+      response.end([
           "event: content_block_stop",
           `data: ${JSON.stringify({ type: "content_block_stop", index: 0 })}`,
           "",
@@ -282,19 +327,7 @@ async function ensureSyntheticDirectory() {
           `data: ${JSON.stringify({ type: "message_stop" })}`,
           "",
           "",
-        ].join("\n"));
-        return;
-      }
-      // Anthropic streams define `ping` as a protocol event. Use it instead of
-      // an SSE comment: the current adapter treats comment-only frames as a body
-      // decode failure, which would exhaust retries and make Stop run correctly
-      // disable before the operator can exercise it.
-      const heartbeat = setInterval(
-        () => response.write('event: ping\ndata: {"type":"ping"}\n\n'),
-        5_000,
-      );
-      heartbeat.unref();
-      response.on("close", () => clearInterval(heartbeat));
+      ].join("\n"));
       });
       return;
     }
@@ -310,9 +343,7 @@ async function ensureSyntheticDirectory() {
     server.listen(SYNTHETIC_PORT, "127.0.0.1", resolve);
   });
   server.unref();
-  const address = server.address();
-  if (!address || typeof address === "string") throw new Error("synthetic model directory did not bind");
-  syntheticDirectory = `http://127.0.0.1:${address.port}`;
+  syntheticDirectory = `http://127.0.0.1:${boundFixturePort(server)}`;
   return syntheticDirectory;
 }
 
@@ -325,7 +356,7 @@ export const LIVE_MODEL_PROVIDER = requestedLiveProvider
 export const LIVE_MODEL_ID = process.env.AWAKEN_RECORD_LIVE_MODEL
   ?? (LIVE_MODEL_PROVIDER === "vertex"
     ? process.env.GEMINI_MODEL ?? "gemini-2.5-flash"
-    : LIVE_MODEL_PROVIDER === "deepseek" ? "deepseek-v4-flash" : "gpt-4o-mini");
+    : LIVE_MODEL_PROVIDER === "deepseek" ? "deepseek-flash" : "gpt-4o-mini");
 export const LIVE_MODEL_LABEL = LIVE_MODEL_PROVIDER === "vertex"
   ? "Vertex AI"
   : LIVE_MODEL_PROVIDER === "deepseek" ? "DeepSeek" : "OpenAI";
@@ -418,7 +449,7 @@ export async function configureLiveModel(page) {
     .map((offering) => offering.model_id);
   if (!activeModels.includes(LIVE_MODEL_ID)) {
     throw new Error(
-      `${LIVE_MODEL_LABEL} model ${LIVE_MODEL_ID} is not an active offering; discovered: ${activeModels.join(", ") || "none"}`,
+      `${LIVE_MODEL_LABEL} model ${LIVE_MODEL_ID} is not an active offering; discovered: ${activeModels.join(", ") || "none"}. Select one explicitly with AWAKEN_RECORD_LIVE_MODEL; the recorder never chooses the first offering.`,
     );
   }
 }

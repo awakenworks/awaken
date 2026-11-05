@@ -10,16 +10,89 @@ export const MARKETING_STORIES = [
   "04-human-controlled-action",
   "05-survive-restart",
   "06-scheduled-operation",
+  "07-control-session",
+  "08-durable-memory",
+  "09-read-before-write",
+  "10-release-control-skill",
+  "11-account-bound-mcp-read",
+  "12-coordinate-specialists",
+  "13-create-agent-conversation",
+  "14-standalone-model-access",
+  "15-policy-agent-from-conversation",
+  "16-refine-test-publish",
+  "17-inspect-agent-configuration",
+  "18-backend-sdk-and-revocation",
+  "19-resume-local-session",
+  "20-build-call-controlled-agent",
+  "21-conversation-materials",
 ];
 
-export const TARGET_MARKETING_STORIES = Object.freeze([
+// Only these stories contact an operator-authorized external model provider.
+// Controlled tool/restart fixtures remain explicitly disclosed by their stories.
+export const LIVE_PROVIDER_STORIES = Object.freeze([
   "00-awaken-agents-overview",
   "02-build-agent",
   "03-connect-anthropic-sdk",
-  "04-human-controlled-action",
-  "05-survive-restart",
   "06-scheduled-operation",
+  "08-durable-memory",
+  "09-read-before-write",
+  "10-release-control-skill",
+  "11-account-bound-mcp-read",
+  "12-coordinate-specialists",
+  "13-create-agent-conversation",
+  "14-standalone-model-access",
+  "15-policy-agent-from-conversation",
+  "16-refine-test-publish",
+  "17-inspect-agent-configuration",
+  "18-backend-sdk-and-revocation",
+  "19-resume-local-session",
+  "20-build-call-controlled-agent",
+  "21-conversation-materials",
 ]);
+
+export const VALUE_STORIES = Object.freeze(["20-build-call-controlled-agent"]);
+
+// Learning order references the publication authority above; it never owns
+// alternate stories, media receipts, or product acceptance results.
+export const TUTORIAL_GROUPS = Object.freeze([
+  { id: "start", title: "独立入门", episodes: ["14-standalone-model-access", "15-policy-agent-from-conversation"] },
+  { id: "iterate", title: "创作与验证", episodes: ["16-refine-test-publish"] },
+  { id: "materials", title: "对话资料与引用", episodes: ["21-conversation-materials"] },
+  { id: "inspect", title: "配置与排错", episodes: ["17-inspect-agent-configuration"] },
+  { id: "develop", title: "开发接入与恢复", episodes: ["18-backend-sdk-and-revocation", "19-resume-local-session"] },
+]);
+
+export const ADVANCED_GROUPS = Object.freeze([
+  { title: "权限与运行控制", episodes: ["04-human-controlled-action", "07-control-session", "09-read-before-write"] },
+  { title: "知识与能力扩展", episodes: ["08-durable-memory", "10-release-control-skill", "11-account-bound-mcp-read"] },
+  { title: "持续执行与协作", episodes: ["05-survive-restart", "06-scheduled-operation", "12-coordinate-specialists"] },
+  { title: "其他独立业务案例", episodes: ["00-awaken-agents-overview", "02-build-agent", "03-connect-anthropic-sdk", "13-create-agent-conversation"] },
+]);
+
+// An explicit editorial release set consumes the same recording/inspection
+// owners. The ordinary full-catalog gate is unchanged; a selected set cannot
+// borrow its siblings' results or imply that the entire catalog was retaken.
+export const RECORDING_COLLECTIONS = Object.freeze({
+  standalone: Object.freeze([...VALUE_STORIES, ...TUTORIAL_GROUPS.flatMap(group => group.episodes)]),
+  "conversation-inputs": Object.freeze(["21-conversation-materials"]),
+});
+
+export function publicationStories(collection = "all") {
+  if (collection === "all") return MARKETING_STORIES;
+  if (!Object.hasOwn(RECORDING_COLLECTIONS, collection)) throw new Error(`unknown recording collection: ${collection}`);
+  return RECORDING_COLLECTIONS[collection];
+}
+
+export const RECORDING_EDITION = "source-preview";
+
+/** One evidence classification for both visible copy and release receipts. */
+export function recordingEvidence(slug, { replay = false } = {}) {
+  if (!MARKETING_STORIES.includes(slug)) throw new Error(`unknown marketing story: ${slug}`);
+  if (replay) return { kind: "recorded_run_replay", label: "Historical run replay" };
+  return LIVE_PROVIDER_STORIES.includes(slug)
+    ? { kind: "live_model_demo", label: "Live model demo" }
+    : { kind: "controlled_model_demo", label: "Controlled model demo" };
+}
 
 export const PRODUCT_PROOFS = [
   "01-connect-model",

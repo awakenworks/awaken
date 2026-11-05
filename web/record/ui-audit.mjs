@@ -1,3 +1,4 @@
+import { openSessionDetails } from "./support/ui-locators.mjs";
 import { chromium } from "@playwright/test";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -9,6 +10,8 @@ import { FILES_HEADERS, MANAGED_HEADERS, MEMORY_HEADERS, SKILLS_HEADERS } from "
 const here = dirname(fileURLToPath(import.meta.url));
 const state = resolve(here, "../../.recording-awaken/browser-state.json");
 const origin = process.env.BACKEND_URL ?? "http://127.0.0.1:38080";
+// Match the original recorder: the production Console may proxy the same backend.
+const consoleOrigin = process.env.CONSOLE_URL ?? origin;
 const identityMode = process.env.AWAKEN_UI_AUDIT_IDENTITY_MODE ?? "self-managed";
 if (!new Set(["no-login", "self-managed"]).has(identityMode)) {
   throw new Error(`unsupported AWAKEN_UI_AUDIT_IDENTITY_MODE: ${identityMode}`);
@@ -20,7 +23,6 @@ if (screenshotDir) {
   rmSync(screenshotDir, { recursive: true, force: true });
   mkdirSync(screenshotDir, { recursive: true });
 }
-if (!existsSync(state)) throw new Error("authenticated browser state is required");
 
 const routes = [
   "overview", "sessions", "agents", "assistant", "environments", "files", "artifacts",
@@ -51,7 +53,13 @@ try {
       await handoff.close();
     } else throw new Error(`local browser setup exchange failed: HTTP ${exchange.status()}`);
   }
-  discovery ??= await browser.newContext({ storageState: state });
+  // A successful handoff owns its context; saved state serves self-managed
+  // audit. Explicit no-login needs neither. Missing self-managed authority
+  // still fails before any fixture write; no token or login is manufactured.
+  if (!discovery) {
+    if (!existsSync(state) && identityMode !== "no-login") throw new Error("authenticated browser state is required");
+    discovery = await browser.newContext(existsSync(state) ? { storageState: state } : {});
+  }
   const catalog = await discovery.request.get(`${origin}/v1/config/catalog`);
   if (catalog.status() === 401 && !setupToken) {
     throw new Error("local browser session expired; restart all-in-one and provide AWAKEN_RECORD_SETUP_TOKEN");
@@ -190,13 +198,13 @@ try {
     let shellAvailable = true;
     for (const route of routes) {
       currentRoute = route;
-      await page.goto(`${origin}/w/default/${route}`, { waitUntil: "domcontentloaded", timeout: 20_000 });
+      await page.goto(`${consoleOrigin}/w/default/${route}`, { waitUntil: "domcontentloaded", timeout: 20_000 });
       await page.locator("main").waitFor({ state: "visible", timeout: 15_000 });
       // A visible shell is not a reviewed page. Wait for lazy route loading and
       // React Query gates to leave the skeleton state, then fail explicitly if
       // the current release never reaches real content.
       await page.waitForFunction(
-        () => document.querySelectorAll("main .skeleton").length === 0,
+        () => document.querySelectorAll("main .skeleton, main .ui-state--loading, main .ui-skeleton").length === 0,
         undefined,
         { timeout: 15_000 },
       ).catch(() => {});
@@ -229,7 +237,7 @@ try {
           .map((node) => node.textContent?.trim())
           .filter(Boolean)
           .filter((text) => !/not available in this deployment|此部署中不可用/i.test(text));
-        const skeletons = document.querySelectorAll("main .skeleton").length;
+        const skeletons = document.querySelectorAll("main .skeleton, main .ui-state--loading, main .ui-skeleton").length;
         const loadingCells = [...document.querySelectorAll("main td")]
           .filter((cell) => cell.textContent?.trim() === "…").length;
         const clippedLongContent = !!content
@@ -275,8 +283,19 @@ try {
         || layout.clippedLongContent || layout.documentScroll > 2 || layout.shellEscapesViewport || layout.chromeDetached) {
         failures.push({ viewport: name, route, ...layout });
       }
-      if (name === "mobile" && await page.locator(".assistant-fab:visible, .assistant-fab-panel:visible").count()) {
-        failures.push({ viewport: name, route, error: "Assistant overlay obscures narrow-screen content" });
+      if (name === "mobile") {
+        // A floating entry may remain available; actual intersection with a
+        // visible task control is the failure, rather than mere FAB presence.
+        const obscured = await page.locator(".assistant-fab:visible").evaluateAll((buttons) => {
+          const boxes = buttons.map(button => button.getBoundingClientRect());
+          return [...document.querySelectorAll("main button, main a, main input, main textarea, main select")].filter(control => {
+            const box = control.getBoundingClientRect();
+            return box.width > 0 && box.height > 0 && getComputedStyle(control).visibility === "visible"
+              && boxes.some(fab => Math.min(box.right, fab.right) > Math.max(box.left, fab.left)
+                && Math.min(box.bottom, fab.bottom) > Math.max(box.top, fab.top));
+          }).map(control => control.getAttribute("aria-label") || control.textContent?.trim()).slice(0, 3);
+        });
+        if (obscured.length) failures.push({ viewport: name, route, error: "Assistant entry obscures a task control", obscured });
       }
       if (name === "mobile" && route === "artifacts" && await page.locator(".empty-inline").count()) {
         const emptyStateWidth = await page.locator(".empty-inline").evaluate((element) => element.getBoundingClientRect().width);
@@ -285,30 +304,36 @@ try {
         }
       }
       if (name === "mobile" && route === "models") {
-        const labeledModelFields = await page.locator(".responsive-table-card td[data-label]").count();
-        if (labeledModelFields === 0) {
-          failures.push({ viewport: name, route, error: "Model catalog remained an unlabeled desktop table" });
-        }
-      }
-      if (route.startsWith("sessions/") && /Can send message\s+no|允许发送消息\s+否/.test(await page.locator("main").innerText())) {
-        const composer = page.getByLabel(/Message to agent|给 Agent 的消息/);
-        const explainsBlock = await page.getByText(
-          /Agent is working|Session is archived|pending tool request|cannot accept a message|Agent 正在处理|会话已归档|待审批工具|无法接收消息/,
-        ).count();
-        if (!await composer.isDisabled() || explainsBlock === 0) {
-          failures.push({ viewport: name, route, error: "Read-only Session exposed an unexplained active composer" });
+        const directory = page.getByRole("region", { name: /Model directory|模型目录/, exact: true });
+        if (!await directory.isVisible() || !await directory.getByRole("button", { name: modelId, exact: true }).isVisible()) {
+          failures.push({ viewport: name, route, error: "The model directory or its named selection action is unavailable" });
         }
       }
       if (route.startsWith("sessions/")) {
         const humanSessionHeading = page.getByRole("heading", { name: "UI audit session", exact: true });
+        await humanSessionHeading.waitFor({ state: "visible", timeout: 15_000 }).catch(() => {});
         if (await humanSessionHeading.count() !== 1 || !await humanSessionHeading.isVisible()) {
           failures.push({ viewport: name, route, error: "Session detail did not lead with its human-readable title" });
         }
-        const effectivePolicy = page.getByText(/Effective MCP policy|实际 MCP 策略/, { exact: true });
+        // Configuration is the original on-demand read, not permanent chrome.
+        // Closing it must restore the task and its original command admission.
+        await openSessionDetails(page, /Configuration|配置/);
+        const configuration = page.getByRole("dialog", { name: /Configuration|配置/, exact: true });
+        const cannotSend = /Can send message\s+no|允许发送消息\s+否/.test(await configuration.innerText());
+        const effectivePolicy = configuration.getByText(/Effective MCP policy|实际 MCP 策略/, { exact: true });
         const askByDefault = page.getByText(/ask by default|默认询问/, { exact: true });
         if (await effectivePolicy.count() !== 1 || !await effectivePolicy.isVisible()
           || await askByDefault.count() !== 1 || !await askByDefault.isVisible()) {
           failures.push({ viewport: name, route, error: "Session detail did not expose its frozen effective MCP policy" });
+        }
+        await configuration.getByRole("button", { name: /Close|关闭/, exact: true }).click();
+        await configuration.waitFor({ state: "hidden", timeout: 5_000 });
+        // A blocked dispatch retains editable input. The Send control, rather
+        // than text entry, must be disabled and the reason must remain visible.
+        if (cannotSend) {
+          const send = page.getByRole("button", { name: /Send|发送/, exact: true });
+          const explainsBlock = await page.getByLabel(/Execution status|执行状态/, { exact: true }).isVisible();
+          if (!await send.isDisabled() || !explainsBlock) failures.push({ viewport: name, route, error: "Read-only Session exposed an unexplained active dispatch" });
         }
         const firstTaskGuidance = page.getByText(/Start with the result you need|先说明你需要的结果/, { exact: true });
         if (await firstTaskGuidance.count() !== 1 || !await firstTaskGuidance.isVisible()) {
@@ -346,10 +371,10 @@ try {
           failures.push({ viewport: name, route, error: "Skill Sandbox requirement stayed unknown" });
         }
         await page.getByRole("button", { name: /Edit|编辑/, exact: true }).first().click();
-        const modal = page.locator(".modal");
+        const modal = page.getByRole("dialog");
         await modal.waitFor({ state: "visible", timeout: 5_000 });
         await page.waitForFunction(
-          () => document.querySelector(".modal textarea")?.value.includes("Return the decision"),
+          () => document.querySelector("[role=dialog] textarea")?.value.includes("Return the decision"),
           undefined,
           { timeout: 5_000 },
         ).catch(() => {});
@@ -374,7 +399,10 @@ try {
       ]) {
         const raw = page.getByText(technicalId, { exact: true });
         if (await raw.count() && await raw.first().isVisible()) {
-          failures.push({ viewport: name, route, error: `Technical identifier is primary visible copy: ${technicalId}` });
+          const identity = page.locator("span.technical-id").filter({ hasText: technicalId });
+          if (!await identity.first().isVisible() || !await identity.first().getByRole("button", { name: /Copy ID|复制 ID/, exact: true }).isVisible()) {
+            failures.push({ viewport: name, route, error: `Visible technical identifier is not directly copyable: ${technicalId}` });
+          }
         }
       }
       // Keep exhaustive visual evidence for the two layout extremes. Tablet is
@@ -405,7 +433,7 @@ try {
       }
     }
     if (shellAvailable) {
-      await page.goto(`${origin}/w/default/overview`, { waitUntil: "domcontentloaded", timeout: 20_000 });
+      await page.goto(`${consoleOrigin}/w/default/overview`, { waitUntil: "domcontentloaded", timeout: 20_000 });
       await page.locator(".content").evaluate((content) => { content.scrollTop = content.scrollHeight; });
       await page.locator(".search-box").click();
       const search = page.getByPlaceholder(/Search pages and workflows|搜索页面与流程/);
@@ -441,7 +469,7 @@ try {
   login.on("request", (request) => {
     if (new URL(request.url()).pathname === "/v1/session") anonymousSessionChecks += 1;
   });
-  await login.goto(`${origin}/w/default/overview`, { waitUntil: "domcontentloaded", timeout: 20_000 });
+  await login.goto(`${consoleOrigin}/w/default/overview`, { waitUntil: "domcontentloaded", timeout: 20_000 });
   if (identityMode === "self-managed") {
     await login.getByText(/LOCAL SIGN-IN|本地登录/).waitFor({ state: "visible", timeout: 15_000 });
     const body = await login.locator("body").innerText();
@@ -473,7 +501,7 @@ try {
   expiredPage.on("request", (request) => {
     if (new URL(request.url()).pathname === "/v1/session") expiredSessionChecks += 1;
   });
-  await expiredPage.goto(`${origin}/w/default/overview`, { waitUntil: "domcontentloaded", timeout: 20_000 });
+  await expiredPage.goto(`${consoleOrigin}/w/default/overview`, { waitUntil: "domcontentloaded", timeout: 20_000 });
   if (identityMode === "self-managed") {
     await expiredPage.getByText(/LOCAL SIGN-IN|本地登录/).waitFor({ state: "visible", timeout: 15_000 });
   } else {

@@ -6,7 +6,7 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { MARKETING_STORIES } from "./catalog.mjs";
+import { LIVE_PROVIDER_STORIES, MARKETING_STORIES } from "./catalog.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, "../..");
@@ -30,13 +30,23 @@ const currentArtifacts = existsSync(manifestPath)
     .chapters.filter((chapter) => chapter.status === "passed")
     .map((chapter) => chapter.slug))
   : new Set();
+const requireFromE2e = createRequire(resolve(repo, "e2e/package.json"));
 if (slugs.includes("03-connect-anthropic-sdk")) {
-  const requireFromE2e = createRequire(resolve(repo, "e2e/package.json"));
   try {
     requireFromE2e.resolve("@anthropic-ai/sdk");
   } catch {
     throw new Error(
       "03-connect-anthropic-sdk requires the frozen E2E dependencies; run `npm ci --prefix e2e` before recording",
+    );
+  }
+}
+if (slugs.includes("11-account-bound-mcp-read")) {
+  try {
+    requireFromE2e.resolve("@modelcontextprotocol/sdk/server/mcp.js");
+    requireFromE2e.resolve("zod");
+  } catch {
+    throw new Error(
+      "11-account-bound-mcp-read requires the frozen MCP fixture dependencies; run `npm ci --prefix e2e` before recording",
     );
   }
 }
@@ -50,9 +60,6 @@ if (slugs.includes("05-survive-restart")) {
     );
   }
 }
-const live = new Set([
-  "00-awaken-agents-overview", "02-build-agent", "06-scheduled-operation",
-]);
 const hasLiveProvider = Boolean(
   process.env.GEMINI_PROJECT
   || (process.env.AWAKEN_RECORD_LIVE_PROVIDER && process.env.AWAKEN_RECORD_LIVE_API_KEY)
@@ -66,7 +73,7 @@ for (const slug of slugs) {
     console.log(`[record:all] keep current passed artifact ${slug}`);
     continue;
   }
-  if (live.has(slug) && !hasLiveProvider) {
+  if (LIVE_PROVIDER_STORIES.includes(slug) && !hasLiveProvider) {
     console.log(`[record:all] blocked ${slug}: no operator-authorized live Provider credential`);
     continue;
   }
