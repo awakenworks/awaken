@@ -19,9 +19,21 @@ describe("assistantContextForLocation", () => {
   });
 
   it("provides localized labels and starter questions for every surface", () => {
-    const context = assistantContextForLocation("/w/default/protocols");
-    expect(context.labelZh).toBe("API 与协议");
-    expect(context.suggestionsZh).toHaveLength(context.suggestions.length);
-    expect(context.suggestionsZh.every((suggestion) => /[\u3400-\u9fff]/.test(suggestion))).toBe(true);
+    // A1 same exact location + new locale -> same topic/path and suggestion
+    // count, translated display copy only; no parallel bilingual help inventory.
+    const english = assistantContextForLocation("/w/default/protocols");
+    const context = assistantContextForLocation("/w/default/protocols", "", "zh");
+    expect(context.label).toBe("开发集成");
+    expect(context.topic).toBe(english.topic);
+    expect(context.path).toBe(english.path);
+    expect(context.suggestions).toHaveLength(english.suggestions.length);
+    expect(context.suggestions.every((suggestion) => /[\u3400-\u9fff]/.test(suggestion))).toBe(true);
+  });
+
+  it("localizes an unknown page label without changing its exact route context", () => {
+    // Unknown route + admitted Arabic locale -> one localized Console fallback;
+    // the path stays exact and no invented navigation or help topic is added.
+    expect(assistantContextForLocation("/w/default/unknown", "?view=detail", "ar"))
+      .toMatchObject({ label: "وحدة التحكم", topic: "overview", path: "/w/default/unknown?view=detail" });
   });
 });

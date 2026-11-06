@@ -5,6 +5,7 @@ import {
   isCanonicalMcpToolId,
   mcpToolId,
   mcpToolNamespace,
+  readableMcpToolId,
 } from "./mcp-tool-id";
 
 // These vectors are copied from the Rust owner's tests
@@ -75,5 +76,26 @@ describe("namespace recognition", () => {
     expect(hasMcpToolNamespace("mcp__github")).toBe(true);
     expect(isCanonicalMcpToolId("mcp__github")).toBe(false);
     expect(hasMcpToolNamespace("bash")).toBe(false);
+  });
+});
+
+describe("human-readable MCP tool identity", () => {
+  it("shows the original server and tool without replacing their canonical identity", () => {
+    // R1: both components produced by the Rust-compatible encoder -> decode
+    // their original Unicode/punctuation for display; the stored id remains
+    // untouched so approval and Session correlation still use one authority.
+    for (const [server] of SHARED_VECTORS) {
+      const id = mcpToolId(server, "read_source");
+      expect(readableMcpToolId(id!)).toEqual({ server, tool: "read_source" });
+    }
+    expect(readableMcpToolId(mcpToolId("a__b", "tool_😀")!)).toEqual({ server: "a__b", tool: "tool_😀" });
+  });
+
+  it("leaves ambiguous or malformed identities raw", () => {
+    // R2: missing half, forged separator, invalid escape or non-MCP tool ->
+    // no friendly alias; the UI must not suggest approval of another tool.
+    for (const id of ["bash", "mcp__github", "mcp__github__a__b", "mcp__github__a-zz", "mcp__a-2Db__read"]) {
+      expect(readableMcpToolId(id)).toBeNull();
+    }
   });
 });

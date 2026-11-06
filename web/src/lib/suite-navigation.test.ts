@@ -5,6 +5,7 @@ import {
   hostedSessionEntry,
   suiteHubUrl,
   suiteCloudUrl,
+  suiteObjectsWorkspaceChoiceUrl,
   suiteProductEntryUrl,
 } from "./suite-navigation";
 
@@ -39,6 +40,15 @@ describe("suite navigation projection", () => {
       "https://cloud.example/entry?entry=stale&continue=https%3A%2F%2Fagents.example%2Fw%2Fsecret#stale",
       "flow",
     )).toBe("https://cloud.example/entry?product=flow");
+  });
+
+  it("chooses an exact Objects Workspace before Cloud authorizes its entry", () => {
+    // O1 hosted hub with stale continuation/selection -> the closed Cloud
+    // chooser with Objects intent, no sibling origin or source Workspace.
+    // O2 absent hub -> product shell hides the action, never guesses locally.
+    expect(suiteObjectsWorkspaceChoiceUrl(
+      "https://cloud.example/entry?entry=stale&continue=https%3A%2F%2Fagents.example%2Fw%2Fprivate&destination=old#stale",
+    )).toBe("https://cloud.example/products?filter=flow&destination=objects");
   });
 
   it("derives account destinations only from the projected Cloud origin", () => {

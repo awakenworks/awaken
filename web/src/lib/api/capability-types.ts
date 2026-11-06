@@ -1,6 +1,7 @@
 // @formal surface requirement=runtime.capabilities.capability_floor
 // @formal reason: Generated capability DTOs project server-owned membership metadata into browser
 // @formal reason: authoring and do not enforce Runtime policy.
+import type { DreamCapability } from "./dream-types";
 import type {
   AgentToolPermissionPolicy,
   InputResourceKind,
@@ -113,6 +114,7 @@ export interface ResourceInputCapability {
 }
 
 export interface Capabilities {
+  dreams?: DreamCapability;
   runtime_version: string;
   tools: ToolCap[];
   toolsets?: ManagedToolsetCap[];

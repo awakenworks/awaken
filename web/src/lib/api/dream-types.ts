@@ -69,11 +69,6 @@ export interface ManagedModelPage {
   last_id?: string | null;
 }
 
-export interface PlatformCapabilities {
-  dreams?: DreamCapability;
-  [key: string]: unknown;
-}
-
 export interface DreamPolicyConfig {
   enabled: boolean;
   interval_seconds: number;

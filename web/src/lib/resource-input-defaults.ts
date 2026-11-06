@@ -15,13 +15,17 @@ export function createDefaultResourceBinding(
   kind: InputResourceKind,
   bindingId: string,
   targetId: string,
+  filename?: string,
 ): InputBinding | undefined {
   const mountPath = defaults?.[kind];
   if (!mountPath?.trim()) return undefined;
+  const basename = filename?.replaceAll("\\", "/").split("/").pop();
+  const namedPath = kind === "file" && basename && ![".", ".."].includes(basename)
+    ? mountPath.slice(0, mountPath.lastIndexOf("/") + 1) + basename : mountPath;
   return {
     binding_id: bindingId,
     target: { kind, id: targetId },
-    mount_path: mountPath,
+    mount_path: namedPath,
     access: defaultAccess(kind),
   };
 }

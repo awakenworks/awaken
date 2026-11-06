@@ -4,7 +4,6 @@
   --canvas: var(--aw-canvas);
   --surface: var(--aw-surface);
   --soft: var(--aw-soft);
-  --muted: var(--aw-canvas);
   --rail: var(--aw-bg);
   --sunk: var(--aw-border);
   --fg: var(--aw-text);
@@ -42,7 +41,6 @@
   --warn-tint: color-mix(in srgb, var(--warn) 13%, transparent);
   --danger-tint: color-mix(in srgb, var(--danger) 13%, transparent);
   --info-tint: color-mix(in srgb, var(--info) 13%, transparent);
-  --dawn: color-mix(in srgb, var(--aw-warning) 8%, transparent);
   --r-pill: 9999px;
   --ui-dialog-width-md: 560px;
   --ui-drawer-width-md: 640px;

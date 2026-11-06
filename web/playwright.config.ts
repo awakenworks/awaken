@@ -32,6 +32,13 @@ const backendDataDir = process.env.AWAKEN_E2E_OWNED_DATA_DIR
 process.env.AWAKEN_E2E_OWNED_DATA_DIR = backendDataDir;
 process.env.AWAKEN_E2E_CARGO_TARGET_DIR = cargoTargetDir;
 
+const configuredWorkers = (() => {
+  const raw = process.env.AWAKEN_PLAYWRIGHT_WORKERS?.trim();
+  if (!raw) return 1;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isInteger(parsed) && parsed >= 1 ? Math.min(8, parsed) : 1;
+})();
+
 // UI e2e: drives the real console (vite dev, proxying /v1 to a real
 // awaken-server in management mode), each on its allocated loopback port. Both are launched as
 // webServers; set AWAKEN_HTTP_URL to point vite's proxy at an existing backend.
@@ -42,8 +49,8 @@ export default defineConfig({
   // GOOGLE_API_KEY/GEMINI_API_KEY is provided to the test.
   timeout: 45_000,
   expect: { timeout: 10_000 },
-  fullyParallel: false,
-  workers: 1,
+  fullyParallel: configuredWorkers > 1,
+  workers: configuredWorkers,
   forbidOnly: true,
   retries: 0,
   reporter: [
@@ -53,6 +60,9 @@ export default defineConfig({
   ],
   use: {
     baseURL: webUrl,
+    // Real OS reader acceptance follows the installed desktop Chrome channel;
+    // its exact version is recorded by the original isolated reader runner.
+    channel: process.env.AWAKEN_ORCA_LOG ? "chrome" : undefined,
     launchOptions: process.env.AWAKEN_ORCA_LOG ? { args: ["--force-renderer-accessibility", "--ozone-platform=x11"] } : undefined,
     trace: process.env.AWAKEN_UIUX_LIVE === "1" ? "off" : "retain-on-failure",
   },

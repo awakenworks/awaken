@@ -16,6 +16,14 @@ const chrome = readFileSync(new URL("../components/app/TopChrome.tsx", import.me
 const vite = readFileSync(new URL("../../vite.config.ts", import.meta.url), "utf8");
 
 describe("theme browser integration", () => {
+  it("keeps decorative overflow outside the native shell scrolling boundary", () => {
+    // S1 LTR/RTL -> the undecorated shell remains clipped, not a second
+    // scroll container. S2 native field/caret focus -> the content pane keeps
+    // its original geometry and scrolling ownership. Actual browser geometry
+    // caught shell.scrollLeft=-101 despite document.scrollWidth=400.
+    expect(base).toMatch(/\.shell\s*\{[^}]*overflow:\s*clip/s);
+    expect(base).toMatch(/\.content\s*\{[^}]*overflow-y:\s*auto/s);
+  });
   it("maps Agents vocabulary to the shared family owner", () => {
     // P1 existing product aliases -> shared values; no copied palette or font stack.
     // P2 cold load -> shared prepaint bootstrap, with the old preference migrated.
@@ -48,9 +56,15 @@ describe("theme browser integration", () => {
     // Cloud-projected URLs, while @awaken/ui owns menu DOM and keyboard/focus
     // behavior. A local `.suite-menu` recipe would reintroduce a second owner.
     expect(chrome).toMatch(/import \{[^}]*SuiteSwitcher[^}]*\} from "@awaken\/ui"/s);
-    // N7 copy changes to Workforce while the deployed sibling intent stays flow.
+    // N7 Workforce stays the Flow product; O1 Objects first selects an exact
+    // Workspace in Cloud, not a browser-owned origin, Workspace or SKU.
     expect(chrome).toContain('id: "flow", label: "Awaken Workforce"');
     expect(chrome).toContain('suiteProductEntryUrl(hubUrl, "flow")');
+    // DT-SUITE: the two products retain their distinct identities; Objects is
+    // a Workforce module destination, never a third product or local URL.
+    expect(chrome).not.toContain('id: "objects", label: "Awaken Objects"');
+    expect(chrome).toContain('id: "business-data", label: uiText("Business Data & Actions")');
+    expect(chrome).toContain("suiteObjectsWorkspaceChoiceUrl(hubUrl)");
     expect(chrome).toContain("/usage-billing");
     expect(chrome).toContain("/settings");
     expect(chrome).toContain("/logout");
@@ -67,12 +81,21 @@ describe("theme browser integration", () => {
   // readable copy uses the soft tier at a 12px floor, while the body keeps the
   // same compact information architecture at a legible 14px base.
   it("reserves faint text for metadata and keeps readable copy on the soft tier", () => {
+    // Readable configuration help uses the foreground tier in both themes;
+    // retired global readiness dashboard styles must not own that typography.
     expect(base).toMatch(/body\s*\{[^}]*font-size:\s*14px[^}]*text-rendering:\s*optimizeLegibility/s);
     // The shared recipe owns label typography; the product supplies color tokens.
     expect(sharedForms).toContain("font-size: var(--ui-font-size-xs)");
     expect(sharedContract).toContain("--ui-font-size-xs: 0.75rem");
-    expect(base).toMatch(/\.readiness-item small,[^{]+settings-link small\s*\{[^}]*color:\s*var\(--fg2\)[^}]*font-size:\s*12px/s);
+    expect(base).toMatch(/\.assistant-context small,[^{]+settings-link small\s*\{[^}]*color:\s*var\(--fg2\)[^}]*font-size:\s*12px/s);
     expect(base).toMatch(/\.mut\s*\{[^}]*color:\s*var\(--fg2\)[^}]*font-size:\s*12\.5px/s);
+    // Background aliases cannot paint actionable help: dark mode previously
+    // made Behavior descriptions and composer hints nearly invisible. The
+    // shared Composer now owns its hint recipe; no retired product selector
+    // may shadow that owner's typography or layout.
+    expect(base).toMatch(/\.behavior-desc\s*\{[^}]*color:\s*var\(--fg2\)/s);
+    expect(base).not.toContain(".transcript-composer__hint");
+    expect(`${css}\n${base}`).not.toContain("--muted");
   });
 
   /**
@@ -108,9 +131,19 @@ describe("theme browser integration", () => {
     expect(base).toMatch(/\.main\s*\{[^}]*min-width:\s*0[^}]*min-height:\s*0/s);
     expect(base).toMatch(/\.ui-card:has\(> \.ui-data-grid__table\),[\s\S]*?\{[^}]*overflow-x:\s*auto !important/s);
     expect(base).toMatch(/@media \(max-width:\s*760px\)[\s\S]*?\.mobile-nav\s*\{[^}]*display:\s*grid/s);
-    expect(base).toMatch(/@media \(max-width:\s*760px\)[\s\S]*?\.assistant-fab,[\s\S]*?\.assistant-fab-panel\s*\{[^}]*display:\s*none/s);
+    // Mobile Assistant decision table: managed runtime -> the same FAB and
+    // panel remain reachable; the entry is in the header so it cannot obscure
+    // a task control; open panel -> bounded inline placement without overflow.
+    expect(base).not.toMatch(/\.assistant-fab,[\s\S]*?\.assistant-fab-panel\s*\{[^}]*display:\s*none/s);
+    expect(base).toMatch(/@media \(max-width:\s*760px\)[\s\S]*?\.content\s*\{[^}]*padding:[^;}]*24px[^;}]*safe-area-inset-bottom/s);
+    expect(base).toMatch(/@media \(max-width:\s*1199px\)[\s\S]*?\.assistant-fab-panel\s*\{[^}]*inset-inline:\s*12px[^}]*bottom:\s*12px/s);
     expect(base).toMatch(/@media \(max-width:\s*760px\)[\s\S]*?\.responsive-table-card \.ui-data-grid__table td\[colspan\]\s*\{[^}]*display:\s*block/s);
-    expect(base).toMatch(/@media \(max-width:\s*980px\)[\s\S]*?\.page-purpose\s*\{[^}]*grid-template-columns:\s*1fr/s);
+    // Header H1 closed -> title + native help fit one row at every width;
+    // H2 open -> the SAME disclosure spans the available content, not a second
+    // permanently stacked instruction block. Browser tests own actual geometry.
+    expect(base).toMatch(/\.page-purpose\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s*auto/s);
+    expect(base).toMatch(/\.page-purpose details\[open\]\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/s);
+    expect(base).not.toMatch(/\.page-purpose\s*\{[^}]*grid-template-columns:\s*1fr/s);
     expect(base).toMatch(/\.manage-link\s*\{[^}]*min-height:\s*32px/s);
   });
 });

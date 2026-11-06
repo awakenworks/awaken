@@ -91,6 +91,45 @@ export function packageManager(args, cwd, options = {}) {
   return result.stdout;
 }
 
+const unquote = text => text.replace(/^'(.*)'$/, '$1');
+
+// Exact versions of every package `roots` ([[name, version]]) reaches in the
+// workspace lockfile's snapshots, for an external consumer's overrides. A fresh
+// consumer otherwise resolves newer versions than the workspace verified, which
+// the shared store lacks, so its install reached the public registry and a
+// timeout there failed the gate as if the package were broken.
+export function lockedClosure(lockText, roots) {
+  const snapshots = new Map();
+  let inSnapshots = false, key = null, section = null;
+  for (const line of lockText.split('\n')) {
+    let match;
+    if (/^\S/.test(line)) { inSnapshots = line === 'snapshots:'; key = null; continue; }
+    if (!inSnapshots) continue;
+    if ((match = /^  (\S.*?):( \{\})?$/.exec(line))) { key = unquote(match[1]); snapshots.set(key, []); section = null; }
+    else if ((match = /^    (\w+):$/.exec(line))) section = match[1];
+    else if ((match = /^      (\S.*?): (\S+)$/.exec(line)) && key && /^(optionalD|d)ependencies$/.test(section))
+      snapshots.get(key).push([unquote(match[1]), match[2]]);
+  }
+  const versions = new Map(), pending = [...roots];
+  while (pending.length) {
+    const [name, locked] = pending.pop(), version = locked.replace(/\(.*$/, '');
+    if (versions.has(name)) {
+      if (versions.get(name) !== version) throw Error(`${name} is locked at both ${versions.get(name)} and ${version}`);
+      continue;
+    }
+    const keys = [...snapshots.keys()].filter(entry => entry === `${name}@${locked}` || entry === `${name}@${version}`
+      || entry.startsWith(`${name}@${version}(`));
+    if (!keys.length) throw Error(`${name}@${version} is not in the workspace lockfile`);
+    versions.set(name, version);
+    pending.push(...snapshots.get(keys.includes(`${name}@${locked}`) ? `${name}@${locked}` : keys[0]));
+  }
+  return Object.fromEntries([...versions].sort(([a], [b]) => a.localeCompare(b)));
+}
+
+export function workspaceLockfile() {
+  return readFileSync(join(repositoryRoot, 'pnpm-lock.yaml'), 'utf8');
+}
+
 export function removeOwnedTemporary(root, prefix) {
   const parent = resolve(tmpdir());
   if (!resolve(root).startsWith(parent + sep) || !dirname(resolve(root)).startsWith(parent)

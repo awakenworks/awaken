@@ -7,7 +7,7 @@ import { EventSource as FetchEventSource } from "eventsource";
 // RFC 9457 problem+json (admin plane) and the managed error envelope
 // { type: "error", error: { type, message } } (sessions/vaults).
 
-import type { CreateSessionRequest, Session } from "./types";
+import type { AgentConfigItem, AgentInputConfig, CreateSessionRequest, CursorPage, FileArtifact, FileListResponse, ManagedModelPage, MemoryEntry, MemoryStore, Page, Session, Skill } from "./types";
 
 const CLOUD_SESSION_TOKEN_KEY = "awaken.product.session-bearer";
 export const AUTHENTICATION_REQUIRED_EVENT = "awaken:authentication-required";
@@ -133,10 +133,77 @@ export function ws(path: string): string {
   return path.replace(/^\/v1\//, `/v1/workspaces/${encodeURIComponent(w)}/`);
 }
 
+/** One exact configuration read/cache identity for editor, review and authored
+ * result cards. Freeze the resolved request path before an asynchronous read. */
+export function agentConfigQuery(workspace: string, agentId: string) {
+  const path = ws(`/v1/config/agents/${encodeURIComponent(agentId)}`);
+  return {
+    queryKey: ["config-agent", workspace, agentId] as const,
+    queryFn: () => api.get<AgentConfigItem>(path),
+    retry: (attempt: number, error: unknown) => !isAbsent(error) && attempt < 2,
+  };
+}
+
+/** Resource bindings share the same route-owned Workspace fence as config. */
+export function agentResourcesQuery(workspace: string, agentId: string) {
+  const path = ws(`/v1/config/agents/${encodeURIComponent(agentId)}/resources`);
+  return {
+    queryKey: ["agent-resources", workspace, agentId] as const,
+    queryFn: () => api.get<AgentInputConfig>(path),
+    retry: (attempt: number, error: unknown) => !isAbsent(error) && attempt < 2,
+  };
+}
+
+/** One complete Memory directory/cache coordinate per authorized Workspace. */
+export function memoryStoresQuery() {
+  const path = ws("/v1/memory_stores");
+  return {
+    queryKey: ["memory-stores", path] as const,
+    queryFn: async ({ signal }: { signal?: AbortSignal } = {}): Promise<Page<MemoryStore>> => ({
+      data: await api.getAll<MemoryStore>(path, signal), has_more: false, next_page: null,
+    }),
+    retry: false as const,
+  };
+}
+
+/** The existing Managed model directory shared by Dream forms. */
+export function managedModelsQuery() {
+  const path = ws("/v1/models");
+  return { path, queryKey: ["managed-models", path] as const, queryFn: () => api.get<ManagedModelPage>(path) };
+}
+
+/** One complete content read for the Memory editor and Dream comparison.
+ * Scope and paging belong to the existing API seam, never resource-id-only
+ * caches or a second truncated comparison inventory. */
+export function memoryEntriesQuery(storeId: string) {
+  const path = ws(`/v1/memory_stores/${encodeURIComponent(storeId)}/memories?view=full&limit=100`);
+  return { path, queryKey: ["memory-store-entries", path] as const,
+    queryFn: async ({ signal }: { signal?: AbortSignal } = {}): Promise<Page<MemoryEntry>> => ({
+      data: await api.getAll<MemoryEntry>(path, signal), has_more: false, next_page: null,
+    }), retry: false as const };
+}
+
+/** One complete Skill directory and frozen request coordinate for the catalog
+ * and Agent binding picker. The path, including the resolved Workspace, owns
+ * cache identity; a later route cannot retarget this pending read. */
+export function skillsQuery() {
+  const path = ws("/v1/skills");
+  return {
+    path,
+    queryKey: ["skills", path] as const,
+    queryFn: async ({ signal }: { signal?: AbortSignal } = {}): Promise<Page<Skill>> => ({
+      data: await api.getAll<Skill>(path, signal), has_more: false, next_page: null,
+    }),
+    retry: false as const,
+  };
+}
+
 export class ApiClientError extends Error {
   status: number;
   code: string;
   requestId?: string;
+  /** Original Environment commit facts. Revision stays decimal text (u64). */
+  environmentCommit?: { id: string; revision?: string };
   constructor(status: number, code: string, message: string, requestId?: string) {
     super(message);
     this.status = status;
@@ -178,17 +245,26 @@ async function toError(res: Response): Promise<ApiClientError> {
     /* non-JSON error body — keep the HTTP defaults */
   }
   const error = new ApiClientError(res.status, code, message, requestId);
+  const environmentId = res.headers.get("x-awaken-environment-id");
+  if (res.headers.get("x-awaken-command-status") === "committed" && environmentId?.trim()) {
+    const revision = res.headers.get("x-awaken-environment-revision");
+    error.environmentCommit = {
+      id: environmentId,
+      ...(revision && /^[1-9]\d*$/.test(revision) ? { revision } : {}),
+    };
+  }
   if (error.status === 401) signalAuthenticationRequired();
   return error;
 }
 
-async function request<T>(method: string, path: string, body?: unknown, extraHeaders?: Record<string, string>): Promise<T> {
+async function request<T>(method: string, path: string, body?: unknown, extraHeaders?: Record<string, string>, signal?: AbortSignal): Promise<T> {
   const headers = requestHeaders(path, extraHeaders);
   if (body !== undefined) headers["content-type"] = "application/json";
   const res = await fetch(path, {
     method,
     headers,
     credentials: "same-origin",
+    signal,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (!res.ok) throw await toError(res);
@@ -198,8 +274,8 @@ async function request<T>(method: string, path: string, body?: unknown, extraHea
 
 /** Multipart upload (the Files API is the one endpoint that takes bytes, not JSON).
  * FormData sets its own multipart content-type + boundary, so we must NOT set it. */
-async function upload<T>(path: string, file: File, fields?: Record<string, string>): Promise<T> {
-  const headers = requestHeaders(path);
+async function upload<T>(path: string, file: File, fields?: Record<string, string>, extraHeaders?: Record<string, string>): Promise<T> {
+  const headers = requestHeaders(path, extraHeaders);
   const form = new FormData();
   form.append("file", file);
   for (const [k, v] of Object.entries(fields ?? {})) form.append(k, v);
@@ -259,11 +335,66 @@ async function download(path: string, filename: string): Promise<void> {
   URL.revokeObjectURL(url);
 }
 
+/** Read one cursor collection through the ordinary auth/Workspace transport.
+ * Publish no partial result: a failed/cyclic continuation is not complete
+ * history. The caller retains ownership of identity reconciliation and cache. */
+async function getAll<T>(path: string, signal?: AbortSignal): Promise<T[]> {
+  const separator = path.indexOf("?");
+  const pathname = separator < 0 ? path : path.slice(0, separator);
+  const query = separator < 0 ? "" : path.slice(separator + 1);
+  const parameters = new URLSearchParams(query);
+  const visited = new Set<string>();
+  const initial = parameters.get("page");
+  if (initial) visited.add(initial);
+  const rows: T[] = [];
+  let nextPath = path;
+  for (;;) {
+    signal?.throwIfAborted();
+    const page = await request<CursorPage<T>>("GET", nextPath, undefined, undefined, signal);
+    signal?.throwIfAborted();
+    rows.push(...page.data);
+    if (page.next_page == null) return rows;
+    if (!page.next_page.trim() || visited.has(page.next_page)) {
+      throw new ApiClientError(502, "invalid_pagination_cursor", "The history could not be loaded completely. Try again.");
+    }
+    visited.add(page.next_page);
+    parameters.set("page", page.next_page);
+    nextPath = `${pathname}?${parameters}`;
+  }
+}
+
+/** One immutable File metadata observation across chips, history and previews. */
+export function fileMetadataQuery(collection: string, id: string) {
+  const path = `${collection}/${encodeURIComponent(id)}`;
+  return { queryKey: ["file", path], queryFn: () => api.get<FileArtifact>(path), staleTime: 60_000 };
+}
+
+/** Files use after_id/has_more, unlike Event page cursors. All File pickers
+ * and the catalog share this scoped complete reader and its recovery boundary. */
+export function filesQuery(path = ws("/v1/files")) {
+  return { queryKey: ["files", path], queryFn: async ({ signal }: { signal?: AbortSignal } = {}) => {
+    const rows: FileArtifact[] = [], seen = new Set<string>();
+    const [pathname, search] = path.split("?", 2), parameters = new URLSearchParams(search);
+    parameters.set("limit", "100");
+    let after = "";
+    for (;;) {
+      if (after) parameters.set("after_id", after);
+      const page = await request<FileListResponse>("GET", `${pathname}?${parameters}`, undefined, undefined, signal);
+      rows.push(...page.data);
+      if (!page.has_more) return rows;
+      const cursor = page.last_id;
+      if (!cursor || seen.has(cursor)) throw new ApiClientError(502, "invalid_pagination_cursor", "The file list could not be loaded completely. Try again.");
+      seen.add(cursor); after = cursor;
+    }
+  } };
+}
+
 export const api = {
-  get: <T>(path: string) => request<T>("GET", path),
-  post: <T>(path: string, body?: unknown, headers?: Record<string, string>) => request<T>("POST", path, body, headers),
-  put: <T>(path: string, body?: unknown) => request<T>("PUT", path, body),
-  del: <T>(path: string) => request<T>("DELETE", path),
+  get: <T>(path: string, signal?: AbortSignal) => request<T>("GET", path, undefined, undefined, signal),
+  getAll,
+  post: <T>(path: string, body?: unknown, headers?: Record<string, string>, signal?: AbortSignal) => request<T>("POST", path, body, headers, signal),
+  put: <T>(path: string, body?: unknown, headers?: Record<string, string>) => request<T>("PUT", path, body, headers),
+  del: <T>(path: string, signal?: AbortSignal) => request<T>("DELETE", path, undefined, undefined, signal),
   upload,
   uploadMany,
   bytes,
@@ -323,6 +454,8 @@ export interface WorkspacePresentationContext {
   organization_id?: string;
   organization_display_name?: string;
   user_display_name?: string;
+  /** Trusted current actor coordinate for per-tab presentation, never authorization. */
+  principal_scope_key?: string;
 }
 
 export async function resolveWorkspaceContext(): Promise<WorkspacePresentationContext> {

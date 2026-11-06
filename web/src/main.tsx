@@ -12,6 +12,7 @@ import "@awaken/ui/styles.css";
 import "@awaken/ui/brand/family.css";
 import "./styles/tokens.css";
 import "./styles/base.css";
+import "./styles/models.css";
 
 const queryClient = new QueryClient({
   defaultOptions: {

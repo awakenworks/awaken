@@ -7,5 +7,6 @@ export default mergeConfig(viteConfig, defineConfig({
   test: {
     include: ["src/**/*.test.ts"],
     environment: "node",
+    setupFiles: ["./src/test/locale-setup.ts"],
   },
 }));

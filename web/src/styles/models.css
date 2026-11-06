@@ -1,0 +1,32 @@
+/* Model/connection layout only. Shared controls retain their own styling. */
+.models-workspace { display: grid; gap: 16px; }
+.model-access-row { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr) auto; gap: 16px; align-items: center; padding: 16px 0; border-bottom: 1px solid var(--line); }
+.model-access-row > *, .model-access-detail > * { min-width: 0; overflow-wrap: anywhere; }
+.model-access-row p { margin-top: 4px; }
+.model-access-row .manage-link { font-size: 14px; font-weight: 600; }
+.model-access-empty, .model-access-detail { display: grid; gap: 16px; padding: 8px 0; }
+.model-source-choices, .model-connection-fields { border: 0; padding: 0; margin: 0; min-width: 0; display: grid; gap: 16px; }
+.model-source-choice { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--line); }
+.model-source-choice label, .model-source-choice label > span { display: block; min-width: 0; overflow-wrap: anywhere; }
+.model-source-choice input { margin-top: 4px; }
+.model-source-choice dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px; }
+.model-source-choice dd { margin: 0; }
+.settings-runtime-connections > summary { margin: 16px 0; }
+.model-connection-form, .model-connection-secret { display: grid; gap: 16px; min-width: 0; }
+.model-connection-form p { margin: 0; }
+.model-connection-form .protocol-help-link { justify-self: start; margin: 0; overflow-wrap: anywhere; }
+.model-connection-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.model-connection-grid:empty { display: none; }
+.model-connection-grid > *, .model-connection-secret > * { min-width: 0; }
+.model-connection-auth { border: 0; padding: 0; margin: 0; min-width: 0; }
+.model-connection-auth legend { font-weight: 600; font-size: 12px; margin-bottom: 8px; padding: 0; }
+.model-connection-advanced { border-top: 1px solid var(--line); padding-top: 16px; }
+.model-connection-advanced > summary { cursor: pointer; }
+.model-connection-advanced > .model-connection-grid { margin-top: 16px; }
+.model-connection-advanced:not([open]) > .model-connection-grid { display: none; }
+@media (max-width: 640px) {
+  .model-connection-grid { grid-template-columns: minmax(0, 1fr); }
+  .model-access-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .model-access-row > :nth-child(2) { grid-column: 1 / -1; grid-row: 2; }
+  .model-source-choice dl { grid-template-columns: minmax(0, 1fr); }
+}

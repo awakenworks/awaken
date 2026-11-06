@@ -1,91 +1,67 @@
 // @formal surface requirement=product.admin_console.console_workflows
 // @formal reason: Navigation path generation is a finite browser routing relation not yet linked to a
 // @formal reason: proof kernel.
+import { text as uiText, textForLocale } from "../../i18n";
+import { PROTOCOLS } from "../protocol-guide";
 // Navigation SSOT. Workspace is the only public scope; groups follow the
 // operator's job rather than internal implementation layers.
 
 import type { ConfigCapabilitiesView } from "../api/types";
 
-export type NavGroup = "workspace" | "author" | "run" | "connect" | "govern";
+export type NavGroup = "workspace" | "resources" | "integrations" | "governance";
 
 export interface NavItem {
   key: string;
+  labelKey: string;
   label: string;
   labelZh: string;
   group: NavGroup;
   path: string;
   agentBadge?: boolean;
-  sectionLabel?: string;
-  sectionLabelZh?: string;
   surface?: keyof ConfigCapabilitiesView["surfaces"];
+  searchTerms?: readonly string[];
+  /** `false` keeps a routable, searchable page off the rail; its entry point
+   * lives on another page (Quickstart on Overview/Agents, A2A on Developer integrations). */
+  rail?: false;
 }
 
-export const NAV: NavItem[] = [
-  { key: "overview", label: "Overview", labelZh: "概览", group: "workspace", path: "/w/:ws/overview" },
+// The `workspace` group is the always-visible daily rail; the other groups
+// render collapsed until the current route is inside them.
+export const NAV = [
+  { key: "overview", labelKey: "Overview", get label() { return uiText(this.labelKey); }, get labelZh() { return textForLocale("zh", this.labelKey); }, group: "workspace", path: "/w/:ws/overview" },
+  { key: "quickstart", labelKey: "Quickstart", get label() { return uiText(this.labelKey); }, get labelZh() { return textForLocale("zh", this.labelKey); }, group: "workspace", path: "/w/:ws/quickstart", rail: false },
+  { key: "agents", labelKey: "Agents", get label() { return uiText(this.labelKey); }, get labelZh() { return textForLocale("zh", this.labelKey); }, group: "workspace", path: "/w/:ws/agents", agentBadge: true },
+  { key: "sessions", labelKey: "Sessions", get label() { return uiText(this.labelKey); }, get labelZh() { return textForLocale("zh", this.labelKey); }, group: "workspace", path: "/w/:ws/sessions", surface: "managed_runtime" },
+  { key: "environments", labelKey: "Environments", get label() { return uiText(this.labelKey); }, get labelZh() { return textForLocale("zh", this.labelKey); }, group: "workspace", path: "/w/:ws/environments", surface: "managed_runtime" },
+  { key: "deployments", labelKey: "Scheduled runs", get label() { return uiText(this.labelKey); }, get labelZh() { return textForLocale("zh", this.labelKey); }, group: "workspace", path: "/w/:ws/deployments", surface: "managed_runtime" },
 
-  // Quickstart is the first thing an operator needs and the only step that
-  // was previously reachable solely by passing through a new-Agent draft.
-  { key: "quickstart", label: "Quickstart", labelZh: "快速开始", group: "author", path: "/w/:ws/quickstart" },
-  { key: "agents", label: "Agents", labelZh: "Agents", group: "author", path: "/w/:ws/agents", agentBadge: true },
-  { key: "skills", label: "Skills", labelZh: "技能", group: "author", path: "/w/:ws/skills", surface: "managed_runtime" },
-  {
-    key: "files",
-    label: "Files",
-    labelZh: "文件",
-    group: "author",
-    path: "/w/:ws/files",
-    sectionLabel: "Resources",
-    sectionLabelZh: "资源",
-    surface: "managed_runtime",
-  },
-  { key: "memory", label: "Memory", labelZh: "记忆", group: "author", path: "/w/:ws/memory", surface: "managed_runtime" },
+  { key: "skills", labelKey: "Skills", get label() { return uiText(this.labelKey); }, get labelZh() { return textForLocale("zh", this.labelKey); }, group: "resources", path: "/w/:ws/skills", surface: "managed_runtime" },
+  { key: "files", labelKey: "Files", get label() { return uiText(this.labelKey); }, get labelZh() { return textForLocale("zh", this.labelKey); }, group: "resources", path: "/w/:ws/files", surface: "managed_runtime" },
+  { key: "memory", labelKey: "Memory", get label() { return uiText(this.labelKey); }, get labelZh() { return textForLocale("zh", this.labelKey); }, group: "resources", path: "/w/:ws/memory", surface: "managed_runtime" },
+  { key: "artifacts", labelKey: "Artifacts", get label() { return uiText(this.labelKey); }, get labelZh() { return textForLocale("zh", this.labelKey); }, group: "resources", path: "/w/:ws/artifacts", surface: "managed_runtime" },
 
-  { key: "sessions", label: "Sessions", labelZh: "会话", group: "run", path: "/w/:ws/sessions", surface: "managed_runtime" },
-  { key: "deployments", label: "Deployments", labelZh: "部署", group: "run", path: "/w/:ws/deployments", surface: "managed_runtime" },
-  { key: "artifacts", label: "Artifacts", labelZh: "产物", group: "run", path: "/w/:ws/artifacts", surface: "managed_runtime" },
-  { key: "environments", label: "Environments", labelZh: "运行环境", group: "run", path: "/w/:ws/environments", surface: "managed_runtime" },
+  { key: "models", labelKey: "Models & credentials", get label() { return uiText(this.labelKey); }, get labelZh() { return textForLocale("zh", this.labelKey); }, group: "integrations", path: "/w/:ws/models" },
+  { key: "mcp", labelKey: "MCP servers", get label() { return uiText(this.labelKey); }, get labelZh() { return textForLocale("zh", this.labelKey); }, group: "integrations", path: "/w/:ws/mcp", surface: "managed_runtime" },
+  { key: "webhooks", labelKey: "Webhooks", get label() { return uiText(this.labelKey); }, get labelZh() { return textForLocale("zh", this.labelKey); }, group: "integrations", path: "/w/:ws/webhooks", surface: "managed_runtime" },
+  { key: "protocols", labelKey: "Developer integrations", get label() { return uiText(this.labelKey); }, get labelZh() { return textForLocale("zh", this.labelKey); }, group: "integrations", path: "/w/:ws/protocols", surface: "managed_runtime", searchTerms: ["API", "SDK", ...PROTOCOLS.flatMap(protocol => [protocol.id, protocol.name])] },
+  { key: "a2a", labelKey: "A2A federation", get label() { return uiText(this.labelKey); }, get labelZh() { return textForLocale("zh", this.labelKey); }, group: "integrations", path: "/w/:ws/a2a-servers", surface: "managed_runtime", rail: false },
 
-  { key: "models", label: "Models & providers", labelZh: "模型与供应商", group: "connect", path: "/w/:ws/models" },
-  { key: "mcp", label: "MCP servers", labelZh: "MCP 服务器", group: "connect", path: "/w/:ws/mcp", surface: "managed_runtime" },
-  { key: "protocols", label: "API & protocols", labelZh: "API 与协议", group: "connect", path: "/w/:ws/protocols", surface: "managed_runtime" },
-  { key: "webhooks", label: "Webhooks", labelZh: "Webhooks", group: "connect", path: "/w/:ws/webhooks", surface: "managed_runtime" },
-  { key: "a2a", label: "A2A federation", labelZh: "A2A 联邦", group: "connect", path: "/w/:ws/a2a-servers", surface: "managed_runtime" },
+  { key: "access", labelKey: "Access keys", get label() { return uiText(this.labelKey); }, get labelZh() { return textForLocale("zh", this.labelKey); }, group: "governance", path: "/w/:ws/access", surface: "access_management" },
+  { key: "vaults", labelKey: "Runtime secrets", get label() { return uiText(this.labelKey); }, get labelZh() { return textForLocale("zh", this.labelKey); }, group: "governance", path: "/w/:ws/vaults", surface: "managed_runtime" },
+] as const satisfies readonly NavItem[];
 
-  { key: "access", label: "Access", labelZh: "访问控制", group: "govern", path: "/w/:ws/access", surface: "access_management" },
-  { key: "vaults", label: "Runtime secrets", labelZh: "运行时凭证", group: "govern", path: "/w/:ws/vaults", surface: "managed_runtime" },
-  { key: "settings", label: "Settings", labelZh: "设置", group: "govern", path: "/w/:ws/settings" },
-];
+export type NavKey = typeof NAV[number]["key"];
 
-export interface WorkspaceJourneyStep {
-  readonly number: string;
-  readonly label: string;
-  readonly labelZh: string;
-  readonly detail: string;
-  readonly detailZh: string;
-  readonly destination: NavItem;
-}
-
-function primarySurface(key: string): NavItem {
+function primarySurface(key: NavKey): NavItem {
   const item = NAV.find((candidate) => candidate.key === key);
   if (!item) throw new Error(`Unknown primary surface: ${key}`);
   return item;
 }
 
-/** A presentational journey over NAV references. NAV remains the sole route
- * authority; the overview only explains the order in which operators prove an
- * Agent, and never copies a path or creates workflow state. */
-export const WORKSPACE_JOURNEY: readonly WorkspaceJourneyStep[] = [
-  { number: "01", label: "Connect", labelZh: "连接", detail: "Model supply and runtime capabilities", detailZh: "模型供给与运行能力", destination: primarySurface("models") },
-  { number: "02", label: "Build", labelZh: "构建", detail: "One publishable Agent definition", detailZh: "一个可发布的 Agent 定义", destination: primarySurface("agents") },
-  { number: "03", label: "Run", labelZh: "运行", detail: "A Session on the reviewed Agent version", detailZh: "基于已审阅 Agent 版本的 Session", destination: primarySurface("sessions") },
-  { number: "04", label: "Observe", labelZh: "观察", detail: "Committed events, artifacts, and usage", detailZh: "已提交事件、产物与用量", destination: primarySurface("artifacts") },
-  { number: "05", label: "Integrate", labelZh: "接入", detail: "API key, protocol, and runnable SDK guide", detailZh: "API Key、协议与可运行 SDK 指南", destination: primarySurface("protocols") },
-];
-
 /** Capability-derived navigation projection. The backend remains the security
- * boundary. The current information architecture already has no parallel
- * credential navigation item, so deployment posture changes only the canonical
- * model-supply label and never creates a second route registry. */
+ * boundary. Hosted model supply has no tenant credentials, so deployment
+ * posture changes only the canonical model-supply label and never creates a
+ * second route registry. */
 export function hasSurface(
   capabilities: ConfigCapabilitiesView | undefined,
   surface: keyof ConfigCapabilitiesView["surfaces"],
@@ -98,15 +74,31 @@ export function hasSurface(
 
 export function visibleNavigation(capabilities: ConfigCapabilitiesView | undefined): NavItem[] {
   const byokEnabled = capabilities?.models.byok_enabled === true;
-  return NAV.filter((item) => !item.surface || hasSurface(capabilities, item.surface)).map((item) =>
+  const navigation: readonly NavItem[] = NAV;
+  return navigation.filter((item) => !item.surface || hasSurface(capabilities, item.surface)).map((item) =>
     !byokEnabled && item.key === "models"
-      ? { ...item, label: "Models", labelZh: "模型", group: "author" }
+      ? { ...item, labelKey: "Models", get label() { return uiText(this.labelKey); }, get labelZh() { return textForLocale("zh", this.labelKey); } }
       : item,
   );
 }
 
-export function navPath(item: NavItem, workspaceId: string): string {
-  return item.path.replace(":ws", workspaceId || "default");
+/** The subset shown on the rail; hidden items stay routable and searchable. */
+export function railNavigation(items: readonly NavItem[]): NavItem[] {
+  return items.filter((item) => item.rail !== false);
+}
+
+export function navPath(item: NavItem, workspaceId: string, search = ""): string {
+  const path = item.path.replace(":ws", workspaceId || "default");
+  if (item.key !== "protocols") return path;
+  const normalized = (value: string) => value.toLowerCase().replace(/[-\s]/g, "");
+  const protocol = PROTOCOLS.find(candidate => [candidate.id, candidate.name].some(value => normalized(value) === normalized(search)));
+  return protocol ? `${path}#protocol-${protocol.id}` : path;
+}
+
+/** React Router path derived from the same item that owns rail navigation. */
+export function navRoutePattern(key: NavKey): string {
+  const item = primarySurface(key);
+  return item.path.replace(/^\//, "");
 }
 
 /** Preserve the durable Session route while adding presentational provenance
@@ -115,8 +107,19 @@ export function quickstartSessionPath(workspaceId: string, sessionId: string): s
   return `/w/${encodeURIComponent(workspaceId || "default")}/sessions/${encodeURIComponent(sessionId)}?from=quickstart`;
 }
 
+export type AgentEditorSection = "instructions" | "model" | "tools" | "integrations" | "knowledge" | "orchestration" | "extensions" | "source" | "review";
+
+/** One generated deep link into the same Agent workspace. Extra coordinates
+ * are existing, caller-owned authoring intents, never credential material. */
+export function agentEditorPath(workspaceId: string, agentId: string, section: AgentEditorSection, intent: Readonly<Record<string, string>> = {}): string {
+  const query = new URLSearchParams(section === "review" ? { view: "review" } : { view: "design", section });
+  for (const [key, value] of Object.entries(intent)) query.set(key, value);
+  return `/w/${encodeURIComponent(workspaceId || "default")}/agents/${encodeURIComponent(agentId)}?${query}`;
+}
+
 export interface ProtocolHelpContext {
   agentId?: string | null;
+  agentVersion?: number | null;
   environmentId?: string | null;
 }
 
@@ -131,16 +134,47 @@ export function protocolHelpPath(
   const params = new URLSearchParams();
   if (context.agentId?.trim()) params.set("agent", context.agentId);
   if (context.environmentId?.trim()) params.set("environment", context.environmentId);
+  if (context.agentVersion != null) params.set("version", String(context.agentVersion));
   const query = params.size ? `?${params}` : "";
   return `/w/${encodeURIComponent(workspaceId || "default")}/protocols${query}#protocol-${encodeURIComponent(protocolId)}`;
 }
 
+/** Carry only the Memory page's presentational coordinates through a Dream.
+ * These values never supply Workspace authority or change the selected API. */
+function memoryPresentationSearch(search: URLSearchParams): URLSearchParams {
+  const next = new URLSearchParams();
+  for (const key of ["view", "store", "store_tab", "dream_status", "dream_archived", "dream_after", "dream_before"]) {
+    const value = search.get(key);
+    if (value) next.set(key, value);
+  }
+  return next;
+}
+
+export function memoryReturnPath(workspaceId: string, search: URLSearchParams): string {
+  const next = memoryPresentationSearch(search);
+  if (!next.has("store") && !next.has("view")) next.set("view", "dreams");
+  return `/w/${encodeURIComponent(workspaceId || "default")}/memory${next.size ? `?${next}` : ""}`;
+}
+
+export function memoryStorePath(workspaceId: string, storeId: string, search: URLSearchParams): string {
+  const next = memoryPresentationSearch(search);
+  next.set("store", storeId);
+  next.delete("store_tab");
+  return memoryReturnPath(workspaceId, next);
+}
+
+export function dreamDetailPath(workspaceId: string, dreamId: string, search: URLSearchParams): string {
+  const next = memoryPresentationSearch(search);
+  if (!next.has("store")) next.set("view", "dreams");
+  return `/w/${encodeURIComponent(workspaceId || "default")}/memory/dreams/${encodeURIComponent(dreamId)}${next.size ? `?${next}` : ""}`;
+}
+
 export function titleForPath(pathname: string): { scope: string; title: string } {
   const ws = pathname.match(/^\/w\/([^/]+)\//)?.[1] ?? "";
-  if (pathname.match(/^\/w\/[^/]+\/sessions\/.+/)) return { scope: ws, title: "Session" };
+  if (pathname.match(/^\/w\/[^/]+\/sessions\/.+/)) return { scope: ws, get title() { return uiText("Session"); } };
   if (pathname.match(/^\/w\/[^/]+\/agents\/.+/)) return { scope: ws, title: "Agent" };
-  if (pathname.match(/^\/w\/[^/]+\/memory\/dreams\/.+/)) return { scope: ws, title: "Dream" };
-  if (pathname.match(/^\/w\/[^/]+\/assistant$/)) return { scope: ws, title: "Assistant" };
+  if (pathname.match(/^\/w\/[^/]+\/memory\/dreams\/.+/)) return { scope: ws, get title() { return uiText("Dream"); } };
+  if (pathname.match(/^\/w\/[^/]+\/assistant$/)) return { scope: ws, get title() { return uiText("Console Assistant"); } };
   const hit = NAV.find((item) =>
     new RegExp(`^${item.path.replace(":ws", "[^/]+")}$`).test(pathname),
   );

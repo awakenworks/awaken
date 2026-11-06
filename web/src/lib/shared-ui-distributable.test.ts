@@ -25,6 +25,41 @@ function missingRelativeExports(source: string, indexUrl: URL, types: boolean): 
 }
 
 describe("pinned @awaken/ui distributable closure", () => {
+  it("consumes one immutable GitHub revision for the frontend and artifact reader", () => {
+    // P1 exact GitHub SHA + matching Cargo/lock sources -> reproducible pair.
+    // P2 file/vendor, branch, or different reader SHA -> reject source drift.
+    // The package manifest owns the pin; this test does not maintain another SHA.
+    const manifest = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
+    const coordinate = manifest.dependencies["@awaken/ui"] as string;
+    // GitHub's organization coordinate is case-insensitive. Keep the owner,
+    // repository, the two explicit GitHub transports and full SHA closed.
+    // SSH443 preserves normal Git prepare for unpublished source qualification;
+    // it must still match the exact frontend/artifact-reader source pair.
+    const immutableGitHub = /^git\+(?:https:\/\/github\.com|ssh:\/\/git@ssh\.github\.com:443)\/(?:awakenworks|AwakenWorks)\/awaken-ui\.git#[a-f0-9]{40}$/;
+    expect(coordinate).toMatch(immutableGitHub);
+    const revision = coordinate.split("#")[1];
+    const root = new URL("../../../", import.meta.url);
+    expect(readFileSync(new URL("Cargo.toml", root), "utf8"))
+      .toContain(`awaken-ui-artifact = { git = "https://github.com/awakenworks/awaken-ui.git", rev = "${revision}" }`);
+    expect(readFileSync(new URL("Cargo.lock", root), "utf8"))
+      .toContain(`git+https://github.com/awakenworks/awaken-ui.git?rev=${revision}#${revision}`);
+    const lock = readFileSync(new URL("pnpm-lock.yaml", root), "utf8");
+    const owner = coordinate.includes("/AwakenWorks/") ? "AwakenWorks" : "awakenworks";
+    if (coordinate.startsWith("git+ssh:")) {
+      expect(lock).toContain(`specifier: ${coordinate}`);
+      expect(lock).toContain(`resolution: {commit: ${revision}, repo: ssh://git@ssh.github.com:443/${owner}/awaken-ui.git, type: git}`);
+    } else expect(lock).toContain(`https://codeload.github.com/${owner}/awaken-ui/tar.gz/${revision}`);
+    for (const rejected of [coordinate.replace(/#[a-f0-9]{40}$/, "#main"), coordinate.replace("github.com", "example.test"), coordinate.replace("AwakenWorks", "foreign-owner").replace("awakenworks", "foreign-owner")]) {
+      expect(rejected).not.toMatch(immutableGitHub);
+    }
+    expect(lock).not.toMatch(/file:.*awaken-ui/);
+    // P3 package-manager prompts are not build authorization and must not be
+    // committed as configuration, even when they name a removed dependency.
+    expect(readFileSync(new URL("pnpm-workspace.yaml", root), "utf8"))
+      .not.toContain("set this to true or false");
+    expect(existsSync(new URL("../../vendor", import.meta.url))).toBe(false);
+  });
+
   /**
    * Cause/effect table: C1 the runtime or type index exports a relative module;
    * C2 the corresponding `.js` or `.d.ts` target is present; C3 the installed

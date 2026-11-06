@@ -20,12 +20,18 @@ export interface QuickRunSessionInput {
 }
 
 export function quickRunSessionRequest(input: QuickRunSessionInput): CreateSessionRequest {
+  return initialTaskSessionRequest({ ...input, agent: { id: input.agentId, type: "agent", version: input.sourceRevision } });
+}
+
+/** One atomic first-task builder for Quickstart and paired tests. Agent
+ * selection stays with the caller: publication ref or unique private Preview. */
+export function initialTaskSessionRequest(input: Omit<QuickRunSessionInput, "agentId" | "sourceRevision"> & { agent: CreateSessionRequest["agent"] }): CreateSessionRequest {
   return {
     // Publish is the immutable execution boundary. Pin the Session to the exact
     // revision acknowledged by that boundary so an active-active Coordinator can
     // either load that publication or fail creation closed; it must never run an
     // unversioned fallback configuration.
-    agent: { id: input.agentId, type: "agent", version: input.sourceRevision },
+    agent: input.agent,
     environment_id: input.environmentId ?? BUILTIN_LOCAL_ENVIRONMENT_ID,
     ...(input.vaultIds?.length ? { vault_ids: input.vaultIds } : {}),
     // The official create boundary owns initial_events atomically. A second POST

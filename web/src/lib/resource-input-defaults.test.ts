@@ -12,6 +12,23 @@ const defaults: ResourceInputDefaultMounts = {
 };
 
 describe("Resource input default capability cause/effect table", () => {
+  it.each(["policy.txt", "folder/claim.csv", "folder\\claim.csv"])("names a new File only within its advertised directory (%s)", filename => {
+    // DT-MOUNT W5 new File + acknowledged filename -> the advertised directory
+    // and safe leaf name, never a second fixed browser path. W6 other kinds or
+    // missing capabilities -> their existing projection/no invented candidate.
+    const advertised = { ...defaults, file: "/custom/inputs/placeholder" };
+    const leaf = filename === "policy.txt" ? "policy.txt" : "claim.csv";
+    expect(createDefaultResourceBinding(advertised, "file", "new", "blob", filename)?.mount_path).toBe(`/custom/inputs/${leaf}`);
+    expect(createDefaultResourceBinding(advertised, "memory_store", "new", "store", filename)?.mount_path).toBe(defaults.memory_store);
+    expect(createDefaultResourceBinding(undefined, "file", "new", "blob", filename)).toBeUndefined();
+  });
+
+  it.each(["", ".", "..", "folder/"])("keeps the advertised placeholder for an unusable filename leaf (%s)", filename => {
+    // W7 absent/dot/directory-only leaf -> retain the provided valid address;
+    // a filename can never turn the candidate into a parent/directory mount.
+    expect(createDefaultResourceBinding(defaults, "file", "new", "blob", filename)?.mount_path).toBe(defaults.file);
+  });
+
   it("creates and switches every kind only from the capability projection", () => {
     // | Rule | capability | operation | kind | Effect |
     // | W1 | present | add | File/Memory/Repository | projected path + typed access |

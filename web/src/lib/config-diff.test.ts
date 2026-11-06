@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { diffConfig, labelForPath, sectionForPath } from "./config-diff";
+import { diffConfig, labelForPath } from "./config-diff";
 
 describe("diffConfig", () => {
   it("returns no changes for equal configs", () => {
@@ -43,26 +43,5 @@ describe("labelForPath", () => {
   });
   it("falls back to the raw path when unknown (nothing hidden)", () => {
     expect(labelForPath("mystery.field")).toBe("mystery.field");
-  });
-});
-
-describe("sectionForPath", () => {
-  it("routes tool paths to Tools", () => {
-    expect(sectionForPath("tools")).toBe("tools");
-    expect(sectionForPath("tool_overrides")).toBe("tools");
-  });
-  it("routes plugin/context paths to Behavior", () => {
-    expect(sectionForPath("plugin_config.compact.threshold")).toBe("behavior");
-    expect(sectionForPath("context_policy")).toBe("behavior");
-  });
-  it("routes managed Agent integrations to Integrations", () => {
-    for (const path of ["mcp_servers", "skills", "multiagent", "delegation_limits", "metadata.owner"]) {
-      expect(sectionForPath(path)).toBe("integrations");
-    }
-  });
-  it("routes model/system/whole-config to Overview", () => {
-    expect(sectionForPath("model")).toBe("overview");
-    expect(sectionForPath("system")).toBe("overview");
-    expect(sectionForPath("")).toBe("overview");
   });
 });

@@ -1,33 +1,34 @@
 // @formal surface requirement=product.admin_console.console_workflows
 // @formal reason: Shared status, identifier, title, and time labels centralize human-facing projection
 // @formal reason: without selecting durable state or authority.
+import { textForLocale } from "../i18n";
 import type { Locale } from "./app-state";
+import { localeTag } from "./format";
 
-const STATUS_LABELS: Record<string, [string, string]> = {
-  pending: ["Pending", "等待中"],
-  running: ["Running", "运行中"],
-  completed: ["Completed", "已完成"],
-  failed: ["Failed", "失败"],
-  canceled: ["Canceled", "已取消"],
-  idle: ["Idle", "空闲"],
-  rescheduling: ["Rescheduling", "正在重新调度"],
-  terminated: ["Stopped", "已停止"],
-  active: ["Active", "使用中"],
-  archived: ["Archived", "已归档"],
-  valid: ["Valid", "有效"],
-  invalid: ["Invalid", "无效"],
-  unknown: ["Not verified", "尚未验证"],
+const STATUS_LABELS: Record<string, string> = {
+  pending: "Pending",
+  running: "Running",
+  completed: "Completed",
+  failed: "Failed",
+  canceled: "Canceled",
+  idle: "Idle",
+  rescheduling: "Rescheduling",
+  terminated: "Stopped",
+  active: "Active",
+  archived: "Archived",
+  valid: "Valid",
+  invalid: "Invalid",
+  unknown: "Not verified",
 };
 
-const CREDENTIAL_KIND_LABELS: Record<string, [string, string]> = {
-  vault: ["Stored secret", "已保存密钥"],
-  worker_local: ["Worker-provided", "Worker 提供"],
-  environment: ["Environment variable", "环境变量"],
+const CREDENTIAL_KIND_LABELS: Record<string, string> = {
+  vault: "Stored secret",
+  worker_local: "Worker-provided",
+  environment: "Environment variable",
 };
 
-function label(table: Record<string, [string, string]>, value: string, locale: Locale): string {
-  return table[value]?.[locale === "zh" ? 1 : 0]
-    ?? value.replaceAll("_", " ").replace(/^./, (first) => first.toUpperCase());
+function label(table: Record<string, string>, value: string, locale: Locale): string {
+  return table[value] ? textForLocale(locale, table[value]) : value.replaceAll("_", " ").replace(/^./, (first) => first.toUpperCase());
 }
 
 export function statusLabel(value: string, locale: Locale): string {
@@ -81,8 +82,8 @@ export function sessionDisplayTitle(
   locale: Locale,
 ): string {
   const fallback = agentId?.startsWith("preview-")
-    ? locale === "zh" ? "Agent 预览" : "Agent preview"
-    : locale === "zh" ? "未命名会话" : "Untitled Session";
+    ? textForLocale(locale, "Agent preview")
+    : textForLocale(locale, "Untitled Session");
   return entityDisplayTitle(title, fallback);
 }
 
@@ -103,12 +104,12 @@ export function entityDisplayTitle(preferred: string | null | undefined, fallbac
   )).join(" · ");
 }
 
-export function dateTimeLabel(value: string | null | undefined, locale: Locale): string {
-  if (!value) return "—";
+export function dateTimeLabel(value: string | number | null | undefined, locale: Locale): string {
+  if (value == null || value === "") return "—";
   const date = new Date(value);
   return Number.isNaN(date.valueOf())
-    ? value
-    : new Intl.DateTimeFormat(locale === "zh" ? "zh-CN" : "en-US", {
+    ? String(value)
+    : new Intl.DateTimeFormat(localeTag(locale), {
         dateStyle: "medium",
         timeStyle: "short",
       }).format(date);

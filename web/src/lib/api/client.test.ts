@@ -32,6 +32,59 @@ import type {
   SessionThreadUsage,
 } from "./types";
 
+describe("complete cursor observations", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const page = (data: unknown[], next_page: string | null) => new Response(JSON.stringify({ data, next_page }), { headers: { "content-type": "application/json" } });
+
+  it("reads opaque continuations without changing scope, filters, credentials or cancellation", async () => {
+    // C1 multi-page collection, C2 opaque cursor, C3 route changes during the
+    // read: R1 all pages retain the original path/filter/signal and ordinary
+    // beta/auth boundary. Only terminal next_page proves a complete result.
+    const signal = new AbortController().signal;
+    const fetch = vi.fn()
+      .mockImplementationOnce(async () => { vi.stubGlobal("location", { pathname: "/w/team-b/sessions/other" }); return page([1, 2], "opaque /?&"); })
+      .mockResolvedValueOnce(page([3], null));
+    vi.stubGlobal("fetch", fetch);
+    const rows = await api.getAll<number>("/v1/workspaces/team-a/sessions/one/events?limit=2&order=asc", signal);
+    expect(rows).toEqual([1, 2, 3]);
+    expect(fetch.mock.calls.map(([path]) => path)).toEqual([
+      "/v1/workspaces/team-a/sessions/one/events?limit=2&order=asc",
+      "/v1/workspaces/team-a/sessions/one/events?limit=2&order=asc&page=opaque+%2F%3F%26",
+    ]);
+    for (const [, init] of fetch.mock.calls) {
+      expect(init.signal).toBe(signal);
+      expect(init.credentials).toBe("same-origin");
+      expect(init.headers["anthropic-beta"]).toBe(API_BETAS.managed);
+    }
+  });
+
+  it("does not return partial history when a continuation fails", async () => {
+    // R2 first page succeeds + next page fails -> reject the whole observation;
+    // React Query retains the previous complete cache rather than a prefix.
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(page([1], "next"))
+      .mockResolvedValueOnce(new Response('{"error":{"type":"unavailable","message":"read unavailable"}}', { status: 503 })));
+    await expect(api.getAll("/v1/sessions/one/events")).rejects.toMatchObject({ status: 503 });
+  });
+
+  it.each(["repeat", ""])("refuses a %s cursor rather than looping or declaring completion", async (cursor) => {
+    // R3 repeated/blank continuation -> bounded typed refusal; no dropped
+    // history, fabricated completion, or unbounded request loop.
+    const fetch = vi.fn().mockImplementation(async () => page([1], cursor));
+    vi.stubGlobal("fetch", fetch);
+    await expect(api.getAll("/v1/sessions/one/events")).rejects.toMatchObject({ code: "invalid_pagination_cursor" });
+    expect(fetch.mock.calls.length).toBe(cursor ? 2 : 1);
+  });
+
+  it("cancels between pages before another scoped request", async () => {
+    // R4 navigation abort after one page -> no continuation or partial result.
+    const controller = new AbortController();
+    const fetch = vi.fn().mockImplementation(async () => { controller.abort(); return page([1], "next"); });
+    vi.stubGlobal("fetch", fetch);
+    await expect(api.getAll("/v1/sessions/one/events", controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+});
+
 describe("Application Access Token transport", () => {
   afterEach(() => vi.unstubAllGlobals());
 
@@ -332,6 +385,50 @@ describe("workspace identity cause/effect graph", () => {
 
 describe("structured API failure evidence", () => {
   afterEach(() => vi.unstubAllGlobals());
+
+  it.each([
+    ["503", "9007199254740993"],
+    ["409", undefined],
+  ] as const)("retains original Environment commit facts on %s without replaying an unkeyed write", async (status, revision) => {
+    // DT-ENV-RECEIPT: C1 definition committed but registration pending -> id
+    // and exact decimal u64 revision survive transport; C2 legacy retained id
+    // without revision -> do not invent a version. Neither failure rolls back
+    // the definition or authorizes another unkeyed POST. The API owner performs
+    // one request only; the surface chooses keyed replay or read-only review.
+    const fetch = vi.fn().mockResolvedValue(new Response(null, {
+      status: Number(status), headers: {
+        "x-awaken-command-status": "committed", "x-awaken-environment-id": "env-original",
+        ...(revision ? { "x-awaken-environment-revision": revision } : {}), "x-should-retry": "false",
+      },
+    }));
+    vi.stubGlobal("fetch", fetch);
+    const error = await api.post("/v1/environments", { name: "original" }).catch(cause => cause);
+    expect(error).toMatchObject({ environmentCommit: { id: "env-original", ...(revision ? { revision } : {}) } });
+    expect((error as ApiClientError).environmentCommit?.revision).toBe(revision);
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it("does not fabricate Environment commit evidence from incomplete headers", async () => {
+    // E3 missing committed marker or missing identity -> ordinary typed error,
+    // never a claim of saved data.
+    for (const headers of [
+      { "x-awaken-environment-id": "env-unconfirmed" },
+      { "x-awaken-command-status": "committed" },
+    ] as Record<string, string>[]) {
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 503, headers })));
+      const error = await api.post("/v1/environments", {}).catch(cause => cause);
+      expect((error as ApiClientError).environmentCommit).toBeUndefined();
+    }
+  });
+
+  it.each(["1.5", "-1", "NaN"])("does not fabricate a revision from %s", async revision => {
+    // R4 valid committed identity + non-u64 revision -> retain the id only.
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 503, headers: {
+      "x-awaken-command-status": "committed", "x-awaken-environment-id": "env-original", "x-awaken-environment-revision": revision,
+    } })));
+    const error = await api.post("/v1/environments", {}).catch(cause => cause);
+    expect((error as ApiClientError).environmentCommit).toEqual({ id: "env-original" });
+  });
 
   it("preserves RFC problem code, detail and transport correlation", async () => {
     // Cause/effect rule: C1 non-2xx carries RFC problem fields; C2 ingress adds

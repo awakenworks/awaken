@@ -15,22 +15,20 @@ export const CONSERVATIVE_DELEGATION_LIMITS: DelegationLimits = {
   max_parallel: 2,
   max_total: 8,
 };
-export const AUXILIARY_PARENT_KEY = "awaken.parent_agent_id";
-export const AUXILIARY_ROLE_KEY = "awaken.agent_role";
-
-export function isAttachedAuxiliary(agent: Pick<AgentConfigItem, "metadata">): boolean {
-  return Boolean(agent.metadata?.[AUXILIARY_PARENT_KEY]);
-}
-
 export interface DelegateTargetView {
   id: string;
   version?: number;
   recursiveSelf: boolean;
 }
 
+export function isAdvisorTarget(target: MultiagentTarget): target is Extract<MultiagentTarget, { type: "advisor" }> {
+  return typeof target !== "string" && target.type === "advisor";
+}
+
 export function delegateTargetView(target: MultiagentTarget, ownerId: string): DelegateTargetView {
   if (typeof target === "string") return { id: target, recursiveSelf: false };
   if (target.type === "self") return { id: ownerId, recursiveSelf: true };
+  if (isAdvisorTarget(target)) return { id: "anthropic.advisor", recursiveSelf: false };
   return { id: target.id, version: target.version, recursiveSelf: false };
 }
 
@@ -41,14 +39,42 @@ export function agentTarget(id: string, version?: number): MultiagentTarget {
 export function rosterOf(
   config: Pick<AgentConfigItem, "id" | "multiagent"> & Partial<Pick<AgentConfigItem, "metadata">>,
 ): DelegateTargetView[] {
-  if (config.multiagent) {
-    return config.multiagent.agents.map((target) => delegateTargetView(target, config.id));
-  }
-  return isAttachedAuxiliary(config) ? [] : [{ id: config.id, recursiveSelf: true }];
+  // Missing/null is an empty authored roster, never a request to synthesize a
+  // recursive child. New-Draft defaults belong only to BLANK_AGENT_CONFIG.
+  return (config.multiagent?.agents ?? []).filter((target) => !isAdvisorTarget(target))
+    .map((target) => delegateTargetView(target, config.id));
 }
 
 export function withRoster(targets: MultiagentTarget[]): MultiagentConfig | null {
   return targets.length > 0 ? { type: "coordinator", agents: targets } : null;
+}
+
+/** Existing editor feedback shared with task admission: hidden panes cannot
+ * defer it. Backend publication remains the semantic authority. */
+export function collaborationIssues(config: Pick<AgentConfigItem, "id" | "multiagent">): Array<{
+  path: string; message: string; values?: Record<string, string>;
+}> {
+  const roster = config.multiagent?.agents ?? [];
+  if (roster.length > 20) return [{ path: "multiagent", message: "A coordinator can contain at most 20 entries." }];
+  const issues: ReturnType<typeof collaborationIssues> = [];
+  const seen = new Set<string>();
+  if (roster.filter(isAdvisorTarget).length > 1) issues.push({ path: "multiagent", message: "Only one Advisor may be configured." });
+  roster.forEach((target, index) => {
+    const path = `multiagent.agents.${index}`;
+    if (isAdvisorTarget(target)) {
+      if (!target.model.trim()) issues.push({ path: `${path}.model`, message: "Choose an Advisor model." });
+      return;
+    }
+    const view = delegateTargetView(target, config.id);
+    if (!view.recursiveSelf && !view.id.trim()) issues.push({ path, message: "Every auxiliary Agent needs an id." });
+    if (!view.recursiveSelf && view.id === config.id) issues.push({ path, message: "Use the recursive switch instead of selecting this Agent directly." });
+    if (view.version !== undefined && view.version < 1) issues.push({ path: `${path}.version`, message: "Pinned versions must be at least 1." });
+    if (!view.recursiveSelf) {
+      if (seen.has(view.id)) issues.push({ path, message: "Agent {value0} is duplicated.", values: { value0: view.id } });
+      seen.add(view.id);
+    }
+  });
+  return issues;
 }
 
 export interface CollaborationProjection {
@@ -56,7 +82,7 @@ export interface CollaborationProjection {
   referencedAgentIds: Set<string>;
   brokenReferences: Array<{ coordinatorId: string; targetId: string }>;
   recursiveCoordinatorIds: Set<string>;
-  unusedAgents: AgentConfigItem[];
+  standaloneAgents: AgentConfigItem[];
 }
 
 export function projectCollaborations(agents: AgentConfigItem[]): CollaborationProjection {
@@ -64,7 +90,7 @@ export function projectCollaborations(agents: AgentConfigItem[]): CollaborationP
   const referencedAgentIds = new Set<string>();
   const brokenReferences: Array<{ coordinatorId: string; targetId: string }> = [];
   const recursiveCoordinatorIds = new Set<string>();
-  const coordinators = agents.filter((agent) => !isAttachedAuxiliary(agent));
+  const coordinators = agents.filter((agent) => (agent.multiagent?.agents.length ?? 0) > 0);
 
   for (const coordinator of coordinators) {
     for (const target of rosterOf(coordinator)) {
@@ -84,6 +110,6 @@ export function projectCollaborations(agents: AgentConfigItem[]): CollaborationP
     referencedAgentIds,
     brokenReferences,
     recursiveCoordinatorIds,
-    unusedAgents: agents.filter((agent) => isAttachedAuxiliary(agent) && !referencedAgentIds.has(agent.id)),
+    standaloneAgents: agents.filter((agent) => !agent.multiagent?.agents.length && !referencedAgentIds.has(agent.id)),
   };
 }

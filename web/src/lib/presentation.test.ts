@@ -29,5 +29,9 @@ describe("human-facing backend vocabulary", () => {
     expect(dateTimeLabel("2026-08-25T12:30:00Z", "en")).toMatch(/Aug 25, 2026/);
     expect(dateTimeLabel("not-a-date", "en")).toBe("not-a-date");
     expect(dateTimeLabel(null, "zh")).toBe("—");
+    // Epoch milliseconds from configuration revisions use the same formatter;
+    // zero is a real timestamp, and invalid numbers never invent a current date.
+    expect(dateTimeLabel(0, "en")).not.toBe("—");
+    expect(dateTimeLabel(1e20, "en")).toBe(String(1e20));
   });
 });

@@ -340,6 +340,11 @@ compile fixtures.
 
 ## Qualifying a newer candidate
 
+`check-all.sh` runs the current TypeScript oracle and locked Python SDK through
+`test:sdk-pinned-runtime`. The existing SDK drift workflow checks npm and PyPI
+nightly and before publishing a protected tag. A new upstream version can fail
+that workflow while the pinned compatibility gate remains reproducible.
+
 `npm --prefix e2e run test:sdk-latest-canary` keeps promotion and verification
 as separate decisions. A newer registry release remains in the repository's
 minimum-release-age window, but a reviewed exact candidate alias is still run

@@ -11,6 +11,7 @@ import {
   controlledModificationMemberNames,
   mcpDefaultConfig,
   mcpIntegrationsValid,
+  mcpIntegrationStatus,
   mcpToolsetPolicySummary,
   reconcileMcpToolsets,
   removeMcpIntegration,
@@ -19,6 +20,7 @@ import {
   selectedAgentToolIds,
   withAgentToolPermission,
   withSelectedAgentTools,
+  agentToolPolicyLabel,
 } from "./agent-toolsets";
 
 const servers: AgentMcpServer[] = [
@@ -26,7 +28,42 @@ const servers: AgentMcpServer[] = [
   { type: "sandbox_stdio", name: "browser", command: "playwright-mcp" },
 ];
 
+describe("tool-policy summary", () => {
+  it("never counts a whole ToolSet as one executable tool or an inherited policy as zero", () => {
+    // DT-SUMMARY: empty -> inherited; explicitly disabled -> not used;
+    // default-enabled or partially configured -> policy configured, with no
+    // invented executable count before the original runtime admission.
+    expect(agentToolPolicyLabel([])).toBe("Runtime defaults");
+    expect(agentToolPolicyLabel([{ type: "agent_toolset_20260401", default_config: { enabled: false, permission_policy: { type: "always_ask" } }, configs: [] }])).toBe("Not used");
+    expect(agentToolPolicyLabel([{ type: "agent_toolset_20260401", default_config: { enabled: true, permission_policy: { type: "always_ask" } }, configs: [] }])).toBe("Tool policy configured");
+    expect(agentToolPolicyLabel(["read", "write"])).toBe("Tool policy configured");
+  });
+});
+
 describe("MCP Integration aggregate", () => {
+  it.each([
+    ["paired", true, false, true], ["missing", false, true, true],
+    ["dangling", false, true, true], ["duplicate", false, true, false],
+    ["legacy", false, true, true], ["server-duplicate", false, true, false],
+    ["target", false, false, false],
+  ] as const)("projects %s repair without changing the draft", (cause, valid, requiresPolicyReview, canApplyPolicies) => {
+    // DT-MCP-REVIEW: exact pair -> valid; missing/dangling or retired policy ->
+    // explicit review; ambiguous policy/server -> no guessed repair; incomplete
+    // target -> repair its own field. Every observation is write-free and the
+    // existing validity helper consumes this same status.
+    const tools = reconcileMcpToolsets([], [servers[0]], mcpDefaultConfig(undefined));
+    const config = { mcp_servers: [servers[0]], tools, plugin_config: {} } as AgentConfig;
+    if (cause === "missing") config.tools = [];
+    if (cause === "dangling") config.tools = [{ type: "mcp_toolset", mcp_server_name: "other" }];
+    if (cause === "duplicate") config.tools = [...tools, ...tools];
+    if (cause === "legacy") config.plugin_config = { permission: {} };
+    if (cause === "server-duplicate") config.mcp_servers = [servers[0], servers[0]];
+    if (cause === "target") config.mcp_servers = [{ name: "docs", url: "" }];
+    const before = JSON.stringify(config);
+    expect(mcpIntegrationStatus(config)).toEqual({ valid, requiresPolicyReview, canApplyPolicies });
+    expect(mcpIntegrationsValid(config)).toBe(valid);
+    expect(JSON.stringify(config)).toBe(before);
+  });
   it("uses the backend-advertised MCP default and falls back fail-closed", () => {
     // Decision rules: D1 advertised MCP policy -> copy that exact default;
     // D2 absent capability -> enabled with always_ask, never always_allow.
@@ -269,6 +306,17 @@ describe("canonical Agent toolset authoring", () => {
       bash: "always_ask",
       edit: "always_allow",
     }));
+  });
+
+  it("keeps an explicit empty selection disabled rather than restoring Runtime defaults", () => {
+    // DT-EMPTY: an explicit clear with no prior ToolSet and no advertised
+    // members still creates the typed disabled policy. A second clear remains
+    // disabled; opening the editor never calls this authoring projection.
+    const empty = withSelectedAgentTools([], [], [], { type: "always_ask" });
+    expect(empty).toEqual([{ type: "agent_toolset_20260401", default_config: {
+      enabled: false, permission_policy: { type: "always_ask" },
+    }, configs: [] }]);
+    expect(withSelectedAgentTools(empty, [], [], { type: "always_ask" })).toEqual(empty);
   });
 
   it("keeps an ordinary save on the advertised allow default", () => {

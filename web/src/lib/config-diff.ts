@@ -1,3 +1,4 @@
+import { text as uiText } from "../i18n";
 // A pure, framework-free diff over two config objects (the domain projection behind the
 // publish-preview). It recurses into plain objects and reports leaf-level changes with a
 // dotted path; arrays and scalars are compared whole. Kept out of React so it is trivially
@@ -47,20 +48,22 @@ const LABELS: Record<string, string> = {
   skills: "Skills",
   multiagent: "Auxiliary Agents",
   delegation_limits: "Delegation safety budget",
+  inference: "Inference options",
+  model_candidates: "Model candidates",
+  tool_patterns: "Tool id patterns",
+  recovery_policies: "Crash recovery by tool",
+  compaction: "Compaction strategy",
+  tool_exposure: "Tool exposure",
+  tool_discovery: "Tool discovery",
+  metadata: "Metadata",
+  resources: "Memory & files",
 };
 
 export function labelForPath(path: string): string {
-  return LABELS[path] ?? LABELS[path.split(".")[0]] ?? path;
+  return uiText(LABELS[path] ?? LABELS[path.split(".")[0]] ?? path);
 }
 
-export type EditorSection = "overview" | "behavior" | "tools" | "integrations" | "resources";
-
-/** Which editor section a config path lives under — so a validation issue (or a diff row)
- * routes the user to the right place. */
-export function sectionForPath(path: string): EditorSection {
-  const top = path.split(".")[0];
-  if (top === "tools" || top === "tool_overrides") return "tools";
-  if (top === "plugins" || top === "plugin_config" || top === "context_policy") return "behavior";
-  if (["mcp_servers", "skills", "multiagent", "delegation_limits", "metadata"].includes(top)) return "integrations";
-  return "overview"; // model / system / max_steps / name / description / whole-config
+/** Search and diff labels enumerate the same authoring vocabulary. */
+export function labelledConfigurationPaths(): string[] {
+  return Object.keys(LABELS);
 }

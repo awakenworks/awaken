@@ -11,6 +11,8 @@ import type { ExecutableModelOption } from "./api/types";
 import { useApp } from "./app-state";
 
 export interface Models {
+  /** Exact server-owned source choices, including actionable non-ready rows. */
+  options: ExecutableModelOption[];
   /** Model ids whose provider has an active credential — safe to pick. */
   ready: string[];
   /** Every offered model id (ready or not), for context/hints. */
@@ -29,9 +31,10 @@ export function useModels(): Models {
       ws(workspaceQuery("/v1/config/executable-models", workspace)),
     ),
   });
-  const options = models.data ?? [];
+  const options = models.isError ? [] : models.data ?? [];
 
   return {
+    options,
     ready: Array.from(
       new Set(options.filter((option) => option.readiness === "ready").map((option) => option.model_id)),
     ),

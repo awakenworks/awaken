@@ -83,9 +83,6 @@ export interface IamTokenView {
 
 export interface IamTokenMintResponse {
   token?: string;
-  secret?: string;
-  cleartext?: string;
-  value?: string;
   api_token?: IamTokenView;
 }
 
@@ -262,7 +259,8 @@ export type ContextPolicy = { kind: "keep_all" } | { kind: "keep_last"; keep_las
 export type MultiagentTarget =
   | string
   | { type: "agent"; id: string; version?: number }
-  | { type: "self" };
+  | { type: "self" }
+  | { type: "advisor"; model: string };
 export interface MultiagentConfig {
   type: "coordinator";
   agents: MultiagentTarget[];
@@ -308,22 +306,11 @@ export interface CustomClientTool {
   input_schema: Record<string, unknown>;
 }
 
-export interface AgentMcpHttpServer {
-  type?: "url";
-  name: string;
-  url: string;
-  credential?: { id: string; revision: number };
-  prompts_as_skills?: boolean;
-}
-
-export interface AgentMcpSandboxServer {
-  type: "sandbox_stdio";
-  name: string;
-  command: string;
-  args?: string[];
-  env?: Record<string, string>;
-  prompts_as_skills?: boolean;
-}
+// The generated contract owns transport and credential fields. The optional
+// HTTP tag is the editor's existing discriminant over the legacy {url} wire.
+type AgentMcpBindingFields = Pick<Contract.AgentMcpServerBinding, "name" | "credential" | "prompts_as_skills">;
+export type AgentMcpHttpServer = Contract.AgentHttpMcpTransport & AgentMcpBindingFields & { type?: "url" };
+export type AgentMcpSandboxServer = Contract.AgentSandboxStdioMcpTransport & AgentMcpBindingFields;
 
 export type AgentMcpServer = AgentMcpHttpServer | AgentMcpSandboxServer;
 
@@ -424,6 +411,13 @@ export interface ToolOverride {
 /** A list/get item: the object plus a live `published` flag (a compiled config is
  * currently installed in the runtime catalog). */
 export type AgentConfigItem = AgentConfig & { published?: boolean };
+/** Complete configuration-version read; never the narrower Managed wire. */
+export type ConfigAgentVersion = Omit<Agent, "model" | "name" | "status" | "created_at" | "updated_at"> & {
+  name?: string | null;
+  model: AgentConfig["model"];
+  created_at?: string | number | null;
+  updated_at?: string | number | null;
+};
 export interface AgentConfigList {
   data: AgentConfigItem[];
 }
@@ -477,5 +471,4 @@ export type {
   DreamUsage,
   ManagedModel,
   ManagedModelPage,
-  PlatformCapabilities,
 } from "./dream-types";

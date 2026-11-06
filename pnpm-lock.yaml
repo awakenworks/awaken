@@ -110,8 +110,8 @@ importers:
         specifier: workspace:*
         version: link:../packages/managed-session-projection
       '@awaken/ui':
-        specifier: git+https://github.com/AwakenWorks/awaken-ui.git#15ab31ef4943042ac4795c27f0e82c78586a214e
-        version: https://codeload.github.com/AwakenWorks/awaken-ui/tar.gz/15ab31ef4943042ac4795c27f0e82c78586a214e(@types/react@19.2.17)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)
+        specifier: git+https://github.com/awakenworks/awaken-ui.git#8e8076df3f92cceb6a3324f5d507d017b600cd80
+        version: https://codeload.github.com/awakenworks/awaken-ui/tar.gz/8e8076df3f92cceb6a3324f5d507d017b600cd80(@types/react@19.2.17)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)
       '@tanstack/react-query':
         specifier: ^5.62.0
         version: 5.101.2(react@19.2.7)
@@ -122,10 +122,10 @@ importers:
         specifier: 3.0.7
         version: 3.0.7
       react:
-        specifier: ^19.0.0
+        specifier: ^19.2.0
         version: 19.2.7
       react-dom:
-        specifier: ^19.0.0
+        specifier: ^19.2.0
         version: 19.2.7(react@19.2.7)
       react-router:
         specifier: ^7.1.0
@@ -141,7 +141,7 @@ importers:
         specifier: ^26.1.0
         version: 26.1.0
       '@types/react':
-        specifier: ^19.0.0
+        specifier: ^19.2.0
         version: 19.2.17
       '@types/react-dom':
         specifier: ^19.0.0
@@ -241,9 +241,9 @@ packages:
     resolution: {integrity: sha512-60vepv88RwcJtSHrD6MjIL6Ta3SOYbgfnkHb+ppAVK+o9mXprRtulx7VlRl3lN3bbvysAfCS7WMVfhUYemB0IQ==}
     engines: {node: '>= 16'}
 
-  '@awaken/ui@https://codeload.github.com/AwakenWorks/awaken-ui/tar.gz/15ab31ef4943042ac4795c27f0e82c78586a214e':
-    resolution: {gitHosted: true, tarball: https://codeload.github.com/AwakenWorks/awaken-ui/tar.gz/15ab31ef4943042ac4795c27f0e82c78586a214e}
-    version: 0.14.0
+  '@awaken/ui@https://codeload.github.com/awakenworks/awaken-ui/tar.gz/8e8076df3f92cceb6a3324f5d507d017b600cd80':
+    resolution: {gitHosted: true, tarball: https://codeload.github.com/awakenworks/awaken-ui/tar.gz/8e8076df3f92cceb6a3324f5d507d017b600cd80}
+    version: 0.20.0
     engines: {node: '>=22', pnpm: '>=11'}
     peerDependencies:
       react: ^19.0.0
@@ -1467,7 +1467,7 @@ snapshots:
       '@types/json-schema': 7.0.15
       js-yaml: 4.3.1
 
-  '@awaken/ui@https://codeload.github.com/AwakenWorks/awaken-ui/tar.gz/15ab31ef4943042ac4795c27f0e82c78586a214e(@types/react@19.2.17)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)':
+  '@awaken/ui@https://codeload.github.com/awakenworks/awaken-ui/tar.gz/8e8076df3f92cceb6a3324f5d507d017b600cd80(@types/react@19.2.17)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)':
     dependencies:
       '@base-ui/react': 1.6.0(@types/react@19.2.17)(react-dom@19.2.7(react@19.2.7))(react@19.2.7)
       dompurify: 3.3.0

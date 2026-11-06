@@ -15,6 +15,16 @@ import type {
   McpToolsetCap,
 } from "./api/types";
 import { mcpToolNamespace } from "./mcp-tool-id";
+import { text as uiText } from "../i18n";
+
+/** A wire entry can contain an entire ToolSet, not one tool. Collection,
+ * proposal and editor summaries therefore share this policy projection. */
+export function agentToolPolicyLabel(tools: readonly AgentTool[]): string {
+  if (tools.length === 0) return uiText("Runtime defaults");
+  if (tools.every(tool => isAgentToolset(tool) && tool.default_config?.enabled === false
+    && (tool.configs ?? []).every(config => config.enabled !== true))) return uiText("Not used");
+  return uiText("Tool policy configured");
+}
 
 export type ToolPermission = AgentToolPermissionPolicy["type"];
 
@@ -160,16 +170,28 @@ export function removeMcpIntegration(
   };
 }
 
-export function mcpIntegrationsValid(config: AgentConfig): boolean {
+/** Read-only form status. Repair reuses the existing explicit ToolSet patch;
+ * opening a view must not migrate a configuration rejected by the owner. */
+export function mcpIntegrationStatus(config: AgentConfig) {
   const names = config.mcp_servers.map((server) => server.name.trim());
-  if (names.some((name) => name.length === 0) || new Set(names).size !== names.length) return false;
-  if (config.mcp_servers.some((server) => server.type === "sandbox_stdio"
+  const namesValid = names.every((name) => name.length > 0) && new Set(names).size === names.length;
+  const targetsValid = !config.mcp_servers.some((server) => server.type === "sandbox_stdio"
     ? server.command.trim().length === 0
-    : server.url.trim().length === 0)) return false;
+    : server.url.trim().length === 0);
   const policyNames = config.tools.filter(isMcpToolset).map((toolset) => toolset.mcp_server_name);
-  return policyNames.length === names.length
-    && new Set(policyNames).size === policyNames.length
+  const uniquePolicies = new Set(policyNames).size === policyNames.length;
+  const paired = policyNames.length === names.length && uniquePolicies
     && names.every((name) => policyNames.includes(name));
+  const legacyPermission = Object.hasOwn(config.plugin_config ?? {}, "permission");
+  return {
+    valid: namesValid && targetsValid && paired && !legacyPermission,
+    requiresPolicyReview: !paired || legacyPermission,
+    canApplyPolicies: namesValid && targetsValid && uniquePolicies,
+  };
+}
+
+export function mcpIntegrationsValid(config: AgentConfig): boolean {
+  return mcpIntegrationStatus(config).valid;
 }
 
 /** Capability-owned names used by both controlled authoring and its UI description. */
@@ -299,7 +321,8 @@ function canonicalAgentToolset(
   };
 }
 
-function projectAgentTools(
+/** Replace an explicit picker selection, including empty, through the one typed ToolSet. */
+export function withSelectedAgentTools(
   tools: readonly AgentTool[],
   selectedIds: readonly string[],
   members: readonly AgentToolsetMemberCap[],
@@ -315,22 +338,9 @@ function projectAgentTools(
     (tool): tool is Exclude<AgentTool, string | AgentManagedToolset> =>
       typeof tool !== "string" && !isAgentToolset(tool),
   );
-  const needsAgentToolset = selected.size > 0 || previous !== undefined;
   return [
-    ...(needsAgentToolset
-      ? [canonicalAgentToolset(previous, selected, members, advertisedDefaultPermission)]
-      : []),
+    canonicalAgentToolset(previous, selected, members, advertisedDefaultPermission),
     ...exact,
     ...nonAgentObjects,
   ];
-}
-
-/** Replace picker selection through one typed Agent Toolset, preserving MCP/custom tools. */
-export function withSelectedAgentTools(
-  tools: readonly AgentTool[],
-  selectedIds: readonly string[],
-  members: readonly AgentToolsetMemberCap[],
-  advertisedDefaultPermission: AgentToolPermissionPolicy,
-): AgentTool[] {
-  return projectAgentTools(tools, selectedIds, members, advertisedDefaultPermission);
 }

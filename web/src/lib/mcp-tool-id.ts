@@ -68,3 +68,30 @@ export function isCanonicalMcpToolId(target: string): boolean {
   const separator = rest.indexOf("__");
   return separator > 0 && separator < rest.length - 2;
 }
+
+/** Human-facing names from an exact encoded identity. Invalid or hand-written
+ * spellings stay raw instead of being displayed as another server's tool. */
+export function readableMcpToolId(target: string): { server: string; tool: string } | null {
+  if (!isCanonicalMcpToolId(target)) return null;
+  const rest = target.slice("mcp__".length);
+  const separator = rest.indexOf("__");
+  const encodedServer = rest.slice(0, separator);
+  const encodedTool = rest.slice(separator + 2);
+  const decode = (encoded: string): string => {
+    const bytes: number[] = [];
+    for (let index = 0; index < encoded.length; index += 1) {
+      if (encoded[index] === "-" && /^[0-9a-f]{2}$/.test(encoded.slice(index + 1, index + 3))) {
+        bytes.push(Number.parseInt(encoded.slice(index + 1, index + 3), 16));
+        index += 2;
+      } else {
+        bytes.push(encoded.charCodeAt(index));
+      }
+    }
+    return new TextDecoder().decode(new Uint8Array(bytes));
+  };
+  const server = decode(encodedServer);
+  const tool = decode(encodedTool);
+  return encodeMcpComponent(server) === encodedServer && encodeMcpComponent(tool) === encodedTool
+    ? { server, tool }
+    : null;
+}

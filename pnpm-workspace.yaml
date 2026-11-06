@@ -3,8 +3,8 @@ packages:
   - packages/*
   - examples/application
 allowBuilds:
+  "@awaken/ui@https://codeload.github.com/awakenworks/awaken-ui/tar.gz/8e8076df3f92cceb6a3324f5d507d017b600cd80": true
   esbuild: true
-  "@awaken/ui@https://codeload.github.com/AwakenWorks/awaken-ui/tar.gz/15ab31ef4943042ac4795c27f0e82c78586a214e": true
 minimumReleaseAge: 1440
 minimumReleaseAgeExclude:
   - '@ai-sdk/gateway@4.0.27'

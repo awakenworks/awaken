@@ -8,12 +8,15 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   MANAGED_SESSION_EVENT_TYPES,
   MANAGED_SESSION_PREVIEW_TYPES,
+  EMPTY_LIVE_PREVIEW,
   countCommittedEventUpdates,
   isCommittedStreamEvent,
   managedSessionAdmission,
   managedSessionPresentationPhase,
   mergeCommittedEvents,
   projectManagedSessionRuntime,
+  reduceLivePreview,
+  type LivePreview,
   type ManagedSessionAdmission,
   type ManagedSessionRuntimePhase,
   type ManagedSessionRuntimeProjection,
@@ -23,20 +26,29 @@ import {
 import { api, IdempotencyScope, openManagedEventSource } from "./api/client";
 import type {
   InboundEvent,
-  ListEventsResponse,
   SendEventsResponse,
   SessionEvent,
 } from "./api/types";
 import { pairToolResults } from "./session-log";
+import { useSessionExecutionEvidence, type SessionExecutionEvidence } from "./session-execution-evidence";
+import { captureSessionSend, executeSessionSend, retrySessionSend, submitSessionSend, type SessionSend, type SessionSendOwner, type ToolResponseScope } from "./useSessionLog/send";
 
 export interface SessionLog {
+  /** Retained read metadata may preserve a draft's occurrence identity. A known
+   * toolReviewError withholds response authority and displayed review values. */
+  toolReviewEvidence?: SessionExecutionEvidence;
+  toolReviewError?: Error | null;
   log: SessionEvent[];
+  preview: LivePreview;
   results: Map<string, SessionEvent>;
   runtime: ManagedSessionRuntimeProjection;
   presentation: SessionLogPresentation;
   freshCount: number;
   applyPending: () => void;
-  send: (events: InboundEvent[]) => Promise<SendEventsResponse>;
+  send: (events: InboundEvent[], toolResponse?: ToolResponseScope) => Promise<SendEventsResponse>;
+  /** Original mutation variables own uncertainty, never current read data. */
+  unknownToolResponse?: ToolResponseScope | true;
+  retryOriginalToolResponse?: () => Promise<SendEventsResponse>;
   sendError: Error | null;
   loadError: Error | null;
   projectionError: Error | null;
@@ -109,6 +121,13 @@ export function mergeCommittedSessionCache(
     const current = qc.getQueryData<SessionEvent[]>(queryKey) ?? [];
     const projected = mergeCommittedEvents(current, incoming, source);
     qc.setQueryData<SessionEvent[]>(queryKey, projected);
+    // One existing health coordinate: undefined is unread, null is a complete
+    // observation, Error is a retained immutable conflict. Live receipts cannot
+    // certify an unread prefix, and a later read cannot erase a known conflict.
+    const healthKey = sessionProjectionErrorKey(queryKey);
+    if (source === "authoritative-history" && qc.getQueryData(healthKey) === undefined) {
+      qc.setQueryData<null>(healthKey, null);
+    }
     return projected;
   } catch (cause) {
     throw publishProjectionError(qc, queryKey, cause);
@@ -183,6 +202,19 @@ export async function reconcileSessionSendResponse(
   await refetch();
 }
 
+/** Read-only consumers and the conversation share one complete history cache
+ * and immutable-conflict boundary. This neither subscribes nor grants input. */
+export function sessionHistoryQuery(qc: QueryClient, base: string, queryKey: readonly unknown[]) {
+  return {
+    queryKey,
+    staleTime: 0,
+    queryFn: async ({ signal }: { signal: AbortSignal }) => {
+      const incoming = await api.getAll<SessionEvent>(`${base}/events`, signal);
+      return mergeCommittedSessionCache(qc, queryKey, incoming, "authoritative-history");
+    },
+  };
+}
+
 export function useSessionLog(
   base: string,
   queryKey: readonly unknown[],
@@ -192,18 +224,21 @@ export function useSessionLog(
   const qc = useQueryClient();
   const [pending, setPending] = useState<SessionEvent[]>([]);
   const pendingRef = useRef<SessionEvent[]>([]);
+  const [previewState, setPreviewState] = useState({ base, value: EMPTY_LIVE_PREVIEW });
   // One base-bound input owner: route reuse replaces, rather than duplicates,
   // the transport identity before any control can render for the new Session.
-  const sendIdentity = useRef<{ base: string; scope: IdempotencyScope } | null>(null);
+  const sendIdentity = useRef<({ base: string; scope: IdempotencyScope } & SessionSendOwner) | null>(null);
   if (sendIdentity.current?.base !== base) {
-    sendIdentity.current = { base, scope: new IdempotencyScope("session-events") };
+    if (sendIdentity.current) {
+      sendIdentity.current.base = base;
+      sendIdentity.current.scope = new IdempotencyScope("session-events");
+    } else sendIdentity.current = { base, scope: new IdempotencyScope("session-events") };
   }
   const projectionErrorKey = sessionProjectionErrorKey(queryKey);
   const projectionHealth = useQuery<Error | null>({
     queryKey: projectionErrorKey,
     queryFn: skipToken,
     enabled: false,
-    initialData: null,
   });
   const recordProjectionError = (cause: unknown) => {
     return publishProjectionError(qc, queryKey, cause);
@@ -217,23 +252,17 @@ export function useSessionLog(
   }, [base]);
 
   const events = useQuery({
-    queryKey,
-    queryFn: async () => {
-      const incoming = (await api.get<ListEventsResponse>(`${base}/events`)).data;
-      return mergeCommittedSessionCache(
-        qc,
-        queryKey,
-        incoming,
-        "authoritative-history",
-      );
-    },
+    // A receipt may seed this cache before mount. Its freshness is not evidence
+    // that the complete ascending history has ever been observed.
+    ...sessionHistoryQuery(qc, base, queryKey),
     refetchInterval: live ? 5_000 : false,
   });
   const log = useMemo(() => events.data ?? [], [events.data]);
 
   useEffect(() => {
     if (!subscribe) return;
-    const source = openManagedEventSource(`${base}/events/stream`);
+    const source = openManagedEventSource(`${base}/events/stream?event_deltas[]=agent.message`);
+    setPreviewState({ base, value: EMPTY_LIVE_PREVIEW });
     const onAny = (raw: MessageEvent) => {
       let frame: ManagedStreamEvent;
       try {
@@ -241,6 +270,11 @@ export function useSessionLog(
       } catch {
         return;
       }
+      setPreviewState((current) => {
+        const previous = current.base === base ? current.value : EMPTY_LIVE_PREVIEW;
+        const next = reduceLivePreview(previous, frame);
+        return current.base === base && next === previous ? current : { base, value: next };
+      });
       if (!isCommittedStreamEvent(frame)) return;
       const committed = frame as SessionEvent;
       if (followLive) {
@@ -263,6 +297,7 @@ export function useSessionLog(
       source.addEventListener(name, onAny);
     }
     source.onerror = () => {
+      setPreviewState({ base, value: EMPTY_LIVE_PREVIEW });
       void qc.invalidateQueries({ queryKey });
     };
     return () => source.close();
@@ -291,7 +326,7 @@ export function useSessionLog(
     ?? (events.error instanceof Error ? events.error : null);
   const runtime = useMemo(() => projectManagedSessionRuntime(log), [log]);
   const initialPreparation = isInitialManagedSessionPreparation(
-    events.isSuccess && loadError == null,
+    projectionHealth.data === null && loadError == null,
     log.length,
     runtime,
     sessionStatus,
@@ -305,49 +340,51 @@ export function useSessionLog(
   };
 
   const sendMutation = useMutation({
-    mutationFn: ({
-      inbound,
-      identity,
-    }: {
-      inbound: InboundEvent[];
-      identity: IdempotencyScope;
-    }) => {
-      const request = { events: inbound };
-      return api.post<SendEventsResponse>(
-        `${base}/events`,
-        request,
-        identity.headersFor(request),
-      );
-    },
-    onSuccess: async (result, { identity }) => {
-      // HTTP acceptance closes this transport identity even if its receipt
-      // proves the local projection inconsistent.
-      identity.complete();
-      await reconcileSessionSendResponse(qc, queryKey, result, () => events.refetch());
+    mutationFn: (send: SessionSend) => executeSessionSend(send, api.post<SendEventsResponse>),
+    onSuccess: async (result, send) => {
+      // Every late A receipt and reconciliation stays on A's captured key/path,
+      // even if this mounted hook now displays B. The transport ACK has already
+      // closed its key; a projection error must not reclassify it as uncertain.
+      await reconcileSessionSendResponse(qc, send.queryKey, result,
+        () => qc.refetchQueries({ queryKey: send.queryKey, exact: true }));
     },
   });
+  const unknownSend = sendMutation.variables?.uncertain ? sendMutation.variables : undefined;
   const presentation = projectSessionLogPresentation({
     runtime,
     sessionStatus,
-    projectionHealthy: loadError == null,
+    projectionHealthy: projectionHealth.data === null && loadError == null,
     initialPreparation,
-    sendPending: sendMutation.isPending,
+    sendPending: sendMutation.isPending || Boolean(unknownSend),
   });
 
+  const toolReviews = useSessionExecutionEvidence(base, {
+    includeToolReview: true,
+    enabled: presentation.admission.canResolveTools && presentation.pendingToolIds.size > 0,
+    refetchInterval: 2_500,
+  });
   return {
+    toolReviewEvidence: toolReviews.data,
+    toolReviewError: toolReviews.error,
     log,
+    preview: followLive && live && presentation.active && !loadError
+      && previewState.base === base
+      && !log.some((event) => event.id === previewState.value.eventId)
+      ? previewState.value : EMPTY_LIVE_PREVIEW,
     results: pairToolResults(log),
     runtime,
     presentation,
     freshCount: pendingProjection.count,
     applyPending,
-    send: (inbound) => sendMutation.mutateAsync({
-      inbound,
-      identity: sendIdentity.current!.scope,
-    }),
+    send: (inbound, toolResponse) => submitSessionSend(sendIdentity.current!,
+      () => captureSessionSend(base, queryKey, inbound, sendIdentity.current!.scope, toolResponse, sendMutation.variables),
+      sendMutation.mutateAsync),
+    unknownToolResponse: unknownSend ? unknownSend.toolResponse ?? true : undefined,
+    retryOriginalToolResponse: unknownSend && !sendMutation.isPending
+      ? () => retrySessionSend(sendIdentity.current!, sendMutation.mutateAsync) : undefined,
     sendError: sendMutation.error instanceof Error ? sendMutation.error : null,
     loadError,
     projectionError,
-    refetch: () => void events.refetch(),
+    refetch: () => { void events.refetch(); if (presentation.pendingToolIds.size) void toolReviews.refetch(); },
   };
 }

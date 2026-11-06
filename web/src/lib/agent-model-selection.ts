@@ -1,4 +1,83 @@
-import type { ModelSelection, RuntimeCap } from "./api/types";
+import { text as uiText } from "../i18n";
+import type { AgentConfig, ExecutableModelOption, ModelSelection, ModelCandidate, ProviderCatalog, RuntimeCap } from "./api/types";
+
+/** One source label for the directory and every authoring picker. */
+export function modelSourceLabel(option: ExecutableModelOption, catalog?: ProviderCatalog): string {
+  const provider = catalog?.providers[option.provider_id]?.display_name ?? option.provider_id;
+  return [provider, option.access_kind === "brokered" ? uiText("Awaken Cloud") : uiText("Your provider connection (BYOK)")].join(" · ");
+}
+
+export function modelOptionLabel(option: ExecutableModelOption, options: readonly ExecutableModelOption[]): string {
+  const sameSource = options.filter(candidate => candidate.model_id === option.model_id
+    && candidate.provider_id === option.provider_id && candidate.access_kind === option.access_kind);
+  return [option.model_id, modelSourceLabel(option),
+    ...(option.access_kind === "direct" && sameSource.length > 1 ? [option.dialect, option.endpoint_id] : []),
+  ].join(" · ");
+}
+
+/** Presentation identity over the existing server-owned executable projection.
+ * It preserves every route coordinate; it does not compute availability. */
+export function executableModelKey(option: ExecutableModelOption): string {
+  return JSON.stringify([option.model_id, option.provider_id, option.endpoint_id, option.backend_ref, option.dialect, option.access_kind]);
+}
+
+export function executableModelSelection(option: ExecutableModelOption): ModelSelection {
+  return {
+    mode: "target",
+    backend_ref: option.backend_ref,
+    target: {
+      model_id: option.model_id,
+      provider_id: option.provider_id,
+      protocol_endpoint_id: option.endpoint_id,
+      api_dialect: option.dialect,
+    },
+  };
+}
+
+/** Existing fallbacks carry only three binding coordinates. Offer a directory
+ * choice only when those coordinates identify one complete executable route;
+ * dropping a second endpoint/dialect would silently widen the user's intent. */
+export function fallbackModelChoices(options: readonly ExecutableModelOption[]): Array<{ key: string; label: string; candidate: ModelCandidate }> {
+  const identity = (option: ExecutableModelOption) => JSON.stringify([option.provider_id, option.model_id, option.backend_ref]);
+  return options.filter(option => option.readiness === "ready"
+    && options.filter(other => identity(other) === identity(option)).length === 1)
+    .map(option => ({ key: identity(option), label: modelOptionLabel(option, options), candidate: {
+      provider_identity_ref: option.provider_id, model_ref: option.model_id, backend_ref: option.backend_ref,
+    } }));
+}
+
+export function selectedModelId(model: AgentConfig["model"]): string {
+  if (typeof model === "string") return model;
+  if ("id" in model) return model.id;
+  if (model.mode === "target") return model.target.model_id;
+  if ("model_ref" in model) return model.model_ref;
+  return "";
+}
+
+/** One model label for drafts, inventory and immutable version views. This
+ * projection never changes the retained route or infers its availability. */
+export function modelSelectionLabel(model: AgentConfig["model"]): string {
+  if (typeof model === "object" && "mode" in model && model.mode === "profile") return `profile:${model.profile_id}`;
+  return selectedModelId(model) || (typeof model === "object" && "backend_ref" in model ? model.backend_ref : uiText("Automatic"));
+}
+
+/** Match retained author intent without widening its qualifiers. Publication
+ * remains the authority for account selection and capability admission. */
+export function modelMatchesExecutable(model: AgentConfig["model"], option: ExecutableModelOption): boolean {
+  if (selectedModelId(model) !== option.model_id) return false;
+  if (typeof model === "string" || "id" in model) return option.backend_ref === "genai";
+  if (!("backend_ref" in model) || model.backend_ref !== option.backend_ref) return false;
+  if (model.mode === "target") {
+    const target = model.target;
+    // Named endpoint qualifiers require catalog resolution; do not guess from
+    // an internal id suffix in a browser-only projection.
+    return !target.endpoint_name
+      && (!target.provider_id || target.provider_id === option.provider_id)
+      && (!target.protocol_endpoint_id || target.protocol_endpoint_id === option.endpoint_id)
+      && (!target.api_dialect || target.api_dialect === option.dialect);
+  }
+  return model.mode === "pinned" && model.provider_identity_ref === option.provider_id;
+}
 
 export interface AcpModelChoice {
   key: string;
@@ -31,14 +110,14 @@ export function acpModelChoices(runtimes: RuntimeCap[]): AcpModelChoice[] {
   return availableAcpRuntimes(runtimes).flatMap((runtime) => {
     const defaults: AcpModelChoice[] = [{
       key: `${runtime.id}:default`,
-      label: `Use ${runtime.label} default`,
+      get label() { return uiText("Use {value0} default", { values: { value0: runtime.label } }); },
       selection: { mode: "backend_default", backend_ref: runtime.id },
     }];
     const models = runtime.local?.negotiated?.config_options
       .find((option) => option.native_id === "model")
       ?.choices.map((choice) => ({
         key: `${runtime.id}:${choice.native_value}`,
-        label: `${runtime.label}: ${choice.name}`,
+        get label() { return uiText("{value0}: {value1}", { values: { value0: runtime.label, value1: choice.name } }); },
         selection: {
           mode: "backend_exact" as const,
           backend_ref: runtime.id,

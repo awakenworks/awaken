@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { api, workspaceFromPath } from "./api/client";
 import {
   hostedSessionEntry,
+  suiteCloudUrl as cloudUrl,
   type SuiteNavigation,
 } from "./generated/suite-navigation";
 
@@ -18,6 +19,15 @@ export {
 } from "./generated/suite-navigation";
 
 export const SUITE_NAVIGATION_PATH = "/.well-known/awaken-suite-navigation";
+
+/** Cloud must first resolve an exact Workspace entry before its Objects
+ * destination can be authorized. The browser selects no sibling origin. */
+export function suiteObjectsWorkspaceChoiceUrl(hubUrl: string): string {
+  const choice = new URL(cloudUrl(hubUrl, "/products"));
+  choice.searchParams.set("filter", "flow");
+  choice.searchParams.set("destination", "objects");
+  return choice.href;
+}
 
 export const suiteNavigationQuery = {
   queryKey: ["suite-navigation"] as const,

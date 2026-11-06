@@ -9,6 +9,7 @@ import {
   textOf,
   toolDiagnostics,
   traceSpans,
+  traceGroups,
 } from "./session-log";
 
 const ev = (value: Record<string, unknown>) => value as unknown as SessionEvent;
@@ -48,7 +49,9 @@ describe("Session presentation projections", () => {
     expect(spans[0]?.label).toBe("get_weather");
     expect(spans[0]?.detail).toEqual({ q: "SF" });
     expect(spans[1]?.error).toBe(true);
-    expect(spans[1]?.durationMs).toBe(250);
+    expect(spans[0]?.durationMs).toBe(250);
+    expect(spans[1]?.durationMs).toBeUndefined();
+    expect(spans[1]?.elapsedSincePreviousMs).toBe(250);
   });
 
   it("aggregates tool outcomes only from exact committed result pairs", () => {
@@ -69,19 +72,20 @@ describe("Session presentation projections", () => {
       ev({ id: "orphan", type: "agent.tool_result", tool_use_id: "missing", is_error: true }),
     ]);
     expect(rows).toEqual([
-      { name: "publish", calls: 1, completed: 1, failures: 0, medianDurationMs: 400 },
-      { name: "search", calls: 3, completed: 3, failures: 1, medianDurationMs: 200 },
+      { key: '["agent.custom_tool_use",null,"publish"]', name: "publish", calls: 1, completed: 1, failures: 0, medianDurationMs: 400 },
+      { key: '["agent.tool_use",null,"search"]', name: "search", calls: 3, completed: 3, failures: 1, medianDurationMs: 200 },
     ]);
   });
 
-  it("turns provider quota failures into an actionable message", () => {
-    // Cause/effect rules: C1 quota/auth classifier in the official error message
-    // -> E1 actionable operator guidance; C2 ordinary error -> E2 preserve it.
+  it("preserves public failures without inferring their owner from prose", () => {
+    // C1 provider/platform admission/auth vocabulary may share status and quota
+    // words -> keep the committed public cause; never invent a credential/model
+    // switch or another retry authority. C2 ordinary errors remain exact too.
     expect(sessionErrorText(ev({
       id: "e1",
       type: "session.error",
       error: { type: "model_request_failed_error", message: "403: usage limit reached for this quota", retry_status: { type: "exhausted" } },
-    }))).toMatch(/quota is exhausted.*switch the credential or model/i);
+    }))).toBe("403: usage limit reached for this quota");
     expect(sessionErrorText(ev({
       id: "e2",
       type: "session.error",
@@ -98,13 +102,60 @@ it("MCP calls share the ordinary approval and result projection family", () => {
   const call = ev({ id: "mcp-call", type: "agent.mcp_tool_use", name: "read_source", mcp_server_name: "notion", input: {}, processed_at: "2026-09-13T00:00:00Z" });
   const result = ev({ id: "mcp-result", type: "agent.mcp_tool_result", mcp_tool_use_id: "mcp-call", content: [{ type: "text", text: "ok" }], processed_at: "2026-09-13T00:00:01Z" });
   expect(traceSpans([call, result]).map((s) => s.kind)).toEqual(["tool", "tool_result"]);
-  expect(toolDiagnostics([call, result])).toEqual([{ name: "read_source", calls: 1, completed: 1, failures: 0, medianDurationMs: 1000 }]);
+  expect(toolDiagnostics([call, result])).toEqual([{ key: '["agent.mcp_tool_use","notion","read_source"]', name: "read_source", server: "notion", calls: 1, completed: 1, failures: 0, medianDurationMs: 1000 }]);
   expect(toolDiagnostics([call, ev({ ...result, mcp_tool_use_id: "other" })])[0]?.completed).toBe(0);
 });
 
 it("renders a native nullable-stamp error without pretending it was processed", () => {
+  // N1 a native null processing stamp plus an error preserves the public cause;
+  // rendering never turns its pending marker into a processed observation.
   const event: ManagedEvent = { id: "native-error", type: "session.error", processed_at: null,
     error: { type: "unknown_error", message: "worker disconnected", retry_status: { type: "exhausted" } } };
   expect(sessionErrorText(event)).toBe("worker disconnected");
   expect(event.processed_at).toBeNull();
+});
+
+describe("exact execution activity", () => {
+  it("pairs model requests by explicit identity and keeps event gaps separate", () => {
+    // DT-ACT1 exact model start/end -> one request group, but processed_at
+    // anchors are commit observations, not provider clocks. Different commits,
+    // one shared commit, and missing times must all keep latency unknown.
+    // DT-ACT2 orphan/unfinished request -> ordinary events. Inter-event commit
+    // gaps remain separately observable and never become model latency.
+    const start = ev({ id: "start", type: "span.model_request_start", processed_at: "2026-10-20T00:01:00Z" });
+    const message = ev({ id: "message", type: "agent.message", content: [], processed_at: "2026-10-20T00:01:01Z" });
+    const end = ev({ id: "end", type: "span.model_request_end", model_request_start_id: "start", is_error: true, processed_at: "2026-10-20T00:01:03Z" });
+    const spans = traceSpans([start, message, end]);
+    expect(spans[2]).toMatchObject({ elapsedSincePreviousMs: 2000, error: true });
+    for (const processed_at of [end.processed_at, start.processed_at, undefined]) {
+      expect(traceSpans([start, message, ev({ ...end, processed_at })])[2]!.durationMs).toBeUndefined();
+    }
+    const groups = traceGroups([start, message, end]);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]).toMatchObject({ request: true });
+    expect(groups[0]!.events.map(({ id }) => id)).toEqual(["start", "message", "end"]);
+    expect(traceGroups([start, message]).every(group => !group.request)).toBe(true);
+    expect(traceSpans([end])[0]!.durationMs).toBeUndefined();
+    // DT-ACT3 overlapping starts/foreign ends are ambiguous; never fabricate
+    // a containing request by collecting an unrelated request's events.
+    const other = ev({ ...start, id: "other" });
+    const otherEnd = ev({ ...end, id: "other-end", model_request_start_id: "other" });
+    expect(traceGroups([start, other, end, otherEnd]).every(group => !group.request)).toBe(true);
+  });
+
+  it("separates equal tool names by MCP server and tool family", () => {
+    // DT-ACT4 same displayed name in two MCP servers or a native tool -> three
+    // distinct statistics rows. Exact result identity completes only its call.
+    const calls = [
+      ev({ id: "one", type: "agent.mcp_tool_use", mcp_server_name: "crm", name: "search" }),
+      ev({ id: "two", type: "agent.mcp_tool_use", mcp_server_name: "docs", name: "search" }),
+      ev({ id: "three", type: "agent.tool_use", name: "search" }),
+    ];
+    const rows = toolDiagnostics([...calls, ev({ id: "result", type: "agent.mcp_tool_result", mcp_tool_use_id: "two", is_error: true })]);
+    expect(rows).toHaveLength(3);
+    expect(new Set(rows.map(row => row.key)).size).toBe(3);
+    expect(rows.find(row => row.server === "docs")).toMatchObject({ completed: 1, failures: 1 });
+    expect(rows.filter(row => row.server !== "docs").every(row => row.completed === 0)).toBe(true);
+    expect(rows.every(row => row.medianDurationMs === undefined)).toBe(true);
+  });
 });

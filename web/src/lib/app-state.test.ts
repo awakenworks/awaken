@@ -34,18 +34,21 @@ describe("initial presentation workspace", () => {
   });
 });
 
-// L1 supported stored locale -> render it; L2 invalid or unavailable storage ->
-// render English. This provider must not prevent the shared theme fallback from
-// mounting, and it must never recover a Workspace coordinate from browser storage.
+// Decision table: SSR + any browser storage value -> deterministic English
+// snapshot, without reading browser storage. Browser mount + admitted preference
+// -> restore locale; denied/invalid storage -> English. appearance.spec.ts owns
+// those browser rules; server rendering must not pretend to run layout effects.
 function LocaleProbe() {
   return createElement("output", null, useApp().locale);
 }
-it.each(["zh", "invalid", "blocked"])("renders with locale storage %s", (value) => {
-  vi.stubGlobal("localStorage", {
-    getItem: () => { if (value === "blocked") throw new Error("blocked"); return value; },
-  });
+it.each(["zh", "ja", "ar", "invalid", "blocked"])("keeps SSR deterministic with locale storage %s", (value) => {
+  const localStorage = {
+    getItem: vi.fn(() => { if (value === "blocked") throw new Error("blocked"); return value; }),
+  };
+  vi.stubGlobal("window", { localStorage });
   try {
     expect(renderToStaticMarkup(createElement(AppProvider, { children: createElement(LocaleProbe) })))
-      .toBe(`<output>${value === "zh" ? "zh" : "en"}</output>`);
+      .toBe("<output>en</output>");
+    expect(localStorage.getItem).not.toHaveBeenCalled();
   } finally { vi.unstubAllGlobals(); }
 });

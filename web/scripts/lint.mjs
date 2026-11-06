@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 
 const ROOT = fileURLToPath(new URL("../src", import.meta.url));
 const FETCH_ALLOWED = new Set(["lib/api/client.ts"]);
@@ -30,6 +31,26 @@ for (const [fixture, expected] of [
   ["a\n// @formal reason: r\nb", 3],
 ]) assert.equal(surfaceLines(fixture), expected);
 
+function callsFetch(text, filename = "surface.tsx") {
+  const source = ts.createSourceFile(filename, text, ts.ScriptTarget.Latest, true, filename.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+  const visit = node => ts.isCallExpression(node) && (
+    ts.isIdentifier(node.expression) && node.expression.text === "fetch"
+    || ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "fetch"
+    || ts.isElementAccessExpression(node.expression) && ts.isStringLiteral(node.expression.argumentExpression) && node.expression.argumentExpression.text === "fetch"
+  ) || ts.forEachChild(node, visit);
+  return Boolean(visit(source));
+}
+// DT-EGRESS: actual direct/member/indexed calls and executed template
+// interpolations -> reject. Comments and exported code-example strings ->
+// no runtime egress. This keeps the same sole API owner without exempt files.
+for (const [source, expected, filename] of [
+  ["fetch('/v1')", true], ["globalThis.fetch('/v1')", true], ["window['fetch']('/v1')", true],
+  ["`example ${fetch('/v1')}`", true], ["const guide = `fetch('/v1')`;", false],
+  ["// fetch('/v1')\nconst description = 'fetch()';", false], ["applicationFetch('/v1')", false],
+  // A TS generic arrow must not be parsed as JSX and hide its real egress.
+  ["const send = <T>(url: string) => fetch(url)", true, "surface.ts"],
+]) assert.equal(callsFetch(source, filename), expected);
+
 let failed = false;
 
 function walk(dir) {
@@ -42,7 +63,7 @@ function walk(dir) {
     if (!/\.(ts|tsx)$/.test(name)) continue;
     const rel = relative(ROOT, path).split(sep).join("/");
     const text = readFileSync(path, "utf8");
-    if (!FETCH_ALLOWED.has(rel) && /\bfetch\s*\(/.test(text)) {
+    if (!FETCH_ALLOWED.has(rel) && callsFetch(text, rel)) {
       console.error(`no-raw-fetch: ${rel} calls fetch() — go through lib/api/client.ts`);
       failed = true;
     }

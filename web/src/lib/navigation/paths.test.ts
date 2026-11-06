@@ -3,11 +3,15 @@ import { workspaceLabel } from "../app-state";
 import type { ConfigCapabilitiesView } from "../api/types";
 import {
   NAV,
-  WORKSPACE_JOURNEY,
   navPath,
+  navRoutePattern,
   protocolHelpPath,
+  dreamDetailPath,
+  memoryReturnPath,
+  memoryStorePath,
   quickstartSessionPath,
   titleForPath,
+  railNavigation,
   visibleNavigation,
 } from "./paths";
 
@@ -32,44 +36,54 @@ function capabilities(
 }
 
 describe("console information architecture", () => {
-  it("keeps one source-of-truth route for every primary surface", () => {
-    expect(NAV.map((item) => item.group)).toEqual([
-      "workspace",
-      "author",
-      "author",
-      "author",
-      "author",
-      "author",
-      "run",
-      "run",
-      "run",
-      "run",
-      "connect",
-      "connect",
-      "connect",
-      "connect",
-      "connect",
-      "govern",
-      "govern",
-      "govern",
-    ]);
-    expect(NAV.find((item) => item.key === "files")).toMatchObject({
-      group: "author",
-      sectionLabel: "Resources",
-    });
-    expect(NAV.find((item) => item.key === "artifacts")).toMatchObject({
-      group: "run",
-      path: "/w/:ws/artifacts",
-    });
-    expect(NAV.find((item) => item.key === "mcp")).toMatchObject({
-      group: "connect",
-      path: "/w/:ws/mcp",
-    });
-    expect(NAV.find((item) => item.key === "webhooks")).toMatchObject({
-      group: "connect",
-      path: "/w/:ws/webhooks",
-    });
-    expect(NAV.some((item) => item.key === "credentials")).toBe(false);
+  it("keeps Memory selection and Dream filters in the original URL across detail and return", () => {
+    // DT-MEMORY-URL: U1 global Dreams + filters -> detail/return retain those
+    // exact coordinates; U2 Store Dreams -> return retains Store/tab; U3 an
+    // explicit output Store opens its Content without losing directory context;
+    // U4 a direct Dream link defaults back to Dreams. Only these presentation
+    // keys travel: a foreign return URL/other query grants no navigation or API
+    // authority. Reserved identity bytes are encoded, never reinterpreted.
+    const global = new URLSearchParams("view=dreams&dream_status=failed&dream_archived=1&dream_after=2026-11-12T10%3A30&return_to=https%3A%2F%2Fforeign.test");
+    expect(dreamDetailPath("team space", "dream/one", global)).toBe("/w/team%20space/memory/dreams/dream%2Fone?view=dreams&dream_status=failed&dream_archived=1&dream_after=2026-11-12T10%3A30");
+    expect(memoryReturnPath("team space", global)).toBe("/w/team%20space/memory?view=dreams&dream_status=failed&dream_archived=1&dream_after=2026-11-12T10%3A30");
+    const store = new URLSearchParams("store=store%2Fsource&store_tab=dreams&dream_status=active");
+    expect(dreamDetailPath("team", "one", store)).toBe("/w/team/memory/dreams/one?store=store%2Fsource&store_tab=dreams&dream_status=active");
+    expect(memoryReturnPath("team", store)).toBe("/w/team/memory?store=store%2Fsource&store_tab=dreams&dream_status=active");
+    expect(memoryStorePath("team", "store/output", store)).toBe("/w/team/memory?store=store%2Foutput&dream_status=active");
+    expect(memoryReturnPath("", new URLSearchParams())).toBe("/w/default/memory?view=dreams");
+  });
+
+  it("keeps daily work on the rail while preserving every capability-derived collapsed route", () => {
+    // DT-NAV: runtime available -> five daily destinations; unavailable ->
+    // only overview/Agents. Rail groups partition the SAME filtered NAV
+    // exactly once; off-rail pages stay routable and searchable.
+    for (const runtime of [true, false]) {
+      const items = visibleNavigation(capabilities(true, runtime, true));
+      const rail = railNavigation(items);
+      expect(rail.filter((item) => item.group === "workspace").map((item) => item.key))
+        .toEqual(runtime ? ["overview", "agents", "sessions", "environments", "deployments"] : ["overview", "agents"]);
+      expect(items.filter((item) => item.rail === false).map((item) => item.key))
+        .toEqual(runtime ? ["quickstart", "a2a"] : ["quickstart"]);
+      const groups = ["workspace", "resources", "integrations", "governance"] as const;
+      const partitioned = groups.flatMap((group) => rail.filter((item) => item.group === group));
+      expect(new Set(partitioned.map((item) => item.key)).size).toBe(rail.length);
+      expect(partitioned).toHaveLength(rail.length);
+    }
+  });
+  it("groups collapsed destinations into resources, integrations and governance", () => {
+    const byGroup = (group: string) => NAV.filter((item) => item.group === group && !("rail" in item)).map((item) => item.key);
+    expect(byGroup("workspace")).toEqual(["overview", "agents", "sessions", "environments", "deployments"]);
+    expect(byGroup("resources")).toEqual(["skills", "files", "memory", "artifacts"]);
+    expect(byGroup("integrations")).toEqual(["models", "mcp", "webhooks", "protocols"]);
+    expect(byGroup("governance")).toEqual(["access", "vaults"]);
+    expect(NAV.find((item) => item.key === "deployments")?.label).toBe("Scheduled runs");
+    expect(NAV.find((item) => item.key === "models")?.label).toBe("Models & credentials");
+    expect(NAV.find((item) => item.key === "protocols")?.label).toBe("Developer integrations");
+    expect(NAV.find((item) => item.key === "access")?.label).toBe("Access keys");
+    expect(NAV.map((item) => item.key as string).includes("settings")).toBe(false);
+    expect(NAV.find((item) => item.key === "deployments")?.labelZh).toBe("定时运行");
+    expect(NAV.find((item) => item.key === "vaults")?.labelZh).toBe("运行时密钥");
+    expect(NAV.map((item) => item.key as string).includes("credentials")).toBe(false);
   });
 
   it("resolves the added workspace paths and titles", () => {
@@ -79,6 +93,14 @@ describe("console information architecture", () => {
       scope: "workspace-a",
       title: "MCP servers",
     });
+  });
+
+  it("derives every primary React Router path from the navigation authority", () => {
+    // Every rail item owns exactly one route pattern; changing a path updates
+    // both the visible destination and router registration without a second
+    // string registry.
+    expect(NAV.map((item) => navRoutePattern(item.key)))
+      .toEqual(NAV.map((item) => item.path.slice(1)));
   });
 
   it("routes Quickstart into the canonical durable Session with presentational provenance", () => {
@@ -130,28 +152,6 @@ describe("console information architecture", () => {
   });
 
   /**
-   * Overview journey decision table.
-   * Causes: C1 an operator enters the Workspace overview; C2 NAV owns the
-   * current route for every destination; C3 labels may be English or Chinese.
-   * Effects: E1 the product intent is Connect→Build→Run→Observe→Integrate; E2 every step
-   * reuses the exact NAV object and therefore its canonical route; E3 locale
-   * changes copy only, never ownership or order. Rule R1: C1+C2+C3 ->
-   * E1+E2+E3, with no parallel route registry or lifecycle state.
-   */
-  it("expresses the Agent proof journey over canonical navigation references", () => {
-    expect(WORKSPACE_JOURNEY.map((step) => step.label)).toEqual(["Connect", "Build", "Run", "Observe", "Integrate"]);
-    expect(WORKSPACE_JOURNEY.map((step) => step.destination)).toEqual([
-      NAV.find((item) => item.key === "models"),
-      NAV.find((item) => item.key === "agents"),
-      NAV.find((item) => item.key === "sessions"),
-      NAV.find((item) => item.key === "artifacts"),
-      NAV.find((item) => item.key === "protocols"),
-    ]);
-    expect(navPath(WORKSPACE_JOURNEY[2].destination, "workspace-a")).toBe("/w/workspace-a/sessions");
-    expect(navPath(WORKSPACE_JOURNEY[4].destination, "workspace-a")).toBe("/w/workspace-a/protocols");
-  });
-
-  /**
    * Hosted navigation cause/effect table.
    * R1 BYOK + Managed runtime + embedded IAM -> retain the full canonical IA.
    * R2 managed supply + split Control + remote IAM -> only overview, Agent,
@@ -164,11 +164,11 @@ describe("console information architecture", () => {
   it("projects model-supply posture without creating another route registry", () => {
     const local = visibleNavigation(capabilities(true, true, true));
     const hosted = visibleNavigation(capabilities(false, false, false));
-    expect(local.find((item) => item.key === "models")?.label).toBe("Models & providers");
+    expect(local.find((item) => item.key === "models")?.label).toBe("Models & credentials");
     expect(hosted.find((item) => item.key === "models")?.label).toBe("Models");
-    expect(hosted.find((item) => item.key === "models")?.group).toBe("author");
+    expect(hosted.find((item) => item.key === "models")?.group).toBe("integrations");
     expect(local.map((item) => item.path)).toEqual(NAV.map((item) => item.path));
-    expect(hosted.map((item) => item.key)).toEqual(["overview", "quickstart", "agents", "models", "settings"]);
+    expect(hosted.map((item) => item.key)).toEqual(["overview", "quickstart", "agents", "models"]);
     expect(local.some((item) => item.key === "credentials")).toBe(false);
     expect(hosted.some((item) => item.key === "credentials")).toBe(false);
 
@@ -178,7 +178,7 @@ describe("console information architecture", () => {
 
     const { surfaces: _surfaces, ...oldResponse } = capabilities(false, false, false);
     expect(visibleNavigation(oldResponse as ConfigCapabilitiesView).map((item) => item.key))
-      .toEqual(["overview", "quickstart", "agents", "models", "settings"]);
+      .toEqual(["overview", "quickstart", "agents", "models"]);
   });
 
   /**
@@ -194,5 +194,24 @@ describe("console information architecture", () => {
     expect(workspaceLabel("workspace_abcdefghijklmnopqrstuvwxyz_0123456789")).toBe(
       "Workspace",
     );
+  });
+
+  it("localizes fallback Workspace labels without changing their opaque scope", () => {
+    // Cause/effect table: the same default, personal, local, authored and
+    // unhelpfully opaque IDs in ZH/JA/AR keep their identity unchanged while
+    // only their display labels change. English remains the default row above.
+    expect([
+      workspaceLabel("default", "zh"),
+      workspaceLabel("awaken:personal:acct_0123456789", "ja"),
+      workspaceLabel("workspace_local_126cc_18cbbe83d0355538", "ar"),
+      workspaceLabel("product-design", "zh"),
+      workspaceLabel("workspace_abcdefghijklmnopqrstuvwxyz_0123456789", "ar"),
+    ]).toEqual([
+      "默认工作区",
+      "個人用ワークスペース",
+      "مساحة العمل المحلية",
+      "Product Design 工作区",
+      "مساحة العمل",
+    ]);
   });
 });

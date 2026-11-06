@@ -70,6 +70,12 @@ test("cleanup IO failure fails success and preserves every earlier verdict", (t)
 });
 
 test("real Playwright finalizes owned SQLite data after webServer exits on pass and failure", async () => {
+  // On POSIX, replace Playwright's command shell with the SQLite server so
+  // teardown waits for that PID to be reaped. Killing a shell and its child
+  // together can leave an exited grandchild briefly visible to kill(pid, 0).
+  // Windows retains its native tree shutdown. Both platforms must observe
+  // the server's exit and remove owned data after either test verdict.
+  const command = process.platform === "win32" ? "node server.mjs" : "exec node server.mjs";
   for (const passes of [true, false]) {
     const directory = ownedRoot();
     const scratch = fs.mkdtempSync(join(tmpdir(), "awaken-browser-runner."));
@@ -111,7 +117,7 @@ test("real Playwright finalizes owned SQLite data after webServer exits on pass 
     fs.writeFileSync(join(scratch, "playwright.config.mjs"), `export default ${JSON.stringify({
       testDir: scratch, testMatch: "ok.spec.mjs", outputDir: join(scratch, "results"),
       reporter: [["./reporter.mjs", { directory }], ["json", { outputFile: join(scratch, "report.json") }]],
-      webServer: { command: "node server.mjs", cwd: scratch, url: origin, timeout: 10000, reuseExistingServer: false },
+      webServer: { command, cwd: scratch, url: origin, timeout: 10000, reuseExistingServer: false },
     })};`);
     try {
       const result = spawnSync(process.execPath, [cli, "test", "--config", join(scratch, "playwright.config.mjs"), "--workers=1"], {

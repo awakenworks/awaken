@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { BUILTIN_LOCAL_ENVIRONMENT_ID } from "./api/client";
 import { STARTERS, starterOutcomeDraft } from "./agent-starters";
 import { quickRunSessionRequest } from "./quickstart-run";
+import { textForLocale } from "../i18n";
+import zh from "../locales/zh";
 
 const base = {
   agentId: "release-reviewer",
@@ -60,11 +62,18 @@ describe("quickstart first run", () => {
 
 describe("starter outcome proposals", () => {
   it("projects a proposal into the authoring draft in the operator's language", () => {
+    // DT-S1: proposal present + admitted locale -> localized description/rubric
+    // and the same iteration bound. Chinese reads the canonical product catalog,
+    // not a second inline *Zh copy; no proposal remains covered by DT-S2 below.
     const starter = STARTERS.find((candidate) => candidate.id === "evidence-brief")!;
     const english = starterOutcomeDraft(starter, (en) => en);
     expect(english?.description).toBe(starter.outcome!.description);
     expect(english?.rubric).toBe(starter.outcome!.rubric);
-    expect(starterOutcomeDraft(starter, (_en, zh) => zh)?.rubric).toBe(starter.outcome!.rubricZh);
+    const localized = starterOutcomeDraft(starter, (message) => textForLocale("zh", message));
+    expect(localized?.description).toBe(zh[starter.outcome!.description as keyof typeof zh]);
+    expect(localized?.rubric).toBe(zh[starter.outcome!.rubric as keyof typeof zh]);
+    expect(localized?.maxIterations).toBe(starter.outcome!.maxIterations);
+    expect(Object.keys(starter.outcome!).sort()).toEqual(["description", "maxIterations", "rubric"]);
   });
 
   it("proposes nothing for Starters whose value is not a graded deliverable", () => {
