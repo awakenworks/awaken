@@ -1,43 +1,48 @@
 // @formal surface requirement=store.backends.schema_and_adapter_conformance
 // @formal reason: Retains exact Session revisions within the Session transaction and scopes their reads and deletion.
-use awaken_scoped_migration::{Migration, MigrationBundle};
+use awaken_scoped_migration::{Migration, MigrationBundle, MigrationError};
 use awaken_session_contract::SessionUpdateHistory;
+use sqlx::{PgConnection, Row};
 
 use super::{
     EncodedSessionRow, PersistedSession, SessionRepositoryError, db_revision, decode, storage,
 };
-use sqlx::{PgConnection, Row};
 
-pub(crate) fn replay_bundle() -> Result<MigrationBundle, String> {
+/// Operational target shared by the migration command and release composition.
+pub const REPLAY_MIGRATION_TARGET: i64 = 4;
+/// Schema window enforced by the running PostgreSQL Session repository.
+pub const REPLAY_COMPATIBLE_VERSIONS: std::ops::RangeInclusive<i64> = 4..=4;
+
+/// Complete immutable replay history used by migration, startup and release receipts.
+pub fn replay_bundle() -> Result<MigrationBundle, String> {
+    replay_bundle_definition().map_err(|error| error.to_string())
+}
+
+pub(super) fn replay_bundle_definition() -> Result<MigrationBundle, MigrationError> {
     let migration = Migration::new(
         1,
         "retain managed Session versions and replay points",
         include_str!("migrations/V0001__session_replay.sql").trim(),
-    )
-    .map_err(|error| error.to_string())?;
+    )?;
     let diagnostics = Migration::new(
         2,
         "record scoped Session diagnostic coordinates and cursor key",
         include_str!("migrations/V0002__session_diagnostics.sql").trim(),
-    )
-    .map_err(|error| error.to_string())?;
+    )?;
     let storage = Migration::new(
         3,
         "store managed Session historical components once per change",
         include_str!("migrations/V0003__session_revision_storage.sql").trim(),
-    )
-    .map_err(|error| error.to_string())?;
+    )?;
     let batch = Migration::new(
         4,
         "authenticate several Session component ranges in one traversal",
         include_str!("migrations/V0004__session_component_batch.sql").trim(),
-    )
-    .map_err(|error| error.to_string())?;
+    )?;
     MigrationBundle::new(
         "awaken.managed_session_replay_pg",
         vec![migration, diagnostics, storage, batch],
     )
-    .map_err(|error| error.to_string())
 }
 
 pub(super) async fn insert_session_revision(

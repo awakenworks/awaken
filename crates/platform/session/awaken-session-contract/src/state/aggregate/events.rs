@@ -138,6 +138,71 @@ impl SessionEventsOperations<'_> {
         Ok(changed)
     }
 
+    /// Join exact full Thread evidence to this CAS's CURRENT original Root
+    /// members. New late admissions are resolved against the same absorbing
+    /// terminal prefix, without another marker, read, receipt or mutable flag.
+    /// Candidate cloning preserves an atomic stutter if any member is unknown.
+    pub fn resolve_operator_inputs(
+        &mut self,
+        run_id: &awaken_agent_contract::RunId,
+        snapshot: Option<&awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
+        now: u64,
+    ) -> Result<usize, SessionEventBatchError> {
+        let state = &mut self.aggregate.state;
+        let inputs = crate::accepted_session_operator_inputs(
+            &state.session_id,
+            run_id,
+            &state.event_batches,
+        )?;
+        if inputs.is_empty() {
+            return Ok(0);
+        }
+        let snapshot = snapshot.ok_or(SessionEventBatchError::ProgressMismatch)?;
+        let mut batches = state.event_batches.clone();
+        let mut changed = 0;
+        for accepted in inputs {
+            let input = accepted.into_input();
+            let resolution = snapshot
+                .operator_input_resolution(&input)
+                .map_err(|_| SessionEventBatchError::ProgressMismatch)?;
+            let batch = batches
+                .iter_mut()
+                .find(|batch| {
+                    batch
+                        .events
+                        .iter()
+                        .any(|entry| entry.event.operation_id() == input.operation_id)
+                })
+                .ok_or(SessionEventBatchError::ProgressMismatch)?;
+            changed += usize::from(batch.record_operator_resolution(
+                &state.session_id,
+                &resolution,
+                now,
+            )?);
+        }
+        state.event_batches = batches;
+        Ok(changed)
+    }
+
+    /// Apply one already-derived exact Thread resolution to its original batch.
+    /// The batch owner rechecks full accepted membership/body at this Root CAS;
+    /// a display status or queue observation cannot enter this transition.
+    pub fn record_operator_resolution(
+        &mut self,
+        batch_id: &str,
+        resolution: &awaken_agent_contract::agent::operator_input::OperatorInputResolution,
+        now: u64,
+    ) -> Result<bool, SessionEventBatchError> {
+        let state = &mut self.aggregate.state;
+        let session_id = state.session_id.clone();
+        state
+            .event_batches
+            .iter_mut()
+            .find(|batch| batch.batch_id == batch_id)
+            .ok_or(SessionEventBatchError::ProgressMismatch)?
+            .record_operator_resolution(&session_id, resolution, now)
+    }
+
     /// Resolve accepted input from this root's verified frozen cleanup cursor.
     pub fn resolve_terminally(&mut self, now: u64) -> Result<usize, SessionCleanupError> {
         let state = &mut self.aggregate.state;

@@ -47,7 +47,9 @@ mod repository_publication_projection;
 pub use repository_publication_projection::SessionRepositoryPublicationProjection;
 mod claimed_preparation;
 mod control_failure;
-pub use claimed_preparation::ClaimedSessionCredentialPreparationContext;
+pub use claimed_preparation::{
+    ClaimedSessionCredentialPreparationContext, claimed_session_coordinate_matches,
+};
 mod exclusion;
 pub use exclusion::{
     SessionRealizationExclusionDecision, SessionRealizationPermit,
@@ -55,7 +57,9 @@ pub use exclusion::{
 };
 mod generation_authority;
 pub use generation_authority::{
-    realization_generation_authorizes, realization_generation_set_authorizes,
+    realization_draining_generations, realization_generation_authorizes,
+    realization_generation_set_authorizes, realization_mcp_generation_ref,
+    realization_publication_action, realization_publication_generations,
 };
 mod lease_receipt;
 pub use control_failure::{
@@ -206,6 +210,19 @@ pub trait ConditionalSessionRealizationRenewal: Send + Sync {
 /// receipts/acknowledgements to the next phase.
 #[async_trait]
 pub trait SessionRealizationControl: Send + Sync {
+    /// Check the committed Session publication for a read-only remote
+    /// reattachment or Work parking. The resume caller supplies the verified
+    /// Work receipt; parking rechecks tenure through its conditional release.
+    async fn matches_remote_reattachment(
+        &self,
+        _session_id: &awaken_session_types::SessionId,
+        _work: Option<&awaken_session_application_contract::SessionWorkAuthorityReceipt>,
+        _activation: &awaken_runtime_contract::RunActivation,
+        _workspace: Option<&str>,
+    ) -> Result<bool, SessionRealizationControlFailure> {
+        Ok(false)
+    }
+
     /// Application-owned credential demand before physical realization. The
     /// selected claim owner supplies current validation and final Root admission.
     /// Neutral consumers retain the ordinary realization path.

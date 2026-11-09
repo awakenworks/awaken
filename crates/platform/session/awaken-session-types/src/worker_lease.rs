@@ -101,3 +101,19 @@ mod tests {
         }
     }
 }
+
+/// A Session's Work row as the Work store reads it after an acquisition or
+/// renewal returned no lease. Only `Retired` (stopped, or no row at all) is
+/// terminal: a terminal Session's retired Work is never revived or
+/// re-enqueued, so it stays retired. `Stopping` still serialises behind its
+/// previous holder until that lease lapses or is acknowledged; `Queued` was
+/// refused because the Environment's single active Work is busy; `Held` is a
+/// starting or active lease of another owner (or an unrecognised state, which
+/// fails closed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionWorkRowState {
+    Retired,
+    Stopping,
+    Queued,
+    Held,
+}

@@ -1217,8 +1217,14 @@ async fn sqlite_existing_probe_accepts_migratable_history_and_rejects_invalid_st
     let error = SqliteManagedSessionRepository::verify_existing(&corrupt.to_string_lossy())
         .await
         .expect_err("SP3 corrupt SQLite cannot be ready");
+    // SP3 can be refused by SQLite while the read-only pool configures its
+    // connection, before an integrity query runs. That exact NOTADB (26)
+    // refusal proves the same corrupt-source rejection; an arbitrary setup
+    // outage does not. E3 still compares every original file/sidecar byte.
     assert!(
-        error.contains("integrity") || error.contains("database disk image is malformed"),
+        error.contains("integrity")
+            || error.contains("database disk image is malformed")
+            || (error.contains("(code: 26)") && error.contains("file is not a database")),
         "SP3/E2: {error}"
     );
     assert_eq!(directory_snapshot(directory.path()), before, "SP3/E3");
@@ -1671,7 +1677,9 @@ async fn postgres_published_prefixes_converge_and_server_open_is_read_only() {
      * PGV1..PGV3=C1+C2(V1/V9/V12)=>E1; PGV4..PGV6=C1+C3(V13/V22/V20)=>E1+E2;
      * PGV7=C4=>E3; PGV8=C5=>E4+E5; PGV9=C6=>E6; PGV10=C7=>E7. Every prefix
      * fixture is sliced from the canonical published bundle, so the test owns
-     * no copied DDL or checksum table. */
+     * no copied DDL or checksum table. PGV11 combines each upgraded lineage
+     * with the public release policy and requires its exact receipts and target
+     * to match the migrated schema accepted by read-only startup. */
     use sqlx::Executor;
     use sqlx::postgres::PgPool;
 
@@ -1771,6 +1779,27 @@ async fn postgres_published_prefixes_converge_and_server_open_is_read_only() {
         drop(migrated);
 
         let baseline = postgres_session_snapshot(&pool).await;
+        let replay = crate::replay_bundle().unwrap();
+        let replay_receipts = baseline
+            .receipts
+            .iter()
+            .filter(|(bundle, _, _)| bundle == replay.bundle_id())
+            .map(|(_, version, checksum)| (*version, checksum.clone()))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            replay_receipts
+                .last_key_value()
+                .map(|(version, _)| *version),
+            Some(crate::REPLAY_MIGRATION_TARGET),
+            "{rule}/PGV11 release target matches executed migrations"
+        );
+        awaken_scoped_migration::verify_compatible_receipts(
+            &replay,
+            &replay_receipts,
+            awaken_scoped_migration::Dialect::Postgres,
+            crate::REPLAY_COMPATIBLE_VERSIONS,
+        )
+        .expect("PGV11 exported policy accepts exact runtime receipts");
         assert_eq!(
             baseline
                 .receipts

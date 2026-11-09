@@ -46,7 +46,12 @@ fn command(kind: u8, second: bool) -> SessionEventCommand {
                 targets: vec![SessionThreadTarget::Primary],
             },
         },
-        _ => unreachable!("the finite fixture contains the five command variants"),
+        5 => SessionEventCommand::RunOperator {
+            operation_id,
+            run_id: RunId("r".into()),
+            input: awaken_agent_contract::agent::operator_input::OperatorInput::Pause {},
+        },
+        _ => unreachable!("the finite fixture contains the six command variants"),
     }
 }
 
@@ -68,10 +73,11 @@ fn batch(events: Vec<SessionEventEntry>) -> SessionEventBatch {
 
 /// Cause/effect table, shared by native and symbolic calls to the real method:
 /// R1 processed => preserve all entry fields, including legacy unknown time;
-/// R2 pending + existing anchor => complete at that anchor and supplied time;
-/// R3 pending + absent anchor => complete at optional terminal anchor/time;
+/// R2 ordinary pending + existing anchor => complete at that anchor/time;
+/// R3 ordinary pending + absent anchor => optional terminal anchor/time;
+/// R7 pending Operator => unchanged; Root cleanup is not its exact Run proof;
 /// R4 all rows => preserve complete commands, order and every batch header;
-/// R5 count == original pending cardinality, then every entry is complete;
+/// R5 count == ordinary pending cardinality; only pending Operators may remain;
 /// R6 a second call with independent anchor/time => zero and full-object stutter.
 /// Empty batches are R5/R6 witnesses. No admission-validity assumption is used:
 /// the method must also retain unrelated header fields on legacy input states.
@@ -99,8 +105,11 @@ fn check_resolution(
             actual.dispatch_settlement, original.dispatch_settlement,
             "B7 retained dispatch receipt"
         );
-        if original.processed {
-            assert!(actual == original, "B1 completed entry is immutable");
+        if original.processed || matches!(original.event, SessionEventCommand::RunOperator { .. }) {
+            assert!(
+                actual == original,
+                "B1/B7 completed or unproved operator entry is immutable"
+            );
         } else {
             expected_count += 1;
             assert!(actual.processed, "B2 pending entry completes");
@@ -116,7 +125,12 @@ fn check_resolution(
         }
     }
     assert_eq!(count, expected_count, "B5 exact pending count");
-    assert!(value.is_complete(), "B5 complete batch");
+    assert_eq!(
+        value.is_complete(),
+        !before.events.iter().any(|entry| !entry.processed
+            && matches!(entry.event, SessionEventCommand::RunOperator { .. })),
+        "B5/B7 no false complete batch"
+    );
     // Restore only the three permitted per-entry changes in an independent
     // comparison image; derived full-object equality includes every header,
     // command variant and nested payload, including future added fields.
@@ -147,7 +161,7 @@ fn terminal_batch_resolution_empty() {
     // admission flag remain symbolic; all immutable fields and replay are checked.
     // Real String/Vec/Clone/Eq/Drop and default checks remain. Nonempty full-
     // object probes did not complete: their 30-partition domain is not proved
-    // by this empty boundary. The native table below exercises all five command
+    // by this empty boundary. The native table below exercises all six command
     // variants and every occupied-slot marker-presence combination separately.
     let mut value = batch(Vec::new());
     value.admitted_revision = crate::event::SessionRevision(kani::any());
@@ -169,9 +183,9 @@ fn terminal_batch_resolution_empty() {
 #[test]
 fn terminal_batch_collection_decision_table_preserves_frame_and_replay() {
     // Exhaust length x command x processed/time/anchor/settlement-presence per
-    // occupied slot, with no choices for nonexistent slots: 1+80+6400 cases.
+    // occupied slot, with no choices for nonexistent slots: 1+96+9216 cases.
     // Cross each with absent/equal/different terminal anchor and MIN/MAX clock:
-    // 38886 rows. The second call always supplies MAX time and a distinct anchor.
+    // 55878 rows. The second call always supplies MAX time and a distinct anchor.
     // Nonempty symbolic metadata is not claimed proved by the empty harness.
     let entry = |code: u8, second: bool| SessionEventEntry {
         event: command(code / 16, second),
@@ -188,8 +202,8 @@ fn terminal_batch_collection_decision_table_preserves_frame_and_replay() {
         }),
     };
     for length in 0..=2 {
-        for first in 0..if length > 0 { 80 } else { 1 } {
-            for second in 0..if length > 1 { 80 } else { 1 } {
+        for first in 0..if length > 0 { 96 } else { 1 } {
+            for second in 0..if length > 1 { 96 } else { 1 } {
                 let mut events = Vec::new();
                 if length > 0 {
                     events.push(entry(first, false));

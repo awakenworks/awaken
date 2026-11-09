@@ -22,6 +22,13 @@ macro_rules! neutral_role {
     (RealizationRuntime for $ty:ty) => {
         #[::async_trait::async_trait]
         impl $crate::RealizationRuntime for $ty {
+            async fn bind_run_free_realization_driver(
+                &self,
+                permit: $crate::SessionRealizationPermit,
+            ) -> Result<$crate::SessionRealizationPermit, ::awaken_runtime_contract::runs::RunError> {
+                Ok(permit)
+            }
+
             /// Sample the execution host's elapsed clock before a Control request.
             /// A Runtime without this port cannot claim local timed execution proof.
             fn observe_realization_request(
@@ -814,30 +821,40 @@ impl $crate::SessionCoordinationReads for $ty {
                 ))
             }
 
-            /// Read one exact committed Run through the same internally consistent
-            /// logical-Thread prefix. Settlement already owns the immutable Run id from
-            /// its guarded dispatch and must not rediscover it through a process-local
-            /// "latest Run" projection.
-            ///
-            /// The compatibility default filters the existing Thread snapshot. Shared
-            /// durable adapters override this method so a cold replica can query its
-            /// authoritative [`RunRecoverySource`](awaken_agent_contract::thread::read::recovery::RunRecoverySource)
-            /// directly by `run_id`.
+            // R0 None preserves the original fixture behavior. R1 Some refuses
+            // before any recorded-prefix read; this fake owns no transaction resource.
             async fn session_thread_run_recovery_snapshot(
                 &self,
                 session_id: &::awaken_session_types::SessionId,
                 thread_id: &str,
                 run_id: &::awaken_agent_contract::agent::run::Id,
+                resource: Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
             ) -> Result<
                 Option<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
                 ::awaken_runtime_contract::runs::RunError,
             > {
+                if resource.is_some() {
+                    return Err(::awaken_runtime_contract::runs::RunError::unavailable(
+                        "this fixture does not support retained recovery resources",
+                    ));
+                }
                 let snapshot =
                     $crate::ThreadReads::session_thread_recovery_snapshot(
                         self, session_id, thread_id,
                     )
                     .await?;
                 $crate::select_recovery_snapshot_run(snapshot, run_id)
+            }
+
+            async fn session_model_request_usage(
+                &self,
+                _session_id: &::awaken_session_types::SessionId,
+                _current: &::awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot,
+                _resource: Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
+            ) -> Result<Vec<::awaken_session_contract::SessionUsage>, ::awaken_runtime_contract::runs::RunError> {
+                Err(::awaken_runtime_contract::runs::RunError::unavailable(
+                    "model-request usage observations are unsupported by this runtime",
+                ))
             }
 
             /// Read the durable disposition of one logical child Thread through its

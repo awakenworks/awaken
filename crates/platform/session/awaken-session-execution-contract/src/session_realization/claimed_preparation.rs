@@ -60,6 +60,27 @@ pub trait ClaimedSessionCredentialPreparationContext: Send + Sync {
     }
 }
 
+/// Static coordinate relations only: Run, Thread, Session target, Work Session,
+/// and Work owner. These facts grant no guard, clock, cancellation, physical-slot
+/// or fresh-Work authority; each caller retains its original boundary and error.
+#[must_use]
+pub fn claimed_session_coordinate_matches(
+    claim: &awaken_worker_contract::RunClaim,
+    activation: &awaken_runtime_contract::RunActivation,
+    thread_id: &awaken_agent_contract::ThreadId,
+    session_id: &str,
+    work: Option<&awaken_session_application_contract::SessionWorkAuthorityReceipt>,
+    requested_session: &str,
+) -> (bool, bool, bool, bool, bool) {
+    (
+        claim.run_id == activation.run_id,
+        *thread_id == activation.thread_id,
+        session_id == requested_session,
+        work.is_some_and(|receipt| receipt.session_id().as_str() == requested_session),
+        work.is_some_and(|receipt| receipt.worker_owner() == claim.owner),
+    )
+}
+
 impl dyn ClaimedSessionCredentialPreparationContext + '_ {
     /// Check the shared frozen coordinates as well as the retained owner's
     /// current exclusion. Session activity and mutation laws remain with the
@@ -77,11 +98,15 @@ impl dyn ClaimedSessionCredentialPreparationContext + '_ {
         &self,
         session_id: &str,
     ) -> Result<(), SessionRealizationControlFailure> {
-        if self.session_id() != session_id
-            || self.session_work_authority().session_id().as_str() != session_id
-            || self.claim().run_id != self.activation().run_id
-            || self.thread_id() != &self.activation().thread_id
-        {
+        let (run, thread, session, work_session, _) = claimed_session_coordinate_matches(
+            self.claim(),
+            self.activation(),
+            self.thread_id(),
+            self.session_id(),
+            Some(self.session_work_authority()),
+            session_id,
+        );
+        if !run || !thread || !session || !work_session {
             return Err(SessionRealizationControlFailure::Invalid(
                 "claimed preparation targets another Session or Run".into(),
             ));

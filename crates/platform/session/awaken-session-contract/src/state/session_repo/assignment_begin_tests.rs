@@ -322,6 +322,184 @@ fn begin_reuses_a_live_lease_and_claims_only_requested_generations() {
 }
 
 #[test]
+fn first_run_waits_for_live_run_free_preparation() {
+    use crate::state::{
+        RebuildSourceAccess, RebuildSourceEvidence, SessionActivityAdmissionPlan,
+        SessionEnvironmentEffectIntent, SessionEnvironmentEffectKind, SessionEnvironmentReceipt,
+        SessionRuntimePlacement,
+    };
+
+    // First Event delivery can race the registered Worker's initial phases.
+    // P1 live Run-free preparation, before or after the first Create is
+    // admitted, defers forced Run reassignment without changing the root.
+    // P2 the existing owner may continue and persist its exact first receipt.
+    // P3 after readiness or expiry the existing Run assignment law applies.
+    // P4 historical roots without the Run-free request retain that same law.
+    // P5 a published Running interval closes when the same root re-enters
+    // Activating for an admitted Rebuild. Its stored initial-preparation
+    // request cannot defer a later Run assignment or move the pending effect.
+    for phase in [
+        SessionExecutionState::Preparing,
+        SessionExecutionState::Activating,
+    ] {
+        for issued in [false, true] {
+            let mut dto = root(phase).into_snapshot();
+            let crate::state::SessionBaselineState::Frozen(baseline) = &mut dto.baseline else {
+                panic!("frozen fixture");
+            };
+            baseline.runtime_placement = SessionRuntimePlacement::Worker;
+            let fingerprint = baseline.environment.config_fingerprint.0.clone();
+            let mut subject = SessionAggregate::try_from(dto).unwrap();
+            subject.assignment().request_run_free_preparation().unwrap();
+            let current = lease("owner", "owner:1", nth(1), 200);
+            subject.assignment().claim(current.clone(), true).unwrap();
+            let intent = SessionEnvironmentEffectIntent::new(
+                "begin",
+                SessionEnvironmentEffectKind::Create,
+                Some(current.clone()),
+            )
+            .for_environment(fingerprint.clone());
+            if issued {
+                subject
+                    .environment()
+                    .admit_environment_effect(WORKSPACE, &intent, NOW)
+                    .unwrap();
+            }
+            assert_eq!(
+                subject.activity().open(None, true, false, NOW, 0, None),
+                SessionActivityAdmissionPlan::Open(1)
+            );
+            let before = subject.clone();
+            for (owner, incarnation) in [("owner", "owner:1"), ("successor", "successor:1")] {
+                assert_eq!(
+                    subject
+                        .assignment()
+                        .begin(request(owner, incarnation, true, None), NOW),
+                    Err(SessionRealizationBeginRejection::Environment(
+                        SessionEnvironmentRejection::MaterializationPending,
+                    )),
+                    "P1 {phase:?} issued={issued} owner={owner}",
+                );
+                assert_eq!(subject, before, "P1 no root changes");
+            }
+
+            let mut ordinary = before.clone().into_snapshot();
+            ordinary.realization_progress.run_free_initial_preparation = false;
+            let mut ordinary = SessionAggregate::try_from(ordinary).unwrap();
+            assert!(matches!(
+                ordinary
+                    .assignment()
+                    .begin(request("successor", "successor:1", true, None), NOW),
+                Ok(SessionRealizationBegin::Claimed { assigned: true, .. })
+            ));
+            assert_eq!(
+                ordinary.realization.as_ref().unwrap().epoch,
+                2,
+                "P4 ordinary"
+            );
+
+            let mut expired = subject.clone();
+            assert!(matches!(
+                expired.assignment().begin(
+                    request("successor", "successor:1", true, None),
+                    current.expires_at_unix_ms,
+                ),
+                Ok(SessionRealizationBegin::Claimed { assigned: true, .. })
+            ));
+            assert_eq!(expired.realization.as_ref().unwrap().epoch, 2, "P3 expired");
+            assert!(matches!(
+                subject
+                    .assignment()
+                    .begin(request("owner", "owner:1", false, None), NOW),
+                Ok(SessionRealizationBegin::Unchanged { .. })
+            ));
+            assert_eq!(subject, before, "P2 original phase may resume");
+            subject
+                .environment()
+                .admit_environment_effect(WORKSPACE, &intent, NOW)
+                .unwrap();
+            let receipt = SessionEnvironmentReceipt::from_intent(&intent, "binding").unwrap();
+            assert!(
+                subject
+                    .environment()
+                    .try_apply_environment_receipt(WORKSPACE, &receipt, NOW)
+                    .unwrap(),
+                "P2 exact original receipt completes"
+            );
+            let materialized = subject.clone();
+            assert_eq!(
+                subject
+                    .assignment()
+                    .begin(request("successor", "successor:1", true, None), NOW),
+                Err(SessionRealizationBeginRejection::Environment(
+                    SessionEnvironmentRejection::MaterializationPending,
+                )),
+                "P2b the Create receipt alone is not published readiness",
+            );
+            assert_eq!(subject, materialized, "P2b no root changes");
+            subject.activity().realization_ready(NOW).unwrap();
+            assert_eq!(subject.execution, SessionExecutionState::Running);
+            let mut resumed = subject.clone();
+            let generation = resumed.environment.generation().unwrap().id().to_owned();
+            let rebuild = SessionEnvironmentEffectIntent::new(
+                "begin",
+                SessionEnvironmentEffectKind::Rebuild {
+                    source_generation_id: Some(generation),
+                },
+                Some(current.clone()),
+            )
+            .for_environment(fingerprint)
+            .from_binding("binding")
+            .with_rebuild_source(RebuildSourceEvidence::new(
+                true,
+                Some(RebuildSourceAccess::RetainedVolume),
+            ));
+            resumed
+                .environment()
+                .admit_environment_effect(WORKSPACE, &rebuild, NOW + 1)
+                .expect("P5 exact retained Rebuild is admitted");
+            resumed
+                .lifecycle()
+                .transition_execution_at(SessionExecutionState::Activating, NOW + 1)
+                .expect("P5 the existing lifecycle retires the Running interval");
+            assert_eq!(
+                resumed.closed_runtime_intervals.len(),
+                1,
+                "P5 durable Run history"
+            );
+            let materialization = resumed.environment_materialization().cloned();
+            assert_eq!(
+                resumed
+                    .assignment()
+                    .begin(request("successor", "successor:1", true, None), NOW + 1),
+                Ok(SessionRealizationBegin::Claimed {
+                    assigned: true,
+                    activate_pending_resources: true,
+                }),
+                "P5 later recovery does not borrow the first Run's handoff",
+            );
+            assert_eq!(
+                resumed.realization.as_ref().unwrap().epoch,
+                2,
+                "P5 new lease"
+            );
+            assert_eq!(
+                resumed.environment_materialization(),
+                materialization.as_ref(),
+                "P5 exact open Rebuild stays durable",
+            );
+            assert!(matches!(
+                subject
+                    .assignment()
+                    .begin(request("successor", "successor:1", true, None), NOW,),
+                Ok(SessionRealizationBegin::Claimed { assigned: true, .. })
+            ));
+            assert_eq!(subject.realization.as_ref().unwrap().epoch, 2, "P3 ready");
+        }
+    }
+}
+
+#[test]
 fn begin_assigns_a_successor_and_reclaims_every_live_generation() {
     let old = lease("owner", "owner:1", nth(3), 1_000);
     let rows = [

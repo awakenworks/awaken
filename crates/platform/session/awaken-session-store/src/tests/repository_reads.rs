@@ -6,6 +6,59 @@ use sqlx::Executor as _;
 
 const COMMAND_SNAPSHOT_SQL: &str = "SELECT session_id,idempotency_key,payload_hash,committed_revision FROM managed_session_idempotency ORDER BY session_id,idempotency_key";
 
+#[tokio::test]
+async fn startup_repairs_old_eager_preparation_index_without_rewriting_the_root() {
+    // DT-EAGER-INDEX: C1 retained opt-in Idle/eager/unmaterialized root; C2 an
+    // old derived index says it is not preparation work; C3 ordinary Store
+    // reopen. R1 C1+C2 -> not selected before reopen. R2 C3 -> original startup
+    // index repair selects SAME root and capacity demand, without changing
+    // aggregate bytes, revision, request history or minting a realization lease.
+    let (_dir, path) = temp_database("eager-index.sqlite");
+    let store = SqliteManagedSessionRepository::open(&path).await.unwrap();
+    let mut root = sample("legacy-eager");
+    root.execution = SessionExecutionState::Idle;
+    root.mcp = Default::default();
+    let SessionBaselineState::Frozen(baseline) = &mut root.baseline else {
+        unreachable!()
+    };
+    baseline.runtime_placement = awaken_session_types::SessionRuntimePlacement::Worker;
+    let mut aggregate = awaken_session_contract::SessionAggregate::try_from(root).unwrap();
+    aggregate
+        .assignment()
+        .request_run_free_preparation()
+        .unwrap();
+    let original = create_fixture(&store, "ws", aggregate.into_snapshot(), vec![]).await;
+    let before = stored_sqlite_aggregate(&store.pool, "legacy-eager").await;
+    sqlx::query("UPDATE managed_session_reconciliation_work SET preparation_candidate=0,unbound_preparation=0 WHERE session_id='legacy-eager'").execute(&store.pool).await.unwrap();
+    assert!(
+        store
+            .preparation_candidates(None)
+            .await
+            .unwrap()
+            .sessions
+            .is_empty()
+    );
+    close_repository(store).await;
+    let reopened = SqliteManagedSessionRepository::open(&path).await.unwrap();
+    assert_eq!(
+        reopened
+            .preparation_candidates(None)
+            .await
+            .unwrap()
+            .sessions
+            .into_iter()
+            .map(|s| s.session)
+            .collect::<Vec<_>>(),
+        vec![original.clone()]
+    );
+    assert_eq!(reopened.worker_demand().await.unwrap(), 1);
+    assert_eq!(
+        stored_sqlite_aggregate(&reopened.pool, "legacy-eager").await,
+        before
+    );
+    assert_eq!(reopened.get(&original.session_id).await.unwrap(), original);
+}
+
 fn read_fixture() -> PersistedSession {
     let mut root = sample_with_credential_source("read-root", "read-credential");
     let SessionBaselineState::Frozen(baseline) = &mut root.baseline else {

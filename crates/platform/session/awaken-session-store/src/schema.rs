@@ -7,6 +7,8 @@ mod expanded;
 
 use std::collections::BTreeMap;
 
+#[cfg(test)]
+use awaken_scoped_migration::MigrationReleaseBaseline;
 use awaken_scoped_migration::{Migration, MigrationBundle, MigrationError};
 
 pub(crate) const BUNDLE_ID: &str = "awaken.managed_session";
@@ -22,6 +24,21 @@ pub(crate) enum PublishedSessionStream {
 impl PublishedSessionStream {
     pub(crate) const fn is_legacy(self) -> bool {
         !matches!(self, Self::Compact)
+    }
+
+    const fn expanded(self) -> Option<expanded::ExpandedStream> {
+        match self {
+            Self::Compact => None,
+            Self::Original => Some(expanded::ExpandedStream::Original),
+            Self::Compacted => Some(expanded::ExpandedStream::Compacted),
+        }
+    }
+
+    fn bundle(self) -> Result<MigrationBundle, MigrationError> {
+        match self.expanded() {
+            None => compact_published_bundle(),
+            Some(stream) => expanded::bundle(stream),
+        }
     }
 }
 
@@ -147,32 +164,35 @@ fn compact_published_bundle() -> Result<MigrationBundle, MigrationError> {
     )
 }
 
+fn published_session_stream(
+    v1_checksum: Option<&str>,
+    v15_checksum: Option<&str>,
+) -> PublishedSessionStream {
+    match (v1_checksum, v15_checksum) {
+        (Some(expanded::V1_CHECKSUM), Some(expanded::COMPACTED_V15_CHECKSUM)) => {
+            PublishedSessionStream::Compacted
+        }
+        (Some(expanded::V1_CHECKSUM), _) => PublishedSessionStream::Original,
+        _ => PublishedSessionStream::Compact,
+    }
+}
+
+mod release_profile;
+pub(crate) use release_profile::session_release_bundle;
+
 pub(crate) fn selected_session_schema(
     receipts: &BTreeMap<i64, String>,
     dialect: awaken_scoped_migration::Dialect,
 ) -> Result<SelectedSessionSchema, MigrationError> {
-    let stream = match receipts.get(&1).map(String::as_str) {
-        Some(expanded::V1_CHECKSUM) => match receipts.get(&15).map(String::as_str) {
-            Some(expanded::COMPACTED_V15_CHECKSUM) => PublishedSessionStream::Compacted,
-            _ => PublishedSessionStream::Original,
-        },
-        _ => PublishedSessionStream::Compact,
-    };
-    let (published, complete) = match stream {
-        PublishedSessionStream::Compact => (None, compact_published_bundle()?),
-        PublishedSessionStream::Original => (
-            Some(expanded::published_bundle(
-                expanded::ExpandedStream::Original,
-            )?),
-            expanded::bundle(expanded::ExpandedStream::Original)?,
-        ),
-        PublishedSessionStream::Compacted => (
-            Some(expanded::published_bundle(
-                expanded::ExpandedStream::Compacted,
-            )?),
-            expanded::bundle(expanded::ExpandedStream::Compacted)?,
-        ),
-    };
+    let stream = published_session_stream(
+        receipts.get(&1).map(String::as_str),
+        receipts.get(&15).map(String::as_str),
+    );
+    let published = stream
+        .expanded()
+        .map(expanded::published_bundle)
+        .transpose()?;
+    let complete = stream.bundle()?;
     // A fully converged legacy ledger must not be replayed against the shorter
     // historical bundle: its valid convergence receipt would look "too new" to
     // that bundle. Derive completion from the selected bundle's final migration,
@@ -554,6 +574,71 @@ mod tests {
             compacted.complete.migrations().last().unwrap().version(),
             28,
             "E3"
+        );
+        // H1-H3/E7: release metadata and live PostgreSQL select the same
+        // immutable history for absent, current and both published anchors.
+        // Release does not decide whether a database needs pre-convergence.
+        let baseline = |hints: &BTreeMap<i64, String>| -> MigrationReleaseBaseline {
+            let receipts = hints.iter().map(|(version, checksum)| {
+                serde_json::json!({"version": version, "checksum": checksum})
+            }).collect::<Vec<_>>();
+            serde_json::from_value(serde_json::json!({
+                "schema_version": 3,
+                "contexts": [{"context": BUNDLE_ID, "known_receipts": receipts}]
+            }))
+            .unwrap()
+        };
+        let dialect = Dialect::Postgres;
+        let fresh = selected_session_schema(&BTreeMap::new(), dialect).unwrap();
+        assert_eq!(
+            session_release_bundle(None, dialect)
+                .unwrap()
+                .current_release_profile(dialect)
+                .unwrap(),
+            fresh.complete.current_release_profile(dialect).unwrap(),
+            "E7 fresh PostgreSQL profile",
+        );
+        for hints in [&compact_receipts, &original_receipts, &compacted_receipts] {
+            let release = session_release_bundle(Some(&baseline(hints)), dialect).unwrap();
+            let live = selected_session_schema(hints, dialect).unwrap();
+            assert_eq!(
+                release.current_release_profile(dialect).unwrap(),
+                live.complete.current_release_profile(dialect).unwrap(),
+                "E7 exact PostgreSQL profile for {hints:?}",
+            );
+        }
+
+        // K3a any retained knowledge at V2 requires the V1 selector. K3b
+        // expanded V1 plus V16 needs V15 to disambiguate the two old streams.
+        let checksum = |version| {
+            original
+                .complete
+                .migrations()
+                .iter()
+                .find(|migration| migration.version() == version)
+                .unwrap()
+                .checksum_for(dialect)
+        };
+        let no_v1 = baseline(&BTreeMap::from([(2, checksum(2))]));
+        assert!(
+            matches!(
+                session_release_bundle(Some(&no_v1), dialect),
+                Err(MigrationError::MissingReleaseBaselineAnchor { context, version: 1 })
+                    if context == BUNDLE_ID
+            ),
+            "K3a missing V1"
+        );
+        let no_v15 = baseline(&BTreeMap::from([
+            (1, expanded::V1_CHECKSUM.to_owned()),
+            (16, checksum(16)),
+        ]));
+        assert!(
+            matches!(
+                session_release_bundle(Some(&no_v15), dialect),
+                Err(MigrationError::MissingReleaseBaselineAnchor { context, version: 15 })
+                    if context == BUNDLE_ID
+            ),
+            "K3b missing expanded V15"
         );
         let converged_original_receipts = original
             .complete

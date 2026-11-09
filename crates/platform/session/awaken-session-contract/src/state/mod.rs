@@ -123,7 +123,8 @@ pub use session_repo::{
     session_budget_pause_may_absorb_interrupt, session_can_adopt_mcp_credential_lifecycle,
     session_classified_realization_failure, session_is_budget_paused, session_is_terminal,
     session_is_unattempted_profiled_preparation, session_is_unstarted_preparation,
-    session_storage_patch, validate_complete_run_activity,
+    session_needs_run_free_environment_preparation, session_storage_patch,
+    terminal_cleanup_needs_realization_lease, validate_complete_run_activity,
 };
 pub use terminal_cleanup::{
     SessionCleanupCommand, SessionCleanupDisposalCommand, SessionCleanupDisposalReceipt,

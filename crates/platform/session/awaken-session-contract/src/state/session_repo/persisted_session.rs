@@ -645,7 +645,7 @@ impl PersistedSession {
         projection_anchor: SessionEventProjectionAnchor,
         processed_at_unix_ms: u64,
     ) -> Result<SessionEventDispatchSettlementEffect, SessionEventBatchError> {
-        let coordinate = self
+        let coordinate = crate::state::SessionEventHistory::from(&*self)
             .user_run_coordinate(run_id)?
             .map(|(batch_index, operation_id)| (batch_index, operation_id.to_string()));
         let Some((batch_index, operation_id)) = coordinate else {
@@ -713,26 +713,11 @@ impl PersistedSession {
         &self,
         run_id: &awaken_agent_contract::agent::run::Id,
     ) -> Result<Option<&str>, SessionEventBatchError> {
-        let Some((batch_index, _)) = self.user_run_coordinate(run_id)? else {
+        let history = crate::state::SessionEventHistory::from(self);
+        let Some((batch_index, _)) = history.user_run_coordinate(run_id)? else {
             return Ok(None);
         };
         Ok(self.event_batches[batch_index].idempotency_key.as_deref())
-    }
-
-    fn user_run_coordinate(
-        &self,
-        run_id: &awaken_agent_contract::agent::run::Id,
-    ) -> Result<Option<(usize, &str)>, SessionEventBatchError> {
-        let mut coordinate = None;
-        for (batch_index, batch) in self.event_batches.iter().enumerate() {
-            if let Some(operation_id) = batch.user_run_operation_id(run_id)? {
-                if coordinate.is_some() {
-                    return Err(SessionEventBatchError::ProgressMismatch);
-                }
-                coordinate = Some((batch_index, operation_id));
-            }
-        }
-        Ok(coordinate)
     }
 
     /// Whether the current aggregate has explicit, unsettled activity truth.
@@ -1366,6 +1351,7 @@ impl PersistedSession {
     #[must_use]
     pub fn needs_reconciliation(&self) -> bool {
         self.needs_initial_realization_recovery()
+            || crate::state::session_needs_run_free_environment_preparation(self)
             || self.needs_event_reconciliation()
             || self.needs_outcome_reconciliation()
             || self.needs_resource_reconciliation()
@@ -1392,6 +1378,7 @@ impl PersistedSession {
     #[must_use]
     pub fn needs_event_reconciliation(&self) -> bool {
         self.has_incomplete_event_batches()
+            || crate::state::SessionEventHistory::from(self).has_settled_interval_to_close()
     }
 
     /// Whether retained root provenance can identify a Thread whose canonical

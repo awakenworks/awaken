@@ -1,7 +1,7 @@
 // @formal surface exclude=composition_wiring
 // @formal owner crates/platform/session/awaken-session-execution-contract/src/coordination.rs
 // @formal owner crates/platform/session/awaken-session-application-contract/src/run_application.rs
-// @formal reason: The one late binding from the Session executor to the two application roles it calls
+// @formal reason: The one late binding from the Session executor to the three application roles it calls
 // @formal reason: back; it holds no domain state and decides no admission law.
 //! The Session executor's one late-bound edge back into the Session application.
 //!
@@ -12,7 +12,7 @@
 //! first and receives a [`SessionApplicationBinding`]; the composition root
 //! completes the binding once, right after it builds the application.
 //!
-//! The binding observes the two roles without owning them. The
+//! The binding observes the three roles without owning them. The
 //! [`SessionApplicationLifetime`] that [`SessionApplicationBinding::bind`]
 //! returns owns them, and the composition root keeps it with the execution
 //! services, so the executor never keeps the application alive.
@@ -20,29 +20,32 @@
 //! This is the one listed exemption from construction-time injection. It is
 //! removed when the application activates and reads Runs only through the
 //! dispatch queue and committed reads, so the executor no longer calls back.
-use awaken_session_application_contract::SessionRunBackgroundApplication;
+use awaken_session_application_contract::{
+    SessionPersistenceSource, SessionRunBackgroundApplication,
+};
 use std::sync::{Arc, OnceLock, Weak};
 
-use crate::SessionAgentCoordination;
+use crate::RetainedSessionAgentCoordination;
 
 /// The application topology a composition root selects once. A local process
-/// supplies both roles together; no partially configured mode exists.
+/// supplies all three roles together; no partially configured mode exists.
 /// Standalone executes ordinary Threads without Session applications; a
 /// claimed Worker reaches its Session application over the Worker transport.
 ///
-/// Both local roles are mandatory at the public construction boundary:
+/// All three local roles are mandatory at the public construction boundary:
 ///
 /// ```compile_fail,E0063
 /// use std::sync::Arc;
-/// use awaken_session_execution_contract::{SessionAgentCoordination, SessionApplications};
-/// fn incomplete(coordination: Arc<dyn SessionAgentCoordination>) {
+/// use awaken_session_execution_contract::{RetainedSessionAgentCoordination, SessionApplications};
+/// fn incomplete(coordination: Arc<dyn RetainedSessionAgentCoordination>) {
 ///     let _ = SessionApplications::Local { coordination };
 /// }
 /// ```
 pub enum SessionApplications {
     Local {
-        coordination: Arc<dyn SessionAgentCoordination>,
+        coordination: Arc<dyn RetainedSessionAgentCoordination>,
         background_runs: Arc<dyn SessionRunBackgroundApplication>,
+        persistence: Arc<dyn SessionPersistenceSource>,
     },
     Standalone,
     ClaimedWorker,
@@ -66,11 +69,12 @@ impl SessionApplications {
     }
 }
 
-/// The two local roles a lifetime owns. They are held only to keep the roles
+/// The three local roles a lifetime owns. They are held only to keep the roles
 /// alive and are never read: callers reach them through the binding's `Weak`s.
 struct LocalApplications {
-    _coordination: Arc<dyn SessionAgentCoordination>,
+    _coordination: Arc<dyn RetainedSessionAgentCoordination>,
     _background_runs: Arc<dyn SessionRunBackgroundApplication>,
+    _persistence: Arc<dyn SessionPersistenceSource>,
 }
 
 /// Ownership of the bound roles, retained by the execution lifecycle outside
@@ -102,8 +106,9 @@ pub enum SessionApplicationBindingError {
 
 enum BoundApplications {
     Local {
-        coordination: Weak<dyn SessionAgentCoordination>,
+        coordination: Weak<dyn RetainedSessionAgentCoordination>,
         background_runs: Weak<dyn SessionRunBackgroundApplication>,
+        persistence: Weak<dyn SessionPersistenceSource>,
     },
     Standalone,
     ClaimedWorker,
@@ -115,7 +120,7 @@ enum BoundApplications {
 /// | State | `bind` | `mode` | a role | `acquire` |
 /// |---|---|---|---|---|
 /// | unbound | binds; returns the lifetime | `Unbound` | `Unbound` | `Unbound` |
-/// | bound, Local, roles alive | `AlreadyBound`, binding unchanged | `Local` | the role | both roles |
+/// | bound, Local, roles alive | `AlreadyBound`, binding unchanged | `Local` | the role | all three roles |
 /// | bound, Local, a role dropped | `AlreadyBound` | `Local` | `RequiredApplicationUnavailable` | `RequiredApplicationUnavailable` |
 /// | bound, Standalone or ClaimedWorker | `AlreadyBound` | that mode | `NoLocalApplication` | an empty lifetime |
 ///
@@ -137,9 +142,11 @@ impl SessionApplicationBinding {
             SessionApplications::Local {
                 coordination,
                 background_runs,
+                persistence,
             } => BoundApplications::Local {
                 coordination: Arc::downgrade(coordination),
                 background_runs: Arc::downgrade(background_runs),
+                persistence: Arc::downgrade(persistence),
             },
             SessionApplications::Standalone => BoundApplications::Standalone,
             SessionApplications::ClaimedWorker => BoundApplications::ClaimedWorker,
@@ -151,9 +158,11 @@ impl SessionApplicationBinding {
             SessionApplications::Local {
                 coordination,
                 background_runs,
+                persistence,
             } => Some(Arc::new(LocalApplications {
                 _coordination: coordination.clone(),
                 _background_runs: background_runs.clone(),
+                _persistence: persistence.clone(),
             })),
             SessionApplications::Standalone | SessionApplications::ClaimedWorker => None,
         };
@@ -172,7 +181,7 @@ impl SessionApplicationBinding {
     /// The co-located application's Agent coordination role.
     pub fn agent_coordination(
         &self,
-    ) -> Result<Arc<dyn SessionAgentCoordination>, SessionApplicationBindingError> {
+    ) -> Result<Arc<dyn RetainedSessionAgentCoordination>, SessionApplicationBindingError> {
         match self.bound()? {
             BoundApplications::Local { coordination, .. } => coordination.upgrade().ok_or(
                 SessionApplicationBindingError::RequiredApplicationUnavailable(
@@ -203,20 +212,38 @@ impl SessionApplicationBinding {
         }
     }
 
-    /// Acquire both local roles or none, for a service that must keep them
+    /// The co-located composition's original participant source port.
+    pub fn persistence_source(
+        &self,
+    ) -> Result<Arc<dyn SessionPersistenceSource>, SessionApplicationBindingError> {
+        match self.bound()? {
+            BoundApplications::Local { persistence, .. } => persistence.upgrade().ok_or(
+                SessionApplicationBindingError::RequiredApplicationUnavailable(
+                    "Session persistence sources",
+                ),
+            ),
+            BoundApplications::Standalone | BoundApplications::ClaimedWorker => {
+                Err(SessionApplicationBindingError::NoLocalApplication)
+            }
+        }
+    }
+
+    /// Acquire all three local roles or none, for a service that must keep them
     /// alive while it runs. Failure never changes the bound mode.
     pub fn acquire(&self) -> Result<SessionApplicationLifetime, SessionApplicationBindingError> {
         let local = match self.bound()? {
             BoundApplications::Local {
                 coordination,
                 background_runs,
+                persistence,
             } => {
                 let unavailable = SessionApplicationBindingError::RequiredApplicationUnavailable(
-                    "local coordination and background Run submission",
+                    "local coordination, background Run submission and persistence sources",
                 );
                 Some(Arc::new(LocalApplications {
                     _coordination: coordination.upgrade().ok_or(unavailable)?,
                     _background_runs: background_runs.upgrade().ok_or(unavailable)?,
+                    _persistence: persistence.upgrade().ok_or(unavailable)?,
                 }))
             }
             BoundApplications::Standalone | BoundApplications::ClaimedWorker => None,

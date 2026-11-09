@@ -33,6 +33,9 @@ use awaken_store_conformance::session_store::*;
 use sqlx::Executor as _;
 use sqlx::postgres::PgPoolOptions;
 
+#[path = "support/execution_reference_cleanup.rs"]
+mod execution_reference_cleanup;
+
 /// A raw fixture connection with SQLite's plain defaults (file created when
 /// missing, foreign keys off, journal mode untouched), outside the store policy.
 async fn raw_sqlite(path: &std::path::Path) -> sqlx::SqlitePool {

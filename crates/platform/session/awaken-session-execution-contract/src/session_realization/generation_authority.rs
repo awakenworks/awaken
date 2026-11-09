@@ -1,15 +1,19 @@
 // @formal entrypoint session_realization.generation_authority_requires_every_immutable_axis
+// @formal entrypoint session_realization.publication_excludes_staged_retired_generation
 //! Authority of one exact MCP generation fence across lease renewal.
 //!
 //! Split from the realization control flow: this module owns only the
 //! predicate that decides whether completed physical evidence still belongs to
 //! the live fence, never a state transition.
 
-use super::McpGenerationRef;
+use super::{
+    McpGenerationRef, RunError, SessionRealizationAction, SessionRealizationControlFailure,
+};
 #[cfg(kani)]
 use awaken_session_configuration_contract::mcp::{
     McpAttachmentContentDigest, McpAttachmentId, McpGeneration,
 };
+use awaken_session_configuration_contract::mcp::{McpAttachmentState, SessionMcpAttachment};
 
 /// Whether the current exact-generation fence is the asserted fence or a
 /// monotonic lease extension of it. Session, logical generation, owner
@@ -252,5 +256,141 @@ mod tests {
                 "{rule}"
             );
         }
+    }
+}
+
+pub fn realization_mcp_generation_ref(
+    session_id: &awaken_session_types::SessionId,
+    attachment: &SessionMcpAttachment,
+) -> Result<McpGenerationRef, RunError> {
+    let claim = attachment
+        .realization
+        .as_ref()
+        .ok_or_else(|| RunError::internal("MCP generation has no durable realization claim"))?;
+    McpGenerationRef::from_claim(session_id, &attachment.generation, claim)
+        .ok_or_else(|| RunError::internal("MCP realization claim carries a zero lease epoch"))
+}
+
+/// The one publication-membership predicate used by every realization caller.
+/// Stage and retirement remain MCP aggregate transitions; publication selects
+/// only an unacknowledged Active generation.
+const fn realization_publication_selects(
+    state: McpAttachmentState,
+    publication_acknowledged: bool,
+) -> bool {
+    matches!(state, McpAttachmentState::Active) && !publication_acknowledged
+}
+
+pub fn realization_publication_generations(
+    session_id: &awaken_session_types::SessionId,
+    attachments: &[SessionMcpAttachment],
+) -> Result<Vec<McpGenerationRef>, SessionRealizationControlFailure> {
+    attachments
+        .iter()
+        .filter(|attachment| {
+            realization_publication_selects(attachment.state, attachment.publication_acknowledged)
+        })
+        .map(|attachment| {
+            realization_mcp_generation_ref(session_id, attachment)
+                .map_err(|error| SessionRealizationControlFailure::Unavailable(error.to_string()))
+        })
+        .collect()
+}
+
+pub fn realization_draining_generations(
+    session_id: &awaken_session_types::SessionId,
+    attachments: &[SessionMcpAttachment],
+) -> Result<Vec<McpGenerationRef>, SessionRealizationControlFailure> {
+    attachments
+        .iter()
+        .filter(|attachment| attachment.state == McpAttachmentState::Draining)
+        .map(|attachment| {
+            realization_mcp_generation_ref(session_id, attachment)
+                .map_err(|error| SessionRealizationControlFailure::Unavailable(error.to_string()))
+        })
+        .collect()
+}
+
+/// Select complete physical receipts against the post-commit root. Retired
+/// Stage receipts remain drain authority and cannot become publication work.
+/// The exact existing bijection rejects missing or duplicated live receipts.
+pub fn realization_publication_action(
+    session_id: &str,
+    attachments: &[SessionMcpAttachment],
+    receipts: Vec<McpGenerationRef>,
+) -> Result<SessionRealizationAction, SessionRealizationControlFailure> {
+    let expected_publish = realization_publication_generations(
+        &awaken_session_types::SessionId::from(session_id),
+        attachments,
+    )?;
+    let publish = receipts
+        .into_iter()
+        .filter(|receipt| {
+            expected_publish
+                .iter()
+                .any(|current| realization_generation_authorizes(current, receipt))
+        })
+        .collect::<Vec<_>>();
+    if !realization_generation_set_authorizes(&expected_publish, &publish) {
+        return Err(SessionRealizationControlFailure::Invalid(
+            "activated publication set has no exact staged receipt set".into(),
+        ));
+    }
+    let drain = realization_draining_generations(
+        &awaken_session_types::SessionId::from(session_id),
+        attachments,
+    )?;
+    Ok(SessionRealizationAction::Publish { publish, drain })
+}
+
+#[cfg(test)]
+mod publication_exhaustive {
+    use super::*;
+
+    const EVERY_STATE: [McpAttachmentState; 6] = [
+        McpAttachmentState::Requested,
+        McpAttachmentState::Realizing,
+        McpAttachmentState::Active,
+        McpAttachmentState::Draining,
+        McpAttachmentState::Removed,
+        McpAttachmentState::Failed,
+    ];
+
+    const fn listed_state(state: McpAttachmentState) -> usize {
+        match state {
+            McpAttachmentState::Requested => 0,
+            McpAttachmentState::Realizing => 1,
+            McpAttachmentState::Active => 2,
+            McpAttachmentState::Draining => 3,
+            McpAttachmentState::Removed => 4,
+            McpAttachmentState::Failed => 5,
+        }
+    }
+
+    #[test]
+    fn every_attachment_state_is_listed() {
+        for (index, state) in EVERY_STATE.into_iter().enumerate() {
+            assert_eq!(listed_state(state), index);
+        }
+    }
+
+    /// @exhaustive McpAttachmentState(6) x bool(2) = 12
+    /// @obligation session_realization.publication_excludes_staged_retired_generation
+    #[test]
+    fn realization_publication_selects_only_unacknowledged_active_generation() {
+        // R1 selects iff the state is Active and the publication is not yet
+        // acknowledged; every staged, retired, terminal, or already
+        // acknowledged row is excluded.
+        let mut cases = 0;
+        for state in EVERY_STATE {
+            for acknowledged in [false, true] {
+                assert_eq!(
+                    realization_publication_selects(state, acknowledged),
+                    state == McpAttachmentState::Active && !acknowledged
+                );
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 12);
     }
 }

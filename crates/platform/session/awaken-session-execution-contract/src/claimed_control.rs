@@ -85,6 +85,17 @@ impl From<SessionRealizationControlFailure> for ClaimedSessionControlError {
 /// Worker-side outbound port over the authenticated Coordinator transport.
 #[async_trait::async_trait]
 pub trait ClaimedSessionRealizationControl: SessionRealizationControl + Send + Sync {
+    /// Observe whether the existing claim can recover an outbound operation
+    /// using the Session's canonical publication without realizing the Session.
+    async fn observe_remote_reattachment(
+        &self,
+        _claim: &RunClaim,
+        _session_id: &str,
+        _work: &SessionWorkAuthorityReceipt,
+    ) -> Result<bool, ClaimedSessionControlError> {
+        Ok(false)
+    }
+
     /// Resume committed projection state. `continuation` is an assertion of
     /// this same Run's still-live local realization, never authority by itself.
     /// The authenticated adapter must renew its exact fence and reject a

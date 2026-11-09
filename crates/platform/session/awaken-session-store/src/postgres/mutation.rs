@@ -114,7 +114,7 @@ impl PostgresManagedSessionRepository {
         })
     }
 
-    async fn commit_validated_on(
+    pub(super) async fn commit_validated_on(
         connection: &mut sqlx::PgConnection,
         owner_scope: &str,
         mutation: SessionMutation,

@@ -53,6 +53,15 @@ pub trait SessionWorkerLeases: Send + Sync {
         Ok(None)
     }
     async fn release_session(&self, lease: &SessionWorkLease) -> Result<bool, RunError>;
+    /// The Session's Work row after an acquisition or renewal returned no
+    /// lease. Read only when terminal control could waive Work. Every adapter
+    /// states its observation: a defaulted `Held` would silently keep a
+    /// terminal Session's cancelled row unclaimable behind a real Work store.
+    async fn observe_session_work(
+        &self,
+        environment_id: &str,
+        session_id: &SessionId,
+    ) -> Result<awaken_session_types::SessionWorkRowState, RunError>;
     async fn release_owner(&self, worker_owner: &str) -> Result<usize, RunError>;
     /// Claim or renew for a Run-free preparation (ADR-0106): a fresh claim
     /// records the preparation's hold, which any later Run acquisition clears.

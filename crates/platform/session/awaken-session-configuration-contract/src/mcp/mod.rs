@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use awaken_agent_contract::McpTarget;
 
+#[cfg(test)]
+mod staging_tests;
+
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -1186,7 +1189,7 @@ mod tests {
         PlaintextHolder::new(PlaintextBoundary::Worker, domain)
     }
 
-    fn credential(allowed: PlaintextHolder) -> CredentialAccess {
+    pub(super) fn credential(allowed: PlaintextHolder) -> CredentialAccess {
         CredentialAccess::new(
             CredentialRef {
                 id: "credential-1".into(),

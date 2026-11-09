@@ -149,7 +149,7 @@ async fn projected_thread_snapshot<R: ThreadReads + ?Sized>(
     let snapshot = match selected_run {
         Some(run_id) => {
             reads
-                .session_thread_run_recovery_snapshot(session_id, thread_id, run_id)
+                .session_thread_run_recovery_snapshot(session_id, thread_id, run_id, None)
                 .await
         }
         None => {

@@ -76,14 +76,11 @@ impl CanonicalSessionProjection<'_> {
 /// Environment. This is deliberately a set-wide decision: an A2A primary with a
 /// Native/ACP fallback is not A2A-only and must retain one realizable Environment.
 pub fn requires_local_environment(models: &ResolvedSpec) -> bool {
-    std::iter::once(&models.model_binding)
-        .chain(models.model_candidates.iter())
-        .any(|candidate| {
-            !matches!(
-                Backend::from_ref(candidate.binding().identity().2),
-                Backend::Remote(_)
-            )
-        })
+    awaken_session_configuration_contract::requires_local_session_environment(
+        std::iter::once(&models.model_binding)
+            .chain(models.model_candidates.iter())
+            .map(|candidate| candidate.binding().identity().2),
+    )
 }
 
 /// Whether any exact execution candidate launches an opaque ACP process inside

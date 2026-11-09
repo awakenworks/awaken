@@ -51,6 +51,10 @@ impl From<&SessionEnvironmentState> for SessionEnvironmentObservation {
 /// one internally consistent Thread recovery prefix.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionExecutionObservation {
+    /// A still-active, unique primary-Thread admission from the original Root.
+    /// This coordinate is not a committed Runtime Run or an execution grant.
+    pub primary_activity_run_id: Option<RunId>,
+    pub current_requests: Vec<awaken_agent_contract::agent::awaiting::CurrentRunRequest>,
     pub configuration:
         Option<awaken_session_configuration_contract::SessionConfigurationInspection>,
     pub environment: SessionEnvironmentObservation,

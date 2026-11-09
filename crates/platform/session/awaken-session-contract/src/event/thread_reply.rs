@@ -46,6 +46,9 @@ impl SessionThreadTarget {
 /// Typed reply to a client/permission tool blocking a Session Thread.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SessionThreadToolReply {
+    /// Resume the exact manual-pause ticket without adding a message. Budget
+    /// pauses remain owned by the Session budget controller, not this reply.
+    Continue,
     /// Native free-form input. The committed ticket and native resume
     /// validator determine whether this wait accepts input; no tool id is
     /// invented for a manual pause.
@@ -97,8 +100,10 @@ impl SessionThreadToolReplyCommand {
         !self.session_id.as_str().trim().is_empty()
             && !self.expected_run_id.0.trim().is_empty()
             && !self.expected_correlation_id.trim().is_empty()
-            && (matches!(self.reply, SessionThreadToolReply::Input(_))
-                || !self.tool_use_id.trim().is_empty())
+            && (matches!(
+                self.reply,
+                SessionThreadToolReply::Continue | SessionThreadToolReply::Input(_)
+            ) || !self.tool_use_id.trim().is_empty())
     }
 
     /// Stable Session mutation identity for this exact committed await and
@@ -148,7 +153,7 @@ impl SessionThreadToolReply {
 }
 
 /// Existing dispatch ownership, derived while checking the committed Awaiting ticket.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionThreadToolReplyActivity {
     /// Session-owned continuation transfers the prior root activity, if any.
     Session { prior_epoch: Option<u64> },
@@ -186,11 +191,30 @@ impl SessionThreadToolReplyActivity {
 }
 
 /// Exact command coordinates remain on the command, not duplicated in this fence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionThreadToolReplyObservation {
+    Fresh,
+    Staged,
+    Applied,
+}
+
+/// Read observation of the original reply, never a persisted delivery state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionThreadToolReplyFence {
     pub activity: SessionThreadToolReplyActivity,
-    /// The exact reply has already been consumed in committed Runtime truth.
-    pub already_applied: bool,
+    pub observation: SessionThreadToolReplyObservation,
+}
+
+impl SessionThreadToolReplyFence {
+    #[must_use]
+    pub const fn is_applied(&self) -> bool {
+        matches!(self.observation, SessionThreadToolReplyObservation::Applied)
+    }
+
+    #[must_use]
+    pub const fn is_fresh(&self) -> bool {
+        matches!(self.observation, SessionThreadToolReplyObservation::Fresh)
+    }
 }
 
 /// Session-approved delivery handed to Runtime. Session-owned Runs carry a newly

@@ -11,6 +11,14 @@ use super::*;
 /// Every method is required. Composition supplies this role before its caller runs.
 #[async_trait]
 pub trait RealizationRuntime: Send + Sync {
+    /// After Control Begin, retain the Run-free driver and Host phase with the
+    /// same local permit. Its Session and exclusion identity must not change.
+    /// The driver restores its marker before Host and local exclusion release.
+    async fn bind_run_free_realization_driver(
+        &self,
+        permit: crate::SessionRealizationPermit,
+    ) -> Result<crate::SessionRealizationPermit, RunError>;
+
     /// Sample the execution host's elapsed clock before a Control request.
     /// A Runtime without this port cannot claim local timed execution proof.
     fn observe_realization_request(
@@ -704,7 +712,20 @@ pub trait ThreadReads: Send + Sync {
         session_id: &crate::SessionId,
         thread_id: &str,
         run_id: &RunId,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) -> Result<Option<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>, RunError>;
+
+    /// Observe the existing usage of the root and distinct coordinated/current
+    /// Threads. `current` is the exact prefix the caller has already validated;
+    /// the caller issues its original committed-input wake before this I/O.
+    /// The same owned resource keeps guarded reads on their original snapshot.
+    /// This role returns observed values only; it admits no model or Root write.
+    async fn session_model_request_usage(
+        &self,
+        session_id: &crate::SessionId,
+        current: &awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Vec<SessionUsage>, RunError>;
 
     /// Read the durable disposition of one logical child Thread through its
     /// parent Session's physical commit partition. Legacy Threads without the

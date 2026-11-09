@@ -49,6 +49,8 @@ pub enum SessionExecutionRecoveryObservation {
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionExecutionEvidenceSelection {
+    #[serde(default)]
+    pub include_tool_review: bool,
     /// Opt-in safe configuration and original model-operation inspection.
     #[serde(default)]
     pub include_inspection: bool,

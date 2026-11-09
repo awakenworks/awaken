@@ -646,6 +646,16 @@ pub(crate) mod tests {
 
     #[async_trait::async_trait]
     impl awaken_session_execution_contract::RealizationRuntime for RecordingRuntime {
+        async fn bind_run_free_realization_driver(
+            &self,
+            permit: awaken_session_execution_contract::SessionRealizationPermit,
+        ) -> Result<
+            awaken_session_execution_contract::SessionRealizationPermit,
+            awaken_runtime_contract::runs::RunError,
+        > {
+            Ok(permit)
+        }
+
         fn observe_realization_request(
             &self,
         ) -> Result<awaken_lease_contract::authority::AuthorityProofStarted, RunError> {

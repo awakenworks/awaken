@@ -270,7 +270,7 @@ mod tests {
 pub struct SessionRevision(pub u64);
 
 mod worker_lease;
-pub use worker_lease::SessionWorkLease;
+pub use worker_lease::{SessionWorkLease, SessionWorkRowState};
 
 mod publication;
 pub use publication::SessionPublicationCondition;

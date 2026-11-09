@@ -11,7 +11,7 @@ use awaken_scoped_migration::postgres::PostgresMigrationRunner;
 use awaken_scoped_migration::{Migration, MigrationBundle, MigrationError};
 use std::time::Duration;
 
-fn delivery_bundle() -> Result<MigrationBundle, MigrationError> {
+pub(super) fn delivery_bundle() -> Result<MigrationBundle, MigrationError> {
     // An independent additive bundle lets previous servers continue to
     // verify the original Session ledger and restart during a rollout.
     MigrationBundle::new(

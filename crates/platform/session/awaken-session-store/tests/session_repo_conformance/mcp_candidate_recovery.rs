@@ -5,8 +5,8 @@
 //! | Rule | Retained root | Expected candidate / Worker demand |
 //! |---|---|---|
 //! | M0 | published v1, Idle, original Worker | absent / one |
-//! | M1 | published v1 admits its activity before any replacement | absent / one |
-//! | M2 | replacement v2 committed on that already-busy root | absent / one |
+//! | M1 | fresh Idle root, replacement v2 commit | exact root / one |
+//! | M2 | v1 admits activity before v2; v2 remains pending while Running | absent / one |
 //! | M3 | final activity settled back to Idle | exact root / one |
 //! | M4 | close and reopen independent clients | same M2/M3 root and lease |
 //! | M5 | old index hides M3 | prove hidden, operational reopen restores it |
@@ -37,7 +37,11 @@ fn mcp_draft(version: &str) -> awaken_session_configuration_contract::mcp::McpAt
     }
 }
 
-async fn seed<R: SessionStore>(repo: &R, self_hosted: bool) -> PersistedSession {
+async fn seed<R: SessionStore>(
+    repo: &R,
+    self_hosted: bool,
+    busy_before_replacement: bool,
+) -> PersistedSession {
     let template = session(SESSION, "pending hot MCP");
     let awaken_session_configuration_contract::SessionBaselineState::Frozen(baseline) =
         template.baseline
@@ -145,15 +149,21 @@ async fn seed<R: SessionStore>(repo: &R, self_hosted: bool) -> PersistedSession 
     let initial = create_session(repo, SCOPE, root, Vec::new()).await;
     observe(repo, &initial, false).await;
 
-    // M1 opens the existing activity while v1 is published. G66 forbids
-    // opening a NEW activity after a desired generation becomes pending.
-    let busy = activity(repo, true).await;
-    observe(repo, &busy, false).await;
-    // M2 retains a real successor intent on that already-busy root. This is
-    // store/index recovery evidence, not a public authoring-admission grant.
-    // M3 later observes the same Idle-pending eligibility after settlement;
-    // its predicate does not depend on the settled activity's epoch/history.
-    let mut updated = busy;
+    // Commit a real successor intent after the original generation was
+    // published. An initially Requested attachment alone is not this case.
+    // M1/M2 are independent fresh roots: replacement while Idle updates the
+    // index directly; the busy cohort must admit its original activity while
+    // v1 is fully acknowledged, before v2 creates G66's preparation fence.
+    // Idle + pending v2 -> opening a new activity is intentionally unsupported.
+    let mut updated = if busy_before_replacement {
+        // Preserve Main's pre-replacement observation: the acknowledged v1
+        // activity is legal, retains one physical owner, and is not preparation.
+        let busy = activity(repo, true).await;
+        observe(repo, &busy, false).await;
+        busy
+    } else {
+        initial.clone()
+    };
     let plan = updated
         .mcp
         .request_full_replacement(vec![mcp_draft("v2")], None)
@@ -163,10 +173,33 @@ async fn seed<R: SessionStore>(repo: &R, self_hosted: bool) -> PersistedSession 
     assert_eq!(updated.mcp.attachments[0], initial.mcp.attachments[0]);
     let pending = replace_session(repo, SCOPE, updated, "mcp-replace-v2", Vec::new()).await;
     assert_eq!(pending.realization, initial.realization);
-    assert!(
-        !pending.is_run_free_preparation_candidate(),
-        "M2 pending busy root cannot prepare"
-    );
+    if busy_before_replacement {
+        assert!(
+            !pending.is_run_free_preparation_candidate(),
+            "M2 pending busy root cannot prepare"
+        );
+    } else {
+        assert_eq!(
+            pending.is_run_free_preparation_candidate(),
+            !busy_before_replacement,
+            "M1 Idle pending intent is run-free preparation, not activity readiness"
+        );
+        // Main G66 has a different owner than the candidate index: Idle pending
+        // v2 is discoverable preparation but cannot admit a new activity. The
+        // rejected working-state call must not change the retained Root/lease
+        // or acknowledge/complete that pending generation.
+        let mut waiting = SessionAggregate::try_from(pending.clone()).unwrap();
+        assert_eq!(
+            waiting.activity().open(None, false, false, 10, 0, None),
+            SessionActivityAdmissionPlan::NotReady,
+            "M1 pending MCP generation fences ordinary new activity"
+        );
+        assert_eq!(
+            waiting.snapshot(),
+            &pending,
+            "M1 refusal leaves Root unchanged"
+        );
+    }
     pending
 }
 
@@ -258,52 +291,64 @@ async fn activity<R: SessionStore>(repo: &R, busy: bool) -> PersistedSession {
 
 #[tokio::test]
 async fn sqlite_hot_mcp_candidates_survive_busy_idle_reopen_and_operational_index_repair() {
+    // Decision rows: each placement crosses independent M1 (Idle replacement)
+    // and M2/M3 (already-admitted activity, then settlement) cohorts. Both keep
+    // pending v2, one Worker, independent-client reopen and the repair oracle;
+    // neither acknowledges v2 or weakens G66 to recreate the old illegal order.
     for self_hosted in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("mcp.db");
-        let path = file.to_str().unwrap();
-        let a = SqliteManagedSessionRepository::open(path).await.unwrap();
-        let busy = seed(&a, self_hosted).await;
-        let b = SqliteManagedSessionRepository::open(path).await.unwrap();
-        observe(&b, &busy, false).await;
-        a.close().await;
-        b.close().await;
-        drop((a, b));
+        for busy_before_replacement in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("mcp.db");
+            let path = file.to_str().unwrap();
+            let a = SqliteManagedSessionRepository::open(path).await.unwrap();
+            // Open the independent observer before mutation; an operational
+            // reopen must not repair a missing M1 commit-side index update.
+            let b = SqliteManagedSessionRepository::open(path).await.unwrap();
+            let retained = seed(&a, self_hosted, busy_before_replacement).await;
+            observe(&b, &retained, !busy_before_replacement).await;
+            a.close().await;
+            b.close().await;
+            drop((a, b));
 
-        let a = SqliteManagedSessionRepository::open(path).await.unwrap();
-        let b = SqliteManagedSessionRepository::open(path).await.unwrap();
-        observe(&b, &busy, false).await;
-        let idle = activity(&a, false).await;
-        observe(&b, &idle, true).await;
-        a.close().await;
-        b.close().await;
-        drop((a, b));
+            let a = SqliteManagedSessionRepository::open(path).await.unwrap();
+            let b = SqliteManagedSessionRepository::open(path).await.unwrap();
+            observe(&b, &retained, !busy_before_replacement).await;
+            let idle = if busy_before_replacement {
+                activity(&a, false).await
+            } else {
+                retained
+            };
+            observe(&b, &idle, true).await;
+            a.close().await;
+            b.close().await;
+            drop((a, b));
 
-        // A genuine old projection says initial-preparation-only. The operational
-        // opener must reconstruct the broader index without changing the root.
-        let raw = raw_sqlite(&file).await;
-        assert_eq!(
-            sqlx::query(STALE_INDEX)
-                .execute(&raw)
-                .await
-                .unwrap()
-                .rows_affected(),
-            1
-        );
-        let absent: i64 = sqlx::query_scalar(
+            // A genuine old projection says initial-preparation-only. The operational
+            // opener must reconstruct the broader index without changing the root.
+            let raw = raw_sqlite(&file).await;
+            assert_eq!(
+                sqlx::query(STALE_INDEX)
+                    .execute(&raw)
+                    .await
+                    .unwrap()
+                    .rows_affected(),
+                1
+            );
+            let absent: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM managed_session_reconciliation_work WHERE preparation_candidate=1",
     )
     .fetch_one(&raw)
     .await
     .unwrap();
-        assert_eq!(
-            absent, 0,
-            "the stale-index control actually hides the pending work"
-        );
-        raw.close().await;
-        let restored = SqliteManagedSessionRepository::open(path).await.unwrap();
-        observe(&restored, &idle, true).await;
-        restored.close().await;
+            assert_eq!(
+                absent, 0,
+                "the stale-index control actually hides the pending work"
+            );
+            raw.close().await;
+            let restored = SqliteManagedSessionRepository::open(path).await.unwrap();
+            observe(&restored, &idle, true).await;
+            restored.close().await;
+        }
     }
 }
 
@@ -328,79 +373,94 @@ async fn second_pool(url: &str, schema: &str) -> sqlx::PgPool {
 
 #[tokio::test]
 async fn postgres_hot_mcp_candidates_survive_busy_idle_new_pools_and_operational_index_repair() {
+    // The same M1 versus M2/M3 decision table uses the original owned schema
+    // and pools. Server refusal/zero repair and operational repair remain M6.
     for self_hosted in [false, true] {
-        let Some(url) = awaken_reliability_testkit::postgres_fixture_url() else {
-            return;
-        };
-        let (pa, schema) = owned_postgres_pool(&url, "mcp_recovery").await;
-        let pb = second_pool(&url, &schema).await;
-        let a = awaken_session_store::PostgresManagedSessionRepository::with_pool(pa.clone())
+        for busy_before_replacement in [false, true] {
+            let Some(url) = awaken_reliability_testkit::postgres_fixture_url() else {
+                return;
+            };
+            let (pa, schema) = owned_postgres_pool(&url, "mcp_recovery").await;
+            let pb = second_pool(&url, &schema).await;
+            let a = awaken_session_store::PostgresManagedSessionRepository::with_pool(pa.clone())
+                .await
+                .unwrap();
+            let b = awaken_session_store::PostgresManagedSessionRepository::with_existing_pool(
+                pb.clone(),
+            )
             .await
             .unwrap();
-        let busy = seed(&a, self_hosted).await;
-        let b =
-            awaken_session_store::PostgresManagedSessionRepository::with_existing_pool(pb.clone())
-                .await
-                .unwrap();
-        observe(&b, &busy, false).await;
-        drop((a, b));
-        pa.close().await;
-        pb.close().await;
+            let retained = seed(&a, self_hosted, busy_before_replacement).await;
+            observe(&b, &retained, !busy_before_replacement).await;
+            drop((a, b));
+            pa.close().await;
+            pb.close().await;
 
-        let pa = second_pool(&url, &schema).await;
-        let pb = second_pool(&url, &schema).await;
-        let a =
-            awaken_session_store::PostgresManagedSessionRepository::with_existing_pool(pa.clone())
-                .await
-                .unwrap();
-        let b =
-            awaken_session_store::PostgresManagedSessionRepository::with_existing_pool(pb.clone())
-                .await
-                .unwrap();
-        observe(&b, &busy, false).await;
-        let idle = activity(&a, false).await;
-        observe(&b, &idle, true).await;
-        assert_eq!(
-            sqlx::query(STALE_INDEX)
-                .execute(&pa)
-                .await
-                .unwrap()
-                .rows_affected(),
-            1
-        );
-        assert!(
-            b.preparation_candidates(None)
-                .await
-                .unwrap()
-                .sessions
-                .is_empty(),
-            "the stale-index control actually hides pending work"
-        );
-        drop((a, b));
-        let refused =
-            awaken_session_store::PostgresManagedSessionRepository::with_existing_pool(pb.clone())
+            let pa = second_pool(&url, &schema).await;
+            let pb = second_pool(&url, &schema).await;
+            let a = awaken_session_store::PostgresManagedSessionRepository::with_existing_pool(
+                pa.clone(),
+            )
+            .await
+            .unwrap();
+            let b = awaken_session_store::PostgresManagedSessionRepository::with_existing_pool(
+                pb.clone(),
+            )
+            .await
+            .unwrap();
+            observe(&b, &retained, !busy_before_replacement).await;
+            let idle = if busy_before_replacement {
+                activity(&a, false).await
+            } else {
+                retained
+            };
+            observe(&b, &idle, true).await;
+            assert_eq!(
+                sqlx::query(STALE_INDEX)
+                    .execute(&pa)
+                    .await
+                    .unwrap()
+                    .rows_affected(),
+                1
+            );
+            assert!(
+                b.preparation_candidates(None)
+                    .await
+                    .unwrap()
+                    .sessions
+                    .is_empty(),
+                "the stale-index control actually hides pending work"
+            );
+            drop((a, b));
+            let refused =
+                awaken_session_store::PostgresManagedSessionRepository::with_existing_pool(
+                    pb.clone(),
+                )
                 .await;
-        assert!(
-            matches!(refused, Err(message) if message.contains("reconciliation index requires operational migration rebuild")),
-            "server mode refuses this exact stale projection instead of repairing it"
-        );
-        let still_stale: i64 = sqlx::query_scalar("SELECT preparation_candidate::bigint FROM managed_session_reconciliation_work WHERE session_id=$1").bind(SESSION).fetch_one(&pa).await.unwrap();
-        assert_eq!(
-            still_stale, 0,
-            "the refused read-only opener did not mutate it"
-        );
-        let repaired =
-            awaken_session_store::PostgresManagedSessionRepository::with_pool(pa.clone())
+            assert!(
+                matches!(refused, Err(message) if message.contains("reconciliation index requires operational migration rebuild")),
+                "server mode refuses this exact stale projection instead of repairing it"
+            );
+            let still_stale: i64 = sqlx::query_scalar("SELECT preparation_candidate::bigint FROM managed_session_reconciliation_work WHERE session_id=$1").bind(SESSION).fetch_one(&pa).await.unwrap();
+            assert_eq!(
+                still_stale, 0,
+                "the refused read-only opener did not mutate it"
+            );
+            let repaired =
+                awaken_session_store::PostgresManagedSessionRepository::with_pool(pa.clone())
+                    .await
+                    .unwrap();
+            let verified =
+                awaken_session_store::PostgresManagedSessionRepository::with_existing_pool(
+                    pb.clone(),
+                )
                 .await
                 .unwrap();
-        let verified =
-            awaken_session_store::PostgresManagedSessionRepository::with_existing_pool(pb.clone())
-                .await
-                .unwrap();
-        observe(&repaired, &idle, true).await;
-        observe(&verified, &idle, true).await;
-        drop((repaired, verified));
-        pb.close().await;
-        close_postgres_pool(pa, &schema).await;
+            observe(&repaired, &idle, true).await;
+            observe(&verified, &idle, true).await;
+            drop((repaired, verified));
+            pb.close().await;
+            close_postgres_pool(pa, &schema).await;
+        }
     }
 }

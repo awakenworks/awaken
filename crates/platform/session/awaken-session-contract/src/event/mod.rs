@@ -37,10 +37,14 @@ pub use lifecycle_delivery::{CompositeLifecycleFactDelivery, LifecycleFactDelive
 mod identity;
 pub use identity::*;
 
+mod operator_input;
+pub use operator_input::{AcceptedSessionOperatorInput, accepted_session_operator_inputs};
+
 mod thread_reply;
 pub use thread_reply::{
     SessionThreadTarget, SessionThreadToolReply, SessionThreadToolReplyActivity,
     SessionThreadToolReplyCommand, SessionThreadToolReplyDelivery, SessionThreadToolReplyFence,
+    SessionThreadToolReplyObservation,
 };
 
 #[cfg(kani)]
@@ -89,6 +93,11 @@ pub enum SessionEventInput {
     },
     ToolReply(SessionEventToolReply),
     Interrupt(SessionEventInterrupt),
+    /// Exact existing primary Run. Root admission alone supplies producer order.
+    RunOperator {
+        run_id: RunId,
+        input: awaken_agent_contract::agent::operator_input::OperatorInput,
+    },
 }
 
 /// Exact public provenance for one accepted tool-reply Event. Runtime delivery
@@ -315,6 +324,11 @@ pub enum SessionEventCommand {
         operation_id: String,
         interrupt: SessionEventInterrupt,
     },
+    RunOperator {
+        operation_id: String,
+        run_id: RunId,
+        input: awaken_agent_contract::agent::operator_input::OperatorInput,
+    },
 }
 
 /// Immutable backend-wide Runtime coordinate selected from the command's
@@ -347,7 +361,8 @@ impl SessionEventCommand {
             | Self::SystemMessage { operation_id, .. }
             | Self::DefineOutcome { operation_id, .. }
             | Self::ToolReply { operation_id, .. }
-            | Self::Interrupt { operation_id, .. } => operation_id,
+            | Self::Interrupt { operation_id, .. }
+            | Self::RunOperator { operation_id, .. } => operation_id,
         }
     }
 }
@@ -651,6 +666,43 @@ impl SessionEventBatch {
         )
     }
 
+    /// Resolve one original operator member from exact Thread application or
+    /// terminal-absence evidence. Processing means resolved, not model execution.
+    /// Pending/foreign data cannot advance the original marker or its anchor.
+    pub fn record_operator_resolution(
+        &mut self,
+        session_id: &SessionId,
+        resolution: &awaken_agent_contract::agent::operator_input::OperatorInputResolution,
+        now: u64,
+    ) -> Result<bool, SessionEventBatchError> {
+        let input = resolution.input();
+        let accepted = operator_input::accepted_session_operator_inputs(
+            session_id,
+            &input.run_id,
+            std::slice::from_ref(self),
+        )?;
+        if !accepted.iter().any(|actual| actual.input() == input) {
+            return Err(SessionEventBatchError::ProgressMismatch);
+        }
+        let Some(source_commit_cursor) = resolution.resolved_source_commit_cursor() else {
+            if self
+                .events
+                .iter()
+                .any(|entry| entry.event.operation_id() == input.operation_id && entry.processed)
+            {
+                return Err(SessionEventBatchError::ProgressMismatch);
+            }
+            return Ok(false);
+        };
+        self.mark_processed(
+            &input.operation_id,
+            SessionEventProjectionAnchor {
+                source_commit_cursor,
+            },
+            now,
+        )
+    }
+
     /// Resolve every still-pending accepted command after a terminal
     /// root won. No Runtime effect is executed: the terminal cleanup cursor is
     /// the first immutable visibility anchor when available, while `None`
@@ -662,7 +714,9 @@ impl SessionEventBatch {
     ) -> usize {
         let mut resolved = 0;
         for entry in &mut self.events {
-            if !entry.processed {
+            // A closed Root/cleanup cursor is not an exact operator target's
+            // terminal or application proof (a child may still be Running).
+            if !entry.processed && !matches!(entry.event, SessionEventCommand::RunOperator { .. }) {
                 let anchor = entry.projection_anchor.or(projection_anchor);
                 mark_processed_observation(
                     &mut entry.processed,
@@ -841,6 +895,22 @@ impl SessionEventBatch {
                         dispatch_settlement: None,
                     });
                 }
+                SessionEventInput::RunOperator { run_id, input } => {
+                    if run_id.0.trim().is_empty() || input.validate().is_err() {
+                        return Err(SessionEventBatchError::InvalidOperatorInput);
+                    }
+                    events.push(SessionEventEntry {
+                        event: SessionEventCommand::RunOperator {
+                            operation_id,
+                            run_id,
+                            input,
+                        },
+                        processed: false,
+                        processed_at_unix_ms: None,
+                        projection_anchor: None,
+                        dispatch_settlement: None,
+                    });
+                }
                 SessionEventInput::Interrupt(interrupt) => {
                     interrupt.validate()?;
                     events.push(SessionEventEntry {
@@ -888,7 +958,9 @@ impl SessionInitialEventPlan {
         if inputs.iter().any(|input| {
             matches!(
                 input,
-                SessionEventInput::ToolReply(_) | SessionEventInput::Interrupt(_)
+                SessionEventInput::ToolReply(_)
+                    | SessionEventInput::Interrupt(_)
+                    | SessionEventInput::RunOperator { .. }
             )
         }) {
             return Err(SessionEventBatchError::UnsupportedInitialEvent);
@@ -933,6 +1005,8 @@ pub enum SessionEventBatchError {
     DuplicateToolReply,
     #[error("Session Event interrupt target set is empty or inconsistent")]
     InvalidInterruptTargets,
+    #[error("Session operator input has an invalid exact Run or closed body")]
+    InvalidOperatorInput,
     #[error("Session initial Event batch contains an Event allowed only by events.send")]
     UnsupportedInitialEvent,
     #[error("Session Event progress does not match the current operation")]
@@ -973,6 +1047,7 @@ impl SessionEventBatchError {
             Self::InvalidToolReplyCoordinate => "event_tool_reply_coordinate_invalid",
             Self::DuplicateToolReply => "event_tool_reply_duplicate",
             Self::InvalidInterruptTargets => "event_interrupt_targets_invalid",
+            Self::InvalidOperatorInput => "event_operator_input_invalid",
             Self::UnsupportedInitialEvent => "event_initial_unsupported",
             Self::ProgressMismatch => "event_progress_mismatch",
             Self::InvalidIdempotencyCoordinate => "event_idempotency_coordinate_invalid",

@@ -169,12 +169,18 @@ pub trait SessionRunActivityAdmitter: Send + Sync {
         recover_only: bool,
         admitted_after_cursor: Option<u64>,
     ) -> Result<AdmittedSessionRun, awaken_runtime_contract::runs::RunError>;
-    async fn admit_conditionally(
+
+    /// The same admission kernel under a retained original storage boundary.
+    /// Only a source already selected by the actual composition is accepted;
+    /// this entry cannot fall back to ordinary repository I/O. A conditional
+    /// claim's exact publication condition is consumed by the final Root CAS.
+    async fn admit_claimed(
         &self,
         reservation: SessionRunReservation,
         recover_only: bool,
         admitted_after_cursor: Option<u64>,
         condition: Option<awaken_session_types::SessionPublicationCondition>,
+        persistence: awaken_session_application_contract::PreparedSessionPersistence,
     ) -> Result<AdmittedSessionRun, awaken_runtime_contract::runs::RunError>;
 }
 

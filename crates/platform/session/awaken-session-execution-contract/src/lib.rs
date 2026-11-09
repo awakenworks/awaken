@@ -141,18 +141,19 @@ pub use claimed_control::{
 };
 pub use claimed_coordination::ClaimedSessionCoordinationControl;
 pub use coordination::{
-    ConditionalSessionModelAdmission, CoordinatedAdmissionRef, CoordinatedRunCommand,
-    CoordinatedRunIntent, CoordinatedThreadKind, CoordinatedThreadLink, CoordinatedThreadTarget,
-    PreparedSessionRunActivity, SessionAgentBoundaryAction, SessionAgentBoundaryCommand,
+    CoordinatedAdmissionRef, CoordinatedRunCommand, CoordinatedRunIntent, CoordinatedThreadKind,
+    CoordinatedThreadLink, CoordinatedThreadTarget, PreparedSessionRunActivity,
+    RetainedSessionAgentCoordination, SessionAgentBoundaryAction, SessionAgentBoundaryCommand,
     SessionAgentBoundaryRole, SessionAgentBoundaryVisibility, SessionAgentCommittedReport,
     SessionAgentCoordination, SessionAgentMessageCommand, SessionAgentMessageReceipt,
     SessionAgentReportContinuation, SessionAgentRosterEntry, SessionAgentTarget,
-    SessionRunActivityAdmission, SessionRunActivityAdmissionMode, admit_event_batch_topology,
-    agent_report_run_id, coordinated_activation_input, coordinated_run_id,
-    coordinated_thread_closed, coordinated_thread_id, coordinated_thread_is_interruptible,
-    interrupt_child_targets, session_agent_boundary_action, session_agent_report_messages,
-    session_agent_report_text, session_agent_run_boundary, session_run_activity_operation_id,
-    validate_interrupt_children, validate_tool_reply_coordinates,
+    SessionModelAdmissionCompletion, SessionRunActivityAdmission, SessionRunActivityAdmissionMode,
+    admit_event_batch_topology, agent_report_run_id, coordinated_activation_input,
+    coordinated_run_id, coordinated_thread_closed, coordinated_thread_id,
+    coordinated_thread_is_interruptible, interrupt_child_targets, session_agent_boundary_action,
+    session_agent_report_messages, session_agent_report_text, session_agent_run_boundary,
+    session_run_activity_operation_id, validate_interrupt_children,
+    validate_tool_reply_coordinates,
 };
 pub use durable_run_operations::{
     ApplicationError, ApplicationErrorKind, DurableDispatchStatus, DurableRunOperations,
@@ -214,12 +215,12 @@ pub use session_realization::{
     SessionTerminalPreparationControl, SessionTerminalRepositoryPublicationControl,
     SessionTerminalSourceDispatch, TERMINAL_CLEANUP_SWEEP_CURSOR_VERSION,
     UNPUBLISHED_AGENT_INSTRUCTIONS, UNPUBLISHED_AGENT_MAX_STEPS, WorkerSessionRealizationControl,
-    effect_failure_disposition, environment_effect_error, frozen_agent_publication_decision,
-    frozen_sandbox_layout_publication_decision, frozen_session_requires_opaque_process,
-    is_environment_effect_code, is_not_ready_code, is_permanent_conflict_code,
-    legacy_agent_publication_decision, model_candidates_require_opaque_process,
-    project_effective_agent_publication, provisioning_disposition,
-    realization_generation_authorizes, requires_local_environment,
+    claimed_session_coordinate_matches, effect_failure_disposition, environment_effect_error,
+    frozen_agent_publication_decision, frozen_sandbox_layout_publication_decision,
+    frozen_session_requires_opaque_process, is_environment_effect_code, is_not_ready_code,
+    is_permanent_conflict_code, legacy_agent_publication_decision,
+    model_candidates_require_opaque_process, project_effective_agent_publication,
+    provisioning_disposition, realization_generation_authorizes, requires_local_environment,
     resolve_canonical_session_projection, session_realization_exclusion_admits,
     synchronize_or_supersede, terminal_cleanup_worker_requirements,
     terminal_realization_failure_code, unpublished_agent_publication,
@@ -231,7 +232,11 @@ pub use source_retention::{
 
 pub use session::continuation::execute_environment_provider_continuation;
 
-pub use session_realization::realization_generation_set_authorizes;
+pub use session_realization::{
+    realization_draining_generations, realization_generation_set_authorizes,
+    realization_mcp_generation_ref, realization_publication_action,
+    realization_publication_generations,
+};
 
 #[cfg(test)]
 mod mcp_attachment {

@@ -262,16 +262,42 @@ mod tests {
         > {
             Err(crate::RunError::bad_request("thread-reads latest"))
         }
+        // R0 None preserves the original fixture behavior. R1 Some refuses
+        // before any recorded-prefix read; this fake owns no transaction resource.
         async fn session_thread_run_recovery_snapshot(
             &self,
             _session_id: &crate::SessionId,
             _thread_id: &str,
             _run_id: &awaken_agent_contract::agent::run::Id,
+            resource: Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
         ) -> Result<
             Option<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
             crate::RunError,
         > {
+            if resource.is_some() {
+                return Err(::awaken_runtime_contract::runs::RunError::unavailable(
+                    "this fixture does not support retained recovery resources",
+                ));
+            }
             Err(crate::RunError::bad_request("thread-reads exact"))
+        }
+
+        async fn session_model_request_usage(
+            &self,
+            session_id: &::awaken_session_types::SessionId,
+            current: &::awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot,
+            resource: Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
+        ) -> Result<
+            Vec<::awaken_session_contract::SessionUsage>,
+            ::awaken_runtime_contract::runs::RunError,
+        > {
+            crate::ThreadReads::session_model_request_usage(
+                &crate::NeutralRuntime,
+                session_id,
+                current,
+                resource,
+            )
+            .await
         }
         async fn session_thread_disposition(
             &self,
@@ -348,6 +374,9 @@ mod tests {
         // | P2   | exact-Run Thread prefix    | thread_reads       |
         // | P3   | terminal Outcome           | thread_reads       |
         // | P4   | coordinated Thread links   | coordination_reads |
+        // P5 a retained resource this fixture cannot consume is Unavailable,
+        // before its ordinary exact-prefix BadRequest script can run. This
+        // checks fixture refusal, not a production SQL participation claim.
         let neutral = Arc::new(crate::NeutralRuntime);
         let selected = SessionExecutionRoles::from(SessionExecutionRoleSelection {
             thread_reads: Arc::new(NamedThreadReads),
@@ -356,6 +385,21 @@ mod tests {
         let session = crate::SessionId::from("session");
         let run = awaken_agent_contract::agent::run::Id("run".into());
         for executor in [&selected, &selected.clone()] {
+            assert_eq!(
+                executor
+                    .thread_reads()
+                    .session_thread_run_recovery_snapshot(
+                        &session,
+                        "session",
+                        &run,
+                        Some(Arc::new(())),
+                    )
+                    .await
+                    .unwrap_err()
+                    .kind,
+                awaken_runtime_contract::runs::RunErrorKind::Unavailable,
+                "P5 no ordinary-read fallback for an unsupported resource"
+            );
             let shared = executor.projection_handle();
             let shared_again = executor.projection_handle();
             assert!(

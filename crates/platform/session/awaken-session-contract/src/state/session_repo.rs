@@ -62,10 +62,12 @@ pub use placement::{
     SessionPlacementClass, SessionPublicStatus, continuation_wakes_session_work,
     idle_source_lease_outlives_session_work, session_budget_pause_absorbs_interrupt,
     session_budget_pause_may_absorb_interrupt, session_is_budget_paused,
+    session_needs_run_free_environment_preparation, terminal_cleanup_needs_realization_lease,
 };
 pub use recovery::{
     SessionRepositoryRecoveryAction, SessionScan, SessionScanCursor, SessionScanQuery,
 };
+pub(super) use repository_publication::needs_run_free_initial_preparation;
 pub use repository_publication::{
     SessionArchiveWithRepositoryPublicationError, SessionWorkerObligation,
     finished_preparation_releases_work,

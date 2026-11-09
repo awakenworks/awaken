@@ -122,6 +122,23 @@ impl SessionRealizationPermit {
         &self.session_id
     }
 
+    /// Retain a companion until this permit drops, before its original owner.
+    /// Session, registered identity and exclusion stay unchanged; this only
+    /// extends the lifetime of resources required by the same phase drive.
+    #[must_use]
+    pub fn retain_owner<T: Send + Sync + 'static>(self, companion: T) -> Self {
+        let Self {
+            session_id,
+            _exclusion_owner,
+            _registered_identity,
+        } = self;
+        Self {
+            session_id,
+            _exclusion_owner: Box::new((companion, _exclusion_owner)),
+            _registered_identity,
+        }
+    }
+
     /// Check a borrowed held exclusion against the adapter's current
     /// registration, without exposing its owner or acquiring another lock.
     #[must_use]
@@ -148,6 +165,68 @@ impl std::fmt::Debug for SessionRealizationPermit {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn retained_companions_preserve_identity_and_drop_before_the_original_owner() {
+        // C1 the minted permit holds its original mutex and registered Arc;
+        // C2 two companions are retained in order. R1 C1+C2 preserves Session
+        // and exact identity; R2 both companions observe the original mutex
+        // still held; R3 newest companion drops first, then the older one,
+        // and only afterwards is the original mutex released. No new permit
+        // is minted by retention, and dropping this value is the cancellation
+        // cleanup primitive, not evidence for detached MCP task completion.
+        struct Companion {
+            name: &'static str,
+            phase: Arc<tokio::sync::Mutex<()>>,
+            events: Arc<Mutex<Vec<(&'static str, bool)>>>,
+        }
+        impl Drop for Companion {
+            fn drop(&mut self) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push((self.name, self.phase.try_lock().is_err()));
+            }
+        }
+        let phase = Arc::new(tokio::sync::Mutex::new(()));
+        let (permit, ()) = SessionRealizationPermit::acquire(
+            &crate::SessionId::from("session"),
+            || {
+                let phase = phase.clone();
+                async move {
+                    let owner = phase.clone().lock_owned().await;
+                    (phase, owner)
+                }
+            },
+            |_| Some(()),
+        )
+        .await;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let companion = |name| Companion {
+            name,
+            phase: phase.clone(),
+            events: events.clone(),
+        };
+        let permit = permit
+            .retain_owner(companion("first"))
+            .retain_owner(companion("second"));
+        assert_eq!(permit.session_id(), "session", "R1");
+        assert!(
+            permit.registered_identity_matches::<Arc<tokio::sync::Mutex<()>>>(|held| Arc::ptr_eq(
+                held, &phase
+            )),
+            "R1"
+        );
+        assert!(phase.try_lock().is_err(), "R2 original exclusion retained");
+        assert!(events.lock().unwrap().is_empty(), "R2 companions retained");
+        drop(permit);
+        assert_eq!(
+            *events.lock().unwrap(),
+            [("second", true), ("first", true)],
+            "R2/R3"
+        );
+        assert!(phase.try_lock().is_ok(), "R3 original owner released last");
+    }
 
     #[test]
     fn exclusion_decision_rejects_unlocked_and_replaced_identities() {

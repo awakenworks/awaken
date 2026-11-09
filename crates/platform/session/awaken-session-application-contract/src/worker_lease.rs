@@ -9,6 +9,182 @@ use awaken_lease_contract::fence::{Epoch, Tenure, ZeroEpoch};
 use awaken_runtime_contract::runs::RunError;
 use awaken_session_types::SessionId;
 
+/// Owned facts from the original Root read and lease acquisition. These carry
+/// no permission beyond `ownership`; the environment/terminal facts let the
+/// Session owner alone decide its existing ClaimedRun revival after an Unowned
+/// result. Read participation itself can never wake stopped Work.
+pub struct SessionWorkRenewal {
+    pub environment: Option<(String, bool)>,
+    pub ownership: SessionWorkOwnership,
+}
+#[must_use]
+pub fn session_work_environment_of(
+    session: &awaken_session_contract::PersistedSession,
+) -> Option<(String, bool)> {
+    session
+        .baseline
+        .work_environment_id()
+        .map(|environment| (environment.to_owned(), session.is_terminal()))
+}
+
+/// Original frozen self-hosted environment query, shared by acquisition and
+/// release. Ordinary/missing Sessions preserve their historical NotRequired
+/// posture; a privileged prefix reader separately requires an actual Root.
+pub async fn session_work_environment(
+    repository: &dyn awaken_session_contract::SessionRepository,
+    session_id: &SessionId,
+) -> Result<Option<(String, bool)>, RunError> {
+    let session = match repository.get(session_id).await {
+        Ok(session) => session,
+        Err(awaken_session_contract::SessionRepositoryError::NotFound) => return Ok(None),
+        Err(error) => return Err(RunError::unavailable(error.to_string())),
+    };
+    Ok(session_work_environment_of(&session))
+}
+async fn acquire_work_ownership(
+    leases: &dyn crate::SessionWorkerLeases,
+    session_id: &SessionId,
+    worker_owner: &str,
+    session: Option<&awaken_session_contract::PersistedSession>,
+    environment: Option<&(String, bool)>,
+    acquisition: SessionWorkAcquisition,
+) -> Result<SessionWorkOwnership, RunError> {
+    match environment {
+        None => Ok(SessionWorkOwnership::NotRequired),
+        Some((environment_id, terminal)) => {
+            // Terminality is read from the Session store, never from the
+            // request. Terminal control resolves to its ordinary cause for a
+            // live Session, so only a terminal root can reach the waiver below.
+            let acquisition = acquisition.for_session(*terminal);
+            let lease = if acquisition == SessionWorkAcquisition::ClaimedPreparation {
+                leases
+                    .acquire_preparation_session(environment_id, session_id, worker_owner)
+                    .await?
+            } else if acquisition.may_take_dispatched_work() {
+                leases
+                    .acquire_session(environment_id, session_id, worker_owner)
+                    .await?
+            } else {
+                leases
+                    .renew_session(environment_id, session_id, worker_owner)
+                    .await?
+            };
+            if let Some(lease) = lease {
+                return Ok(SessionWorkOwnership::Leased(
+                    crate::SessionWorkGrant::from_transfer(lease),
+                ));
+            }
+            // The lease renewal alone is no Environment effect: an idle
+            // source keeps its exact generation alive for its own
+            // checkpoint while its stopped Work stays stopped.
+            if acquisition.renews_lease_only()
+                && session
+                    .is_some_and(awaken_session_contract::idle_source_lease_outlives_session_work)
+            {
+                return Ok(SessionWorkOwnership::NotRequired);
+            }
+            // Terminal cleanup keeps its realization lease after the Session's
+            // Work retired; only a retired row waives the Work.
+            let cleanup_pending = session
+                .is_some_and(awaken_session_contract::terminal_cleanup_needs_realization_lease);
+            if crate::terminal_cleanup_lease_needs_work_row(acquisition, cleanup_pending, false) {
+                let work = leases
+                    .observe_session_work(environment_id, session_id)
+                    .await?;
+                if crate::terminal_cleanup_lease_outlives_session_work(
+                    acquisition,
+                    cleanup_pending,
+                    false,
+                    work,
+                ) {
+                    return Ok(SessionWorkOwnership::NotRequired);
+                }
+            }
+            // A terminal Session's cancelled row is control only: the Worker
+            // settles it through a commit-boundary cancellation Worker without
+            // realizing the Session. Its retired Work can never be revived, so
+            // requiring Work would strand the row and, with it, the Session's
+            // terminal cleanup. The row is read only when the waiver could
+            // apply; a stopping or capacity-blocked row keeps the refusal.
+            if crate::terminal_control_needs_work_row(acquisition, *terminal, false) {
+                let work = leases
+                    .observe_session_work(environment_id, session_id)
+                    .await?;
+                if crate::terminal_control_waives_session_work(acquisition, *terminal, false, work)
+                {
+                    return Ok(SessionWorkOwnership::NotRequired);
+                }
+            }
+            Ok(SessionWorkOwnership::Unowned)
+        }
+    }
+}
+
+/// The one no-wake acquisition core. SessionWorkAssignments retains the sole
+/// ClaimedRun revival/one-reacquire branch; selected-source reads use only this
+/// renewal path and compare the original exact receipt afterwards.
+pub async fn acquire_session_work_without_wake(
+    repository: &dyn awaken_session_contract::SessionRepository,
+    leases: &dyn crate::SessionWorkerLeases,
+    session_id: &SessionId,
+    worker_owner: &str,
+    acquisition: SessionWorkAcquisition,
+) -> Result<SessionWorkRenewal, RunError> {
+    let session = match repository.get(session_id).await {
+        Ok(session) => Some(session),
+        Err(awaken_session_contract::SessionRepositoryError::NotFound) => None,
+        Err(error) => return Err(RunError::unavailable(error.to_string())),
+    };
+    let environment = session.as_ref().and_then(session_work_environment_of);
+    let ownership = acquire_work_ownership(
+        leases,
+        session_id,
+        worker_owner,
+        session.as_ref(),
+        environment.as_ref(),
+        acquisition,
+    )
+    .await?;
+    Ok(SessionWorkRenewal {
+        environment,
+        ownership,
+    })
+}
+
+/// Re-observe a claimed row's Work receipt through the selected sources. Only
+/// the two receipt re-observation causes are accepted: realization renewal and
+/// a cancelled row's terminal-control renewal. Neither takes or revives Work.
+pub async fn renew_claimed_session_work(
+    sources: &crate::ClaimedSessionPersistence,
+    session_id: &SessionId,
+    worker_owner: &str,
+    acquisition: SessionWorkAcquisition,
+) -> Result<SessionWorkOwnership, RunError> {
+    if !matches!(
+        acquisition,
+        SessionWorkAcquisition::RealizationRenewal | SessionWorkAcquisition::TerminalControlRenewal
+    ) {
+        return Err(RunError::classified(
+            "claimed_work_acquisition_misconfigured",
+            "claimed read participation only renews existing Session Work",
+        ));
+    }
+    let repository = sources.repository()?;
+    let leases = sources.leases()?;
+    Ok(acquire_session_work_without_wake(
+        repository.as_ref(),
+        leases.as_ref(),
+        session_id,
+        worker_owner,
+        acquisition,
+    )
+    .await?
+    .ownership)
+}
+
+mod local_claimed;
+pub use local_claimed::acquire_claimed_session_work_receipt;
+
 /// Session admission over the Environment queue's one existing lease authority.
 /// Queue adapters cannot implement this decision in place of the Session owner.
 #[async_trait::async_trait]
@@ -19,6 +195,16 @@ pub trait SessionWorkerLeaseAuthority: Send + Sync {
     /// Acquire or renew on the Work store's own clock; the caller supplies no time.
     async fn acquire_session_work(
         &self,
+        session_id: &SessionId,
+        worker_owner: &str,
+        acquisition: SessionWorkAcquisition,
+    ) -> Result<SessionWorkOwnership, RunError>;
+
+    /// Renew through the selected original per-call persistence ports. The
+    /// Session owner keeps topology/revival policy; no time crosses this port.
+    async fn acquire_claimed_session_work(
+        &self,
+        sources: &crate::ClaimedSessionPersistence,
         session_id: &SessionId,
         worker_owner: &str,
         acquisition: SessionWorkAcquisition,

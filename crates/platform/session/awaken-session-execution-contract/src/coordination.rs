@@ -314,11 +314,20 @@ pub async fn admit_event_batch_topology(
     session_id: &SessionId,
     inputs: &[awaken_session_contract::SessionEventInput],
 ) -> Result<(), crate::RunError> {
+    // Operator support is checked by the original application admission owner
+    // against its selected immutable Dispatch source before Root CAS. This
+    // helper retains Thread-addressed reply/Interrupt topology only; syntax
+    // does not itself supply an executor capability or materialization right.
     for input in inputs {
         if let awaken_session_contract::SessionEventInput::ToolReply(reply) = input {
             let thread = reply.target.thread_id(session_id);
             let snapshot = threads
-                .session_thread_run_recovery_snapshot(session_id, &thread.0, &reply.expected_run_id)
+                .session_thread_run_recovery_snapshot(
+                    session_id,
+                    &thread.0,
+                    &reply.expected_run_id,
+                    None,
+                )
                 .await?;
             validate_tool_reply_coordinates(reply, snapshot.as_ref())?;
         }
@@ -1117,7 +1126,7 @@ mod tests {
             activity: SessionThreadToolReplyActivity::Session {
                 prior_epoch: Some(7),
             },
-            already_applied: false,
+            observation: awaken_session_contract::SessionThreadToolReplyObservation::Fresh,
         };
         let replay = first.clone();
         assert_eq!(
@@ -1297,16 +1306,63 @@ pub struct CoordinatedThreadLink {
     pub latest_run_id: Option<RunId>,
 }
 
-/// Admit a model request under an exact Session publication condition.
+/// The registered server's same coordination allocation, with its required
+/// retained-source model entry. Ordinary and outbound consumers retain the
+/// original coordination role; no second application service is composed.
 #[async_trait::async_trait]
-pub trait ConditionalSessionModelAdmission: Send + Sync {
-    async fn admit_session_model_request_conditionally(
+pub trait RetainedSessionAgentCoordination: SessionAgentCoordination {
+    async fn admit_claimed_session_model_request(
         &self,
-        session_id: &crate::SessionId,
+        session_id: &SessionId,
         thread_id: &ThreadId,
         run_id: &RunId,
-        condition: &awaken_session_types::SessionPublicationCondition,
-    ) -> Result<bool, crate::RunError>;
+        persistence: awaken_session_application_contract::ClaimedSessionPersistence,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+        // A conditional (object) claim retains no resource; its exact Dispatch
+        // publication condition is consumed by the final budget Root CAS.
+        condition: Option<&awaken_session_types::SessionPublicationCondition>,
+    ) -> Result<SessionModelAdmissionCompletion, crate::RunError>;
+    /// The same prepared-activity owner on an already selected complete source.
+    /// Original reservation protection remains with the caller; a
+    /// `preparation.publication_condition` is consumed at the Root CAS.
+    async fn admit_claimed_prepared_session_run_activity(
+        &self,
+        session: &crate::SessionId,
+        run: &RunId,
+        mode: SessionRunActivityAdmissionMode,
+        preparation: PreparedSessionRunActivity,
+        persistence: awaken_session_application_contract::PreparedSessionPersistence,
+    ) -> Result<SessionRunActivityAdmission, crate::RunError>;
+}
+
+/// One non-clone post-completion hint from the original admission owner. It
+/// holds no scoped repository/resource or execution authority. Dropping it is
+/// deliberately silent; the caller finishes only after known actual commit.
+/// The same completion cannot be consumed twice (E0382):
+/// ```compile_fail,E0382
+/// use awaken_session_execution_contract::SessionModelAdmissionCompletion;
+/// let completion = SessionModelAdmissionCompletion::new(true, None);
+/// completion.finish();
+/// completion.finish();
+/// ```
+#[must_use = "finish only after known actual outer completion"]
+pub struct SessionModelAdmissionCompletion {
+    admitted: bool,
+    committed_hint: Option<Box<dyn FnOnce() + Send>>,
+}
+impl SessionModelAdmissionCompletion {
+    pub fn new(admitted: bool, committed_hint: Option<Box<dyn FnOnce() + Send>>) -> Self {
+        Self {
+            admitted,
+            committed_hint,
+        }
+    }
+    pub fn finish(self) -> bool {
+        if let Some(hint) = self.committed_hint {
+            hint();
+        }
+        self.admitted
+    }
 }
 
 /// Application port used by the fixed builtin tools. The implementation is the

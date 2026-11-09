@@ -8,6 +8,7 @@ use super::{
     SessionEventProjectionAnchor, SessionExecutionState, SessionExecutionTransitionError,
     SessionRuntimeInterval,
 };
+use crate::state::SessionEventHistory;
 use awaken_lease_contract::fence::Epoch;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,12 +79,21 @@ impl SessionActivityOperations<'_> {
         // Credential replacement uses the existing desired-generation state
         // as its preparation fence. Root CAS orders a concurrent new activity
         // against Requested -> Realizing -> Active/publication acknowledgement;
-        // neither side can admit from the other's older snapshot. Initial
-        // external preparation retains its ordinary reserved-Run admission.
-        if (state.execution.admits_activity() || state.has_active_activities())
-            && state.mcp.needs_realization()
-        {
-            return SessionActivityAdmissionPlan::NotReady;
+        // neither side can admit from the other's older snapshot. The sole
+        // create wake can hand off to its first external Run, which drives
+        // initial realization under the ordinary Dispatch claim.
+        if state.mcp.needs_realization() {
+            let initial_external_run = allow_external
+                && state.execution.requires_initial_realization_recovery()
+                && source.is_some_and(|(_, thread, run)| {
+                    SessionEventHistory::from(&*state)
+                        .has_only_initial_wake_for_user_run(thread, run)
+                });
+            if state.execution.admits_activity()
+                || (state.has_active_activities() && !initial_external_run)
+            {
+                return SessionActivityAdmissionPlan::NotReady;
+            }
         }
         let plan = session_activity_open_plan(
             state.execution,

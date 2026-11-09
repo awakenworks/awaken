@@ -692,9 +692,9 @@ mod postgres;
 mod sqlite;
 
 pub use postgres::{
-    PostgresManagedSessionRepository, PostgresObservedSessionMutation,
-    lock_session_for_run_archive, postgres_session_fence_on, postgres_session_root_on,
-    session_activity_revision, session_revision_at,
+    PostgresManagedSessionRepository, PostgresObservedSessionMutation, REPLAY_COMPATIBLE_VERSIONS,
+    REPLAY_MIGRATION_TARGET, lock_session_for_run_archive, postgres_session_fence_on,
+    postgres_session_root_on, replay_bundle, session_activity_revision, session_revision_at,
 };
 pub use sqlite::SqliteManagedSessionRepository;
 

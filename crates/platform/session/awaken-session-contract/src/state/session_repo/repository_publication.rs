@@ -43,6 +43,15 @@ fn publication_input_is_exactly_active(
         == 1
 }
 
+/// Shared admission cause for the registered Worker's run-free preparation.
+pub(in crate::state) fn needs_run_free_initial_preparation(session: &PersistedSession) -> bool {
+    session.realization_progress.run_free_initial_preparation()
+        && session.needs_initial_realization_recovery()
+        && session
+            .placement_class()
+            .is_some_and(SessionPlacementClass::supports_run_free_initial_preparation)
+}
+
 /// Whether a Run-free preparation that finished on its Worker under
 /// `prepared` releases the Session Work it took, exactly as a settled root
 /// Run releases its own. Only that grant's still-current generation may
@@ -130,21 +139,15 @@ impl PersistedSession {
     /// Exact placement and root-CAS admission remain with SessionApplication.
     #[must_use]
     pub fn is_run_free_preparation_candidate(&self) -> bool {
-        let Some(baseline) = self.frozen_baseline() else {
+        let Some(placement) = self.placement_class() else {
             return false;
         };
-        let placement = SessionPlacementClass::new(
-            baseline.runtime_placement,
-            baseline.environment.self_hosted,
-        );
-        let initial = self.realization_progress.run_free_initial_preparation
-            && self.needs_initial_realization_recovery()
-            && placement.supports_run_free_initial_preparation();
+        let initial = needs_run_free_initial_preparation(self);
         let mcp_update = self.execution == crate::state::SessionExecutionState::Idle
             && self.environment.admits_realization_effects()
             && !self.has_active_activities()
             && self.mcp.needs_realization()
-            && (!baseline.environment.self_hosted || self.realization.is_some());
+            && (!placement.requires_work_projection() || self.realization.is_some());
         // A self-hosted Environment fences these Worker effects with Session
         // Work, which the root's own continuation decision wakes
         // (`continuation_wakes_session_work`); a stopped item is skipped by the
@@ -159,7 +162,10 @@ impl PersistedSession {
             );
         !self.is_terminal()
             && placement.requires_external_environment_owner()
-            && (initial || mcp_update || continuation)
+            && (initial
+                || mcp_update
+                || continuation
+                || crate::state::session_needs_run_free_environment_preparation(self))
     }
 
     #[must_use]

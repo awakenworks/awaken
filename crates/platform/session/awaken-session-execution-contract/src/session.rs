@@ -153,6 +153,16 @@ pub trait SessionThreadLiveSubscription: Send {
     /// lag is implementation-defined and never affects committed truth.
     /// A dispatched observation retains its verified epoch through delivery.
     async fn recv(&mut self) -> Result<Option<ThreadLiveObservation>, RunError>;
+
+    /// Take the current step's preview observations published before this
+    /// subscription opened, in publication order. They and the subsequent
+    /// [`Self::recv`] stream form one gapless, non-overlapping sequence; a
+    /// reconnecting observer replays them before the live tail. Empty when the
+    /// adapter retains no backlog, after it was taken once, or when the step's
+    /// preview exceeded the adapter's bound (committed truth finishes it).
+    fn take_preview_backlog(&mut self) -> Vec<ThreadLiveObservation> {
+        Vec::new()
+    }
 }
 
 /// Platform-only delivery context; the SDK observation remains stable.

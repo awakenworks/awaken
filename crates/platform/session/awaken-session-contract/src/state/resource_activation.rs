@@ -330,6 +330,12 @@ impl SessionResourceState {
         self.pending.as_ref().unwrap_or(&self.active)
     }
 
+    /// Strong authored-selection identity. Activation attempts/leases are
+    /// intentionally excluded; same-generation amendments must change this tag.
+    pub fn mutation_fingerprint(&self) -> Result<String, serde_json::Error> {
+        awaken_agent_contract::content_fingerprint(&(self.revision, self.desired()))
+    }
+
     /// Every Resource identity that must remain physically retained. During a
     /// replacement both the installed and desired manifests are live facts;
     /// dropping either side before the phase commits opens a reclamation race.
@@ -1279,6 +1285,7 @@ mod tests {
         let revision = mutable
             .prepare(&crate::state::SessionId::from("session-1"), manifest("a"))
             .unwrap();
+        let original_fingerprint = mutable.mutation_fingerprint().unwrap();
         assert_eq!(
             mutable
                 .revise_unattempted_pending(
@@ -1290,10 +1297,22 @@ mod tests {
             "P1"
         );
         assert_eq!(mutable.desired(), &manifest("b"), "P1/E1");
+        // P1-CAS: activation generation stays stable, but authored selection
+        // is different. A client holding the old tag must not overwrite it.
+        assert_ne!(
+            mutable.mutation_fingerprint().unwrap(),
+            original_fingerprint
+        );
         assert_eq!(mutable.activations.len(), 1, "P1 replaces, never appends");
         assert_eq!(mutable.activations[0].attempts, 0, "P1");
 
+        let selected_fingerprint = mutable.mutation_fingerprint().unwrap();
         mutable.start_attempt().unwrap();
+        assert_eq!(
+            mutable.mutation_fingerprint().unwrap(),
+            selected_fingerprint,
+            "attempt progress is not an authored edit"
+        );
         let before = mutable.clone();
         assert_eq!(
             mutable.revise_unattempted_pending(

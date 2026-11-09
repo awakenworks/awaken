@@ -445,6 +445,70 @@ impl SessionEnvironmentMaterialization {
 }
 
 #[cfg(test)]
+mod receipt_tests {
+    use super::*;
+
+    #[test]
+    fn rebuild_receipt_requires_the_original_admitted_effect() {
+        // Cause graph: pending takes precedence over origin; an absent or
+        // foreign admitted effect refuses the receipt; the exact pending or
+        // completed-origin identity permits it. Validation never mutates facts.
+        // R1 none -> reject; R2 foreign pending -> reject; R3 exact pending ->
+        // accept; R4 exact origin replay -> accept; R5 foreign pending cannot
+        // borrow an exact older origin -> reject. This retains both None and
+        // Some branches of the negative admission check under production lint.
+        let intent = |generation: &str| {
+            SessionEnvironmentEffectIntent::new(
+                "session",
+                SessionEnvironmentEffectKind::Rebuild {
+                    source_generation_id: Some(generation.into()),
+                },
+                Some(crate::state::SessionRealizationLease {
+                    owner: "worker".into(),
+                    runtime_incarnation: "worker:1:boot".into(),
+                    epoch: 1,
+                    expires_at_unix_ms: 500,
+                }),
+            )
+            .for_environment("environment")
+            .from_binding("source")
+        };
+        let exact = intent("one");
+        let other = intent("two");
+        assert_ne!(exact.effect_id(), other.effect_id());
+        for (rule, origin, pending, accepted) in [
+            ("R1", None, None, false),
+            ("R2", None, Some(other.clone()), false),
+            ("R3", None, Some(exact.clone()), true),
+            ("R4", Some(exact.clone()), None, true),
+            ("R5", Some(exact.clone()), Some(other.clone()), false),
+        ] {
+            let facts = SessionEnvironmentMaterialization {
+                origin: origin.map(Box::new),
+                pending: pending.map(Box::new),
+                // Rebuild receipt rules do not admit a Restore; retain the
+                // canonical fresh restore marker instead of inventing one.
+                ..SessionEnvironmentMaterialization::fresh()
+            };
+            let before = facts.clone();
+            let result = facts.validate_receipt(&exact);
+            if accepted {
+                assert_eq!(result, Ok(()), "{rule}");
+            } else {
+                assert_eq!(
+                    result,
+                    Err(SessionEnvironmentReceiptError::Rejected(
+                        SessionEnvironmentRejection::InvalidTransition,
+                    )),
+                    "{rule}"
+                );
+            }
+            assert_eq!(facts, before, "{rule}: read-only validation");
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -357,6 +357,142 @@ fn pending_mcp_generation_fences_new_activity_until_exact_publication_acknowledg
 }
 
 #[test]
+fn pending_initial_mcp_allows_only_the_first_user_run_to_follow_the_create_wake() {
+    use awaken_agent_contract::agent::content::ContentBlock;
+    use awaken_agent_contract::{RunId, ThreadId};
+    use awaken_session_configuration_contract::mcp::{McpAttachmentDraft, McpAttachmentOrigin};
+
+    // C1 external Preparing or Activating; C2 initial MCP is still pending;
+    // C3 the only active epoch is the exact retained create wake, with known
+    // empty Run history; C4 the source is the first pending User Run of that
+    // Session. C1+C2+C3+C4 opens a named activity alongside the wake so the
+    // existing reconciler can reach Worker realization and settle the wake.
+    // Wrong placement, later/foreign/anonymous sources, unknown Run history,
+    // an already Running Session, or an admitted peer keep the pending-MCP
+    // fence and the original root intact, even after the peer settles.
+    let mut created = fresh_root(SessionExecutionState::Preparing, 0).into_snapshot();
+    let thread = ThreadId(created.session_id.to_string());
+    let initial = crate::state::SessionInitialEventPlan::compile(
+        &created.session_id,
+        "initial:controlled",
+        ["first", "second"]
+            .map(|text| crate::state::SessionEventInput::UserMessage {
+                content: vec![ContentBlock::text(text)],
+            })
+            .into(),
+    )
+    .unwrap();
+    let [first, second] = std::array::from_fn(|index| match &initial.batch.events[index].event {
+        crate::state::SessionEventCommand::UserMessage { run_id, .. } => run_id.clone(),
+        _ => unreachable!("the initial plan contains only User messages"),
+    });
+    created.install_initial_event_plan(initial).unwrap();
+    let pending = crate::state::SessionMcpAttachmentSet::from_initial(
+        vec![McpAttachmentDraft {
+            name: "initial".into(),
+            target: awaken_agent_contract::McpTarget::parse_http("https://example.test/mcp")
+                .unwrap(),
+            prompts_as_skills: false,
+            credential: None,
+            origin: McpAttachmentOrigin::Session,
+        }],
+        None,
+    )
+    .unwrap();
+    assert!(pending.needs_realization());
+    let mut initial = created.clone();
+    initial.mcp = pending.clone();
+    let first_source = Some(("first-operation", &thread, &first));
+    for execution in [
+        SessionExecutionState::Preparing,
+        SessionExecutionState::Activating,
+    ] {
+        let mut snapshot = initial.clone();
+        snapshot.execution = execution;
+        let mut root = SessionAggregate::try_from(snapshot).unwrap();
+        assert_eq!(
+            root.activity()
+                .open(Some(2), true, false, 1, 0, first_source),
+            SessionActivityAdmissionPlan::Open(2),
+            "{execution:?}: the initial User Run drives pending MCP preparation"
+        );
+        assert_eq!(root.active_activity_epochs, BTreeSet::from([1, 2]));
+        let first_admission = &root.run_activities().unwrap().0[0];
+        assert_eq!(first_admission.run_id, first);
+        assert_eq!(first_admission.activity_epoch.get(), 2);
+    }
+
+    let blocked = |snapshot: PersistedSession, external, source, rule| {
+        let before = snapshot.clone();
+        let mut root = SessionAggregate::try_from(snapshot).unwrap();
+        assert_eq!(
+            root.activity().open(None, external, false, 1, 0, source),
+            SessionActivityAdmissionPlan::NotReady,
+            "{rule}"
+        );
+        assert_eq!(root.snapshot(), &before, "{rule} keeps the root intact");
+    };
+    let foreign = ThreadId("foreign".into());
+    let unrelated = RunId("unrelated".into());
+    for (external, source, rule) in [
+        (false, first_source, "non-external placement"),
+        (true, None, "anonymous activity"),
+        (true, Some(("foreign", &foreign, &first)), "foreign Thread"),
+        (true, Some(("foreign", &thread, &unrelated)), "foreign Run"),
+        (true, Some(("second", &thread, &second)), "later User Event"),
+    ] {
+        blocked(initial.clone(), external, source, rule);
+    }
+    let mut unrecorded = initial.clone();
+    unrecorded.run_activities.as_deref_mut().unwrap().unrecorded = true;
+    blocked(
+        unrecorded,
+        true,
+        first_source,
+        "unrecorded activity history",
+    );
+    let mut missing = initial.clone();
+    missing.run_activities = None;
+    blocked(missing, true, first_source, "missing activity history");
+    let mut running = initial;
+    running.execution = SessionExecutionState::Running;
+    blocked(running, true, first_source, "already Running");
+
+    let mut with_peer = SessionAggregate::try_from(created).unwrap();
+    assert_eq!(
+        with_peer.activity().open(
+            Some(2),
+            true,
+            false,
+            1,
+            0,
+            Some(("peer", &thread, &unrelated))
+        ),
+        SessionActivityAdmissionPlan::Open(2)
+    );
+    let mut with_peer = with_peer.into_snapshot();
+    with_peer.mcp = pending;
+    blocked(
+        with_peer.clone(),
+        true,
+        first_source,
+        "live Run alongside the wake",
+    );
+    let mut settled_peer = SessionAggregate::try_from(with_peer).unwrap();
+    assert_eq!(
+        settled_peer.activity().settle_activity_epoch(2u64),
+        Some(false)
+    );
+    assert_eq!(settled_peer.active_activity_epochs, BTreeSet::from([1]));
+    blocked(
+        settled_peer.into_snapshot(),
+        true,
+        first_source,
+        "admitted Run settled before the wake",
+    );
+}
+
+#[test]
 fn session_update_admission_follows_its_kind_by_execution_decision_table() {
     // Causes: K the update kind (Authoring: title/metadata/tools/public MCP/
     // budget raise or removal; BudgetTightening; CredentialLifecycle); S the

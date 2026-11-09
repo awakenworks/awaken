@@ -21,11 +21,12 @@ pub use mutation::PostgresObservedSessionMutation;
 mod outbox;
 mod replay;
 use replay::insert_session_revision;
-#[cfg(not(test))]
-use replay::replay_bundle;
-#[cfg(test)]
-pub(crate) use replay::replay_bundle;
-pub use replay::{lock_session_for_run_archive, session_activity_revision, session_revision_at};
+pub use replay::{
+    REPLAY_COMPATIBLE_VERSIONS, REPLAY_MIGRATION_TARGET, lock_session_for_run_archive,
+    replay_bundle, session_activity_revision, session_revision_at,
+};
+mod operations;
+mod participation;
 
 /// A Postgres-backed [`SessionRepository`] — the network-DB sibling over
 /// the same `managed` migration scope.
@@ -63,20 +64,37 @@ pub async fn postgres_session_root_on(
 }
 
 /// Verify the original root coordinate used by a claim/receipt check. Compact
-/// roots prove a bounded baseline component. Taking the write lock before
+/// roots prove the Work environment and terminal state at one revision. Taking the write lock before
 /// proving the locked tuple keeps READ COMMITTED waiters on the winning row.
 pub async fn postgres_session_fence_on(
     connection: &mut sqlx::PgConnection,
     session_id: &awaken_session_types::SessionId,
     lock_for_receipt: bool,
-) -> Result<(SessionRevision, Option<String>), SessionRepositoryError> {
+) -> Result<(SessionRevision, Option<(String, bool)>), SessionRepositoryError> {
     use awaken_session_configuration_contract::SessionBaselineState;
-    type Row = (i64, Option<sqlx::types::Json<Vec<SessionBaselineState>>>);
-    let document: &'static str =
-        "SELECT revision, CASE WHEN managed_session_is_compact(aggregate_json) THEN
-              managed_session_component_range(scope_id, session_id, revision, aggregate_json,
-                                              0::smallint, 'baseline', 0, 0)
-          END FROM managed_session WHERE session_id = $1";
+    use awaken_session_contract::{SessionDisposition, SessionExecutionState, session_is_terminal};
+    #[derive(serde::Deserialize)]
+    struct WorkComponents {
+        baseline: SessionBaselineState,
+        execution: SessionExecutionState,
+        disposition: SessionDisposition,
+    }
+    type Row = (i64, Option<sqlx::types::Json<WorkComponents>>);
+    let document: &'static str = r#"WITH selected AS MATERIALIZED (
+               SELECT revision, CASE WHEN managed_session_is_compact(aggregate_json) THEN
+                 managed_session_component_batch(scope_id, session_id, revision, aggregate_json,
+                     '[
+                       {"kind":0,"field":"baseline","first_item":0,"last_item":0},
+                       {"kind":0,"field":"status","first_item":0,"last_item":0},
+                       {"kind":0,"field":"disposition","first_item":0,"last_item":0}
+                     ]'::json) END AS parts
+               FROM managed_session WHERE session_id = $1
+           )
+           SELECT revision, CASE WHEN parts IS NOT NULL THEN json_build_object(
+             'baseline', parts #> '{0,0}',
+             'execution', parts #> '{1,0}',
+             'disposition', parts #> '{2,0}'
+           ) END FROM selected"#;
     if lock_for_receipt {
         sqlx::query_scalar::<_, i64>(
             "SELECT revision FROM managed_session WHERE session_id = $1 FOR UPDATE",
@@ -87,26 +105,33 @@ pub async fn postgres_session_fence_on(
         .map_err(storage)?
         .ok_or(SessionRepositoryError::NotFound)?;
     }
-    let (revision, baseline): Row = sqlx::query_as(document)
+    let (revision, components): Row = sqlx::query_as(document)
         .bind(session_id.as_str())
         .fetch_optional(&mut *connection)
         .await
         .map_err(storage)?
         .ok_or(SessionRepositoryError::NotFound)?;
-    let Some(sqlx::types::Json(baseline)) = baseline else {
+    let Some(sqlx::types::Json(components)) = components else {
         let root = postgres_session_root_on(connection, session_id).await?;
         return Ok((
             root.revision,
-            root.baseline.work_environment_id().map(str::to_owned),
+            root.baseline
+                .work_environment_id()
+                .map(|environment| (environment.to_owned(), root.is_terminal())),
         ));
     };
-    let [baseline]: [SessionBaselineState; 1] = baseline
-        .try_into()
-        .map_err(|_| corrupt("Session fence has no exact baseline component"))?;
     let revision = u64::try_from(revision).map_err(|_| corrupt("negative Session revision"))?;
     Ok((
         SessionRevision(revision),
-        baseline.work_environment_id().map(str::to_owned),
+        components
+            .baseline
+            .work_environment_id()
+            .map(|environment| {
+                (
+                    environment.to_owned(),
+                    session_is_terminal(components.execution, &components.disposition),
+                )
+            }),
     ))
 }
 
@@ -152,7 +177,19 @@ fn stored_document_matches(
     }
 }
 
+mod migration_profiles;
+
 impl PostgresManagedSessionRepository {
+    /// Read the PostgreSQL policy for Session roots, replay and outbox delivery.
+    pub fn postgres_migration_profiles(
+        baseline: Option<&awaken_scoped_migration::MigrationReleaseBaseline>,
+    ) -> Result<
+        Vec<awaken_scoped_migration::MigrationReleaseProfile>,
+        awaken_scoped_migration::MigrationError,
+    > {
+        migration_profiles::postgres_migration_profiles(baseline)
+    }
+
     /// Observe the original exact receipt on the caller-held connection.
     pub async fn idempotency_receipt_on(
         connection: &mut sqlx::PgConnection,
@@ -220,7 +257,7 @@ impl PostgresManagedSessionRepository {
             .await
             .map_err(|error| error.to_string())?;
         runner
-            .run_bundle(&replay_bundle()?)
+            .run_bundle_through(&replay_bundle()?, replay::REPLAY_MIGRATION_TARGET)
             .await
             .map_err(|error| error.to_string())?;
         outbox::migrate(&runner, &pool).await?;
@@ -273,7 +310,7 @@ impl PostgresManagedSessionRepository {
             .await
             .map_err(|error| error.to_string())?;
         runner
-            .verify_bundle(&replay_bundle()?)
+            .verify_bundle_compatible(&replay_bundle()?, replay::REPLAY_COMPATIBLE_VERSIONS)
             .await
             .map_err(|error| error.to_string())?;
         outbox::verify(&runner, &pool).await?;
@@ -601,12 +638,12 @@ impl PostgresManagedSessionRepository {
     }
 
     async fn is_tombstoned(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        tx: &mut sqlx::PgConnection,
         session_id: &str,
     ) -> Result<bool, SessionRepositoryError> {
         sqlx::query("SELECT 1 FROM managed_session_tombstone WHERE session_id = $1")
             .bind(session_id)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(&mut *tx)
             .await
             .map(|row| row.is_some())
             .map_err(storage)
@@ -648,7 +685,7 @@ impl PostgresManagedSessionRepository {
     }
 
     async fn create_replay(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        tx: &mut sqlx::PgConnection,
         owner_scope: &str,
         session_id: &str,
         idempotency: &IdempotencyRecord,
@@ -681,7 +718,7 @@ impl PostgresManagedSessionRepository {
         )
         .bind(session_id)
         .bind(&idempotency.key)
-        .fetch_all(&mut **tx)
+        .fetch_all(&mut *tx)
         .await
         .map_err(storage)?;
         let first = rows
@@ -914,13 +951,7 @@ impl SessionRepositoryReads for PostgresManagedSessionRepository {
         &self,
         session_id: &awaken_session_types::SessionId,
     ) -> Result<String, SessionRepositoryError> {
-        let row = sqlx::query("SELECT scope_id FROM managed_session WHERE session_id = $1")
-            .bind(session_id.as_str())
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(storage)?
-            .ok_or(SessionRepositoryError::NotFound)?;
-        row.try_get("scope_id").map_err(storage)
+        Self::owner_on(&self.pool, session_id).await
     }
 
     async fn scan(

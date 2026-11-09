@@ -44,9 +44,15 @@
 //! `awaken-session-execution-contract`, `awaken-session-executor`, `awaken-session-realization`,
 //! `awaken-session-run-delivery`.
 
+mod claimed_persistence;
+pub use claimed_persistence::{
+    ClaimedSessionPersistence, OrdinarySessionPersistence, PreparedSessionPersistence,
+    SessionPersistenceSource,
+};
 mod execution_observation;
 pub use execution_observation::{
     SessionRunDispatchObservation, SessionRunDispatchQueries, SessionRunExecutionPhase,
+    SessionRunPlacementBlocker, SessionRunPlacementBlockerCode, SessionRunPlacementReadiness,
 };
 mod executable_projection;
 mod lifecycle_notifier;
@@ -85,14 +91,18 @@ pub use worker_lease_value::{SessionWorkGrant, WorkLeaseEpoch};
 
 mod worker_lease;
 pub use worker_lease::{
-    SessionWorkAuthorityReceipt, SessionWorkerLeaseAuthority, acquire_session_work_receipt,
-    release_owned_session_work,
+    SessionWorkAuthorityReceipt, SessionWorkRenewal, SessionWorkerLeaseAuthority,
+    acquire_claimed_session_work_receipt, acquire_session_work_receipt,
+    acquire_session_work_without_wake, release_owned_session_work, renew_claimed_session_work,
+    session_work_environment, session_work_environment_of,
 };
 
 mod worker_lease_types;
 use worker_lease_types::SessionWork;
 pub use worker_lease_types::{
     SessionWorkAcquisition, SessionWorkOwnership, session_work_revival_is_authorized,
+    terminal_cleanup_lease_needs_work_row, terminal_cleanup_lease_outlives_session_work,
+    terminal_control_needs_work_row, terminal_control_waives_session_work,
 };
 mod worker_assignment;
 pub use worker_assignment::{SessionWorkerAssignment, SessionWorkerLeases};

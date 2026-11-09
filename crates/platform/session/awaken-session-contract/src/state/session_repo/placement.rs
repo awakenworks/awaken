@@ -225,6 +225,47 @@ pub fn session_budget_pause_may_absorb_interrupt(session: &PersistedSession) -> 
     session_budget_pause_absorbs_interrupt(session, true)
 }
 
+/// Retained opt-in demand survives an old Idle acknowledgement that never
+/// created its eager Environment. This is a scheduling hint, not authority;
+/// the same root lease, complete projection and binding sink admit effects.
+pub fn session_needs_run_free_environment_preparation(session: &PersistedSession) -> bool {
+    let Some(baseline) = session.frozen_baseline() else {
+        return false;
+    };
+    if !session
+        .realization_progress()
+        .run_free_initial_preparation()
+        || session.execution != crate::SessionExecutionState::Idle
+        || session.is_terminal()
+        || session.has_active_activities()
+        || !session.requires_external_environment_owner()
+        || baseline.environment.self_hosted
+        || baseline.environment.sandbox_provisioning
+            != awaken_provisioning_contract::SandboxProvisioning::Eager
+        || !matches!(
+            session.environment,
+            crate::SessionEnvironmentState::Unmaterialized
+        )
+    {
+        return false;
+    }
+    if let Some(publication) = baseline
+        .model_override
+        .as_ref()
+        .and_then(|model| model.publication.as_deref())
+    {
+        awaken_session_configuration_contract::requires_local_session_environment(
+            std::iter::once(&publication.primary)
+                .chain(publication.candidates.iter())
+                .map(|candidate| candidate.binding().identity().2),
+        )
+    } else {
+        awaken_session_configuration_contract::requires_local_session_environment(std::iter::once(
+            baseline.runtime.as_deref().unwrap_or("native"),
+        ))
+    }
+}
+
 impl PersistedSession {
     /// The frozen placement class; `None` while the baseline is still being
     /// prepared.
@@ -294,6 +335,14 @@ pub fn idle_source_lease_outlives_session_work(session: &PersistedSession) -> bo
             } | crate::state::SessionEnvironmentState::Suspending { .. }
         ),
     )
+}
+
+/// Whether `session` is terminal with cleanup still to run. Terminal cleanup
+/// needs its realization lease after the Session's Work retired: the renewal
+/// law keeps a terminal Session renewing in every step (`renew_realization`).
+#[must_use]
+pub fn terminal_cleanup_needs_realization_lease(session: &PersistedSession) -> bool {
+    session.is_terminal() && session.terminal_cleanup.needs_reconciliation()
 }
 
 #[cfg(test)]

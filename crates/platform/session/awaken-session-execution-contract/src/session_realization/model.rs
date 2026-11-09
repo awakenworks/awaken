@@ -217,6 +217,22 @@ pub struct SessionRealizationTarget {
 }
 
 impl SessionRealizationTarget {
+    /// The original command-shape/time guard, not a lease or reassignment grant.
+    pub fn validate_at(&self, now_ms: u64) -> Result<(), SessionRealizationControlFailure> {
+        if self.owner.trim().is_empty()
+            || self.runtime_incarnation.trim().is_empty()
+            || !awaken_session_configuration_contract::resource::realization_lease_is_live_at(
+                self.lease_expires_at_unix_ms,
+                now_ms,
+            )
+        {
+            return Err(SessionRealizationControlFailure::Invalid(
+                "Runtime owner/incarnation and a future lease expiry are required".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Drain may continue an already-owned terminal root, including its
     /// expired generation retry. It may not acquire another root's obligation.
     /// The caller supplies the original predecessor at uncertain-CAS readback.
@@ -443,6 +459,17 @@ pub struct BeginSessionRealization {
     pub expected_resources: Option<crate::SessionResourceManifest>,
 }
 
+impl BeginSessionRealization {
+    pub fn validate_at(&self, now_ms: u64) -> Result<(), SessionRealizationControlFailure> {
+        if self.session_id.as_str().trim().is_empty() {
+            return Err(SessionRealizationControlFailure::Invalid(
+                "Session id is required".into(),
+            ));
+        }
+        self.target.validate_at(now_ms)
+    }
+}
+
 /// Extend one already-authoritative realization lease without replaying the
 /// projection/phase protocol. The asserted lease is the caller's exact fence;
 /// Control may return a monotonic same-epoch successor but can never change its
@@ -452,6 +479,31 @@ pub struct RenewSessionRealization {
     pub session_id: crate::SessionId,
     pub asserted_lease: SessionRealizationLease,
     pub requested_expires_at_unix_ms: u64,
+}
+
+impl RenewSessionRealization {
+    /// Sample the caller's trusted clock only after identity and monotonicity
+    /// pass, preserving the original short-circuit order without owning a clock.
+    pub fn validate_with_time(
+        &self,
+        now_ms: impl FnOnce() -> u64,
+    ) -> Result<(), SessionRealizationControlFailure> {
+        if self.session_id.as_str().trim().is_empty()
+            || self.asserted_lease.owner.trim().is_empty()
+            || self.asserted_lease.runtime_incarnation.trim().is_empty()
+            || self.requested_expires_at_unix_ms < self.asserted_lease.expires_at_unix_ms
+            || !awaken_session_configuration_contract::resource::realization_lease_is_live_at(
+                self.requested_expires_at_unix_ms,
+                now_ms(),
+            )
+        {
+            return Err(SessionRealizationControlFailure::Invalid(
+                "Session id, exact asserted lease, and a monotonic future expiry are required"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -822,5 +874,174 @@ mod failure_report_compatibility {
             },
             "C2 default only the new field"
         );
+    }
+}
+
+#[cfg(test)]
+mod command_validation_tests {
+    use super::*;
+
+    fn target() -> SessionRealizationTarget {
+        SessionRealizationTarget {
+            owner: "worker".into(),
+            runtime_incarnation: "worker/boot".into(),
+            lease_expires_at_unix_ms: 11,
+            reassign_existing_lease: false,
+        }
+    }
+
+    #[test]
+    fn target_and_begin_shape_checks_preserve_error_order_and_do_not_authorize_reassignment() {
+        // The moved guards are pure command-value rules, not Root/Registry
+        // admission. Cause graph is OR of blank owner, blank incarnation and
+        // exhausted expiry; single-invalid rows give each cause independence.
+        // T5 combines failures. Both reassignment spellings have identical
+        // shape results; only the original Root/claim may authorize reassignment.
+        let invalid = SessionRealizationControlFailure::Invalid(
+            "Runtime owner/incarnation and a future lease expiry are required".into(),
+        );
+        for (rule, owner, incarnation, expiry, now, valid) in [
+            ("T0", "worker", "boot", 11, 10, true),
+            ("T1", " ", "boot", 11, 10, false),
+            ("T2", "worker", " ", 11, 10, false),
+            ("T3 exact expiry", "worker", "boot", 10, 10, false),
+            ("T4 expired", "worker", "boot", 9, 10, false),
+            ("T5 combined", "", "", 0, 10, false),
+            ("T6 maximum", "worker", "boot", u64::MAX, u64::MAX - 1, true),
+        ] {
+            for reassign in [false, true] {
+                let value = SessionRealizationTarget {
+                    owner: owner.into(),
+                    runtime_incarnation: incarnation.into(),
+                    lease_expires_at_unix_ms: expiry,
+                    reassign_existing_lease: reassign,
+                };
+                assert_eq!(
+                    value.validate_at(now),
+                    if valid { Ok(()) } else { Err(invalid.clone()) },
+                    "{rule}/{reassign}"
+                );
+            }
+        }
+        // B1 empty Session has priority even when target is bad. B2 a named
+        // Session delegates to the same Target rule; B0 remains valid.
+        let mut begin = BeginSessionRealization {
+            session_id: "session".into(),
+            target: target(),
+            expected_resources: None,
+        };
+        assert!(begin.validate_at(10).is_ok(), "B0");
+        begin.session_id = " ".into();
+        begin.target.owner.clear();
+        assert_eq!(
+            begin.validate_at(10),
+            Err(SessionRealizationControlFailure::Invalid(
+                "Session id is required".into()
+            )),
+            "B1"
+        );
+        begin.session_id = "session".into();
+        assert_eq!(begin.validate_at(10), Err(invalid), "B2");
+    }
+
+    #[test]
+    fn renewal_preserves_identity_monotonicity_and_strict_expiry_without_a_new_epoch_rule() {
+        // R0/R1 permit extension or exact live equality; R2 isolates expiry
+        // regression; R3/R4 isolate the authority clock boundary; R5-R7 isolate
+        // required identities. R8 preserves the original shape-only scope:
+        // epoch validity still belongs to Root's exact-fence transition.
+        let invalid = SessionRealizationControlFailure::Invalid(
+            "Session id, exact asserted lease, and a monotonic future expiry are required".into(),
+        );
+        // The trusted sample is lazy: R2/R5-R7 reject without touching the
+        // original Clock; the remaining rows sample once at the expiry guard.
+        for (rule, session, owner, incarnation, prior, requested, now, epoch, valid, samples) in [
+            ("R0", "session", "worker", "boot", 11, 12, 10, 1, true, 1),
+            (
+                "R1 equality",
+                "session",
+                "worker",
+                "boot",
+                11,
+                11,
+                10,
+                1,
+                true,
+                1,
+            ),
+            (
+                "R2 regression",
+                "session",
+                "worker",
+                "boot",
+                12,
+                11,
+                10,
+                1,
+                false,
+                0,
+            ),
+            (
+                "R3 boundary",
+                "session",
+                "worker",
+                "boot",
+                10,
+                10,
+                10,
+                1,
+                false,
+                1,
+            ),
+            (
+                "R4 expired",
+                "session",
+                "worker",
+                "boot",
+                9,
+                9,
+                10,
+                1,
+                false,
+                1,
+            ),
+            ("R5", " ", "worker", "boot", 11, 12, 10, 1, false, 0),
+            ("R6", "session", " ", "boot", 11, 12, 10, 1, false, 0),
+            ("R7", "session", "worker", " ", 11, 12, 10, 1, false, 0),
+            (
+                "R8 shape only",
+                "session",
+                "worker",
+                "boot",
+                11,
+                12,
+                10,
+                0,
+                true,
+                1,
+            ),
+        ] {
+            let value = RenewSessionRealization {
+                session_id: session.into(),
+                asserted_lease: SessionRealizationLease {
+                    owner: owner.into(),
+                    runtime_incarnation: incarnation.into(),
+                    epoch,
+                    expires_at_unix_ms: prior,
+                },
+                requested_expires_at_unix_ms: requested,
+            };
+            let observed = std::cell::Cell::new(0);
+            let result = value.validate_with_time(|| {
+                observed.set(observed.get() + 1);
+                now
+            });
+            assert_eq!(observed.get(), samples, "{rule} lazy trusted clock");
+            assert_eq!(
+                result,
+                if valid { Ok(()) } else { Err(invalid.clone()) },
+                "{rule}"
+            );
+        }
     }
 }

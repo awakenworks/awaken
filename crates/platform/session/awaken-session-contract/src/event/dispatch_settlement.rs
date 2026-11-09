@@ -97,6 +97,9 @@ pub enum RetainedInputClass {
     /// An ordinary User command. Its unprocessed admission is queued work, not
     /// physical activity, so it cannot by itself hold the Session Running.
     OrdinaryUser,
+    /// A queued running-input intent is inert at Awaiting but is NOT an
+    /// ordinary User reservation and cannot make a following System inert.
+    QueuedOperator,
     /// A System command frozen into the preceding User Run's own reservation.
     ReservedSystem,
     /// Every other retained command kind, which does keep the existing
@@ -112,6 +115,7 @@ impl SessionEventCommand {
     pub const fn retained_input_class(&self) -> RetainedInputClass {
         match self {
             Self::UserMessage { .. } => RetainedInputClass::OrdinaryUser,
+            Self::RunOperator { .. } => RetainedInputClass::QueuedOperator,
             Self::SystemMessage { .. } => RetainedInputClass::ReservedSystem,
             Self::DefineOutcome { .. } | Self::ToolReply { .. } | Self::Interrupt { .. } => {
                 RetainedInputClass::Other
@@ -137,7 +141,7 @@ const fn retained_event_is_inert(
         return true;
     }
     match class {
-        RetainedInputClass::OrdinaryUser => true,
+        RetainedInputClass::OrdinaryUser | RetainedInputClass::QueuedOperator => true,
         RetainedInputClass::ReservedSystem => {
             matches!(previous, Some((RetainedInputClass::OrdinaryUser, false)))
         }
@@ -576,8 +580,9 @@ mod tests {
 mod exhaustive {
     use super::*;
 
-    const EVERY_CLASS: [RetainedInputClass; 3] = [
+    const EVERY_CLASS: [RetainedInputClass; 4] = [
         RetainedInputClass::OrdinaryUser,
+        RetainedInputClass::QueuedOperator,
         RetainedInputClass::ReservedSystem,
         RetainedInputClass::Other,
     ];
@@ -585,8 +590,9 @@ mod exhaustive {
     const fn listed_class(class: RetainedInputClass) -> usize {
         match class {
             RetainedInputClass::OrdinaryUser => 0,
-            RetainedInputClass::ReservedSystem => 1,
-            RetainedInputClass::Other => 2,
+            RetainedInputClass::QueuedOperator => 1,
+            RetainedInputClass::ReservedSystem => 2,
+            RetainedInputClass::Other => 3,
         }
     }
 
@@ -597,7 +603,7 @@ mod exhaustive {
         }
     }
 
-    /// @exhaustive RetainedInputClass(3) x Option<(RetainedInputClass(3), bool(2))>(7) = 21
+    /// @exhaustive RetainedInputClass(4) x Option<(RetainedInputClass(4), bool(2))>(9) = 36
     /// @obligation session_event_batch.processed_requires_commit_observation_activity_and_dispatch_settlement
     /// @obligation session_execution.initial_event_path_reaches_idle_only_after_full_settlement
     #[test]
@@ -606,7 +612,8 @@ mod exhaustive {
         // the Event's processed marker, its class, and the class and marker of
         // its immediate predecessor (absent for the first). Effects: R1 any
         // processed Event is inert; R2 a pending ordinary User is inert,
-        // whatever precedes it; R3 a pending System is inert only while the
+        // whatever precedes it; R2b queued Operator is also inert but does not
+        // reserve a following System; R3 a pending System is inert only while the
         // User that froze it is itself still pending; R4 every other pending
         // kind blocks idling unconditionally.
         let mut previous_values = vec![None];
@@ -622,7 +629,10 @@ mod exhaustive {
                 assert!(retained_event_is_inert(true, class, previous));
 
                 let pending = retained_event_is_inert(false, class, previous);
-                if class == RetainedInputClass::OrdinaryUser {
+                if matches!(
+                    class,
+                    RetainedInputClass::OrdinaryUser | RetainedInputClass::QueuedOperator
+                ) {
                     assert!(
                         pending,
                         "a queued ordinary User must not hold the Session Running"
@@ -646,11 +656,49 @@ mod exhaustive {
                 cases += 1;
             }
         }
-        assert_eq!(cases, 21);
+        assert_eq!(cases, 36);
 
         // The classification is the derivation's other half: every real command
         // variant maps to exactly one class, over values built by the real type.
         let operation_id = String::new;
+        assert_eq!(
+            SessionEventCommand::ToolReply {
+                operation_id: "reply".into(),
+                reply: crate::event::SessionEventToolReply {
+                    tool_request_event_id: "event".into(),
+                    target: crate::event::SessionThreadTarget::Primary,
+                    expected_run_id: RunId("run".into()),
+                    expected_correlation_id: "correlation".into(),
+                    expected_thread_version: Some(1),
+                    answered_pending_commit_cursor: Some(1),
+                    runtime_tool_use_id: "call".into(),
+                    reply: crate::event::SessionEventToolReplyKind::Confirmation {
+                        allow: false,
+                        deny_message: None
+                    },
+                },
+            }
+            .retained_input_class(),
+            RetainedInputClass::Other,
+        );
+
+        // R2b: actual Operator class is inert while Awaiting, but a System
+        // after it stays active: it is not that System's User reservation.
+        let operator = SessionEventCommand::RunOperator {
+            operation_id: "operator".into(),
+            run_id: RunId("run".into()),
+            input: awaken_agent_contract::agent::operator_input::OperatorInput::Pause {},
+        };
+        assert_eq!(
+            operator.retained_input_class(),
+            RetainedInputClass::QueuedOperator
+        );
+        assert!(!retained_event_is_inert(
+            false,
+            RetainedInputClass::ReservedSystem,
+            Some((RetainedInputClass::QueuedOperator, false))
+        ));
+
         assert_eq!(
             SessionEventCommand::UserMessage {
                 operation_id: operation_id(),

@@ -16,6 +16,7 @@ use super::{
     SessionEnvironmentRejection, SessionExecutionState, SessionRealizationLease,
     SessionResourceManifest, stable_fingerprint, transition_environment,
 };
+use crate::state::session_repo::needs_run_free_initial_preparation;
 use awaken_lease_contract::fence::{Epoch, EpochIntegrityViolation};
 use awaken_session_configuration_contract::mcp::McpAttachmentState;
 use awaken_session_configuration_contract::resource::realization_lease_is_live_at;
@@ -223,11 +224,12 @@ impl SessionAssignmentOperations<'_> {
             }
         };
         let current = state.realization.as_ref();
+        let current_is_live = current.is_some_and(|lease| {
+            realization_lease_is_live_at(lease.expires_at_unix_ms, now_unix_ms)
+        });
         let assignment = session_realization_assignment(
             current.map(|lease| lease.epoch),
-            current.is_some_and(|lease| {
-                realization_lease_is_live_at(lease.expires_at_unix_ms, now_unix_ms)
-            }),
+            current_is_live,
             current.is_some_and(|lease| lease.owner == request.owner),
             current.is_some_and(|lease| lease.runtime_incarnation == request.runtime_incarnation),
             request.reassign_existing_lease
@@ -249,6 +251,22 @@ impl SessionAssignmentOperations<'_> {
             }
             (SessionRealizationAssignment::LeaseIntegrity(violation), _) => {
                 return Err(SessionRealizationBeginRejection::LeaseIntegrity(violation));
+            }
+            (SessionRealizationAssignment::Assign { .. }, _)
+                if request.reassign_existing_lease
+                    && current_is_live
+                    && needs_run_free_initial_preparation(state)
+                    && state.running_interval.is_none()
+                    && state.closed_runtime_intervals.is_empty() =>
+            {
+                // The first Run's claim does not own outstanding initial
+                // preparation. Existing Running-interval evidence marks later
+                // recovery, even if the Session has returned to Activating.
+                // Let initial preparation publish its exact receipt and
+                // readiness. The typed deferral preserves the Run's budget.
+                return Err(SessionRealizationBeginRejection::Environment(
+                    SessionEnvironmentRejection::MaterializationPending,
+                ));
             }
             (SessionRealizationAssignment::Assign { epoch }, _) => (
                 SessionRealizationLease {
