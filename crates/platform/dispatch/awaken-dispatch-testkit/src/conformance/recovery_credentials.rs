@@ -665,7 +665,7 @@ async fn committed_terminal_recovery_reuses_fenced_settlement(
 /// | Q4 | broad cancel | remote auth | missing relay | non-remote cancel | skip remote, claim non-remote |
 /// | Q5 | policy cancel | remote auth | missing relay | non-remote cancel | skip remote, claim non-remote |
 /// | Q6 | local broad cancel | remote auth | missing relay | non-remote cancel | skip remote, claim non-remote |
-/// | Q0 | enqueue | malformed Session projection | - | repaired valid row | reject InvalidSessionMcpProjection before row/claim/credentials; repaired row progresses at epoch1 |
+/// | Q0/Q7a | enqueue | malformed Session projection | - | repaired valid row | reject InvalidSessionMcpProjection before row/claim/credentials; repaired row progresses at epoch1 |
 /// | Q7 | broad | valid MCP projection, unsupported Platform holder | F | valid row | skip incompatible row, claim valid |
 /// | Q8 | exact | same valid unsupported-holder projection | F | - | explicit holder admission error, no epoch mutation |
 /// | Q9 | exact cancel | same non-remote projection | not used by cancel | - | claim without execution credentials at epoch1 |
@@ -929,8 +929,12 @@ async fn incompatible_credentials_do_not_poison_broad_claims(
         .await
         .expect("Q6 settle credential-free cancellation");
 
-    // Q0 structural rejection is an enqueue boundary, not a poisonous queue
-    // row. Reuse the original projection fixture for the corrected retry.
+    // Q0/Q7a structural malformed input is rejected before storage, for both
+    // execution and cancellation. It is not a poisonous claimable queue row.
+    // Keep Main's no-epoch/physical-side-effect and corrected same-ID retry
+    // oracles; the former malformed Q8/Q9 sequence is no longer a legal ingress.
+    // The corrected empty-MCP projection is the original genuine M1 fixture,
+    // never Some([]) pasted onto a bad carrier.
     let malformed_runtime = dispatch(
         ns,
         "reject-runtime-malformed",
@@ -958,6 +962,15 @@ async fn incompatible_credentials_do_not_poison_broad_claims(
             .unwrap(),
         awaken_dispatch_contract::SessionRunAdmissionObservation::Missing,
         "Q0 no stored row/bindings"
+    );
+    assert!(
+        store
+            .list_dispatches()
+            .await
+            .expect("Q7a original durable row read")
+            .iter()
+            .all(|row| &row.run_id != malformed_runtime.run_id()),
+        "Q7a refused input creates no durable row"
     );
     assert!(
         store
@@ -1015,44 +1028,35 @@ async fn incompatible_credentials_do_not_poison_broad_claims(
         .await
         .unwrap();
 
-    // Q7-Q9 remain claim-time tests. The published requirement and envelope
-    // come from one structurally valid, paired MCP projection. Platform holder
-    // delivery is unsupported at claim; missing expiry/issuer metadata adds no
-    // validity codec demand and cancellation never compiles this MCP material.
-    let mut invalid_runtime =
-        projected_dispatch(ns, "poison-runtime-invalid", "environment-a", true);
-    let platform = PlaintextHolder::new(PlaintextBoundary::Platform, "platform");
-    let target = awaken_agent_contract::McpTarget::parse_http("https://mcp.example.test/").unwrap();
-    let mut projection: awaken_session_configuration_contract::SessionRuntimeProjection =
-        serde_json::from_str(&runtime_projection_json("environment-a")).unwrap();
-    projection.environment.credential_realization.mcp_holder = platform.clone();
-    projection.mcp_stages = Some(vec![
-        awaken_session_configuration_contract::mcp::StageMcpAttachment {
-            workspace_id: ns.into(),
-            generation:
-                awaken_session_configuration_contract::mcp::McpGenerationRef::from_persisted(
-                    invalid_runtime.session_thread_id().0.clone().into(),
-                    awaken_session_configuration_contract::mcp::McpGeneration::of_bare_target(
-                        awaken_session_configuration_contract::mcp::McpAttachmentId(
-                            "unsupported-platform".into(),
-                        ),
-                        1,
-                        &target,
-                    ),
-                    "platform-fixture".into(),
-                    1,
-                    1_000_000,
-                )
-                .unwrap(),
-            realization_id: "platform-fixture".into(),
-            stage_idempotency_key: "stage-platform".into(),
-            name: "unsupported-platform".into(),
-            target,
-            prompts_as_skills: false,
+    // Q7-Q9 instead retain their original claim/epoch/cancel effects on the
+    // existing M6 route: a complete paired projection, but a Platform holder
+    // unsupported for execution. Use a fresh original Run identity: Q0 already
+    // corrected and settled its own rejected ID. Cancel still must understand
+    // the codec while compiling no non-remote execution credential material.
+    let invalid_runtime = {
+        let base_runtime = projected_dispatch(ns, "poison-runtime-invalid", "environment-a", true);
+        use awaken_session_configuration_contract::{
+            SessionRuntimeProjection,
+            mcp::{
+                McpAttachmentDraft, McpAttachmentId, McpAttachmentOrigin, McpGeneration,
+                McpGenerationRef, StageMcpAttachment,
+            },
+        };
+        // Q7-Q9 retain the queue/epoch/cancel laws with a structurally valid
+        // paired MCP carrier. Reuse the existing projection fixture and its
+        // canonical dispatch compiler; never replace an unknown carrier with
+        // Some([]). The existing M6 contract row owns Platform's unsupported
+        // execution route; cancellation does not consume that MCP material.
+        let mcp_holder = PlaintextHolder::new(PlaintextBoundary::Platform, "conformance-platform");
+        let target = awaken_agent_contract::McpTarget::parse_http("https://mcp.example.test/")
+            .expect("Q7 valid MCP target");
+        let draft = McpAttachmentDraft {
+            name: "docs".into(),
+            target: target.clone(),
             credential: Some(
                 CredentialAccess::new(
                     CredentialRef {
-                        id: format!("{ns}-mcp"),
+                        id: format!("{ns}-mcp-credential"),
                         revision: 1,
                     },
                     CredentialMaterialSource::ControlPlaneReference,
@@ -1061,7 +1065,7 @@ async fn incompatible_credentials_do_not_poison_broad_claims(
                         scheme: Some("Bearer".into()),
                     },
                     CredentialExecutionPolicy::exact(
-                        platform.clone(),
+                        mcp_holder.clone(),
                         ModelExposurePolicy::Forbidden,
                     ),
                 )
@@ -1072,21 +1076,66 @@ async fn incompatible_credentials_do_not_poison_broad_claims(
                     ),
                 ),
             ),
-            selected_plaintext_holder: Some(platform),
-        },
-    ]);
-    invalid_runtime.placement.session_mcp_credentials = Some(
-        projection
-            .mcp_credential_requirements()
-            .expect("Q7 structurally valid paired MCP requirements"),
-    );
-    invalid_runtime.session_runtime =
-        Some(SessionRuntimeEnvelope::new(projection.encode().unwrap()));
-    invalid_runtime = invalid_runtime.with_worker_codec_requirements();
-    assert!(
-        invalid_runtime.validate_worker_codec_requirements().is_ok(),
-        "Q7 valid enqueue shape"
-    );
+            prompts_as_skills: false,
+            origin: McpAttachmentOrigin::Session,
+        };
+        let generation = McpGeneration::of_draft(McpAttachmentId(format!("{ns}-mcp")), 1, &draft);
+        let mut projection = SessionRuntimeProjection::decode(&runtime_projection_json(&format!(
+            "{ns}-mcp-environment"
+        )))
+        .expect("Q7 original complete projection fixture decodes");
+        projection.environment.credential_realization.mcp_holder = mcp_holder.clone();
+        projection.mcp_stages = Some(vec![StageMcpAttachment {
+            workspace_id: ns.into(),
+            generation: McpGenerationRef::from_persisted(
+                awaken_session_types::SessionId::from(base_runtime.session_thread_id().0.as_str()),
+                generation,
+                "conformance-runtime".into(),
+                1,
+                u64::MAX,
+            )
+            .expect("Q7 nonzero frozen generation epoch"),
+            realization_id: "conformance-realization".into(),
+            stage_idempotency_key: "conformance-stage".into(),
+            name: draft.name,
+            target,
+            prompts_as_skills: false,
+            credential: draft.credential,
+            selected_plaintext_holder: Some(mcp_holder),
+        }]);
+        let (projection_json, requirements) = projection
+            .dispatch()
+            .expect("Q7 canonical paired projection is dispatchable");
+        assert_eq!(
+            requirements.len(),
+            1,
+            "Q7 original nonempty MCP requirement"
+        );
+        assert_eq!(
+            requirements[0].selected_plaintext_holder.boundary,
+            PlaintextBoundary::Platform,
+            "Q7 M6 pairs an actual Platform credential requirement"
+        );
+        let mut request =
+            base_runtime.with_session_runtime(SessionRuntimeEnvelope::new(projection_json));
+        request.placement.session_mcp_credentials = Some(requirements);
+        assert_eq!(
+            request
+                .placement
+                .session_mcp_credentials
+                .as_ref()
+                .map(Vec::len),
+            Some(1),
+            "Q7 the actual frozen request retains its nonempty derived requirements"
+        );
+        let request = request.with_worker_codec_requirements();
+        assert_eq!(
+            request.validate_worker_codec_requirements(),
+            Ok(()),
+            "Q7 codec is valid before execution admission"
+        );
+        request
+    };
     let valid_runtime = dispatch(ns, "poison-runtime-valid", "poison-runtime-valid-thread");
     store
         .enqueue_with(
@@ -1132,6 +1181,10 @@ async fn incompatible_credentials_do_not_poison_broad_claims(
         )
         .await
         .expect_err("Q8 exact claim rejects unsupported Session MCP holder");
+    assert!(
+        matches!(exact_error, DispatchError::Rejected(_)),
+        "Q8 retains an explicit admission failure"
+    );
     assert!(
         exact_error
             .to_string()

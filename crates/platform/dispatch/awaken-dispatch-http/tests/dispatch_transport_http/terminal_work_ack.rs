@@ -46,6 +46,22 @@ impl awaken_session_application_contract::SessionWorkerLeaseAuthority for LostRe
         )
     }
 
+    async fn acquire_claimed_session_work(
+        &self,
+        _sources: &awaken_session_application_contract::ClaimedSessionPersistence,
+        session_id: &awaken_session_types::SessionId,
+        worker_owner: &str,
+        acquisition: awaken_session_application_contract::SessionWorkAcquisition,
+    ) -> Result<
+        awaken_session_application_contract::SessionWorkOwnership,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        // This protocol double returns its existing scripted observation.
+        // Real same-pool participation is tested through SessionWorkAssignments.
+        self.acquire_session_work(session_id, worker_owner, acquisition)
+            .await
+    }
+
     async fn release_session_work(
         &self,
         lease: &awaken_session_application_contract::SessionWorkGrant,
@@ -100,6 +116,9 @@ impl DispatchSettlementObserver for CommittedStateObserver {
         _claim: &RunClaim,
         committed_state: &RunState,
         _cancellation_requested: bool,
+        _prefix: Option<
+            std::sync::Arc<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
+        >,
     ) -> Result<(), DispatchSettlementError> {
         self.states.lock().unwrap().push(committed_state.clone());
         Ok(())

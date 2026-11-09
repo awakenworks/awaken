@@ -7,6 +7,8 @@ use serde::Deserialize;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SessionResumeReq {
+    #[serde(default)]
+    pub(super) observe_remote_reattachment: bool,
     pub(super) claim: RunClaim,
     pub(super) identity: WorkerIdentity,
     pub(super) session_id: String,
@@ -14,6 +16,30 @@ pub(super) struct SessionResumeReq {
         Option<awaken_session_application_contract::SessionWorkAuthorityReceipt>,
     pub(super) continuation:
         Option<awaken_session_configuration_contract::resource::SessionRealizationLease>,
+}
+
+impl SessionResumeReq {
+    pub(super) fn resume_command(
+        &self,
+        realization_expiry: u64,
+        registry_expiry: u64,
+    ) -> crate::WorkerSessionResumeCommand {
+        crate::WorkerSessionResumeCommand {
+            claim: self.claim.clone(),
+            session_id: awaken_session_types::SessionId::from(&self.session_id),
+            work_authority: self.session_work_authority.clone(),
+            continuation: self.continuation.clone(),
+            target: awaken_session_execution_contract::SessionRealizationTarget {
+                owner: self.identity.worker_id.clone(),
+                runtime_incarnation: self.identity.lease_owner(),
+                lease_expires_at_unix_ms: realization_expiry,
+                // Work retirement may have closed the predecessor in this
+                // process. The root checks whether the new claim can take over.
+                reassign_existing_lease: self.continuation.is_none(),
+            },
+            registry_expires_at_unix_ms: registry_expiry,
+        }
+    }
 }
 
 #[derive(Deserialize)]

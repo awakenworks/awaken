@@ -924,3 +924,15 @@ async fn registry_unavailability_is_retryable_without_task_admission_or_ack() {
     );
     assert_eq!(application.admitted().len(), 1, "U3 no new work");
 }
+
+impl awaken_dispatch_contract::ClaimedRunRecoverySource for ScriptedCommitted {
+    fn prepare_claimed_recovery(
+        self: Arc<Self>,
+        guard: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<
+        Arc<dyn awaken_agent_contract::thread::read::recovery::RunRecoverySource>,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        guard.prepare_unshared_recovery(self)
+    }
+}

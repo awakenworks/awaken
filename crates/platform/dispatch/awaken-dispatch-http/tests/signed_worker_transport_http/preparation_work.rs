@@ -52,6 +52,18 @@ impl awaken_session_application_contract::SessionWorkerLeaseAuthority for Prepar
         }
     }
 
+    async fn acquire_claimed_session_work(
+        &self,
+        _: &awaken_session_application_contract::ClaimedSessionPersistence,
+        _: &SessionId,
+        _: &str,
+        _: SessionWorkAcquisition,
+    ) -> Result<SessionWorkOwnership, awaken_runtime_contract::runs::RunError> {
+        // This original signed Run-free preparation fixture uses its ordinary
+        // Work claim port only; it must not pretend to provide retained reads.
+        panic!("Run-free preparation does not use claimed persistence participation")
+    }
+
     async fn release_session_work(
         &self,
         lease: &awaken_session_application_contract::SessionWorkGrant,

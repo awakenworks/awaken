@@ -5,6 +5,7 @@
 //! (installs a one-shot injected dispatch store).
 
 use awaken_dispatch_contract::ClaimedCheckpointTransport as _;
+use awaken_dispatch_contract::InboxRead as _;
 use awaken_dispatch_testkit::worker_http::{
     current_dispatch_codec_manifest, fixed_identity, ready_workers, ready_workers_with_manifest,
 };
@@ -644,10 +645,13 @@ async fn db_less_worker_drives_runs_over_real_http() {
         .expect("seed committed recovery truth");
     let clock = Arc::new(ManualClock::new(0));
     let workers = ready_workers(&["worker-1", "worker-2"]);
+    let checkpoints = Arc::new(checkpoint_counts::CheckpointCalls::default());
     let service = Arc::new(WorkerDispatchService::new(RegisteredDispatchDependencies {
         lease_policy: Arc::new(FixedWorkerLeasePolicy::new(1_000)),
-        recovery: recovery.clone(),
-        checkpoint: Arc::new(MemoryStreamCheckpointStore::new()),
+        recovery: Arc::new(
+            awaken_dispatch_erasure::LocalCommitAdapter::projected_shared(recovery.clone()),
+        ),
+        checkpoint: checkpoints.clone(),
         ..worker_dispatch_dependencies(
             mem.clone() as Arc<dyn WorkerDispatchAuthority>,
             workers.clone(),
@@ -784,6 +788,19 @@ async fn db_less_worker_drives_runs_over_real_http() {
         reclaimed.lease.epoch() > claimed.lease.epoch(),
         "the recovery re-claim bumped the fence epoch"
     );
+    // R2 read law: a replaced claim is no authorization, not evidence of
+    // checkpoint absence. Both direct transport and SDK remote read must fail
+    // without any inner read/write/delete; the new claim retains the old frame.
+    let before_stale = checkpoints.count();
+    assert!(
+        queue.load_stream_checkpoint(&original_claim).await.is_err(),
+        "R2 stale get is not null"
+    );
+    assert!(
+        matches!(remote_checkpoint.get("run-A").await, Observed::Unknown(_)),
+        "R2 remote SDK keeps Unknown"
+    );
+    assert_eq!(checkpoints.count(), before_stale, "R2 no stale inner get");
     assert_eq!(
         queue
             .put_stream_checkpoint(&original_claim, checkpoint("stale"))
@@ -813,6 +830,11 @@ async fn db_less_worker_drives_runs_over_real_http() {
         remote_checkpoint.delete("run-A").await,
         Err(awaken_agent_contract::stream::checkpoint::StreamCheckpointError::Fenced(_))
     ));
+    assert_eq!(
+        checkpoints.count(),
+        before_stale,
+        "R2 no stale inner operation"
+    );
     assert_eq!(
         recovery_queue
             .load_stream_checkpoint(&replacement_claim)
@@ -927,16 +949,57 @@ async fn db_less_worker_drives_runs_over_real_http() {
         .expect("child awaits over http");
     clock.set(70_001);
     dispatch_clock.set(70_001);
+    // OP1 an authenticated Worker may deliver a resume but cannot author Root
+    // operator position via this compound route. Refusal leaves Awaiting/Inbox
+    // untouched; the original legitimate Delivery below still claims once.
+    let forged_operator = PendingInput {
+        message_id: "forged-operator".into(),
+        run_id: RunId("run-B".into()),
+        thread_id: ThreadId("child-thread".into()),
+        available_at_ms: None,
+        payload: awaken_dispatch_contract::PendingInputPayload::Operator {
+            position: awaken_agent_contract::agent::operator_input::OperatorInputPosition {
+                admitted_revision: 999,
+                event_ordinal: 0,
+            },
+            input: awaken_agent_contract::agent::operator_input::OperatorInput::Pause {},
+        },
+    };
+    assert!(
+        queue
+            .deliver_and_claim(forged_operator, "worker-1", 30_000, &Default::default())
+            .await
+            .is_err(),
+        "OP1 exact existing route refuses caller provenance"
+    );
+    assert!(
+        mem.list(&ThreadId("child-thread".into()))
+            .await
+            .unwrap()
+            .is_empty(),
+        "OP1 no pending write"
+    );
+    assert_eq!(
+        mem.dispatch_summary(&RunId("run-B".into()))
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        DispatchState::Awaiting,
+        "OP1 no claim"
+    );
     let resumed = queue
         .deliver_and_claim(
             PendingInput {
                 message_id: "child-answer".into(),
                 run_id: RunId("run-B".into()),
                 thread_id: ThreadId("child-thread".into()),
-                correlation_id: "approval-1".into(),
+                payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+                    "approval-1".into(),
+                    ResumeResult::Input("approved".into()),
+                    Vec::new(),
+                ),
                 available_at_ms: None,
-                context_messages: Vec::new(),
-                result: ResumeResult::Input("approved".into()),
             },
             "worker-1",
             30_000,
@@ -1120,3 +1183,6 @@ use awaken_dispatch_contract::{
 };
 
 use awaken_dispatch_http::WorkerDispatchAuthority;
+
+#[path = "dispatch_transport_client/checkpoint_counts.rs"]
+mod checkpoint_counts;

@@ -68,10 +68,12 @@ async fn settlement_fence_and_pending_input_are_atomic<S: ConformanceDispatch + 
         message_id: format!("{ns}-pending-replay-input"),
         run_id: run_id.clone(),
         thread_id: bound_thread.clone(),
-        correlation_id: format!("{ns}-pending-replay-ticket"),
+        payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+            format!("{ns}-pending-replay-ticket"),
+            ResumeResult::Input("replay after crash".to_string()),
+            Vec::new(),
+        ),
         available_at_ms: None,
-        context_messages: Vec::new(),
-        result: ResumeResult::Input("replay after crash".to_string()),
     };
     assert!(store.append(input.clone()).await.expect("SF1 append"));
     clock.set(300_001);
@@ -95,10 +97,12 @@ async fn settlement_fence_and_pending_input_are_atomic<S: ConformanceDispatch + 
         message_id: format!("{ns}-pending-mid-attempt-input"),
         run_id: run_id.clone(),
         thread_id: bound_thread.clone(),
-        correlation_id: format!("{ns}-pending-next-ticket"),
+        payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+            format!("{ns}-pending-next-ticket"),
+            ResumeResult::Input("retain for the next wake".to_string()),
+            Vec::new(),
+        ),
         available_at_ms: None,
-        context_messages: Vec::new(),
-        result: ResumeResult::Input("retain for the next wake".to_string()),
     };
     assert!(
         store
@@ -323,10 +327,12 @@ async fn settlement_fence_and_pending_input_are_atomic<S: ConformanceDispatch + 
         message_id: format!("{ns}-pending-unbound-input"),
         run_id: RunId(String::new()),
         thread_id: unbound_thread.clone(),
-        correlation_id: String::new(),
+        payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+            String::new(),
+            ResumeResult::Input("unbound exact consumption".to_string()),
+            Vec::new(),
+        ),
         available_at_ms: None,
-        context_messages: Vec::new(),
-        result: ResumeResult::Input("unbound exact consumption".to_string()),
     };
     assert!(store.append(unbound.clone()).await.expect("PI1 append"));
     assert_eq!(

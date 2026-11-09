@@ -616,6 +616,10 @@ pub async fn assert_dispatch_conformance_with_clock<S: ConformanceDispatch + Inb
     capabilities: ConformanceCapabilities,
     clock: &dyn ConformanceClock,
 ) {
+    // The new broad/depth no-wake rule needs an isolated queue. Existing
+    // reservation/recovery rows later in this same matrix are legitimate
+    // broad-claim candidates, not evidence that Operator woke its target.
+    heap_rule(|| operator_input_storage_conforms(store, namespace)).await;
     heap_rule(|| open_run_single_writer_is_uniform(store, namespace, clock)).await;
     if capabilities.local_commit_guard {
         heap_rule(|| local_claims_skip_remote_only_work(store, namespace, clock)).await;

@@ -1025,6 +1025,60 @@ async fn recovery_snapshot_retries_only_ambiguous_transport_outcomes() {
     assert_eq!(conflict_state.calls.load(Ordering::SeqCst), 1, "T4");
 }
 
+#[tokio::test]
+async fn explicitly_selected_operator_read_refuses_an_old_plain_snapshot_response() {
+    // S1 old server ignores new opt-in and returns successful plain snapshot:
+    // selected wrapper is missing -> Unavailable, never fabricated NoPending.
+    // The original same-URI socket fixture/client/retry owner is reused, with
+    // no second endpoint or fallback request. S2 409 remains exact Fenced input
+    // to the existing typed adapter, while 5xx retain ambiguity/retry semantics.
+    let claim = RunClaim {
+        run_id: RunId("recovery-retry".into()),
+        owner: "worker-A:1:boot-A".into(),
+        epoch: 1,
+    };
+    let (base, state) = spawn_scripted_idempotent_server(StatusCode::OK).await;
+    let client = HttpDispatchQueue::new(base, WorkerIdentity::new("worker-A", "boot-A", 1));
+    assert!(matches!(
+        client.load_operator_input(&claim, None, None).await,
+        Err(DispatchError::Unavailable(_))
+    ));
+    assert_eq!(
+        state.calls.load(Ordering::SeqCst),
+        1,
+        "S1 no ordinary-read fallback"
+    );
+    let (base, state) = spawn_scripted_idempotent_server(StatusCode::CONFLICT).await;
+    let client = HttpDispatchQueue::new(base, WorkerIdentity::new("worker-A", "boot-A", 1));
+    assert!(matches!(
+        client.load_operator_input(&claim, None, None).await,
+        Err(DispatchError::Conflict(_))
+    ));
+    assert_eq!(state.calls.load(Ordering::SeqCst), 1, "S2");
+    // S3 explicit foreign identity must fail before the same HTTP owner; S4
+    // exact identity and None both select the one configured authenticated signer.
+    let foreign = WorkerIdentity::new("other", "boot-A", 1);
+    assert!(matches!(
+        client
+            .load_operator_input(&claim, None, Some(&foreign))
+            .await,
+        Err(DispatchError::Conflict(_))
+    ));
+    assert_eq!(state.calls.load(Ordering::SeqCst), 1, "S3 no POST");
+    let exact = WorkerIdentity::new("worker-A", "boot-A", 1);
+    // The scripted server's 409 was its first response; the exact signer's
+    // POST now receives the old plain snapshot and keeps S1's refusal.
+    assert!(matches!(
+        client.load_operator_input(&claim, None, Some(&exact)).await,
+        Err(DispatchError::Unavailable(_))
+    ));
+    assert_eq!(
+        state.calls.load(Ordering::SeqCst),
+        2,
+        "S4 same signed endpoint"
+    );
+}
+
 // ── 1. The db-less remote-worker seam: enqueue → claim → fence → settle ──────────
 
 /// Live-publication cause/effect graph: C1 the canonical event classifier marks

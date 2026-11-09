@@ -153,6 +153,11 @@ pub(super) async fn deliver_and_claim(
 ) -> (StatusCode, Json<Value>) {
     let result = async {
         let authority = claim_authority(&service, &worker, request.identity.as_ref(), true).await?;
+        if !request.input.is_delivery() {
+            return Err(ApplicationError::invalid(
+                "operator provenance is authored only by Session Root admission",
+            ));
+        }
         let claimed = service
             .dispatch
             .deliver_and_claim_compatible(request.input, &authority.snapshot, authority.lease_ms)
@@ -660,10 +665,10 @@ pub(super) async fn relinquish(
 /// * the Worker durably recorded that the attempt's local entry closed
 ///   (`close_attempt`): every participant it ran in-process has returned and
 ///   none can start; and
-/// * the attempt's committed footprint proves it entered only model
-///   invocations (a coverage marker before every entry, no ToolBatch ever), so
-///   no tool, process or Sandbox effect exists, and the only remaining
-///   uncertainty is a provider's, outside the Environment.
+/// * the Coordinator proves the remaining uncertainty lies outside the
+///   Environment. Native execution uses its complete model-only footprint.
+///   Outbound A2A requires an Accepted operation for the exact frozen remote
+///   publication and a Session root with positive empty materialization.
 ///
 /// This is ADR-0065's rule that a Blocked physical admission must not hold a
 /// resource it cannot use while it waits for evidence, applied to Environment
@@ -674,9 +679,9 @@ pub(super) async fn relinquish(
 ///
 /// | Rule | root Run | slot     | local entry | footprint             | Work     |
 /// |------|----------|----------|-------------|-----------------------|----------|
-/// | P1   | yes      | occupied | closed      | model invocations     | released |
+/// | P1   | yes      | occupied | closed      | outside Environment   | released |
 /// | P2   | yes      | occupied | open        | any                   | kept     |
-/// | P3   | yes      | occupied | closed      | tools or unqualified  | kept     |
+/// | P3   | yes      | occupied | closed      | local or unqualified  | kept     |
 /// | P4   | yes      | empty    | -           | -                     | kept     |
 /// | P5   | no       | any      | any         | any                   | kept     |
 ///
@@ -701,23 +706,82 @@ async fn park_root_session_work(
             return Ok(());
         }
     };
-    let model_only = if attempt.closing {
+    let outside_environment_only = if attempt.closing {
         match awaken_dispatch::PhysicalAttemptRecoveryRead::new(service.recovery.as_ref())
             .snapshot_for(&attempt)
             .await
-            .map(|snapshot| awaken_dispatch::NativeAttemptFootprint::decode(&snapshot))
         {
-            Ok(Ok(footprint)) => footprint.entered_only_model_invocations(),
-            _ => false,
+            Ok(snapshot)
+                if awaken_dispatch::NativeAttemptFootprint::decode(&snapshot)
+                    .is_ok_and(|proof| proof.entered_only_model_invocations()) =>
+            {
+                true
+            }
+            Ok(snapshot) => {
+                match observe_remote_work_containment(service, claim, &attempt, &snapshot).await {
+                    Ok(contained) => contained,
+                    Err(error) => {
+                        tracing::warn!(run_id = %claim.run_id.0, error = %error.message,
+                            "deferral keeps Session Work: remote containment is unreadable");
+                        false
+                    }
+                }
+            }
+            Err(_) => false,
         }
     } else {
         false
     };
     service
         .worker_work_release
-        .release(claim, &attempt, model_only)
+        .release(claim, &attempt, outside_environment_only)
         .await
         .map(|_| ())
+        .map_err(|error| ApplicationError::unavailable(error.to_string()))
+}
+
+async fn observe_remote_work_containment(
+    service: &WorkerDispatchService,
+    claim: &awaken_dispatch::RunClaim,
+    attempt: &awaken_dispatch::PhysicalAttempt,
+    snapshot: &awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot,
+) -> Result<bool, ApplicationError> {
+    let Some(guard) = service
+        .dispatch
+        .acquire_commit_authority(claim)
+        .await
+        .map_err(|error| ApplicationError::unavailable(error.to_string()))?
+    else {
+        return Ok(false);
+    };
+    let request = guard.request();
+    let admitted = guard.is_live_at(service.clock.now_ms())
+        && guard.observation().physical_attempt.as_ref() == Some(attempt)
+        && request.is_remote_session_root()
+        && service
+            .worker_work_release
+            .has_accepted_remote_operation(&request.activation, snapshot);
+    let session = awaken_session_types::SessionId::from(&request.session_thread_id().0);
+    let workspace = request.execution_scope.clone();
+    let activation = admitted.then(|| request.activation.clone());
+    // Read the original Root without holding D. Only the existing conditional
+    // release rechecks the occupied slot and obtains the exact Work tenure.
+    guard
+        .release()
+        .await
+        .map_err(ApplicationError::unavailable)?;
+    let Some(activation) = activation else {
+        return Ok(false);
+    };
+    service
+        .session_control
+        .matches_remote_reattachment(
+            &session,
+            None,
+            &activation,
+            workspace.as_ref().map(|scope| scope.0.as_str()),
+        )
+        .await
         .map_err(|error| ApplicationError::unavailable(error.to_string()))
 }
 

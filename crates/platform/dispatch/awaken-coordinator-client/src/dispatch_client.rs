@@ -827,6 +827,7 @@ impl awaken_dispatch_contract::DispatchClaimOwnership for HttpDispatchQueue {
                 "/v1/worker/dispatch/claim_is_current",
                 &RecoveryRequest {
                     claim: claim.clone(),
+                    include_operator_input: false,
                     identity: Some(self.worker_identity.clone()),
                     session_work_authority: None,
                     cached_prefix: None,
@@ -1180,6 +1181,7 @@ impl awaken_dispatch_contract::ClaimedCheckpointTransport for HttpDispatchQueue 
                 "/v1/worker/recovery/snapshot",
                 &RecoveryRequest {
                     claim: claim.clone(),
+                    include_operator_input: false,
                     identity: Some(self.worker_identity.clone()),
                     session_work_authority: session_work_authority.cloned(),
                     cached_prefix: cached,
@@ -1189,6 +1191,42 @@ impl awaken_dispatch_contract::ClaimedCheckpointTransport for HttpDispatchQueue 
             .await?;
         serde_json::from_value(value)
             .map_err(|error| DispatchError::Rejected(format!("decode recovery response: {error}")))
+    }
+
+    async fn load_operator_input(
+        &self,
+        claim: &RunClaim,
+        session_work_authority: Option<
+            &awaken_session_application_contract::SessionWorkAuthorityReceipt,
+        >,
+        verified_worker: Option<&awaken_worker_contract::WorkerIdentity>,
+    ) -> Result<awaken_dispatch_contract::OperatorInputRecovery, DispatchError> {
+        if verified_worker.is_some_and(|worker| worker != &self.worker_identity) {
+            return Err(DispatchError::Conflict(
+                "operator read Worker identity differs from the configured signer".into(),
+            ));
+        }
+        let value = self
+            .post_idempotent(
+                "/v1/worker/recovery/snapshot",
+                &RecoveryRequest {
+                    claim: claim.clone(),
+                    include_operator_input: true,
+                    cached_prefix: None,
+                    identity: Some(self.worker_identity.clone()),
+                    session_work_authority: session_work_authority.cloned(),
+                },
+                self.worker_id(),
+            )
+            .await?;
+        let selected = value.get("operator_input").ok_or_else(|| {
+            DispatchError::Unavailable(
+                "Coordinator did not return the explicitly selected operator evidence".into(),
+            )
+        })?;
+        serde_json::from_value(selected.clone()).map_err(|error| {
+            DispatchError::Unavailable(format!("decode selected operator evidence: {error}"))
+        })
     }
 }
 

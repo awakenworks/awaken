@@ -23,9 +23,8 @@ use tracing::Instrument;
 
 use awaken_agent_contract::agent::run::{Id as RunId, RunState};
 use awaken_agent_contract::observation::Observed;
-use awaken_agent_contract::stream::checkpoint::StreamCheckpointStore;
+use awaken_agent_contract::stream::checkpoint::{StreamCheckpointError, StreamCheckpointStore};
 use awaken_agent_contract::stream::sink::Sink as StreamSink;
-use awaken_agent_contract::thread::read::recovery::RunRecoverySource;
 use awaken_dispatch::{
     AttemptExecutionRequest as AttemptExecutionReq, BindSandboxRequest as BindSandboxReq,
     CheckpointRequest as CheckpointReq, ClaimNewRunRequest as ClaimNewRunReq,
@@ -48,6 +47,7 @@ use awaken_worker_transport_security::{
 mod claimed_preparation;
 mod credential_grant;
 mod live_stream;
+pub(crate) use claimed_preparation::require_current_claim;
 pub use claimed_preparation::require_worker_claimed_preparation;
 pub use credential_grant::WorkerCredentialGrantIssuers;
 mod registry_endpoints;
@@ -250,7 +250,7 @@ pub struct WorkerDispatchService {
     placement_policy: Arc<dyn PlacementPolicy>,
     registry_ttl_ms: u64,
     checkpoint: Arc<dyn StreamCheckpointStore>,
-    recovery: Arc<dyn RunRecoverySource>,
+    recovery: Arc<dyn awaken_dispatch_contract::ClaimedRunRecoverySource>,
     completion: Arc<dyn CompletionSink>,
     terminal_observer: Arc<dyn DispatchSettlementObserver>,
     stream_sink: Arc<dyn StreamSink>,
@@ -263,13 +263,13 @@ pub struct WorkerDispatchService {
         Arc<dyn awaken_session_execution_contract::SessionTerminalCleanupControl>,
     session_environment_bindings:
         Arc<dyn awaken_session_execution_contract::SessionEnvironmentBindingSink>,
-    session_coordination: Arc<dyn awaken_session_execution_contract::SessionAgentCoordination>,
-    conditional_model_admission:
-        Option<Arc<dyn awaken_session_execution_contract::ConditionalSessionModelAdmission>>,
+    session_coordination:
+        Arc<dyn awaken_session_execution_contract::RetainedSessionAgentCoordination>,
     conditional_realization_renewal:
         Option<Arc<dyn awaken_session_execution_contract::ConditionalSessionRealizationRenewal>>,
     session_work: Arc<dyn awaken_session_application_contract::SessionWorkerLeaseAuthority>,
     worker_work_release: Arc<dyn awaken_dispatch::ConditionalSessionWorkRelease>,
+    persistence: Arc<dyn awaken_session_application_contract::SessionPersistenceSource>,
     credential_grants: WorkerCredentialGrantIssuers,
     mcp_credential_grants: Arc<dyn awaken_session_execution_contract::SessionMcpCredentialGrants>,
     /// Brokered grants this Coordinator issued, by grant id, until they expire
@@ -304,6 +304,7 @@ impl WorkerDispatchService {
             coordination,
             session_work,
             worker_work_release,
+            persistence,
             authenticator,
             recovery,
             completion,
@@ -337,10 +338,10 @@ impl WorkerDispatchService {
             terminal_cleanup_control: terminal_cleanup,
             session_environment_bindings,
             session_coordination: coordination,
-            conditional_model_admission: None,
             conditional_realization_renewal: None,
             session_work,
             worker_work_release,
+            persistence,
             credential_grants,
             mcp_credential_grants,
             brokered_grants: awaken_sync::LeafLock::new(std::collections::BTreeMap::new()),
@@ -350,14 +351,14 @@ impl WorkerDispatchService {
         }
     }
 
-    /// Bind the condition-consuming application ports selected at startup.
+    /// Bind the condition-consuming realization renewal selected at startup.
+    /// Model admission consumes the condition through the retained
+    /// coordination's claimed entry, on the same selected source.
     #[must_use]
     pub fn with_session_publication(
         mut self,
-        model: Arc<dyn awaken_session_execution_contract::ConditionalSessionModelAdmission>,
         renewal: Arc<dyn awaken_session_execution_contract::ConditionalSessionRealizationRenewal>,
     ) -> Self {
-        self.conditional_model_admission = Some(model);
         self.conditional_realization_renewal = Some(renewal);
         self
     }
@@ -521,11 +522,12 @@ pub struct RegisteredDispatchDependencies {
         Arc<dyn awaken_session_execution_contract::SessionPreparationWorkRelease>,
     pub session_environment_bindings:
         Arc<dyn awaken_session_execution_contract::SessionEnvironmentBindingSink>,
-    pub coordination: Arc<dyn awaken_session_execution_contract::SessionAgentCoordination>,
+    pub coordination: Arc<dyn awaken_session_execution_contract::RetainedSessionAgentCoordination>,
     pub session_work: Arc<dyn awaken_session_application_contract::SessionWorkerLeaseAuthority>,
     pub worker_work_release: Arc<dyn awaken_dispatch::ConditionalSessionWorkRelease>,
+    pub persistence: Arc<dyn awaken_session_application_contract::SessionPersistenceSource>,
     pub authenticator: Arc<dyn WorkerRequestAuthenticator>,
-    pub recovery: Arc<dyn RunRecoverySource>,
+    pub recovery: Arc<dyn awaken_dispatch_contract::ClaimedRunRecoverySource>,
     pub completion: Arc<dyn CompletionSink>,
     pub terminal_observer: Arc<dyn DispatchSettlementObserver>,
     pub stream_sink: Arc<dyn StreamSink>,
@@ -852,11 +854,16 @@ async fn bind_claimed_session_work_authority(
         return Ok(claimed);
     }
     let session_id = claimed_run.request.session_thread_id().0.as_str();
+    // The store's cancellation fact selects the cause; the Session application
+    // decides from its own terminal read whether terminal control may hold
+    // NotRequired Work instead of the stopped Work it can never revive.
     let receipt = awaken_session_application_contract::acquire_session_work_receipt(
         service.session_work.as_ref(),
         &awaken_session_types::SessionId::from(session_id),
         &authority.owner,
-        awaken_session_application_contract::SessionWorkAcquisition::ClaimedRun,
+        awaken_session_application_contract::SessionWorkAcquisition::for_claimed_dispatch(
+            claimed_run.cancellation_requested,
+        ),
     )
     .await;
     let receipt = match receipt {
@@ -930,6 +937,16 @@ async fn claim_is_current(
     respond(result)
 }
 
+fn operator_projection_failure(error: awaken_dispatch::DispatchError) -> ApplicationError {
+    match error {
+        awaken_dispatch::DispatchError::Conflict(message) => ApplicationError::conflict(message),
+        awaken_dispatch::DispatchError::Unavailable(message) => {
+            ApplicationError::unavailable(message)
+        }
+        awaken_dispatch::DispatchError::Rejected(message) => ApplicationError::internal(message),
+    }
+}
+
 async fn recovery_snapshot(
     State(service): State<Arc<WorkerDispatchService>>,
     Extension(worker): Extension<VerifiedWorkerContext>,
@@ -946,6 +963,14 @@ async fn recovery_snapshot(
         if let crate::WorkerClaimPersistence::Postgres { checkpoints, .. } =
             &service.claim_persistence
         {
+            if request.include_operator_input {
+                let evidence = checkpoints.load_operator_input(
+                    &request.claim,
+                    request.session_work_authority.as_ref(),
+                    Some(&authority.snapshot.identity),
+                ).await.map_err(crate::worker_application_error)?;
+                return Ok(json!({ "operator_input": evidence }));
+            }
             let recovery = checkpoints
                 .load_recovery(
                     &request.claim,
@@ -963,11 +988,38 @@ async fn recovery_snapshot(
             .await
             .map_err(|error| ApplicationError::internal(error.to_string()))?
             .ok_or_else(|| ApplicationError::conflict("run claim is stale"))?;
-        let dispatch = guard.request();
+        let dispatch = guard.request().clone();
+        let source = service.recovery.clone().prepare_claimed_recovery(&guard);
+        let persistence = if dispatch.requires_session_work_authority() {
+            service.persistence.prepare_session_persistence(guard.resource_handle().clone())
+        } else { Ok(awaken_session_application_contract::ClaimedSessionPersistence::ordinary()) };
+        let physical_read = request.include_operator_input.then(|| guard.require_operator_input_attempt(&request.claim));
+        let claim_live = guard.is_live_at(service.clock.now_ms());
+        // The claimed row's cancellation fact selects the Work recheck cause;
+        // like the facts above it is read here, so the recovery future never
+        // captures the claim guard.
+        let recheck = awaken_session_application_contract::SessionWorkAcquisition::for_claimed_dispatch_recheck(
+            guard.observation().cancellation_requested,
+        );
+        let recovered = async {
+        let source = source.map_err(|error| ApplicationError::internal(error.to_string()))?;
         if dispatch.run_id() != &request.claim.run_id {
             return Err(ApplicationError::invalid(
                 "guarded dispatch does not match the recovery claim",
             ));
+        }
+        if request.include_operator_input {
+            if !claim_live {
+                return Err(ApplicationError::conflict("operator read claim expired"));
+            }
+            if dispatch.durable_operator_boundary() == awaken_agent_contract::agent::operator_input::DurableInput::Unsupported {
+                return Err(ApplicationError::invalid("frozen Run does not require a durable operator executor/reader"));
+            }
+            let physical = physical_read.expect("selected operator projection prepares its original guard read").await
+                .map_err(operator_projection_failure)?;
+            if physical.binding.as_ref().map(|binding| binding.worker()) != Some(&authority.snapshot.identity) {
+                return Err(ApplicationError::conflict("operator read physical Worker binding differs from authenticated incarnation"));
+            }
         }
         let session = dispatch.session_thread_id();
         match (
@@ -993,12 +1045,19 @@ async fn recovery_snapshot(
                         "Session recovery Work authority identity does not match the claim",
                     ));
                 }
+                let sources = persistence.as_ref().map_err(|error| ApplicationError::internal(error.to_string()))?;
+                let _repository = sources.repository().map_err(|error| ApplicationError::internal(error.to_string()))?;
+                let _leases = sources.leases().map_err(|error| ApplicationError::internal(error.to_string()))?;
+                // Re-observe with the claim-time cause's renewal counterpart:
+                // a cancelled row's NotRequired receipt stays valid only while
+                // its Session is terminal and no Work lease is renewable.
                 let observed = service
                     .session_work
-                    .acquire_session_work(
+                    .acquire_claimed_session_work(
+                        sources,
                         &awaken_session_types::SessionId::from(&session.0),
                         &authority.owner,
-                        awaken_session_application_contract::SessionWorkAcquisition::RealizationRenewal,
+                        recheck,
                     )
                     .await
                     .map_err(|error| ApplicationError::unavailable(error.to_string()))?;
@@ -1009,31 +1068,66 @@ async fn recovery_snapshot(
                 }
             }
         }
+        let cached_prefix = if request.include_operator_input { None } else { request.cached_prefix };
+        // Object Dispatch persistence owns its conditional committed-truth
+        // read; every other topology reads the source selected at this guard.
         let recovery = if let crate::WorkerClaimPersistence::Object(persistence) = &service.claim_persistence {
-            guard.release().await.map_err(ApplicationError::unavailable)?;
             persistence
                 .checkpoints
                 .load_recovery(
                     &request.claim,
                     request.session_work_authority.as_ref(),
-                    request.cached_prefix,
+                    cached_prefix,
                 )
                 .await
                 .map_err(|error| ApplicationError::unavailable(error.to_string()))?
         } else {
-            service
-                .recovery
+            source
                 .load_recovery(
                     dispatch.session_thread_id(),
                     dispatch.thread_id(),
                     dispatch.run_id(),
-                    request.cached_prefix,
+                    cached_prefix,
                 )
                 .await
                 .map_err(|error| ApplicationError::internal(error.to_string()))?
         };
-        serde_json::to_value(recovery)
-            .map_err(|error| ApplicationError::internal(error.to_string()))
+        if request.include_operator_input {
+            let selected = persistence.as_ref().map_err(|error| ApplicationError::unavailable(error.to_string()))?;
+            let accepted = selected
+                .accepted_operator_inputs(
+                    &awaken_session_types::SessionId::from(&session.0),
+                    dispatch.run_id(),
+                )
+                .await
+                .map_err(|error| match error.kind {
+                    awaken_runtime_contract::runs::RunErrorKind::Conflict => {
+                        ApplicationError::conflict(error.message)
+                    }
+                    _ => ApplicationError::unavailable(error.message),
+                })?;
+            return Ok((recovery, Some(accepted)));
+        }
+        Ok((recovery, None))
+        }.await;
+        let recovered = match recovered {
+            Err(error) => Err(error),
+            Ok((recovery, None)) => serde_json::to_value(recovery).map_err(|error| ApplicationError::internal(error.to_string())),
+            Ok((recovery, Some(accepted))) => {
+                 let snapshot = match recovery {
+                     awaken_agent_contract::thread::read::recovery::LoadedRunRecovery::Full { snapshot, .. } => *snapshot,
+                     awaken_agent_contract::thread::read::recovery::LoadedRunRecovery::Reuse { .. } => return Err(ApplicationError::invalid("operator selection requires a complete current snapshot")),
+                 };
+                let evidence = guard.read_operator_inputs(snapshot, accepted).await;
+                match evidence {
+                    Err(error) => Err(operator_projection_failure(error)),
+                    Ok(_) if !guard.is_live_at(service.clock.now_ms()) => Err(ApplicationError::conflict("operator read expired before publication")),
+                    Ok(evidence) => Ok(json!({ "operator_input": evidence })),
+                }
+            }
+        };
+        guard.release_after(recovered).await
+            .map_err(ApplicationError::unavailable)?
     }
     .await;
     respond(result)
@@ -1085,6 +1179,24 @@ async fn checkpoint_authority(
     Ok(())
 }
 
+// Independent Dispatch retains no PostgreSQL scope. A resource here signals
+// inconsistent composition, not permission to fall back to ordinary pool I/O.
+// PostgreSQL checkpoint operations have already selected their typed owner.
+fn independent_checkpoint_source(
+    checkpoint: &Arc<dyn StreamCheckpointStore>,
+    guard: &awaken_dispatch_contract::CommitEpochGuard,
+) -> Result<Arc<dyn StreamCheckpointStore>, ApplicationError> {
+    if guard.has_resource() {
+        return Err(ApplicationError::internal(
+            StreamCheckpointError::Storage(
+                "checkpoint source does not support the retained transaction resource".into(),
+            )
+            .to_string(),
+        ));
+    }
+    Ok(checkpoint.clone())
+}
+
 async fn get_checkpoint(
     State(service): State<Arc<WorkerDispatchService>>,
     Extension(worker): Extension<VerifiedWorkerContext>,
@@ -1109,29 +1221,34 @@ async fn get_checkpoint(
                 .map_err(object_persistence_error)?;
             return Ok(json!({ "checkpoint": outcome, "claim_verified": true }));
         }
-        let Some(guard) = service
+        let guard = service
             .dispatch
             .lock_commit_epoch(&request.claim)
             .await
             .map_err(|error| ApplicationError::internal(error.to_string()))?
-        else {
-            return Err(ApplicationError::conflict(
-                "checkpoint claim is no longer current",
-            ));
+            .ok_or_else(|| ApplicationError::conflict("checkpoint claim is no longer current"))?;
+        // Stale authorization is not row absence. A real read and actual
+        // completion must precede every present/absent wire observation.
+        let prepared = if guard.is_live_at(service.clock.now_ms()) {
+            independent_checkpoint_source(&service.checkpoint, &guard)
+        } else {
+            Err(ApplicationError::conflict("checkpoint claim has expired"))
         };
-        if !guard.is_live_at(service.clock.now_ms()) {
-            return Err(ApplicationError::conflict("checkpoint claim has expired"));
-        }
-        // The wire carries only present-or-absent. An observation that
-        // established nothing must therefore leave as a transport failure, so a
-        // remote worker never decodes ignorance as a `null` checkpoint.
-        match service.checkpoint.get(&request.claim.run_id.0).await {
-            Observed::Present(checkpoint) => {
-                Ok(json!({ "checkpoint": checkpoint, "claim_verified": true }))
+        let observed = async {
+            let source = prepared?;
+            match source.get(&request.claim.run_id.0).await {
+                Observed::Present(checkpoint) => {
+                    Ok(json!({ "checkpoint": checkpoint, "claim_verified": true }))
+                }
+                Observed::Absent => Ok(json!({ "checkpoint": null, "claim_verified": true })),
+                Observed::Unknown(cause) => Err(ApplicationError::internal(cause.to_string())),
             }
-            Observed::Absent => Ok(json!({ "checkpoint": null, "claim_verified": true })),
-            Observed::Unknown(cause) => Err(ApplicationError::internal(cause.to_string())),
         }
+        .await;
+        guard
+            .release_after(observed)
+            .await
+            .map_err(ApplicationError::unavailable)?
     }
     .await;
     respond(result)
@@ -1177,15 +1294,25 @@ async fn put_checkpoint(
         else {
             return Ok(json!({ "applied": false }));
         };
-        if !guard.is_live_at(service.clock.now_ms()) {
-            return Ok(json!({ "applied": false }));
+        let prepared = guard
+            .is_live_at(service.clock.now_ms())
+            .then(|| independent_checkpoint_source(&service.checkpoint, &guard));
+        let stored = async {
+            let Some(prepared) = prepared else {
+                return Ok(json!({ "applied": false }));
+            };
+            let source = prepared?;
+            source
+                .put(checkpoint)
+                .await
+                .map_err(|error| ApplicationError::internal(error.to_string()))?;
+            Ok(json!({ "applied": true }))
         }
-        service
-            .checkpoint
-            .put(checkpoint)
+        .await;
+        guard
+            .release_after(stored)
             .await
-            .map_err(|error| ApplicationError::internal(error.to_string()))?;
-        Ok(json!({ "applied": true }))
+            .map_err(ApplicationError::unavailable)?
     }
     .await;
     respond(result)
@@ -1223,15 +1350,25 @@ async fn delete_checkpoint(
         else {
             return Ok(json!({ "applied": false }));
         };
-        if !guard.is_live_at(service.clock.now_ms()) {
-            return Ok(json!({ "applied": false }));
+        let prepared = guard
+            .is_live_at(service.clock.now_ms())
+            .then(|| independent_checkpoint_source(&service.checkpoint, &guard));
+        let deleted = async {
+            let Some(prepared) = prepared else {
+                return Ok(json!({ "applied": false }));
+            };
+            let source = prepared?;
+            source
+                .delete(&request.claim.run_id.0)
+                .await
+                .map_err(|error| ApplicationError::internal(error.to_string()))?;
+            Ok(json!({ "applied": true }))
         }
-        service
-            .checkpoint
-            .delete(&request.claim.run_id.0)
+        .await;
+        guard
+            .release_after(deleted)
             .await
-            .map_err(|error| ApplicationError::internal(error.to_string()))?;
-        Ok(json!({ "applied": true }))
+            .map_err(ApplicationError::unavailable)?
     }
     .await;
     respond(result)
@@ -1354,15 +1491,11 @@ async fn settle(
         };
         // Preserve one exact prefix for both terminal publication and foreground
         // completion; a post-settle read could lose the physical Session owner.
-        let committed_state = match recovery {
+        let prefix = match recovery {
             Ok(Some(snapshot))
                 if snapshot.thread_id == thread_id && snapshot.claimed_run_id == claim.run_id =>
             {
-                snapshot
-                    .runs
-                    .iter()
-                    .find(|record| record.id == claim.run_id && record.thread_id == thread_id)
-                    .map(|record| record.state.clone())
+                Some(Arc::new(snapshot))
             }
             Ok(None) => return Ok(json!({ "settled": false })),
             Ok(Some(_)) if terminal_observer.is_some() => {
@@ -1379,6 +1512,13 @@ async fn settle(
             // and coordinated settlement below still requires matching truth.
             Err(_) => None,
         };
+        let committed_state = match prefix.as_ref() {
+            Some(prefix) => prefix.run_record(&claim.run_id)
+                .map_err(|error| RealizationHttpError::from(ApplicationError::unavailable(error.to_string())))?
+                .map(|record| record.state.clone()),
+            None => None,
+        };
+
         let Some(guard) = service
             .dispatch
             .acquire_commit_authority(&claim)
@@ -1445,6 +1585,7 @@ async fn settle(
                     &claim,
                     committed_state,
                     cancellation_requested,
+                    prefix.clone(),
                 )
                 .instrument(observation)
                 .await
@@ -1584,10 +1725,77 @@ impl<
 
 #[cfg(test)]
 mod application_response_tests {
+    #[test]
+    fn independent_checkpoint_reuses_only_the_original_unretained_source() {
+        // C1 original Independent guard has no resource / unexpectedly has an
+        // opaque resource. R1 no resource => exact same SDK Arc; R2 resource =>
+        // original Internal storage error before a source can escape to IO.
+        // Typed PG verbs return through their selected owner before this helper;
+        // live transaction/pool affinity is tested by the original PG cases.
+        use awaken_dispatch_contract::{
+            CommitEpochGuard, CommitEpochObservation, PhysicalAttemptSlot, RunDispatch,
+        };
+        let checkpoint: std::sync::Arc<dyn super::StreamCheckpointStore> =
+            std::sync::Arc::new(awaken_store_inmem::MemoryStreamCheckpointStore::new());
+        let observation = CommitEpochObservation {
+            request: RunDispatch::new(awaken_dispatch_testkit::worker_http::activation(
+                "independent-checkpoint",
+            )),
+            expires_ms: 10,
+            cancellation_requested: false,
+            physical_slot: PhysicalAttemptSlot::Empty,
+            physical_attempt: None,
+        };
+        let ordinary = CommitEpochGuard::new((), observation.clone());
+        let selected = super::independent_checkpoint_source(&checkpoint, &ordinary).unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(&selected, &checkpoint),
+            "R1 exact original SDK source"
+        );
+        let retained = CommitEpochGuard::new_releasing_with_resource(
+            std::sync::Arc::new(()),
+            async { Ok(()) },
+            observation,
+        );
+        let error = super::independent_checkpoint_source(&checkpoint, &retained)
+            .err()
+            .expect("R2 no retained-to-ordinary fallback");
+        assert_eq!(error.kind, super::ApplicationErrorKind::Internal);
+        assert_eq!(
+            error.message,
+            "stream checkpoint storage unavailable: checkpoint source does not support the retained transaction resource"
+        );
+    }
+
     use super::respond;
     use awaken_session_execution_contract::ApplicationError;
     use axum::{Json, http::StatusCode};
     use serde_json::json;
+
+    #[test]
+    fn operator_projection_preserves_read_uncertainty_separately_from_lost_physical_authority() {
+        // E1 actual epoch/open/binding conflict -> 409. E2 SQL/resource/acquire
+        // Unavailable -> 503; E3 malformed/uninstalled read source -> 500.
+        // Neither read failure becomes Fenced just because its text names a
+        // claim; the existing client retains ambiguity/current-owner Defer.
+        for (error, expected) in [
+            (
+                awaken_dispatch::DispatchError::Conflict("physical lost".into()),
+                StatusCode::CONFLICT,
+            ),
+            (
+                awaken_dispatch::DispatchError::Unavailable("claim SQL failed".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                awaken_dispatch::DispatchError::Rejected("source not installed".into()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            ),
+        ] {
+            let (status, _) = respond(Err(super::operator_projection_failure(error)));
+            assert_eq!(status, expected);
+        }
+    }
 
     #[test]
     fn application_response_preserves_original_success_and_each_error_cause() {

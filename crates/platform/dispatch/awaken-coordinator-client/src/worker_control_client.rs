@@ -399,6 +399,33 @@ impl WorkerControlClient {
             .await
     }
 
+    pub async fn observe_remote_reattachment(
+        &self,
+        identity: &WorkerIdentity,
+        claim: &RunClaim,
+        session_id: &str,
+        work: &awaken_session_application_contract::SessionWorkAuthorityReceipt,
+    ) -> Result<bool, ClaimedSessionControlError> {
+        let body = self
+            .realization_response(
+                "/v1/worker/session/resume",
+                json!({
+                    "identity": identity,
+                    "claim": claim,
+                    "session_id": session_id,
+                    "session_work_authority": work,
+                    "observe_remote_reattachment": true,
+                }),
+            )
+            .await
+            .map_err(ClaimedSessionControlError::from)?;
+        body.get("remote_reattachment")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| {
+                ClaimedSessionControlError::new("missing remote reattachment observation")
+            })
+    }
+
     pub async fn resume_session(
         &self,
         identity: &WorkerIdentity,

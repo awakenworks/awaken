@@ -309,7 +309,7 @@ struct Fixture {
     old: RunClaim,
     next: RunClaim,
     binding: AttemptExecutionBinding,
-    recovery: Arc<dyn RunRecoverySource>,
+    recovery: Arc<dyn awaken_dispatch_contract::ClaimedRunRecoverySource>,
     thread_id: awaken_agent_contract::agent::thread::Id,
     address: String,
     worker: WorkerIdentity,
@@ -439,30 +439,33 @@ impl Fixture {
             owns_evidence: Mutex::new(false),
         });
         let thread_id = request_thread_id(&tag);
-        let recovery: Arc<dyn RunRecoverySource> = Arc::new(StaticRecoverySource {
-            snapshot: RunRecoverySnapshot {
-                thread_id: thread_id.clone(),
-                claimed_run_id: old.run_id.clone(),
-                runs: vec![RunRecord {
-                    id: old.run_id.clone(),
+        let recovery: Arc<dyn awaken_dispatch_contract::ClaimedRunRecoverySource> =
+            Arc::new(StaticRecoverySource {
+                snapshot: RunRecoverySnapshot {
                     thread_id: thread_id.clone(),
-                    // Settlement of a recovered terminal claim requires the
-                    // committed Ended truth the stop fixtures recover from.
-                    state: RunState::Ended(awaken_agent_contract::agent::run::EndCause::NaturalEnd),
-                }],
-                latest_run_id: None,
-                messages: Vec::new(),
-                message_commit_cursors: Vec::new(),
-                commit_timestamps: Default::default(),
-                state: Vec::new(),
-                state_commit_cursors: Vec::new(),
-                events: Vec::new(),
-                resume_tickets: Vec::new(),
-                thread_version: 1,
-                store_cursor: 1,
-                next_commit_ordinal: 1,
-            },
-        });
+                    claimed_run_id: old.run_id.clone(),
+                    runs: vec![RunRecord {
+                        id: old.run_id.clone(),
+                        thread_id: thread_id.clone(),
+                        // Settlement of a recovered terminal claim requires the
+                        // committed Ended truth the stop fixtures recover from.
+                        state: RunState::Ended(
+                            awaken_agent_contract::agent::run::EndCause::NaturalEnd,
+                        ),
+                    }],
+                    latest_run_id: None,
+                    messages: Vec::new(),
+                    message_commit_cursors: Vec::new(),
+                    commit_timestamps: Default::default(),
+                    state: Vec::new(),
+                    state_commit_cursors: Vec::new(),
+                    events: Vec::new(),
+                    resume_tickets: Vec::new(),
+                    thread_version: 1,
+                    store_cursor: 1,
+                    next_commit_ordinal: 1,
+                },
+            });
         let service = WorkerDispatchService::new(RegisteredDispatchDependencies {
             lease_policy: Arc::new(FixedWorkerLeasePolicy::new(budget)),
             registry_ttl_ms: 10_000,
@@ -2885,5 +2888,17 @@ impl awaken_agent_contract::thread::read::committed_thread_view::CommittedThread
         awaken_agent_contract::agent::awaiting::ResumeTicket,
     )> {
         unreachable!("terminal-stop admission does not resume work")
+    }
+}
+
+impl awaken_dispatch_contract::ClaimedRunRecoverySource for StaticRecoverySource {
+    fn prepare_claimed_recovery(
+        self: Arc<Self>,
+        guard: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<
+        Arc<dyn awaken_agent_contract::thread::read::recovery::RunRecoverySource>,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        guard.prepare_unshared_recovery(self)
     }
 }

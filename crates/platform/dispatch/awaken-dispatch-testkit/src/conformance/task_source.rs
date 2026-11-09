@@ -13,7 +13,8 @@ async fn task_sources_share_the_original_done_transaction(
     }
     // R1 actual Task plugin / private input demand => original request retained;
     // R2 plain / forged advertised capability / only a descendant has Task =>
-    // no full payload. The same production predicate owns codec+retention.
+    // no full payload. A report keeps its exact source after Done only with
+    // the transferred activity; report retention adds no Task codec demand.
     // R3 wrong epoch Done => Fenced and unchanged Live source/no completion;
     // R4 actual Done => one immutable completion + exact settled row source,
     // no claimable row. R5 exact replay/read => same source/feed, no resurrection.
@@ -25,6 +26,8 @@ async fn task_sources_share_the_original_done_transaction(
         "plain",
         "capability-only",
         "descendant-only",
+        "report",
+        "report-without-activity",
     ] {
         clock.set(700_000);
         let tag = format!("task-source-{mode}");
@@ -44,18 +47,39 @@ async fn task_sources_share_the_original_done_transaction(
                 descendant.resolved_spec.plugin_ids.push("background_task".into());
                 request.agent_publications.push(descendant);
             }
+            "report" | "report-without-activity" => {
+                use awaken_agent_contract::agent::message::{Id, Message, Role};
+                request.session_thread_id = Some(request.thread_id().clone());
+                request.session_activity_epoch = (mode == "report").then_some(1);
+                request.activation.input = vec![Message::text(
+                    Id::agent_thread_report(&RunId("source-child".into())),
+                    Role::User,
+                    "original child report",
+                )];
+            }
             _ => {}
         }
         // C0 publish intrinsic codec demand only after the plugin/private
         // inputs are final. The compiler reads those inputs, so R2's plain,
         // capability-only and descendant-only rows keep their classification.
         request = request.with_worker_codec_requirements();
-        let eligible = matches!(mode, "plugin" | "private");
+        let needs_task_codec = matches!(mode, "plugin" | "private");
+        let eligible = needs_task_codec || mode == "report";
         assert_eq!(
             request.needs_background_task_control(),
-            eligible,
+            needs_task_codec,
             "R1/R2 {mode}"
         );
+        if mode == "report-without-activity" {
+            assert!(
+                matches!(
+                    store.enqueue(request).await,
+                    Err(DispatchError::Rejected(_))
+                ),
+                "R2 a report without its transferred activity cannot enter or retain admission state"
+            );
+            continue;
+        }
         store.enqueue(request.clone()).await.unwrap();
         let claimed = store
             .claim_run(

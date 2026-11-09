@@ -76,11 +76,25 @@ pub async fn assert_session_reply_activity_rotation_conformance_with_clock(
         message_id: format!("{ns}-extension-reply"),
         run_id: extension.run_id().clone(),
         thread_id: extension_parent.clone(),
-        correlation_id: format!("{ns}-extension-correlation"),
+        payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+            format!("{ns}-extension-correlation"),
+            ResumeResult::Input("tool data".into()),
+            Vec::new(),
+        ),
         available_at_ms: None,
-        context_messages: Vec::new(),
-        result: ResumeResult::Input("tool data".into()),
     };
+    // SR1 no intake facts -> None, with no relay or admission side effect.
+    assert!(
+        store
+            .observe_session_resume_input(
+                extension.run_id(),
+                &extension_input.delivery().unwrap().correlation_id,
+                &extension_input.message_id
+            )
+            .await
+            .expect("SR1 original read source")
+            .is_none()
+    );
     assert!(
         store
             .stage_session_resume(extension_input.clone(), &parent, None, None)
@@ -101,6 +115,43 @@ pub async fn assert_session_reply_activity_rotation_conformance_with_clock(
             .await
             .expect("stage extension")
     );
+    // SR2 Outbox before relay + same complete input also present in Inbox ->
+    // one accepted stage fact, never conflict/consumption. Each physical copy
+    // remains untouched; original relay/claim still delivers exactly once.
+    store
+        .append(extension_input.clone())
+        .await
+        .expect("SR2 equal relay overlap");
+    let staged = store
+        .observe_session_resume_input(
+            extension.run_id(),
+            &extension_input.delivery().unwrap().correlation_id,
+            &extension_input.message_id,
+        )
+        .await
+        .expect("SR2 atomic evidence")
+        .expect("SR2 accepted intake");
+    assert!(staged.inputs.iter().all(|input| input == &extension_input));
+    assert_eq!(staged.request.run_id(), extension.run_id());
+    assert_eq!(
+        store.list(&extension_parent).await.unwrap().len(),
+        1,
+        "SR2 read consumed nothing"
+    );
+    let other_operation = store
+        .observe_session_resume_input(
+            extension.run_id(),
+            &extension_input.delivery().unwrap().correlation_id,
+            "different-operation",
+        )
+        .await
+        .expect("SR3 retained candidate facts are not an acceptance decision")
+        .unwrap();
+    assert_eq!(
+        other_operation.inputs,
+        vec![extension_input.clone()],
+        "SR3 original id/payload remain visible for the Runtime audit join; no rewritten candidate"
+    );
     assert!(
         !store
             .stage_session_resume(extension_input.clone(), &extension_parent, None, None)
@@ -109,7 +160,7 @@ pub async fn assert_session_reply_activity_rotation_conformance_with_clock(
     );
     let mut conflicting = extension_input.clone();
     conflicting.message_id.push_str("-other");
-    conflicting.result = ResumeResult::Input("changed".into());
+    conflicting.delivery_mut().unwrap().result = ResumeResult::Input("changed".into());
     assert!(
         store
             .stage_session_resume(conflicting, &extension_parent, None, None)
@@ -154,10 +205,12 @@ pub async fn assert_session_reply_activity_rotation_conformance_with_clock(
         message_id: format!("{ns}-activity-unbound-reply"),
         run_id: unbound.run_id().clone(),
         thread_id: unbound.thread_id().clone(),
-        correlation_id: format!("{ns}-activity-unbound-correlation"),
+        payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+            format!("{ns}-activity-unbound-correlation"),
+            ResumeResult::Input("adopt exact foreground run".to_string()),
+            Vec::new(),
+        ),
         available_at_ms: None,
-        context_messages: Vec::new(),
-        result: ResumeResult::Input("adopt exact foreground run".to_string()),
     };
     assert!(
         store
@@ -245,14 +298,16 @@ pub async fn assert_session_reply_activity_rotation_conformance_with_clock(
         message_id: format!("{ns}-activity-reply"),
         run_id: initial.run_id().clone(),
         thread_id: child.clone(),
-        correlation_id: format!("{ns}-activity-correlation"),
+        payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+            format!("{ns}-activity-correlation"),
+            ResumeResult::Input("approved".to_string()),
+            vec![Message::text(
+                MessageId(format!("{ns}-activity-system")),
+                Role::System,
+                "reply context",
+            )],
+        ),
         available_at_ms: None,
-        context_messages: vec![Message::text(
-            MessageId(format!("{ns}-activity-system")),
-            Role::System,
-            "reply context",
-        )],
-        result: ResumeResult::Input("approved".to_string()),
     };
     assert!(
         store
@@ -280,6 +335,19 @@ pub async fn assert_session_reply_activity_rotation_conformance_with_clock(
             .expect("AR1 stage committed resume on reconstructed Pending row"),
         "AR1/E2+E9+E10"
     );
+    // SR4 source and full System/context payload come from one original
+    // snapshot. This historical observation does not replay the new-stage CAS.
+    let observed = store
+        .observe_session_resume_input(
+            initial.run_id(),
+            &input.delivery().unwrap().correlation_id,
+            &input.message_id,
+        )
+        .await
+        .expect("SR4 read stage")
+        .unwrap();
+    assert!(observed.inputs.iter().all(|stored| stored == &input));
+    assert_eq!(observed.request.session_activity_epoch, Some(resumed_epoch));
 
     // The activity coordinate is mutable queue state, not caller-owned Run
     // identity. A different replay value is accepted but cannot overwrite the
@@ -349,10 +417,12 @@ pub async fn assert_session_reply_activity_rotation_conformance_with_clock(
         message_id: input.message_id.clone(),
         run_id: RunId(format!("{ns}-activity-unrelated-run")),
         thread_id: unrelated_thread.clone(),
-        correlation_id: format!("{ns}-activity-unrelated-correlation"),
+        payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+            format!("{ns}-activity-unrelated-correlation"),
+            ResumeResult::Input("unrelated payload".to_string()),
+            Vec::new(),
+        ),
         available_at_ms: None,
-        context_messages: Vec::new(),
-        result: ResumeResult::Input("unrelated payload".to_string()),
     };
     assert!(
         store
@@ -360,6 +430,19 @@ pub async fn assert_session_reply_activity_rotation_conformance_with_clock(
             .await
             .expect("AR6 append unrelated reused id"),
         "AR6/E1 setup"
+    );
+    // SR5 id OR correlation selection retains both conflicting source facts;
+    // a raw matching id under a foreign Run/Thread is never accepted absence.
+    assert!(
+        store
+            .observe_session_resume_input(
+                initial.run_id(),
+                &input.delivery().unwrap().correlation_id,
+                &input.message_id
+            )
+            .await
+            .is_err(),
+        "SR5 foreign same-id source is rejected"
     );
     assert!(
         store
@@ -403,7 +486,7 @@ pub async fn assert_session_reply_activity_rotation_conformance_with_clock(
 
     let mut competing = input.clone();
     competing.message_id = format!("{ns}-activity-competing-reply");
-    competing.result = ResumeResult::Input("denied".to_string());
+    competing.delivery_mut().unwrap().result = ResumeResult::Input("denied".to_string());
     assert!(
         store
             .stage_session_resume(
@@ -544,10 +627,12 @@ pub async fn assert_session_reply_activity_rotation_conformance_with_clock(
         message_id: format!("{ns}-activity-race-resume"),
         run_id: race.run_id().clone(),
         thread_id: race.thread_id().clone(),
-        correlation_id: format!("{ns}-activity-race-correlation"),
+        payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+            format!("{ns}-activity-race-correlation"),
+            ResumeResult::Continue,
+            Vec::new(),
+        ),
         available_at_ms: None,
-        context_messages: Vec::new(),
-        result: ResumeResult::Continue,
     };
     assert!(
         store
@@ -644,10 +729,12 @@ pub async fn assert_atomic_report_continuation_conformance_with_clock(
             message_id,
             run_id: request.run_id().clone(),
             thread_id: request.thread_id().clone(),
-            correlation_id: String::new(),
+            payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+                String::new(),
+                ResumeResult::Input(content.to_string()),
+                Vec::new(),
+            ),
             available_at_ms: None,
-            context_messages: Vec::new(),
-            result: ResumeResult::Input(content.to_string()),
         };
     let primary = thread_id(ns, "report-primary");
     let message_id = format!("{ns}-terminal-report");
@@ -1193,4 +1280,360 @@ pub async fn assert_atomic_report_continuation_conformance_with_clock(
             .any(|summary| summary.run_id == *wrong_run.run_id()),
         "RC14 a wrong binding leaves no half dispatch"
     );
+}
+
+/// O1 stage != Inbox; O2 exact replay immutable/full-payload conflict; O3
+/// Operator-only Awaiting never wakes (broad/exact/depth); O4 due Delivery still
+/// wakes and Awaiting deletes only consumed Delivery; O5 Done cleans original
+/// Run pending and positive exact completion suppresses late Operator orphan;
+/// O6 unknown Operator retains stage/error while independent Delivery relays.
+/// These rules execute through the same Memory/SQLite/PG conformance entry.
+async fn operator_input_storage_conforms<S: ConformanceDispatch + Inbox + Outbox>(
+    store: &S,
+    ns: &str,
+) {
+    // O0 is an explicit fixture precondition for the GLOBAL broad/depth
+    // controls below; exact Run no-wake is also checked independently.
+    assert!(
+        store.list_dispatches().await.unwrap().is_empty(),
+        "O0 isolated input conformance queue"
+    );
+    use awaken_agent_contract::agent::operator_input::{OperatorInput, OperatorInputPosition};
+    use awaken_dispatch_contract::PendingInputPayload;
+    let request = dispatch(ns, "operator-run", "operator-thread");
+    let thread = request.thread_id().clone();
+    let request = current_session_command(request.for_session(thread.clone()));
+    // Use the original root reservation/activity publication; no ordinary
+    // enqueue bypass or caller-invented executable Session intent.
+    store
+        .reserve_session_run(request.clone(), LEASE_MS)
+        .await
+        .unwrap();
+    store
+        .activate_session_run_reservation(request.run_id(), &thread, 1)
+        .await
+        .unwrap();
+    let operator = |id: &str, ordinal, input| PendingInput {
+        message_id: format!("{ns}-operator-{id}"),
+        run_id: request.run_id().clone(),
+        thread_id: thread.clone(),
+        available_at_ms: None,
+        payload: PendingInputPayload::Operator {
+            position: OperatorInputPosition {
+                admitted_revision: 42,
+                event_ordinal: ordinal,
+            },
+            input,
+        },
+    };
+    let guidance = operator(
+        "guidance",
+        0,
+        OperatorInput::Guidance {
+            text: "preserve my draft".into(),
+        },
+    );
+    let pause = operator("pause", 1, OperatorInput::Pause {});
+    let operator_worker = ready_dispatch_worker(ns, "operator");
+    let operator_identity = operator_worker.identity.clone();
+    assert!(store.stage(guidance.clone()).await.unwrap(), "O1");
+    let before = store
+        .observe_session_operator_input(request.run_id(), &guidance.message_id)
+        .await
+        .unwrap();
+    assert_eq!(before.staged, vec![guidance.clone()], "O1");
+    assert!(
+        before.materialized.is_empty(),
+        "O1 stage is not materialization"
+    );
+    assert!(
+        !store.stage(guidance.clone()).await.unwrap(),
+        "O2 exact stage"
+    );
+    let mut changed = guidance.clone();
+    changed.payload = PendingInputPayload::Operator {
+        position: OperatorInputPosition {
+            admitted_revision: 42,
+            event_ordinal: 0,
+        },
+        input: OperatorInput::Pause {},
+    };
+    assert!(
+        store.stage(changed).await.is_err(),
+        "O2 changed kind refuses"
+    );
+    store.stage(pause.clone()).await.unwrap();
+    assert_eq!(store.relay().await.unwrap(), 2);
+    let after = store
+        .observe_session_operator_input(request.run_id(), &guidance.message_id)
+        .await
+        .unwrap();
+    assert!(after.staged.is_empty());
+    assert_eq!(
+        after.materialized,
+        vec![guidance.clone()],
+        "O1 actual Inbox"
+    );
+    assert!(
+        store
+            .edit(&guidance.message_id, 1, ResumeResult::Continue)
+            .await
+            .is_err(),
+        "O2 immutable edit"
+    );
+    assert!(
+        store.retract(&guidance.message_id, 1).await.is_err(),
+        "O2 immutable retract"
+    );
+    let claim = store
+        .claim_run_compatible(request.run_id(), &operator_worker, LEASE_MS)
+        .await
+        .unwrap()
+        .unwrap();
+    // O7/O8 a bound physical entry requires the exact assignment persisted by
+    // compatible claim. A raw legacy claim cannot acquire a registered binding
+    // merely by reusing the Worker's owner string. Other no-wake/foreign/closing
+    // assertions below retain their original negative oracle.
+    assert_eq!(
+        claim.assignment.as_ref().unwrap().identity,
+        operator_identity
+    );
+    // O7 the same held claim observes actual queue locations without taking
+    // its authority/pool again (Memory state-only; SQLite held authority;
+    // PG retained connection). No physical slot -> refusal, not active from
+    // ExactClaim. O8 actual open bound slot -> exact identity; foreign epoch
+    // remains refused. Reading never consumes input or writes Applied.
+    let exact = awaken_worker_contract::RunClaim::from(&claim.lease);
+    // The law is backend-neutral: the store's exact commit authority (a held
+    // row lock or a conditional engine observation) carries the backend's
+    // own operator reads. Every backend passes the same O7/O8 rows.
+    let guard = store
+        .acquire_commit_authority(&exact)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        guard.require_operator_input_attempt(&exact).await.is_err(),
+        "O7 absent physical"
+    );
+    assert_eq!(
+        guard
+            .observe_operator_input(&guidance.message_id)
+            .await
+            .unwrap()
+            .materialized,
+        vec![guidance.clone()],
+        "O7 same guarded Inbox"
+    );
+    guard.release().await.unwrap();
+    let binding = awaken_dispatch_contract::dispatch::AttemptExecutionBinding::new(
+        operator_identity.clone(),
+        "test-provider",
+        format!("{ns}-physical"),
+    )
+    .unwrap();
+    assert!(matches!(
+        store.begin_attempt(&exact, Some(&binding)).await.unwrap(),
+        awaken_dispatch_contract::AttemptAdmission::Applied
+    ));
+    let guard = store
+        .acquire_commit_authority(&exact)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        guard
+            .require_operator_input_attempt(&exact)
+            .await
+            .unwrap()
+            .binding,
+        Some(binding)
+    );
+    let mut foreign = exact.clone();
+    foreign.epoch = awaken_lease_contract::fence::Epoch::from_persisted(foreign.epoch)
+        .expect("nonzero granted fixture epoch")
+        .next()
+        .expect("fresh fixture successor exists")
+        .get();
+    assert!(
+        guard
+            .require_operator_input_attempt(&foreign)
+            .await
+            .is_err(),
+        "O8 exact immutable attempt"
+    );
+    assert_eq!(
+        guard
+            .observe_operator_input(&guidance.message_id)
+            .await
+            .unwrap()
+            .materialized,
+        vec![guidance.clone()],
+        "O8 no consume/audit"
+    );
+    guard.release().await.unwrap();
+    assert!(matches!(
+        store
+            .finish_attempt(
+                &exact,
+                Some(awaken_dispatch_contract::AttemptReturnCause::StructuredReturnObserved)
+            )
+            .await
+            .unwrap(),
+        awaken_dispatch_contract::SettleOutcome::Applied
+    ));
+    store
+        .settle(
+            request.run_id(),
+            claim.lease.epoch(),
+            DispatchOutcome::Awaiting,
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .claim_run(
+                request.run_id(),
+                "operator-owner",
+                LEASE_MS,
+                &Default::default()
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "O3 exact no wake"
+    );
+    let broad = store
+        .claim("operator-owner", LEASE_MS, &Default::default())
+        .await
+        .unwrap();
+    assert!(
+        broad.is_none(),
+        "O3 broad no wake; unexpected target: {:?}",
+        broad.as_ref().map(|claim| claim.request.run_id())
+    );
+    if let Some(depths) = store.dispatch_depths().await.unwrap() {
+        assert_eq!(depths.runnable, 0, "O3 demand no wake");
+    }
+    let delivery = PendingInput {
+        message_id: format!("{ns}-operator-resume"),
+        run_id: request.run_id().clone(),
+        thread_id: thread.clone(),
+        available_at_ms: None,
+        payload: PendingInputPayload::delivery("manual".into(), ResumeResult::Continue, Vec::new()),
+    };
+    store.append(delivery.clone()).await.unwrap();
+    let claim = store
+        .claim_run(
+            request.run_id(),
+            "operator-owner",
+            LEASE_MS,
+            &Default::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        claim.pending.contains(&guidance) && claim.pending.contains(&pause),
+        "O4 no fake application"
+    );
+    store
+        .settle(
+            request.run_id(),
+            claim.lease.epoch(),
+            DispatchOutcome::Awaiting,
+            std::slice::from_ref(&delivery.message_id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.list(&thread).await.unwrap().len(),
+        2,
+        "O4 unconsumed retained"
+    );
+    store.append(delivery.clone()).await.unwrap();
+    let claim = store
+        .claim_run(
+            request.run_id(),
+            "operator-owner",
+            LEASE_MS,
+            &Default::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .settle(
+            request.run_id(),
+            claim.lease.epoch(),
+            DispatchOutcome::Done,
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(
+        store.list(&thread).await.unwrap().is_empty(),
+        "O5 original Done cleanup"
+    );
+    store.stage(guidance.clone()).await.unwrap();
+    store.relay().await.unwrap();
+    assert!(
+        store.list(&thread).await.unwrap().is_empty(),
+        "O5 late no orphan, not Applied"
+    );
+    let unknown_request = dispatch(ns, "operator-unknown", "operator-unknown-thread");
+    let unknown_thread = unknown_request.thread_id().clone();
+    let unknown_request =
+        current_session_command(unknown_request.for_session(unknown_thread.clone()));
+    let mut unknown = guidance.clone();
+    unknown.message_id.push_str("-unknown");
+    unknown.run_id = unknown_request.run_id().clone();
+    unknown.thread_id = unknown_thread.clone();
+    store.stage(unknown.clone()).await.unwrap();
+    let mut independent = delivery.clone();
+    independent.message_id.push_str("-independent");
+    independent.run_id = RunId(String::new());
+    independent.thread_id = thread_id(ns, "independent-delivery");
+    store.stage(independent.clone()).await.unwrap();
+    assert!(store.relay().await.is_err(), "O6 unknown is explicit");
+    assert_eq!(
+        store.list(&independent.thread_id).await.unwrap()[0].input,
+        independent,
+        "O6 unrelated legacy delivery progresses"
+    );
+    assert!(
+        !store.stage(unknown.clone()).await.unwrap(),
+        "O6 original Outbox retained"
+    );
+    store.retract(&independent.message_id, 1).await.unwrap();
+    // Original source becomes available; replay the SAME pending operation.
+    store
+        .reserve_session_run(unknown_request.clone(), LEASE_MS)
+        .await
+        .unwrap();
+    store
+        .activate_session_run_reservation(unknown_request.run_id(), &unknown_thread, 1)
+        .await
+        .unwrap();
+    store.relay().await.unwrap();
+    let claim = store
+        .claim_run(
+            unknown_request.run_id(),
+            "operator-owner",
+            LEASE_MS,
+            &Default::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .settle(
+            unknown_request.run_id(),
+            claim.lease.epoch(),
+            DispatchOutcome::Done,
+            &[],
+        )
+        .await
+        .unwrap();
 }

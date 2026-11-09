@@ -5,6 +5,45 @@ use awaken_session_execution_contract::{
     SessionRealizationControlFailure as C,
 };
 
+pub(super) fn assert_resume_guard_failure(
+    rule: &str,
+    status: reqwest::StatusCode,
+    body: &serde_json::Value,
+) {
+    // E1 old initial-expiry/target identity causes remain Boundary400 without a
+    // typed realization value. E2 fresh-Work preparation's cancel/occupied
+    // causes retain their exact Control409 tags; no string is parsed as policy.
+    match rule {
+        "expired" | "foreign" => {
+            assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+            assert!(body.get("realization_error").is_none(), "E1 Boundary shape");
+            assert_eq!(
+                body["error"],
+                if rule == "expired" {
+                    "Session resume claim lease has expired"
+                } else {
+                    "Session resume target does not match the claimed Run"
+                }
+            );
+        }
+        "cancelled" => {
+            assert_eq!(status, reqwest::StatusCode::CONFLICT);
+            assert_eq!(
+                body["realization_error"],
+                serde_json::json!({"kind":"stale_ownership"})
+            );
+        }
+        "exact" | "other" => {
+            assert_eq!(status, reqwest::StatusCode::CONFLICT);
+            assert_eq!(
+                body["realization_error"],
+                serde_json::json!({"kind":"not_ready"})
+            );
+        }
+        _ => unreachable!("closed claimed-preparation table"),
+    }
+}
+
 pub(super) async fn assert_renewal_failure_classes(
     client: &WorkerControlClient,
     control: &RecordingSessionControl,

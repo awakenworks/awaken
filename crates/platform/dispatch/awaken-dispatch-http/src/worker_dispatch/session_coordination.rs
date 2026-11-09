@@ -28,6 +28,8 @@ use super::{
     observe_expired_predecessor, respond_realization,
 };
 
+mod claimed_activity;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ClaimedSessionReq {
@@ -226,36 +228,40 @@ pub(super) async fn session_model_request_admit(
                 "model-request admission does not match the claimed Session dispatch",
             )));
         }
-        // Unlike message/report commands this application call does not enqueue
-        // work. Keep the exact claim guard alive across root usage
-        // reconciliation so a superseded Worker cannot spend another request.
-        let session = awaken_session_types::SessionId::from(&request.session_id);
-        let coordination = &service.session_coordination;
-        let admitted =
-            match guard.publication_condition() {
-                Some(condition) => service
-                    .conditional_model_admission
-                    .as_ref()
-                    .ok_or_else(|| {
-                        coordination_failure(awaken_runtime_contract::runs::RunError::unavailable(
-                            "Session model admission cannot consume the publication condition",
-                        ))
-                    })?
-                    .admit_session_model_request_conditionally(
-                        &session,
-                        &request.thread_id,
-                        &request.run_id,
-                        condition,
-                    )
-                    .await,
-                None => {
-                    coordination
-                        .admit_session_model_request(&session, &request.thread_id, &request.run_id)
-                        .await
-                }
-            }
-            .map_err(coordination_failure)?;
-        drop(guard);
+        // Keep the original exact claim through budget Root reconciliation,
+        // but select each owned source before I/O rather than re-enter its pool.
+        // A conditional (object) claim retains no resource: its unshared source
+        // performs the reads and its exact condition gates the final Root CAS.
+        let resource = guard.resource_handle().clone();
+        let condition = guard.publication_condition().cloned();
+        let result = async {
+            let persistence = service
+                .persistence
+                .prepare_session_persistence(resource.clone())
+                .map_err(coordination_failure)?;
+            service
+                .session_coordination
+                .admit_claimed_session_model_request(
+                    &awaken_session_types::SessionId::from(&request.session_id),
+                    &request.thread_id,
+                    &request.run_id,
+                    persistence,
+                    resource,
+                    condition.as_ref(),
+                )
+                .await
+                .map_err(coordination_failure)
+                .map_err(RealizationHttpError::from)
+        }
+        .await;
+        let completion = guard.release_after(result).await.map_err(|error| {
+            RealizationHttpError::from(ApplicationError::unavailable(format!(
+                "model-request claim completion failed: {error}",
+            )))
+        })??;
+        // This consumes the original hint even when the committed budget now
+        // denies inference. Unknown completion/drop never reaches this call.
+        let admitted = completion.finish();
         Ok(json!({ "admitted": admitted }))
     }
     .await;
@@ -332,7 +338,8 @@ pub(super) async fn session_run_activity_admit(
         let prepared = original.identity_scope
             == awaken_dispatch_contract::DispatchIdentityScope::PreparedSessionCommand;
         let projected_revision = if prepared {
-            let checked = validate(&guard);
+            let checked = validate(&guard)
+                .and_then(|()| claimed_activity::check_prepared_persistence(&service, &guard));
             guard
                 .release()
                 .await
@@ -369,42 +376,15 @@ pub(super) async fn session_run_activity_admit(
         });
         let session = awaken_session_types::SessionId::from(&request.session_id);
         let admission = if prepared {
-            let recovery = exact.map(|()| {
-                if projected_revision.is_some() {
-                    awaken_dispatch_contract::PreparedRunRecovery::OriginalAuthority(
-                        service.recovery.as_ref(),
-                    )
-                } else {
-                    awaken_dispatch_contract::PreparedRunRecovery::ReceiptOnly
-                }
-            });
-            let service_ref = service.as_ref();
-            let request_ref = &request;
-            let session_ref = &session;
-            guard
-                .admit_prepared_session_run(
-                    service.clock.as_ref(),
-                    recovery,
-                    |cursor, _cancelled, publication_condition| async move {
-                        service_ref
-                            .session_coordination
-                            .admit_prepared_session_run_activity(
-                                session_ref,
-                                &request_ref.run_id,
-                                request_ref.mode,
-                                awaken_session_execution_contract::PreparedSessionRunActivity {
-                                    projected_revision,
-                                    publication_condition,
-                                    admitted_after_cursor: cursor,
-                                },
-                            )
-                            .await
-                            .map_err(coordination_failure)
-                            .map_err(RealizationHttpError::from)
-                    },
-                    |error| RealizationHttpError::from(ApplicationError::internal(error)),
-                )
-                .await
+            claimed_activity::admit_prepared_activity(
+                &service,
+                guard,
+                &request,
+                &session,
+                projected_revision,
+                exact,
+            )
+            .await
         } else {
             let guard = guard.into_locked().map_err(|message| {
                 RealizationHttpError::from(ApplicationError::internal(message))

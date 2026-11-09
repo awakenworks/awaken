@@ -88,12 +88,30 @@ pub fn require_worker_claimed_preparation(
     work: &awaken_session_application_contract::SessionWorkAuthorityReceipt,
     now: u64,
 ) -> Result<(), SessionRealizationControlFailure> {
+    require_current_claim(observation, claim, work, now)?;
+    if !observation.physical_slot.permits_settlement() {
+        return Err(SessionRealizationControlFailure::NotReady);
+    }
+    Ok(())
+}
+
+pub(crate) fn require_current_claim(
+    observation: &awaken_dispatch_contract::CommitEpochObservation,
+    claim: &awaken_worker_contract::RunClaim,
+    work: &awaken_session_application_contract::SessionWorkAuthorityReceipt,
+    now: u64,
+) -> Result<(), SessionRealizationControlFailure> {
     let original = &observation.request;
-    if original.run_id() != &claim.run_id
-        || original.activation.thread_id != *original.thread_id()
-        || work.session_id().as_str() != original.session_thread_id().0
-        || work.worker_owner() != claim.owner
-    {
+    let (run, thread, _, work_session, work_owner) =
+        awaken_session_execution_contract::claimed_session_coordinate_matches(
+            claim,
+            &original.activation,
+            original.thread_id(),
+            &original.session_thread_id().0,
+            Some(work),
+            &original.session_thread_id().0,
+        );
+    if !run || !thread || !work_session || !work_owner {
         return Err(SessionRealizationControlFailure::Invalid(
             "claimed preparation does not match the original Run and Session Work".into(),
         ));
@@ -103,9 +121,6 @@ pub fn require_worker_claimed_preparation(
         || observation.cancellation_requested
     {
         return Err(SessionRealizationControlFailure::StaleOwnership);
-    }
-    if !observation.physical_slot.permits_settlement() {
-        return Err(SessionRealizationControlFailure::NotReady);
     }
     Ok(())
 }

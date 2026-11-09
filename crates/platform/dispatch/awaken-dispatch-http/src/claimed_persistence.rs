@@ -41,6 +41,53 @@ pub struct WorkerSessionResumeCommand {
 }
 
 impl WorkerSessionResumeCommand {
+    /// Observe the canonical Session publication under the existing claim.
+    /// Reading it grants no realization, credentials, or physical slot.
+    pub async fn observe_remote_reattachment(
+        &self,
+        observation: &awaken_dispatch_contract::CommitEpochObservation,
+        control: &dyn awaken_session_execution_contract::SessionRealizationControl,
+        now: u64,
+    ) -> Result<bool, crate::RealizationHttpError> {
+        if !self.admits_remote_reattachment(observation, now)? {
+            return Ok(false);
+        }
+        let work = self
+            .work_receipt()
+            .map_err(crate::RealizationHttpError::worker_boundary)?;
+        let dispatch = &observation.request;
+        control
+            .matches_remote_reattachment(
+                &self.session_id,
+                Some(work),
+                &dispatch.activation,
+                dispatch
+                    .execution_scope
+                    .as_ref()
+                    .map(|scope| scope.0.as_str()),
+            )
+            .await
+            .map_err(crate::RealizationHttpError::Control)
+    }
+
+    pub fn admits_remote_reattachment(
+        &self,
+        observation: &awaken_dispatch_contract::CommitEpochObservation,
+        now: u64,
+    ) -> Result<bool, crate::RealizationHttpError> {
+        if self.continuation.is_some() {
+            return Ok(false);
+        }
+        let work = self
+            .work_receipt()
+            .map_err(crate::RealizationHttpError::worker_boundary)?;
+        crate::worker_dispatch::require_current_claim(observation, &self.claim, work, now)?;
+        Ok(
+            observation.physical_slot == awaken_dispatch_contract::PhysicalAttemptSlot::OtherClaim
+                && observation.request.is_remote_session_root(),
+        )
+    }
+
     /// The same binding checks apply to the independent and borrowed paths.
     /// These facts authorize nothing after the protecting claim is released.
     pub fn resources_for(
@@ -112,6 +159,12 @@ pub trait WorkerSessionClaims: Send + Sync {
         preparation: &dyn awaken_session_execution_contract::SessionRealizationControl,
     ) -> Result<Option<SessionRealizationDirective>, crate::RealizationHttpError>;
 
+    async fn observe_remote_reattachment(
+        &self,
+        command: WorkerSessionResumeCommand,
+        control: &dyn awaken_session_execution_contract::SessionRealizationControl,
+    ) -> Result<bool, crate::RealizationHttpError>;
+
     async fn admit_model_request(
         &self,
         claim: &RunClaim,
@@ -162,4 +215,91 @@ pub fn require_worker_run_activity(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use awaken_dispatch_contract::{CommitEpochObservation, PhysicalAttemptSlot};
+
+    #[test]
+    fn remote_reattachment_observation_requires_a_live_root_and_predecessor() {
+        // R1: current uncancelled A2A Session root + another epoch's physical
+        // slot -> may read the canonical publication. R2–R4: empty/current/
+        // corrupt slot -> no read. R5–R8: expired/cancelled/foreign Work/ordinary
+        // root -> no read. This does not grant or mutate a physical slot.
+        let mut activation = awaken_dispatch_testkit::worker_http::activation("reattach");
+        activation.snapshot = awaken_runtime_contract::ExecutableAgentSnapshot::builder("agent")
+            .model(
+                awaken_runtime_contract::ModelBinding::parse(
+                    "remote",
+                    "operation",
+                    "a2a:http://localhost:8000",
+                )
+                .expect("valid remote fixture binding"),
+            )
+            .build();
+        let mut request = RunDispatch::new(activation);
+        let session = request.thread_id().clone();
+        request.session_thread_id = Some(session.clone());
+        let claim = RunClaim {
+            run_id: request.run_id().clone(),
+            owner: "worker/boot".into(),
+            epoch: 2,
+        };
+        let receipt = serde_json::from_value(serde_json::json!({
+            "session_id": session.0,
+            "worker_owner": claim.owner,
+            "authority": {"kind": "not_required"},
+        }))
+        .unwrap();
+        let command = WorkerSessionResumeCommand {
+            claim,
+            session_id: session.0.into(),
+            work_authority: Some(receipt),
+            continuation: None,
+            target: SessionRealizationTarget {
+                owner: "worker".into(),
+                runtime_incarnation: "worker/boot".into(),
+                lease_expires_at_unix_ms: 10,
+                reassign_existing_lease: false,
+            },
+            registry_expires_at_unix_ms: 10,
+        };
+        let mut observation = CommitEpochObservation {
+            request,
+            expires_ms: 10,
+            cancellation_requested: false,
+            physical_slot: PhysicalAttemptSlot::OtherClaim,
+            physical_attempt: None,
+        };
+        for (rule, slot, now, cancelled, expected) in [
+            ("R1", PhysicalAttemptSlot::OtherClaim, 9, false, Some(true)),
+            ("R2", PhysicalAttemptSlot::Empty, 9, false, Some(false)),
+            ("R3", PhysicalAttemptSlot::ExactClaim, 9, false, Some(false)),
+            ("R4", PhysicalAttemptSlot::Corrupt, 9, false, Some(false)),
+            ("R5", PhysicalAttemptSlot::OtherClaim, 10, false, None),
+            ("R6", PhysicalAttemptSlot::OtherClaim, 9, true, None),
+        ] {
+            observation.physical_slot = slot;
+            observation.cancellation_requested = cancelled;
+            assert_eq!(
+                command.admits_remote_reattachment(&observation, now).ok(),
+                expected,
+                "{rule}"
+            );
+        }
+        observation.cancellation_requested = false;
+        let mut foreign = command.clone();
+        foreign.target.runtime_incarnation = "worker/foreign".into();
+        assert!(
+            foreign.admits_remote_reattachment(&observation, 9).is_err(),
+            "R7"
+        );
+        observation.request.session_thread_id = None;
+        assert!(
+            !command.admits_remote_reattachment(&observation, 9).unwrap(),
+            "R8"
+        );
+    }
 }

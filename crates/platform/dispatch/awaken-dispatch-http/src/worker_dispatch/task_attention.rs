@@ -44,7 +44,8 @@ use awaken_worker_transport_security::{
 };
 
 // The same committed recovery read the claimed recovery route serves.
-use super::{ApplicationError, RunRecoverySource, respond};
+use super::{ApplicationError, respond};
+use awaken_agent_contract::thread::read::recovery::RunRecoverySource;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

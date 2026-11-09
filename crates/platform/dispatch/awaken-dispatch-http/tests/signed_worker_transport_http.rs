@@ -10,6 +10,8 @@ use awaken_dispatch_testkit::worker_http::current_dispatch_codec_manifest;
 use awaken_session_types::SessionId;
 #[path = "signed_worker_transport_http/attempt_binding.rs"]
 mod attempt_binding;
+#[path = "signed_worker_transport_http/claimed_preparation.rs"]
+mod claimed_preparation;
 #[path = "signed_worker_transport_http/cursor_protocol.rs"]
 mod cursor_protocol;
 #[path = "signed_worker_transport_http/error_classes.rs"]
@@ -215,6 +217,21 @@ const OBSERVED_WORK_EXPIRY_MS: u64 = 60_000;
 impl awaken_session_application_contract::SessionWorkerLeaseAuthority
     for RecordingSessionWorkAuthority
 {
+    async fn acquire_claimed_session_work(
+        &self,
+        _sources: &awaken_session_application_contract::ClaimedSessionPersistence,
+        session_id: &SessionId,
+        worker_owner: &str,
+        acquisition: awaken_session_application_contract::SessionWorkAcquisition,
+    ) -> Result<
+        awaken_session_application_contract::SessionWorkOwnership,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        // This wire recorder still owns only its original scripted lease
+        // observation; actual transaction participation is covered by A/B.
+        self.acquire_session_work(session_id, worker_owner, acquisition)
+            .await
+    }
     fn request_lifecycle_reconciliation(&self) {
         self.reconciliation_requests.fetch_add(1, Ordering::SeqCst);
     }
@@ -521,136 +538,7 @@ impl awaken_session_execution_contract::SessionTerminalRepositoryPublicationCont
     }
 }
 
-#[async_trait::async_trait]
-impl awaken_session_execution_contract::SessionAgentCoordination for RecordingSessionControl {
-    // Fixture rule P1: the signed transport fixture scripts Agent messages without root admission.
-    // Prepared preparation refuses without changing any recorded effect.
-    async fn prepare_prepared_session_run_activity(
-        &self,
-        _session: &awaken_session_types::SessionId,
-        _agent: &str,
-        _run: &awaken_agent_contract::agent::run::Id,
-        _mode: awaken_session_execution_contract::SessionRunActivityAdmissionMode,
-    ) -> Result<
-        Option<awaken_session_types::SessionRevision>,
-        awaken_runtime_contract::runs::RunError,
-    > {
-        Err(awaken_runtime_contract::runs::RunError::unavailable(
-            "the signed transport fixture scripts Agent messages without root admission",
-        ))
-    }
-
-    // Fixture rule P1: the signed transport fixture scripts Agent messages without root admission.
-    // Prepared admission refuses without changing any recorded effect.
-    async fn admit_prepared_session_run_activity(
-        &self,
-        _session: &awaken_session_types::SessionId,
-        _run: &awaken_agent_contract::agent::run::Id,
-        _mode: awaken_session_execution_contract::SessionRunActivityAdmissionMode,
-        _preparation: awaken_session_execution_contract::PreparedSessionRunActivity,
-    ) -> Result<
-        awaken_session_execution_contract::SessionRunActivityAdmission,
-        awaken_runtime_contract::runs::RunError,
-    > {
-        Err(awaken_runtime_contract::runs::RunError::unavailable(
-            "the signed transport fixture scripts Agent messages without root admission",
-        ))
-    }
-
-    async fn admit_session_run_activity(
-        &self,
-        _session_id: &SessionId,
-        _agent_id: &str,
-        _run_id: &RunId,
-        _mode: awaken_session_execution_contract::SessionRunActivityAdmissionMode,
-    ) -> Result<
-        awaken_session_execution_contract::SessionRunActivityAdmission,
-        awaken_runtime_contract::runs::RunError,
-    > {
-        Err(awaken_runtime_contract::runs::RunError::bad_request(
-            "signed coordination fixture does not admit Session activity",
-        ))
-    }
-
-    async fn admit_session_model_request(
-        &self,
-        _session_id: &SessionId,
-        _thread_id: &ThreadId,
-        _run_id: &RunId,
-    ) -> Result<bool, awaken_runtime_contract::runs::RunError> {
-        Err(awaken_runtime_contract::runs::RunError::bad_request(
-            "signed coordination fixture does not admit model requests",
-        ))
-    }
-
-    async fn list_session_agents(
-        &self,
-        _session_id: &SessionId,
-    ) -> Result<
-        Vec<awaken_session_execution_contract::SessionAgentRosterEntry>,
-        awaken_runtime_contract::runs::RunError,
-    > {
-        self.agent_lists.fetch_add(1, Ordering::SeqCst);
-        Ok(vec![
-            awaken_session_execution_contract::SessionAgentRosterEntry {
-                agent_id: "researcher".into(),
-                name: "Researcher".into(),
-                description: Some("remote test agent".into()),
-            },
-        ])
-    }
-
-    async fn send_session_agent_message(
-        &self,
-        command: awaken_session_execution_contract::SessionAgentMessageCommand,
-    ) -> Result<
-        awaken_session_execution_contract::SessionAgentMessageReceipt,
-        awaken_runtime_contract::runs::RunError,
-    > {
-        self.agent_messages.lock().unwrap().push(command);
-        Ok(
-            awaken_session_execution_contract::SessionAgentMessageReceipt {
-                thread_id: ThreadId("signed-child-thread".into()),
-            },
-        )
-    }
-
-    async fn settle_session_agent_boundary(
-        &self,
-        command: awaken_session_execution_contract::SessionAgentBoundaryCommand,
-    ) -> Result<(), awaken_runtime_contract::runs::RunError> {
-        self.agent_boundaries.lock().unwrap().push(command);
-        Ok(())
-    }
-
-    async fn finalize_session_agent_boundary(
-        &self,
-        _command: awaken_session_execution_contract::SessionAgentBoundaryCommand,
-    ) -> Result<(), awaken_runtime_contract::runs::RunError> {
-        Err(awaken_runtime_contract::runs::RunError::bad_request(
-            "signed coordination fixture does not finalize post-Dispatch roots",
-        ))
-    }
-
-    async fn interrupt_session_thread(
-        &self,
-        _session_id: &SessionId,
-        _child_thread_id: &ThreadId,
-    ) -> Result<(), awaken_runtime_contract::runs::RunError> {
-        Err(awaken_runtime_contract::runs::RunError::internal(
-            "signed Worker transport does not own public Thread interruption",
-        ))
-    }
-
-    async fn reply_session_thread_tool(
-        &self,
-        _command: awaken_session_contract::SessionThreadToolReplyCommand,
-    ) -> Result<(), awaken_runtime_contract::runs::RunError> {
-        Err(awaken_runtime_contract::runs::RunError::internal(
-            "signed Worker transport does not own public Thread replies",
-        ))
-    }
-}
+include!("signed_worker_transport_http/session_coordination.rs");
 
 use registry_incarnation::TestWorkerDirectory;
 
@@ -876,6 +764,14 @@ async fn signed_identity_covers_register_heartbeat_and_dispatch() {
     let session_work = Arc::new(RecordingSessionWorkAuthority::default());
     let environment_bindings = Arc::new(RecordingEnvironmentBindings::default());
     let live_stream = Arc::new(MemoryStreamSink::new());
+    // The same real fixture owners supply the complete independent pair;
+    // RecordingControl/Work above still script the wire decisions only.
+    let persistence = Arc::new(
+        awaken_dispatch_testkit::worker_dispatch::IndependentSessionPersistence {
+            repository: awaken_protocol_managed_testkit::ephemeral_session_repository().await,
+            leases: awaken_protocol_managed_testkit::environment_fixture(clock.clone()).execution,
+        },
+    );
     let service = WorkerDispatchService::new({
         let selected_0 = authenticator.clone();
         let selected_1 = Arc::new(FixedWorkerLeasePolicy::new(30_000));
@@ -899,6 +795,7 @@ async fn signed_identity_covers_register_heartbeat_and_dispatch() {
         selected_dependencies.terminal_cleanup = selected_4;
         selected_dependencies.session_environment_bindings = selected_5;
         selected_dependencies.session_work = selected_6;
+        selected_dependencies.persistence = persistence;
         selected_dependencies.stream_sink = selected_7;
         selected_dependencies.recovery = selected_8;
         awaken_dispatch_testkit::resolve_worker_dispatch_dependencies(selected_dependencies)
@@ -1183,6 +1080,7 @@ async fn signed_identity_covers_register_heartbeat_and_dispatch() {
     // | T24 | exact/live | retired Work is unowned | renewal | typed Retired; no Control call |
     // | T25 | root Run | exact claim/Session | list+send | one coordination application port |
     // | T26 | root Run | wrong Session/source | list+send | reject before application |
+    // | T26a | root Run | wrong owner or stale epoch | list+send | reject before application; no replacement claim |
     // | T26b | child Run | valid parent affinity + forged root source | list+send | reject before application |
     // | T27 | async child | exact claim/epoch/Agent/cancel provenance | coordinate replay | deliver every retry to idempotent app |
     // | T28 | async child | stale claim/wrong Session/epoch/Agent/cancel provenance | settle | reject before application |
@@ -1314,6 +1212,43 @@ async fn signed_identity_covers_register_heartbeat_and_dispatch() {
         receipt.thread_id,
         ThreadId("signed-child-thread".into()),
         "T25"
+    );
+    let mut stale_coordination_claim = claim.clone();
+    stale_coordination_claim.epoch =
+        awaken_lease_contract::fence::Epoch::from_persisted(claim.epoch)
+            .expect("live original epoch")
+            .next()
+            .expect("test epoch has a successor")
+            .get();
+    for rejected in [&wrong_owner, &stale_coordination_claim] {
+        assert!(
+            client
+                .list_session_agents(&registered.snapshot.identity, rejected, "signed-thread")
+                .await
+                .is_err(),
+            "T26a list retains the original owner/epoch fence"
+        );
+        assert!(
+            client
+                .send_session_agent_message(
+                    &registered.snapshot.identity,
+                    rejected,
+                    message.clone()
+                )
+                .await
+                .is_err(),
+            "T26a send retains the original owner/epoch fence"
+        );
+    }
+    assert_eq!(
+        session_control.agent_lists.load(Ordering::SeqCst),
+        1,
+        "T26a no list admission"
+    );
+    assert_eq!(
+        session_control.agent_messages.lock().unwrap().len(),
+        1,
+        "T26a no message effect"
     );
     let mut wrong_source = message;
     wrong_source.source_run_id = RunId("wrong-source".into());
@@ -2783,6 +2718,17 @@ async fn signed_identity_covers_register_heartbeat_and_dispatch() {
         (awaken_dispatch::DispatchState::Pending, 1),
         "T23 a deferral keeps the budget"
     );
+
+    claimed_preparation::verify_preparation_floor_over_signed_http(
+        queue.as_ref(),
+        (&upstream, &registered.snapshot.identity),
+        &directory,
+        &dispatch,
+        (&clock, &dispatch_clock),
+        (&session_control, &session_work),
+        &carried_resources,
+    )
+    .await;
 
     // FMECA T21: graceful restart can begin after the committed answer becomes
     // visible but before asynchronous Run settlement. Deregistration is the last

@@ -114,7 +114,7 @@ async fn durable_router(
             );
             awaken_session_application::SessionExecutionAdmission::new(
                 host.coordination()
-                    .dispatch_observation_source()
+                    .coordinator_dispatch()
                     .expect("original Host dispatch observation"),
                 probe.clone(),
                 host.dispatch().preparation_placement(),

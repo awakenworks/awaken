@@ -28,16 +28,18 @@ use awaken_dispatch_http::{
     RegisteredDispatchDependencies, WorkerDispatchService, dispatch_transport_router_with_service,
 };
 use awaken_dispatch_testkit::worker_dispatch::{
-    CommittedRunRecovery, worker_dispatch_dependencies,
+    CommittedRunRecovery, IndependentSessionPersistence, worker_dispatch_dependencies,
 };
 use awaken_dispatch_testkit::worker_http::{fixed_identity, ready_workers};
 use awaken_lease_contract::fence::Epoch;
 use awaken_lease_testkit::ManualClock;
 use awaken_runtime_contract::activation::RunActivation;
 use awaken_runtime_contract::resolved::{CatalogFingerprint, ModelBinding, ResolvedSpec};
+use awaken_runtime_contract::runs::RunError;
 use awaken_runtime_contract::snapshot::{
     AgentId, ExecutableAgentSnapshot, ExecutableAgentSnapshotId,
 };
+use awaken_session_types::{SessionId, SessionWorkLease};
 use awaken_store_inmem::MemoryStreamSink;
 use awaken_worker_transport_security::FixedWorkerLeasePolicy;
 use axum::Router;
@@ -306,6 +308,9 @@ impl DispatchSettlementObserver for FailFirstTerminalSettlement {
         claim: &RunClaim,
         committed_state: &RunState,
         _cancellation_requested: bool,
+        _prefix: Option<
+            std::sync::Arc<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
+        >,
     ) -> Result<(), DispatchSettlementError> {
         assert_eq!(dispatch.run_id(), &claim.run_id);
         assert!(matches!(committed_state, RunState::Ended(_)));
@@ -395,6 +400,22 @@ impl awaken_session_application_contract::SessionWorkerLeaseAuthority for Record
         )
     }
 
+    async fn acquire_claimed_session_work(
+        &self,
+        _sources: &awaken_session_application_contract::ClaimedSessionPersistence,
+        session_id: &awaken_session_types::SessionId,
+        worker_owner: &str,
+        acquisition: awaken_session_application_contract::SessionWorkAcquisition,
+    ) -> Result<
+        awaken_session_application_contract::SessionWorkOwnership,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        // This protocol double returns its existing scripted observation.
+        // Real same-pool participation is tested through SessionWorkAssignments.
+        self.acquire_session_work(session_id, worker_owner, acquisition)
+            .await
+    }
+
     async fn release_session_work(
         &self,
         _lease: &awaken_session_application_contract::SessionWorkGrant,
@@ -419,6 +440,110 @@ impl awaken_session_application_contract::SessionWorkerLeaseAuthority for Record
         _worker_owner: &str,
     ) -> Result<usize, awaken_runtime_contract::runs::RunError> {
         Ok(0)
+    }
+}
+
+#[async_trait::async_trait]
+impl awaken_session_application_contract::SessionWorkerLeases for RecordingSessionWork {
+    async fn renew_session(
+        &self,
+        environment_id: &str,
+        session_id: &awaken_session_types::SessionId,
+        worker_owner: &str,
+    ) -> Result<
+        Option<awaken_session_types::SessionWorkLease>,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        // Both roles project the same fixed scripted observation below; neither
+        // inserts/revives Work. Real renewal-only policy stays in the Work store.
+        awaken_session_application_contract::SessionWorkerLeases::acquire_session(
+            self,
+            environment_id,
+            session_id,
+            worker_owner,
+        )
+        .await
+    }
+
+    // This fixture records leases only; it models no Work row, and Held never waives.
+    async fn observe_session_work(
+        &self,
+        _: &str,
+        _: &awaken_session_types::SessionId,
+    ) -> Result<awaken_session_types::SessionWorkRowState, awaken_runtime_contract::runs::RunError>
+    {
+        Ok(awaken_session_types::SessionWorkRowState::Held)
+    }
+
+    async fn acquire_session(
+        &self,
+        environment_id: &str,
+        session_id: &awaken_session_types::SessionId,
+        worker_owner: &str,
+    ) -> Result<
+        Option<awaken_session_types::SessionWorkLease>,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        // Both fixture roles use this one original scripted Work authority;
+        // no second epoch/lease generator is introduced to satisfy the pair.
+        use awaken_session_application_contract::{
+            SessionWorkAcquisition, SessionWorkOwnership, SessionWorkerLeaseAuthority as _,
+        };
+        match self
+            .acquire_session_work(
+                session_id,
+                worker_owner,
+                SessionWorkAcquisition::RealizationRenewal,
+            )
+            .await?
+        {
+            SessionWorkOwnership::Leased(grant) if grant.environment_id() == environment_id => {
+                Ok(Some(grant.to_transfer()))
+            }
+            SessionWorkOwnership::Leased(_) => {
+                Err(awaken_runtime_contract::runs::RunError::unavailable(
+                    "wire fixture Work environment differs",
+                ))
+            }
+            SessionWorkOwnership::NotRequired | SessionWorkOwnership::Unowned => Ok(None),
+        }
+    }
+    async fn release_session(
+        &self,
+        lease: &awaken_session_types::SessionWorkLease,
+    ) -> Result<bool, awaken_runtime_contract::runs::RunError> {
+        awaken_session_application_contract::SessionWorkerLeaseAuthority::release_session_work(
+            self,
+            &awaken_session_application_contract::SessionWorkGrant::from_transfer(lease.clone()),
+        )
+        .await
+    }
+    async fn release_owner(
+        &self,
+        worker_owner: &str,
+    ) -> Result<usize, awaken_runtime_contract::runs::RunError> {
+        awaken_session_application_contract::SessionWorkerLeaseAuthority::release_worker_session_work(self, worker_owner).await
+    }
+
+    async fn acquire_preparation_session(
+        &self,
+        _: &str,
+        _: &awaken_session_types::SessionId,
+        _: &str,
+    ) -> Result<
+        Option<awaken_session_types::SessionWorkLease>,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        panic!("the wire fixture never takes Run-free preparation Work")
+    }
+
+    async fn release_preparation_session(
+        &self,
+        _: &str,
+        _: &awaken_session_types::SessionId,
+        _: &str,
+    ) -> Result<bool, awaken_runtime_contract::runs::RunError> {
+        panic!("the wire fixture never releases Run-free preparation Work")
     }
 }
 
@@ -755,6 +880,24 @@ async fn session_recovery_reads_committed_truth_only_under_the_exact_work_epoch(
         selected_dependencies.lease_policy = selected_0;
         selected_dependencies.recovery = selected_1;
         selected_dependencies.session_work = selected_2;
+        selected_dependencies.persistence = {
+            use awaken_session_application_contract::SessionPersistenceSource as _;
+            // W1 supplies the newly required complete pair explicitly.
+            // Both lease views point to the SAME original Work script;
+            // None is this actual Memory fixture, not PG co-location.
+            let repository: Arc<dyn awaken_session_contract::SessionRepository> =
+                awaken_protocol_managed_testkit::ephemeral_session_repository().await;
+            let leases: Arc<dyn awaken_session_application_contract::SessionWorkerLeases> =
+                work.clone();
+            let source = Arc::new(IndependentSessionPersistence {
+                repository: repository.clone(),
+                leases: leases.clone(),
+            });
+            let selected = source.prepare_session_persistence(None).unwrap();
+            assert!(Arc::ptr_eq(&selected.repository().unwrap(), &repository));
+            assert!(Arc::ptr_eq(&selected.leases().unwrap(), &leases));
+            source
+        };
         awaken_dispatch_testkit::resolve_worker_dispatch_dependencies(selected_dependencies)
     })));
 
@@ -2140,3 +2283,681 @@ use awaken_dispatch_http::WorkerDispatchAuthority;
 
 #[path = "dispatch_transport_http/terminal_work_ack.rs"]
 mod terminal_work_ack;
+
+impl awaken_dispatch_contract::ClaimedRunRecoverySource for StaticRecovery {
+    fn prepare_claimed_recovery(
+        self: Arc<Self>,
+        guard: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<
+        Arc<dyn awaken_agent_contract::thread::read::recovery::RunRecoverySource>,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        guard.prepare_unshared_recovery(self)
+    }
+}
+
+#[async_trait::async_trait]
+impl awaken_session_execution_contract::RetainedSessionAgentCoordination
+    for RecordingSessionCoordination
+{
+    async fn admit_claimed_prepared_session_run_activity(
+        &self,
+        _session: &awaken_session_types::SessionId,
+        _run: &awaken_agent_contract::RunId,
+        _mode: awaken_session_execution_contract::SessionRunActivityAdmissionMode,
+        _preparation: awaken_session_execution_contract::PreparedSessionRunActivity,
+        _persistence: awaken_session_application_contract::PreparedSessionPersistence,
+    ) -> Result<
+        awaken_session_execution_contract::SessionRunActivityAdmission,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        Err(awaken_runtime_contract::runs::RunError::unavailable(
+            "transport fixture does not implement retained Session activity admission",
+        ))
+    }
+
+    // M0 None preserves this transport fixture's original script/refusal.
+    // M1 Some cannot use a real retained Root and refuses before the script.
+    // This is transport coverage, not an App budget or PostgreSQL certificate.
+    async fn admit_claimed_session_model_request(
+        &self,
+        session: &awaken_session_types::SessionId,
+        thread: &awaken_agent_contract::agent::thread::Id,
+        run: &awaken_agent_contract::agent::run::Id,
+        _persistence: awaken_session_application_contract::ClaimedSessionPersistence,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+        condition: Option<&awaken_session_types::SessionPublicationCondition>,
+    ) -> Result<
+        awaken_session_execution_contract::SessionModelAdmissionCompletion,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        if resource.is_some() {
+            return Err(awaken_runtime_contract::runs::RunError::unavailable(
+                "transport fixture cannot participate in retained model resources",
+            ));
+        }
+        if condition.is_some() {
+            return Err(awaken_runtime_contract::runs::RunError::unavailable(
+                "transport fixture cannot consume a Session publication condition",
+            ));
+        }
+        awaken_session_execution_contract::SessionAgentCoordination::admit_session_model_request(
+            self, session, thread, run,
+        )
+        .await
+        .map(|admitted| {
+            awaken_session_execution_contract::SessionModelAdmissionCompletion::new(admitted, None)
+        })
+    }
+}
+
+/// Work of exactly one Session: queued, held by one owner, or stopped. Its
+/// acquisition applies the Session application's contract decision
+/// (`for_session`, the terminal-control waiver, then revival) over that one
+/// Work item; the application's own executed table covers the real adapter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ControlWork {
+    Queued,
+    Held(String),
+    /// A previous holder's graceful stop whose lease has not lapsed.
+    Stopping(String),
+    /// Queued behind the Environment's busy single active Work.
+    CapBusy,
+    Stopped,
+}
+
+impl ControlWork {
+    fn row(&self) -> awaken_session_types::SessionWorkRowState {
+        use awaken_session_types::SessionWorkRowState as Row;
+        match self {
+            Self::Stopped => Row::Retired,
+            Self::Stopping(_) => Row::Stopping,
+            Self::Queued | Self::CapBusy => Row::Queued,
+            Self::Held(_) => Row::Held,
+        }
+    }
+}
+
+struct TerminalControlWork {
+    terminal: AtomicBool,
+    work: Mutex<ControlWork>,
+    causes: Mutex<Vec<awaken_session_application_contract::SessionWorkAcquisition>>,
+}
+
+impl TerminalControlWork {
+    fn new(terminal: bool, work: ControlWork) -> Self {
+        Self {
+            terminal: AtomicBool::new(terminal),
+            work: Mutex::new(work),
+            causes: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl awaken_session_application_contract::SessionWorkerLeaseAuthority for TerminalControlWork {
+    async fn acquire_session_work(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+        worker_owner: &str,
+        requested: awaken_session_application_contract::SessionWorkAcquisition,
+    ) -> Result<
+        awaken_session_application_contract::SessionWorkOwnership,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        use awaken_session_application_contract::{
+            SessionWorkGrant, SessionWorkOwnership, session_work_revival_is_authorized,
+            terminal_control_waives_session_work,
+        };
+        self.causes.lock().unwrap().push(requested);
+        let terminal = self.terminal.load(Ordering::SeqCst);
+        let acquisition = requested.for_session(terminal);
+        let lease = |holder: &str| {
+            SessionWorkOwnership::Leased(SessionWorkGrant::from_transfer(
+                awaken_session_types::SessionWorkLease::from_persisted(
+                    format!("work-{session_id}"),
+                    "env",
+                    session_id.clone(),
+                    holder,
+                    1,
+                    OBSERVED_WORK_EXPIRY_MS,
+                )
+                .expect("nonzero epoch"),
+            ))
+        };
+        let mut work = self.work.lock().unwrap();
+        if !acquisition.may_take_dispatched_work() {
+            return Ok(match &*work {
+                ControlWork::Held(holder) if holder == worker_owner => lease(worker_owner),
+                row if terminal_control_waives_session_work(
+                    acquisition,
+                    terminal,
+                    false,
+                    row.row(),
+                ) =>
+                {
+                    SessionWorkOwnership::NotRequired
+                }
+                _ => SessionWorkOwnership::Unowned,
+            });
+        }
+        let acquired = match work.clone() {
+            ControlWork::Queued => {
+                *work = ControlWork::Held(worker_owner.to_owned());
+                Some(worker_owner.to_owned())
+            }
+            ControlWork::Held(holder) => Some(holder),
+            ControlWork::Stopping(_) | ControlWork::CapBusy | ControlWork::Stopped => None,
+        };
+        if terminal_control_waives_session_work(
+            acquisition,
+            terminal,
+            acquired.is_some(),
+            work.row(),
+        ) {
+            return Ok(SessionWorkOwnership::NotRequired);
+        }
+        if session_work_revival_is_authorized(acquisition, terminal, acquired.is_some()) {
+            *work = ControlWork::Held(worker_owner.to_owned());
+            return Ok(lease(worker_owner));
+        }
+        Ok(acquired
+            .map(|holder| lease(&holder))
+            .unwrap_or(SessionWorkOwnership::Unowned))
+    }
+
+    async fn acquire_claimed_session_work(
+        &self,
+        _sources: &awaken_session_application_contract::ClaimedSessionPersistence,
+        session_id: &awaken_session_types::SessionId,
+        worker_owner: &str,
+        acquisition: awaken_session_application_contract::SessionWorkAcquisition,
+    ) -> Result<
+        awaken_session_application_contract::SessionWorkOwnership,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        // The recovery recheck reaches this one Work item through the claimed
+        // view; the double applies the same decision and records the cause.
+        self.acquire_session_work(session_id, worker_owner, acquisition)
+            .await
+    }
+
+    async fn release_session_work(
+        &self,
+        _lease: &awaken_session_application_contract::SessionWorkGrant,
+    ) -> Result<bool, awaken_runtime_contract::runs::RunError> {
+        Ok(true)
+    }
+
+    async fn release_worker_session_work(
+        &self,
+        _worker_owner: &str,
+    ) -> Result<usize, awaken_runtime_contract::runs::RunError> {
+        Ok(0)
+    }
+}
+
+// This transport double selects the same Work object in the required source
+// pair. Recovery invokes its existing SessionWorkerLeaseAuthority script,
+// rather than any low-level lease verb. Fail loudly if that boundary changes:
+// these wire cases prove no lease-store persistence or PostgreSQL participation.
+#[async_trait::async_trait]
+impl awaken_session_application_contract::SessionWorkerLeases for TerminalControlWork {
+    async fn acquire_session(
+        &self,
+        _: &str,
+        _: &SessionId,
+        _: &str,
+    ) -> Result<Option<SessionWorkLease>, RunError> {
+        panic!("terminal-control HTTP fixture never calls persistence lease verbs")
+    }
+
+    async fn renew_session(
+        &self,
+        _: &str,
+        _: &SessionId,
+        _: &str,
+    ) -> Result<Option<SessionWorkLease>, RunError> {
+        panic!("terminal-control HTTP fixture never calls persistence lease verbs")
+    }
+
+    async fn renew_exact_session(
+        &self,
+        _: &SessionWorkLease,
+    ) -> Result<Option<SessionWorkLease>, RunError> {
+        panic!("terminal-control HTTP fixture never calls persistence lease verbs")
+    }
+
+    async fn release_session(&self, _: &SessionWorkLease) -> Result<bool, RunError> {
+        panic!("terminal-control HTTP fixture never calls persistence lease verbs")
+    }
+
+    async fn observe_session_work(
+        &self,
+        _: &str,
+        _: &SessionId,
+    ) -> Result<awaken_session_types::SessionWorkRowState, RunError> {
+        panic!("terminal-control HTTP fixture never calls persistence lease verbs")
+    }
+
+    async fn release_owner(&self, _: &str) -> Result<usize, RunError> {
+        panic!("terminal-control HTTP fixture never calls persistence lease verbs")
+    }
+
+    async fn acquire_preparation_session(
+        &self,
+        _: &str,
+        _: &SessionId,
+        _: &str,
+    ) -> Result<Option<SessionWorkLease>, RunError> {
+        panic!("terminal-control HTTP fixture never calls persistence lease verbs")
+    }
+
+    async fn release_preparation_session(
+        &self,
+        _: &str,
+        _: &SessionId,
+        _: &str,
+    ) -> Result<bool, RunError> {
+        panic!("terminal-control HTTP fixture never calls persistence lease verbs")
+    }
+}
+
+async fn settle_as(router: &Router, worker: &str, claim: &RunClaim) -> (StatusCode, Value) {
+    post(
+        router,
+        worker,
+        "/v1/worker/dispatch/settle",
+        json!({
+            "run_id": claim.run_id.0,
+            "epoch": claim.epoch,
+            "outcome": "Done",
+            "consumed": []
+        }),
+    )
+    .await
+}
+
+async fn terminal_control_router(
+    store: Arc<MemoryDispatchStore>,
+    worker: &str,
+    session_id: &ThreadId,
+    run_id: &RunId,
+    work: Arc<TerminalControlWork>,
+) -> Router {
+    use awaken_session_application_contract::SessionPersistenceSource as _;
+    // P1: Session-scoped recovery on the actual Memory/no-resource fixture
+    // requires a complete selected repository/lease pair. Both views retain
+    // these exact Arcs; no second Work state or synthetic grant is introduced.
+    let repository: Arc<dyn awaken_session_contract::SessionRepository> =
+        awaken_protocol_managed_testkit::ephemeral_session_repository().await;
+    let leases: Arc<dyn awaken_session_application_contract::SessionWorkerLeases> = work.clone();
+    let persistence = Arc::new(IndependentSessionPersistence {
+        repository: repository.clone(),
+        leases: leases.clone(),
+    });
+    let selected = persistence
+        .prepare_session_persistence(None)
+        .expect("P1 actual Memory fixture selects its complete source pair");
+    assert!(Arc::ptr_eq(&selected.repository().unwrap(), &repository));
+    assert!(Arc::ptr_eq(&selected.leases().unwrap(), &leases));
+    let recovery = terminal_recovery(
+        session_id,
+        session_id,
+        run_id,
+        Ok(terminal_snapshot(
+            session_id,
+            run_id,
+            RunState::Ended(EndCause::NaturalEnd),
+        )),
+    );
+    dispatch_transport_router_with_service(Arc::new(WorkerDispatchService::new(
+        RegisteredDispatchDependencies {
+            lease_policy: Arc::new(FixedWorkerLeasePolicy::new(30_000)),
+            recovery,
+            coordination: Arc::new(RecordingSessionCoordination::default()),
+            session_work: work,
+            persistence,
+            ..worker_dispatch_dependencies(
+                store,
+                ready_workers(&[worker]),
+                Arc::new(ManualClock::new(0)),
+            )
+        },
+    )))
+}
+
+#[tokio::test]
+async fn a_terminal_sessions_cancelled_row_settles_without_its_stopped_work() {
+    // Regression: a Dream force-terminated its auxiliary Session after the
+    // Run committed Ended but before the Worker's settle CAS. Terminal
+    // quiescence cancelled the still-leased row, the settle was fenced, and
+    // the cancellation claim then needed the terminal Session's stopped Work,
+    // which can never be revived: deferred every 5 s forever, the row never
+    // settled, the Session's terminal cleanup never completed.
+    // Causes: C1 the row's Run committed Ended under a live claim; C2 the
+    // Session became terminal and its Work stopped; C3 terminal quiescence
+    // durably cancelled the row (revoking the live lease); C4 a Worker claims
+    // the cancelled row. Effects: E1 the original settle is fenced; E2 the
+    // claim is admitted at once with NotRequired Work (no 5 s deferral); E3
+    // its recovery read accepts that receipt (no "stale" 400); E4 its settle
+    // applies and no row remains, so the Session's source Dispatch scope is
+    // settled for terminal cleanup.
+    // P1 source precondition: the helper must select the complete original
+    // repository/lease pair for this Memory Session before T4. Its pointer
+    // assertions cover both identities; accidental low-level lease calls
+    // panic rather than silently standing in for real persistence.
+    // | Rule | Step                         | Effect |
+    // | T1   | C1 live claim                | Leased receipt, ClaimedRun |
+    // | T2   | C2 + C3, original settle     | E1 |
+    // | T3   | C4 claim                     | E2, ClaimedTerminalControl |
+    // | T4   | recovery read                | E3, TerminalControlRenewal |
+    // | T4b  | resume (realization)         | refused, RealizationRenewal |
+    // | T5   | settle                       | E4 |
+    use awaken_dispatch_contract::{DispatchAdministration as _, DispatchEnqueue as _};
+    use awaken_session_application_contract::{SessionWorkAcquisition, SessionWorkOwnership};
+    let store = Arc::new(MemoryDispatchStore::new(awaken_time::system_clock()));
+    let run_id = RunId("terminal-control-run".into());
+    let session_id = ThreadId("terminal-control-session".into());
+    store
+        .enqueue(
+            registered_dispatch(activation(&run_id.0, &session_id.0))
+                .for_session(session_id.clone())
+                .with_session_activity_epoch(1),
+        )
+        .await
+        .expect("enqueue Session Run");
+    let work = Arc::new(TerminalControlWork::new(false, ControlWork::Queued));
+    let router = terminal_control_router(
+        store.clone(),
+        "control-worker",
+        &session_id,
+        &run_id,
+        work.clone(),
+    )
+    .await;
+
+    let (status, body) = post(
+        &router,
+        "control-worker",
+        "/v1/worker/dispatch/claim",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "T1: {body}");
+    let live: awaken_dispatch::Claimed =
+        serde_json::from_value(body["claimed"].clone()).expect("T1 live claim");
+    assert!(!live.cancellation_requested, "T1");
+    assert!(
+        !live
+            .session_work_authority
+            .as_ref()
+            .expect("T1 Work receipt")
+            .matches_observation(&SessionWorkOwnership::NotRequired),
+        "T1 a live claim holds its exact Work lease"
+    );
+    let live_claim = RunClaim::from(&live.lease);
+
+    // T2: force-terminate. The Session store now reads it terminal, its Work
+    // is stopped, and quiescence's durable cancellation revokes the live lease.
+    work.terminal.store(true, Ordering::SeqCst);
+    *work.work.lock().unwrap() = ControlWork::Stopped;
+    assert!(
+        store.cancel(&run_id).await.expect("cancel").is_some(),
+        "T2 durable cancellation"
+    );
+    let (status, fenced) = settle_as(&router, "control-worker", &live_claim).await;
+    assert_eq!(status, StatusCode::OK, "T2: {fenced}");
+    assert_eq!(
+        fenced["settled"], false,
+        "T2/E1 the original settle is fenced"
+    );
+
+    let (status, body) = post(
+        &router,
+        "control-worker",
+        "/v1/worker/dispatch/claim",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "T3: {body}");
+    assert!(
+        !body["claimed"].is_null(),
+        "T3/E2 the cancelled row is claimed now, not deferred behind stopped Work: {body}"
+    );
+    let control: awaken_dispatch::Claimed =
+        serde_json::from_value(body["claimed"].clone()).expect("T3 control claim");
+    assert!(control.cancellation_requested, "T3");
+    let receipt = control
+        .session_work_authority
+        .clone()
+        .expect("T3 terminal control carries a Work receipt");
+    assert!(
+        receipt.matches_observation(&SessionWorkOwnership::NotRequired),
+        "T3/E2 NotRequired Work"
+    );
+    let control_claim = RunClaim::from(&control.lease);
+
+    let (status, recovered) = post(
+        &router,
+        "control-worker",
+        "/v1/worker/recovery/snapshot",
+        json!({ "claim": control_claim, "session_work_authority": receipt }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "T4/E3 no stale-Work refusal: {recovered}"
+    );
+
+    // T4b: the waiver admits terminal control only. Realizing the Session
+    // under the same NotRequired receipt stays realization renewal and is
+    // refused, so the claim can cause no Environment effect.
+    let (status, resumed) = post(
+        &router,
+        "control-worker",
+        "/v1/worker/session/resume",
+        json!({
+            "claim": control_claim,
+            "session_id": session_id.0,
+            "session_work_authority": receipt,
+            "continuation": null,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "T4b: {resumed}");
+    assert!(
+        resumed
+            .to_string()
+            .contains("Session resume Work authority is stale"),
+        "T4b the realization refusal is the Work check: {resumed}"
+    );
+
+    let (status, settled) = settle_as(&router, "control-worker", &control_claim).await;
+    assert_eq!(status, StatusCode::OK, "T5: {settled}");
+    assert_eq!(settled["settled"], true, "T5/E4");
+    assert!(
+        store
+            .list_dispatches()
+            .await
+            .unwrap()
+            .iter()
+            .all(|row| row.thread_id != session_id
+                && row.session_thread_id.as_ref() != Some(&session_id)),
+        "T5/E4 no unsettled row remains in the Session's source scope"
+    );
+    assert_eq!(
+        *work.causes.lock().unwrap(),
+        vec![
+            SessionWorkAcquisition::ClaimedRun,
+            SessionWorkAcquisition::ClaimedTerminalControl,
+            SessionWorkAcquisition::TerminalControlRenewal,
+            // T4b: resume re-observes with realization renewal.
+            SessionWorkAcquisition::RealizationRenewal,
+            // T5: the root settle's Work release keeps realization renewal; a
+            // terminal Session's stopped Work has nothing to release.
+            SessionWorkAcquisition::RealizationRenewal,
+        ],
+        "T1/T3/T4/T4b/T5 causes"
+    );
+}
+
+#[tokio::test]
+async fn terminal_control_requires_both_a_cancelled_row_and_a_terminal_session() {
+    // P1 applies to every helper instance; selecting the complete pair
+    // must not change any existing Work/refusal/retry decision below.
+    // Negative rows: N1 a live Session's cancelled row resolves to the claimed
+    // Run path and revives its stopped Work exactly as today; N2 a terminal
+    // Session's non-cancelled row keeps today's ClaimedRun refusal and is
+    // deferred behind the 5 s Session Work retry, never waived; N3/N4 a
+    // terminal Session's cancelled row whose Work is stopping or capacity-
+    // blocked keeps that same deferral.
+    use awaken_dispatch_contract::{DispatchAdministration as _, DispatchEnqueue as _};
+    use awaken_session_application_contract::{SessionWorkAcquisition, SessionWorkOwnership};
+
+    // N1
+    let store = Arc::new(MemoryDispatchStore::new(awaken_time::system_clock()));
+    let run_id = RunId("live-control-run".into());
+    let session_id = ThreadId("live-control-session".into());
+    store
+        .enqueue(
+            registered_dispatch(activation(&run_id.0, &session_id.0))
+                .for_session(session_id.clone())
+                .with_session_activity_epoch(1),
+        )
+        .await
+        .unwrap();
+    assert!(
+        store.cancel(&run_id).await.unwrap().is_some(),
+        "N1 cancelled row"
+    );
+    let work = Arc::new(TerminalControlWork::new(false, ControlWork::Stopped));
+    let router =
+        terminal_control_router(store, "live-worker", &session_id, &run_id, work.clone()).await;
+    let (status, body) = post(
+        &router,
+        "live-worker",
+        "/v1/worker/dispatch/claim",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "N1: {body}");
+    let claimed: awaken_dispatch::Claimed =
+        serde_json::from_value(body["claimed"].clone()).expect("N1 claim");
+    assert!(claimed.cancellation_requested, "N1");
+    assert!(
+        !claimed
+            .session_work_authority
+            .expect("N1 receipt")
+            .matches_observation(&SessionWorkOwnership::NotRequired),
+        "N1 a live Session never holds NotRequired Work"
+    );
+    assert!(
+        matches!(&*work.work.lock().unwrap(), ControlWork::Held(_)),
+        "N1 the claimed-Run path revived the stopped Work"
+    );
+    assert_eq!(
+        *work.causes.lock().unwrap(),
+        vec![SessionWorkAcquisition::ClaimedTerminalControl],
+        "N1"
+    );
+
+    // N2
+    let clock = Arc::new(ManualClock::new(0));
+    let store = Arc::new(MemoryDispatchStore::new(clock.clone()));
+    let run_id = RunId("terminal-ordinary-run".into());
+    let session_id = ThreadId("terminal-ordinary-session".into());
+    store
+        .enqueue(
+            registered_dispatch(activation(&run_id.0, &session_id.0))
+                .for_session(session_id.clone())
+                .with_session_activity_epoch(1),
+        )
+        .await
+        .unwrap();
+    let work = Arc::new(TerminalControlWork::new(true, ControlWork::Stopped));
+    let router = terminal_control_router(
+        store.clone(),
+        "ordinary-worker",
+        &session_id,
+        &run_id,
+        work.clone(),
+    )
+    .await;
+    for now_ms in [0, 4_999, 5_000] {
+        clock.set(now_ms);
+        let (status, body) = post(
+            &router,
+            "ordinary-worker",
+            "/v1/worker/dispatch/claim",
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "N2@{now_ms}: {body}");
+        assert!(
+            body["claimed"].is_null(),
+            "N2@{now_ms} a non-control row of a terminal Session is never waived"
+        );
+    }
+    assert_eq!(
+        *work.causes.lock().unwrap(),
+        vec![
+            SessionWorkAcquisition::ClaimedRun,
+            SessionWorkAcquisition::ClaimedRun
+        ],
+        "N2 claimed at 0 and again only once due at 5000 (not at 4999)"
+    );
+
+    // N3/N4: a terminal Session's cancelled row whose Work is still stopping
+    // behind a previous holder, or queued behind the Environment's busy single
+    // active Work, keeps today's 5 s deferral: no second Worker escapes the
+    // Work lease serialisation.
+    for (rule, row) in [
+        ("N3", ControlWork::Stopping("previous-worker".into())),
+        ("N4", ControlWork::CapBusy),
+    ] {
+        let clock = Arc::new(ManualClock::new(0));
+        let store = Arc::new(MemoryDispatchStore::new(clock.clone()));
+        let run_id = RunId(format!("{rule}-serialised-run"));
+        let session_id = ThreadId(format!("{rule}-serialised-session"));
+        store
+            .enqueue(
+                registered_dispatch(activation(&run_id.0, &session_id.0))
+                    .for_session(session_id.clone())
+                    .with_session_activity_epoch(1),
+            )
+            .await
+            .unwrap();
+        assert!(store.cancel(&run_id).await.unwrap().is_some(), "{rule}");
+        let work = Arc::new(TerminalControlWork::new(true, row));
+        let router = terminal_control_router(
+            store.clone(),
+            "serialised-worker",
+            &session_id,
+            &run_id,
+            work.clone(),
+        )
+        .await;
+        for now_ms in [0, 4_999] {
+            clock.set(now_ms);
+            let (status, body) = post(
+                &router,
+                "serialised-worker",
+                "/v1/worker/dispatch/claim",
+                json!({}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{rule}@{now_ms}: {body}");
+            assert!(
+                body["claimed"].is_null(),
+                "{rule}@{now_ms} terminal control is not waived while Work still serialises"
+            );
+        }
+        assert_eq!(
+            *work.causes.lock().unwrap(),
+            vec![SessionWorkAcquisition::ClaimedTerminalControl],
+            "{rule} one refused claim, deferred 5 s"
+        );
+    }
+}

@@ -262,20 +262,14 @@ pub(super) async fn session_resume(
         }
         let registry_expiry = authority.snapshot.expires_at_ms;
         let realization_expiry = authority.now_ms.saturating_add(authority.lease_ms).min(registry_expiry);
-        let command = crate::WorkerSessionResumeCommand {
-            claim: request.claim.clone(),
-            session_id: awaken_session_types::SessionId::from(&request.session_id),
-            work_authority: request.session_work_authority.clone(),
-            continuation: request.continuation.clone(),
-            target: awaken_session_execution_contract::SessionRealizationTarget {
-                owner: request.identity.worker_id.clone(),
-                runtime_incarnation: request.identity.lease_owner(),
-                lease_expires_at_unix_ms: realization_expiry,
-                reassign_existing_lease: request.continuation.is_none(),
-            },
-            registry_expires_at_unix_ms: registry_expiry,
-        };
+        let command = request.resume_command(realization_expiry, registry_expiry);
         if let crate::WorkerClaimPersistence::Postgres { sessions, .. } = &service.claim_persistence {
+            if request.observe_remote_reattachment {
+                let eligible = sessions
+                    .observe_remote_reattachment(command, service.session_control.as_ref())
+                    .await?;
+                return Ok(json!({ "remote_reattachment": eligible }));
+            }
             let realization = sessions.resume(command, service.session_control.as_ref()).await?;
             return Ok(json!({ "realization": realization }));
         }
@@ -311,6 +305,21 @@ pub(super) async fn session_resume(
             )));
         }
         let control = &service.session_control;
+        if request.observe_remote_reattachment {
+            let eligible = command
+                .observe_remote_reattachment(guard.observation(), control.as_ref(), service.clock.now_ms())
+                .await?;
+            let eligible = eligible
+                && command.admits_remote_reattachment(guard.observation(), service.clock.now_ms())?;
+            super::claimed_preparation::release(guard).await?;
+            return Ok(json!({ "remote_reattachment": eligible }));
+        }
+        // The read-only predecessor observation grants no realization. Both
+        // mutating resume modes still cross the same live/uncancelled/empty-slot
+        // floor after fresh Work, before renewal.
+        super::claimed_preparation::require_worker_claimed_preparation(
+            guard.observation(), &request.claim, receipt, service.clock.now_ms(),
+        ).map_err(RealizationHttpError::Control)?;
         command.validate_continuation()
             .map_err(crate::worker_application_error).map_err(RealizationHttpError::from)?;
         if let Some(asserted) = request.continuation.as_ref() {
@@ -334,22 +343,9 @@ pub(super) async fn session_resume(
         let realization = match super::claimed_preparation::begin(
             control.as_ref(), &mut guard, &request.claim, receipt, service.clock.as_ref(),
             awaken_session_execution_contract::BeginSessionRealization {
-                session_id: awaken_session_types::SessionId::from(&request.session_id),
+                session_id: command.session_id.clone(),
                 expected_resources,
-                target: awaken_session_execution_contract::SessionRealizationTarget {
-                    owner: request.identity.worker_id.clone(),
-                    runtime_incarnation: request.identity.lease_owner(),
-                    lease_expires_at_unix_ms: realization_expiry,
-                    // Assignment consumes the exact Dispatch condition at its root CAS.
-                    // The current authority proves this Worker is
-                    // the sole executor for the Session thread. It may therefore
-                    // fence a predecessor Worker's longer-lived projection lease
-                    // without waiting for an unrelated timeout.
-                    // Without an exact live continuation, even the same process
-                    // needs a successor: Work retirement can close its local
-                    // predecessor while the durable root lease is still live.
-                    reassign_existing_lease: request.continuation.is_none(),
-                },
+                target: command.target.clone(),
             })
             .await
         {
@@ -367,11 +363,6 @@ pub(super) async fn session_resume(
                 return Err(RealizationHttpError::from(ApplicationError::invalid(
                     "Session realization directive does not match claimed Work authority",
                 )));
-            }
-            Err(awaken_session_execution_contract::SessionRealizationControlFailure::NotReady) => {
-                return Err(RealizationHttpError::Control(
-                    awaken_session_execution_contract::SessionRealizationControlFailure::NotReady,
-                ));
             }
             Err(error) => return Err(RealizationHttpError::Control(error)),
         };
@@ -599,7 +590,9 @@ pub(super) async fn renew_session_realization(
         }
         // The lease renewal alone is no Environment effect: the Session
         // application may waive the Work for an idle source that must survive
-        // until its checkpoint (`idle_source_lease_outlives_session_work`).
+        // until its checkpoint (`idle_source_lease_outlives_session_work`) or
+        // for a terminal Session's pending cleanup over retired Work
+        // (`terminal_cleanup_lease_outlives_session_work`).
         let ownership = session_work_ownership(
             &service,
             &command.session_id,

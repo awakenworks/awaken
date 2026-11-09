@@ -57,6 +57,17 @@ impl awaken_session_execution_contract::SessionEnvironmentBindingSink
 impl awaken_session_execution_contract::ClaimedSessionRealizationControl
     for WorkerControlSessionClient
 {
+    async fn observe_remote_reattachment(
+        &self,
+        claim: &RunClaim,
+        session_id: &str,
+        work: &awaken_session_application_contract::SessionWorkAuthorityReceipt,
+    ) -> Result<bool, ClaimedSessionControlError> {
+        self.control
+            .observe_remote_reattachment(&self.identity, claim, session_id, work)
+            .await
+    }
+
     async fn resume_frozen(
         &self,
         claim: &RunClaim,

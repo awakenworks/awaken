@@ -86,10 +86,12 @@ async fn open_run_single_writer_is_uniform(
             message_id: format!("{}-{suffix}-reply", request.run_id().0),
             run_id: request.run_id().clone(),
             thread_id: request.thread_id().clone(),
-            correlation_id: format!("{}-{suffix}-ticket", request.run_id().0),
+            payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+                format!("{}-{suffix}-ticket", request.run_id().0),
+                ResumeResult::Input("resume exact Awaiting Run".to_string()),
+                Vec::new(),
+            ),
             available_at_ms: None,
-            context_messages: Vec::new(),
-            result: ResumeResult::Input("resume exact Awaiting Run".to_string()),
         }
     }
 

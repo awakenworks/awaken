@@ -60,6 +60,48 @@ const CHILD_EXIT_AFTER_RESPONSE_ENV: &str = "AWAKEN_ACTIVE_ACTIVE_EXIT_AFTER_RES
 const WORKER_ID: &str = "active-active-worker";
 const WORKER_INCARNATION_ID: &str = "active-active-incarnation";
 
+/// Only the test's platform calling-role glue. Reads and resource/source
+/// validation remain with the same original PostgreSQL store; no SQL or claim
+/// decision is implemented here.
+struct ChildRecovery(Arc<PostgresCommitCoordinator>);
+
+#[async_trait::async_trait]
+impl awaken_agent_contract::thread::read::recovery::RunRecoverySource for ChildRecovery {
+    async fn recovery_snapshot(
+        &self,
+        thread: &ThreadId,
+        run: &RunId,
+    ) -> Result<
+        awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot,
+        awaken_agent_contract::thread::read::recovery::RecoveryError,
+    > {
+        self.0.recovery_snapshot(thread, run).await
+    }
+}
+impl awaken_dispatch_contract::ClaimedRunRecoverySource for ChildRecovery {
+    fn prepare_claimed_recovery(
+        self: Arc<Self>,
+        guard: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<
+        Arc<dyn awaken_agent_contract::thread::read::recovery::RunRecoverySource>,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        let resource = guard.resource().ok_or_else(|| {
+            awaken_runtime_contract::runs::RunError::classified(
+                "runtime_authority_misconfigured",
+                "child recovery requires its PG resource",
+            )
+        })?;
+        self.0
+            .clone()
+            .claimed_read_source(resource)
+            .map(|source| {
+                source as Arc<dyn awaken_agent_contract::thread::read::recovery::RunRecoverySource>
+            })
+            .map_err(|error| awaken_runtime_contract::runs::RunError::internal(error.to_string()))
+    }
+}
+
 struct ConfiguredWorkerDirectory(RegisteredWorker);
 
 #[async_trait::async_trait]
@@ -261,15 +303,19 @@ async fn active_active_control_child() {
     };
     let database_url =
         std::env::var(CHILD_DATABASE_URL_ENV).expect("child database URL is configured");
-    let coordinator = Arc::new(
-        PostgresCommitCoordinator::connect(&database_url, 10)
-            .await
-            .expect("child commit coordinator"),
-    );
     let dispatch = Arc::new(
         PostgresDispatchStore::connect(&database_url, 10)
             .await
             .expect("child dispatch store"),
+    );
+    // Each child retains one original process pool (capacity still 10); the
+    // two processes still own independent pools. This constructor migration
+    // preserves cross-process ACK-loss/receipt semantics without treating an
+    // equal URL as participation in another pool's held recovery transaction.
+    let coordinator = Arc::new(
+        PostgresCommitCoordinator::with_pool(dispatch.wake_pool())
+            .await
+            .expect("child commit coordinator"),
     );
     let (_, directory) = configured_worker();
     let authenticator = Arc::new(HeaderWorkerAuthenticator);
@@ -277,13 +323,16 @@ async fn active_active_control_child() {
         authenticator: authenticator.clone(),
         lease_policy: Arc::new(FixedWorkerLeasePolicy::new(120_000)),
         registry_ttl_ms: 120_000,
-        recovery: coordinator.clone(),
+        recovery: Arc::new(ChildRecovery(coordinator.clone())),
         ..worker_dispatch_dependencies(
             dispatch.clone(),
             directory.clone(),
             awaken_time::system_clock(),
         )
     }));
+    // The existing embedded SDK versioned-writer fixture is intentionally
+    // unchanged. Its receipt replay is not proof of production PG atomic
+    // writer composition; the Coordinator's original five floors own that.
     let commit_service = Arc::new(awaken_dispatch_http::ClaimedCommitHttpService::new(
         Arc::new(ClaimedCommitService::new(dispatch, coordinator)),
         directory,

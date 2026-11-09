@@ -82,6 +82,7 @@ pub fn worker_dispatch_dependencies(
         session_environment_bindings: unconfigured.clone(),
         coordination: unconfigured.clone(),
         session_work: unconfigured.clone(),
+        persistence: Arc::new(awaken_session_application_contract::OrdinarySessionPersistence),
         authenticator: Arc::new(HeaderWorkerAuthenticator),
         recovery: unconfigured.clone(),
         completion: unconfigured.clone(),
@@ -108,6 +109,37 @@ pub fn resolve_worker_dispatch_dependencies(
             dependencies.session_work.clone(),
         ));
     dependencies
+}
+
+/// Required original ports for a Memory/no-resource wire fixture. The caller
+/// supplies its selected repository/lease Arcs; recorded responses do not
+/// become PostgreSQL participation or a co-location proof.
+pub struct IndependentSessionPersistence {
+    pub repository: Arc<dyn awaken_session_contract::SessionRepository>,
+    pub leases: Arc<dyn awaken_session_application_contract::SessionWorkerLeases>,
+}
+impl awaken_session_application_contract::SessionPersistenceSource
+    for IndependentSessionPersistence
+{
+    fn prepare_session_persistence(
+        &self,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<
+        awaken_session_application_contract::ClaimedSessionPersistence,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        if resource.is_some() {
+            return Err(awaken_runtime_contract::runs::RunError::unavailable(
+                "this wire fixture has no retained PG source",
+            ));
+        }
+        Ok(
+            awaken_session_application_contract::ClaimedSessionPersistence::session(
+                self.repository.clone(),
+                self.leases.clone(),
+            ),
+        )
+    }
 }
 
 /// Committed truth in which the claimed Run is in `state`, as the Worker
@@ -196,6 +228,9 @@ impl DispatchSettlementObserver for UnconfiguredCollaborators {
         _claim: &RunClaim,
         _committed_state: &RunState,
         _cancellation_requested: bool,
+        _prefix: Option<
+            std::sync::Arc<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
+        >,
     ) -> Result<(), DispatchSettlementError> {
         Ok(())
     }
@@ -220,6 +255,22 @@ impl SessionWorkerLeaseAuthority for UnconfiguredCollaborators {
         _acquisition: SessionWorkAcquisition,
     ) -> Result<SessionWorkOwnership, RunError> {
         Ok(SessionWorkOwnership::NotRequired)
+    }
+
+    async fn acquire_claimed_session_work(
+        &self,
+        _sources: &awaken_session_application_contract::ClaimedSessionPersistence,
+        session_id: &awaken_session_types::SessionId,
+        worker_owner: &str,
+        acquisition: awaken_session_application_contract::SessionWorkAcquisition,
+    ) -> Result<
+        awaken_session_application_contract::SessionWorkOwnership,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        // This protocol double returns its existing scripted observation.
+        // Real same-pool participation is tested through SessionWorkAssignments.
+        self.acquire_session_work(session_id, worker_owner, acquisition)
+            .await
     }
 
     async fn release_session_work(&self, _lease: &SessionWorkGrant) -> Result<bool, RunError> {
@@ -507,6 +558,69 @@ impl session::SessionAgentCoordination for UnconfiguredCollaborators {
         &self,
         _command: model::SessionThreadToolReplyCommand,
     ) -> Result<(), RunError> {
+        Err(run_refused())
+    }
+}
+
+impl awaken_dispatch_contract::ClaimedRunRecoverySource for CommittedRunRecovery {
+    fn prepare_claimed_recovery(
+        self: Arc<Self>,
+        guard: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<
+        Arc<dyn awaken_agent_contract::thread::read::recovery::RunRecoverySource>,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        guard.prepare_unshared_recovery(self)
+    }
+}
+
+impl awaken_dispatch_contract::ClaimedRunRecoverySource for UnconfiguredCollaborators {
+    fn prepare_claimed_recovery(
+        self: Arc<Self>,
+        guard: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<
+        Arc<dyn awaken_agent_contract::thread::read::recovery::RunRecoverySource>,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        guard.prepare_unshared_recovery(self)
+    }
+}
+
+#[async_trait::async_trait]
+impl awaken_session_execution_contract::RetainedSessionAgentCoordination
+    for UnconfiguredCollaborators
+{
+    async fn admit_claimed_prepared_session_run_activity(
+        &self,
+        _session: &awaken_session_types::SessionId,
+        _run: &awaken_agent_contract::RunId,
+        _mode: awaken_session_execution_contract::SessionRunActivityAdmissionMode,
+        _preparation: awaken_session_execution_contract::PreparedSessionRunActivity,
+        _persistence: awaken_session_application_contract::PreparedSessionPersistence,
+    ) -> Result<
+        awaken_session_execution_contract::SessionRunActivityAdmission,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        Err(awaken_runtime_contract::runs::RunError::unavailable(
+            "transport fixture does not implement retained Session activity admission",
+        ))
+    }
+
+    // M0 None preserves this transport fixture's original script/refusal.
+    // M1 Some cannot use a real retained Root and refuses before the script.
+    // This is transport coverage, not an App budget or PostgreSQL certificate.
+    async fn admit_claimed_session_model_request(
+        &self,
+        _session: &awaken_session_types::SessionId,
+        _thread: &awaken_agent_contract::agent::thread::Id,
+        _run: &awaken_agent_contract::agent::run::Id,
+        _persistence: awaken_session_application_contract::ClaimedSessionPersistence,
+        _resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+        _condition: Option<&awaken_session_types::SessionPublicationCondition>,
+    ) -> Result<
+        awaken_session_execution_contract::SessionModelAdmissionCompletion,
+        awaken_runtime_contract::runs::RunError,
+    > {
         Err(run_refused())
     }
 }
