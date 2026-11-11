@@ -61,6 +61,26 @@ impl ActiveToolBatch {
         message: &Message,
         call_id: &str,
     ) -> Result<Option<String>, ToolBatchError> {
+        Self::operation_source(snapshot, message, call_id, false)
+    }
+
+    /// A public review may use only a real co-committed retained batch. The
+    /// historical transcript-coordinate fallback of `operation_for_message`
+    /// deliberately cannot prove this source.
+    pub fn retained_operation_for_message(
+        snapshot: &RunRecoverySnapshot,
+        message: &Message,
+        call_id: &str,
+    ) -> Result<Option<String>, ToolBatchError> {
+        Self::operation_source(snapshot, message, call_id, true)
+    }
+
+    fn operation_source(
+        snapshot: &RunRecoverySnapshot,
+        message: &Message,
+        call_id: &str,
+        retained_only: bool,
+    ) -> Result<Option<String>, ToolBatchError> {
         if message.role != Role::Assistant {
             return Ok(None);
         }
@@ -85,6 +105,20 @@ impl ActiveToolBatch {
                     .map(|position| snapshot.message_commit_cursors[position])
             })
             .flatten();
+        if retained_only && (!aligned || source_cursor.is_none_or(|cursor| cursor == 0)) {
+            return Ok(None);
+        }
+        if retained_only {
+            let mut originals = snapshot
+                .messages
+                .iter()
+                .filter(|candidate| candidate.id == message.id);
+            if originals.next() != Some(message) || originals.next().is_some() {
+                return Err(ToolBatchError::InvalidPersistedState(
+                    "review Message source is ambiguous or changed".into(),
+                ));
+            }
+        }
         let mut selected: Option<String> = None;
         for recorded in Self::recorded_batches(&snapshot.state, &run_id) {
             let (position, batch) = recorded?;
@@ -109,16 +143,24 @@ impl ActiveToolBatch {
                 ));
             }
             let operation = batch.operation_id(call_id);
-            if selected.as_ref().is_some_and(|old| old != &operation) {
+            if selected
+                .as_ref()
+                .is_some_and(|old| retained_only || old != &operation)
+            {
                 return Err(ToolBatchError::InvalidPersistedState(
                     "committed tool source has ambiguous batch identity".into(),
                 ));
             }
             selected = Some(operation);
         }
-        Ok(Some(selected.unwrap_or_else(|| {
-            ToolBatch::operation_id_for_step(&run_id, step, call_id)
-        })))
+        Ok(if retained_only {
+            selected
+        } else {
+            Some(
+                selected
+                    .unwrap_or_else(|| ToolBatch::operation_id_for_step(&run_id, step, call_id)),
+            )
+        })
     }
 }
 
@@ -389,6 +431,48 @@ mod tests {
                 "send"
             )),
             "S7"
+        );
+    }
+
+    #[test]
+    fn review_source_requires_real_unique_retained_commit_evidence_without_legacy_fallback() {
+        // P1 original resumed-batch fixture -> its actual retained source;
+        // P2 absent state may still yield old transcript coordinates but no
+        // review proof; P3 missing alignment -> None; P4 duplicate retained
+        // writes -> refusal even when the repeated operation equals itself.
+        let (snapshot, message) = source();
+        let strict =
+            ActiveToolBatch::retained_operation_for_message(&snapshot, &message, "send").unwrap();
+        assert!(strict.is_some());
+        assert_eq!(
+            strict,
+            ActiveToolBatch::operation_for_message(&snapshot, &message, "send").unwrap()
+        );
+        let mut absent = snapshot.clone();
+        absent.state.clear();
+        absent.state_commit_cursors.clear();
+        assert!(
+            ActiveToolBatch::operation_for_message(&absent, &message, "send")
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            ActiveToolBatch::retained_operation_for_message(&absent, &message, "send").unwrap(),
+            None
+        );
+        let mut unaligned = snapshot.clone();
+        unaligned.message_commit_cursors.clear();
+        assert_eq!(
+            ActiveToolBatch::retained_operation_for_message(&unaligned, &message, "send").unwrap(),
+            None
+        );
+        let mut repeated = snapshot;
+        repeated.state.push(repeated.state[0].clone());
+        repeated
+            .state_commit_cursors
+            .push(repeated.state_commit_cursors[0]);
+        assert!(
+            ActiveToolBatch::retained_operation_for_message(&repeated, &message, "send").is_err()
         );
     }
 

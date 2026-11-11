@@ -7,29 +7,12 @@ use thiserror::Error;
 
 use awaken_agent_contract::agent::run::RunState;
 
-use crate::resolved::Backend;
+use crate::resolved::{Backend, durable_operator_requirement};
 use crate::runtime_context::{AttemptOwnershipError, AttemptOwnershipVerifier};
 
-/// Exact Worker capability for the built-in in-process runtime.
-pub const NATIVE_RUNTIME_CAPABILITY: &str = "native-runtime";
-
-/// Worker capability for the built-in generic A2A attempt executor.
-///
-/// The immutable `backend_ref` still carries the exact remote endpoint. Placement
-/// admits against this finite capability because one installed A2A transport can
-/// execute any valid endpoint; a Worker manifest cannot enumerate future URLs.
-pub const A2A_RUNTIME_CAPABILITY: &str = "a2a-runtime";
-
-/// Manifest/placement capability required by an immutable `backend_ref`.
-#[must_use]
-pub fn execution_capability(backend_ref: &str) -> String {
-    match Backend::from_ref(backend_ref) {
-        Backend::Native => NATIVE_RUNTIME_CAPABILITY.to_string(),
-        Backend::Acp(_) => backend_ref.to_string(),
-        Backend::Remote(_) => A2A_RUNTIME_CAPABILITY.to_string(),
-        Backend::Invalid(invalid) => format!("invalid-backend-ref:{}", invalid.as_str()),
-    }
-}
+pub use crate::resolved::{
+    A2A_RUNTIME_CAPABILITY, NATIVE_RUNTIME_CAPABILITY, execution_capability,
+};
 
 pub use crate::diagnostic::{Error, Result};
 
@@ -162,6 +145,8 @@ pub enum LiveInput {
     SafeBoundary,
 }
 
+use awaken_agent_contract::agent::operator_input::DurableInput;
+
 /// The in-flight-control surface an executor supports, so the host adapts rather
 /// than assuming the native-engine model for every backend (ADR-0055). Only the
 /// axes the host branches on are modeled; more are added when a consumer needs them.
@@ -170,6 +155,7 @@ pub struct ExecutorCapabilities {
     pub cancellation: Cancellation,
     pub wait: Wait,
     pub live_input: LiveInput,
+    pub durable_input: DurableInput,
 }
 
 impl ExecutorCapabilities {
@@ -179,6 +165,7 @@ impl ExecutorCapabilities {
         cancellation: Cancellation::CooperativeToken,
         wait: Wait::Both,
         live_input: LiveInput::SafeBoundary,
+        durable_input: DurableInput::Unsupported,
     };
 }
 
@@ -195,6 +182,16 @@ pub trait RunExecutor: Send + Sync {
     fn capabilities(&self) -> ExecutorCapabilities {
         ExecutorCapabilities::NATIVE
     }
+
+    /// Observe the actual selected leaf for this same frozen activation.
+    /// Fixed leaves explicitly return their own declaration; routers and
+    /// decorators delegate through the existing exact selection. A facade
+    /// without that observation returns a resolution error. This required
+    /// method cannot inherit an unqualified declaration as activation proof.
+    fn capabilities_for_activation(
+        &self,
+        activation: &crate::activation::RunActivation,
+    ) -> Result<ExecutorCapabilities>;
 }
 
 /// Admission policy for a replacement Worker that recovered an interrupted
@@ -326,6 +323,22 @@ impl AttemptExecutorRegistry {
         if self.native.is_some() {
             capabilities.insert(NATIVE_RUNTIME_CAPABILITY.to_string());
         }
+        let native = self.native.iter().map(|leaf| ("native", leaf));
+        for (backend, leaf) in native.chain(
+            self.exact
+                .iter()
+                .map(|(backend, leaf)| (backend.as_str(), leaf)),
+        ) {
+            if let Some(requirement) = durable_operator_requirement(backend) {
+                let actual = leaf.capabilities().durable_input;
+                if actual == requirement.boundary
+                    || (requirement.boundary == DurableInput::OpaqueStepV1
+                        && actual == DurableInput::BeforeInferenceV1)
+                {
+                    capabilities.insert(requirement.capability);
+                }
+            }
+        }
         capabilities
     }
 
@@ -367,6 +380,13 @@ impl AttemptExecutorRegistry {
 
 #[async_trait::async_trait]
 impl RunExecutor for AttemptExecutorRegistry {
+    fn capabilities_for_activation(
+        &self,
+        activation: &crate::activation::RunActivation,
+    ) -> Result<ExecutorCapabilities> {
+        self.executor(activation)?
+            .capabilities_for_activation(activation)
+    }
     async fn execute(
         &self,
         activation: crate::activation::RunActivation,
@@ -469,6 +489,14 @@ mod tests {
 
     #[async_trait::async_trait]
     impl RunExecutor for DefaultExecutor {
+        fn capabilities_for_activation(
+            &self,
+            _activation: &crate::activation::RunActivation,
+        ) -> Result<ExecutorCapabilities> {
+            // Fixed legacy-control fixture; its declaration remains Native-shaped with durable Unsupported.
+            Ok(self.capabilities())
+        }
+
         async fn execute(
             &self,
             _activation: crate::activation::RunActivation,
@@ -484,12 +512,22 @@ mod tests {
         assert_eq!(caps, ExecutorCapabilities::NATIVE);
         assert_eq!(caps.cancellation, Cancellation::CooperativeToken);
         assert_eq!(caps.wait, Wait::Both);
+        // D1 Native default/Wait::Both/LiveInput never implies durable input.
+        assert_eq!(caps.durable_input, DurableInput::Unsupported);
     }
 
     struct NamedExecutor(&'static str);
 
     #[async_trait::async_trait]
     impl RunExecutor for NamedExecutor {
+        fn capabilities_for_activation(
+            &self,
+            _activation: &crate::activation::RunActivation,
+        ) -> Result<ExecutorCapabilities> {
+            // Fixed named fixture; the name labels its outcome, never selects an executor route.
+            Ok(self.capabilities())
+        }
+
         async fn execute(
             &self,
             _activation: crate::activation::RunActivation,
@@ -640,6 +678,105 @@ mod tests {
         assert_eq!(
             execution_capability("a2a:https://agent.example"),
             A2A_RUNTIME_CAPABILITY
+        );
+    }
+
+    struct DeclaredExecutor(DurableInput);
+    #[async_trait::async_trait]
+    impl RunExecutor for DeclaredExecutor {
+        fn capabilities_for_activation(
+            &self,
+            _activation: &crate::activation::RunActivation,
+        ) -> Result<ExecutorCapabilities> {
+            // Fixed installed test leaf; return its explicit declaration without execute/resume.
+            Ok(self.capabilities())
+        }
+
+        fn capabilities(&self) -> ExecutorCapabilities {
+            ExecutorCapabilities {
+                durable_input: self.0,
+                ..ExecutorCapabilities::NATIVE
+            }
+        }
+        async fn execute(
+            &self,
+            _: crate::activation::RunActivation,
+            _: crate::runtime_context::RuntimeRunContext,
+        ) -> Result<RunState> {
+            panic!("capability projection must not enter an executor")
+        }
+    }
+    #[async_trait::async_trait]
+    impl RunAttemptExecutor for DeclaredExecutor {
+        async fn resume(
+            &self,
+            _: crate::activation::RunActivation,
+            _: crate::resume::ResumeCommand,
+            _: crate::runtime_context::RuntimeRunContext,
+        ) -> Result<RunState> {
+            panic!("capability projection must not resume an executor")
+        }
+    }
+    #[test]
+    fn activation_capability_uses_the_exact_registered_leaf_and_keeps_unknown_unsupported() {
+        // C1 actual leaf declares Native step/opaque turn/no boundary; C2 the
+        // frozen activation selects an exact registered/unregistered route.
+        // L1/L2 matching route -> exact declaration without execute; L3 an
+        // ordinary Native-shaped custom leaf retains Unsupported; L4 missing
+        // route refuses, never falls back to the registry's Native default.
+        // L5 the fixed A2A leaf explicitly remains Unsupported. L6 the trait's
+        // required method forces every new implementation to state fixed-leaf,
+        // exact-forwarding or unavailable-observation semantics at compile time;
+        // there is no provided sibling fallback. Existing production wrappers
+        // forward this same activation without changing execute/resume bodies.
+        let mut registry = AttemptExecutorRegistry::new();
+        registry
+            .register_native(Arc::new(DeclaredExecutor(DurableInput::BeforeInferenceV1)))
+            .unwrap();
+        registry
+            .register(
+                "acp:claude",
+                Arc::new(DeclaredExecutor(DurableInput::OpaqueStepV1)),
+            )
+            .unwrap();
+        registry
+            .register("acp:custom", Arc::new(NamedExecutor("custom")))
+            .unwrap();
+        registry
+            .register(
+                "a2a:https://agent.example",
+                Arc::new(DeclaredExecutor(DurableInput::Unsupported)),
+            )
+            .unwrap();
+        for (route, expected) in [
+            ("native", DurableInput::BeforeInferenceV1),
+            ("acp:claude", DurableInput::OpaqueStepV1),
+            ("acp:custom", DurableInput::Unsupported),
+            ("a2a:https://agent.example", DurableInput::Unsupported),
+        ] {
+            assert_eq!(
+                registry
+                    .capabilities_for_activation(&activation(route))
+                    .unwrap()
+                    .durable_input,
+                expected
+            );
+        }
+        assert!(
+            registry
+                .capabilities_for_activation(&activation("acp:missing"))
+                .is_err()
+        );
+        let manifest = registry.manifest_capabilities();
+        for route in ["native", "acp:claude"] {
+            assert!(manifest.contains(&durable_operator_requirement(route).unwrap().capability));
+        }
+        assert!(
+            !manifest.contains(
+                &durable_operator_requirement("acp:custom")
+                    .unwrap()
+                    .capability
+            )
         );
     }
 

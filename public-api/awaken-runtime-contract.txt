@@ -133,14 +133,25 @@ pub trait awaken_runtime_contract::auxiliary_agents::AuxiliaryAgentDeclaration: 
 pub fn awaken_runtime_contract::auxiliary_agents::AuxiliaryAgentDeclaration::auxiliary_agents(&self, core::option::Option<&serde_json::value::Value>) -> core::result::Result<alloc::vec::Vec<awaken_runtime_contract::auxiliary_agents::AuxiliaryAgentSelection>, alloc::string::String>
 pub fn awaken_runtime_contract::auxiliary_agents::AuxiliaryAgentDeclaration::plugin_id(&self) -> &'static str
 pub mod awaken_runtime_contract::boundary
+pub enum awaken_runtime_contract::boundary::BoundaryObservationScope
+pub awaken_runtime_contract::boundary::BoundaryObservationScope::DurableStepBoundary
+pub awaken_runtime_contract::boundary::BoundaryObservationScope::ModelCompletion
 pub enum awaken_runtime_contract::boundary::BoundaryOutcome
 pub awaken_runtime_contract::boundary::BoundaryOutcome::Await
+pub awaken_runtime_contract::boundary::BoundaryOutcome::Await::audit: alloc::vec::Vec<awaken_agent_contract::audit::draft::Draft>
 pub awaken_runtime_contract::boundary::BoundaryOutcome::Await::fold: alloc::vec::Vec<awaken_agent_contract::agent::message::Message>
 pub awaken_runtime_contract::boundary::BoundaryOutcome::Await::reason: awaken_agent_contract::agent::awaiting::PauseReason
 pub awaken_runtime_contract::boundary::BoundaryOutcome::Continue
+pub awaken_runtime_contract::boundary::BoundaryOutcome::Continue::audit: alloc::vec::Vec<awaken_agent_contract::audit::draft::Draft>
 pub awaken_runtime_contract::boundary::BoundaryOutcome::Continue::fold: alloc::vec::Vec<awaken_agent_contract::agent::message::Message>
 pub awaken_runtime_contract::boundary::BoundaryOutcome::Idle
-pub fn awaken_runtime_contract::boundary::evaluate_boundary(&awaken_runtime_contract::runtime_context::RuntimeRunContext, &awaken_agent_contract::agent::run::Id, &[awaken_agent_contract::agent::message::Message]) -> awaken_runtime_contract::boundary::BoundaryOutcome
+pub struct awaken_runtime_contract::boundary::BoundaryObservation
+pub awaken_runtime_contract::boundary::BoundaryObservation::operator_status: core::option::Option<awaken_agent_contract::agent::operator_input::ordered::OperatorInputStatus>
+pub awaken_runtime_contract::boundary::BoundaryObservation::outcome: awaken_runtime_contract::boundary::BoundaryOutcome
+pub struct awaken_runtime_contract::boundary::OperatorInputFold
+pub fn awaken_runtime_contract::boundary::evaluate_boundary(&awaken_runtime_contract::runtime_context::RuntimeRunContext, &awaken_agent_contract::agent::run::Id, &[awaken_agent_contract::agent::message::Message], core::option::Option<awaken_runtime_contract::boundary::OperatorInputFold>, awaken_runtime_contract::boundary::BoundaryObservationScope) -> awaken_runtime_contract::boundary::BoundaryOutcome
+pub async fn awaken_runtime_contract::boundary::observe_boundary(&awaken_runtime_contract::runtime_context::RuntimeRunContext, &awaken_agent_contract::agent::run::Id, &awaken_agent_contract::agent::thread::Id, &[awaken_agent_contract::agent::message::Message], awaken_runtime_contract::boundary::BoundaryObservationScope) -> awaken_runtime_contract::diagnostic::Result<awaken_runtime_contract::boundary::BoundaryObservation>
+pub fn awaken_runtime_contract::boundary::prepare_operator_fold(&awaken_agent_contract::agent::run::Id, &awaken_agent_contract::agent::thread::Id, &awaken_agent_contract::agent::operator_input::ordered::OperatorInputPrefix) -> core::result::Result<awaken_runtime_contract::boundary::OperatorInputFold, awaken_agent_contract::agent::operator_input::ordered::OperatorInputError>
 pub mod awaken_runtime_contract::cancellation
 #[non_exhaustive] pub enum awaken_runtime_contract::cancellation::CancellationCause
 pub awaken_runtime_contract::cancellation::CancellationCause::ClaimLost
@@ -395,9 +406,11 @@ pub fn awaken_runtime_contract::execution::AttemptExecutorRegistry::physical_att
 pub fn awaken_runtime_contract::execution::AttemptExecutorRegistry::resume<'life0, 'async_trait>(&'life0 self, awaken_runtime_contract::activation::RunActivation, awaken_runtime_contract::resume::ResumeCommand, awaken_runtime_contract::runtime_context::RuntimeRunContext) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = awaken_runtime_contract::diagnostic::Result<awaken_agent_contract::agent::run::RunState>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 impl awaken_runtime_contract::execution::RunExecutor for awaken_runtime_contract::execution::AttemptExecutorRegistry
 pub fn awaken_runtime_contract::execution::AttemptExecutorRegistry::capabilities(&self) -> awaken_runtime_contract::execution::ExecutorCapabilities
+pub fn awaken_runtime_contract::execution::AttemptExecutorRegistry::capabilities_for_activation(&self, &awaken_runtime_contract::activation::RunActivation) -> awaken_runtime_contract::diagnostic::Result<awaken_runtime_contract::execution::ExecutorCapabilities>
 pub fn awaken_runtime_contract::execution::AttemptExecutorRegistry::execute<'life0, 'async_trait>(&'life0 self, awaken_runtime_contract::activation::RunActivation, awaken_runtime_contract::runtime_context::RuntimeRunContext) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = awaken_runtime_contract::diagnostic::Result<awaken_agent_contract::agent::run::RunState>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub struct awaken_runtime_contract::execution::ExecutorCapabilities
 pub awaken_runtime_contract::execution::ExecutorCapabilities::cancellation: awaken_runtime_contract::execution::Cancellation
+pub awaken_runtime_contract::execution::ExecutorCapabilities::durable_input: awaken_agent_contract::agent::operator_input::DurableInput
 pub awaken_runtime_contract::execution::ExecutorCapabilities::live_input: awaken_runtime_contract::execution::LiveInput
 pub awaken_runtime_contract::execution::ExecutorCapabilities::wait: awaken_runtime_contract::execution::Wait
 impl awaken_runtime_contract::execution::ExecutorCapabilities
@@ -414,9 +427,11 @@ pub fn awaken_runtime_contract::execution::AttemptExecutorRegistry::physical_att
 pub fn awaken_runtime_contract::execution::AttemptExecutorRegistry::resume<'life0, 'async_trait>(&'life0 self, awaken_runtime_contract::activation::RunActivation, awaken_runtime_contract::resume::ResumeCommand, awaken_runtime_contract::runtime_context::RuntimeRunContext) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = awaken_runtime_contract::diagnostic::Result<awaken_agent_contract::agent::run::RunState>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub trait awaken_runtime_contract::execution::RunExecutor: core::marker::Send + core::marker::Sync
 pub fn awaken_runtime_contract::execution::RunExecutor::capabilities(&self) -> awaken_runtime_contract::execution::ExecutorCapabilities
+pub fn awaken_runtime_contract::execution::RunExecutor::capabilities_for_activation(&self, &awaken_runtime_contract::activation::RunActivation) -> awaken_runtime_contract::diagnostic::Result<awaken_runtime_contract::execution::ExecutorCapabilities>
 pub fn awaken_runtime_contract::execution::RunExecutor::execute<'life0, 'async_trait>(&'life0 self, awaken_runtime_contract::activation::RunActivation, awaken_runtime_contract::runtime_context::RuntimeRunContext) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = awaken_runtime_contract::diagnostic::Result<awaken_agent_contract::agent::run::RunState>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 impl awaken_runtime_contract::execution::RunExecutor for awaken_runtime_contract::execution::AttemptExecutorRegistry
 pub fn awaken_runtime_contract::execution::AttemptExecutorRegistry::capabilities(&self) -> awaken_runtime_contract::execution::ExecutorCapabilities
+pub fn awaken_runtime_contract::execution::AttemptExecutorRegistry::capabilities_for_activation(&self, &awaken_runtime_contract::activation::RunActivation) -> awaken_runtime_contract::diagnostic::Result<awaken_runtime_contract::execution::ExecutorCapabilities>
 pub fn awaken_runtime_contract::execution::AttemptExecutorRegistry::execute<'life0, 'async_trait>(&'life0 self, awaken_runtime_contract::activation::RunActivation, awaken_runtime_contract::runtime_context::RuntimeRunContext) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = awaken_runtime_contract::diagnostic::Result<awaken_agent_contract::agent::run::RunState>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub async fn awaken_runtime_contract::execution::check_attempt_ownership(core::option::Option<&dyn awaken_runtime_contract::runtime_context::AttemptOwnershipVerifier>) -> core::result::Result<(), awaken_runtime_contract::runtime_context::AttemptOwnershipError>
 pub fn awaken_runtime_contract::execution::execution_capability(&str) -> alloc::string::String
@@ -717,6 +732,26 @@ pub fn awaken_runtime_contract::model_operation::current_model_attempt_timing() 
 pub fn awaken_runtime_contract::model_operation::current_model_operation_context() -> core::option::Option<awaken_runtime_contract::model_operation::ModelOperationContext>
 pub async fn awaken_runtime_contract::model_operation::with_model_invocation_context<T>(core::option::Option<awaken_runtime_contract::model_operation::ModelOperationContext>, awaken_runtime_contract::llm::ModelAttemptTiming, impl core::future::future::Future<Output = T>) -> T
 pub async fn awaken_runtime_contract::model_operation::with_model_operation_context<T>(core::option::Option<awaken_runtime_contract::model_operation::ModelOperationContext>, impl core::future::future::Future<Output = T>) -> T
+pub mod awaken_runtime_contract::operator_input
+pub enum awaken_runtime_contract::operator_input::OperatorInputReadError
+pub awaken_runtime_contract::operator_input::OperatorInputReadError::ClaimReadFailed(alloc::string::String)
+pub awaken_runtime_contract::operator_input::OperatorInputReadError::Fenced
+pub awaken_runtime_contract::operator_input::OperatorInputReadError::GuardReleaseFailed(alloc::string::String)
+pub awaken_runtime_contract::operator_input::OperatorInputReadError::InvalidPrefix(awaken_agent_contract::agent::operator_input::ordered::OperatorInputError)
+pub awaken_runtime_contract::operator_input::OperatorInputReadError::MissingWorkAuthority
+pub awaken_runtime_contract::operator_input::OperatorInputReadError::Pending
+pub awaken_runtime_contract::operator_input::OperatorInputReadError::PrefixObservationFailed(alloc::string::String)
+pub awaken_runtime_contract::operator_input::OperatorInputReadError::RecoveryReadFailed(alloc::string::String)
+pub awaken_runtime_contract::operator_input::OperatorInputReadError::RootReadFailed(alloc::string::String)
+pub awaken_runtime_contract::operator_input::OperatorInputReadError::SessionSourceFailed(alloc::string::String)
+pub awaken_runtime_contract::operator_input::OperatorInputReadError::UnknownWorkTenure
+pub awaken_runtime_contract::operator_input::OperatorInputReadError::Unsupported
+pub awaken_runtime_contract::operator_input::OperatorInputReadError::WorkAuthorityFailed(alloc::string::String)
+pub trait awaken_runtime_contract::operator_input::OperatorInputReader: core::marker::Send + core::marker::Sync
+pub fn awaken_runtime_contract::operator_input::OperatorInputReader::read<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 awaken_agent_contract::agent::run::Id, &'life2 awaken_agent_contract::agent::thread::Id) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_agent_contract::agent::operator_input::ordered::OperatorInputPrefix, awaken_runtime_contract::operator_input::OperatorInputReadError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub async fn awaken_runtime_contract::operator_input::operator_input_failure(&awaken_runtime_contract::runtime_context::RuntimeRunContext, awaken_runtime_contract::operator_input::OperatorInputReadError) -> awaken_runtime_contract::diagnostic::Error
+pub fn awaken_runtime_contract::operator_input::operator_input_read_failure(&awaken_runtime_contract::diagnostic::Error) -> core::option::Option<&awaken_runtime_contract::operator_input::OperatorInputReadError>
+pub async fn awaken_runtime_contract::operator_input::read_operator_prefix(&awaken_runtime_contract::runtime_context::RuntimeRunContext, &awaken_agent_contract::agent::run::Id, &awaken_agent_contract::agent::thread::Id) -> core::result::Result<core::option::Option<awaken_agent_contract::agent::operator_input::ordered::OperatorInputPrefix>, awaken_runtime_contract::diagnostic::Error>
 pub mod awaken_runtime_contract::pause
 pub struct awaken_runtime_contract::pause::PauseSignal(_)
 impl awaken_runtime_contract::pause::PauseSignal
@@ -1450,11 +1485,16 @@ pub fn awaken_runtime_contract::resolved::ToolSchema::deref(&self) -> &Self::Tar
 impl<'de> serde_core::de::Deserialize<'de> for awaken_runtime_contract::resolved::ToolSchema
 pub fn awaken_runtime_contract::resolved::ToolSchema::deserialize<D>(D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error> where D: serde_core::de::Deserializer<'de>
 pub struct awaken_runtime_contract::resolved::ToolSchemaError
+pub const awaken_runtime_contract::resolved::A2A_RUNTIME_CAPABILITY: &str
 pub const awaken_runtime_contract::resolved::ADVISOR_FAILURE_NOTICE: &str
 pub const awaken_runtime_contract::resolved::ADVISOR_TOOL_ID: &str
 pub const awaken_runtime_contract::resolved::ADVISOR_UNAVAILABLE_NOTICE: &str
 pub const awaken_runtime_contract::resolved::DEFAULT_TOOL_SEARCH_RESULTS: usize
+pub const awaken_runtime_contract::resolved::NATIVE_RUNTIME_CAPABILITY: &str
 pub const awaken_runtime_contract::resolved::TOOL_SEARCH_ID: &str
+pub fn awaken_runtime_contract::resolved::durable_operator_requirement(&str) -> core::option::Option<awaken_agent_contract::agent::operator_input::DurableInputRequirement>
+pub fn awaken_runtime_contract::resolved::execution_capability(&str) -> alloc::string::String
+pub fn awaken_runtime_contract::resolved::is_durable_operator_capability(&str) -> bool
 pub fn awaken_runtime_contract::resolved::normalize_model_tool_schema(serde_json::value::Value) -> core::result::Result<serde_json::value::Value, awaken_runtime_contract::resolved::ToolSchemaError>
 pub mod awaken_runtime_contract::resolver
 pub enum awaken_runtime_contract::resolver::Error
@@ -1529,6 +1569,7 @@ pub fn awaken_runtime_contract::resume::OwnedToolContinuation::next_tool_executi
 pub fn awaken_runtime_contract::resume::OwnedToolContinuation::recover<'life0, 'async_trait>(&'life0 self, awaken_runtime_contract::activation::RunActivation, awaken_runtime_contract::runtime_context::RuntimeRunContext) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = awaken_runtime_contract::diagnostic::Result<awaken_agent_contract::agent::run::RunState>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub fn awaken_runtime_contract::resume::OwnedToolContinuation::resume<'life0, 'async_trait>(&'life0 self, awaken_runtime_contract::activation::RunActivation, awaken_runtime_contract::resume::ResumeCommand, awaken_runtime_contract::runtime_context::RuntimeRunContext) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = awaken_runtime_contract::diagnostic::Result<awaken_agent_contract::agent::run::RunState>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub fn awaken_runtime_contract::resume::OwnedToolContinuation::tool_await_reason(&self, &str) -> core::option::Option<awaken_agent_contract::agent::awaiting::ToolAwaitReason>
+pub fn awaken_runtime_contract::resume::OwnedToolContinuation::tool_review(&self, &awaken_tool_contract::tool::ToolCall) -> core::option::Option<awaken_agent_contract::agent::awaiting::review::ToolApprovalReview>
 pub fn awaken_runtime_contract::resume::validate_resume(&awaken_agent_contract::agent::awaiting::ResumeTicket, &awaken_runtime_contract::resume::ResumeCommand) -> core::result::Result<(), awaken_runtime_contract::resume::ResumeError>
 pub mod awaken_runtime_contract::runs
 pub mod awaken_runtime_contract::runs::error
@@ -1613,6 +1654,7 @@ pub awaken_runtime_contract::runs::DelegatedRun::run_id: awaken_agent_contract::
 pub awaken_runtime_contract::runs::DelegatedRun::status: awaken_agent_contract::agent::delegation::DelegationStatus
 pub struct awaken_runtime_contract::runs::EventForwardingSink
 impl awaken_runtime_contract::runs::EventForwardingSink
+pub fn awaken_runtime_contract::runs::EventForwardingSink::emit(&self, awaken_agent_contract::event::agent::AgentEvent) -> bool
 pub fn awaken_runtime_contract::runs::EventForwardingSink::new(impl core::ops::function::Fn(awaken_agent_contract::event::agent::AgentEvent) -> core::result::Result<(), awaken_agent_contract::stream::sink::Error> + core::marker::Send + core::marker::Sync + 'static) -> Self
 impl awaken_agent_contract::stream::sink::Sink for awaken_runtime_contract::runs::EventForwardingSink
 pub fn awaken_runtime_contract::runs::EventForwardingSink::send<'life0, 'async_trait>(&'life0 self, awaken_agent_contract::stream::event::Event) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), awaken_agent_contract::stream::sink::Error>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
@@ -1660,6 +1702,7 @@ pub awaken_runtime_contract::runs::StopReceipt::thread_id: alloc::string::String
 impl awaken_runtime_contract::runs::StopReceipt
 pub fn awaken_runtime_contract::runs::StopReceipt::issue(&str) -> Self
 pub trait awaken_runtime_contract::runs::OwnedRuns: awaken_runtime_contract::runs::Runs
+pub fn awaken_runtime_contract::runs::OwnedRuns::observe_in_flight_for_owner<'life0, 'life1, 'life2, 'life3, 'async_trait>(&'life0 self, &'life1 str, &'life2 str, core::option::Option<&'life3 str>, alloc::sync::Arc<awaken_runtime_contract::runs::EventForwardingSink>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<core::option::Option<awaken_runtime_contract::runs::StepOutcome>, awaken_runtime_contract::runs::error::RunError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait
 pub fn awaken_runtime_contract::runs::OwnedRuns::resume_for_owner<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(&'life0 self, &'life1 str, &'life2 str, &'life3 str, &'life4 str, awaken_runtime_contract::runs::RunResume) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_runtime_contract::runs::StepOutcome, awaken_runtime_contract::runs::error::RunError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait, 'life4: 'async_trait
 pub fn awaken_runtime_contract::runs::OwnedRuns::resume_streaming_for_owner<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(&'life0 self, &'life1 str, &'life2 str, &'life3 str, &'life4 str, awaken_runtime_contract::runs::RunResume, alloc::sync::Arc<dyn awaken_agent_contract::stream::sink::Sink>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_runtime_contract::runs::StepOutcome, awaken_runtime_contract::runs::error::RunError>> + core::marker::Send + 'async_trait)>> where Self: core::marker::Sync + 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait, 'life4: 'async_trait
 pub fn awaken_runtime_contract::runs::OwnedRuns::run_streaming_for_owner<'life0, 'life1, 'life2, 'life3, 'async_trait>(&'life0 self, &'life1 str, &'life2 str, &'life3 str, core::option::Option<alloc::string::String>, alloc::vec::Vec<awaken_agent_contract::agent::message::Message>, alloc::sync::Arc<dyn awaken_agent_contract::stream::sink::Sink>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_runtime_contract::runs::StepOutcome, awaken_runtime_contract::runs::error::RunError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait
@@ -1739,12 +1782,14 @@ pub awaken_runtime_contract::runtime_context::RuntimeRunContext::model_cancellat
 pub awaken_runtime_contract::runtime_context::RuntimeRunContext::model_content_materializer: core::option::Option<alloc::sync::Arc<dyn awaken_runtime_contract::llm::ModelContentMaterializer>>
 pub awaken_runtime_contract::runtime_context::RuntimeRunContext::model_executor: core::option::Option<alloc::sync::Arc<dyn awaken_runtime_contract::llm::LlmExecutor>>
 pub awaken_runtime_contract::runtime_context::RuntimeRunContext::model_request_gate: core::option::Option<alloc::sync::Arc<dyn awaken_runtime_contract::llm::ModelRequestGate>>
+pub awaken_runtime_contract::runtime_context::RuntimeRunContext::operator_input: core::option::Option<alloc::sync::Arc<dyn awaken_runtime_contract::operator_input::OperatorInputReader>>
 pub awaken_runtime_contract::runtime_context::RuntimeRunContext::ownership: core::option::Option<alloc::sync::Arc<dyn awaken_runtime_contract::runtime_context::AttemptOwnershipVerifier>>
 pub awaken_runtime_contract::runtime_context::RuntimeRunContext::pause: core::option::Option<awaken_runtime_contract::pause::PauseSignal>
 pub awaken_runtime_contract::runtime_context::RuntimeRunContext::physical_quiescence: awaken_runtime_contract::runtime_context::AttemptQuiescence
 pub awaken_runtime_contract::runtime_context::RuntimeRunContext::prepared_mcp: alloc::vec::Vec<awaken_runtime_contract::runtime_context::PreparedMcpAttachment>
 pub awaken_runtime_contract::runtime_context::RuntimeRunContext::provider_server_tools: alloc::vec::Vec<awaken_runtime_contract::resolved::ProviderServerTool>
 pub awaken_runtime_contract::runtime_context::RuntimeRunContext::reader: core::option::Option<alloc::sync::Arc<dyn awaken_agent_contract::thread::read::committed_thread_view::CommittedThreadView>>
+pub awaken_runtime_contract::runtime_context::RuntimeRunContext::remote_reattachment_only: bool
 pub awaken_runtime_contract::runtime_context::RuntimeRunContext::request_context: alloc::vec::Vec<awaken_agent_contract::agent::message::Message>
 pub awaken_runtime_contract::runtime_context::RuntimeRunContext::request_timezone: core::option::Option<alloc::string::String>
 pub awaken_runtime_contract::runtime_context::RuntimeRunContext::resource_origin: core::option::Option<awaken_tool_contract::tool_batch::execution_domain::ResourceOriginRef>
@@ -1761,6 +1806,7 @@ pub awaken_runtime_contract::runtime_context::RuntimeRunContext::tool_permission
 impl awaken_runtime_contract::runtime_context::RuntimeRunContext
 pub fn awaken_runtime_contract::runtime_context::RuntimeRunContext::abandoned_by(&self) -> core::option::Option<awaken_runtime_contract::cancellation::CancellationCause>
 pub fn awaken_runtime_contract::runtime_context::RuntimeRunContext::admit_terminal_commit(&self, &awaken_agent_contract::agent::run::RunState) -> awaken_runtime_contract::diagnostic::Result<()>
+pub fn awaken_runtime_contract::runtime_context::RuntimeRunContext::committed_history_and_fresh_input(&self, &awaken_agent_contract::agent::thread::Id, alloc::vec::Vec<awaken_agent_contract::agent::message::Message>) -> (alloc::vec::Vec<awaken_agent_contract::agent::message::Message>, alloc::vec::Vec<awaken_agent_contract::agent::message::Message>)
 pub fn awaken_runtime_contract::runtime_context::RuntimeRunContext::content_sink(&self) -> core::option::Option<(&alloc::sync::Arc<dyn awaken_runtime_contract::data_subject::CaptureSink>, &awaken_runtime_contract::data_subject::DataSubjectId)>
 pub fn awaken_runtime_contract::runtime_context::RuntimeRunContext::for_child_run(&self) -> Self
 pub fn awaken_runtime_contract::runtime_context::RuntimeRunContext::is_cancelled(&self) -> bool
@@ -1867,11 +1913,16 @@ pub awaken_runtime_contract::AttemptOwnershipError::Unavailable(alloc::string::S
 pub enum awaken_runtime_contract::AttemptRecoveryMode
 pub awaken_runtime_contract::AttemptRecoveryMode::ContinueDurableRemoteOperation
 pub awaken_runtime_contract::AttemptRecoveryMode::RequirePredecessorQuiescence
+pub enum awaken_runtime_contract::BoundaryObservationScope
+pub awaken_runtime_contract::BoundaryObservationScope::DurableStepBoundary
+pub awaken_runtime_contract::BoundaryObservationScope::ModelCompletion
 pub enum awaken_runtime_contract::BoundaryOutcome
 pub awaken_runtime_contract::BoundaryOutcome::Await
+pub awaken_runtime_contract::BoundaryOutcome::Await::audit: alloc::vec::Vec<awaken_agent_contract::audit::draft::Draft>
 pub awaken_runtime_contract::BoundaryOutcome::Await::fold: alloc::vec::Vec<awaken_agent_contract::agent::message::Message>
 pub awaken_runtime_contract::BoundaryOutcome::Await::reason: awaken_agent_contract::agent::awaiting::PauseReason
 pub awaken_runtime_contract::BoundaryOutcome::Continue
+pub awaken_runtime_contract::BoundaryOutcome::Continue::audit: alloc::vec::Vec<awaken_agent_contract::audit::draft::Draft>
 pub awaken_runtime_contract::BoundaryOutcome::Continue::fold: alloc::vec::Vec<awaken_agent_contract::agent::message::Message>
 pub awaken_runtime_contract::BoundaryOutcome::Idle
 pub enum awaken_runtime_contract::Cancellation
@@ -2030,6 +2081,7 @@ pub fn awaken_runtime_contract::execution::AttemptExecutorRegistry::physical_att
 pub fn awaken_runtime_contract::execution::AttemptExecutorRegistry::resume<'life0, 'async_trait>(&'life0 self, awaken_runtime_contract::activation::RunActivation, awaken_runtime_contract::resume::ResumeCommand, awaken_runtime_contract::runtime_context::RuntimeRunContext) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = awaken_runtime_contract::diagnostic::Result<awaken_agent_contract::agent::run::RunState>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 impl awaken_runtime_contract::execution::RunExecutor for awaken_runtime_contract::execution::AttemptExecutorRegistry
 pub fn awaken_runtime_contract::execution::AttemptExecutorRegistry::capabilities(&self) -> awaken_runtime_contract::execution::ExecutorCapabilities
+pub fn awaken_runtime_contract::execution::AttemptExecutorRegistry::capabilities_for_activation(&self, &awaken_runtime_contract::activation::RunActivation) -> awaken_runtime_contract::diagnostic::Result<awaken_runtime_contract::execution::ExecutorCapabilities>
 pub fn awaken_runtime_contract::execution::AttemptExecutorRegistry::execute<'life0, 'async_trait>(&'life0 self, awaken_runtime_contract::activation::RunActivation, awaken_runtime_contract::runtime_context::RuntimeRunContext) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = awaken_runtime_contract::diagnostic::Result<awaken_agent_contract::agent::run::RunState>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub struct awaken_runtime_contract::CapabilityBound
 pub awaken_runtime_contract::CapabilityBound::action_kinds: awaken_runtime_contract::IdBound
@@ -2170,6 +2222,7 @@ pub fn awaken_runtime_contract::ExecutableAgentSnapshotBuilder<ModelState>::tool
 pub struct awaken_runtime_contract::ExecutableAgentSnapshotId(pub alloc::string::String)
 pub struct awaken_runtime_contract::ExecutorCapabilities
 pub awaken_runtime_contract::ExecutorCapabilities::cancellation: awaken_runtime_contract::execution::Cancellation
+pub awaken_runtime_contract::ExecutorCapabilities::durable_input: awaken_agent_contract::agent::operator_input::DurableInput
 pub awaken_runtime_contract::ExecutorCapabilities::live_input: awaken_runtime_contract::execution::LiveInput
 pub awaken_runtime_contract::ExecutorCapabilities::wait: awaken_runtime_contract::execution::Wait
 impl awaken_runtime_contract::execution::ExecutorCapabilities
@@ -2363,12 +2416,14 @@ pub awaken_runtime_contract::RuntimeRunContext::model_cancellation_observation: 
 pub awaken_runtime_contract::RuntimeRunContext::model_content_materializer: core::option::Option<alloc::sync::Arc<dyn awaken_runtime_contract::llm::ModelContentMaterializer>>
 pub awaken_runtime_contract::RuntimeRunContext::model_executor: core::option::Option<alloc::sync::Arc<dyn awaken_runtime_contract::llm::LlmExecutor>>
 pub awaken_runtime_contract::RuntimeRunContext::model_request_gate: core::option::Option<alloc::sync::Arc<dyn awaken_runtime_contract::llm::ModelRequestGate>>
+pub awaken_runtime_contract::RuntimeRunContext::operator_input: core::option::Option<alloc::sync::Arc<dyn awaken_runtime_contract::operator_input::OperatorInputReader>>
 pub awaken_runtime_contract::RuntimeRunContext::ownership: core::option::Option<alloc::sync::Arc<dyn awaken_runtime_contract::runtime_context::AttemptOwnershipVerifier>>
 pub awaken_runtime_contract::RuntimeRunContext::pause: core::option::Option<awaken_runtime_contract::pause::PauseSignal>
 pub awaken_runtime_contract::RuntimeRunContext::physical_quiescence: awaken_runtime_contract::runtime_context::AttemptQuiescence
 pub awaken_runtime_contract::RuntimeRunContext::prepared_mcp: alloc::vec::Vec<awaken_runtime_contract::runtime_context::PreparedMcpAttachment>
 pub awaken_runtime_contract::RuntimeRunContext::provider_server_tools: alloc::vec::Vec<awaken_runtime_contract::resolved::ProviderServerTool>
 pub awaken_runtime_contract::RuntimeRunContext::reader: core::option::Option<alloc::sync::Arc<dyn awaken_agent_contract::thread::read::committed_thread_view::CommittedThreadView>>
+pub awaken_runtime_contract::RuntimeRunContext::remote_reattachment_only: bool
 pub awaken_runtime_contract::RuntimeRunContext::request_context: alloc::vec::Vec<awaken_agent_contract::agent::message::Message>
 pub awaken_runtime_contract::RuntimeRunContext::request_timezone: core::option::Option<alloc::string::String>
 pub awaken_runtime_contract::RuntimeRunContext::resource_origin: core::option::Option<awaken_tool_contract::tool_batch::execution_domain::ResourceOriginRef>
@@ -2385,6 +2440,7 @@ pub awaken_runtime_contract::RuntimeRunContext::tool_permission_policy: core::op
 impl awaken_runtime_contract::runtime_context::RuntimeRunContext
 pub fn awaken_runtime_contract::runtime_context::RuntimeRunContext::abandoned_by(&self) -> core::option::Option<awaken_runtime_contract::cancellation::CancellationCause>
 pub fn awaken_runtime_contract::runtime_context::RuntimeRunContext::admit_terminal_commit(&self, &awaken_agent_contract::agent::run::RunState) -> awaken_runtime_contract::diagnostic::Result<()>
+pub fn awaken_runtime_contract::runtime_context::RuntimeRunContext::committed_history_and_fresh_input(&self, &awaken_agent_contract::agent::thread::Id, alloc::vec::Vec<awaken_agent_contract::agent::message::Message>) -> (alloc::vec::Vec<awaken_agent_contract::agent::message::Message>, alloc::vec::Vec<awaken_agent_contract::agent::message::Message>)
 pub fn awaken_runtime_contract::runtime_context::RuntimeRunContext::content_sink(&self) -> core::option::Option<(&alloc::sync::Arc<dyn awaken_runtime_contract::data_subject::CaptureSink>, &awaken_runtime_contract::data_subject::DataSubjectId)>
 pub fn awaken_runtime_contract::runtime_context::RuntimeRunContext::for_child_run(&self) -> Self
 pub fn awaken_runtime_contract::runtime_context::RuntimeRunContext::is_cancelled(&self) -> bool
@@ -2490,9 +2546,11 @@ pub fn awaken_runtime_contract::RunEndGuard::evaluate<'life0, 'life1, 'life2, 'a
 pub fn awaken_runtime_contract::RunEndGuard::id(&self) -> &str
 pub trait awaken_runtime_contract::RunExecutor: core::marker::Send + core::marker::Sync
 pub fn awaken_runtime_contract::RunExecutor::capabilities(&self) -> awaken_runtime_contract::execution::ExecutorCapabilities
+pub fn awaken_runtime_contract::RunExecutor::capabilities_for_activation(&self, &awaken_runtime_contract::activation::RunActivation) -> awaken_runtime_contract::diagnostic::Result<awaken_runtime_contract::execution::ExecutorCapabilities>
 pub fn awaken_runtime_contract::RunExecutor::execute<'life0, 'async_trait>(&'life0 self, awaken_runtime_contract::activation::RunActivation, awaken_runtime_contract::runtime_context::RuntimeRunContext) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = awaken_runtime_contract::diagnostic::Result<awaken_agent_contract::agent::run::RunState>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 impl awaken_runtime_contract::execution::RunExecutor for awaken_runtime_contract::execution::AttemptExecutorRegistry
 pub fn awaken_runtime_contract::execution::AttemptExecutorRegistry::capabilities(&self) -> awaken_runtime_contract::execution::ExecutorCapabilities
+pub fn awaken_runtime_contract::execution::AttemptExecutorRegistry::capabilities_for_activation(&self, &awaken_runtime_contract::activation::RunActivation) -> awaken_runtime_contract::diagnostic::Result<awaken_runtime_contract::execution::ExecutorCapabilities>
 pub fn awaken_runtime_contract::execution::AttemptExecutorRegistry::execute<'life0, 'async_trait>(&'life0 self, awaken_runtime_contract::activation::RunActivation, awaken_runtime_contract::runtime_context::RuntimeRunContext) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = awaken_runtime_contract::diagnostic::Result<awaken_agent_contract::agent::run::RunState>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub trait awaken_runtime_contract::RunResolver
 pub fn awaken_runtime_contract::RunResolver::resolve(&self, &awaken_runtime_contract::snapshot::ExecutableAgentSnapshot) -> core::result::Result<awaken_runtime_contract::resolved::ResolvedRun, awaken_runtime_contract::resolver::Error>
@@ -2509,7 +2567,7 @@ pub fn awaken_runtime_contract::permission::DenyAllTools::evaluate<'life0, 'life
 pub fn awaken_runtime_contract::permission::DenyAllTools::process_bound(&self) -> bool
 pub fn awaken_runtime_contract::permission::DenyAllTools::tool_capability_narrowing(&self) -> awaken_runtime_contract::permission::ToolCapabilityNarrowing
 pub fn awaken_runtime_contract::deserialize_max_steps<'de, D>(D) -> core::result::Result<core::option::Option<usize>, <D as serde_core::de::Deserializer>::Error> where D: serde_core::de::Deserializer<'de>
-pub fn awaken_runtime_contract::evaluate_boundary(&awaken_runtime_contract::runtime_context::RuntimeRunContext, &awaken_agent_contract::agent::run::Id, &[awaken_agent_contract::agent::message::Message]) -> awaken_runtime_contract::boundary::BoundaryOutcome
+pub fn awaken_runtime_contract::evaluate_boundary(&awaken_runtime_contract::runtime_context::RuntimeRunContext, &awaken_agent_contract::agent::run::Id, &[awaken_agent_contract::agent::message::Message], core::option::Option<awaken_runtime_contract::boundary::OperatorInputFold>, awaken_runtime_contract::boundary::BoundaryObservationScope) -> awaken_runtime_contract::boundary::BoundaryOutcome
 pub fn awaken_runtime_contract::execution_capability(&str) -> alloc::string::String
 pub fn awaken_runtime_contract::freeze_delegation_publications(&awaken_runtime_contract::snapshot::ExecutableAgentSnapshot, core::option::Option<&dyn awaken_runtime_contract::resolver::PublishedAgentSnapshotSource>, &str) -> core::result::Result<alloc::vec::Vec<awaken_runtime_contract::snapshot::ExecutableAgentSnapshot>, awaken_runtime_contract::resolver::Error>
 pub fn awaken_runtime_contract::is_legacy_derived_session_context(&awaken_agent_contract::agent::message::Message) -> bool

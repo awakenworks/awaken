@@ -31,8 +31,10 @@ fn tui_public_entry_points_keep_their_signatures() {
 
     // `model::build_executor() -> anyhow::Result<(Arc<dyn LlmExecutor>, String)>` — the
     // real genai-backed model port the TUI drives.
-    type ModelExecutor = (Arc<dyn awaken_runtime_contract::llm::LlmExecutor>, String);
-    let _build: fn() -> anyhow::Result<ModelExecutor> = build_executor;
+    // Signature guard stays exact; the local alias only names its expected
+    // return pair and never calls a model or changes the public entry point.
+    type ExecutorAndModel = (Arc<dyn awaken_runtime_contract::llm::LlmExecutor>, String);
+    let _build: fn() -> anyhow::Result<ExecutorAndModel> = build_executor;
 }
 
 /// Exercise the non-render session pieces the TUI's `run` loop drives — config,

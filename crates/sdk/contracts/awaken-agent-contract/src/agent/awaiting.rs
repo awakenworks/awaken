@@ -14,6 +14,12 @@
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+mod review;
+pub use review::{
+    CurrentRunRequest, ToolApprovalReview, ToolReviewContent, ToolReviewDecision,
+    ToolReviewDecisionScope, ToolReviewKind, ToolReviewLocation,
+};
+
 /// Why a run is awaiting. A client-executed tool is just one awaiting reason — the
 /// design keeps these neutral rather than naming an "external tool" concept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +254,14 @@ pub struct ResumeTicket {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherited_toolsets: Option<crate::toolset::InheritedToolsets>,
     target: AwaitTarget,
+    /// Only an opaque attempt executor carries its human-facing proposal here.
+    /// Native tool proposals remain children of their original ToolBatch.
+    /// Heap ownership keeps optional display data out of every Native ticket's
+    /// async frame, including tickets that carry no review. The wire is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_review: Option<Box<ToolApprovalReview>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_review_source: Option<crate::agent::message::Id>,
     /// Optional expiry (epoch millis). A resume after this is stale.
     pub deadline_ms: Option<u64>,
 }
@@ -265,6 +279,10 @@ struct ResumeTicketWire {
     data_subject_id: Option<String>,
     #[serde(default)]
     inherited_toolsets: Option<crate::toolset::InheritedToolsets>,
+    #[serde(default)]
+    tool_review: Option<Box<ToolApprovalReview>>,
+    #[serde(default)]
+    tool_review_source: Option<crate::agent::message::Id>,
     #[serde(default)]
     target: Option<AwaitTarget>,
     #[serde(default)]
@@ -338,7 +356,7 @@ impl<'de> Deserialize<'de> for ResumeTicket {
                 ));
             }
         };
-        Ok(Self {
+        let ticket = Self {
             correlation_id: wire.correlation_id,
             run_id: wire.run_id,
             thread_id: wire.thread_id,
@@ -348,8 +366,14 @@ impl<'de> Deserialize<'de> for ResumeTicket {
             data_subject_id: wire.data_subject_id,
             inherited_toolsets: wire.inherited_toolsets,
             target,
+            tool_review: wire.tool_review,
+            tool_review_source: wire.tool_review_source,
             deadline_ms: wire.deadline_ms,
-        })
+        };
+        ticket
+            .validate_tool_review()
+            .map_err(serde::de::Error::custom)?;
+        Ok(ticket)
     }
 }
 
@@ -372,6 +396,8 @@ impl ResumeTicket {
             data_subject_id: None,
             inherited_toolsets: None,
             target,
+            tool_review: None,
+            tool_review_source: None,
             deadline_ms: None,
         }
     }
@@ -404,6 +430,73 @@ impl ResumeTicket {
     pub fn with_deadline(mut self, deadline_ms: Option<u64>) -> Self {
         self.deadline_ms = deadline_ms;
         self
+    }
+
+    /// Retain the actual attempt-owned Message source and optional captured
+    /// presentation. Known identity can support a refusal even when details
+    /// are unavailable; neither value grants permission or fills a Runtime batch.
+    pub fn with_tool_review(
+        mut self,
+        review: Option<ToolApprovalReview>,
+        source: crate::agent::message::Id,
+    ) -> Result<Self, &'static str> {
+        self.tool_review = review.map(Box::new);
+        self.tool_review_source = Some(source);
+        self.validate_tool_review()?;
+        Ok(self)
+    }
+
+    #[must_use]
+    pub fn tool_review(&self) -> Option<&ToolApprovalReview> {
+        self.tool_review.as_deref()
+    }
+
+    #[must_use]
+    pub fn tool_review_source(&self) -> Option<&crate::agent::message::Id> {
+        self.tool_review_source.as_ref()
+    }
+
+    fn validate_tool_review(&self) -> Result<(), &'static str> {
+        if self.tool_review.is_some() && self.tool_review_source.is_none() {
+            return Err("attempt tool review requires its original Message source");
+        }
+        if self
+            .tool_review_source
+            .as_ref()
+            .is_some_and(|source| source.assistant_step_of(&self.run_id).is_none())
+        {
+            return Err("tool review Message belongs to another Run");
+        }
+        if self.tool_review_source.is_some()
+            && !matches!(
+                self.target,
+                AwaitTarget::ToolCall {
+                    reason: ToolAwaitReason::Permission,
+                    authority: ToolCallAuthority::RunAttemptExecutor,
+                    ..
+                }
+            )
+        {
+            return Err("tool review belongs only to an attempt-owned permission request");
+        }
+        if let Some(review) = self.tool_review.as_deref() {
+            if !matches!(review, ToolApprovalReview::Operation { .. }) {
+                return Err("attempt tool review requires an Operation presentation");
+            }
+            review.validate()?;
+            if let ToolApprovalReview::Operation {
+                reported_input_json: Some(json),
+                ..
+            } = review
+            {
+                let reported: serde_json::Value = serde_json::from_str(json)
+                    .map_err(|_| "reported public tool input is not valid JSON")?;
+                if self.pending_tool().map(|tool| &tool.arguments) != Some(&reported) {
+                    return Err("reported public tool input differs from its original call");
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn bind_thread(&mut self, thread_id: crate::agent::thread::Id) {

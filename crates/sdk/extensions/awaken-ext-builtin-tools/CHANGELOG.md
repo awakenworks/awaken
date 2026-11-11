@@ -6,6 +6,8 @@ Notable changes to `awaken-ext-builtin-tools`. Versions follow the [SDK versioni
 
 ### Breaking
 
+- `ReadTool::Output` and `ReadTool::call` return `ReadOutput` instead of `String`; `Text` preserves the original text and `Image` carries the decoded image description, media type and base64 data through the existing `read` tool.
+
 - `selected_hand_recovery_modes` is removed; Hand membership is projected by the Platform session configuration.
 - The Web configuration types are defined in `awaken-web-policy-contract`; the root paths re-export them unchanged, but plugin methods and `WebSearchRequest::user_location` name the defining types.
 - Its public API names types of `awaken-agent-contract` 2.0, `awaken-tool-contract` 2.0 and `awaken-runtime-contract` 2.0; a caller upgrades them together, because a 1.x type is a different type.

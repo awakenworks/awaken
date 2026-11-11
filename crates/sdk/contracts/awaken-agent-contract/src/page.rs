@@ -14,6 +14,9 @@
 //! [`awaken_api_contract::CursorPage`] — one pagination vocabulary across the
 //! product, two backends (SQL vs in-memory).
 
+/// Exact positive display coordinates; independent of opaque pagination policy.
+pub mod display_cursor;
+
 use serde::Deserialize;
 
 /// The default page size when the caller names no `size`.

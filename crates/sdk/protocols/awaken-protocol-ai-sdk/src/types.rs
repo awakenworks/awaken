@@ -161,7 +161,8 @@ pub fn attach_usage(events: &mut [UIStreamEvent], usage: (u64, u64)) {
 }
 
 /// `DefaultChatTransport` request body (`prepareSendMessagesRequest` sends
-/// `{ threadId, messages }`; `agentId` arrives via the route path).
+/// `{ threadId, messages }`; `agentId` arrives via the route path; the default
+/// transport body also carries `trigger` and `messageId`).
 #[derive(Debug, Clone, Deserialize)]
 pub struct AiSdkChatRequest {
     #[serde(default)]
@@ -170,6 +171,12 @@ pub struct AiSdkChatRequest {
     pub thread_id: Option<String>,
     #[serde(rename = "agentId", alias = "agent_id", default)]
     pub agent_id: Option<String>,
+    /// `submit-message` or `regenerate-message`; absent means submit.
+    #[serde(default)]
+    pub(crate) trigger: Option<String>,
+    /// The assistant message a `regenerate-message` request replaces.
+    #[serde(rename = "messageId", alias = "message_id", default)]
+    pub(crate) message_id: Option<String>,
 }
 
 /// An AI SDK v6 `UIMessage`. Dynamic `tool-<name>` discriminators are classified

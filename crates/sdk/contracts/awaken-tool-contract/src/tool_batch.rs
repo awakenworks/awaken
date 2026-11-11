@@ -23,10 +23,12 @@ use std::num::NonZeroU16;
 
 mod execution_domain;
 mod result_identity;
+mod review;
 mod source;
 pub use execution_domain::{
     PendingToolExecutionEntry, ResourceOriginRef, ToolExecutionDomain, ToolExecutionDomainFootprint,
 };
+pub use review::current_run_request;
 pub use source::store_from_run_commands;
 
 use crate::tool::{
@@ -173,6 +175,8 @@ pub struct ToolBatch {
     run_id: RunId,
     calls: Vec<DurableToolCall>,
     phase: ToolBatchPhase,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reviews: Vec<review::CallReview>,
 }
 
 /// Ordered staged effects exposed only after the owning batch is finalized.
@@ -233,6 +237,8 @@ struct ToolBatchWire {
     run_id: RunId,
     calls: Vec<DurableToolCall>,
     phase: ToolBatchPhase,
+    #[serde(default)]
+    reviews: Vec<review::CallReview>,
 }
 
 impl<'de> Deserialize<'de> for ToolBatch {
@@ -243,6 +249,7 @@ impl<'de> Deserialize<'de> for ToolBatch {
             run_id: wire.run_id,
             calls: wire.calls,
             phase: wire.phase,
+            reviews: wire.reviews,
         };
         batch.validate().map_err(D::Error::custom)?;
         Ok(batch)
@@ -568,6 +575,7 @@ impl ToolBatch {
             run_id,
             calls,
             phase: ToolBatchPhase::Open,
+            reviews: Vec::new(),
         })
     }
 
@@ -624,6 +632,7 @@ impl ToolBatch {
     /// Custom deserialization calls this automatically, so corrupted indexes,
     /// attempts, waits, or publication state fail closed at the state boundary.
     pub fn validate(&self) -> Result<(), ToolBatchError> {
+        self.validate_reviews()?;
         if self.run_id.0.trim().is_empty() {
             return Err(ToolBatchError::EmptyRunId);
         }
@@ -729,7 +738,9 @@ impl ToolBatch {
             }),
             RecoveryTransition::NeverReplay => {
                 call.phase = ToolCallPhase::Indeterminate {
-                    reason: "owner lease expired after the executor was entered".into(),
+                    reason:
+                        "previous executor entry may have applied the effect; policy forbids replay"
+                            .into(),
                 };
                 Ok(ToolRecoveryAction::Indeterminate)
             }

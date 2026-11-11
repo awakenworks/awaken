@@ -50,9 +50,9 @@ fn encoded_size(source: &ImageSource) -> usize {
 
 /// Apply the route's image capability and the request's image budget.
 ///
-/// The current step, meaning the tool results after the last assistant message,
-/// is served first and in call order, and anything over its limits is an error
-/// the model must react to. Older images then fill what remains, newest first,
+/// The current Step, meaning the tool results after the last assistant message,
+/// is served first and in call order (ADR-0064 D1). Anything over its limits is
+/// an error the model must react to. Older images then fill what remains, newest first,
 /// and anything further is silently expected to age out, so it gets a plain note.
 pub fn shape_tool_result_images(messages: &mut [ChatMessage], image_input: ImageInput) {
     if image_input == ImageInput::Rejected {
@@ -218,7 +218,7 @@ mod tests {
     }
 
     #[test]
-    fn the_per_turn_limit_serves_calls_in_order_and_refuses_the_rest() {
+    fn the_per_step_limit_serves_calls_in_order_and_refuses_the_rest() {
         // Boundary rule: exactly the limit passes unchanged; limit + 1 keeps the
         // first calls, and the excess states the limit and is an error.
         let batch = |n: usize| {

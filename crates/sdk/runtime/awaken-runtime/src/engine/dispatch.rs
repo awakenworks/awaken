@@ -19,6 +19,8 @@
 use super::delegation::is_resolved_advisor_call;
 #[cfg_attr(not(test), expect(clippy::wildcard_imports))]
 use super::*;
+
+mod tool_review;
 use awaken_agent_contract::agent::state::Action as StateAction;
 
 fn is_client_executed(resolved: &ResolvedRun, call: &ToolCall) -> bool {
@@ -169,7 +171,8 @@ fn requested_tool_batch(
         };
         (call, policy, descriptor_hash)
     });
-    ToolBatch::for_step_with_descriptors(run_id.clone(), step, entries)
+    let reviews = tool_review::requested_reviews(descriptors, calls);
+    ToolBatch::for_step_with_descriptors_and_reviews(run_id.clone(), step, entries, reviews)
         .map_err(|error| Error::Execution(error.to_string()))
 }
 

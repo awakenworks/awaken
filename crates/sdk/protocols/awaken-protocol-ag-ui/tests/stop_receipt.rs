@@ -90,6 +90,19 @@ impl OwnedRuns for StopRecorder {
     ) -> Result<StepOutcome, RunError> {
         unreachable!("a Stop never resumes a Run")
     }
+
+    async fn observe_in_flight_for_owner(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: std::sync::Arc<awaken_runtime_contract::runs::EventForwardingSink>,
+    ) -> Result<
+        Option<awaken_runtime_contract::runs::StepOutcome>,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        Ok(None)
+    }
 }
 
 async fn stop(runtime: Arc<StopRecorder>, thread: &str) -> (StatusCode, Value) {

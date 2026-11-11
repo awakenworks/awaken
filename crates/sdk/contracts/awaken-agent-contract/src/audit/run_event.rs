@@ -76,6 +76,10 @@ pub enum RunEvent {
         operation_id: String,
         correlation_id: String,
     },
+    /// Application of the original immutable Root input; no second receipt store.
+    OperatorInputApplied {
+        input: crate::agent::operator_input::OperatorInputEnvelope,
+    },
     /// A run-end continuation guard decided one round; `detail` is the guard's
     /// opaque payload (the kernel does not interpret it).
     Continuation { detail: serde_json::Value },
@@ -159,6 +163,10 @@ impl From<RunEvent> for Draft {
                     "operation_id": operation_id,
                     "correlation_id": correlation_id
                 }),
+            ),
+            RunEvent::OperatorInputApplied { input } => (
+                Kind::OperatorInputApplied,
+                serde_json::to_value(input).expect("operator input serialization is infallible"),
             ),
             RunEvent::Continuation { detail } => (Kind::Continuation, detail),
         };

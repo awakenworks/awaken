@@ -207,6 +207,7 @@ pub fn classify_run_lifecycle_record(
         | AuditKind::PermissionDecided
         | AuditKind::PermissionConfirmed
         | AuditKind::ResumeApplied
+        | AuditKind::OperatorInputApplied
         | AuditKind::Continuation => None,
     }
 }
@@ -251,7 +252,335 @@ where
     })
 }
 
+use crate::agent::operator_input::AppliedOperatorInput;
+
 impl crate::thread::read::recovery::RunRecoverySnapshot {
+    /// Decode actual applications with their original message/manual-Await
+    /// source commit. An absent audit remains absent, never inferred from a
+    /// queue completion, transcript text or a later current Run state.
+    pub fn applied_operator_inputs(
+        &self,
+        run_id: &RunId,
+    ) -> Result<Vec<AppliedOperatorInput>, RunLifecycleFeedError> {
+        Ok(self
+            .operator_applications()?
+            .into_iter()
+            .filter(|row| &row.input().run_id == run_id)
+            .collect())
+    }
+
+    // One application decoder for the complete Thread source. Resolution also
+    // sees a conflicting same operation attached to another Run, rather than
+    // silently treating the target's filtered absence as NotApplied.
+    fn operator_applications(&self) -> Result<Vec<AppliedOperatorInput>, RunLifecycleFeedError> {
+        use crate::agent::operator_input::{OperatorInput, OperatorInputEnvelope};
+        let mut operations = std::collections::BTreeSet::new();
+        let mut positions = std::collections::BTreeSet::new();
+        let mut applied = Vec::new();
+        for record in self
+            .events
+            .iter()
+            .filter(|record| record.kind == AuditKind::OperatorInputApplied)
+        {
+            let input: OperatorInputEnvelope = serde_json::from_value(record.payload.clone())
+                .map_err(|error| {
+                    RunLifecycleFeedError::Rejected(format!(
+                        "invalid committed operator input: {error}"
+                    ))
+                })?;
+            input
+                .validate()
+                .map_err(|error| RunLifecycleFeedError::Rejected(error.to_string()))?;
+            let (source_commit_cursor, _) =
+                decode_run_lifecycle_cursor(RunLifecycleCursor(record.sequence));
+            if input.run_id != record.run_id
+                || input.thread_id != self.thread_id
+                || source_commit_cursor == 0
+                || source_commit_cursor > self.store_cursor
+                || !operations.insert(input.operation_id.clone())
+                || !positions.insert(input.position)
+            {
+                return Err(RunLifecycleFeedError::Rejected(
+                    "operator application has foreign, repeated or future coordinates".into(),
+                ));
+            }
+            self.run_record(&record.run_id)
+                .map_err(|error| RunLifecycleFeedError::Rejected(error.to_string()))?
+                .ok_or_else(|| {
+                    RunLifecycleFeedError::Rejected(
+                        "operator application has no exact Run record".into(),
+                    )
+                })?;
+            if let Some(index) = input.guidance_message_index(&self.messages).map_err(|_| {
+                RunLifecycleFeedError::Rejected(
+                    "operator application lacks its exact committed Message".into(),
+                )
+            })? && (self.message_commit_cursors.len() != self.messages.len()
+                || self.message_commit_cursors[index] != source_commit_cursor)
+            {
+                return Err(RunLifecycleFeedError::Rejected(
+                    "operator application and Message are not one source commit".into(),
+                ));
+            }
+            if matches!(input.input, OperatorInput::Pause {}) {
+                let expected: crate::audit::draft::Draft =
+                    crate::audit::run_event::RunEvent::RunStateChanged {
+                        state: crate::agent::run::RunState::Awaiting,
+                        await_reason: Some(crate::agent::awaiting::AwaitReason::ManualPause),
+                        await_target: Some(crate::agent::awaiting::AwaitTarget::Pause(
+                            crate::agent::awaiting::PauseReason::Manual,
+                        )),
+                    }
+                    .into();
+                let count = self
+                    .events
+                    .iter()
+                    .filter(|event| {
+                        event.run_id == input.run_id
+                            && event.kind == expected.kind
+                            && event.payload == expected.payload
+                            && decode_run_lifecycle_cursor(RunLifecycleCursor(event.sequence)).0
+                                == source_commit_cursor
+                    })
+                    .count();
+                if count != 1 {
+                    return Err(RunLifecycleFeedError::Rejected(
+                        "operator pause has no unique same-commit manual Await".into(),
+                    ));
+                }
+            }
+            applied.push(AppliedOperatorInput::from_committed(
+                input,
+                record.sequence,
+                source_commit_cursor,
+            ));
+        }
+        Ok(applied)
+    }
+
+    /// Resolve against the ORIGINAL full recovery snapshot, never a paginated
+    /// lifecycle feed or queue tombstone. Source completeness belongs to
+    /// RunRecoverySource; a failed/truncated read must not be labeled a snapshot
+    /// by its adapter. The exact terminal is absorbing, so a later Root admission
+    /// can still be resolved without another watermark or speculative effect.
+    pub fn operator_input_resolution(
+        &self,
+        input: &crate::agent::operator_input::OperatorInputEnvelope,
+    ) -> Result<crate::agent::operator_input::OperatorInputResolution, RunLifecycleFeedError> {
+        use crate::agent::operator_input::{OperatorInputOutcome, OperatorInputResolution};
+        let rejected = |message: &str| RunLifecycleFeedError::Rejected(message.into());
+        input
+            .validate()
+            .map_err(|error| rejected(&error.to_string()))?;
+        if input.thread_id != self.thread_id || input.run_id != self.claimed_run_id {
+            return Err(rejected(
+                "operator resolution belongs to another exact Thread or Run",
+            ));
+        }
+        let run = self
+            .run_record(&input.run_id)
+            .map_err(|error| rejected(&error.to_string()))?
+            .ok_or_else(|| rejected("operator resolution has no exact committed Run"))?;
+        let page = self.lifecycle_events_after(RunLifecycleCursor::default(), usize::MAX)?;
+        if page
+            .events
+            .windows(2)
+            .any(|pair| pair[0].cursor >= pair[1].cursor)
+        {
+            return Err(rejected(
+                "operator resolution requires the original ordered complete prefix",
+            ));
+        }
+        let transitions = page
+            .events
+            .iter()
+            .filter(|event| {
+                event.run_id == input.run_id && event.kind != RunLifecycleEventKind::Rescheduled
+            })
+            .collect::<Vec<_>>();
+        if transitions
+            .last()
+            .is_some_and(|event| event.state != run.state)
+        {
+            return Err(rejected(
+                "operator resolution Run record and lifecycle prefix disagree",
+            ));
+        }
+        let terminal = if matches!(run.state, RunState::Ended(_)) {
+            let mut terminal = transitions
+                .iter()
+                .filter(|event| matches!(event.state, RunState::Ended(_)));
+            let selected = terminal
+                .next()
+                .ok_or_else(|| rejected("operator resolution has no committed terminal audit"))?;
+            if terminal.next().is_some()
+                || selected.state != run.state
+                || selected.source_commit_cursor == 0
+            {
+                return Err(rejected(
+                    "operator resolution has ambiguous or legacy terminal coordinates",
+                ));
+            }
+            Some(*selected)
+        } else {
+            None
+        };
+        let applications = self.operator_applications()?;
+        let application = applications
+            .iter()
+            .find(|row| row.input().operation_id == input.operation_id);
+        let outcome = if let Some(application) = application {
+            if application.input() != input
+                || terminal.is_some_and(|end| {
+                    application.source_commit_cursor() > end.source_commit_cursor
+                })
+            {
+                return Err(rejected(
+                    "operator application differs from the accepted input or follows terminal truth",
+                ));
+            }
+            OperatorInputOutcome::Applied {
+                event_cursor: application.event_cursor(),
+                source_commit_cursor: application.source_commit_cursor(),
+            }
+        } else if self.messages.iter().any(|message| {
+            message.id
+                == crate::agent::message::Id::session_event_input(
+                    &input.thread_id.0,
+                    &input.operation_id,
+                )
+        }) {
+            // A matching Thread Message without its atomic application fact is
+            // inconsistent source, not permission to fold it again or to claim
+            // the operator was definitely never applied at terminal.
+            return Err(rejected(
+                "operator Message exists without its atomic application audit",
+            ));
+        } else if let Some(end) = terminal {
+            OperatorInputOutcome::NotApplied {
+                terminal_cursor: end.cursor.0,
+                source_commit_cursor: end.source_commit_cursor,
+            }
+        } else {
+            OperatorInputOutcome::Pending
+        };
+        Ok(OperatorInputResolution::from_snapshot(
+            input.clone(),
+            outcome,
+        ))
+    }
+
+    /// Select one exact applied resume operation from this same committed
+    /// prefix. This is read evidence, not execution or settlement authority.
+    /// Correlation reuse by a later Await does not make the old input fresh.
+    pub fn applied_resume_operation(
+        &self,
+        run_id: &RunId,
+        correlation_id: &str,
+        operation_id: &str,
+    ) -> Result<Option<&crate::audit::record::Record>, RunLifecycleFeedError> {
+        if correlation_id.trim().is_empty() || operation_id.trim().is_empty() {
+            return Err(RunLifecycleFeedError::Rejected(
+                "applied resume selection requires nonblank correlation and operation".into(),
+            ));
+        }
+        let mut selected = None;
+        for record in self
+            .events
+            .iter()
+            .filter(|record| &record.run_id == run_id && record.kind == AuditKind::ResumeApplied)
+        {
+            let text = |key| {
+                record
+                    .payload
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+            };
+            let (Some(correlation), Some(operation)) =
+                (text("correlation_id"), text("operation_id"))
+            else {
+                return Err(RunLifecycleFeedError::Rejected(
+                    "committed ResumeApplied has invalid operation coordinates".into(),
+                ));
+            };
+            if correlation == correlation_id
+                && operation == operation_id
+                && selected.replace(record).is_some()
+            {
+                return Err(RunLifecycleFeedError::Rejected(
+                    "committed prefix has multiple exact ResumeApplied facts".into(),
+                ));
+            }
+        }
+        // A genuinely fresh Run may have neither an audit nor a Run record.
+        let Some(applied) = selected else {
+            return Ok(None);
+        };
+        self.run_record(run_id)
+            .map_err(|error| RunLifecycleFeedError::Rejected(error.to_string()))?
+            .ok_or_else(|| {
+                RunLifecycleFeedError::Rejected(
+                    "committed ResumeApplied has no exact Run record".into(),
+                )
+            })?;
+        if self
+            .answerable_ticket(run_id)
+            .map_err(|error| RunLifecycleFeedError::Rejected(error.to_string()))?
+            .is_some_and(|ticket| ticket.correlation_id == correlation_id)
+        {
+            let current = self.current_awaiting_occurrence(run_id)?.ok_or_else(|| {
+                RunLifecycleFeedError::Rejected(
+                    "current Await occurrence is unknown during resume recovery".into(),
+                )
+            })?;
+            if current.cursor.0 <= applied.sequence {
+                return Err(RunLifecycleFeedError::Rejected(
+                    "applied resume still exposes its original Await occurrence".into(),
+                ));
+            }
+        }
+        Ok(Some(applied))
+    }
+
+    /// The current exact Run's Awaiting occurrence from this same prefix.
+    /// Rescheduling or a later prefix version does not create another await.
+    /// The full original event cursor retains its intra-commit offset; missing
+    /// historical facts remain unknown rather than a generated occurrence id.
+    pub fn current_awaiting_occurrence(
+        &self,
+        run_id: &RunId,
+    ) -> Result<Option<RunLifecycleEvent>, RunLifecycleFeedError> {
+        let current = self
+            .current_run()
+            .map_err(|error| RunLifecycleFeedError::Rejected(error.to_string()))?;
+        if !current.is_some_and(|run| &run.id == run_id && run.state == RunState::Awaiting) {
+            return Ok(None);
+        }
+        let ticket = self
+            .answerable_ticket(run_id)
+            .map_err(|error| RunLifecycleFeedError::Rejected(error.to_string()))?
+            .ok_or_else(|| {
+                RunLifecycleFeedError::Rejected("Awaiting Run has no answerable ticket".into())
+            })?;
+        let page = self.lifecycle_events_after(RunLifecycleCursor::default(), usize::MAX)?;
+        let Some(event) = page.events.into_iter().rev().find(|event| {
+            &event.run_id == run_id && event.kind != RunLifecycleEventKind::Rescheduled
+        }) else {
+            return Ok(None);
+        };
+        if event.kind != RunLifecycleEventKind::Awaiting
+            || event
+                .await_reason
+                .is_some_and(|reason| reason != ticket.reason())
+        {
+            return Err(RunLifecycleFeedError::Rejected(
+                "current Awaiting ticket differs from its committed lifecycle occurrence".into(),
+            ));
+        }
+        Ok((event.source_commit_cursor != 0).then_some(event))
+    }
+
     /// Derive lifecycle from this same atomic Thread prefix. Consumers already
     /// holding recovery evidence must not reopen the global lifecycle feed and
     /// combine another observation with its messages, state, and tickets.
@@ -477,6 +806,246 @@ mod tests {
             store_cursor: fence,
             next_commit_ordinal: 0,
         }
+    }
+
+    #[test]
+    fn applied_resume_operation_requires_unique_exact_same_prefix_evidence() {
+        // AR1 fresh prefix/no audit -> None even without a historical Run row.
+        // AR2 exact run+corr+operation -> original full event coordinate; wrong
+        // coordinates -> None. AR3 same Await still active -> error; AR4 later
+        // Await at another offset in the SAME commit -> exact old applied fact.
+        // AR5 duplicates, malformed/blank audit, missing/foreign Run record or
+        // unknown legacy Await order -> error, never consumption proof. A later
+        // Thread version and Rescheduled event do not create a new occurrence.
+        use crate::agent::awaiting::{AwaitTarget, PauseReason};
+        use crate::thread::read::recovery::RunResumeTicket;
+        let run = RunId("r0".into());
+        let thread = ThreadId("lifecycle-thread".into());
+        let mut snapshot = recovery_fixture(Vec::new(), Vec::new(), 20);
+        assert!(
+            snapshot
+                .applied_resume_operation(&run, "corr", "operation")
+                .unwrap()
+                .is_none(),
+            "AR1"
+        );
+        let applied = EventRecord {
+            sequence: encode_run_lifecycle_cursor(10, 3).unwrap().0,
+            run_id: run.clone(),
+            kind: AuditKind::ResumeApplied,
+            payload: serde_json::json!({"correlation_id":"corr","operation_id":"operation"}),
+        };
+        snapshot.events.push(applied.clone());
+        snapshot.runs.push(RunRecord {
+            id: run.clone(),
+            thread_id: thread.clone(),
+            state: RunState::Running,
+        });
+        snapshot.latest_run_id = Some(run.clone());
+        assert_eq!(
+            snapshot
+                .applied_resume_operation(&run, "corr", "operation")
+                .unwrap(),
+            Some(&applied),
+            "AR2"
+        );
+        for (other_run, corr, operation) in [
+            (run.clone(), "other", "operation"),
+            (run.clone(), "corr", "other"),
+            (RunId("other".into()), "corr", "operation"),
+        ] {
+            assert!(
+                snapshot
+                    .applied_resume_operation(&other_run, corr, operation)
+                    .unwrap()
+                    .is_none(),
+                "AR2 foreign tuple"
+            );
+        }
+        snapshot.runs[0].state = RunState::Awaiting;
+        snapshot.resume_tickets.push(RunResumeTicket {
+            run_id: run.clone(),
+            ticket: crate::agent::awaiting::ResumeTicket::new(
+                "corr",
+                run.clone(),
+                thread,
+                "snapshot",
+                "catalog",
+                AwaitTarget::Pause(PauseReason::Manual),
+            ),
+        });
+        snapshot.events.insert(
+            0,
+            state_event(
+                encode_run_lifecycle_cursor(10, 2).unwrap().0,
+                &run,
+                RunState::Awaiting,
+            ),
+        );
+        assert!(
+            snapshot
+                .applied_resume_operation(&run, "corr", "operation")
+                .is_err(),
+            "AR3"
+        );
+        snapshot.events.push(state_event(
+            encode_run_lifecycle_cursor(10, 9).unwrap().0,
+            &run,
+            RunState::Awaiting,
+        ));
+        snapshot.events.push(rescheduled_event(
+            encode_run_lifecycle_cursor(12, 1).unwrap().0,
+            &run,
+            RunState::Awaiting,
+            2,
+        ));
+        snapshot.thread_version = 27;
+        assert_eq!(
+            snapshot
+                .applied_resume_operation(&run, "corr", "operation")
+                .unwrap(),
+            Some(&applied),
+            "AR4 full offset, not version/global cursor comparison"
+        );
+        let valid = snapshot.clone();
+        snapshot.events.push(applied.clone());
+        assert!(
+            snapshot
+                .applied_resume_operation(&run, "corr", "operation")
+                .is_err(),
+            "AR5 duplicate exact"
+        );
+        for payload in [
+            serde_json::json!({"correlation_id":"corr"}),
+            serde_json::json!({"correlation_id":"corr","operation_id":" "}),
+        ] {
+            snapshot = valid.clone();
+            snapshot.events[1].payload = payload;
+            assert!(
+                snapshot
+                    .applied_resume_operation(&run, "corr", "operation")
+                    .is_err(),
+                "AR5 malformed/blank"
+            );
+        }
+        snapshot = valid.clone();
+        snapshot.runs.clear();
+        assert!(
+            snapshot
+                .applied_resume_operation(&run, "corr", "operation")
+                .is_err(),
+            "AR5 missing Run"
+        );
+        snapshot = valid.clone();
+        snapshot.runs[0].thread_id = ThreadId("foreign".into());
+        assert!(
+            snapshot
+                .applied_resume_operation(&run, "corr", "operation")
+                .is_err(),
+            "AR5 foreign Run"
+        );
+        snapshot = valid;
+        snapshot.events = vec![applied];
+        assert!(
+            snapshot
+                .applied_resume_operation(&run, "corr", "operation")
+                .is_err(),
+            "AR5 unknown Await order"
+        );
+    }
+
+    #[test]
+    fn current_await_occurrence_is_exact_stable_and_preserves_event_offsets() {
+        // O1 exact current Awaiting+one owned ticket+original event -> its full
+        // cursor. O2 prefix/reschedule changes -> same cursor. O3 a later await
+        // with the same correlation/call -> new cursor, even in the same source
+        // commit at another offset. O4 legacy facts absent -> unknown. O5 wrong
+        // current Run -> none; invalid ticket/lifecycle -> typed error, not none.
+        use crate::agent::awaiting::{AwaitTarget, PauseReason};
+        use crate::thread::read::recovery::RunResumeTicket;
+        let run = RunId("r0".into());
+        let thread = ThreadId("lifecycle-thread".into());
+        let awaiting = |offset| {
+            state_event(
+                encode_run_lifecycle_cursor(7, offset).unwrap().0,
+                &run,
+                RunState::Awaiting,
+            )
+        };
+        let mut snapshot = recovery_fixture(
+            vec![awaiting(2)],
+            vec![RunRecord {
+                id: run.clone(),
+                thread_id: thread.clone(),
+                state: RunState::Awaiting,
+            }],
+            17,
+        );
+        snapshot.resume_tickets.push(RunResumeTicket {
+            run_id: run.clone(),
+            ticket: ResumeTicket::new(
+                "same-correlation",
+                run.clone(),
+                thread,
+                "snapshot",
+                "catalog",
+                AwaitTarget::Pause(PauseReason::Manual),
+            ),
+        });
+        let original = snapshot.current_awaiting_occurrence(&run).unwrap().unwrap();
+        assert_eq!(original.cursor, RunLifecycleCursor(7002), "O1 full offset");
+        snapshot.thread_version = 22;
+        snapshot
+            .events
+            .push(rescheduled_event(8000, &run, RunState::Awaiting, 2));
+        assert_eq!(
+            snapshot.current_awaiting_occurrence(&run).unwrap().unwrap(),
+            original,
+            "O2"
+        );
+        snapshot.events.pop();
+        snapshot.events.push(awaiting(9));
+        let later = snapshot.current_awaiting_occurrence(&run).unwrap().unwrap();
+        assert_eq!(later.source_commit_cursor, original.source_commit_cursor);
+        assert_eq!(
+            later.cursor,
+            RunLifecycleCursor(7009),
+            "O3 new exact occurrence"
+        );
+        assert_ne!(later.cursor, original.cursor);
+        snapshot.events.clear();
+        assert!(
+            snapshot
+                .current_awaiting_occurrence(&run)
+                .unwrap()
+                .is_none(),
+            "O4"
+        );
+        assert!(
+            snapshot
+                .current_awaiting_occurrence(&RunId("foreign".into()))
+                .unwrap()
+                .is_none(),
+            "O5 wrong Run"
+        );
+        snapshot
+            .events
+            .push(state_event(9000, &run, RunState::Running));
+        assert!(
+            snapshot.current_awaiting_occurrence(&run).is_err(),
+            "O5 inconsistent lifecycle"
+        );
+        snapshot.events = vec![awaiting(2)];
+        snapshot.resume_tickets[0].ticket.thread_id = ThreadId("foreign".into());
+        assert!(
+            snapshot.current_awaiting_occurrence(&run).is_err(),
+            "O5 foreign ticket"
+        );
+        snapshot.resume_tickets.clear();
+        assert!(
+            snapshot.current_awaiting_occurrence(&run).is_err(),
+            "O5 missing ticket"
+        );
     }
 
     #[test]
@@ -980,5 +1549,348 @@ mod tests {
             classify_run_lifecycle_event(&RunState::Ended(EndCause::Indeterminate), None),
             RunLifecycleEventKind::Failed
         );
+    }
+    #[test]
+    fn actual_operator_application_requires_its_same_prefix_message_and_scope() {
+        // O1 message without audit => no application; O2 exact audit+Message
+        // with equal original source commit => one application. O3 changed body,
+        // Run/Thread, missing/duplicate Message, old/missing cursor, future audit,
+        // malformed/duplicate audit or missing Run => unknown/refusal, not Applied.
+        use crate::agent::operator_input::{
+            OperatorInput, OperatorInputEnvelope, OperatorInputPosition,
+        };
+        let run = RunId("r0".into());
+        let thread = ThreadId("lifecycle-thread".into());
+        let input = OperatorInputEnvelope {
+            operation_id: "operator".into(),
+            run_id: run.clone(),
+            thread_id: thread.clone(),
+            position: OperatorInputPosition {
+                admitted_revision: 2,
+                event_ordinal: 4,
+            },
+            input: OperatorInput::Guidance {
+                text: "exact".into(),
+            },
+        };
+        let mut snapshot = recovery_fixture(
+            vec![],
+            vec![RunRecord {
+                id: run.clone(),
+                thread_id: thread.clone(),
+                state: RunState::Running,
+            }],
+            20,
+        );
+        snapshot.messages.push(input.guidance_message().unwrap());
+        snapshot.message_commit_cursors.push(10);
+        assert!(
+            snapshot.applied_operator_inputs(&run).unwrap().is_empty(),
+            "O1 missing audit"
+        );
+        snapshot.events.push(EventRecord {
+            sequence: encode_run_lifecycle_cursor(10, 3).unwrap().0,
+            run_id: run.clone(),
+            kind: AuditKind::OperatorInputApplied,
+            payload: serde_json::to_value(&input).unwrap(),
+        });
+        let result = snapshot.applied_operator_inputs(&run).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].input(), &input);
+        assert_eq!(result[0].source_commit_cursor(), 10);
+        for field in [
+            "body",
+            "run",
+            "thread",
+            "missing_message",
+            "duplicate_message",
+            "cursor",
+            "missing_cursor",
+            "future",
+            "malformed",
+            "duplicate_audit",
+            "missing_run",
+        ] {
+            let mut s = snapshot.clone();
+            match field {
+                "body" => s.events[0].payload["input"]["text"] = serde_json::json!("changed"),
+                "run" => s.events[0].payload["run_id"] = serde_json::json!("other"),
+                "thread" => s.events[0].payload["thread_id"] = serde_json::json!("other"),
+                "missing_message" => s.messages.clear(),
+                "duplicate_message" => s.messages.push(s.messages[0].clone()),
+                "cursor" => s.message_commit_cursors[0] = 9,
+                "missing_cursor" => s.message_commit_cursors.clear(),
+                "future" => s.store_cursor = 9,
+                "malformed" => s.events[0].payload["unexpected"] = serde_json::json!(true),
+                "duplicate_audit" => s.events.push(s.events[0].clone()),
+                _ => s.runs.clear(),
+            }
+            assert!(s.applied_operator_inputs(&run).is_err(), "O3 {field}");
+        }
+    }
+
+    #[test]
+    fn pause_application_keeps_historical_manual_transition_after_resume() {
+        // O4 Pause audit alone/with ordinary Running => not Applied. O5 same
+        // source commit has the original ManualPause transition => valid even
+        // after a later current Running state, without reading another ticket.
+        use crate::agent::operator_input::{
+            OperatorInput, OperatorInputEnvelope, OperatorInputPosition,
+        };
+        let run = RunId("r0".into());
+        let thread = ThreadId("lifecycle-thread".into());
+        let input = OperatorInputEnvelope {
+            operation_id: "pause".into(),
+            run_id: run.clone(),
+            thread_id: thread.clone(),
+            position: OperatorInputPosition {
+                admitted_revision: 3,
+                event_ordinal: 0,
+            },
+            input: OperatorInput::Pause {},
+        };
+        let application = EventRecord {
+            sequence: encode_run_lifecycle_cursor(10, 2).unwrap().0,
+            run_id: run.clone(),
+            kind: AuditKind::OperatorInputApplied,
+            payload: serde_json::to_value(&input).unwrap(),
+        };
+        let mut s = recovery_fixture(
+            vec![application.clone()],
+            vec![RunRecord {
+                id: run.clone(),
+                thread_id: thread.clone(),
+                state: RunState::Running,
+            }],
+            20,
+        );
+        assert!(
+            s.applied_operator_inputs(&run).is_err(),
+            "O4 missing manual boundary"
+        );
+        let draft: crate::audit::draft::Draft =
+            crate::audit::run_event::RunEvent::RunStateChanged {
+                state: RunState::Awaiting,
+                await_reason: Some(crate::agent::awaiting::AwaitReason::ManualPause),
+                await_target: Some(crate::agent::awaiting::AwaitTarget::Pause(
+                    crate::agent::awaiting::PauseReason::Manual,
+                )),
+            }
+            .into();
+        let manual = EventRecord {
+            sequence: encode_run_lifecycle_cursor(10, 0).unwrap().0,
+            run_id: run.clone(),
+            kind: draft.kind,
+            payload: draft.payload,
+        };
+        s.events = vec![
+            manual,
+            application,
+            state_event(
+                encode_run_lifecycle_cursor(11, 0).unwrap().0,
+                &run,
+                RunState::Running,
+            ),
+        ];
+        assert_eq!(
+            s.applied_operator_inputs(&run).unwrap().len(),
+            1,
+            "O5 committed historical pause"
+        );
+        s.events[0].payload["await_reason"] =
+            serde_json::json!(crate::agent::awaiting::AwaitReason::BudgetReached);
+        assert!(
+            s.applied_operator_inputs(&run).is_err(),
+            "O4 other wait is not manual pause"
+        );
+    }
+
+    #[test]
+    fn exact_terminal_prefix_resolves_late_operator_without_inventing_application() {
+        // R1 original final read saw no operator; Root accepts a new input,
+        // then the exact Run commits terminal -> NotApplied with that terminal
+        // coordinate, never Applied. R2 real application before or in that
+        // terminal commit -> Applied wins, retaining its actual atomic cursor.
+        // R3 a still-Running target remains Pending regardless of another Run's
+        // terminal; a closed Root/tombstone is not even an input to this owner.
+        use crate::agent::operator_input::{
+            OperatorInput, OperatorInputEnvelope, OperatorInputOutcome, OperatorInputPosition,
+        };
+        let run = RunId("r0".into());
+        let thread = ThreadId("lifecycle-thread".into());
+        let input = OperatorInputEnvelope {
+            operation_id: "late".into(),
+            run_id: run.clone(),
+            thread_id: thread.clone(),
+            position: OperatorInputPosition {
+                admitted_revision: 9,
+                event_ordinal: 3,
+            },
+            input: OperatorInput::Guidance {
+                text: "late guidance".into(),
+            },
+        };
+        let mut snapshot = recovery_fixture(
+            vec![state_event(
+                encode_run_lifecycle_cursor(1, 0).unwrap().0,
+                &run,
+                RunState::Running,
+            )],
+            vec![RunRecord {
+                id: run.clone(),
+                thread_id: thread.clone(),
+                state: RunState::Running,
+            }],
+            10,
+        );
+        assert_eq!(
+            snapshot
+                .operator_input_resolution(&input)
+                .unwrap()
+                .outcome(),
+            OperatorInputOutcome::Pending,
+            "R3"
+        );
+        snapshot.runs[0].state = RunState::Ended(EndCause::NaturalEnd);
+        snapshot.events.push(state_event(
+            encode_run_lifecycle_cursor(3, 0).unwrap().0,
+            &run,
+            snapshot.runs[0].state.clone(),
+        ));
+        assert_eq!(
+            snapshot
+                .operator_input_resolution(&input)
+                .unwrap()
+                .outcome(),
+            OperatorInputOutcome::NotApplied {
+                terminal_cursor: encode_run_lifecycle_cursor(3, 0).unwrap().0,
+                source_commit_cursor: 3
+            },
+            "R1"
+        );
+        for source in [2, 3] {
+            let mut applied = snapshot.clone();
+            applied.messages.push(input.guidance_message().unwrap());
+            applied.message_commit_cursors.push(source);
+            applied.events.push(EventRecord {
+                sequence: encode_run_lifecycle_cursor(source, 1).unwrap().0,
+                run_id: run.clone(),
+                kind: AuditKind::OperatorInputApplied,
+                payload: serde_json::to_value(&input).unwrap(),
+            });
+            applied.events.sort_by_key(|event| event.sequence);
+            assert_eq!(
+                applied.operator_input_resolution(&input).unwrap().outcome(),
+                OperatorInputOutcome::Applied {
+                    event_cursor: encode_run_lifecycle_cursor(source, 1).unwrap().0,
+                    source_commit_cursor: source
+                },
+                "R2 before/same commit"
+            );
+        }
+    }
+
+    #[test]
+    fn operator_terminal_absence_rejects_missing_truncated_malformed_or_foreign_evidence() {
+        // R4 no exact Run/terminal audit, source cut before terminal, malformed
+        // state/application, duplicate terminal, record mismatch, another
+        // Thread/claimed Run or same op on another Run -> unknown/error, never
+        // NotApplied. R5 an alleged application AFTER terminal also refuses.
+        use crate::agent::operator_input::{
+            OperatorInput, OperatorInputEnvelope, OperatorInputPosition,
+        };
+        let run = RunId("r0".into());
+        let thread = ThreadId("lifecycle-thread".into());
+        let input = OperatorInputEnvelope {
+            operation_id: "late".into(),
+            run_id: run.clone(),
+            thread_id: thread.clone(),
+            position: OperatorInputPosition {
+                admitted_revision: 9,
+                event_ordinal: 3,
+            },
+            input: OperatorInput::Guidance {
+                text: "exact".into(),
+            },
+        };
+        let terminal = RunState::Ended(EndCause::NaturalEnd);
+        let base = recovery_fixture(
+            vec![state_event(
+                encode_run_lifecycle_cursor(3, 0).unwrap().0,
+                &run,
+                terminal.clone(),
+            )],
+            vec![RunRecord {
+                id: run.clone(),
+                thread_id: thread.clone(),
+                state: terminal,
+            }],
+            10,
+        );
+        for fault in [
+            "run",
+            "audit",
+            "truncated",
+            "malformed",
+            "duplicate",
+            "state",
+            "thread",
+            "claimed",
+            "foreign_application",
+            "bad_application",
+            "after_terminal",
+            "message_without_audit",
+        ] {
+            let mut candidate = base.clone();
+            match fault {
+                "run" => candidate.runs.clear(),
+                "audit" => candidate.events.clear(),
+                "truncated" => candidate.store_cursor = 2,
+                "malformed" => {
+                    candidate.events[0].payload["state"] = serde_json::json!({"unknown":true})
+                }
+                "duplicate" => {
+                    let mut duplicate = candidate.events[0].clone();
+                    duplicate.sequence += 1;
+                    candidate.events.push(duplicate);
+                }
+                "state" => candidate.runs[0].state = RunState::Running,
+                "thread" => candidate.thread_id = ThreadId("other".into()),
+                "claimed" => candidate.claimed_run_id = RunId("other".into()),
+                "message_without_audit" => {
+                    candidate.messages.push(input.guidance_message().unwrap());
+                    candidate.message_commit_cursors.push(2);
+                }
+                other => {
+                    let mut changed = input.clone();
+                    let source = if other == "after_terminal" { 4 } else { 2 };
+                    if other == "foreign_application" {
+                        changed.run_id = RunId("foreign".into());
+                        candidate.runs.push(RunRecord {
+                            id: changed.run_id.clone(),
+                            thread_id: thread.clone(),
+                            state: RunState::Running,
+                        });
+                    }
+                    candidate.messages.push(changed.guidance_message().unwrap());
+                    candidate.message_commit_cursors.push(source);
+                    let mut payload = serde_json::to_value(&changed).unwrap();
+                    if other == "bad_application" {
+                        payload["unknown"] = serde_json::json!(true);
+                    }
+                    candidate.events.push(EventRecord {
+                        sequence: encode_run_lifecycle_cursor(source, 1).unwrap().0,
+                        run_id: changed.run_id,
+                        kind: AuditKind::OperatorInputApplied,
+                        payload,
+                    });
+                    candidate.events.sort_by_key(|event| event.sequence);
+                }
+            }
+            assert!(
+                candidate.operator_input_resolution(&input).is_err(),
+                "R4/R5 {fault}"
+            );
+        }
     }
 }

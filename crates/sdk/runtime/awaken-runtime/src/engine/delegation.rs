@@ -306,7 +306,7 @@ async fn resume_delegation_step(
             usage: result.usage,
         }));
     }
-    super::tool_execution::verify_resumed_tool_authority(call, context).await?;
+    super::tool_execution::verify_current_run_tool_authority(call, context).await?;
     let (continuation, target_agent_id) = RunDelegations::load(store)
         .map_err(|error| Error::Execution(error.to_string()))?
         .and_then(|registry| {

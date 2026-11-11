@@ -125,6 +125,19 @@ impl OwnedRuns for ReplayRecordingRuntime {
     ) -> Result<StepOutcome, RunError> {
         unreachable!("replay recording never resumes")
     }
+
+    async fn observe_in_flight_for_owner(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: std::sync::Arc<awaken_runtime_contract::runs::EventForwardingSink>,
+    ) -> Result<
+        Option<awaken_runtime_contract::runs::StepOutcome>,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        Ok(None)
+    }
 }
 
 async fn frames(body: Value) -> Vec<Value> {
@@ -429,6 +442,19 @@ impl OwnedRuns for AwaitingRuntime {
             owners.lock().unwrap().push(owner_scope.to_string());
         }
         self.resume(operation_id, thread, tool_use_id, resume).await
+    }
+
+    async fn observe_in_flight_for_owner(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: std::sync::Arc<awaken_runtime_contract::runs::EventForwardingSink>,
+    ) -> Result<
+        Option<awaken_runtime_contract::runs::StepOutcome>,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        Ok(None)
     }
 }
 

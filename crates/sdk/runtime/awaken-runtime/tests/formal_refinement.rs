@@ -1481,7 +1481,7 @@ struct ResponseLossTool {
     trace: TracingCoordinator,
     entered: tokio::sync::Notify,
     calls: Mutex<Vec<String>>,
-    receipts: Mutex<BTreeSet<String>>,
+    receipts: Arc<Mutex<BTreeSet<String>>>,
 }
 
 #[async_trait::async_trait]
@@ -1496,9 +1496,12 @@ impl RawTool for ResponseLossTool {
 
     async fn invoke(&self, call: ToolCall) -> Result<ToolOutput, ToolError> {
         assert_tool_executor_admission(&self.trace, &call.call_id);
+        let token = awaken_tool_contract::tool::current_tool_operation_token()
+            .expect("the downstream adapter requires a runtime operation");
+        let key = token.ledger_id(Some("receipt_service"));
         let first = {
             let mut calls = self.calls.lock().unwrap();
-            calls.push(call.call_id.clone());
+            calls.push(key.clone());
             assert_eq!(
                 self.trace.latest_batch().unwrap().calls()[0].phase,
                 ToolCallPhase::Executing {
@@ -1508,7 +1511,7 @@ impl RawTool for ResponseLossTool {
             );
             calls.len() == 1
         };
-        self.receipts.lock().unwrap().insert(call.call_id.clone());
+        self.receipts.lock().unwrap().insert(key);
         if first {
             self.entered.notify_one();
             std::future::pending::<()>().await;
@@ -1547,7 +1550,7 @@ async fn response_loss_recovery_preserves_effect_identity_and_never_replay() {
             trace: trace.clone(),
             entered: tokio::sync::Notify::new(),
             calls: Mutex::new(Vec::new()),
-            receipts: Mutex::new(BTreeSet::new()),
+            receipts: Arc::default(),
         });
         let context = RuntimeRunContext::new()
             .with_commit(Arc::new(trace.clone()))
@@ -1582,6 +1585,7 @@ async fn response_loss_recovery_preserves_effect_identity_and_never_replay() {
             "RL1/RL2 effect survived"
         );
 
+        let first_key = tool.calls.lock().unwrap()[0].clone();
         let replacement = Runtime::new()
             .with_llm(Arc::new(TextOnly))
             .with_tool(tool.clone());
@@ -1601,7 +1605,7 @@ async fn response_loss_recovery_preserves_effect_identity_and_never_replay() {
         );
         assert_eq!(
             *tool.calls.lock().unwrap(),
-            vec!["receipt_call"; entries],
+            vec![first_key; entries],
             "stable identity"
         );
         assert_eq!(
@@ -1623,6 +1627,46 @@ async fn response_loss_recovery_preserves_effect_identity_and_never_replay() {
         }
         emit_trace(trace_name, &trace);
     }
+}
+
+#[tokio::test]
+async fn response_loss_distinct_runs_with_same_call_id_have_independent_receipts() {
+    // Same provider correlation and arguments, distinct logical Runs, one
+    // downstream ledger. Both first physical entries must create a receipt.
+    let receipts: Arc<Mutex<BTreeSet<String>>> = Arc::default();
+    for run in ["first-run", "second-run"] {
+        let trace = TracingCoordinator::default();
+        let tool = Arc::new(ResponseLossTool {
+            trace: trace.clone(),
+            entered: tokio::sync::Notify::new(),
+            calls: Mutex::default(),
+            receipts: receipts.clone(),
+        });
+        let snapshot = snapshot(&["receipt_tool"]);
+        let mut activation = activation(snapshot.clone());
+        activation.run_id = RunId(run.into());
+        let owner = Runtime::new()
+            .with_llm(Arc::new(CallsThenText::new(vec![tool_call(
+                "receipt_call",
+                "receipt_tool",
+            )])))
+            .with_tool(tool.clone());
+        register_snapshot(&owner, &snapshot);
+        let context = RuntimeRunContext::new()
+            .with_commit(Arc::new(trace.clone()))
+            .with_reader(Arc::new(trace.inner.clone()));
+        let task = tokio::spawn(async move { owner.execute(activation, context).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), tool.entered.notified())
+            .await
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
+    assert_eq!(
+        receipts.lock().unwrap().len(),
+        2,
+        "independent effects survive repeated provider call ids"
+    );
 }
 
 #[tokio::test]
@@ -2273,6 +2317,13 @@ async fn delegation_resume_joins_the_original_ticket_and_batch_before_child_effe
         assert_eq!(ticket.call_id(), Some(call.call_id.as_str()), "C1/{fault}");
         if fault != "valid" {
             let mut value = serde_json::to_value(trace.latest_batch().unwrap()).unwrap();
+            if fault == "call" {
+                // C2 changes the batch's call identity and its captured review
+                // ownership together. Keep the batch internally valid so the
+                // original ticket/batch join, not the orphan-review codec,
+                // rejects before every child effect asserted below.
+                value["reviews"][0]["call_id"] = serde_json::json!("other-call");
+            }
             let entry = &mut value["calls"][0];
             match fault {
                 "call" => entry["call"]["call_id"] = serde_json::json!("other-call"),

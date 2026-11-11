@@ -36,6 +36,23 @@ fn validate_client_state_authority(ticket: &ResumeTicket, result: &ResumeResult)
 
 #[async_trait]
 impl RunExecutor for Runtime {
+    fn capabilities_for_activation(
+        &self,
+        _activation: &awaken_runtime_contract::RunActivation,
+    ) -> awaken_runtime_contract::execution::Result<
+        awaken_runtime_contract::execution::ExecutorCapabilities,
+    > {
+        // The existing registry selected this Native leaf; its declaration does not vary by activation.
+        Ok(self.capabilities())
+    }
+
+    fn capabilities(&self) -> awaken_runtime_contract::execution::ExecutorCapabilities {
+        awaken_runtime_contract::execution::ExecutorCapabilities {
+            durable_input:
+                awaken_agent_contract::agent::operator_input::DurableInput::BeforeInferenceV1,
+            ..awaken_runtime_contract::execution::ExecutorCapabilities::NATIVE
+        }
+    }
     #[tracing::instrument(name = "runtime.run", skip_all, fields(awaken.run.id = %activation.run_id.0))]
     async fn execute(
         &self,
@@ -183,8 +200,7 @@ pub(crate) async fn cancel_activation(
 ) -> Result<RunState> {
     let run_id = activation.run_id;
     let thread_id = activation.thread_id;
-    let (_, fresh_input) =
-        committed_history_and_fresh_input(&context, &thread_id, activation.input);
+    let (_, fresh_input) = context.committed_history_and_fresh_input(&thread_id, activation.input);
     let step = RunStepResult::ended_with_messages(run_id.clone(), EndCause::Cancelled, fresh_input);
     finish_control(runtime, &context, &thread_id, run_id, step).await
 }

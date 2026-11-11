@@ -325,6 +325,11 @@ pub struct RuntimeRunContext {
     /// with the Thread's committed messages, so a new Run continues the
     /// conversation; absent means the run starts from its input alone.
     pub reader: Option<Arc<dyn CommittedThreadView>>,
+    /// Current physical-attempt projection of original accepted Root input,
+    /// Inbox location and committed application. This is live wiring, never a
+    /// second queue or a claim grant. Frozen support requires ingress to install
+    /// it; absence preserves legacy direct execution, not durable support.
+    pub operator_input: Option<Arc<dyn crate::operator_input::OperatorInputReader>>,
     /// Cooperative cancellation observed at step boundaries.
     pub cancellation: Option<CancellationToken>,
     /// Who fired `cancellation`, recorded by its signal source before it fires.
@@ -373,6 +378,9 @@ pub struct RuntimeRunContext {
     /// External runtimes use this for purpose-specific fail-closed overlays; it
     /// may restrict the configured policy but is never a capability grant.
     pub tool_permission_policy: Option<Arc<dyn ToolPermissionPolicy>>,
+    /// Claim-bound recovery may observe only the previously accepted remote
+    /// operation. A missing reference never becomes permission to submit it.
+    pub remote_reattachment_only: bool,
     /// The model executor to use for THIS attempt, overriding the runtime's bound
     /// default. Absent means use the runtime's session-resolved executor. Present
     /// routes this attempt's inference through the given executor — the run's model,
@@ -420,6 +428,28 @@ pub struct RuntimeRunContext {
 }
 
 impl RuntimeRunContext {
+    /// One original ID partition for durable append versus request material.
+    /// Native and ACP reuse this kernel; committed input is not appended again
+    /// after a gap/restart, while the immutable activation still owns its task.
+    pub fn committed_history_and_fresh_input(
+        &self,
+        thread_id: &awaken_agent_contract::ThreadId,
+        input: Vec<Message>,
+    ) -> (Vec<Message>, Vec<Message>) {
+        let committed = self
+            .reader
+            .as_ref()
+            .map(|reader| reader.committed_messages(thread_id))
+            .unwrap_or_default();
+        let committed_ids: std::collections::HashSet<_> =
+            committed.iter().map(|message| message.id.clone()).collect();
+        let fresh = input
+            .into_iter()
+            .filter(|message| !committed_ids.contains(&message.id))
+            .collect();
+        (committed, fresh)
+    }
+
     #[must_use]
     pub fn with_inherited_toolsets(
         mut self,
@@ -478,6 +508,7 @@ impl RuntimeRunContext {
         child.stream_sink = None;
         child.pause = None;
         child.live_inbox = None;
+        child.operator_input = None;
         // A synchronous child remains inside the parent's live attempt and must
         // stop when that attempt loses ownership. Separately dispatched children
         // replace this verifier with their own claim during ingress assembly.

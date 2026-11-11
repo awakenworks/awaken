@@ -54,7 +54,7 @@ pub(crate) async fn run_agent_loop(
         model_operation::RecoveryObservation::Ready(checkpoint) => checkpoint,
         model_operation::RecoveryObservation::End(cause) => {
             let (_, fresh_input) =
-                committed_history_and_fresh_input(&context, &thread_id, activation.input);
+                context.committed_history_and_fresh_input(&thread_id, activation.input);
             return finish(
                 runtime,
                 &context,
@@ -80,7 +80,7 @@ pub(crate) async fn run_agent_loop(
     // request that produced the outcome instead of masking it as missing history.
     let run_input: std::sync::Arc<[Message]> = activation.input.clone().into();
     let (committed, fresh_input) =
-        committed_history_and_fresh_input(&context, &thread_id, activation.input);
+        context.committed_history_and_fresh_input(&thread_id, activation.input);
     // A reclaimed physical attempt can re-enter this path after earlier steps
     // of the same Run were committed. Share the resume path's transcript-owned
     // step classifier so its new Message ids cannot alias those earlier steps.
@@ -756,20 +756,45 @@ async fn drive_steps(
         // ends the run as `finalize` would, except steps committed while the
         // batch was still valid stay committed. Without a coordinator the
         // block is inert and the whole batch rides `finalize`, as before.
-        if context.commit.is_some() && ledger.has_uncommitted() {
-            if validate_batch(&ledger.staged_state).is_err() {
-                ledger.rollback_state();
-                disposition = Some(RunDisposition::ended(
-                    run_id.clone(),
-                    EndCause::Error(Failure::StateConflict),
-                ));
-                break;
-            }
-            ledger.commit_delta(context, thread_id, run_id).await?;
+        if !ledger.commit_if_dirty(context, thread_id, run_id).await? {
+            disposition = Some(RunDisposition::ended(
+                run_id.clone(),
+                EndCause::Error(Failure::StateConflict),
+            ));
+            break;
         }
 
         if context.is_cancelled() {
             disposition = Some(RunDisposition::ended(run_id.clone(), EndCause::Cancelled));
+            break;
+        }
+
+        // Completed steps were committed above. The new durable observation
+        // cannot drain the old best-effort inbox or reopen a completed tool.
+        if let StepBoundary::Await(reason) = ledger
+            .apply_boundary(
+                context,
+                thread_id,
+                run_id,
+                awaken_runtime_contract::boundary::BoundaryObservationScope::DurableStepBoundary,
+            )
+            .await?
+        {
+            disposition = Some(RunDisposition::awaiting(pause_ticket(
+                context,
+                resolved,
+                run_id,
+                delegation_origin,
+                reason,
+            )));
+            emit(
+                context,
+                run_id,
+                AgentEvent::Fact(Fact::Awaiting {
+                    pending_tool_use_id: None,
+                }),
+            )
+            .await;
             break;
         }
 
@@ -981,20 +1006,17 @@ async fn drive_steps(
             // The safe loop boundary (ADR-0054): drain queued live input, honour an
             // operator pause, else fall through to the run-end guard. Shared with
             // every executor via the kernel `evaluate_boundary`.
-            match evaluate_boundary(context, run_id, &ledger.transcript) {
-                BoundaryOutcome::Continue { fold } => {
-                    for message in fold {
-                        ledger.push_message(message);
-                    }
-                    continue;
-                }
-                BoundaryOutcome::Await { fold, reason } => {
-                    // Commit the drained input first (so an in-flight steer is not
-                    // lost), then await on a no-tool ticket — an operator pause,
-                    // resumed by an explicit resume, not a tool result.
-                    for message in fold {
-                        ledger.push_message(message);
-                    }
+            match ledger
+                .apply_boundary(
+                    context,
+                    thread_id,
+                    run_id,
+                    awaken_runtime_contract::boundary::BoundaryObservationScope::ModelCompletion,
+                )
+                .await?
+            {
+                StepBoundary::Continue => continue,
+                StepBoundary::Await(reason) => {
                     disposition = Some(RunDisposition::awaiting(pause_ticket(
                         context,
                         resolved,
@@ -1012,7 +1034,7 @@ async fn drive_steps(
                     .await;
                     break;
                 }
-                BoundaryOutcome::Idle => {}
+                StepBoundary::Idle => {}
             }
             // The runtime owns *when* the loop stops; a guard supplies the
             // predicate and any feedback. Its `detail` is opaque
@@ -1108,6 +1130,43 @@ async fn drive_steps(
             None,
         )
         .await?;
+    }
+
+    // A completed tool at the step ceiling is also a genuine durable boundary,
+    // even though no next inference is permitted. Preserve the completed work
+    // before reading the input source; a gap cannot manufacture MaxSteps truth.
+    // Legacy runs keep their original terminal/commit timing.
+    if disposition.is_none() && context.operator_input.is_some() {
+        if !ledger.commit_if_dirty(context, thread_id, run_id).await? {
+            disposition = Some(RunDisposition::ended(
+                run_id.clone(),
+                EndCause::Error(Failure::StateConflict),
+            ));
+        } else if let StepBoundary::Await(reason) = ledger
+            .apply_boundary(
+                context,
+                thread_id,
+                run_id,
+                awaken_runtime_contract::boundary::BoundaryObservationScope::DurableStepBoundary,
+            )
+            .await?
+        {
+            disposition = Some(RunDisposition::awaiting(pause_ticket(
+                context,
+                resolved,
+                run_id,
+                delegation_origin,
+                reason,
+            )));
+            emit(
+                context,
+                run_id,
+                AgentEvent::Fact(Fact::Awaiting {
+                    pending_tool_use_id: None,
+                }),
+            )
+            .await;
+        }
     }
 
     // No early end means the loop exhausted its step ceiling.

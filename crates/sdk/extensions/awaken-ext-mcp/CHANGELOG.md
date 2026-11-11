@@ -11,4 +11,7 @@ Notable changes to `awaken-ext-mcp`. Versions follow the [SDK versioning policy]
 
 ### Added
 
+- Existing `sensitive` APIs directly re-export the single implementation in
+  `awaken-tool-contract`; their signatures and three-marker behavior are retained.
+
 - `McpPlugin::manifest_for` and `StdioTransport::tool_call_timeout`.

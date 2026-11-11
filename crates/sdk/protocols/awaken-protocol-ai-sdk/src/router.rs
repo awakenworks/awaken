@@ -27,7 +27,8 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use awaken_runtime_contract::runs::scope::{ResolvedResourceId, WorkspaceScope};
 use awaken_runtime_contract::runs::{
-    EventForwardingSink, OwnedRuns, Pending, RunError, RunMode, RunResume, Runs, paginate_history,
+    EventForwardingSink, OwnedRuns, Pending, RunError, RunMode, RunResume, Runs, StepOutcome,
+    paginate_history,
 };
 
 use crate::encoder::{AiSdkEncoder, encode_history};
@@ -106,6 +107,10 @@ fn router_with_ports(runtime: Runtime, mode: RunMode) -> Router {
         .route(
             "/v1/ai-sdk/threads/{thread_id}/messages",
             get(thread_messages),
+        )
+        .route(
+            "/v1/ai-sdk/threads/{thread_id}/stream",
+            get(reconnect_threaded),
         )
         .with_state((runtime, mode))
 }
@@ -281,79 +286,120 @@ fn stream_command(
     owner: RequestOwner,
     keep_alive_interval: std::time::Duration,
 ) -> Response {
-    let (out_tx, out_rx) = mpsc::unbounded_channel::<String>();
+    let (live_tx, live_rx) = mpsc::unbounded_channel::<AgentEvent>();
+    let sink: Arc<dyn StreamSink> = Arc::new(EventForwardingSink::new(move |event| {
+        live_tx
+            .send(event)
+            .map_err(|_| awaken_agent_contract::stream::sink::Error::Closed)
+    }));
     // Kept for the post-turn usage read (the turn future consumes `rt`/`thread`).
     let rt_usage = Arc::clone(&rt);
     let thread_usage = thread.clone();
+    let disconnect_mode = owner.mode.clone();
+    // Drive the turn on its own task so live events drain concurrently. The
+    // sink lives inside that future; when the turn ends it drops, closing
+    // `live_rx` and ending the drain loop.
+    let turn = tokio::spawn(async move {
+        match (command, &owner.mode) {
+            (StreamCommand::Turn { agent, messages }, RunMode::OwnerScoped(port)) => {
+                port.run_streaming_for_owner(
+                    &owner.scope,
+                    &operation_id,
+                    &thread,
+                    agent,
+                    messages,
+                    sink,
+                )
+                .await
+            }
+            (StreamCommand::Turn { agent, messages }, RunMode::Local) => {
+                rt.run_streaming(&operation_id, &thread, agent, messages, sink)
+                    .await
+            }
+            (
+                StreamCommand::Resume {
+                    tool_use_id,
+                    resume,
+                },
+                RunMode::OwnerScoped(port),
+            ) => {
+                port.resume_streaming_for_owner(
+                    &owner.scope,
+                    &operation_id,
+                    &thread,
+                    &tool_use_id,
+                    resume,
+                    sink,
+                )
+                .await
+            }
+            (
+                StreamCommand::Resume {
+                    tool_use_id,
+                    resume,
+                },
+                RunMode::Local,
+            ) => {
+                rt.resume_streaming(&operation_id, &thread, &tool_use_id, resume, sink)
+                    .await
+            }
+        }
+    });
+    drain_to_sse(
+        LiveDrain {
+            rt_usage,
+            thread_usage,
+            disconnect_mode,
+            turn,
+            live_rx,
+            first: None,
+            abort_on_disconnect: false,
+        },
+        keep_alive_interval,
+    )
+}
+
+/// The inputs of one live drain: a Run future whose sink feeds `live_rx`.
+struct LiveDrain {
+    rt_usage: Runtime,
+    thread_usage: String,
+    disconnect_mode: RunMode,
+    turn: tokio::task::JoinHandle<Result<StepOutcome, RunError>>,
+    live_rx: mpsc::UnboundedReceiver<AgentEvent>,
+    /// An event already taken from `live_rx` before the response was chosen.
+    first: Option<AgentEvent>,
+    /// A pure observer has nothing to settle once its client is gone.
+    abort_on_disconnect: bool,
+}
+
+/// Project one Run's best-effort live events, then its committed outcome and
+/// usage, onto a chunked UI Message Stream response.
+fn drain_to_sse(drain: LiveDrain, keep_alive_interval: std::time::Duration) -> Response {
+    let (out_tx, out_rx) = mpsc::unbounded_channel::<String>();
+    let LiveDrain {
+        rt_usage,
+        thread_usage,
+        disconnect_mode,
+        mut turn,
+        mut live_rx,
+        first,
+        abort_on_disconnect,
+    } = drain;
     tokio::spawn(async move {
-        let (live_tx, mut live_rx) = mpsc::unbounded_channel::<AgentEvent>();
-        let sink: Arc<dyn StreamSink> = Arc::new(EventForwardingSink::new(move |event| {
-            live_tx
-                .send(event)
-                .map_err(|_| awaken_agent_contract::stream::sink::Error::Closed)
-        }));
         // One transcoder instance for both tiers (ADR-0058 Axis 9): live `delta()`
         // for increments + `fact(RunStarted)` to open the stream. The authoritative
         // the end comes from the committed tail, so terminal/whole-unit facts on
         // the live channel are not wired here (G10/G13).
         let mut transcoder = AiSdkEncoder::new();
-        // Drive the turn on its own task so live events drain concurrently. The
-        // sink lives inside that future; when the turn ends it drops, closing
-        // `live_rx` and ending the drain loop.
-        let disconnect_mode = owner.mode.clone();
-        let mut turn = tokio::spawn(async move {
-            match (command, &owner.mode) {
-                (StreamCommand::Turn { agent, messages }, RunMode::OwnerScoped(port)) => {
-                    port.run_streaming_for_owner(
-                        &owner.scope,
-                        &operation_id,
-                        &thread,
-                        agent,
-                        messages,
-                        sink,
-                    )
-                    .await
-                }
-                (StreamCommand::Turn { agent, messages }, RunMode::Local) => {
-                    rt.run_streaming(&operation_id, &thread, agent, messages, sink)
-                        .await
-                }
-                (
-                    StreamCommand::Resume {
-                        tool_use_id,
-                        resume,
-                    },
-                    RunMode::OwnerScoped(port),
-                ) => {
-                    port.resume_streaming_for_owner(
-                        &owner.scope,
-                        &operation_id,
-                        &thread,
-                        &tool_use_id,
-                        resume,
-                        sink,
-                    )
-                    .await
-                }
-                (
-                    StreamCommand::Resume {
-                        tool_use_id,
-                        resume,
-                    },
-                    RunMode::Local,
-                ) => {
-                    rt.resume_streaming(&operation_id, &thread, &tool_use_id, resume, sink)
-                        .await
-                }
-            }
-        });
         let mut keep_alive = tokio::time::interval(keep_alive_interval);
         keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut disconnected = false;
+        let mut disconnected = first
+            .as_ref()
+            .is_some_and(|event| !forward_live_event(&mut transcoder, &out_tx, event));
         let mut live_closed = false;
         let mut turn_result = None;
         'live: loop {
-            if live_closed && turn_result.is_some() {
+            if disconnected || (live_closed && turn_result.is_some()) {
                 break;
             }
             tokio::select! {
@@ -395,6 +441,10 @@ fn stream_command(
             }
         }
         if disconnected {
+            if abort_on_disconnect {
+                turn.abort();
+                return;
+            }
             // The shared Run port distinguishes a connection-bound local turn
             // from a durable owner-scoped Run. Losing this best-effort stream
             // alone must never cancel the latter's physical attempt.
@@ -421,6 +471,136 @@ fn stream_command(
         let _ = out_tx.send("data: [DONE]\n\n".to_string());
     });
     stream_response(out_rx)
+}
+
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Query of the AI SDK reconnect route.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReconnectQuery {
+    /// Id of the last committed message the client already holds.
+    after: Option<String>,
+}
+
+/// AI SDK `resumeStream`: reattach this client to the Run in flight on the
+/// Thread. `204 No Content` is the AI SDK answer for "nothing to resume".
+///
+/// | Rule | port / Thread | response |
+/// |---|---|---|
+/// | R1 | connection-bound Local port | 204: a lost stream already interrupted its Run |
+/// | R2 | owner-scoped, nothing running | 204 |
+/// | R3 | owner-scoped, a Run running | 200 UI Message Stream from `start` to `finish` |
+/// | R4 | owner-scoped, port refuses (cursor, owner) | the port error as an HTTP status |
+async fn reconnect_threaded(
+    State((rt, mode)): State<RuntimeState>,
+    Path(thread_id): Path<String>,
+    resolved: Option<Extension<ResolvedResourceId>>,
+    Extension(owner): Extension<WorkspaceScope>,
+    Query(query): Query<ReconnectQuery>,
+) -> Response {
+    let thread = resolved
+        .map(|Extension(thread)| thread.0)
+        .unwrap_or(thread_id);
+    if thread.trim().is_empty() {
+        return query_error(RunError::bad_request("thread id is required"));
+    }
+    let RunMode::OwnerScoped(port) = mode.clone() else {
+        return no_store(StatusCode::NO_CONTENT.into_response());
+    };
+    let after = query
+        .after
+        .map(|after| after.trim().to_owned())
+        .filter(|after| !after.is_empty());
+    no_store(
+        reconnect_stream(
+            rt,
+            port,
+            mode,
+            owner.0,
+            thread,
+            after,
+            STREAM_KEEP_ALIVE_INTERVAL,
+        )
+        .await,
+    )
+}
+
+async fn reconnect_stream(
+    rt: Runtime,
+    port: ScopedRuntime,
+    mode: RunMode,
+    owner_scope: String,
+    thread: String,
+    after: Option<String>,
+    keep_alive_interval: std::time::Duration,
+) -> Response {
+    let (live_tx, mut live_rx) = mpsc::unbounded_channel::<AgentEvent>();
+    let observer = Arc::new(EventForwardingSink::new(move |event| {
+        live_tx
+            .send(event)
+            .map_err(|_| awaken_agent_contract::stream::sink::Error::Closed)
+    }));
+    let observed_thread = thread.clone();
+    let mut observe = tokio::spawn(async move {
+        port.observe_in_flight_for_owner(&owner_scope, &observed_thread, after.as_deref(), observer)
+            .await
+    });
+    // The response status must be chosen before any body byte: the port's
+    // first event proves an attachment, its early return proves none.
+    let first = tokio::select! {
+        biased;
+        event = live_rx.recv() => event,
+        result = &mut observe => return match result {
+            Ok(Ok(None)) => StatusCode::NO_CONTENT.into_response(),
+            Ok(Ok(Some(_))) => query_error(RunError::internal(
+                "the in-flight observer settled without announcing its Run",
+            )),
+            Ok(Err(error)) => query_error(error),
+            Err(_) => query_error(RunError::internal("reconnect observer cancelled")),
+        },
+    };
+    let Some(first) = first else {
+        // The sink dropped without an event: the port answered without attaching.
+        return match observe.await {
+            Ok(Ok(None)) => StatusCode::NO_CONTENT.into_response(),
+            Ok(Ok(Some(_))) => query_error(RunError::internal(
+                "the in-flight observer settled without announcing its Run",
+            )),
+            Ok(Err(error)) => query_error(error),
+            Err(_) => query_error(RunError::internal("reconnect observer cancelled")),
+        };
+    };
+    let turn = tokio::spawn(async move {
+        // Aborting this task on a hang-up must also stop the observer itself.
+        let _observer = AbortOnDrop(observe.abort_handle());
+        match observe.await {
+            Ok(Ok(Some(outcome))) => Ok(outcome),
+            Ok(Ok(None)) => Err(RunError::internal(
+                "the in-flight observer lost its Run after attaching",
+            )),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(RunError::internal("reconnect observer cancelled")),
+        }
+    });
+    drain_to_sse(
+        LiveDrain {
+            rt_usage: rt,
+            thread_usage: thread,
+            disconnect_mode: mode,
+            turn,
+            live_rx,
+            first: Some(first),
+            abort_on_disconnect: true,
+        },
+        keep_alive_interval,
+    )
 }
 
 /// The single live-event projection used by both concurrent receive and the

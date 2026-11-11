@@ -176,6 +176,19 @@ impl OwnedRuns for ProbeRun {
     ) -> Result<StepOutcome, RunError> {
         unreachable!()
     }
+
+    async fn observe_in_flight_for_owner(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: std::sync::Arc<awaken_runtime_contract::runs::EventForwardingSink>,
+    ) -> Result<
+        Option<awaken_runtime_contract::runs::StepOutcome>,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        Ok(None)
+    }
 }
 
 fn owner_scoped_app(run: Arc<ProbeRun>) -> Router {

@@ -5,8 +5,9 @@
 use awaken_runtime_contract::runs::request::OrgOperation;
 use axum::http::Method;
 
-/// Starting a Run consumes the Create bucket; reading a Thread consumes the
-/// Read bucket; an interrupt passes through unmetered.
+/// Starting a Run consumes the Create bucket; reading a Thread or reattaching
+/// to its in-flight Run consumes the Read bucket; an interrupt passes through
+/// unmetered.
 #[must_use]
 pub fn org_admission_class(method: &Method, path: &str) -> Option<(OrgOperation, &'static str)> {
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
@@ -18,7 +19,7 @@ pub fn org_admission_class(method: &Method, path: &str) -> Option<(OrgOperation,
         {
             Some((OrgOperation::Create, "runs"))
         }
-        ["v1", "ai-sdk", "threads", _, "messages"]
+        ["v1", "ai-sdk", "threads", _, "messages" | "stream"]
             if method == Method::GET || method == Method::HEAD =>
         {
             Some((OrgOperation::Read, "threads"))
@@ -35,7 +36,7 @@ mod tests {
     fn ai_sdk_routes_classify_into_org_buckets() {
         // | Rule | route | effect |
         // | S1 | POST chat / Thread runs / Agent runs | Create |
-        // | S2 | GET/HEAD Thread messages | Read |
+        // | S2 | GET/HEAD Thread messages / reconnect stream | Read |
         // | S3 | DELETE Thread runs (interrupt), other paths | unmetered |
         for path in [
             "/v1/ai-sdk/chat",
@@ -49,11 +50,16 @@ mod tests {
             );
         }
         for method in [Method::GET, Method::HEAD] {
-            assert_eq!(
-                org_admission_class(&method, "/v1/ai-sdk/threads/t_1/messages"),
-                Some((OrgOperation::Read, "threads")),
-                "S2"
-            );
+            for path in [
+                "/v1/ai-sdk/threads/t_1/messages",
+                "/v1/ai-sdk/threads/t_1/stream",
+            ] {
+                assert_eq!(
+                    org_admission_class(&method, path),
+                    Some((OrgOperation::Read, "threads")),
+                    "S2 {path}"
+                );
+            }
         }
         assert_eq!(
             org_admission_class(&Method::DELETE, "/v1/ai-sdk/threads/t_1/runs"),

@@ -1041,6 +1041,16 @@ mod tests {
 
     #[async_trait]
     impl RunExecutor for World {
+        fn capabilities_for_activation(
+            &self,
+            _activation: &awaken_runtime_contract::RunActivation,
+        ) -> awaken_runtime_contract::execution::Result<
+            awaken_runtime_contract::execution::ExecutorCapabilities,
+        > {
+            // Fixed scripted Goal world; capability observation does not drive its controller.
+            Ok(self.capabilities())
+        }
+
         async fn execute(
             &self,
             activation: RunActivation,
@@ -1301,6 +1311,16 @@ mod tests {
         }
         #[async_trait]
         impl RunExecutor for AdmissionExecutor<'_> {
+            fn capabilities_for_activation(
+                &self,
+                activation: &awaken_runtime_contract::RunActivation,
+            ) -> awaken_runtime_contract::execution::Result<
+                awaken_runtime_contract::execution::ExecutorCapabilities,
+            > {
+                // The admission fixture adds no executor route; preserve its original World capability read.
+                self.world.capabilities_for_activation(activation)
+            }
+
             async fn execute(
                 &self,
                 activation: RunActivation,

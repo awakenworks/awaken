@@ -1,10 +1,12 @@
+use awaken_agent_contract::agent::operator_input::DurableInput;
 use std::collections::BTreeMap;
 
 use super::{
     AcpSpec, Backend, BackendModelSelection, ContextPolicy, InferencePlacementMechanism,
     ModelBinding, ProviderServerTool, ResolvedModelCandidate, ResolvedSpec, ToolDescriptor,
     ToolExposure, ToolExposurePolicy, ToolExposureRule, ToolKind, ToolPresentation,
-    ToolPresentationOverride, ToolSelector, content_hash, normalize_model_tool_schema,
+    ToolPresentationOverride, ToolSelector, content_hash, durable_operator_requirement,
+    normalize_model_tool_schema,
 };
 
 #[test]
@@ -960,4 +962,33 @@ fn model_binding_equality_is_the_stated_identity_tuple() {
         assert!(fence.insert(variant), "{rule} is a distinct fence entry");
     }
     assert_eq!(fence.len(), 4);
+}
+
+#[test]
+fn durable_operator_capability_is_exact_backend_data_not_a_support_claim() {
+    // D2 Native/ACP contract tags are distinct and versioned; D3 A2A and
+    // invalid backends stay unsupported. Merely compiling these labels
+    // cannot mark a registry, current Worker or old frozen Run supported.
+    assert_eq!(
+        durable_operator_requirement("native")
+            .map(|required| (required.boundary, required.capability)),
+        Some((
+            DurableInput::BeforeInferenceV1,
+            "operator-input-before-inference-v1:native-runtime".into()
+        ))
+    );
+    assert_eq!(
+        durable_operator_requirement("acp:claude")
+            .map(|required| (required.boundary, required.capability)),
+        Some((
+            DurableInput::OpaqueStepV1,
+            "operator-input-host-turn-v1:acp:claude".into()
+        ))
+    );
+    assert_ne!(
+        durable_operator_requirement("native"),
+        durable_operator_requirement("acp:claude")
+    );
+    assert!(durable_operator_requirement("a2a:https://remote.example").is_none());
+    assert!(durable_operator_requirement("acp:").is_none());
 }

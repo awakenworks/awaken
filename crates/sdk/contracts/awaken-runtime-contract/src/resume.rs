@@ -25,8 +25,9 @@ use awaken_tool_contract::tool::ToolOutput;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ResumeResult {
     /// Continue the same Run without injecting a user or tool message. This is
-    /// accepted only for a committed `BudgetReached` ticket after the Session
-    /// authority has made model admission available again.
+    /// accepted for a committed manual pause, or for `BudgetReached` after the
+    /// Session authority has made model admission available again. Public
+    /// Session replies cannot supply the budget controller's authority.
     Continue,
     /// A tool result for the call the run was awaiting on.
     ToolResult(ToolOutput),
@@ -219,7 +220,7 @@ pub fn validate_resume(ticket: &ResumeTicket, command: &ResumeCommand) -> Result
                 | AwaitTarget::Pause(PauseReason::Manual | PauseReason::RateLimit),
             ResumeResult::Input(_)
         ) | (
-            AwaitTarget::Pause(PauseReason::BudgetReached),
+            AwaitTarget::Pause(PauseReason::Manual | PauseReason::BudgetReached),
             ResumeResult::Continue
         )
     );
@@ -264,6 +265,14 @@ pub trait OwnedToolContinuation: Send + Sync {
     /// Classify one tool exported by the Host into the existing Runtime wait
     /// vocabulary. Absence means the external ACP adapter owns the call.
     fn tool_await_reason(&self, tool_id: &str) -> Option<ToolAwaitReason>;
+
+    /// Review from the actual immutable Session export descriptor, captured at
+    /// its original Requested boundary. None is unavailable, never a raw-input
+    /// fallback or permission. It cannot reconstruct an older batch's review.
+    fn tool_review(
+        &self,
+        call: &awaken_tool_contract::tool::ToolCall,
+    ) -> Option<awaken_agent_contract::agent::awaiting::ToolApprovalReview>;
 
     /// Wait for a Host-exported tool to reach the MCP execution edge. Runtime
     /// executes ordinary tools; client tools retain their external-result wait.
@@ -443,19 +452,23 @@ mod tests {
     }
 
     #[test]
-    fn message_free_continue_is_owned_only_by_budget_reached_waits() {
-        // Cause/effect graph: C1 the committed reason is BudgetReached or an
-        // externally answerable wait; C2 the delivery is Continue or ordinary
-        // input. Effects: E1 only BudgetReached+Continue resumes without adding
-        // transcript content; E2 every crossed pairing fails closed.
+    fn message_free_continue_answers_only_manual_or_budget_pauses() {
+        // Cause/effect graph: C1 the committed reason is Manual, BudgetReached,
+        // or an externally answerable wait; C2 delivery is Continue or input.
+        // E1 an exact Manual/BudgetReached+Continue passes the shared validator;
+        // E2 other Continue pairings and BudgetReached+Input fail closed.
+        // Session public admission separately restricts Continue to Manual;
+        // the existing budget controller owns admission for BudgetReached.
         //
         // | Rule | Ticket | Result | Effect |
         // |---|---|---|---|
         // | B1 | BudgetReached | Continue | E1 accept |
         // | B2 | BudgetReached | Input | E2 reject |
         // | B3 | ToolPermission | Continue | E2 reject |
-        // Constraints/invariants: message-free Continue has exactly one owner;
-        // every externally answerable wait still requires correlated content.
+        // | B4 | Manual | Continue | E1 accept |
+        // | B5 | RateLimit/remote/tool/delegation | Continue | E2 reject |
+        // The complete binding table below also crosses every immutable
+        // identity, expiry and call mismatch with these result-kind rules.
         let budget_ticket = ticket_for(AwaitTarget::Pause(PauseReason::BudgetReached));
         let continue_command =
             ResumeCommand::from_ticket(&budget_ticket, ResumeResult::Continue, 50);
@@ -482,6 +495,24 @@ mod tests {
             ),
             Err(ResumeError::ResultKindMismatch),
             "B3/E2"
+        );
+        let manual = ticket_for(AwaitTarget::Pause(PauseReason::Manual));
+        assert_eq!(
+            validate_resume(
+                &manual,
+                &ResumeCommand::from_ticket(&manual, ResumeResult::Continue, 50),
+            ),
+            Ok(()),
+            "B4/E1"
+        );
+        let rate_limit = ticket_for(AwaitTarget::Pause(PauseReason::RateLimit));
+        assert_eq!(
+            validate_resume(
+                &rate_limit,
+                &ResumeCommand::from_ticket(&rate_limit, ResumeResult::Continue, 50),
+            ),
+            Err(ResumeError::ResultKindMismatch),
+            "B5/E2"
         );
     }
 
@@ -678,7 +709,7 @@ mod tests {
         deadline: Option<u64>,
         now_ms: u64,
     ) {
-        const RESULT_MASKS: [u8; 9] = [12, 2, 12, 30, 16, 16, 16, 16, 1];
+        const RESULT_MASKS: [u8; 9] = [12, 2, 12, 30, 16, 16, 17, 16, 1];
         assert!(target < 9 && result < 5 && mismatches < 32);
         assert!(call_bytes.iter().all(|byte| *byte < 128));
         let mut call_difference = 0;

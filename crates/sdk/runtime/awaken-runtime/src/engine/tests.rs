@@ -2552,6 +2552,163 @@ async fn attempt_resume_without_committed_history_fails_closed() {
 }
 
 #[tokio::test]
+async fn message_free_manual_resume_commits_before_inference_without_user_input() {
+    // Cause/effect graph: C1 an actual Native run commits ManualPause; C2 the
+    // exact ticket is resumed with Continue and a stable delivery operation.
+    // Rule M1=C1+C2 -> same Run ends naturally, with one ResumeApplied and no
+    // new user/tool message in either committed truth or the next inference.
+    // Observe the original streaming model fixture at actual inference entry.
+    // Model admission may legitimately still see Awaiting before the operation
+    // journal consumes the ticket; it is not the provider-dispatch boundary.
+    // The validator's full binding table owns crossed identity/kind/expiry
+    // failures; this row composes acceptance through the real Native engine.
+    let llm = Arc::new(SucceedingLlm {
+        requests: Default::default(),
+        text: "done",
+        response_delay: std::time::Duration::ZERO,
+    });
+    let store = Arc::new(awaken_store_inmem::MemoryCommitCoordinator::new(
+        awaken_time::system_clock(),
+    ));
+    struct CommittedResumeLlm {
+        inner: Arc<SucceedingLlm>,
+        store: Arc<awaken_store_inmem::MemoryCommitCoordinator>,
+        run: RunId,
+        resumed: std::sync::atomic::AtomicBool,
+        observations: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait]
+    impl LlmExecutor for CommittedResumeLlm {
+        async fn infer(&self, request: ChatRequest) -> LlmResult<ChatResponse> {
+            self.inner.infer(request).await
+        }
+        async fn infer_streaming(
+            &self,
+            request: ChatRequest,
+            sink: &dyn DeltaSink,
+        ) -> LlmResult<ChatResponse> {
+            if self.resumed.load(std::sync::atomic::Ordering::SeqCst) {
+                assert_eq!(self.store.run_state(&self.run), Some(RunState::Running));
+                assert!(self.store.resume_ticket(&self.run).is_none());
+                assert_eq!(
+                    self.store
+                        .committed()
+                        .events
+                        .iter()
+                        .filter(|event| {
+                            event.kind == awaken_agent_contract::audit::kind::Kind::ResumeApplied
+                                && event
+                                    .payload
+                                    .get("operation_id")
+                                    .and_then(serde_json::Value::as_str)
+                                    == Some("manual-continue-operation")
+                        })
+                        .count(),
+                    1,
+                    "M1 applied receipt is durable before actual inference"
+                );
+                self.observations
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.infer_streaming(request, sink).await
+        }
+    }
+    let run = RunId("manual-continue-run".into());
+    let probe = Arc::new(CommittedResumeLlm {
+        inner: llm.clone(),
+        store: store.clone(),
+        run: run.clone(),
+        resumed: Default::default(),
+        observations: Default::default(),
+    });
+    let runtime = Runtime::new().with_llm(probe.clone());
+    let snapshot = awaken_runtime_contract::ExecutableAgentSnapshot::builder("manual-continue")
+        .model(ModelBinding::parse("test", "model", "native").unwrap())
+        .build();
+    let activation = RunActivation::new(
+        run,
+        ThreadId("manual-continue-thread".into()),
+        snapshot,
+        vec![user_message()],
+    );
+    let pause = awaken_runtime_contract::pause::PauseSignal::new();
+    pause.request();
+    assert_eq!(
+        runtime
+            .execute(
+                activation.clone(),
+                RuntimeRunContext::new()
+                    .with_store(store.clone())
+                    .with_pause(pause),
+            )
+            .await
+            .unwrap(),
+        RunState::Awaiting,
+    );
+    let ticket = store.resume_ticket(&activation.run_id).unwrap();
+    let before = store.committed().messages;
+    let command = ResumeCommand::from_ticket(&ticket, ResumeResult::Continue, 0)
+        .with_operation_id("manual-continue-operation");
+    probe
+        .resumed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut continuation = activation.clone();
+    continuation.input.clear();
+    assert_eq!(
+        awaken_runtime_contract::execution::RunAttemptExecutor::resume(
+            &runtime,
+            continuation,
+            command,
+            RuntimeRunContext::new().with_store(store.clone()),
+        )
+        .await
+        .unwrap(),
+        RunState::Ended(EndCause::NaturalEnd),
+    );
+    assert_eq!(
+        probe.observations.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    let committed = store.committed();
+    let input_messages = |messages: Vec<Message>| {
+        messages
+            .into_iter()
+            .filter(|message| matches!(message.role, Role::User | Role::Tool))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(input_messages(committed.messages), input_messages(before));
+    let requests = llm.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let request_inputs = |messages: &[awaken_runtime_contract::llm::ChatMessage]| {
+        messages
+            .iter()
+            .filter(|message| matches!(message.role, Role::User | Role::Tool))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        request_inputs(&requests[1].messages),
+        request_inputs(&requests[0].messages)
+    );
+    assert_eq!(
+        committed
+            .events
+            .iter()
+            .filter(|event| {
+                event.kind == awaken_agent_contract::audit::kind::Kind::ResumeApplied
+                    && event
+                        .payload
+                        .get("operation_id")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("manual-continue-operation")
+            })
+            .count(),
+        1
+    );
+    assert!(store.resume_ticket(&activation.run_id).is_none());
+}
+
+#[tokio::test]
 async fn sdk_supplied_activation_preserves_live_context_and_command_precedence() {
     // Cause/effect decision table RI14: common/public entry x Ticket=A/None x
     // supplied=A/B/None x

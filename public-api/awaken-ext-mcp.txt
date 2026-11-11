@@ -8,10 +8,14 @@ pub use awaken_ext_mcp::McpProgressUpdate
 pub use awaken_ext_mcp::McpTask
 pub use awaken_ext_mcp::McpToolDefinition
 pub use awaken_ext_mcp::McpTransportError
+pub use awaken_ext_mcp::REDACTED
 pub use awaken_ext_mcp::TaskStatus
 pub use awaken_ext_mcp::jsonrpc
+pub use awaken_ext_mcp::mark_sensitive
 pub use awaken_ext_mcp::normalize_progress
 pub use awaken_ext_mcp::progress
+pub use awaken_ext_mcp::redact_arguments
+pub use awaken_ext_mcp::sensitive_paths
 pub use awaken_ext_mcp::sse
 pub mod awaken_ext_mcp::client
 pub struct awaken_ext_mcp::client::McpConnection
@@ -193,10 +197,10 @@ pub fn awaken_ext_mcp::sampling::SamplingHandler::create_message<'life0, 'async_
 pub fn awaken_ext_mcp::sampling::build_sampling_result(&awaken_ext_mcp::sampling::SamplingResponse) -> serde_json::value::Value
 pub fn awaken_ext_mcp::sampling::parse_sampling_request(&serde_json::value::Value) -> awaken_ext_mcp::sampling::SamplingRequest
 pub mod awaken_ext_mcp::sensitive
-pub const awaken_ext_mcp::sensitive::REDACTED: &str
-pub fn awaken_ext_mcp::sensitive::mark_sensitive<S: core::convert::AsRef<str>>(&mut serde_json::value::Value, &[S])
-pub fn awaken_ext_mcp::sensitive::redact_arguments(&serde_json::value::Value, &serde_json::value::Value) -> serde_json::value::Value
-pub fn awaken_ext_mcp::sensitive::sensitive_paths(&serde_json::value::Value) -> alloc::vec::Vec<alloc::string::String>
+pub use awaken_ext_mcp::sensitive::REDACTED
+pub use awaken_ext_mcp::sensitive::mark_sensitive
+pub use awaken_ext_mcp::sensitive::redact_arguments
+pub use awaken_ext_mcp::sensitive::sensitive_paths
 pub mod awaken_ext_mcp::stdio
 pub struct awaken_ext_mcp::stdio::StdioTransport
 impl awaken_ext_mcp::stdio::StdioTransport
@@ -526,7 +530,6 @@ pub fn awaken_ext_mcp::stdio::StdioTransport::supports_task_tools_call(&self) ->
 pub const awaken_ext_mcp::DEFAULT_TIMEOUT: core::time::Duration
 pub const awaken_ext_mcp::HTTP_FAILURE_BODY_LIMIT: usize
 pub const awaken_ext_mcp::MCP_TASK_OWNER: &str
-pub const awaken_ext_mcp::REDACTED: &str
 pub trait awaken_ext_mcp::McpToolTransport: core::marker::Send + core::marker::Sync
 pub fn awaken_ext_mcp::McpToolTransport::call_tool<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str, serde_json::value::Value) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_mcp_wire::types::CallToolResult, awaken_mcp_wire::types::McpTransportError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn awaken_ext_mcp::McpToolTransport::call_tool_as_task<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str, serde_json::value::Value, core::option::Option<u64>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_mcp_wire::types::CreateTaskResult, awaken_mcp_wire::types::McpTransportError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
@@ -579,10 +582,7 @@ pub trait awaken_ext_mcp::SamplingHandler: core::marker::Send + core::marker::Sy
 pub fn awaken_ext_mcp::SamplingHandler::create_message<'life0, 'async_trait>(&'life0 self, awaken_ext_mcp::sampling::SamplingRequest) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_ext_mcp::sampling::SamplingResponse, awaken_ext_mcp::sampling::SamplingError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub fn awaken_ext_mcp::auth_retry_safety(&serde_json::value::Value) -> awaken_ext_mcp::credential::AuthRetrySafety
 pub async fn awaken_ext_mcp::connect_tools(&str, alloc::sync::Arc<dyn awaken_ext_mcp::transport::McpToolTransport>) -> core::result::Result<awaken_ext_mcp::client::McpConnection, awaken_ext_mcp::error::McpError>
-pub fn awaken_ext_mcp::mark_sensitive<S: core::convert::AsRef<str>>(&mut serde_json::value::Value, &[S])
 pub fn awaken_ext_mcp::mcp_tool_descriptor(&str, &awaken_mcp_wire::types::McpToolDefinition) -> core::result::Result<awaken_runtime_contract::resolved::ToolDescriptor, awaken_ext_mcp::error::McpError>
-pub fn awaken_ext_mcp::redact_arguments(&serde_json::value::Value, &serde_json::value::Value) -> serde_json::value::Value
-pub fn awaken_ext_mcp::sensitive_paths(&serde_json::value::Value) -> alloc::vec::Vec<alloc::string::String>
 pub fn awaken_ext_mcp::to_tool_id(&str, &str) -> core::result::Result<alloc::string::String, awaken_ext_mcp::error::McpError>
 pub fn awaken_ext_mcp::tool_namespace(&str) -> core::result::Result<alloc::string::String, awaken_ext_mcp::error::McpError>
 pub type awaken_ext_mcp::SensitiveFields = std::collections::hash::map::HashMap<alloc::string::String, alloc::vec::Vec<alloc::string::String>>

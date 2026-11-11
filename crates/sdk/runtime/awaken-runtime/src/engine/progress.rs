@@ -88,6 +88,14 @@ impl RunStepResult {
     }
 }
 
+/// Ephemeral adapter result after effects were staged in the original ledger.
+/// The shared boundary outcome selected it; this is not another Run state.
+pub(super) enum StepBoundary {
+    Continue,
+    Await(PauseReason),
+    Idle,
+}
+
 /// The attempt's durable-progress accumulator. It owns the step-commit watermark
 /// invariant: everything below a watermark is already durable, so a step commit
 /// advances the watermark atomically with the delta it made durable, and the
@@ -205,6 +213,81 @@ impl StepLedger {
         self.resume = None;
         self.running_committed = true;
         Ok(())
+    }
+
+    /// The existing incremental-commit rule shared by each actual step entry
+    /// and a durable-input observation at the final step ceiling.
+    pub(super) fn commit_if_dirty<'a>(
+        &'a mut self,
+        context: &'a RuntimeRunContext,
+        thread_id: &'a ThreadId,
+        run_id: &'a RunId,
+    ) -> PhaseFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            if context.commit.is_some() && self.has_uncommitted() {
+                if validate_batch(&self.staged_state).is_err() {
+                    self.rollback_state();
+                    return Ok(false);
+                }
+                self.commit_delta(context, thread_id, run_id).await?;
+            }
+            Ok(true)
+        })
+    }
+
+    /// Stage the same shared boundary outcome at either actual observation
+    /// point. This adapter owns only this ledger's deltas/watermarks, not another
+    /// priority policy or queue. Keep its future at the original phase-layout seam.
+    pub(super) fn apply_boundary<'a>(
+        &'a mut self,
+        context: &'a RuntimeRunContext,
+        thread_id: &'a ThreadId,
+        run_id: &'a RunId,
+        scope: awaken_runtime_contract::boundary::BoundaryObservationScope,
+    ) -> PhaseFuture<'a, Result<StepBoundary>> {
+        Box::pin(async move {
+            use awaken_agent_contract::agent::operator_input::OperatorInputStatus;
+            use awaken_runtime_contract::boundary::{BoundaryObservationScope, observe_boundary};
+            use awaken_runtime_contract::operator_input::{
+                OperatorInputReadError, operator_input_failure,
+            };
+            let observed =
+                observe_boundary(context, run_id, thread_id, &self.transcript, scope).await?;
+            let gap = observed.operator_status == Some(OperatorInputStatus::BlockedGap);
+            let action = match observed.outcome {
+                BoundaryOutcome::Continue { fold, audit } => {
+                    self.audit.extend(audit);
+                    for message in fold {
+                        self.push_message(message);
+                    }
+                    // New durable input is committed before entering this next
+                    // inference. A gap retires the ready prefix before deferral.
+                    // Old completion-only best-effort input keeps its original
+                    // next-iteration watermark commit timing.
+                    if scope == BoundaryObservationScope::DurableStepBoundary || gap {
+                        self.commit_delta(context, thread_id, run_id).await?;
+                    }
+                    StepBoundary::Continue
+                }
+                BoundaryOutcome::Await {
+                    fold,
+                    audit,
+                    reason,
+                } => {
+                    self.audit.extend(audit);
+                    for message in fold {
+                        self.push_message(message);
+                    }
+                    // Finish owns one atomic ManualAwait+input+audit commit.
+                    return Ok(StepBoundary::Await(reason));
+                }
+                BoundaryOutcome::Idle => StepBoundary::Idle,
+            };
+            if gap {
+                return Err(operator_input_failure(context, OperatorInputReadError::Pending).await);
+            }
+            Ok(action)
+        })
     }
 
     /// The tail beyond the watermarks, ready for the final commit: the step result

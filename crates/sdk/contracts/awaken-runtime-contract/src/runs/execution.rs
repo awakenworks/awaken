@@ -169,6 +169,28 @@ pub trait OwnedRuns: Runs {
         self.resume_for_owner(owner_scope, operation_id, thread, tool_use_id, resume)
             .await
     }
+
+    /// Attach one more best-effort observer to the Run in flight on `thread`
+    /// (a client reconnecting after it lost its original stream). Owner
+    /// authorization is the same as for submission.
+    ///
+    /// | Rule | Thread state at attach | effect |
+    /// |---|---|---|
+    /// | A1 | no Run, or the latest Run is awaiting/ended | `Ok(None)`; `observer` receives nothing |
+    /// | A2 | a Run is running | `observer` first receives `Fact::RunStarted`, then the committed messages after `after_message_id`, the buffered preview of the current step and the live tail; returns the settled step whose `new_messages` are every committed message after `after_message_id` |
+    /// | A3 | `after_message_id` is not committed on `thread` | `Err(bad_request)` |
+    /// | A4 | a Run is admitted but not yet committed to `thread` | as A2 once it first commits; `RunStarted` is sent at once |
+    ///
+    /// Without `after_message_id` the boundary is the committed prefix read at
+    /// attach time. Neither the attach nor the observer's disconnect changes
+    /// the Run.
+    async fn observe_in_flight_for_owner(
+        &self,
+        owner_scope: &str,
+        thread: &str,
+        after_message_id: Option<&str>,
+        observer: Arc<EventForwardingSink>,
+    ) -> Result<Option<StepOutcome>, RunError>;
 }
 
 /// The existing public stream adapters select their one Run port here. A local
@@ -231,6 +253,14 @@ impl EventForwardingSink {
         Self {
             forward: Arc::new(forward),
         }
+    }
+
+    /// Forward one event; `false` once the receiving client is gone. This is
+    /// the published-language face of the channel for producers outside the
+    /// engine SPI, such as an in-flight observer.
+    #[must_use]
+    pub fn emit(&self, event: AgentEvent) -> bool {
+        (self.forward)(event).is_ok()
     }
 }
 
@@ -311,6 +341,16 @@ mod tests {
             _: &str,
             _: RunResume,
         ) -> Result<StepOutcome, RunError> {
+            unreachable!()
+        }
+
+        async fn observe_in_flight_for_owner(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: Arc<EventForwardingSink>,
+        ) -> Result<Option<StepOutcome>, RunError> {
             unreachable!()
         }
     }

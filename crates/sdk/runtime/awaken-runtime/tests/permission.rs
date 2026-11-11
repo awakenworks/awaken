@@ -1212,7 +1212,48 @@ async fn executing_recovery_checks_current_restrictions_before_domain_reentry() 
     // R2 either restriction -> refusal before another domain preparation or
     // invocation, no state/message/event writes, original Executing retained.
     // This uses the real H8 crash prefix, not an invented Executing state.
-    for restriction in 0..3 {
+    // R3/R4: authority is valid at domain preparation. The concurrency
+    // adapter keeps or withdraws it at the end of acquisition. An unchanged
+    // policy permits retry; withdrawal after the attempt commit causes no
+    // second invocation or result and leaves the original uncertainty intact.
+    use awaken_tool_contract::tool::{
+        ToolConcurrency, ToolError, ToolExecutionAdmission, ToolExecutionPermit,
+    };
+    use std::sync::atomic::AtomicBool;
+    struct Permit;
+    impl ToolExecutionPermit for Permit {}
+    struct AtAdmission {
+        denied: Arc<AtomicBool>,
+        withdraw: bool,
+    }
+    #[async_trait::async_trait]
+    impl ToolExecutionAdmission for AtAdmission {
+        async fn acquire(
+            self: Arc<Self>,
+            _: ToolConcurrency,
+        ) -> Result<Box<dyn ToolExecutionPermit>, ToolError> {
+            self.denied.store(self.withdraw, Ordering::SeqCst);
+            Ok(Box::new(Permit))
+        }
+    }
+    struct CurrentRestriction(Arc<AtomicBool>);
+    #[async_trait::async_trait]
+    impl ToolPermissionPolicy for CurrentRestriction {
+        fn process_bound(&self) -> bool {
+            true
+        }
+        async fn evaluate(&self, _: &ToolCall) -> ToolPermissionRuling {
+            let verdict = if self.0.load(Ordering::SeqCst) {
+                ToolPermissionVerdict::Deny {
+                    reason: "withdrawn during admission".into(),
+                }
+            } else {
+                ToolPermissionVerdict::Allow
+            };
+            ToolPermissionRuling::run_narrowing(verdict)
+        }
+    }
+    for restriction in 0..5 {
         let fixture = PermissionHandoffFixture::awaiting_with_recovery(false, 1, true).await;
         let rejecting = Arc::new(RejectHandoffCommit {
             inner: fixture.commit.clone(),
@@ -1243,6 +1284,15 @@ async fn executing_recovery_checks_current_restrictions_before_domain_reentry() 
             2 => context.with_tool_permission_policy(Arc::new(
                 awaken_runtime_contract::permission::DenyAllTools::new("reclaim restriction"),
             )),
+            3 | 4 => {
+                let denied = Arc::new(AtomicBool::new(false));
+                context
+                    .with_tool_permission_policy(Arc::new(CurrentRestriction(denied.clone())))
+                    .with_tool_execution_admission(Arc::new(AtAdmission {
+                        denied,
+                        withdraw: restriction == 4,
+                    }))
+            }
             _ => context,
         };
         let mut activation = fixture.activation.clone();
@@ -1251,11 +1301,21 @@ async fn executing_recovery_checks_current_restrictions_before_domain_reentry() 
             .runtime
             .recover_tool_batch(activation, context)
             .await;
-        if restriction == 0 {
+        if restriction == 0 || restriction == 3 {
             assert_eq!(recovered.unwrap(), RunState::Running, "R1");
             assert_eq!(fixture.calls.lock().unwrap().len(), 2, "R1");
             assert_eq!(fixture.domains.load(Ordering::SeqCst), domains + 1, "R1");
             assert_eq!(fixture.results(), vec![("call-1".into(), false)]);
+        } else if restriction == 4 {
+            assert!(
+                recovered
+                    .expect_err("late withdrawal must refuse entry")
+                    .to_string()
+                    .contains("withdrawn during admission")
+            );
+            assert_eq!(fixture.calls.lock().unwrap().len(), 1);
+            assert_eq!(fixture.domains.load(Ordering::SeqCst), domains + 1);
+            assert!(fixture.results().is_empty());
         } else {
             assert!(recovered.is_err(), "R2");
             assert_eq!(fixture.calls.lock().unwrap().len(), 1, "R2");

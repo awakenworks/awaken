@@ -7,6 +7,8 @@
 #[path = "consumed_resume.rs"]
 mod consumed_resume;
 pub use consumed_resume::ResumeCommit;
+#[path = "operator_input.rs"]
+mod operator_input;
 
 use std::fmt;
 
@@ -311,6 +313,7 @@ impl ThreadCommit {
                 ticket.thread_id.0, self.thread_id.0
             )));
         }
+        operator_input::validate_operator_input_applications(self)?;
         crate::agent::state::validate_batch(&self.state)
             .map_err(|error| ValidationError(format!("invalid committed state batch: {error}")))?;
         Ok(())

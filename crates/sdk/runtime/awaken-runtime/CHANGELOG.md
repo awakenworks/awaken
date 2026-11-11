@@ -14,4 +14,7 @@ Notable changes to `awaken-runtime`. Versions follow the [SDK versioning policy]
 
 ### Added
 
+- Requested tool batches retain the actual executable descriptor's scrubbed
+  public review, including dynamic tool faces, without changing execution input.
+
 - `validate_configuration`.

@@ -95,6 +95,16 @@ impl ConcurrencyTrackingExternalAttempt {
 
 #[async_trait::async_trait]
 impl RunExecutor for ConcurrencyTrackingExternalAttempt {
+    fn capabilities_for_activation(
+        &self,
+        _activation: &awaken_runtime_contract::RunActivation,
+    ) -> awaken_runtime_contract::execution::Result<
+        awaken_runtime_contract::execution::ExecutorCapabilities,
+    > {
+        // Fixed concurrency fixture; capability observation does not acquire capacity.
+        Ok(self.capabilities())
+    }
+
     async fn execute(
         &self,
         activation: RunActivation,
@@ -118,6 +128,16 @@ impl RunAttemptExecutor for ConcurrencyTrackingExternalAttempt {
 
 #[async_trait::async_trait]
 impl RunExecutor for BlockingExternalAttempt {
+    fn capabilities_for_activation(
+        &self,
+        _activation: &awaken_runtime_contract::RunActivation,
+    ) -> awaken_runtime_contract::execution::Result<
+        awaken_runtime_contract::execution::ExecutorCapabilities,
+    > {
+        // Fixed cancellation fixture; capability observation does not wait or signal.
+        Ok(self.capabilities())
+    }
+
     async fn execute(
         &self,
         _activation: RunActivation,

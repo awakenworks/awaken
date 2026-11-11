@@ -20,16 +20,63 @@ use awaken_agent_contract::agent::message::{Id as MessageId, Message};
 use awaken_agent_contract::agent::run::Id as RunId;
 
 use crate::runtime_context::RuntimeRunContext;
+use awaken_agent_contract::ThreadId;
+use awaken_agent_contract::agent::operator_input::{
+    OperatorInput, OperatorInputError, OperatorInputPrefix, ordered_operator_inputs,
+};
+use awaken_agent_contract::audit::{draft::Draft, run_event::RunEvent};
+
+/// Prepared effects from the original proven accepted prefix. This value is
+/// staging data, not a new receipt or execution capability. The caller commits
+/// messages and audit together through its existing coordinator.
+#[derive(Debug)]
+pub struct OperatorInputFold {
+    fold: Vec<Message>,
+    audit: Vec<Draft>,
+    pause_requested: bool,
+}
+
+/// One lowering of every eligible input at this boundary. Pause is observed
+/// without terminating the fold, so legal guidance before AND after it remains
+/// in original Root order. Missing/Outbox-only predecessors were fenced by the
+/// shared prefix owner; this function never infers a dense ordinal sequence.
+pub fn prepare_operator_fold(
+    run_id: &RunId,
+    thread_id: &ThreadId,
+    prefix: &OperatorInputPrefix,
+) -> Result<OperatorInputFold, OperatorInputError> {
+    let inputs = ordered_operator_inputs(run_id, thread_id, prefix.unapplied())?;
+    let fold = inputs
+        .iter()
+        .filter_map(|input| input.guidance_message())
+        .collect();
+    let pause_requested = inputs
+        .iter()
+        .any(|input| matches!(input.input, OperatorInput::Pause {}));
+    let audit = inputs
+        .into_iter()
+        .map(|input| RunEvent::OperatorInputApplied { input }.into())
+        .collect();
+    Ok(OperatorInputFold {
+        fold,
+        audit,
+        pause_requested,
+    })
+}
 
 /// What to do at a safe loop boundary. The caller executes it with its own commit
 /// mechanism (in-process for the native engine, a fresh CLI launch for ACP).
 #[derive(Debug)]
 pub enum BoundaryOutcome {
     /// Fold these (already re-identified) messages into the next Step and continue.
-    Continue { fold: Vec<Message> },
+    Continue {
+        fold: Vec<Message>,
+        audit: Vec<Draft>,
+    },
     /// Commit these messages, then await durably for this reason (no next Step).
     Await {
         fold: Vec<Message>,
+        audit: Vec<Draft>,
         reason: PauseReason,
     },
     /// No queued input, no pause — the caller consults its run-end guard.
@@ -92,6 +139,59 @@ fn drain_and_reidentify(
         .collect()
 }
 
+/// The actual observation point controls which existing inputs are visible.
+/// Durable input may enter before the next inference; best-effort live input
+/// and PauseSignal keep their original no-tool completion timing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundaryObservationScope {
+    ModelCompletion,
+    DurableStepBoundary,
+}
+
+/// One observed policy outcome. `None` means legacy/non-opted-in wiring;
+/// positive NoPending and BlockedGap remain distinct original source results.
+#[derive(Debug)]
+pub struct BoundaryObservation {
+    pub outcome: BoundaryOutcome,
+    pub operator_status: Option<awaken_agent_contract::agent::operator_input::OperatorInputStatus>,
+}
+
+/// Read and prepare the original prefix once, then use the SAME pure selector
+/// at either real boundary. Read/shape errors never become an empty fold.
+pub async fn observe_boundary(
+    context: &RuntimeRunContext,
+    run_id: &RunId,
+    thread_id: &ThreadId,
+    transcript: &[Message],
+    scope: BoundaryObservationScope,
+) -> crate::execution::Result<BoundaryObservation> {
+    use crate::operator_input::{
+        OperatorInputReadError, operator_input_failure, read_operator_prefix,
+    };
+    if context.operator_input.is_some() && context.commit.is_none() {
+        return Err(operator_input_failure(context, OperatorInputReadError::Unsupported).await);
+    }
+    let prefix = read_operator_prefix(context, run_id, thread_id).await?;
+    let status = prefix.as_ref().map(OperatorInputPrefix::status);
+    let operator = match &prefix {
+        Some(prefix) => match prepare_operator_fold(run_id, thread_id, prefix) {
+            Ok(prepared) => Some(prepared),
+            Err(error) => {
+                return Err(operator_input_failure(
+                    context,
+                    OperatorInputReadError::InvalidPrefix(error),
+                )
+                .await);
+            }
+        },
+        None => None,
+    };
+    Ok(BoundaryObservation {
+        outcome: evaluate_boundary(context, run_id, transcript, operator, scope),
+        operator_status: status,
+    })
+}
+
 /// Decide the boundary action. Priority: **pause preempts queued input preempts
 /// idle.** The inbox is always drained first; on a pause the complete drained
 /// batch rides out with `Await { fold, .. }`, so a successful caller commit
@@ -102,14 +202,32 @@ pub fn evaluate_boundary(
     ctx: &RuntimeRunContext,
     run_id: &RunId,
     transcript: &[Message],
+    operator: Option<OperatorInputFold>,
+    scope: BoundaryObservationScope,
 ) -> BoundaryOutcome {
-    let fold = drain_and_reidentify(ctx, run_id, transcript);
-    match BoundaryPriority::select(ctx.is_pause_requested(), !fold.is_empty()) {
+    let OperatorInputFold {
+        mut fold,
+        audit,
+        pause_requested,
+    } = operator.unwrap_or(OperatorInputFold {
+        fold: Vec::new(),
+        audit: Vec::new(),
+        pause_requested: false,
+    });
+    let completion = scope == BoundaryObservationScope::ModelCompletion;
+    if completion {
+        fold.extend(drain_and_reidentify(ctx, run_id, transcript));
+    }
+    match BoundaryPriority::select(
+        (completion && ctx.is_pause_requested()) || pause_requested,
+        !fold.is_empty(),
+    ) {
         BoundaryPriority::Pause => BoundaryOutcome::Await {
             fold,
+            audit,
             reason: PauseReason::Manual,
         },
-        BoundaryPriority::Input => BoundaryOutcome::Continue { fold },
+        BoundaryPriority::Input => BoundaryOutcome::Continue { fold, audit },
         BoundaryPriority::Idle => BoundaryOutcome::Idle,
     }
 }
@@ -155,7 +273,13 @@ mod tests {
     fn no_inbox_no_pause_is_idle() {
         let ctx = RuntimeRunContext::new();
         assert!(matches!(
-            evaluate_boundary(&ctx, &run(), &[]),
+            evaluate_boundary(
+                &ctx,
+                &run(),
+                &[],
+                None,
+                BoundaryObservationScope::ModelCompletion
+            ),
             BoundaryOutcome::Idle
         ));
     }
@@ -165,8 +289,14 @@ mod tests {
         let inbox = LiveInbox::new();
         let _ = inbox.offer_as(MessageOrigin::External, msg("steer"));
         let ctx = RuntimeRunContext::new().with_live_inbox(inbox);
-        match evaluate_boundary(&ctx, &run(), &[]) {
-            BoundaryOutcome::Continue { fold } => {
+        match evaluate_boundary(
+            &ctx,
+            &run(),
+            &[],
+            None,
+            BoundaryObservationScope::ModelCompletion,
+        ) {
+            BoundaryOutcome::Continue { fold, .. } => {
                 assert_eq!(fold.len(), 1);
                 // Caller-supplied id replaced by the run-scoped prefix.
                 assert_eq!(fold[0].id.0, "r1-inbox-0");
@@ -186,8 +316,14 @@ mod tests {
             Message::text(MessageId("r1-inbox-0".into()), Role::User, "a"),
             Message::text(MessageId("r1-inbox-1".into()), Role::User, "b"),
         ];
-        match evaluate_boundary(&ctx, &run(), &transcript) {
-            BoundaryOutcome::Continue { fold } => assert_eq!(fold[0].id.0, "r1-inbox-2"),
+        match evaluate_boundary(
+            &ctx,
+            &run(),
+            &transcript,
+            None,
+            BoundaryObservationScope::ModelCompletion,
+        ) {
+            BoundaryOutcome::Continue { fold, .. } => assert_eq!(fold[0].id.0, "r1-inbox-2"),
             other => panic!("expected Continue, got {other:?}"),
         }
     }
@@ -205,8 +341,14 @@ mod tests {
         let ctx = RuntimeRunContext::new()
             .with_live_inbox(inbox.clone())
             .with_pause(pause);
-        match evaluate_boundary(&ctx, &run(), &[]) {
-            BoundaryOutcome::Await { fold, reason } => {
+        match evaluate_boundary(
+            &ctx,
+            &run(),
+            &[],
+            None,
+            BoundaryObservationScope::ModelCompletion,
+        ) {
+            BoundaryOutcome::Await { fold, reason, .. } => {
                 assert_eq!(reason, PauseReason::Manual);
                 // The complete in-flight steer rides out in the returned fold.
                 assert_eq!(fold.len(), 1);
@@ -222,13 +364,208 @@ mod tests {
         let pause = PauseSignal::new();
         pause.request();
         let ctx = RuntimeRunContext::new().with_pause(pause);
-        match evaluate_boundary(&ctx, &run(), &[]) {
-            BoundaryOutcome::Await { fold, reason } => {
+        match evaluate_boundary(
+            &ctx,
+            &run(),
+            &[],
+            None,
+            BoundaryObservationScope::ModelCompletion,
+        ) {
+            BoundaryOutcome::Await { fold, reason, .. } => {
                 assert!(fold.is_empty());
                 assert_eq!(reason, PauseReason::Manual);
             }
             other => panic!("expected Await, got {other:?}"),
         }
+    }
+    #[test]
+    fn durable_pre_inference_scope_does_not_advance_best_effort_observation() {
+        // S1 pending legacy input+PauseSignal at the new durable observation
+        // point -> Idle and queue unchanged; S2 original completion -> Manual
+        // Await with the exact existing drain. The shared priority kernel is
+        // unchanged; selecting a new safe point must not change old timing.
+        let inbox = LiveInbox::new();
+        let _ = inbox.offer(msg("original live input"));
+        let pause = PauseSignal::new();
+        pause.request();
+        let ctx = RuntimeRunContext::new()
+            .with_live_inbox(inbox.clone())
+            .with_pause(pause);
+        assert!(matches!(
+            evaluate_boundary(
+                &ctx,
+                &run(),
+                &[],
+                None,
+                BoundaryObservationScope::DurableStepBoundary
+            ),
+            BoundaryOutcome::Idle
+        ));
+        assert_eq!(inbox.list().len(), 1, "S1 does not drain");
+        let BoundaryOutcome::Await { fold, reason, .. } = evaluate_boundary(
+            &ctx,
+            &run(),
+            &[],
+            None,
+            BoundaryObservationScope::ModelCompletion,
+        ) else {
+            panic!("S2 original pause");
+        };
+        assert_eq!(reason, PauseReason::Manual);
+        assert_eq!(fold[0].text_content(), "original live input");
+        assert!(inbox.list().is_empty());
+    }
+
+    #[test]
+    fn original_root_prefix_folds_all_guidance_around_pause_in_one_atomic_boundary() {
+        // F1 non-dense accepted A/ordinary-gap/Pause/B + exact Inbox all ->
+        // original A,B User messages and three audits in ONE ManualAwait commit.
+        // F2 already Applied A on a later boundary -> only Pause/B; no duplicate
+        // A. Original best-effort input still drains once with replacement ids.
+        use awaken_agent_contract::agent::awaiting::{AwaitTarget, ResumeTicket};
+        use awaken_agent_contract::agent::operator_input::{
+            OperatorInputEnvelope, OperatorInputPosition, operator_input_prefix,
+        };
+        use awaken_agent_contract::thread::commit::staged::{RunDisposition, ThreadCommit};
+        let run = run();
+        let thread = ThreadId("session".into());
+        let inputs = vec![
+            OperatorInputEnvelope {
+                operation_id: "a".into(),
+                run_id: run.clone(),
+                thread_id: thread.clone(),
+                position: OperatorInputPosition {
+                    admitted_revision: 2,
+                    event_ordinal: 0,
+                },
+                input: OperatorInput::Guidance {
+                    text: "first".into(),
+                },
+            },
+            OperatorInputEnvelope {
+                operation_id: "pause".into(),
+                run_id: run.clone(),
+                thread_id: thread.clone(),
+                position: OperatorInputPosition {
+                    admitted_revision: 2,
+                    event_ordinal: 3,
+                },
+                input: OperatorInput::Pause {},
+            },
+            OperatorInputEnvelope {
+                operation_id: "b".into(),
+                run_id: run.clone(),
+                thread_id: thread.clone(),
+                position: OperatorInputPosition {
+                    admitted_revision: 9,
+                    event_ordinal: 0,
+                },
+                input: OperatorInput::Guidance {
+                    text: "last".into(),
+                },
+            },
+        ];
+        // Applied is produced by the original same-prefix read decoder, not
+        // interchangeable with an Inbox envelope or a caller Boolean.
+        let applied_a = {
+            let input = inputs[0].clone();
+            let snapshot = awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot {
+                thread_id: thread.clone(),
+                claimed_run_id: run.clone(),
+                runs: vec![awaken_agent_contract::agent::run::Record {
+                    id: run.clone(),
+                    thread_id: thread.clone(),
+                    state: awaken_agent_contract::agent::run::RunState::Running,
+                }],
+                latest_run_id: Some(run.clone()),
+                messages: vec![input.guidance_message().unwrap()],
+                message_commit_cursors: vec![10],
+                commit_timestamps: Default::default(),
+                state: vec![],
+                state_commit_cursors: vec![],
+                events: vec![awaken_agent_contract::audit::record::Record {
+                    sequence:
+                        awaken_agent_contract::thread::read::lifecycle::encode_run_lifecycle_cursor(
+                            10, 0,
+                        )
+                        .unwrap()
+                        .0,
+                    run_id: run.clone(),
+                    kind: awaken_agent_contract::audit::kind::Kind::OperatorInputApplied,
+                    payload: serde_json::to_value(input).unwrap(),
+                }],
+                resume_tickets: vec![],
+                thread_version: 20,
+                store_cursor: 20,
+                next_commit_ordinal: 1,
+            };
+            snapshot.applied_operator_inputs(&run).unwrap()
+        };
+        for applied in [vec![], applied_a] {
+            let prefix =
+                operator_input_prefix(&run, &thread, &inputs, &[], &inputs, &applied).unwrap();
+            let prepared = prepare_operator_fold(&run, &thread, &prefix).unwrap();
+            let inbox = LiveInbox::new();
+            let _ = inbox.offer(msg("best effort"));
+            let ctx = RuntimeRunContext::new().with_live_inbox(inbox.clone());
+            let BoundaryOutcome::Await {
+                fold,
+                audit,
+                reason,
+            } = evaluate_boundary(
+                &ctx,
+                &run,
+                &[],
+                Some(prepared),
+                BoundaryObservationScope::ModelCompletion,
+            )
+            else {
+                panic!("F1 Pause wins")
+            };
+            assert_eq!(reason, PauseReason::Manual);
+            assert!(inbox.list().is_empty());
+            assert_eq!(
+                fold.iter().map(|m| m.text_content()).collect::<Vec<_>>(),
+                if applied.is_empty() {
+                    vec!["first", "last", "best effort"]
+                } else {
+                    vec!["last", "best effort"]
+                }
+            );
+            assert_eq!(audit.len(), inputs.len() - applied.len());
+            let ticket = ResumeTicket::new(
+                "manual",
+                run.clone(),
+                thread.clone(),
+                "snapshot",
+                "catalog",
+                AwaitTarget::Pause(PauseReason::Manual),
+            );
+            let commit = ThreadCommit::assemble(
+                thread.clone(),
+                RunDisposition::awaiting(ticket),
+                true,
+                fold,
+                vec![],
+                audit,
+            );
+            commit.validate().unwrap();
+        }
+        // F3 earlier Outbox-only/missing A + later Inbox Pause/B -> no fold,
+        // no audit, no fake pause. Gap is actual Root membership, not +1 math.
+        let prefix =
+            operator_input_prefix(&run, &thread, &inputs, &inputs[..1], &inputs[1..], &[]).unwrap();
+        let prepared = prepare_operator_fold(&run, &thread, &prefix).unwrap();
+        assert!(matches!(
+            evaluate_boundary(
+                &RuntimeRunContext::new(),
+                &run,
+                &[],
+                Some(prepared),
+                BoundaryObservationScope::ModelCompletion
+            ),
+            BoundaryOutcome::Idle
+        ));
     }
 }
 

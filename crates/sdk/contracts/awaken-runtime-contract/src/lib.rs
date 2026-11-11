@@ -26,6 +26,7 @@ pub mod metrics;
 pub mod model_inspection;
 pub mod model_operation;
 mod model_routing;
+pub mod operator_input;
 pub mod pause;
 pub mod permission;
 pub mod plugin;
@@ -40,7 +41,7 @@ mod snapshot_builder;
 pub mod terminal;
 
 pub use activation::RunActivation;
-pub use boundary::{BoundaryOutcome, evaluate_boundary};
+pub use boundary::{BoundaryObservationScope, BoundaryOutcome, evaluate_boundary};
 pub use capture::{CaptureDecision, ContentCapture, ContentKind, ContentRedactor, NoopRedactor};
 pub use control::LiveRunControl;
 

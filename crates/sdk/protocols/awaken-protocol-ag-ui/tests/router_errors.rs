@@ -319,6 +319,19 @@ impl OwnedRuns for ExactResumeRuntime {
         self.scoped.store(true, Ordering::SeqCst);
         self.resume(operation_id, thread, tool_use_id, resume).await
     }
+
+    async fn observe_in_flight_for_owner(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: std::sync::Arc<awaken_runtime_contract::runs::EventForwardingSink>,
+    ) -> Result<
+        Option<awaken_runtime_contract::runs::StepOutcome>,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        Ok(None)
+    }
 }
 
 #[tokio::test]
@@ -473,6 +486,19 @@ impl OwnedRuns for AdmissionRecordingRuntime {
         _resume: RunResume,
     ) -> Result<StepOutcome, RunError> {
         unreachable!("admission recorder never resumes")
+    }
+
+    async fn observe_in_flight_for_owner(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: std::sync::Arc<awaken_runtime_contract::runs::EventForwardingSink>,
+    ) -> Result<
+        Option<awaken_runtime_contract::runs::StepOutcome>,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        Ok(None)
     }
 }
 

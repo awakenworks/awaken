@@ -126,8 +126,20 @@ pub fn process_request(
             let operation_id = normalized_id(current.id.as_deref())
                 .map(str::to_string)
                 .unwrap_or_else(|| fresh_process_id("ai-sdk-operation"));
-            let message = convert_input_message(current, &operation_id)
+            let mut message = convert_input_message(current, &operation_id)
                 .expect("current input was classified from the same role/content converter");
+            let operation_id = match regeneration_operation(
+                payload.trigger.as_deref(),
+                payload.message_id.as_deref(),
+                &operation_id,
+                &known_roles,
+            ) {
+                Some(regeneration) => {
+                    message.id = MessageId(regeneration.clone());
+                    regeneration
+                }
+                None => operation_id,
+            };
             (operation_id, vec![message], Decisions::default())
         }
         None => {
@@ -151,6 +163,34 @@ pub fn process_request(
         messages,
         decisions,
         agent_id: payload.agent_id,
+    })
+}
+
+/// The AI SDK `regenerate-message` trigger re-asks the current input. When
+/// that input is already committed, an exact replay of it would only reattach
+/// to (or return) the original answer, so committed history being append-only,
+/// the same content becomes a new input with its own operation identity.
+/// The identity is derived from the replaced assistant message, so a retry of
+/// this regeneration is an exact replay instead of a second Run.
+///
+/// | Rule | trigger | current input committed | effect |
+/// |---|---|---|---|
+/// | G1 | absent / `submit-message` | any | `None`: ordinary submit or exact replay |
+/// | G2 | `regenerate-message` | no | `None`: the input is new anyway |
+/// | G3 | `regenerate-message` | yes, `messageId` given | `<input>-regenerate-<messageId>` |
+/// | G4 | `regenerate-message` | yes, no `messageId` | a fresh operation id |
+fn regeneration_operation(
+    trigger: Option<&str>,
+    replaced_message_id: Option<&str>,
+    input_id: &str,
+    known_roles: &HashMap<&str, Role>,
+) -> Option<String> {
+    if trigger != Some("regenerate-message") || !known_roles.contains_key(input_id) {
+        return None;
+    }
+    Some(match normalized_id(replaced_message_id) {
+        Some(replaced) => format!("{input_id}-regenerate-{replaced}"),
+        None => fresh_process_id("ai-sdk-regenerate"),
     })
 }
 
@@ -393,6 +433,8 @@ mod tests {
             ],
             thread_id: Some("t".into()),
             agent_id: None,
+            trigger: None,
+            message_id: None,
         };
         let p = process(req, &[]);
         assert_eq!(p.thread_id, "t");
@@ -413,6 +455,8 @@ mod tests {
             )],
             thread_id: Some("t".into()),
             agent_id: None,
+            trigger: None,
+            message_id: None,
         };
         let p = process(req, &[]);
         assert_eq!(p.messages.len(), 1);
@@ -456,6 +500,8 @@ mod tests {
             )],
             thread_id: Some("t".into()),
             agent_id: None,
+            trigger: None,
+            message_id: None,
         };
 
         let p = process(req, &[]);
@@ -485,6 +531,8 @@ mod tests {
             ],
             thread_id: Some("t".into()),
             agent_id: None,
+            trigger: None,
+            message_id: None,
         };
         let history = [
             committed("u1", Role::User, "old"),
@@ -518,6 +566,8 @@ mod tests {
                 messages: vec![ui("user", "u1", vec![json!({"type":"text","text":text})])],
                 thread_id: Some("t".into()),
                 agent_id: None,
+                trigger: None,
+                message_id: None,
             };
             let processed = process(req, &history);
             assert_eq!(processed.operation_id, "u1", "{rule}");
@@ -525,6 +575,88 @@ mod tests {
             assert_eq!(processed.messages[0].id.0, "u1", "{rule}");
             assert_eq!(blocks_text(&processed.messages[0].content), text, "{rule}");
         }
+    }
+
+    #[test]
+    fn regenerate_trigger_decision_table_separates_regeneration_from_replay() {
+        // Rules G1-G4 of `regeneration_operation`: only a regeneration of an
+        // already committed input becomes a new operation (and a new input
+        // message id); everything else keeps the exact-replay identity.
+        let history = [
+            committed("u1", Role::User, "question"),
+            committed("a1", Role::Assistant, "first answer"),
+        ];
+        let request =
+            |id: &str, trigger: Option<&str>, message_id: Option<&str>| AiSdkChatRequest {
+                messages: vec![ui(
+                    "user",
+                    id,
+                    vec![json!({"type":"text","text":"question"})],
+                )],
+                thread_id: Some("t".into()),
+                agent_id: None,
+                trigger: trigger.map(str::to_owned),
+                message_id: message_id.map(str::to_owned),
+            };
+        for (rule, trigger) in [("G1 absent", None), ("G1 submit", Some("submit-message"))] {
+            let processed = process(request("u1", trigger, None), &history);
+            assert_eq!(processed.operation_id, "u1", "{rule}");
+            assert_eq!(processed.messages[0].id.0, "u1", "{rule}");
+        }
+
+        let fresh = process(
+            request("u9", Some("regenerate-message"), Some("a1")),
+            &history,
+        );
+        assert_eq!(
+            fresh.operation_id, "u9",
+            "G2 an uncommitted input is new anyway"
+        );
+        assert_eq!(fresh.messages[0].id.0, "u9", "G2");
+
+        let regenerated = process(
+            request("u1", Some("regenerate-message"), Some("a1")),
+            &history,
+        );
+        assert_eq!(regenerated.operation_id, "u1-regenerate-a1", "G3");
+        assert_eq!(regenerated.messages.len(), 1, "G3");
+        assert_eq!(regenerated.messages[0].id.0, "u1-regenerate-a1", "G3");
+        assert_eq!(regenerated.messages[0].role, Role::User, "G3");
+        assert_eq!(
+            blocks_text(&regenerated.messages[0].content),
+            "question",
+            "G3 the regenerated input keeps the asked content"
+        );
+        let retried = process(
+            request("u1", Some("regenerate-message"), Some("a1")),
+            &history,
+        );
+        assert_eq!(
+            retried.operation_id, regenerated.operation_id,
+            "G3 a retried regeneration is an exact replay"
+        );
+
+        let first = process(request("u1", Some("regenerate-message"), None), &history);
+        let second = process(request("u1", Some("regenerate-message"), None), &history);
+        assert_ne!(first.operation_id, "u1", "G4");
+        assert_ne!(
+            first.operation_id, second.operation_id,
+            "G4 fresh each time"
+        );
+        assert_eq!(first.messages[0].id.0, first.operation_id, "G4");
+    }
+
+    #[test]
+    fn the_default_transport_body_fields_decode() {
+        let request: AiSdkChatRequest = serde_json::from_value(json!({
+            "id": "chat",
+            "messages": [],
+            "trigger": "regenerate-message",
+            "messageId": "a1"
+        }))
+        .unwrap();
+        assert_eq!(request.trigger.as_deref(), Some("regenerate-message"));
+        assert_eq!(request.message_id.as_deref(), Some("a1"));
     }
 
     #[test]
@@ -552,6 +684,8 @@ mod tests {
             ],
             thread_id: Some("t".into()),
             agent_id: None,
+            trigger: None,
+            message_id: None,
         };
         assert_eq!(
             rejection(two_inputs("two"), &[]),
@@ -579,6 +713,8 @@ mod tests {
             ],
             thread_id: Some("t".into()),
             agent_id: None,
+            trigger: None,
+            message_id: None,
         };
         let processed = process(
             historical_decision_then_turn,
@@ -596,6 +732,8 @@ mod tests {
             )],
             thread_id: Some("t".into()),
             agent_id: None,
+            trigger: None,
+            message_id: None,
         };
         assert_eq!(
             rejection(spoof, &[committed("a1", Role::Assistant, "answer")]),
@@ -607,6 +745,8 @@ mod tests {
             messages: vec![ui("user", "u2", vec![json!({"type":"text","text":"next"})])],
             thread_id: Some("t".into()),
             agent_id: None,
+            trigger: None,
+            message_id: None,
         };
         let duplicate_history = [
             committed("u1", Role::User, "one"),
@@ -629,6 +769,8 @@ mod tests {
             ],
             thread_id: Some("t".into()),
             agent_id: None,
+            trigger: None,
+            message_id: None,
         };
         let history = [
             committed("u1", Role::User, "one"),
@@ -653,6 +795,8 @@ mod tests {
             ],
             thread_id: Some("t".into()),
             agent_id: None,
+            trigger: None,
+            message_id: None,
         };
         let processed = process(decision_only, &[committed("u1", Role::User, "one")]);
         assert!(processed.is_resume_only(), "S2/E2");
@@ -681,6 +825,8 @@ mod tests {
             ],
             thread_id: Some("t".into()),
             agent_id: None,
+            trigger: None,
+            message_id: None,
         };
         let history = [committed("u1", Role::User, "old")];
         let p = process(req, &history);
@@ -716,6 +862,8 @@ mod tests {
             ],
             thread_id: Some("t".into()),
             agent_id: None,
+            trigger: None,
+            message_id: None,
         };
         let p = process(req, &[]);
         assert!(p.decisions.is_empty());
@@ -742,6 +890,8 @@ mod tests {
             )],
             thread_id: Some("t".into()),
             agent_id: None,
+            trigger: None,
+            message_id: None,
         };
         let processed = process(req, &[]);
         assert!(processed.is_resume_only());
@@ -768,6 +918,8 @@ mod tests {
             messages: vec![ui("assistant", "a1", vec![decision_part(state, extra)])],
             thread_id: Some("t".into()),
             agent_id: None,
+            trigger: None,
+            message_id: None,
         };
         let p = process(req, &[]);
         assert_eq!(
@@ -854,6 +1006,8 @@ mod tests {
             ],
             thread_id: Some("t".into()),
             agent_id: None,
+            trigger: None,
+            message_id: None,
         };
         assert!(process(req, &[]).decisions.is_empty());
     }
@@ -871,6 +1025,8 @@ mod tests {
             ],
             thread_id: Some("t".into()),
             agent_id: None,
+            trigger: None,
+            message_id: None,
         };
         assert!(process(req, &[]).decisions.is_empty());
     }
@@ -885,6 +1041,8 @@ mod tests {
             )],
             thread_id: Some("t".into()),
             agent_id: None,
+            trigger: None,
+            message_id: None,
         };
         let p = process(req, &[]);
         assert_eq!(p.messages.len(), 1);
@@ -897,6 +1055,8 @@ mod tests {
             messages: vec![ui("user", "u1", vec![json!({"type":"text","text":"hi"})])],
             thread_id: None,
             agent_id: None,
+            trigger: None,
+            message_id: None,
         };
         let p = process(req, &[]);
         assert!(p.thread_id.starts_with("thread-"));
@@ -907,6 +1067,8 @@ mod tests {
             messages: vec![ui("user", "u1", parts)],
             thread_id: Some("t".into()),
             agent_id: None,
+            trigger: None,
+            message_id: None,
         };
         process(req, &[])
     }

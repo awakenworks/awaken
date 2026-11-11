@@ -623,6 +623,19 @@ impl awaken_runtime_contract::runs::OwnedRuns for ResumeProbe {
         self.resume_streaming(operation, thread, call, resume, sink)
             .await
     }
+
+    async fn observe_in_flight_for_owner(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: std::sync::Arc<awaken_runtime_contract::runs::EventForwardingSink>,
+    ) -> Result<
+        Option<awaken_runtime_contract::runs::StepOutcome>,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        Ok(None)
+    }
 }
 
 #[tokio::test]

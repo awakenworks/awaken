@@ -4,6 +4,10 @@ Notable changes to `awaken-provider-genai`. Versions follow the [SDK versioning 
 
 ## [2.0.0] - Unreleased
 
+### Added
+
+- `shape_tool_result_images` and the `MAX_TOOL_IMAGES_PER_STEP`, `MAX_TOOL_IMAGES_PER_REQUEST`, and `MAX_TOOL_IMAGE_BYTES_PER_REQUEST` bounds expose the existing per-attempt tool-image request shaping. Committed transcript images remain unchanged.
+
 ### Breaking
 
 - The `genai` dependency moves to the registry release `0.7.0-rc.8`; the re-exported exhaustive `AdapterKind` gains `Mistral`, `Requesty`, `ApiRoute` and `Heabsy`, and the public `Client` is the registry type.

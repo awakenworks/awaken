@@ -252,10 +252,14 @@ impl MemoryExtractionController {
                 Err(MemoryExtractionError::LeaseHeld {
                     lease_expires_at_unix_ms,
                 }) => {
+                    // Another driver may finish before its lease expires. Reobserve
+                    // on the existing heartbeat cadence; claim() remains the fence
+                    // against reclaiming work while that lease is still live.
                     tokio::time::sleep(std::time::Duration::from_millis(
                         lease_expires_at_unix_ms
                             .saturating_sub(now)
-                            .saturating_add(1),
+                            .saturating_add(1)
+                            .min(self.policy.heartbeat_ms.max(1)),
                     ))
                     .await;
                     continue;

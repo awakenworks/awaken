@@ -50,6 +50,19 @@ pub fn awaken_agent_contract::audit::permission::PermissionConfirmation::from(&a
 pub enum awaken_agent_contract::agent::awaiting::RemoteInputReason
 pub awaken_agent_contract::agent::awaiting::RemoteInputReason::ExternalEvent
 pub awaken_agent_contract::agent::awaiting::RemoteInputReason::UserInput
+pub enum awaken_agent_contract::agent::awaiting::ToolApprovalReview
+pub awaken_agent_contract::agent::awaiting::ToolApprovalReview::Arguments
+pub awaken_agent_contract::agent::awaiting::ToolApprovalReview::Arguments::arguments_json: alloc::string::String
+pub awaken_agent_contract::agent::awaiting::ToolApprovalReview::Operation
+pub awaken_agent_contract::agent::awaiting::ToolApprovalReview::Operation::allow: core::option::Option<awaken_agent_contract::agent::awaiting::ToolReviewDecision>
+pub awaken_agent_contract::agent::awaiting::ToolApprovalReview::Operation::content: alloc::vec::Vec<awaken_agent_contract::agent::awaiting::ToolReviewContent>
+pub awaken_agent_contract::agent::awaiting::ToolApprovalReview::Operation::deny: core::option::Option<awaken_agent_contract::agent::awaiting::ToolReviewDecision>
+pub awaken_agent_contract::agent::awaiting::ToolApprovalReview::Operation::locations: alloc::vec::Vec<awaken_agent_contract::agent::awaiting::ToolReviewLocation>
+pub awaken_agent_contract::agent::awaiting::ToolApprovalReview::Operation::operation_kind: core::option::Option<awaken_agent_contract::agent::awaiting::ToolReviewKind>
+pub awaken_agent_contract::agent::awaiting::ToolApprovalReview::Operation::reported_input_json: core::option::Option<alloc::string::String>
+pub awaken_agent_contract::agent::awaiting::ToolApprovalReview::Operation::title: core::option::Option<alloc::string::String>
+impl awaken_agent_contract::agent::awaiting::ToolApprovalReview
+pub fn awaken_agent_contract::agent::awaiting::ToolApprovalReview::validate(&self) -> core::result::Result<(), &'static str>
 pub enum awaken_agent_contract::agent::awaiting::ToolAwaitReason
 pub awaken_agent_contract::agent::awaiting::ToolAwaitReason::ClientExecution
 pub awaken_agent_contract::agent::awaiting::ToolAwaitReason::Delegation
@@ -59,6 +72,41 @@ pub enum awaken_agent_contract::agent::awaiting::ToolCallAuthority
 pub awaken_agent_contract::agent::awaiting::ToolCallAuthority::LegacyUnspecified
 pub awaken_agent_contract::agent::awaiting::ToolCallAuthority::RunAttemptExecutor
 pub awaken_agent_contract::agent::awaiting::ToolCallAuthority::RuntimeToolBatch
+pub enum awaken_agent_contract::agent::awaiting::ToolReviewContent
+pub awaken_agent_contract::agent::awaiting::ToolReviewContent::Diff
+pub awaken_agent_contract::agent::awaiting::ToolReviewContent::Diff::new_text: alloc::string::String
+pub awaken_agent_contract::agent::awaiting::ToolReviewContent::Diff::old_text: core::option::Option<alloc::string::String>
+pub awaken_agent_contract::agent::awaiting::ToolReviewContent::Diff::path: alloc::string::String
+pub awaken_agent_contract::agent::awaiting::ToolReviewContent::TerminalRef
+pub awaken_agent_contract::agent::awaiting::ToolReviewContent::TerminalRef::terminal_id: alloc::string::String
+pub awaken_agent_contract::agent::awaiting::ToolReviewContent::Text
+pub awaken_agent_contract::agent::awaiting::ToolReviewContent::Text::text: alloc::string::String
+pub enum awaken_agent_contract::agent::awaiting::ToolReviewDecisionScope
+pub awaken_agent_contract::agent::awaiting::ToolReviewDecisionScope::Always
+pub awaken_agent_contract::agent::awaiting::ToolReviewDecisionScope::Once
+pub enum awaken_agent_contract::agent::awaiting::ToolReviewKind
+pub awaken_agent_contract::agent::awaiting::ToolReviewKind::Delete
+pub awaken_agent_contract::agent::awaiting::ToolReviewKind::Edit
+pub awaken_agent_contract::agent::awaiting::ToolReviewKind::Execute
+pub awaken_agent_contract::agent::awaiting::ToolReviewKind::Fetch
+pub awaken_agent_contract::agent::awaiting::ToolReviewKind::Move
+pub awaken_agent_contract::agent::awaiting::ToolReviewKind::Other
+pub awaken_agent_contract::agent::awaiting::ToolReviewKind::Read
+pub awaken_agent_contract::agent::awaiting::ToolReviewKind::Search
+pub awaken_agent_contract::agent::awaiting::ToolReviewKind::SwitchMode
+pub awaken_agent_contract::agent::awaiting::ToolReviewKind::Think
+pub struct awaken_agent_contract::agent::awaiting::CurrentRunRequest
+pub awaken_agent_contract::agent::awaiting::CurrentRunRequest::awaiting_cursor: awaken_agent_contract::thread::read::lifecycle::RunLifecycleCursor
+pub awaken_agent_contract::agent::awaiting::CurrentRunRequest::call_id: core::option::Option<alloc::string::String>
+pub awaken_agent_contract::agent::awaiting::CurrentRunRequest::correlation_id: alloc::string::String
+pub awaken_agent_contract::agent::awaiting::CurrentRunRequest::deadline_ms: core::option::Option<u64>
+pub awaken_agent_contract::agent::awaiting::CurrentRunRequest::reason: awaken_agent_contract::agent::awaiting::AwaitReason
+pub awaken_agent_contract::agent::awaiting::CurrentRunRequest::review: core::option::Option<awaken_agent_contract::agent::awaiting::ToolApprovalReview>
+pub awaken_agent_contract::agent::awaiting::CurrentRunRequest::run_id: awaken_agent_contract::agent::run::Id
+pub awaken_agent_contract::agent::awaiting::CurrentRunRequest::source_message_id: core::option::Option<awaken_agent_contract::agent::message::Id>
+pub awaken_agent_contract::agent::awaiting::CurrentRunRequest::thread_id: awaken_agent_contract::agent::thread::Id
+pub awaken_agent_contract::agent::awaiting::CurrentRunRequest::thread_version: u64
+pub awaken_agent_contract::agent::awaiting::CurrentRunRequest::tool_id: core::option::Option<alloc::string::String>
 pub struct awaken_agent_contract::agent::awaiting::PendingTool
 pub awaken_agent_contract::agent::awaiting::PendingTool::arguments: serde_json::value::Value
 pub awaken_agent_contract::agent::awaiting::PendingTool::tool_id: alloc::string::String
@@ -81,12 +129,22 @@ pub const fn awaken_agent_contract::agent::awaiting::ResumeTicket::reason(&self)
 pub const fn awaken_agent_contract::agent::awaiting::ResumeTicket::target(&self) -> &awaken_agent_contract::agent::awaiting::AwaitTarget
 pub fn awaken_agent_contract::agent::awaiting::ResumeTicket::tool_call(&self) -> core::option::Option<(&str, &awaken_agent_contract::agent::awaiting::PendingTool)>
 pub const fn awaken_agent_contract::agent::awaiting::ResumeTicket::tool_call_authority(&self) -> core::option::Option<awaken_agent_contract::agent::awaiting::ToolCallAuthority>
+pub fn awaken_agent_contract::agent::awaiting::ResumeTicket::tool_review(&self) -> core::option::Option<&awaken_agent_contract::agent::awaiting::ToolApprovalReview>
+pub fn awaken_agent_contract::agent::awaiting::ResumeTicket::tool_review_source(&self) -> core::option::Option<&awaken_agent_contract::agent::message::Id>
 pub fn awaken_agent_contract::agent::awaiting::ResumeTicket::with_data_subject(self, core::option::Option<alloc::string::String>) -> Self
 pub fn awaken_agent_contract::agent::awaiting::ResumeTicket::with_deadline(self, core::option::Option<u64>) -> Self
 pub fn awaken_agent_contract::agent::awaiting::ResumeTicket::with_delegation_origin(self, core::option::Option<awaken_agent_contract::agent::delegation::DelegationOrigin>) -> Self
 pub fn awaken_agent_contract::agent::awaiting::ResumeTicket::with_inherited_toolsets(self, core::option::Option<awaken_agent_contract::toolset::InheritedToolsets>) -> Self
+pub fn awaken_agent_contract::agent::awaiting::ResumeTicket::with_tool_review(self, core::option::Option<awaken_agent_contract::agent::awaiting::ToolApprovalReview>, awaken_agent_contract::agent::message::Id) -> core::result::Result<Self, &'static str>
 impl<'de> serde_core::de::Deserialize<'de> for awaken_agent_contract::agent::awaiting::ResumeTicket
 pub fn awaken_agent_contract::agent::awaiting::ResumeTicket::deserialize<D>(D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error> where D: serde_core::de::Deserializer<'de>
+pub struct awaken_agent_contract::agent::awaiting::ToolReviewDecision
+pub awaken_agent_contract::agent::awaiting::ToolReviewDecision::name: alloc::string::String
+pub awaken_agent_contract::agent::awaiting::ToolReviewDecision::option_id: alloc::string::String
+pub awaken_agent_contract::agent::awaiting::ToolReviewDecision::scope: awaken_agent_contract::agent::awaiting::ToolReviewDecisionScope
+pub struct awaken_agent_contract::agent::awaiting::ToolReviewLocation
+pub awaken_agent_contract::agent::awaiting::ToolReviewLocation::line: core::option::Option<u32>
+pub awaken_agent_contract::agent::awaiting::ToolReviewLocation::path: alloc::string::String
 pub mod awaken_agent_contract::agent::content
 pub enum awaken_agent_contract::agent::content::ContentBlock
 pub awaken_agent_contract::agent::content::ContentBlock::Document
@@ -290,6 +348,75 @@ pub fn awaken_agent_contract::agent::message::Message::new(awaken_agent_contract
 pub fn awaken_agent_contract::agent::message::Message::text(awaken_agent_contract::agent::message::Id, awaken_agent_contract::agent::message::Role, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn awaken_agent_contract::agent::message::Message::text_content(&self) -> alloc::string::String
 pub fn awaken_agent_contract::agent::message::next_assistant_step(&[awaken_agent_contract::agent::message::Message], &awaken_agent_contract::agent::run::Id) -> usize
+pub mod awaken_agent_contract::agent::operator_input
+pub enum awaken_agent_contract::agent::operator_input::DurableInput
+pub awaken_agent_contract::agent::operator_input::DurableInput::BeforeInferenceV1
+pub awaken_agent_contract::agent::operator_input::DurableInput::OpaqueStepV1
+pub awaken_agent_contract::agent::operator_input::DurableInput::Unsupported
+impl awaken_agent_contract::agent::operator_input::DurableInput
+pub const fn awaken_agent_contract::agent::operator_input::DurableInput::common_boundary(self, Self) -> Self
+pub enum awaken_agent_contract::agent::operator_input::OperatorInput
+pub awaken_agent_contract::agent::operator_input::OperatorInput::Guidance
+pub awaken_agent_contract::agent::operator_input::OperatorInput::Guidance::text: alloc::string::String
+pub awaken_agent_contract::agent::operator_input::OperatorInput::Pause
+impl awaken_agent_contract::agent::operator_input::OperatorInput
+pub fn awaken_agent_contract::agent::operator_input::OperatorInput::validate(&self) -> core::result::Result<(), &'static str>
+pub enum awaken_agent_contract::agent::operator_input::OperatorInputError
+pub awaken_agent_contract::agent::operator_input::OperatorInputError::Conflict
+pub awaken_agent_contract::agent::operator_input::OperatorInputError::Duplicate(&'static str)
+pub awaken_agent_contract::agent::operator_input::OperatorInputError::Invalid(&'static str)
+pub awaken_agent_contract::agent::operator_input::OperatorInputError::NotAccepted
+pub awaken_agent_contract::agent::operator_input::OperatorInputError::WrongTarget
+pub enum awaken_agent_contract::agent::operator_input::OperatorInputOutcome
+pub awaken_agent_contract::agent::operator_input::OperatorInputOutcome::Applied
+pub awaken_agent_contract::agent::operator_input::OperatorInputOutcome::Applied::event_cursor: u64
+pub awaken_agent_contract::agent::operator_input::OperatorInputOutcome::Applied::source_commit_cursor: u64
+pub awaken_agent_contract::agent::operator_input::OperatorInputOutcome::NotApplied
+pub awaken_agent_contract::agent::operator_input::OperatorInputOutcome::NotApplied::source_commit_cursor: u64
+pub awaken_agent_contract::agent::operator_input::OperatorInputOutcome::NotApplied::terminal_cursor: u64
+pub awaken_agent_contract::agent::operator_input::OperatorInputOutcome::Pending
+pub enum awaken_agent_contract::agent::operator_input::OperatorInputStatus
+pub awaken_agent_contract::agent::operator_input::OperatorInputStatus::BlockedGap
+pub awaken_agent_contract::agent::operator_input::OperatorInputStatus::NoPending
+pub awaken_agent_contract::agent::operator_input::OperatorInputStatus::Ready
+pub struct awaken_agent_contract::agent::operator_input::AppliedOperatorInput
+impl awaken_agent_contract::agent::operator_input::AppliedOperatorInput
+pub fn awaken_agent_contract::agent::operator_input::AppliedOperatorInput::event_cursor(&self) -> u64
+pub fn awaken_agent_contract::agent::operator_input::AppliedOperatorInput::input(&self) -> &awaken_agent_contract::agent::operator_input::OperatorInputEnvelope
+pub fn awaken_agent_contract::agent::operator_input::AppliedOperatorInput::source_commit_cursor(&self) -> u64
+pub struct awaken_agent_contract::agent::operator_input::DurableInputRequirement
+pub awaken_agent_contract::agent::operator_input::DurableInputRequirement::boundary: awaken_agent_contract::agent::operator_input::DurableInput
+pub awaken_agent_contract::agent::operator_input::DurableInputRequirement::capability: alloc::string::String
+pub struct awaken_agent_contract::agent::operator_input::OperatorInputEnvelope
+pub awaken_agent_contract::agent::operator_input::OperatorInputEnvelope::input: awaken_agent_contract::agent::operator_input::OperatorInput
+pub awaken_agent_contract::agent::operator_input::OperatorInputEnvelope::operation_id: alloc::string::String
+pub awaken_agent_contract::agent::operator_input::OperatorInputEnvelope::position: awaken_agent_contract::agent::operator_input::OperatorInputPosition
+pub awaken_agent_contract::agent::operator_input::OperatorInputEnvelope::run_id: awaken_agent_contract::agent::run::Id
+pub awaken_agent_contract::agent::operator_input::OperatorInputEnvelope::thread_id: awaken_agent_contract::agent::thread::Id
+impl awaken_agent_contract::agent::operator_input::OperatorInputEnvelope
+pub fn awaken_agent_contract::agent::operator_input::OperatorInputEnvelope::guidance_message(&self) -> core::option::Option<awaken_agent_contract::agent::message::Message>
+pub fn awaken_agent_contract::agent::operator_input::OperatorInputEnvelope::validate(&self) -> core::result::Result<(), awaken_agent_contract::agent::operator_input::OperatorInputError>
+pub struct awaken_agent_contract::agent::operator_input::OperatorInputGap
+pub awaken_agent_contract::agent::operator_input::OperatorInputGap::input: awaken_agent_contract::agent::operator_input::OperatorInputEnvelope
+pub awaken_agent_contract::agent::operator_input::OperatorInputGap::staged: bool
+pub struct awaken_agent_contract::agent::operator_input::OperatorInputPosition
+pub awaken_agent_contract::agent::operator_input::OperatorInputPosition::admitted_revision: u64
+pub awaken_agent_contract::agent::operator_input::OperatorInputPosition::event_ordinal: u64
+impl awaken_agent_contract::agent::operator_input::OperatorInputPosition
+pub const fn awaken_agent_contract::agent::operator_input::OperatorInputPosition::is_valid(self) -> bool
+pub struct awaken_agent_contract::agent::operator_input::OperatorInputPrefix
+impl awaken_agent_contract::agent::operator_input::OperatorInputPrefix
+pub fn awaken_agent_contract::agent::operator_input::OperatorInputPrefix::accepted(&self) -> &[awaken_agent_contract::agent::operator_input::OperatorInputEnvelope]
+pub fn awaken_agent_contract::agent::operator_input::OperatorInputPrefix::first_gap(&self) -> core::option::Option<&awaken_agent_contract::agent::operator_input::OperatorInputGap>
+pub fn awaken_agent_contract::agent::operator_input::OperatorInputPrefix::status(&self) -> awaken_agent_contract::agent::operator_input::OperatorInputStatus
+pub fn awaken_agent_contract::agent::operator_input::OperatorInputPrefix::unapplied(&self) -> &[awaken_agent_contract::agent::operator_input::OperatorInputEnvelope]
+pub struct awaken_agent_contract::agent::operator_input::OperatorInputResolution
+impl awaken_agent_contract::agent::operator_input::OperatorInputResolution
+pub fn awaken_agent_contract::agent::operator_input::OperatorInputResolution::input(&self) -> &awaken_agent_contract::agent::operator_input::OperatorInputEnvelope
+pub fn awaken_agent_contract::agent::operator_input::OperatorInputResolution::outcome(&self) -> awaken_agent_contract::agent::operator_input::OperatorInputOutcome
+pub fn awaken_agent_contract::agent::operator_input::OperatorInputResolution::resolved_source_commit_cursor(&self) -> core::option::Option<u64>
+pub fn awaken_agent_contract::agent::operator_input::operator_input_prefix(&awaken_agent_contract::agent::run::Id, &awaken_agent_contract::agent::thread::Id, &[awaken_agent_contract::agent::operator_input::OperatorInputEnvelope], &[awaken_agent_contract::agent::operator_input::OperatorInputEnvelope], &[awaken_agent_contract::agent::operator_input::OperatorInputEnvelope], &[awaken_agent_contract::agent::operator_input::AppliedOperatorInput]) -> core::result::Result<awaken_agent_contract::agent::operator_input::OperatorInputPrefix, awaken_agent_contract::agent::operator_input::OperatorInputError>
+pub fn awaken_agent_contract::agent::operator_input::ordered_operator_inputs(&awaken_agent_contract::agent::run::Id, &awaken_agent_contract::agent::thread::Id, &[awaken_agent_contract::agent::operator_input::OperatorInputEnvelope]) -> core::result::Result<alloc::vec::Vec<awaken_agent_contract::agent::operator_input::OperatorInputEnvelope>, awaken_agent_contract::agent::operator_input::OperatorInputError>
 pub mod awaken_agent_contract::agent::run
 pub enum awaken_agent_contract::agent::run::EndCause
 pub awaken_agent_contract::agent::run::EndCause::Cancelled
@@ -421,6 +548,7 @@ pub mod awaken_agent_contract::audit::kind
 pub enum awaken_agent_contract::audit::kind::Kind
 pub awaken_agent_contract::audit::kind::Kind::Continuation
 pub awaken_agent_contract::audit::kind::Kind::ModelRequestCompleted
+pub awaken_agent_contract::audit::kind::Kind::OperatorInputApplied
 pub awaken_agent_contract::audit::kind::Kind::PermissionConfirmed
 pub awaken_agent_contract::audit::kind::Kind::PermissionDecided
 pub awaken_agent_contract::audit::kind::Kind::ResumeApplied
@@ -483,6 +611,8 @@ pub enum awaken_agent_contract::audit::run_event::RunEvent
 pub awaken_agent_contract::audit::run_event::RunEvent::Continuation
 pub awaken_agent_contract::audit::run_event::RunEvent::Continuation::detail: serde_json::value::Value
 pub awaken_agent_contract::audit::run_event::RunEvent::ModelRequestCompleted(awaken_agent_contract::audit::model_request::ModelRequestObservation)
+pub awaken_agent_contract::audit::run_event::RunEvent::OperatorInputApplied
+pub awaken_agent_contract::audit::run_event::RunEvent::OperatorInputApplied::input: awaken_agent_contract::agent::operator_input::OperatorInputEnvelope
 pub awaken_agent_contract::audit::run_event::RunEvent::PermissionConfirmed
 pub awaken_agent_contract::audit::run_event::RunEvent::PermissionConfirmed::call_id: alloc::string::String
 pub awaken_agent_contract::audit::run_event::RunEvent::PermissionConfirmed::result: awaken_agent_contract::audit::permission::PermissionConfirmation
@@ -989,6 +1119,9 @@ pub awaken_agent_contract::observation::UnknownCause::Storage(alloc::string::Str
 impl core::convert::From<awaken_agent_contract::stream::checkpoint::StreamCheckpointError> for awaken_agent_contract::observation::UnknownCause
 pub fn awaken_agent_contract::observation::UnknownCause::from(awaken_agent_contract::stream::checkpoint::StreamCheckpointError) -> Self
 pub mod awaken_agent_contract::page
+pub mod awaken_agent_contract::page::display_cursor
+pub fn awaken_agent_contract::page::display_cursor::deserialize<'de, D: serde_core::de::Deserializer<'de>>(D) -> core::result::Result<u64, <D as serde_core::de::Deserializer>::Error>
+pub fn awaken_agent_contract::page::display_cursor::serialize<S: serde_core::ser::Serializer>(&u64, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
 pub struct awaken_agent_contract::page::CursorParams
 pub awaken_agent_contract::page::CursorParams::cursor: core::option::Option<alloc::string::String>
 pub awaken_agent_contract::page::CursorParams::size: core::option::Option<u32>
@@ -1386,10 +1519,14 @@ impl awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot
 pub fn awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot::answerable_ticket(&self, &awaken_agent_contract::agent::run::Id) -> core::result::Result<core::option::Option<&awaken_agent_contract::agent::awaiting::ResumeTicket>, awaken_agent_contract::thread::read::recovery::AnswerableTicketError>
 pub fn awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot::ticket_for_run(&self, &awaken_agent_contract::agent::run::Id) -> awaken_agent_contract::thread::read::recovery::RunTicketSelection<'_>
 impl awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot
+pub fn awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot::applied_operator_inputs(&self, &awaken_agent_contract::agent::run::Id) -> core::result::Result<alloc::vec::Vec<awaken_agent_contract::agent::operator_input::AppliedOperatorInput>, awaken_agent_contract::thread::read::lifecycle::RunLifecycleFeedError>
+pub fn awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot::applied_resume_operation(&self, &awaken_agent_contract::agent::run::Id, &str, &str) -> core::result::Result<core::option::Option<&awaken_agent_contract::audit::record::Record>, awaken_agent_contract::thread::read::lifecycle::RunLifecycleFeedError>
+pub fn awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot::current_awaiting_occurrence(&self, &awaken_agent_contract::agent::run::Id) -> core::result::Result<core::option::Option<awaken_agent_contract::thread::read::lifecycle::RunLifecycleEvent>, awaken_agent_contract::thread::read::lifecycle::RunLifecycleFeedError>
+pub fn awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot::lifecycle_events_after(&self, awaken_agent_contract::thread::read::lifecycle::RunLifecycleCursor, usize) -> core::result::Result<awaken_agent_contract::thread::read::lifecycle::RunLifecyclePage, awaken_agent_contract::thread::read::lifecycle::RunLifecycleFeedError>
+pub fn awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot::operator_input_resolution(&self, &awaken_agent_contract::agent::operator_input::OperatorInputEnvelope) -> core::result::Result<awaken_agent_contract::agent::operator_input::OperatorInputResolution, awaken_agent_contract::thread::read::lifecycle::RunLifecycleFeedError>
+impl awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot
 pub fn awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot::current_run(&self) -> core::result::Result<core::option::Option<&awaken_agent_contract::agent::run::Record>, awaken_agent_contract::thread::read::recovery::CurrentRunError>
 pub fn awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot::run_record(&self, &awaken_agent_contract::agent::run::Id) -> core::result::Result<core::option::Option<&awaken_agent_contract::agent::run::Record>, awaken_agent_contract::thread::read::recovery::RunRecordSelectionError>
-impl awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot
-pub fn awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot::lifecycle_events_after(&self, awaken_agent_contract::thread::read::lifecycle::RunLifecycleCursor, usize) -> core::result::Result<awaken_agent_contract::thread::read::lifecycle::RunLifecyclePage, awaken_agent_contract::thread::read::lifecycle::RunLifecycleFeedError>
 impl awaken_agent_contract::thread::read::committed_thread_view::CommittedThreadView for awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot
 pub fn awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot::committed_messages(&self, &awaken_agent_contract::agent::thread::Id) -> alloc::vec::Vec<awaken_agent_contract::agent::message::Message>
 pub fn awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot::committed_state(&self, &awaken_agent_contract::agent::thread::Id) -> alloc::vec::Vec<awaken_agent_contract::agent::state::Command>
@@ -1411,6 +1548,7 @@ pub trait awaken_agent_contract::thread::read::recovery::RunRecoverySource: core
 pub fn awaken_agent_contract::thread::read::recovery::RunRecoverySource::load_recovery<'life0, 'life1, 'life2, 'life3, 'async_trait>(&'life0 self, &'life1 awaken_agent_contract::agent::thread::Id, &'life2 awaken_agent_contract::agent::thread::Id, &'life3 awaken_agent_contract::agent::run::Id, core::option::Option<awaken_agent_contract::thread::read::recovery::ThreadPrefixRef>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_agent_contract::thread::read::recovery::LoadedRunRecovery, awaken_agent_contract::thread::read::recovery::RecoveryError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait
 pub fn awaken_agent_contract::thread::read::recovery::RunRecoverySource::recovery_snapshot<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 awaken_agent_contract::agent::thread::Id, &'life2 awaken_agent_contract::agent::run::Id) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot, awaken_agent_contract::thread::read::recovery::RecoveryError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
 pub fn awaken_agent_contract::thread::read::recovery::RunRecoverySource::recovery_snapshot_in_session<'life0, 'life1, 'life2, 'life3, 'async_trait>(&'life0 self, &'life1 awaken_agent_contract::agent::thread::Id, &'life2 awaken_agent_contract::agent::thread::Id, &'life3 awaken_agent_contract::agent::run::Id) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot, awaken_agent_contract::thread::read::recovery::RecoveryError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait
+pub fn awaken_agent_contract::thread::read::recovery::RunRecoverySource::thread_store_cursor<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 awaken_agent_contract::agent::thread::Id, &'life2 awaken_agent_contract::agent::thread::Id) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<core::option::Option<u64>, awaken_agent_contract::thread::read::recovery::RecoveryError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
 pub fn awaken_agent_contract::thread::read::recovery::decode_resume_ticket_json_for_owner(&str, &awaken_agent_contract::agent::run::Id, &awaken_agent_contract::agent::thread::Id) -> core::result::Result<awaken_agent_contract::agent::awaiting::ResumeTicket, awaken_agent_contract::thread::read::recovery::ResumeTicketRecoveryError>
 pub fn awaken_agent_contract::thread::read::recovery::decode_resume_ticket_value_for_owner(serde_json::value::Value, &awaken_agent_contract::agent::run::Id, &awaken_agent_contract::agent::thread::Id) -> core::result::Result<awaken_agent_contract::agent::awaiting::ResumeTicket, awaken_agent_contract::thread::read::recovery::ResumeTicketRecoveryError>
 pub fn awaken_agent_contract::thread::read::recovery::project_committed_run_records<E>(&awaken_agent_contract::agent::thread::Id, impl core::iter::traits::collect::IntoIterator<Item = core::result::Result<(awaken_agent_contract::agent::run::Id, awaken_agent_contract::agent::run::RunState), E>>) -> core::result::Result<(alloc::vec::Vec<awaken_agent_contract::agent::run::Record>, core::option::Option<awaken_agent_contract::agent::run::Id>), E>

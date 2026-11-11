@@ -7,6 +7,9 @@
 mod run_input;
 use run_input::{MarkHook, MarkPlugin};
 
+#[path = "plugins/durable_operator.rs"]
+mod durable_operator;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 

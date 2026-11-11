@@ -45,6 +45,9 @@ pub enum Kind {
     /// authority. The operation id is the existing PendingInput message id;
     /// this receipt distinguishes exact replay after the active ticket is gone.
     ResumeApplied,
+    /// Exact accepted operator input committed with its guidance Message or
+    /// manual-Await boundary. Queue/source presence alone never emits it.
+    OperatorInputApplied,
     /// A run-end continuation guard decided one round at a natural-end boundary.
     /// The payload is the guard's opaque `detail` (the kernel does not interpret
     /// it); committed with the run so the round history is durable truth, not a

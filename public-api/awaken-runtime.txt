@@ -208,6 +208,8 @@ pub fn awaken_runtime::Runtime::deliver(&self, awaken_runtime_contract::control:
 impl awaken_runtime_contract::execution::RunAttemptExecutor for awaken_runtime::Runtime
 pub fn awaken_runtime::Runtime::resume<'life0, 'async_trait>(&'life0 self, awaken_runtime_contract::activation::RunActivation, awaken_runtime_contract::resume::ResumeCommand, awaken_runtime_contract::runtime_context::RuntimeRunContext) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = awaken_runtime_contract::diagnostic::Result<awaken_agent_contract::agent::run::RunState>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 impl awaken_runtime_contract::execution::RunExecutor for awaken_runtime::Runtime
+pub fn awaken_runtime::Runtime::capabilities(&self) -> awaken_runtime_contract::execution::ExecutorCapabilities
+pub fn awaken_runtime::Runtime::capabilities_for_activation(&self, &awaken_runtime_contract::activation::RunActivation) -> awaken_runtime_contract::diagnostic::Result<awaken_runtime_contract::execution::ExecutorCapabilities>
 pub fn awaken_runtime::Runtime::execute<'life0, 'async_trait>(&'life0 self, awaken_runtime_contract::activation::RunActivation, awaken_runtime_contract::runtime_context::RuntimeRunContext) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = awaken_runtime_contract::diagnostic::Result<awaken_agent_contract::agent::run::RunState>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 impl awaken_runtime_contract::resolver::AgentSnapshotCatalog for awaken_runtime::Runtime
 pub fn awaken_runtime::Runtime::list_snapshots(&self) -> alloc::vec::Vec<awaken_runtime_contract::snapshot::ExecutableAgentSnapshotId>

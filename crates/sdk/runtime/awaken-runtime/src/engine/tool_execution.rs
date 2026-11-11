@@ -354,10 +354,10 @@ pub(super) fn verify_tool_capability(
     capability.disabled_reason().map_or(Ok(()), Err)
 }
 
-/// Check only the Run's current restriction before a new resumed effect. A
+/// Check only the Run's current restriction before a new tool effect. A
 /// refusal leaves the original ticket/call untouched, so an older confirmation
 /// is neither rewritten nor used to approve a newly introduced restriction.
-pub(super) async fn verify_resumed_tool_authority(
+pub(super) async fn verify_current_run_tool_authority(
     call: &ToolCall,
     context: &RuntimeRunContext,
 ) -> Result<()> {
@@ -572,6 +572,12 @@ async fn execute_tool_action(
         }
         None => None,
     };
+    // The domain lookup, durable commit and concurrency wait can outlive a
+    // permission decision. Consult the current Run restriction before a new
+    // invocation, without replaying the already-consumed approval gate.
+    if matches!(&action, ToolExecutorAction::Invoke) {
+        verify_current_run_tool_authority(call, context).await?;
+    }
     // Admission may have waited behind another Run. Recheck the claim fence at
     // the actual effect boundary rather than trusting ownership from before it.
     verify_attempt_ownership(context.ownership.as_deref()).await?;
@@ -1008,7 +1014,7 @@ pub(super) async fn enter_pending_tool(
     call: &ToolCall,
     entry: awaken_tool_contract::tool_batch::PendingToolExecutionEntry<'_>,
 ) -> Result<()> {
-    verify_resumed_tool_authority(call, context).await?;
+    verify_current_run_tool_authority(call, context).await?;
     let domain = prepare_tool_domain(runtime, env, context, call)
         .await?
         .map_err(|output| Error::Execution(output.text()))?;

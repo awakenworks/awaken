@@ -2108,6 +2108,177 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn lease_wait_observes_a_terminal_winner_without_reclaiming_live_work() {
+        // Cause/effect table for the original LeaseHeld wait, default L=3_000:
+        // C1 same/other controller owner; C2 another owner completes a valid
+        // empty extraction while this driver waits; C3 heartbeat H=1_000/0.
+        // R1 live lease -> Pending, original row/CAS/attempt/effects unchanged.
+        // R2 C2 -> reobserve the terminal winner within max(H,1), before L,
+        // with no extraction/application/CAS by the waiter, even for C1=same.
+        // R3 H=0 -> positive existing wake floor, never a zero-sleep spin.
+        // R4 !C2 -> still fenced at L-1; after L+1 the original claim law
+        // permits generation+1 and exactly one extraction/application.
+        // The external winner uses canonical aggregate transitions and the
+        // existing repository CAS; this case tests the waiting controller,
+        // not the winner's transaction (the original PG participant owns it).
+        // Removing only the heartbeat cap leaves R2 asleep until L+1, so the
+        // explicit paused-time poll fails instead of auto-advancing to expiry.
+        use std::future::{Future as _, poll_fn};
+        use std::task::Poll;
+
+        for (owner, heartbeat_ms, finishes) in [
+            ("worker-a", 1_000, true),
+            ("worker-b", 1_000, true),
+            ("worker-b", 0, true),
+            ("worker-b", 1_000, false),
+        ] {
+            let repository = Arc::new(TestRepository::default());
+            let clock = Arc::new(awaken_lease_testkit::ManualClock::new(1_000));
+            let policy = MemoryExtractionPolicy {
+                heartbeat_ms,
+                ..MemoryExtractionPolicy::default()
+            };
+            let mut claimed = intent();
+            let generation = claimed
+                .claim("worker-a", clock.now_ms(), policy.lease_ms)
+                .unwrap();
+            let expires = claimed.lease_expires_at_unix_ms.unwrap();
+            let controller =
+                MemoryExtractionController::new(repository.clone(), owner, clock.clone())
+                    .with_policy(policy);
+            controller.enqueue(claimed.clone()).await.unwrap();
+            let driver = TestDriver {
+                extraction_calls: AtomicUsize::new(0),
+                first_outcome: None,
+                binding_valid: true,
+                validation_errors: Default::default(),
+                application_calls: AtomicUsize::new(0),
+            };
+            let mut waiting = std::pin::pin!(controller.drive_recoverable(&driver));
+            assert!(
+                poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx)))
+                    .await
+                    .is_pending(),
+                "R1"
+            );
+            assert_eq!(
+                repository.get_extraction("extract-1").await.unwrap(),
+                Some(claimed.clone()),
+                "R1"
+            );
+            assert_eq!(repository.cas_calls.load(Ordering::SeqCst), 0, "R1");
+            assert_eq!(driver.extraction_calls.load(Ordering::SeqCst), 0, "R1");
+            assert_eq!(driver.application_calls.load(Ordering::SeqCst), 0, "R1");
+
+            let completed = if finishes {
+                let mut winner = claimed.clone();
+                winner
+                    .mark_extracted("worker-a", generation, clock.now_ms(), Vec::new())
+                    .unwrap();
+                winner
+                    .mark_stored(
+                        "worker-a",
+                        generation,
+                        clock.now_ms(),
+                        MemoryExtractionReceipt {
+                            stored_at_unix_ms: clock.now_ms(),
+                            mutations: Vec::new(),
+                        },
+                    )
+                    .unwrap();
+                winner
+                    .complete("worker-a", generation, clock.now_ms())
+                    .unwrap();
+                winner.validate().unwrap();
+                repository
+                    .compare_and_swap_extraction(claimed.revision, winner.clone())
+                    .await
+                    .unwrap();
+                Some(winner)
+            } else {
+                None
+            };
+            let cadence = heartbeat_ms.max(1);
+            clock.advance(cadence);
+            tokio::time::advance(std::time::Duration::from_millis(cadence)).await;
+            tokio::task::yield_now().await;
+            let observed = poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx))).await;
+            if let Some(completed) = completed {
+                assert!(
+                    observed.is_ready(),
+                    "R2/R3 owner={owner} heartbeat={heartbeat_ms}"
+                );
+                assert_eq!(
+                    repository.get_extraction("extract-1").await.unwrap(),
+                    Some(completed),
+                    "R2 exact terminal winner"
+                );
+                assert_eq!(
+                    repository.cas_calls.load(Ordering::SeqCst),
+                    1,
+                    "R2 only the winner CAS"
+                );
+                assert_eq!(
+                    driver.extraction_calls.load(Ordering::SeqCst),
+                    0,
+                    "R2 no second extraction"
+                );
+                assert_eq!(
+                    driver.application_calls.load(Ordering::SeqCst),
+                    0,
+                    "R2 no second application"
+                );
+            } else {
+                assert!(observed.is_pending(), "R4 still live at heartbeat");
+                assert_eq!(
+                    repository.get_extraction("extract-1").await.unwrap(),
+                    Some(claimed.clone()),
+                    "R4 no early claim"
+                );
+                let until_before_expiry = expires - clock.now_ms() - 1;
+                clock.advance(until_before_expiry);
+                tokio::time::advance(std::time::Duration::from_millis(until_before_expiry)).await;
+                tokio::task::yield_now().await;
+                assert!(
+                    poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx)))
+                        .await
+                        .is_pending(),
+                    "R4 expiry-1"
+                );
+                assert_eq!(
+                    repository.get_extraction("extract-1").await.unwrap(),
+                    Some(claimed),
+                    "R4 exact live claim retained"
+                );
+                assert_eq!(repository.cas_calls.load(Ordering::SeqCst), 0, "R4");
+                assert_eq!(driver.extraction_calls.load(Ordering::SeqCst), 0, "R4");
+                assert_eq!(driver.application_calls.load(Ordering::SeqCst), 0, "R4");
+                clock.advance(2);
+                tokio::time::advance(std::time::Duration::from_millis(2)).await;
+                waiting.await;
+                let recovered = repository
+                    .get_extraction("extract-1")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    recovered.status,
+                    MemoryExtractionStatus::Completed,
+                    "R4 expiry+1"
+                );
+                assert_eq!(
+                    recovered.claim_generation,
+                    generation + 1,
+                    "R4 original epoch fence"
+                );
+                assert_eq!(recovered.attempts, 2, "R4 one new attempt");
+                assert_eq!(driver.extraction_calls.load(Ordering::SeqCst), 1, "R4");
+                assert_eq!(driver.application_calls.load(Ordering::SeqCst), 1, "R4");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn heartbeat_renews_from_the_latest_claim_revision() {
         // Concurrent claim-revision graph: C1 the controller owns generation G;

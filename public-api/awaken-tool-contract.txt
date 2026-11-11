@@ -1,4 +1,10 @@
 pub mod awaken_tool_contract
+pub mod awaken_tool_contract::sensitive
+pub const awaken_tool_contract::sensitive::REDACTED: &str
+pub fn awaken_tool_contract::sensitive::capture_arguments(&serde_json::value::Value, &serde_json::value::Value) -> awaken_agent_contract::agent::awaiting::review::ToolApprovalReview
+pub fn awaken_tool_contract::sensitive::mark_sensitive<S: core::convert::AsRef<str>>(&mut serde_json::value::Value, &[S])
+pub fn awaken_tool_contract::sensitive::redact_arguments(&serde_json::value::Value, &serde_json::value::Value) -> serde_json::value::Value
+pub fn awaken_tool_contract::sensitive::sensitive_paths(&serde_json::value::Value) -> alloc::vec::Vec<alloc::string::String>
 pub mod awaken_tool_contract::tool
 pub mod awaken_tool_contract::tool::background_task
 pub enum awaken_tool_contract::tool::background_task::BackgroundTaskEnd
@@ -359,6 +365,7 @@ pub fn awaken_tool_contract::tool_batch::ActiveToolBatch::recorded_execution_dom
 impl awaken_tool_contract::tool_batch::ActiveToolBatch
 pub fn awaken_tool_contract::tool_batch::ActiveToolBatch::operation_for_message(&awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot, &awaken_agent_contract::agent::message::Message, &str) -> core::result::Result<core::option::Option<alloc::string::String>, awaken_tool_contract::tool_batch::ToolBatchError>
 pub fn awaken_tool_contract::tool_batch::ActiveToolBatch::recorded_batches<'a>(&'a [awaken_agent_contract::agent::state::Command], &'a awaken_agent_contract::agent::run::Id) -> impl core::iter::traits::iterator::Iterator<Item = core::result::Result<(usize, core::option::Option<awaken_tool_contract::tool_batch::ToolBatch>), awaken_tool_contract::tool_batch::ToolBatchError>> + 'a
+pub fn awaken_tool_contract::tool_batch::ActiveToolBatch::retained_operation_for_message(&awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot, &awaken_agent_contract::agent::message::Message, &str) -> core::result::Result<core::option::Option<alloc::string::String>, awaken_tool_contract::tool_batch::ToolBatchError>
 impl awaken_agent_contract::agent::state::StateKey for awaken_tool_contract::tool_batch::ActiveToolBatch
 pub type awaken_tool_contract::tool_batch::ActiveToolBatch::Value = core::option::Option<awaken_tool_contract::tool_batch::ToolBatch>
 pub const awaken_tool_contract::tool_batch::ActiveToolBatch::KEY: &'static str
@@ -416,6 +423,10 @@ pub fn awaken_tool_contract::tool_batch::ToolBatch::set_returned_context(&mut se
 pub fn awaken_tool_contract::tool_batch::ToolBatch::validate(&self) -> core::result::Result<(), awaken_tool_contract::tool_batch::ToolBatchError>
 pub fn awaken_tool_contract::tool_batch::ToolBatch::validate_awaiting_ticket(&self, &awaken_agent_contract::agent::thread::Id, &awaken_agent_contract::agent::awaiting::ResumeTicket) -> core::result::Result<(), awaken_tool_contract::tool_batch::ToolBatchWaitError>
 impl awaken_tool_contract::tool_batch::ToolBatch
+pub fn awaken_tool_contract::tool_batch::ToolBatch::captured_review(&self, &str) -> core::option::Option<&awaken_agent_contract::agent::awaiting::review::ToolApprovalReview>
+pub fn awaken_tool_contract::tool_batch::ToolBatch::for_step_with_descriptors_and_reviews(awaken_agent_contract::agent::run::Id, usize, impl core::iter::traits::collect::IntoIterator<Item = (awaken_tool_contract::tool::ToolCall, awaken_tool_contract::tool::ToolRecoveryPolicy, core::option::Option<alloc::string::String>)>, impl core::iter::traits::collect::IntoIterator<Item = (alloc::string::String, awaken_agent_contract::agent::awaiting::review::ToolApprovalReview)>) -> core::result::Result<Self, awaken_tool_contract::tool_batch::ToolBatchError>
+pub fn awaken_tool_contract::tool_batch::ToolBatch::for_step_with_reviews(awaken_agent_contract::agent::run::Id, usize, impl core::iter::traits::collect::IntoIterator<Item = (awaken_tool_contract::tool::ToolCall, awaken_tool_contract::tool::ToolRecoveryPolicy)>, impl core::iter::traits::collect::IntoIterator<Item = (alloc::string::String, awaken_agent_contract::agent::awaiting::review::ToolApprovalReview)>) -> core::result::Result<Self, awaken_tool_contract::tool_batch::ToolBatchError>
+impl awaken_tool_contract::tool_batch::ToolBatch
 pub fn awaken_tool_contract::tool_batch::ToolBatch::result_message_id(&self, &str) -> core::result::Result<awaken_agent_contract::agent::message::Id, awaken_tool_contract::tool_batch::ToolBatchError>
 impl<'de> serde_core::de::Deserialize<'de> for awaken_tool_contract::tool_batch::ToolBatch
 pub fn awaken_tool_contract::tool_batch::ToolBatch::deserialize<D: serde_core::de::Deserializer<'de>>(D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error>
@@ -437,6 +448,7 @@ pub awaken_tool_contract::tool_batch::ToolExecutionDomainFootprint::recorded: al
 pub struct awaken_tool_contract::tool_batch::ToolWait
 pub awaken_tool_contract::tool_batch::ToolWait::correlation_id: alloc::string::String
 pub awaken_tool_contract::tool_batch::ToolWait::kind: awaken_tool_contract::tool_batch::ToolWaitKind
+pub fn awaken_tool_contract::tool_batch::current_run_request(&awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot, &awaken_agent_contract::agent::run::Id, bool) -> core::result::Result<core::option::Option<awaken_agent_contract::agent::awaiting::review::CurrentRunRequest>, alloc::string::String>
 pub fn awaken_tool_contract::tool_batch::store_from_run_commands(alloc::vec::Vec<awaken_agent_contract::agent::state::Command>, &awaken_agent_contract::agent::run::Id) -> awaken_agent_contract::agent::state::Store
 pub mod awaken_tool_contract::tool_configuration
 pub struct awaken_tool_contract::tool_configuration::ToolConfigurationError
@@ -554,6 +566,7 @@ pub fn awaken_tool_contract::tool_batch::ActiveToolBatch::recorded_execution_dom
 impl awaken_tool_contract::tool_batch::ActiveToolBatch
 pub fn awaken_tool_contract::tool_batch::ActiveToolBatch::operation_for_message(&awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot, &awaken_agent_contract::agent::message::Message, &str) -> core::result::Result<core::option::Option<alloc::string::String>, awaken_tool_contract::tool_batch::ToolBatchError>
 pub fn awaken_tool_contract::tool_batch::ActiveToolBatch::recorded_batches<'a>(&'a [awaken_agent_contract::agent::state::Command], &'a awaken_agent_contract::agent::run::Id) -> impl core::iter::traits::iterator::Iterator<Item = core::result::Result<(usize, core::option::Option<awaken_tool_contract::tool_batch::ToolBatch>), awaken_tool_contract::tool_batch::ToolBatchError>> + 'a
+pub fn awaken_tool_contract::tool_batch::ActiveToolBatch::retained_operation_for_message(&awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot, &awaken_agent_contract::agent::message::Message, &str) -> core::result::Result<core::option::Option<alloc::string::String>, awaken_tool_contract::tool_batch::ToolBatchError>
 impl awaken_agent_contract::agent::state::StateKey for awaken_tool_contract::tool_batch::ActiveToolBatch
 pub type awaken_tool_contract::tool_batch::ActiveToolBatch::Value = core::option::Option<awaken_tool_contract::tool_batch::ToolBatch>
 pub const awaken_tool_contract::tool_batch::ActiveToolBatch::KEY: &'static str
@@ -608,6 +621,10 @@ pub fn awaken_tool_contract::tool_batch::ToolBatch::set_result_state(&mut self, 
 pub fn awaken_tool_contract::tool_batch::ToolBatch::set_returned_context(&mut self, &str, alloc::vec::Vec<awaken_agent_contract::agent::message::Message>) -> core::result::Result<(), awaken_tool_contract::tool_batch::ToolBatchError>
 pub fn awaken_tool_contract::tool_batch::ToolBatch::validate(&self) -> core::result::Result<(), awaken_tool_contract::tool_batch::ToolBatchError>
 pub fn awaken_tool_contract::tool_batch::ToolBatch::validate_awaiting_ticket(&self, &awaken_agent_contract::agent::thread::Id, &awaken_agent_contract::agent::awaiting::ResumeTicket) -> core::result::Result<(), awaken_tool_contract::tool_batch::ToolBatchWaitError>
+impl awaken_tool_contract::tool_batch::ToolBatch
+pub fn awaken_tool_contract::tool_batch::ToolBatch::captured_review(&self, &str) -> core::option::Option<&awaken_agent_contract::agent::awaiting::review::ToolApprovalReview>
+pub fn awaken_tool_contract::tool_batch::ToolBatch::for_step_with_descriptors_and_reviews(awaken_agent_contract::agent::run::Id, usize, impl core::iter::traits::collect::IntoIterator<Item = (awaken_tool_contract::tool::ToolCall, awaken_tool_contract::tool::ToolRecoveryPolicy, core::option::Option<alloc::string::String>)>, impl core::iter::traits::collect::IntoIterator<Item = (alloc::string::String, awaken_agent_contract::agent::awaiting::review::ToolApprovalReview)>) -> core::result::Result<Self, awaken_tool_contract::tool_batch::ToolBatchError>
+pub fn awaken_tool_contract::tool_batch::ToolBatch::for_step_with_reviews(awaken_agent_contract::agent::run::Id, usize, impl core::iter::traits::collect::IntoIterator<Item = (awaken_tool_contract::tool::ToolCall, awaken_tool_contract::tool::ToolRecoveryPolicy)>, impl core::iter::traits::collect::IntoIterator<Item = (alloc::string::String, awaken_agent_contract::agent::awaiting::review::ToolApprovalReview)>) -> core::result::Result<Self, awaken_tool_contract::tool_batch::ToolBatchError>
 impl awaken_tool_contract::tool_batch::ToolBatch
 pub fn awaken_tool_contract::tool_batch::ToolBatch::result_message_id(&self, &str) -> core::result::Result<awaken_agent_contract::agent::message::Id, awaken_tool_contract::tool_batch::ToolBatchError>
 impl<'de> serde_core::de::Deserialize<'de> for awaken_tool_contract::tool_batch::ToolBatch

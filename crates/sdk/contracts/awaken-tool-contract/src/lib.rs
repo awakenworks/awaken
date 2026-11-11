@@ -10,6 +10,7 @@
 //! Published SDK contract (ADR-0086): every context may read it, so its readers are not listed
 //! here; `cargo tree -e normal -i awaken-tool-contract` prints them.
 
+pub mod sensitive;
 pub mod tool;
 pub mod tool_batch;
 pub mod tool_configuration;
