@@ -462,3 +462,44 @@ UID/resourceVersion deletion preconditions. Do not delete Session Pods,
 Coordinator rows or Registry images. Reconciliation then reuses matching
 Registry destinations through the ordinary exact image-check path. Same-name
 old objects are rejected rather than overwritten or silently adopted.
+
+The Kubernetes build container reserves 100m CPU, 256 MiB memory and 1 GiB
+ephemeral storage, with independent limits of 2 CPU, 2 GiB memory and 8 GiB
+ephemeral storage. The recipe-only context EmptyDir is capped at 1 MiB.
+The shared Kubernetes Pod resource projection in `awaken-worker-fleet-kubernetes`
+owns quantity encoding for both build and Session Pods. Node admission still
+decides scheduling; a resource-terminated build cannot produce Ready.
+
+### Credential isolation amendment (2026-11-13)
+
+The canonical build Job uses the pinned complete Kaniko image for three serial
+roles: a trusted prefetch init container runs its bundled warmer, an untrusted
+build init container executes package RUN steps without any Registry credential
+mount, and the trusted main container pushes the regular-file image tarball.
+Only prefetch and push mount the explicitly selected Registry Secret. The build
+receives the prefetched base cache read-only, disables remote layer caching and
+push, and has an empty credential-helper selection. It cannot access the push
+receipt volume or another container's process namespace. The push phase never
+executes image contents; it refuses symlink/directory artifacts before reading.
+Its successful, trusted Kaniko push log supplies the digest record, followed by
+the existing mandatory independent kubelet digest check. The existing claim,
+lease, deadline and retry owner still encloses exactly one Kubernetes Job.
+
+Package-realization contract v3 requires both successful init terminations as
+well as the successful push container. Missing/failed/ambiguous init evidence or
+a credential-bearing build mount is rejected even with copied projection hashes.
+Older v1/v2 Job and ConfigMap incarnations require the same controlled retirement
+before reuse; existing Registry images can still follow the recovery path.
+
+### 2026-11-13 amendment: Offline cache resolution includes image indexes
+
+The same pinned Kaniko image already owns OCI-index caching. Prefetch and build
+explicitly enable `FF_KANIKO_CACHE_IMAGE_INDEX=true`: prefetch stores the original
+index and selected platform image, and the credential-free executor verifies
+the cached index digest before selecting its child. Single-manifest bases keep
+the existing cache path. No second manifest resolver, rewritten Dockerfile,
+credential mount in RUN, or global architecture override is added. Without
+this flag, a private index reference misses the child-only cache and attempts an
+unauthenticated registry lookup; the fixed contract keeps that lookup local.
+The corresponding Job test owns the cause/effect table and flag projection;
+actual pinned-image offline runs separately cover the manifest/index cases.
