@@ -48,3 +48,8 @@ authored ratchets; a copied phase inventory is not their source of truth.
 
 See [test design and execution](test-validation.md) for evidence boundaries and
 the owning architecture ADRs for component responsibilities.
+
+## Diagnostic source size
+
+Python source line counts are reported by the existing principle-status reader;
+they do not impose a growth ceiling or block a commit.
