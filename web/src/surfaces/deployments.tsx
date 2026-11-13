@@ -1,6 +1,9 @@
 // @formal surface requirement=platform.resilience.failure_safety
 // @formal reason: Deployment queries and mutations render externally scheduled work; UI state is not
 // @formal reason: failure-safety proof.
+import { textForLocale } from "../i18n";
+import ApiProblemNotice from "../components/app/ApiProblemNotice";
+import { text as uiText, useTranslationUpdates } from "../i18n";
 import { ArrowRight, Check, Plus } from "@awaken/ui/icons";
 import { InlineNotice, Button, Card } from "@awaken/ui";
 // Workspace · Deployments: schedule an Agent to run on a cron
@@ -11,19 +14,19 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Link, useParams } from "react-router";
 import { Modal, Pill, SelectField, TechnicalId, TextAreaField, TextField, useConfirm, useToast } from "../components/ui";
-import { api, ws } from "../lib/api/client";
-import type { AgentConfigList, CursorPage, Deployment, DeploymentRun, Environment, Page } from "../lib/api/types";
-import { useApp } from "../lib/app-state";
-import { visibleAgents } from "../lib/visible-agents";
+import { api, BUILTIN_LOCAL_ENVIRONMENT_ID, ws } from "../lib/api/client";
+import type { AgentConfigList, CursorPage, Deployment, DeploymentRun, Page } from "../lib/api/types";
+import { useApp, type Locale } from "../lib/app-state";
+import { localeTag } from "../lib/format";
+import { authoredAgents } from "../lib/visible-agents";
 import { dateTimeLabel, entityDisplayName, identifierLabel } from "../lib/presentation";
+import { sessionEnvironmentAvailable, useSessionEnvironments } from "../lib/session-environments";
+import SessionEnvironmentPicker from "../components/session/SessionEnvironmentPicker";
+import { PageNextStep } from "../components/app/PageIntentHeader";
 
-const WEEKDAYS = {
-  en: ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"],
-  zh: ["周日", "周一", "周二", "周三", "周四", "周五", "周六"],
-} as const;
 
-function cronTime(hour: number, minute: number, locale: "en" | "zh"): string {
-  return new Intl.DateTimeFormat(locale === "zh" ? "zh-CN" : "en-US", {
+function cronTime(hour: number, minute: number, locale: Locale): string {
+  return new Intl.DateTimeFormat(localeTag(locale), {
     hour: "numeric",
     minute: "2-digit",
     hour12: locale === "en",
@@ -34,32 +37,33 @@ function cronTime(hour: number, minute: number, locale: "en" | "zh"): string {
 /** Present the common schedules Awaken creates without hiding their exact cron.
  * Unusual expressions remain explicitly identified as cron instead of being
  * guessed into an inaccurate promise. */
-export function cronScheduleLabel(expression: string, locale: "en" | "zh"): string {
+export function cronScheduleLabel(expression: string, locale: Locale): string {
   const fields = expression.trim().split(/\s+/);
-  if (fields.length !== 5) return locale === "zh" ? "自定义 Cron 计划" : "Custom cron schedule";
+  if (fields.length !== 5) return textForLocale(locale, "Custom cron schedule");
   const [minuteText, hourText, dayOfMonth, month, dayOfWeek] = fields;
   const minute = Number(minuteText);
   const hour = Number(hourText);
   if (minuteText.startsWith("*/") && hourText === "*" && dayOfMonth === "*" && month === "*" && dayOfWeek === "*") {
     const interval = Number(minuteText.slice(2));
     if (Number.isInteger(interval) && interval > 0) {
-      return locale === "zh" ? `每 ${interval} 分钟` : `Every ${interval} minutes`;
+      return textForLocale(locale, "Every {value0} minutes", { values: { value0: interval } });
     }
   }
   if (!Number.isInteger(minute) || minute < 0 || minute > 59 || !Number.isInteger(hour) || hour < 0 || hour > 23) {
-    return locale === "zh" ? "自定义 Cron 计划" : "Custom cron schedule";
+    return textForLocale(locale, "Custom cron schedule");
   }
-  if (dayOfMonth !== "*" || month !== "*") return locale === "zh" ? "自定义 Cron 计划" : "Custom cron schedule";
+  if (dayOfMonth !== "*" || month !== "*") return textForLocale(locale, "Custom cron schedule");
   const time = cronTime(hour, minute, locale);
-  if (dayOfWeek === "*") return locale === "zh" ? `每天 ${time}` : `Every day at ${time}`;
-  if (dayOfWeek === "1-5") return locale === "zh" ? `工作日 ${time}` : `Weekdays at ${time}`;
+  if (dayOfWeek === "*") return textForLocale(locale, "Every day at {value0}", { values: { value0: time } });
+  if (dayOfWeek === "1-5") return textForLocale(locale, "Weekdays at {value0}", { values: { value0: time } });
   const weekday = Number(dayOfWeek) === 7 ? 0 : Number(dayOfWeek);
   if (Number.isInteger(weekday) && weekday >= 0 && weekday <= 6) {
-    return locale === "zh"
-      ? `每${WEEKDAYS.zh[weekday]} ${time}`
-      : `Every ${WEEKDAYS.en[weekday]} at ${time}`;
+    const day = new Intl.DateTimeFormat(localeTag(locale), {
+      weekday: locale === "zh" ? "short" : "long", timeZone: "UTC",
+    }).format(new Date(Date.UTC(2026, 0, 4 + weekday)));
+    return textForLocale(locale, "Every {value0} at {value1}", { values: { value0: day, value1: time } });
   }
-  return locale === "zh" ? "自定义 Cron 计划" : "Custom cron schedule";
+  return textForLocale(locale, "Custom cron schedule");
 }
 
 export function deploymentRunPresentation(run: DeploymentRun): "failed" | "session_created" | "starting" {
@@ -69,12 +73,13 @@ export function deploymentRunPresentation(run: DeploymentRun): "failed" | "sessi
 }
 
 function CreateModal({ onClose }: { onClose: () => void }) {
+  useTranslationUpdates();
   const app = useApp();
   const workspace = app.workspaceId;
   const qc = useQueryClient();
   const [name, setName] = useState("");
   const [agentId, setAgentId] = useState("");
-  const [envId, setEnvId] = useState("");
+  const [envId, setEnvId] = useState(BUILTIN_LOCAL_ENVIRONMENT_ID);
   const [expression, setExpression] = useState("0 20 * * 5");
   const [timezone, setTimezone] = useState("UTC");
   const [message, setMessage] = useState("Run the scheduled task.");
@@ -85,10 +90,7 @@ function CreateModal({ onClose }: { onClose: () => void }) {
     queryKey: ["config-agents", workspace],
     queryFn: () => api.get<AgentConfigList>(ws("/v1/config/agents")),
   });
-  const envs = useQuery({
-    queryKey: ["environments", workspace],
-    queryFn: () => api.get<Page<Environment>>(ws("/v1/environments")),
-  });
+  const envs = useSessionEnvironments();
 
   const create = useMutation({
     mutationFn: () =>
@@ -106,16 +108,16 @@ function CreateModal({ onClose }: { onClose: () => void }) {
   });
 
   return (
-    <Modal title={app.t("New deployment", "新建部署")} onClose={onClose}>
+    <Modal title={uiText("New deployment")} onClose={onClose}>
         <TextField
-          label={app.t("Name", "名称")}
+          label={uiText("Name")}
           value={name}
           onChange={(e) => setName(e.target.value)}
-          placeholder="nightly-report"
+          placeholder={uiText("nightly-report")}
         />
-        <SelectField label={app.t("Agent", "智能体")} value={agentId} onChange={(e) => setAgentId(e.target.value)}>
-          <option value="">{app.t("Select an agent…", "选择智能体…")}</option>
-          {visibleAgents(agents.data?.data)
+        <SelectField label={uiText("Agent")} value={agentId} onChange={(e) => setAgentId(e.target.value)}>
+          <option value="">{uiText("Select an agent…")}</option>
+          {authoredAgents(agents.data?.data)
             .filter((a) => a.published)
             .map((a) => (
               <option key={a.id} value={a.id}>
@@ -123,41 +125,36 @@ function CreateModal({ onClose }: { onClose: () => void }) {
               </option>
             ))}
         </SelectField>
-        <SelectField label={app.t("Environment", "运行环境")} value={envId} onChange={(e) => setEnvId(e.target.value)}>
-          <option value="">{app.t("Select an environment…", "选择运行环境…")}</option>
-          {(envs.data?.data ?? []).map((v) => (
-            <option key={v.id} value={v.id}>
-              {entityDisplayName(v.name, identifierLabel(v.id))}
-            </option>
-          ))}
-        </SelectField>
+        <SessionEnvironmentPicker value={envId} onChange={setEnvId} environments={envs.data?.data}
+          disabled={create.isPending} error={envs.error instanceof Error ? envs.error : null}
+          onRetry={() => void envs.refetch()} />
         <div className="ui-field">
-          <label>{app.t("Cron expression", "Cron 表达式")}</label>
+          <label>{uiText("Cron expression")}</label>
           <input className="ui-input mono" value={expression} onChange={(e) => setExpression(e.target.value)} placeholder="0 20 * * 5" />
           <span className="mut">
-            {cronScheduleLabel(expression, app.locale)} · {app.t("Each firing creates a separate Session.", "每次触发都会创建独立会话。")}
+            {cronScheduleLabel(expression, app.locale)} · {uiText("Each firing creates a separate Session.")}
           </span>
         </div>
         <TextField
-          label={app.t("Timezone", "时区")}
+          label={uiText("Timezone")}
           mono
           value={timezone}
           onChange={(e) => setTimezone(e.target.value)}
           placeholder="UTC"
         />
         <TextAreaField
-          label={app.t("Kickoff message", "启动消息")}
+          label={uiText("Kickoff message")}
           rows={3}
           value={message}
           onChange={(e) => setMessage(e.target.value)}
         />
-        {create.error instanceof Error && <div className="err">{create.error.message}</div>}
+        {create.error instanceof Error && <ApiProblemNotice error={create.error} />}
         <div className="row" style={{ justifyContent: "flex-end" }}>
           <Button onClick={onClose}>
-            {app.t("Cancel", "取消")}
+            {uiText("Cancel")}
           </Button>
-          <Button variant="primary" disabled={create.isPending || !agentId || !envId} onClick={() => create.mutate()}>
-            {app.t("Create", "创建")}
+          <Button variant="primary" disabled={create.isPending || !agentId || !sessionEnvironmentAvailable(envId, envs.data?.data)} onClick={() => create.mutate()}>
+            {uiText("Create")}
           </Button>
         </div>
     </Modal>
@@ -165,6 +162,7 @@ function CreateModal({ onClose }: { onClose: () => void }) {
 }
 
 export default function DeploymentsSurface() {
+  useTranslationUpdates();
   const app = useApp();
   const { ws: wsId = "default" } = useParams();
   const qc = useQueryClient();
@@ -190,14 +188,14 @@ export default function DeploymentsSurface() {
       void qc.invalidateQueries({ queryKey: ["deployments", wsId] });
       void qc.invalidateQueries({ queryKey: ["deployment-runs", wsId] });
     },
-    onError: (cause) => toast.err(cause instanceof Error ? cause.message : String(cause)),
+    onError: (cause) => toast.err(cause instanceof Error ? cause : String(cause)),
   });
   const runAction = async (id: string, action: string) => {
     if (action === "archive") {
       const approved = await confirm({
-        title: app.t("Archive this deployment?", "归档该部署？"),
-        body: app.t("Its schedule will stop. Existing runs and sessions remain available.", "它的计划将停止；已有运行和会话仍会保留。"),
-        confirmLabel: app.t("Archive", "归档"),
+        title: uiText("Archive this deployment?"),
+        body: uiText("Its schedule will stop. Existing runs and sessions remain available."),
+        confirmLabel: uiText("Archive"),
       });
       if (!approved) return;
     }
@@ -210,19 +208,19 @@ export default function DeploymentsSurface() {
       <div className="row" style={{ justifyContent: "space-between" }}>
         <span />
         <Button variant="primary" onClick={() => setCreating(true)}>
-          <Plus /> {app.t("New deployment", "新建部署")}
+          <Plus /> {uiText("New deployment")}
         </Button>
       </div>
-      {deployments.error instanceof Error && <div className="err">{deployments.error.message}</div>}
+      {deployments.error instanceof Error && <ApiProblemNotice intent="read" error={deployments.error} actions={<Button onClick={() => void deployments.refetch()}>{uiText("Try again")}</Button>} />}
       {lastRun && (
         <InlineNotice tone="info" icon={<Check />}>
           <span>
-            {app.t("Deployment run created.", "部署运行已创建。")}
-            {lastRun.session_id ? <>
-              {" "}<Link to={`/w/${wsId}/sessions/${lastRun.session_id}`}>{app.t("Open Session", "打开会话")}</Link>
-            </> : null}
+            {uiText("Deployment run created.")}
+            {(lastRun.session_id ? <>
+              {" "}<Link to={`/w/${wsId}/sessions/${lastRun.session_id}`}>{uiText("Open Session")}</Link>
+            </> : null)}
             <TechnicalId value={[lastRun.id, lastRun.session_id].filter(Boolean).join(" · ")} />
-            {lastRun.error ? <span className="err"> · {lastRun.error.message ?? lastRun.error.type}</span> : null}
+            {(lastRun.error ? <span className="err"> · {lastRun.error.message ?? lastRun.error.type}</span> : null)}
           </span>
         </InlineNotice>
       )}
@@ -230,26 +228,26 @@ export default function DeploymentsSurface() {
         <table className="ui-data-grid__table">
           <thead>
             <tr>
-              <th>{app.t("Deployment", "部署")}</th>
-              <th>{app.t("Schedule", "计划")}</th>
-              <th>{app.t("Next run", "下次运行")}</th>
+              <th>{uiText("Deployment")}</th>
+              <th>{uiText("Schedule")}</th>
+              <th>{uiText("Next run")}</th>
               <th />
             </tr>
           </thead>
           <tbody>
             {rows.map((d) => (
               <tr key={d.id}>
-                <td data-label={app.t("Deployment", "部署")}><strong>{entityDisplayName(d.name, identifierLabel(d.id))}</strong><TechnicalId value={d.id} /></td>
-                <td data-label={app.t("Schedule", "计划")}>
+                <td data-label={uiText("Deployment")}><strong>{entityDisplayName(d.name, identifierLabel(d.id))}</strong><TechnicalId value={d.id} /></td>
+                <td data-label={uiText("Schedule")}>
                   <strong>{cronScheduleLabel(d.schedule.expression, app.locale)}</strong>
                   <div className="mut" style={{ fontSize: 12, marginTop: 3 }}>
                     {d.schedule.timezone} · <code>{d.schedule.expression}</code>
                   </div>
                 </td>
-                <td data-label={app.t("Next run", "下次运行")} className="mut">{dateTimeLabel(d.schedule.upcoming_runs_at?.[0], app.locale)}</td>
+                <td data-label={uiText("Next run")} className="mut">{dateTimeLabel(d.schedule.upcoming_runs_at?.[0], app.locale)}</td>
                 <td className="responsive-table-actions" style={{ textAlign: "right" }}>
-                  {d.archived_at ? (
-                    <Pill tone="neutral">{app.t("archived", "已归档")}</Pill>
+                  {(d.archived_at ? (
+                    <Pill tone="neutral">{uiText("archived")}</Pill>
                   ) : (
                     <div className="row" style={{ justifyContent: "flex-end" }}>
                       <Button
@@ -258,7 +256,7 @@ export default function DeploymentsSurface() {
                         disabled={act.isPending}
                         onClick={() => void runAction(d.id, "run")}
                       >
-                        {app.t("Run once", "立即运行")}
+                        {uiText("Run once")}
                       </Button>
                       <Button
                         variant="ghost"
@@ -266,7 +264,7 @@ export default function DeploymentsSurface() {
                         disabled={act.isPending}
                         onClick={() => void runAction(d.id, d.paused_reason ? "unpause" : "pause")}
                       >
-                        {d.paused_reason ? app.t("Unpause", "恢复") : app.t("Pause", "暂停")}
+                        {(d.paused_reason ? uiText("Unpause") : uiText("Pause"))}
                       </Button>
                       <Button
                         variant="ghost"
@@ -274,17 +272,18 @@ export default function DeploymentsSurface() {
                         disabled={act.isPending}
                         onClick={() => void runAction(d.id, "archive")}
                       >
-                        {app.t("Archive", "归档")}
+                        {uiText("Archive")}
                       </Button>
                     </div>
-                  )}
+                  ))}
                 </td>
               </tr>
             ))}
-            {rows.length === 0 && (
+            {!deployments.error && rows.length === 0 && (
               <tr>
                 <td colSpan={4} className="mut">
-                  {deployments.isLoading ? "…" : app.t("No Deployments yet. Create one after its Agent has completed a successful Session.", "还没有 Deployment。请先让 Agent 完成一次成功会话，再创建持续运行任务。")}
+                  {(deployments.isLoading ? "…" : uiText("No Deployments yet. Create one after its Agent has completed a successful Session."))}
+                  {!deployments.isLoading && <PageNextStep />}
                 </td>
               </tr>
             )}
@@ -292,21 +291,18 @@ export default function DeploymentsSurface() {
         </table>
       </Card>
       <div style={{ marginTop: 18 }}>
-        <h2 className="section-title">{app.t("Recent deployment runs", "最近部署运行")}</h2>
-        <p className="hint">{app.t(
-          "Every scheduled or manual trigger remains visible and links to the Session it created.",
-          "每次计划或手动触发都会保留，并可打开它创建的 Session。",
-        )}</p>
+        <h2 className="section-title">{uiText("Recent deployment runs")}</h2>
+        <p className="hint">{uiText("Every scheduled or manual trigger remains visible and links to the Session it created.")}</p>
       </div>
-      {runs.error instanceof Error && <div className="err">{runs.error.message}</div>}
+      {runs.error instanceof Error && <ApiProblemNotice intent="read" error={runs.error} />}
       <Card className="responsive-table-card" style={{ padding: 0 }}>
         <table className="ui-data-grid__table">
           <thead>
             <tr>
-              <th>{app.t("Deployment", "部署")}</th>
-              <th>{app.t("Trigger", "触发方式")}</th>
-              <th>{app.t("Result", "结果")}</th>
-              <th>{app.t("Created", "创建时间")}</th>
+              <th>{uiText("Deployment")}</th>
+              <th>{uiText("Trigger")}</th>
+              <th>{uiText("Result")}</th>
+              <th>{uiText("Created")}</th>
             </tr>
           </thead>
           <tbody>
@@ -315,35 +311,33 @@ export default function DeploymentsSurface() {
               const result = deploymentRunPresentation(run);
               return (
                 <tr key={run.id}>
-                  <td data-label={app.t("Deployment", "部署")}>
+                  <td data-label={uiText("Deployment")}>
                     <strong>{entityDisplayName(deployment?.name, identifierLabel(run.deployment_id))}</strong>
                     <TechnicalId value={run.id} />
                   </td>
-                  <td data-label={app.t("Trigger", "触发方式")}>
+                  <td data-label={uiText("Trigger")}>
                     <Pill tone="neutral">
-                      {run.trigger_context?.type === "schedule"
-                        ? app.t("scheduled", "计划触发")
-                        : app.t("manual", "手动触发")}
+                      {(run.trigger_context?.type === "schedule" ? uiText("scheduled") : uiText("manual"))}
                     </Pill>
                   </td>
-                  <td data-label={app.t("Result", "结果")}>
-                    {result === "failed" ? (
-                      <span><Pill tone="danger">{app.t("failed", "失败")}</Pill><span className="err"> {run.error?.message ?? run.error?.type}</span></span>
-                    ) : result === "session_created" ? (
+                  <td data-label={uiText("Result")}>
+                    {(result === "failed" ? (
+                      <span><Pill tone="danger">{uiText("failed")}</Pill><span className="err"> {run.error?.message ?? run.error?.type}</span></span>
+                    ) : (result === "session_created" ? (
                       <span className="row">
-                        <Pill tone="ok">{app.t("Session created", "已创建 Session")}</Pill>
-                        <Link to={`/w/${wsId}/sessions/${run.session_id}`}>{app.t("Open Session", "打开 Session")} <ArrowRight /></Link>
+                        <Pill tone="ok">{uiText("Session created")}</Pill>
+                        <Link to={`/w/${wsId}/sessions/${run.session_id}`}>{uiText("Open Session")} <ArrowRight /></Link>
                       </span>
                     ) : (
-                      <Pill tone="warn">{app.t("starting", "启动中")}</Pill>
-                    )}
+                      <Pill tone="warn">{uiText("starting")}</Pill>
+                    )))}
                   </td>
-                  <td data-label={app.t("Created", "创建时间")} className="mut">{dateTimeLabel(run.created_at, app.locale)}</td>
+                  <td data-label={uiText("Created")} className="mut">{dateTimeLabel(run.created_at, app.locale)}</td>
                 </tr>
               );
             })}
             {(runs.data?.data.length ?? 0) === 0 && (
-              <tr><td colSpan={4} className="mut">{runs.isLoading ? "…" : app.t("No Deployment runs yet. Use Run once to verify the first result before relying on the schedule.", "还没有 Deployment Run。请先“立即运行”验证首个结果，再依赖计划调度。")}</td></tr>
+              <tr><td colSpan={4} className="mut">{(runs.isLoading ? "…" : uiText("No Deployment runs yet. Use Run once to verify the first result before relying on the schedule."))}</td></tr>
             )}
           </tbody>
         </table>

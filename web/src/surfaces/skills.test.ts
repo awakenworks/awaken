@@ -1,29 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { skillNeedsSandbox, skillRuntimeFromTar } from "./skills";
+import { exactSkillVersion, skillNeedsSandbox, skillRuntimeFromTar } from "../lib/skill-bundle";
 
-function tar(entries: Array<[string, string, number?]>): Uint8Array {
-  const encoder = new TextEncoder();
-  const chunks = entries.map(([path, content, mode = 0o644]) => {
-    const body = encoder.encode(content);
-    const chunk = new Uint8Array(512 + Math.ceil(body.length / 512) * 512);
-    chunk.set(encoder.encode(path), 0);
-    chunk.set(encoder.encode(`${mode.toString(8).padStart(7, "0")}\0`), 100);
-    chunk.set(encoder.encode(`${body.length.toString(8).padStart(11, "0")}\0`), 124);
-    chunk[156] = "0".charCodeAt(0);
-    chunk.set(body, 512);
-    return chunk;
-  });
-  const size = chunks.reduce((total, chunk) => total + chunk.length, 1024);
-  const archive = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    archive.set(chunk, offset);
-    offset += chunk.length;
-  }
-  return archive;
-}
+import { skillTarFixture as tar } from "../../test-support/skill-fixtures";
 
 describe("Skill Sandbox requirement", () => {
+  it("retains exact opaque ordinals without latest aliases or numeric rounding", () => {
+    // DT-SKILL-VERSION: positive decimal u64 wire strings -> verbatim; safe
+    // numeric ordinals -> exact string; aliases, unsafe numbers, zero, overflow
+    // and malformed coordinates -> explicit refusal before content loading.
+    for (const version of ["1", "18446744073709551615"]) expect(exactSkillVersion(version)).toBe(version);
+    expect(exactSkillVersion(7)).toBe("7");
+    for (const invalid of [undefined, null, 0, -1, 1.2, 9007199254740992, "latest", "0", "01", "18446744073709551616", "1/../2"]) expect(() => exactSkillVersion(invalid)).toThrow("exact Skill version");
+  });
   it("keeps a single instruction-only SKILL.md in the Brain", () => {
     expect(skillNeedsSandbox(["SKILL.md"], "---\nenvironment: instruction-only\n---\nThink.")).toBe(false);
   });

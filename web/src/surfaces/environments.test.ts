@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { ApiClientError } from "../lib/api/client";
 import { readFileSync } from "node:fs";
-import { buildDeferredSandboxPolicy, buildEnvironmentConfig, buildEnvironmentUpdateConfig, isolationLabel, networkingLabel } from "./environments";
+import { buildDeferredSandboxPolicy, buildEnvironmentConfig, buildEnvironmentUpdateConfig, isolationLabel, networkingLabel, environmentCommandNeedsRead } from "./environments";
 
 const environmentSource = readFileSync(new URL("./environments.tsx", import.meta.url), "utf8");
 
@@ -45,7 +46,7 @@ describe("buildDeferredSandboxPolicy", () => {
   // UI decision table:
   // U1 cloud/eager and U3 self-hosted/eager -> Environment only, no policy.
   // U2 cloud/on_tool_use -> fail closed before writing a policy.
-  // U4 self-hosted/on_tool_use -> exact active v1 policy for later binding.
+  // U4 self-hosted/on_tool_use -> exact active v1 policy before one atomic Environment create.
   it.each([
     ["cloud", "eager"],
     ["self_hosted", "eager"],
@@ -76,6 +77,19 @@ describe("isolationLabel", () => {
 
   it("presents networking values as readable UI copy", () => {
     expect(networkingLabel({ type: "cloud", networking: { type: "limited" } })).toBe("Allowlist");
-    expect(networkingLabel({ type: "self_hosted" }, true)).toBe("由 Provider 决定");
+    expect(networkingLabel({ type: "self_hosted" }, "zh")).toBe("由 Provider 决定");
+  });
+});
+
+
+describe("unkeyed Environment recovery", () => {
+  it("offers a fresh read for unknown or committed results and never replays the write", () => {
+    // U1 explicit precommit rejection -> editable; U2 missing response/outage
+    // -> frozen intent + read; U3 commit receipt (even legacy 409) -> read.
+    for (const status of [400, 401, 403, 404, 409, 422]) expect(environmentCommandNeedsRead(new ApiClientError(status, "rejected", "detail"))).toBe(false);
+    for (const error of [new Error("network lost"), new ApiClientError(503, "unavailable", "detail")]) expect(environmentCommandNeedsRead(error)).toBe(true);
+    const committed = new ApiClientError(409, "conflict", "detail");
+    committed.environmentCommit = { id: "env_original" };
+    expect(environmentCommandNeedsRead(committed)).toBe(true);
   });
 });

@@ -1,26 +1,28 @@
 // @formal surface requirement=credential.lifecycle.credential_lifecycle
 // @formal reason: Provider connection authoring coordinates credential lifecycle effects outside formal
 // @formal reason: browser proof.
+import { text as uiText, textForLocale, useTranslationUpdates, RichText as UiText } from "../i18n";
+import ApiProblemNotice from "../components/app/ApiProblemNotice";
 import { Check, ExternalLink } from "@awaken/ui/icons";
-import { InlineNotice, Button, Card } from "@awaken/ui";
+import { InlineNotice, Button } from "@awaken/ui";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { SecretField, SelectField, TextField } from "../components/ui";
-import { api, workspaceFields, ws } from "../lib/api/client";
+import { api, ApiClientError, workspaceFields, ws } from "../lib/api/client";
 import type {
   CredentialSource,
-  ProviderCatalog,
   ProviderConnectionView,
   ProviderConnectionSummary,
   ProviderDriverDescriptor,
 } from "../lib/api/types";
-import { useApp } from "../lib/app-state";
+import { useApp, type Locale } from "../lib/app-state";
 
 interface ProviderConnectionPanelProps {
   credentials: CredentialSource[];
   descriptors: ProviderDriverDescriptor[];
-  connections: ProviderConnectionSummary[];
-  catalog?: ProviderCatalog;
+  initialProvider?: string;
+  onConnected?: (connection: ProviderConnectionView) => void;
+  onCommandLocked?: (locked: boolean) => void;
 }
 
 interface ProviderDraft {
@@ -30,27 +32,26 @@ interface ProviderDraft {
   dialect: string;
 }
 
-function connectionStatusLabel(
-  status: ProviderConnectionSummary["status"] | undefined,
-  t: (en: string, zh: string) => string,
+export function connectionStatusLabel(
+  status: ProviderConnectionSummary["status"] | undefined
 ) {
   switch (status) {
-    case "ready": return t("Ready", "可用");
-    case "connected": return t("Connected", "已连接");
-    case "stale": return t("Needs recheck", "需要重新检查");
-    case "needs_attention": return t("Needs attention", "需要处理");
-    case "unavailable": return t("Unavailable", "不可用");
-    default: return t("Not connected", "未连接");
+    case "ready": return uiText("Ready");
+    case "connected": return uiText("Connected");
+    case "stale": return uiText("Needs recheck");
+    case "needs_attention": return uiText("Needs attention");
+    case "unavailable": return uiText("Unavailable");
+    default: return uiText("Not connected");
   }
 }
 
-function dialectLabel(dialect: string, t: (en: string, zh: string) => string) {
+function dialectLabel(dialect: string) {
   switch (dialect) {
-    case "anthropic_messages": return t("Anthropic Messages", "Anthropic Messages 格式");
-    case "open_ai_responses": return t("OpenAI Responses", "OpenAI Responses 格式");
-    case "open_ai_chat": return t("OpenAI Chat Completions", "OpenAI Chat Completions 格式");
-    case "gemini": return t("Gemini API", "Gemini API 格式");
-    case "vertex_gemini": return t("Vertex AI Gemini", "Vertex AI Gemini 格式");
+    case "anthropic_messages": return uiText("Anthropic Messages");
+    case "open_ai_responses": return uiText("OpenAI Responses");
+    case "open_ai_chat": return uiText("OpenAI Chat Completions");
+    case "gemini": return uiText("Gemini API");
+    case "vertex_gemini": return uiText("Vertex AI Gemini");
     default: return dialect;
   }
 }
@@ -62,9 +63,8 @@ function credentialLabel(credential: CredentialSource) {
   return storedLabel?.replaceAll("-", " ") || credential.env_key || credential.provider_id || credential.id;
 }
 
-export function providerModelCountLabel(count: number, locale: "en" | "zh"): string {
-  if (locale === "zh") return `${count} 个模型`;
-  return `${count} ${count === 1 ? "model" : "models"}`;
+export function providerModelCountLabel(count: number, locale: Locale): string {
+  return textForLocale(locale, count === 1 ? "{value0} model" : "{value0} models", { values: { value0: count } });
 }
 
 export function providerDraftDefaults(descriptor: ProviderDriverDescriptor) {
@@ -116,20 +116,22 @@ export function credentialReusableForProvider(
 export default function ProviderConnectionPanel({
   credentials,
   descriptors,
-  connections,
-  catalog,
+  initialProvider,
+  onConnected,
+  onCommandLocked,
 }: ProviderConnectionPanelProps) {
+  useTranslationUpdates();
   const app = useApp();
   const workspace = app.workspaceId;
   const qc = useQueryClient();
   const [draft, setDraft] = useState<ProviderDraft>({
-    provider: "anthropic",
+    provider: initialProvider ?? "",
     endpointName: "",
     baseUrl: "",
     dialect: "anthropic_messages",
   });
   const [apiKey, setApiKey] = useState("");
-  const [credentialName, setCredentialName] = useState("Anthropic · primary");
+  const [credentialName, setCredentialName] = useState("");
   const [authMode, setAuthMode] = useState<"api_key" | "oauth" | "existing">(
     "api_key",
   );
@@ -142,72 +144,78 @@ export default function ProviderConnectionPanel({
   );
 
   const selectDescriptor = (descriptor: ProviderDriverDescriptor) => {
-    const existing = credentials.find(
-      (credential) =>
-        credential.status === "active" &&
-        credential.provider_id === descriptor.provider_kind,
-    );
-    const savedConnection = connections.find((connection) => connection.provider_id === descriptor.provider_kind);
-    const savedEndpoint = savedConnection?.endpoint_ids
-      .map((id) => catalog?.endpoints[id])
-      .find(Boolean);
+    const reusable = credentials.filter((credential) => credentialReusableForProvider(credential, descriptor));
+    const existing = reusable.length === 1 ? reusable[0] : undefined;
     const defaults = providerDraftDefaults(descriptor);
     setDraft({
       ...draft,
       ...defaults,
-      ...(savedEndpoint ? { baseUrl: savedEndpoint.base_url ?? defaults.baseUrl, dialect: savedEndpoint.dialect } : {}),
     });
     setConfiguration(providerConfigurationDefaults(descriptor));
     setApiKey("");
     setCredentialName(`${descriptor.display_name} · primary`);
-    setAuthMode(existing ? "existing" : descriptor.auth_methods[0] ?? "api_key");
+    setAuthMode(reusable.length ? "existing" : descriptor.auth_methods[0] ?? "api_key");
     setSyncCredential(existing?.id ?? "");
   };
 
   useEffect(() => {
     if (initialized.current || descriptors.length === 0) return;
     initialized.current = true;
-    selectDescriptor(
-      descriptors.find((descriptor) => descriptor.provider_kind === draft.provider)
-        ?? descriptors[0],
-    );
+    const initial = descriptors.find((descriptor) => descriptor.provider_kind === initialProvider)
+      ?? (descriptors.length === 1 ? descriptors[0] : undefined);
+    if (initial) selectDescriptor(initial);
   // Initialization follows the first authoritative descriptor snapshot only.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [descriptors]);
+  }, [descriptors, initialProvider]);
 
+  const command = () => ({
+    idempotency_key: idempotencyKey,
+    ...workspaceFields(workspace),
+    provider_id: draft.provider,
+    display_name: selectedDescriptor?.display_name ?? draft.provider,
+    credential_name: credentialName.trim() || (draft.provider + " primary"),
+    dialect: draft.dialect,
+    ...(draft.endpointName ? { endpoint_name: draft.endpointName } : {}),
+    base_url: providerConnectionBaseUrl(draft, selectedDescriptor),
+    configuration,
+    timeout_secs: 60,
+    ...(authMode === "api_key" ? { secret: apiKey } : {}),
+    ...(authMode === "oauth" ? { oauth_helper: "gcloud" } : {}),
+    ...(authMode === "existing" && syncCredential ? { credential_source_id: syncCredential } : {}),
+  });
+  const attempt = useRef<ReturnType<typeof command> | null>(null);
   const connect = useMutation({
     mutationFn: () => {
+      attempt.current ??= command();
       return api.post<ProviderConnectionView>(
         ws("/v1/config/provider-connections"),
-        {
-          idempotency_key: idempotencyKey,
-          ...workspaceFields(workspace),
-          provider_id: draft.provider,
-          display_name: selectedDescriptor?.display_name ?? draft.provider,
-          credential_name: credentialName.trim() || `${draft.provider} primary`,
-          dialect: draft.dialect,
-          ...(draft.endpointName ? { endpoint_name: draft.endpointName } : {}),
-          base_url: providerConnectionBaseUrl(draft, selectedDescriptor),
-          configuration,
-          timeout_secs: 60,
-          ...(authMode === "api_key" ? { secret: apiKey } : {}),
-          ...(authMode === "oauth" ? { oauth_helper: "gcloud" } : {}),
-          ...(authMode === "existing" && syncCredential
-            ? { credential_source_id: syncCredential }
-            : {}),
-        },
+        attempt.current,
       );
     },
-    onSuccess: (connection) => {
+    onError: (error) => {
+      if (error instanceof ApiClientError && [400, 401, 403, 404, 409, 422].includes(error.status)) attempt.current = null;
+    },
+    onSuccess: async (connection) => {
+      attempt.current = null;
       setIdempotencyKey(crypto.randomUUID());
       setApiKey("");
       setSyncCredential(connection.credential.id);
       setAuthMode("existing");
-      void qc.invalidateQueries({ queryKey: ["catalog", workspace] });
-      void qc.invalidateQueries({ queryKey: ["credentials", workspace] });
-      void qc.invalidateQueries({ queryKey: ["provider-connections", workspace] });
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["catalog", workspace] }),
+        qc.invalidateQueries({ queryKey: ["credentials", workspace] }),
+        qc.invalidateQueries({ queryKey: ["provider-connections", workspace] }),
+        qc.invalidateQueries({ queryKey: ["executable-models", workspace] }),
+      ]);
+      onConnected?.(connection);
     },
   });
+  const unconfirmed = connect.isError && attempt.current !== null;
+  const locked = connect.isPending || unconfirmed;
+  useEffect(() => {
+    onCommandLocked?.(locked);
+    return () => onCommandLocked?.(false);
+  }, [locked, onCommandLocked]);
 
   const reusableCredentials = credentials.filter((credential) =>
     credentialReusableForProvider(credential, selectedDescriptor),
@@ -227,102 +235,71 @@ export default function ProviderConnectionPanel({
     !requiredConfigurationMissing &&
     (authMode === "existing" ? !!syncCredential : newAuthenticationReady);
 
+  const configurationFields = (advanced: boolean) =>
+    (selectedDescriptor?.configuration_fields ?? [])
+      .filter((field) => field.kind !== "secret" && Boolean(field.advanced) === advanced)
+      .map((field) => (
+        <TextField key={field.key} label={field.label} mono placeholder={field.placeholder ?? undefined}
+          value={field.key === "base_url" ? draft.baseUrl : configuration[field.key] ?? ""}
+          onChange={(event) => {
+            if (field.key === "base_url") setDraft({ ...draft, baseUrl: event.target.value });
+            else setConfiguration({ ...configuration, [field.key]: event.target.value });
+          }} />
+      ));
+
   return (
-    <>
-      <Card>
-        <h2>{app.t("Provider connections", "供应商连接")}</h2>
+      <div className="model-connection-form">
         <p className="hint">
-          {app.t(
-            "Choose a provider and authentication method. Verify & import models checks the credential and endpoint before making the models available to Agents.",
-            "选择供应商和认证方式。“验证并导入模型”会先检查凭证与端点，再将模型提供给 Agent。",
-          )}
+          {uiText("Choose a provider and authentication method. Verify & import models checks the credential and endpoint before making the models available to Agents.")}
         </p>
-        <div className="row" style={{ marginBottom: 14 }}>
-          {descriptors.map((descriptor) => {
-            const connection = connections.find(
-              (item) => item.provider_id === descriptor.provider_kind,
-            );
-            return (
-              <Button
-                key={descriptor.provider_kind}
-                variant={
-                  draft.provider === descriptor.provider_kind ? "primary" : "ghost"
-                }
-                onClick={() => selectDescriptor(descriptor)}
-              >
-                {descriptor.display_name}
-                <span className="mut" style={{ marginLeft: 6 }}>
-                  {connectionStatusLabel(connection?.status, app.t)}
-                  {connection?.active_models
-                    ? ` · ${providerModelCountLabel(connection.active_models, app.locale)}`
-                    : ""}
-                </span>
-              </Button>
-            );
-          })}
-        </div>
-        <div className="row" style={{ alignItems: "flex-end" }}>
-          {(selectedDescriptor?.configuration_fields ?? [])
-            .filter((field) => field.kind !== "secret" && !field.advanced)
-            .map((field) => (
-              <TextField
-                key={field.key}
-                label={field.label}
-                mono
-                placeholder={field.placeholder ?? undefined}
-                value={
-                  field.key === "base_url"
-                    ? draft.baseUrl
-                    : configuration[field.key] ?? ""
-                }
-                onChange={(event) => {
-                  if (field.key === "base_url") {
-                    setDraft({ ...draft, baseUrl: event.target.value });
-                  } else {
-                    setConfiguration({
-                      ...configuration,
-                      [field.key]: event.target.value,
-                    });
-                  }
-                }}
-              />
-            ))}
-          <span className="ui-field">
-            <label>{app.t("Authentication", "认证方式")}</label>
-            <span className="row">
+        <fieldset disabled={locked} className="model-connection-fields">
+        <SelectField label={uiText("Provider")} value={draft.provider} onChange={(event) => {
+          const descriptor = descriptors.find((entry) => entry.provider_kind === event.target.value);
+          if (descriptor) selectDescriptor(descriptor);
+        }}>
+          <option value="">{uiText("Choose a provider")}</option>
+          {descriptors.map((descriptor) => <option key={descriptor.provider_kind} value={descriptor.provider_kind}>{descriptor.display_name}</option>)}
+        </SelectField>
+        {selectedDescriptor && <>
+          <div className="model-connection-grid">{configurationFields(false)}</div>
+          <fieldset className="model-connection-auth">
+            <legend>{uiText("Authentication")}</legend>
+            <div className="row">
               {(selectedDescriptor?.auth_methods ?? []).map((method) => (
                 <Button
                   key={method}
                   variant={authMode === method ? "primary" : "ghost"}
+                  aria-pressed={authMode === method}
                   onClick={() => {
                     setAuthMode(method);
                     setSyncCredential("");
                   }}
                 >
-                  {method === "oauth"
-                    ? app.t("Use gcloud login", "使用 gcloud 登录")
-                    : app.t("New API key", "新 API Key")}
+                  {(method === "oauth" ? uiText("Use gcloud login") : uiText("New API key"))}
                 </Button>
               ))}
-              <Button
+              {reusableCredentials.length > 0 && <Button
                 variant={authMode === "existing" ? "primary" : "ghost"}
-                disabled={reusableCredentials.length === 0}
+                aria-pressed={authMode === "existing"}
                 onClick={() => setAuthMode("existing")}
               >
-                {app.t("Use existing", "复用已有凭证")}
-              </Button>
-            </span>
-          </span>
+                {uiText("Use existing")}
+              </Button>}
+            </div>
+          </fieldset>
           {authMode === "api_key" && (
-            <>
+            <div className="model-connection-secret">
               <TextField
-                label={app.t("Credential name", "凭证名称")}
+                label={uiText("Credential name")}
                 value={credentialName}
-                placeholder={app.t("Provider · purpose", "供应商 · 用途")}
+                placeholder={uiText("Provider · purpose")}
+                hint={uiText("A label to identify this provider account later.")}
                 onChange={(event) => setCredentialName(event.target.value)}
               />
+              <p className="hint">{uiText("Create an API key in your provider's console, then paste it here. This is not an Awaken service API key.")}</p>
               <SecretField
-                label={app.t("API key (write-only)", "API Key（仅写入）")}
+                key={draft.provider}
+                label={uiText("API key (write-only)")}
                 hasStored={false}
                 onChange={(intent) => setApiKey(intent.value ?? "")}
               />
@@ -333,74 +310,47 @@ export default function ProviderConnectionPanel({
                   target="_blank"
                   rel="noreferrer"
                 >
-                  {app.t(
-                    `Get an API key from ${selectedDescriptor.display_name}`,
-                    `前往 ${selectedDescriptor.display_name} 获取 API Key`,
-                  )} <ExternalLink />
+                  {uiText("Open {value0} key setup guide", { values: { value0: selectedDescriptor.display_name } })} <ExternalLink />
                 </a>
               )}
-            </>
+            </div>
           )}
           {authMode === "oauth" && (
-            <span className="ui-field">
-              <label>{app.t("OAuth helper", "OAuth 辅助程序")}</label>
-              <span className="ui-input mono">gcloud · active account</span>
-            </span>
+            <p className="hint"><UiText message="gcloud · active account" /></p>
           )}
           {authMode === "existing" && (
             <SelectField
-              label={app.t("Existing credential", "已有凭证")}
+              label={uiText("Existing credential")}
               value={syncCredential}
               onChange={(event) => setSyncCredential(event.target.value)}
             >
-              <option value="">{app.t("Choose credential", "选择凭证")}</option>
+              <option value="">{uiText("Choose credential")}</option>
               {reusableCredentials.map((credential) => (
                 <option key={credential.id} value={credential.id}>
-                  {credentialLabel(credential)} · {credential.provider_id ?? app.t("Shared", "通用")}
+                  {credentialLabel(credential)} · {credential.provider_id ?? uiText("Shared")}
                 </option>
               ))}
             </SelectField>
           )}
-          <Button
-            variant="primary"
-            disabled={!connectionReady || connect.isPending}
-            onClick={() => connect.mutate()}
-          >
-            {connect.isPending
-              ? app.t("Verifying…", "正在验证…")
-              : app.t("Verify & import models", "验证并导入模型")}
-          </Button>
-        </div>
-        <p className="hint" style={{ marginTop: 10 }}>
-          {selectedDescriptor?.supports_model_discovery
-            ? app.t(
-                "Awaken reads the provider's model directory automatically. The connection, write-only credential, and discovered models are saved only after verification succeeds.",
-                "Awaken 会自动读取供应商的模型目录；只有验证成功后，才会保存连接、仅写凭证和发现的模型。",
-              )
-            : app.t(
-                "This provider does not expose automatic model discovery. Verify the connection, then add its supported models manually.",
-                "此供应商不提供自动模型发现。请先验证连接，再手动添加其支持的模型。",
-              )}
+        <p className="hint">
+          {(selectedDescriptor?.supports_model_discovery ? uiText("Awaken reads the provider's model directory automatically. The connection, write-only credential, and discovered models are saved only after verification succeeds.") : uiText("This provider does not expose automatic model discovery. Verify the connection, then add its supported models manually."))}
         </p>
-        <details style={{ marginTop: 12 }}>
+        <details className="model-connection-advanced">
           <summary className="mut">
-            {app.t("Advanced connection settings", "高级连接设置")}
+            {uiText("Advanced connection settings")}
           </summary>
-          <div className="row" style={{ marginTop: 10, alignItems: "flex-end" }}>
+          <div className="model-connection-grid">
             <TextField
-              label={app.t("Endpoint name (optional)", "端点名称（可选）")}
+              label={uiText("Endpoint name (optional)")}
               mono
-              placeholder={app.t(
-                "Only for a second endpoint using this dialect",
-                "仅用于同一方言的第二个端点",
-              )}
+              placeholder={uiText("Only for a second endpoint using this dialect")}
               value={draft.endpointName}
               onChange={(event) =>
                 setDraft({ ...draft, endpointName: event.target.value })
               }
             />
             <SelectField
-              label={app.t("API format", "API 格式")}
+              label={uiText("API format")}
               value={draft.dialect}
               onChange={(event) => {
                 const dialect = event.target.value;
@@ -413,54 +363,33 @@ export default function ProviderConnectionPanel({
               {(selectedDescriptor?.supported_dialects ?? [draft.dialect]).map(
                 (dialect) => (
                   <option key={dialect} value={dialect}>
-                    {dialectLabel(dialect, app.t)}
+                    {dialectLabel(dialect)}
                   </option>
                 ),
               )}
             </SelectField>
-            {(selectedDescriptor?.configuration_fields ?? [])
-              .filter((field) => field.kind !== "secret" && field.advanced)
-              .map((field) => (
-                <TextField
-                  key={field.key}
-                  label={field.label}
-                  mono
-                  placeholder={field.placeholder ?? undefined}
-                  value={
-                    field.key === "base_url"
-                      ? draft.baseUrl
-                      : configuration[field.key] ?? ""
-                  }
-                  onChange={(event) => {
-                    if (field.key === "base_url") {
-                      setDraft({ ...draft, baseUrl: event.target.value });
-                    } else {
-                      setConfiguration({
-                        ...configuration,
-                        [field.key]: event.target.value,
-                      });
-                    }
-                  }}
-                />
-              ))}
+            {configurationFields(true)}
           </div>
         </details>
+        </>}
+        </fieldset>
+        <div className="row">
+          <Button variant="primary" disabled={connect.isPending || (!unconfirmed && !connectionReady)} onClick={() => connect.mutate()}>
+            {connect.isPending ? uiText("Verifying…") : unconfirmed ? uiText("Retry the same request") : uiText("Verify & import models")}
+          </Button>
+        </div>
+        {unconfirmed && <InlineNotice tone="warning">{uiText("The connection result was not confirmed. Keep this request and retry it before changing the configuration.")}</InlineNotice>}
         {connect.data && (
           <InlineNotice tone="info" icon={<Check />} style={{ marginTop: 12 }}>
             <span>
-              {app.t(
-                "Credential verified and models imported",
-                "凭证已验证，模型已导入",
-              )}{" "}
-              · {connect.data.sync.discovered} {app.t("models", "个模型")}
+              {uiText("Credential verified and models imported")}{" "}
+              · {connect.data.sync.discovered} {uiText("models")}
             </span>
           </InlineNotice>
         )}
         {connect.error instanceof Error && (
-          <div className="err">{connect.error.message}</div>
+          <ApiProblemNotice error={connect.error} />
         )}
-      </Card>
-
-    </>
+      </div>
   );
 }

@@ -1,15 +1,17 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { projectManagedSessionRuntime } from "@awaken/managed-session-projection";
+import { EMPTY_LIVE_PREVIEW, projectManagedSessionRuntime } from "@awaken/managed-session-projection";
 import type { Environment, Session } from "../lib/api/types";
 import type { SessionLogPresentation } from "../lib/useSessionLog";
 
 const useQueryStub = vi.hoisted(() => vi.fn());
+const routeSearch = vi.hoisted(() => ({ value: "" }));
 const useSessionLogStub = vi.hoisted(() => vi.fn());
 
 vi.mock("@tanstack/react-query", async (importOriginal) => ({
   ...await importOriginal<typeof import("@tanstack/react-query")>(),
+  useQueries: () => [],
   useMutation: () => ({ error: null, isPending: false, mutate: vi.fn() }),
   useQuery: useQueryStub,
   useQueryClient: () => ({ invalidateQueries: vi.fn(), setQueryData: vi.fn() }),
@@ -20,10 +22,13 @@ vi.mock("react-router", async () => {
     Link: ({ children, to }: { children?: import("react").ReactNode; to: unknown }) =>
       React.createElement("a", { href: String(to) }, children),
     useParams: () => ({ sid: "session", ws: "default" }),
-    useSearchParams: () => [new URLSearchParams(), vi.fn()],
+    useLocation: () => ({ pathname: "/w/default/sessions/session" }),
+    useSearchParams: () => [new URLSearchParams(routeSearch.value), vi.fn()],
   };
 });
-vi.mock("../lib/api/client", () => ({
+vi.mock("../lib/api/client", async (importOriginal) => ({
+  // The fixture replaces IO only; protocol errors retain the one real class.
+  ...await importOriginal<typeof import("../lib/api/client")>(),
   api: { get: vi.fn(), post: vi.fn() },
   ws: (path: string) => path,
 }));
@@ -44,7 +49,8 @@ vi.mock("../components/session/SessionFiles", () => ({ default: () => null }));
 vi.mock("../components/session/SessionIntegrations", () => ({ default: () => null }));
 vi.mock("../components/session/SessionThreads", () => ({ default: () => null }));
 
-import SessionDetailSurface, { managedMoneyLabel, outcomeTone, sessionConfigDestinations, sessionEnvironmentName, sessionMcpPolicies, sessionRuntime, sessionViewFromSearch, sessionViewSearch, withoutQuickstartProvenance } from "./session-detail";
+import SessionDetailSurface, { managedMoneyLabel, outcomeTone, sessionConfigDestinations, sessionEnvironmentName, sessionMcpPolicies, sessionRuntime, sessionSummaryRefetchInterval, withoutQuickstartProvenance } from "./session-detail";
+import { sessionEventSearch, sessionPrimaryView, sessionThreadSearch, sessionViewFromSearch, sessionViewSearch } from "../lib/session-view";
 
 function session(model: string): Session {
   return {
@@ -82,10 +88,16 @@ function session(model: string): Session {
 function renderSessionDetailWithPresentation(
   presentation: SessionLogPresentation,
   loadError: Error | null = null,
+  projectionError: Error | null = null,
+  status: Session["status"] = "idle",
 ): string {
-  const value = session("model");
+  const value = { ...session("model"), status };
   useQueryStub.mockImplementation(({ queryKey }: { queryKey: readonly unknown[] }) =>
-    queryKey[0] === "session"
+    queryKey[0] === "session-resource-manifest"
+      ? { data: { revision: 0, desired_revision: 0, applied_revision: 0, phase: "active", resources: [], inputs: [], skills: [], mutations: { files: true, replace_manifest: true, repository_credentials: true } }, error: null, refetch: vi.fn() }
+      : queryKey[0] === "session-execution-evidence"
+      ? { data: { session_id: "session", agent_id: "agent", model: "model", execution_model_ref: "model", runs: [] }, error: null, refetch: vi.fn() }
+      : queryKey[0] === "session"
       ? { data: value, error: null, refetch: vi.fn() }
       : { data: { data: [] }, error: null, refetch: vi.fn() });
   const runtime = projectManagedSessionRuntime([{
@@ -100,8 +112,9 @@ function renderSessionDetailWithPresentation(
     freshCount: 0,
     loadError,
     log: [],
+    preview: EMPTY_LIVE_PREVIEW,
     presentation,
-    projectionError: null,
+    projectionError,
     refetch: vi.fn(),
     results: new Map(),
     runtime,
@@ -116,7 +129,7 @@ describe("sessionViewFromSearch", () => {
     // N4 Trace retains event and unrelated query; N5 another view clears event;
     // N6 Chat removes both presentation coordinates. The input never mutates.
     const original = new URLSearchParams("view=trace&event=evt-1&from=quickstart");
-    expect(sessionViewSearch(original, "trace").toString()).toBe("view=trace&event=evt-1&from=quickstart");
+    expect(sessionViewSearch(original, "activity").toString()).toBe("view=activity&event=evt-1&from=quickstart");
     expect(sessionViewSearch(original, "inputs").toString()).toBe("view=inputs&from=quickstart");
     expect(sessionViewSearch(original, "chat").toString()).toBe("from=quickstart");
     expect(original.toString()).toBe("view=trace&event=evt-1&from=quickstart");
@@ -126,13 +139,55 @@ describe("sessionViewFromSearch", () => {
     // Decision table: an event always owns Trace; a known view is preserved;
     // an unknown or absent view returns the safe conversation default.
     expect(sessionViewFromSearch("artifacts", null)).toBe("artifacts");
-    expect(sessionViewFromSearch("artifacts", "evt-1")).toBe("trace");
+    expect(sessionViewFromSearch("artifacts", "evt-1")).toBe("activity");
+    // URL1 saved old links share one canonical surface; URL2 exact thread and
+    // event coordinates survive inspection; URL3 selecting another thread
+    // clears only its stale event, retaining unrelated context.
+    expect(sessionViewFromSearch("trace", null)).toBe("activity");
+    expect(sessionViewFromSearch("collaboration", null)).toBe("activity");
+    const selected = new URLSearchParams("view=activity&thread=child&from=quickstart");
+    expect(sessionEventSearch(selected, "event").toString()).toBe("view=activity&thread=child&from=quickstart&event=event");
+    expect(sessionThreadSearch(sessionEventSearch(selected, "event"), "other").toString()).toBe("view=activity&thread=other&from=quickstart");
     expect(sessionViewFromSearch("unknown", null)).toBe("chat");
     expect(sessionViewFromSearch(null, null)).toBe("chat");
   });
 });
 
 describe("Session detail transport presentation", () => {
+  it("polls full execution history only while configuration is being inspected", () => {
+    // DT-READ-LOAD: C1 inspector open/closed; C2 Run active/settled. R1 closed
+    // (chat or inputs), either state -> no full-history interval. R2 open+
+    // active -> 2s; R3 open+settled -> 15s. The ordinary Session/Event reads
+    // retain their own cadence; inspection reuses one query and no new timer.
+    try {
+      for (const [view, status, expected] of [
+        ["chat", "running", false], ["inputs", "idle", false],
+        ["configuration", "running", 2_000], ["configuration", "idle", 15_000],
+      ] as const) {
+        routeSearch.value = `view=${view}`;
+        renderSessionDetailWithPresentation({ active: false, admission: { canInterrupt: false, canResolveTools: false, canSendMessage: true }, needsRecovery: false, pendingToolIds: new Set(), phase: "idle", sending: false }, null, null, status);
+        const read = [...useQueryStub.mock.calls].reverse().find(call => call[0].queryKey[0] === "session-execution-evidence")![0];
+        expect(typeof read.refetchInterval === "function" ? read.refetchInterval() : read.refetchInterval).toBe(expected);
+      }
+    } finally { routeSearch.value = ""; }
+  });
+  it("refreshes active aggregate truth promptly without replacing its authority", () => {
+    // Causes: A1 aggregate running/rescheduling or future unfamiliar status;
+    // A2 settled idle/terminated; A3 initial status absent before first GET.
+    // Effects: E1 active/unknown supplied state polls at 2s so the UI does not
+    // retain a stale Stop action for 15s after completion; E2 settled/absent
+    // state uses 15s. The aggregate remains authoritative in every rule.
+    // | Rule | Aggregate | Interval | Presentation owner |
+    // |---|---|---|---|
+    // | S1 | running/rescheduling/future | 2s | existing projection |
+    // | S2 | idle/terminated/absent | 15s | existing projection |
+    expect(sessionSummaryRefetchInterval("running")).toBe(2_000);
+    expect(sessionSummaryRefetchInterval("rescheduling")).toBe(2_000);
+    expect(sessionSummaryRefetchInterval("future" as Session["status"])).toBe(2_000);
+    expect(sessionSummaryRefetchInterval("idle")).toBe(15_000);
+    expect(sessionSummaryRefetchInterval("terminated")).toBe(15_000);
+    expect(sessionSummaryRefetchInterval()).toBe(15_000);
+  });
   // Peer identity decision rule: a linked shared Transcript may have a React
   // peer installed by Cowork; this renderer and its hooks must still share the
   // Console React instance. Render real shared primitives (do not mock hooks),
@@ -164,9 +219,64 @@ describe("Session detail transport presentation", () => {
       .replaceAll(/<!--.*?-->/g, "")
       .replaceAll(/<[^>]+>/g, " ")
       .replaceAll(/\s+/g, " ");
-    expect(text).toContain("Status submitting");
+    expect(markup).toContain('data-phase="submitting"');
+    expect(text).toContain("Sending request");
     expect(text).toContain("Agent is working");
     expect(text).not.toContain("Status idle");
+    expect(text).not.toContain("Stop run");
+  });
+
+  it("removes the destructive run action when the committed Session is idle", () => {
+    // S1 aggregate/Event projection idle + no pending tool + no local send ->
+    // admission forbids interrupt, so no misleading Stop/Recover action.
+    // S2 an active or damaged run with interrupt admission is covered by the
+    // existing recovery case and live Session browser checks. The detail only
+    // renders admission; it does not infer another run state from status text.
+    const markup = renderSessionDetailWithPresentation({
+      active: false,
+      admission: { canInterrupt: false, canResolveTools: false, canSendMessage: true },
+      needsRecovery: false,
+      pendingToolIds: new Set<string>(),
+      phase: "idle",
+      sending: false,
+    });
+    expect(markup).toContain('data-phase="idle"');
+    expect(markup).toContain("Ready for your next message");
+    expect(markup).not.toContain("Stop run");
+    expect(markup).not.toContain("Recover run");
+  });
+
+  it("names healthy pending work as an end action, while damaged history retains recovery", () => {
+    /**
+     * Causes: C1 committed pending tool; C2 projection healthy/damaged; C3
+     * interrupt admission remains the one protocol-controlled operation.
+     * Effects: E1 healthy wait says End pending run, never implies the tool
+     * resumes; E2 damaged projection says Recover run, never implies its tool
+     * is safely reviewable; E3 neither view adds a second command path.
+     *
+     * | Rule | Pending | Projection | Action label |
+     * |---|---|---|---|
+     * | RC1 | yes | healthy | End pending run |
+     * | RC2 | yes | damaged | Recover run |
+     * | RC3 | no | healthy + idle | no action (test above) |
+     */
+    const pending = {
+      active: false,
+      admission: { canInterrupt: true, canResolveTools: true, canSendMessage: false },
+      needsRecovery: true,
+      pendingToolIds: new Set(["write-1"]),
+      phase: "idle" as const,
+      sending: false,
+    };
+    const healthy = renderSessionDetailWithPresentation(pending);
+    expect(healthy).toContain("End pending run");
+    expect(healthy).not.toContain("Recover run");
+    const damaged = renderSessionDetailWithPresentation({
+      ...pending,
+      admission: { canInterrupt: true, canResolveTools: false, canSendMessage: false },
+    }, null, new Error("Committed history is inconsistent"));
+    expect(damaged).toContain("Recover run");
+    expect(damaged).not.toContain("End pending run");
   });
 
   it("keeps only the pure recovery control available for a damaged projection", () => {
@@ -227,12 +337,13 @@ describe("withoutQuickstartProvenance", () => {
 });
 
 describe("sessionRuntime", () => {
-  it("derives the executed backend from the immutable Managed model coordinate", () => {
-    expect(sessionRuntime(session("acp:codex@openai/gpt-5.6-sol"))).toBe("acp:codex");
-    expect(sessionRuntime(session("gpt-5.6-sol;executor=acp:codex"))).toBe("acp:codex");
-    expect(sessionRuntime(session("executor=acp:codex"))).toBe("acp:codex");
-    expect(sessionRuntime(session("a2a:https://agent.example/a2a"))).toBe("A2A remote");
-    expect(sessionRuntime(session("deepseek/deepseek-chat"))).toBe("native");
+  it("reads the frozen runtime coordinate without deriving it from model syntax", () => {
+    // DT-RUNTIME: original backend present -> exact value; absent legacy record
+    // -> null. A model name can never act as backend execution evidence.
+    expect(sessionRuntime({ backend_ref: "acp:codex" })).toBe("acp:codex");
+    expect(sessionRuntime({ backend_ref: "native" })).toBe("native");
+    expect(sessionRuntime({})).toBeNull();
+    expect(sessionRuntime(undefined)).toBeNull();
   });
 });
 
@@ -286,6 +397,9 @@ describe("sessionMcpPolicies", () => {
 
 describe("sessionConfigDestinations", () => {
   it("links every capability proven by the immutable snapshot to its owning current-draft section", () => {
+    // DT-REPAIR: MCP only, Skills only or both -> the same Skills & MCP
+    // owner. Both combine their counts into one link, never a duplicate or
+    // a misleading Memory destination. Missing capabilities add no link.
     const value = session("model");
     value.agent.id = "agent/with space";
     value.agent.tools = [{ type: "custom", name: "lookup", description: "Lookup", input_schema: { type: "object" } }];
@@ -299,19 +413,27 @@ describe("sessionConfigDestinations", () => {
     };
 
     expect(sessionConfigDestinations("team space", value.agent)).toEqual([
-      { kind: "instructions", href: "/w/team%20space/agents/agent%2Fwith%20space?stage=build&section=instructions" },
-      { kind: "tools", href: "/w/team%20space/agents/agent%2Fwith%20space?stage=build&section=tools", count: 1 },
-      { kind: "integrations", href: "/w/team%20space/agents/agent%2Fwith%20space?stage=build&section=integrations", count: 1 },
-      { kind: "knowledge", href: "/w/team%20space/agents/agent%2Fwith%20space?stage=build&section=knowledge", count: 1 },
-      { kind: "orchestration", href: "/w/team%20space/agents/agent%2Fwith%20space?stage=advanced&section=orchestration", count: 2 },
+      { kind: "instructions", href: "/w/team%20space/agents/agent%2Fwith%20space?view=design&section=instructions" },
+      { kind: "tools", href: "/w/team%20space/agents/agent%2Fwith%20space?view=design&section=tools", count: 1 },
+      { kind: "integrations", href: "/w/team%20space/agents/agent%2Fwith%20space?view=design&section=integrations", count: 2 },
+      { kind: "orchestration", href: "/w/team%20space/agents/agent%2Fwith%20space?view=design&section=orchestration", count: 2 },
     ]);
   });
 
   it("does not invent links for capabilities absent from the Session snapshot", () => {
     expect(sessionConfigDestinations("default", session("model").agent)).toEqual([
-      { kind: "instructions", href: "/w/default/agents/agent?stage=build&section=instructions" },
+      { kind: "instructions", href: "/w/default/agents/agent?view=design&section=instructions" },
     ]);
     expect(sessionConfigDestinations("default", undefined)).toEqual([]);
+  });
+
+  it.each(["skills", "mcp_servers"] as const)("repairs a %s-only binding in the existing integration drawer", field => {
+    const value = session("model");
+    if (field === "skills") value.agent.skills = [{ type: "custom", skill_id: "review", version: "1" }];
+    else value.agent.mcp_servers = [{ type: "url", name: "docs", url: "https://docs.example/mcp" }];
+    expect(sessionConfigDestinations("default", value.agent).slice(1)).toEqual([
+      { kind: "integrations", href: "/w/default/agents/agent?view=design&section=integrations", count: 1 },
+    ]);
   });
 });
 
@@ -332,4 +454,12 @@ describe("Session outcome and usage presentation", () => {
     expect(outcomeTone("failed")).toBe("danger");
     expect(outcomeTone("pending")).toBe("neutral");
   });
+});
+
+it("routes saved input inspection links to the sole conversation input controller", () => {
+  // DT-VIEW: inputs -> Conversation; outputs -> Artifacts; configuration ->
+  // Trace. No second draft or uploader is mounted by the old input link.
+  expect(sessionPrimaryView("inputs")).toBe("chat");
+  expect(sessionPrimaryView("artifacts")).toBe("artifacts");
+  expect(sessionPrimaryView("configuration")).toBe("activity");
 });

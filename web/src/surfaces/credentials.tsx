@@ -1,6 +1,10 @@
 // @formal surface requirement=credential.lifecycle.credential_lifecycle
 // @formal reason: Credential creation and lifecycle requests cross provider, storage, and human
 // @formal reason: boundaries.
+import CredentialRotationDialog from "../components/agent/CredentialRotationDialog";
+import { textForLocale } from "../i18n";
+import ApiProblemNotice from "../components/app/ApiProblemNotice";
+import { text as uiText, useTranslationUpdates } from "../i18n";
 import { Plus } from "@awaken/ui/icons";
 import { Skeleton, Button, Card } from "@awaken/ui";
 
@@ -17,9 +21,9 @@ import type {
   CredentialValidation,
   ProviderCatalog,
 } from "../lib/api/types";
-import { useApp } from "../lib/app-state";
+import { useApp, type Locale } from "../lib/app-state";
 import { useConfigCapabilities } from "../lib/useConfigCapabilities";
-import { Modal, Pill, SecretField, useConfirm, useToast } from "../components/ui";
+import { Modal, Pill, SecretField, TechnicalId, useConfirm, useToast } from "../components/ui";
 import { credentialKindLabel, statusLabel } from "../lib/presentation";
 
 const CLAUDE_CODE_SETUP_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN";
@@ -33,18 +37,19 @@ const PROVIDER_NAMES: Record<string, string> = {
   vertex_ai: "Vertex AI",
 };
 
-export function credentialSourceDisplayName(source: CredentialSource, locale: "en" | "zh"): string {
+export function credentialSourceDisplayName(source: CredentialSource, locale: Locale): string {
   if (source.provider_id) {
     const provider = PROVIDER_NAMES[source.provider_id]
       ?? source.provider_id.replaceAll("_", " ").replace(/^./, (first) => first.toUpperCase());
-    return locale === "zh" ? `${provider} 模型凭证` : `${provider} model credential`;
+    return textForLocale(locale, "{value0} model credential", { values: { value0: provider } });
   }
-  if (source.env_key) return locale === "zh" ? `${source.env_key} 运行凭证` : `${source.env_key} runtime credential`;
-  if (source.protocol_endpoint_id) return locale === "zh" ? `${source.protocol_endpoint_id} 协议凭证` : `${source.protocol_endpoint_id} protocol credential`;
-  return locale === "zh" ? "Worker 提供的凭证" : "Worker-provided credential";
+  if (source.env_key) return textForLocale(locale, "{value0} runtime credential", { values: { value0: source.env_key } });
+  if (source.protocol_endpoint_id) return textForLocale(locale, "{value0} protocol credential", { values: { value0: source.protocol_endpoint_id } });
+  return textForLocale(locale, "Worker-provided credential");
 }
 
-function SourceRow({ source, probeModel }: { source: CredentialSource; probeModel?: string }) {
+function SourceRow({ source, probeModel, onRotate }: { source: CredentialSource; probeModel?: string; onRotate: () => void }) {
+  useTranslationUpdates();
   const app = useApp();
   const qc = useQueryClient();
   const confirm = useConfirm();
@@ -64,15 +69,15 @@ function SourceRow({ source, probeModel }: { source: CredentialSource; probeMode
     }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["credentials"] });
-      toast.ok(app.t("Credential archived.", "凭证已归档。"));
+      toast.ok(uiText("Credential archived."));
     },
-    onError: (cause) => toast.err(cause instanceof Error ? cause.message : String(cause)),
+    onError: (cause) => toast.err(cause instanceof Error ? cause : String(cause)),
   });
   const archiveSource = async () => {
     const approved = await confirm({
-      title: app.t("Archive this credential?", "归档该凭证？"),
-      body: app.t("New runs can no longer materialize it. The secret is not shown or copied.", "新的运行将不能再实例化它；密钥不会被显示或复制。"),
-      confirmLabel: app.t("Archive", "归档"),
+      title: uiText("Archive this credential?"),
+      body: uiText("New runs can no longer materialize it. The secret is not shown or copied."),
+      confirmLabel: uiText("Archive"),
     });
     if (approved) archive.mutate();
   };
@@ -80,21 +85,18 @@ function SourceRow({ source, probeModel }: { source: CredentialSource; probeMode
   const isClaudeSetupToken = source.env_key === CLAUDE_CODE_SETUP_TOKEN_ENV;
   return (
     <tr>
-      <td data-label={app.t("Credential", "凭证")}>
+      <td data-label={uiText("Credential")}>
         <strong>{credentialSourceDisplayName(source, app.locale)}</strong>
-        <details className="technical-id">
-          <summary>{app.t("Technical ID", "技术 ID")}</summary>
-          <code>{source.id}</code>
-        </details>
+        <TechnicalId value={source.id} />
       </td>
-      <td data-label={app.t("Kind", "类型")}>
+      <td data-label={uiText("Kind")}>
         <Pill tone="neutral">{credentialKindLabel(source.kind, app.locale)}</Pill>
       </td>
-      <td data-label={app.t("Provider / environment", "供应商 / 环境")}>{source.provider_id ?? source.env_key ?? "—"}</td>
-      <td data-label={app.t("Status", "状态")}>
+      <td data-label={uiText("Provider / environment")}>{source.provider_id ?? source.env_key ?? "—"}</td>
+      <td data-label={uiText("Status")}>
         <Pill tone={statusTone}>{statusLabel(source.status, app.locale)}</Pill>
       </td>
-      <td data-label={app.t("Last probe", "最近探针")}>
+      <td data-label={uiText("Last probe")}>
         {validate.data && (
           <Pill
             tone={validate.data.status === "valid" ? "ok" : validate.data.status === "invalid" ? "danger" : "neutral"}
@@ -102,7 +104,7 @@ function SourceRow({ source, probeModel }: { source: CredentialSource; probeMode
             {statusLabel(validate.data.status, app.locale)} · {validate.data.adapter_kind}
           </Pill>
         )}
-        {validate.error instanceof Error && <span className="err">{validate.error.message}</span>}
+        {validate.error instanceof Error && <ApiProblemNotice error={validate.error} />}
       </td>
       <td className="responsive-table-actions" style={{ textAlign: "right", whiteSpace: "nowrap" }}>
         <Button
@@ -113,37 +115,36 @@ function SourceRow({ source, probeModel }: { source: CredentialSource; probeMode
           }
           onClick={() => validate.mutate()}
           title={
-            probeModel
-              ? app.t(`Validate with ${probeModel}`, `使用 ${probeModel} 验证`)
-              : app.t("Connect a compatible model first", "请先连接兼容模型")
+            (probeModel ? uiText("Validate with {value0}", { values: { value0: probeModel } }) : uiText("Connect a compatible model first"))
           }
         >
-          {source.kind === "worker_local"
-            ? app.t("Worker-reported", "Worker 上报")
-            : isClaudeSetupToken
-              ? app.t("Checked at ACP launch", "ACP 启动时校验")
-              : app.t("Validate", "验证")}
+          {(source.kind === "worker_local" ? uiText("Worker-reported") : (isClaudeSetupToken ? uiText("Checked at ACP launch") : uiText("Validate")))}
         </Button>{" "}
+        {source.kind === "vault" && (!source.descriptor || source.descriptor.material.kind === "secret") && <Button variant="ghost" disabled={source.status !== "active" || archive.isPending} onClick={onRotate}>{uiText("Update key")}</Button>}{" "}
         <Button
           variant="ghost"
           style={{ height: 26 }}
           disabled={archive.isPending || source.status !== "active"}
           onClick={() => void archiveSource()}
         >
-          {archive.isPending ? app.t("Archiving…", "正在归档…") : app.t("Archive", "归档")}
+          {(archive.isPending ? uiText("Archiving…") : uiText("Archive"))}
         </Button>
       </td>
     </tr>
   );
 }
 
-export default function CredentialsSurface() {
+/** Model credential sources. The standalone route now redirects to Models &
+ * credentials, which embeds this list under Advanced. */
+export default function CredentialsSurface({ embedded = false, onCommandLocked = () => {} }: { embedded?: boolean; onCommandLocked?: (locked: boolean) => void }) {
+  useTranslationUpdates();
   const app = useApp();
   const workspace = app.workspaceId;
   const navigate = useNavigate();
   const qc = useQueryClient();
   const capabilities = useConfigCapabilities();
   const byokEnabled = capabilities.data?.models.byok_enabled === true;
+  const [rotating, setRotating] = useState<CredentialSource>();
   const [addingSetupToken, setAddingSetupToken] = useState(false);
   const [setupToken, setSetupToken] = useState("");
   const sources = useQuery({
@@ -177,26 +178,26 @@ export default function CredentialsSurface() {
     <>
       <div className="row" style={{ justifyContent: "space-between" }}>
         <span className="mut">
-          {app.t("Secrets are never shown again after they are saved. This table exposes only status and last verification.", "凭证保存后不会再次显示；此表只展示状态和最近验证结果。")}
+          {uiText("Secrets are never shown again after they are saved. This table exposes only status and last verification.")}
         </span>
         <span className="row">
           <Button variant="ghost" onClick={() => setAddingSetupToken(true)}>
-            <Plus /> {app.t("Claude Code setup token", "Claude Code setup token")}
+            <Plus /> {uiText("Claude Code setup token")}
           </Button>
-          <Button variant="primary" onClick={() => navigate(`/w/${workspace}/models`)}>
-            <Plus /> {app.t("Connect model provider", "连接模型供应商")}
-          </Button>
+          {!embedded && <Button variant="primary" onClick={() => navigate(`/w/${workspace}/models`)}>
+            <Plus /> {uiText("Connect model provider")}
+          </Button>}
         </span>
       </div>
       <Card className="responsive-table-card" style={{ padding: 0 }}>
         <table className="ui-data-grid__table">
           <thead>
             <tr>
-              <th>{app.t("Credential", "凭证")}</th>
-              <th>{app.t("Kind", "类型")}</th>
-              <th>{app.t("Provider / environment", "供应商 / 环境")}</th>
-              <th>{app.t("Status", "状态")}</th>
-              <th>{app.t("Last probe", "最近探针")}</th>
+              <th>{uiText("Credential")}</th>
+              <th>{uiText("Kind")}</th>
+              <th>{uiText("Provider / environment")}</th>
+              <th>{uiText("Status")}</th>
+              <th>{uiText("Last probe")}</th>
               <th />
             </tr>
           </thead>
@@ -205,6 +206,7 @@ export default function CredentialsSurface() {
               <SourceRow
                 key={s.id}
                 source={s}
+                onRotate={() => setRotating(s)}
                 probeModel={(catalog.data?.offerings ?? []).find(
                   (offering) =>
                     (offering.status ?? "active") === "active" &&
@@ -212,36 +214,36 @@ export default function CredentialsSurface() {
                 )?.model_id}
               />
             ))}
-            {(sources.data ?? []).length === 0 && (
+            {!sources.error && !sources.isPending && (sources.data ?? []).length === 0 && (
               <tr>
                 <td colSpan={6} className="mut">
-                  {app.t("No credential sources in this workspace yet.", "工作区还没有凭证源。")}
+                  {uiText("No credential sources in this workspace yet.")}
                 </td>
               </tr>
             )}
           </tbody>
         </table>
       </Card>
-      {sources.error instanceof Error && <div className="err">{sources.error.message}</div>}
+      {sources.error instanceof Error && <ApiProblemNotice intent="read" error={sources.error} actions={<Button onClick={() => void sources.refetch()}>{uiText("Try again")}</Button>} />}
 
+      {rotating ? <CredentialRotationDialog key={rotating.id} source={rotating} onClose={() => setRotating(undefined)} onCommandLocked={onCommandLocked} onSaved={() => {
+        for (const queryKey of ["credentials", "provider-connections", "executable-models"]) void qc.invalidateQueries({ queryKey: [queryKey, workspace] });
+      }} /> : null}
       {addingSetupToken && (
         <Modal
-          title={app.t("Add Claude Code setup token", "添加 Claude Code setup token")}
+          title={uiText("Add Claude Code setup token")}
           onClose={() => setAddingSetupToken(false)}
         >
           <p className="hint">
-            {app.t(
-              "Run `claude setup-token` on a trusted machine, then paste the resulting long-lived token once. It is sealed in the Vault and is available only to managed acp:claude launches as CLAUDE_CODE_OAUTH_TOKEN.",
-              "在可信机器上运行 `claude setup-token`，然后仅粘贴一次生成的长期 token。它会密封进 Vault，并且只能作为 CLAUDE_CODE_OAUTH_TOKEN 提供给受管 acp:claude 运行。",
-            )}
+            {uiText("Run `claude setup-token` on a trusted machine, then paste the resulting long-lived token once. It is sealed in the Vault and is available only to managed acp:claude launches as CLAUDE_CODE_OAUTH_TOKEN.")}
           </p>
           <SecretField
-            label={app.t("Setup token (write-only)", "Setup token（仅写入）")}
+            label={uiText("Setup token (write-only)")}
             hasStored={false}
             onChange={(intent) => setSetupToken(intent.value ?? "")}
           />
           {addSetupToken.error instanceof Error && (
-            <div className="err">{addSetupToken.error.message}</div>
+            <ApiProblemNotice error={addSetupToken.error} />
           )}
           <div className="row" style={{ justifyContent: "flex-end" }}>
             <Button
@@ -249,9 +251,7 @@ export default function CredentialsSurface() {
               disabled={!setupToken || addSetupToken.isPending}
               onClick={() => addSetupToken.mutate()}
             >
-              {addSetupToken.isPending
-                ? app.t("Saving…", "正在保存…")
-                : app.t("Save setup token", "保存 setup token")}
+              {(addSetupToken.isPending ? uiText("Saving…") : uiText("Save setup token"))}
             </Button>
           </div>
         </Modal>

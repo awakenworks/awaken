@@ -2,7 +2,8 @@
 // @formal reason: Workspace Quickstart: it owns only the choice of starting point and then hands over to
 // @formal reason: the existing Agent editor, which keeps authoring and publication where they already
 // @formal reason: live. Classification only, not formal evidence.
-// Workspace · Quickstart: the landing step of the four-step arc. It owns only
+import { text as uiText, useTranslationUpdates } from "../i18n";
+// Workspace · Quickstart: the "Create an Agent" step of the shared setup journey. It owns only
 // the choice of starting point — describe the Agent in plain English, pick a
 // Starter, or start blank — and then hands over to the existing Agent editor,
 // which remains the single owner of draft state, publication review, and the
@@ -14,7 +15,7 @@ import { Link, useNavigate, useParams } from "react-router";
 import QuickstartProgress from "../components/agent/QuickstartProgress";
 import { Pill, TextAreaField } from "../components/ui";
 import { STARTERS } from "../lib/agent-starters";
-import { useApp } from "../lib/app-state";
+import { useModels } from "../lib/useModels";
 
 /** Describing an Agent is the Assistant's existing job: it drafts and persists
  * an unpublished config Agent, then hands the operator to that draft. Seeding
@@ -35,10 +36,11 @@ export function starterDraftPath(workspaceId: string, starterId?: string): strin
 }
 
 export default function QuickstartSurface() {
-  const app = useApp();
+  useTranslationUpdates();
   const nav = useNavigate();
   const { ws: wsId = "default" } = useParams();
   const [description, setDescription] = useState("");
+  const models = useModels();
 
   const submit = () => {
     const described = description.trim();
@@ -47,13 +49,10 @@ export default function QuickstartSurface() {
 
   return (
     <div className="quickstart-landing">
-      <QuickstartProgress current="agent" />
+      <QuickstartProgress current="agent" completed={models.ready.length ? ["model"] : []} />
       <div className="quickstart-landing-intro">
-        <h2 className="section-title">{app.t("What do you want to build?", "你想构建什么？")}</h2>
-        <p className="hint">{app.t(
-          "Describe the Agent, or pick a starting point. Either way you land in the editor with a draft you can change before anything is published.",
-          "描述你的 Agent，或选择一个起点。两种方式都会进入编辑器，并得到一份可修改的草稿；发布前不会生效。",
-        )}</p>
+        <h2 className="section-title">{uiText("What do you want to build?")}</h2>
+        <p className="hint">{uiText("Describe the Agent, or pick a starting point. Either way you land in the editor with a draft you can change before anything is published.")}</p>
       </div>
       <Card className="quickstart-step">
         <form
@@ -61,24 +60,18 @@ export default function QuickstartSurface() {
           onSubmit={(event) => { event.preventDefault(); submit(); }}
         >
           <TextAreaField
-            label={app.t("Describe your Agent", "描述你的 Agent")}
+            label={uiText("Describe your Agent")}
             rows={3}
             value={description}
-            placeholder={app.t(
-              "A support agent that answers questions from our docs and escalates to the on-call channel when it is stuck…",
-              "一个从我们的文档回答问题、卡住时升级到值班频道的客服 Agent…",
-            )}
+            placeholder={uiText("A support agent that answers questions from our docs and escalates to the on-call channel when it is stuck…")}
             onChange={(event) => setDescription(event.target.value)}
           />
           <div className="row">
             <Button type="submit" variant="primary">
-              {app.t("Create agent", "创建 Agent")}
+              {uiText("Create agent")}
             </Button>
           </div>
-          <span className="mut">{app.t(
-            "A description opens the Console Assistant, which drafts the Agent and keeps every change under your review.",
-            "填写描述会打开 Console 助手，由它起草 Agent；所有改动仍由你审阅。",
-          )}</span>
+          <span className="mut">{uiText("A description opens the Console Assistant, which drafts the Agent and keeps every change under your review.")}</span>
         </form>
       </Card>
       <div className="template-grid">
@@ -88,21 +81,21 @@ export default function QuickstartSurface() {
             className="template-card"
             onClick={() => nav(starterDraftPath(wsId, starter.id))}
           >
-            <strong>{app.t(starter.title, starter.titleZh)}</strong>
-            <span>{app.t(starter.description, starter.descriptionZh)}</span>
-            <small className="mut">{app.t(starter.requirement, starter.requirementZh)}</small>
+            <strong>{starter.title}</strong>
+            <span>{starter.description}</span>
+            <small className="mut">{starter.requirement}</small>
             {starter.outcome && (
-              <Pill tone="info">{app.t("Outcome-checked", "结果自评")}</Pill>
+              <Pill tone="info">{uiText("Outcome-checked")}</Pill>
             )}
           </button>
         ))}
       </div>
       <p className="hint">
-        {app.t("Or ", "或者 ")}
+        {uiText("Or ")}
         <Link to={starterDraftPath(wsId)}>
-          {app.t("start from a blank Agent", "从空白 Agent 开始")}
+          {uiText("start from a blank Agent")}
         </Link>
-        {app.t(".", "。")}
+        {uiText(".")}
       </p>
     </div>
   );

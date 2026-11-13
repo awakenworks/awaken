@@ -1,110 +1,103 @@
 // @formal surface requirement=product.admin_console.console_workflows
 // @formal reason: Workspace overview routing and queries project the current product context without
 // @formal reason: selecting server authority.
-import { ChevronRight } from "@awaken/ui/icons";
-import { InlineNotice, Button, Card } from "@awaken/ui";
-// Workspace · Overview: readiness and recent runtime activity for the active scope.
+import { text as uiText, useTranslationUpdates } from "../i18n";
+import { Check, ChevronRight } from "@awaken/ui/icons";
+import { Button, Card, Skeleton } from "@awaken/ui";
+import ApiProblemNotice from "../components/app/ApiProblemNotice";
+// Workspace · Overview: one setup checklist, then drafts and recent work in the active scope.
 // session list (GET /v1/sessions via ws()). Observation only — the console
 // operates the platform; end users interact through the SDK.
 
-import { useQuery } from "@tanstack/react-query";
-import { isManagedSessionActiveStatus } from "@awaken/managed-session-projection";
-import { useNavigate, useParams } from "react-router";
+import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
+import { isManagedSessionActiveStatus, managedSessionPresentationPhase, projectManagedSessionRuntime } from "@awaken/managed-session-projection";
+import { Link, useNavigate, useParams } from "react-router";
 import { api, ws } from "../lib/api/client";
-import type { ListSessionsResponse } from "../lib/api/types";
+import type { AgentConfigList, ListSessionsResponse, Session, SessionEvent } from "../lib/api/types";
+import type { ReactNode } from "react";
 import { useApp } from "../lib/app-state";
-import { WORKSPACE_JOURNEY, hasSurface, navPath } from "../lib/navigation/paths";
+import { hasSurface, navPath } from "../lib/navigation/paths";
+import { SETUP_STEPS, nextSetupStep, setupStepDestination, setupStepDetail, setupStepDone, setupStepLabel, type SetupFacts, type SetupStep } from "../lib/setup-journey";
+import { useModels } from "../lib/useModels";
 import { useConfigCapabilities } from "../lib/useConfigCapabilities";
 import { StatusPill } from "./sessions";
 import { TechnicalId } from "../components/ui";
 import { entityDisplayName, identifierLabel, sessionDisplayTitle } from "../lib/presentation";
-import ReadinessPanel from "../components/app/ReadinessPanel";
+import { authoredAgents } from "../lib/visible-agents";
+import { sessionHistoryQuery, sessionProjectionErrorKey } from "../lib/useSessionLog";
 
 export default function WorkspaceOverviewSurface() {
+  useTranslationUpdates();
   const app = useApp();
-  const nav = useNavigate();
   const { ws: wsId = "default" } = useParams();
   const capabilities = useConfigCapabilities();
   const managedRuntime = hasSurface(capabilities.data, "managed_runtime");
-  const byokEnabled = capabilities.data?.models.byok_enabled === true;
-  const journey = WORKSPACE_JOURNEY.filter((step) =>
-    !step.destination.surface || hasSurface(capabilities.data, step.destination.surface));
+  const steps = SETUP_STEPS.filter((step) => {
+    const surface = setupStepDestination(step).surface;
+    return !surface || hasSurface(capabilities.data, surface);
+  });
+  const models = useModels();
   const sessions = useQuery({
     queryKey: ["sessions", wsId],
     queryFn: () => api.get<ListSessionsResponse>(ws("/v1/sessions")),
     refetchInterval: 15_000,
     enabled: managedRuntime,
   });
+  const agents = useQuery({
+    queryKey: ["config-agents", wsId],
+    queryFn: () => api.get<AgentConfigList>(ws("/v1/config/agents")),
+  });
+  const authored = authoredAgents(agents.data?.data);
+  const drafts = authored.filter((agent) => !agent.published && !agent.archived_at).slice(0, 3);
   const rows = sessions.data?.data ?? [];
   const active = rows.filter((s) => !s.archived_at);
   const running = active.filter((s) => isManagedSessionActiveStatus(s.status)).length;
   const recent = active.slice(0, 5);
+  const facts: SetupFacts = {
+    modelReady: models.loading || models.error ? undefined : models.ready.length > 0,
+    agentPublished: agents.data ? authoredAgents(agents.data.data).some((agent) => agent.published && !agent.archived_at) : undefined,
+  };
+  const firstRun = rows.find(session => authored.some(agent => agent.id === session.agent.id && agent.published && !agent.archived_at));
 
+  const setupLoading = capabilities.isPending || models.loading || agents.isLoading || (managedRuntime && sessions.isLoading);
+  const setupError = capabilities.error ?? models.error ?? agents.error ?? (managedRuntime ? sessions.error : null);
+  const retrySetup = () => { void capabilities.refetch(); models.retry(); void agents.refetch(); if (managedRuntime) void sessions.refetch(); };
   return (
     <div className="workspace-overview">
-      <div className="page-intro workspace-overview__intro">
-        <span><strong>{app.t("Choose where to continue", "选择下一步")}</strong><p className="mut">{app.t("Readiness checks below show what is already usable and what still needs setup.", "下方就绪检查会说明哪些能力已可用、哪些仍需配置。")}</p></span>
-        <span className="row">
-          <Button onClick={() => nav(`/w/${wsId}/models`)}>{app.t(byokEnabled ? "Connect provider" : "Browse models", byokEnabled ? "连接供应商" : "浏览模型")}</Button>
-          <Button onClick={() => nav(`/w/${wsId}/agents/new`)}>{app.t("Create Agent", "创建 Agent")}</Button>
-          {managedRuntime && <Button variant="primary" onClick={() => nav(`/w/${wsId}/sessions`)}>
-            {app.t("Start real run", "开始真实运行")}
-          </Button>}
-        </span>
-      </div>
-      <nav className="execution-path" aria-label={app.t("Agent proof journey", "Agent 验证路径")}>
-        {journey.map((step) => (
-          <button key={step.number} type="button" onClick={() => nav(navPath(step.destination, wsId))}>
-            <span>{step.number}</span>
-            <strong>{app.t(step.label, step.labelZh)}</strong>
-            <small>{app.t(step.detail, step.detailZh)}</small>
-          </button>
-        ))}
-      </nav>
-      <ReadinessPanel />
-      {managedRuntime && sessions.error instanceof Error && (
-        <InlineNotice
-          tone="danger"
-          actions={
-            <>
-              <Button variant="ghost" onClick={() => void sessions.refetch()}>{app.t("Try again", "重试")}</Button>
-            </>
-          }
-        >
-          <span>{sessions.error.message}</span>
-        </InlineNotice>
-      )}
-      {managedRuntime && <><div className="kpis">
-        <button className="kpi" onClick={() => nav(`/w/${wsId}/sessions`)}>
-          <span className="val">{sessions.data ? active.length : "—"}</span>
-          <span className="label">{app.t("Active sessions", "活跃会话")}</span>
-        </button>
-        <button className="kpi" onClick={() => nav(`/w/${wsId}/sessions`)}>
-          <span className="val" style={running ? { color: "var(--agent-ink)" } : undefined}>
-            {sessions.data ? running : "—"}
-          </span>
-          <span className="label">{app.t("Running now", "正在运行")}</span>
-        </button>
-      </div>
+      {setupLoading ? <div role="status" aria-label={uiText("Loading Workspace data…")}><Skeleton height={80} /></div>
+        : setupError ? <ApiProblemNotice intent="read" announce={false} error={setupError} actions={<Button onClick={retrySetup}>{uiText("Try again")}</Button>} />
+          : firstRun ? <FirstRunChecklist key={`${wsId}:${firstRun.id}`} steps={steps} facts={facts} workspaceId={wsId} session={firstRun} />
+            : <SetupChecklist steps={steps} facts={{ ...facts, runResultAvailable: false }} workspaceId={wsId} />}
+      {agents.isLoading ? <Skeleton height={80} /> : drafts.length ? <section aria-label={uiText("Continue editing")} className="overview-drafts">
+        <h2>{uiText("Continue editing")}</h2>
+        <div className="overview-draft-grid">{drafts.map((agent) => <Link key={agent.id} className="overview-draft-card" to={`/w/${encodeURIComponent(wsId)}/agents/${encodeURIComponent(agent.id)}`}>
+          <strong>{entityDisplayName(agent.name, identifierLabel(agent.id))}</strong>
+          <span>{uiText("draft")} <ChevronRight aria-hidden="true" /></span>
+        </Link>)}</div>
+      </section> : null}
+      {managedRuntime && <>
       <Card className="responsive-table-card" style={{ padding: 0 }}>
         <div className="row session-ledger__header" style={{ padding: "13px 16px" }}>
           <span className="ledger-signal" aria-hidden="true" />
-          <h2 style={{ margin: 0, fontSize: 14 }}>{app.t("Recent session evidence", "最近会话证据")}</h2>
-          <span className="mut">{app.t("newest first", "最新在前")}</span>
+          <h2 style={{ margin: 0, fontSize: 14 }}>{uiText("Recent Sessions")}</h2>
+          <span className="mut">{uiText("newest first")}</span>
+          {sessions.data && <span className="mut overview-session-counts">
+            {uiText("{value0} active · {value1} running", { values: { value0: active.length, value1: running } })}
+          </span>}
         </div>
         <table className="ui-data-grid__table">
           <thead>
-            <tr><th>{app.t("Session", "会话")}</th><th>Agent</th><th>{app.t("State", "状态")}</th><th><span className="sr-only">{app.t("Open", "打开")}</span></th></tr>
+            <tr><th>{uiText("Session")}</th><th>Agent</th><th>{uiText("State")}</th><th><span className="sr-only">{uiText("Open")}</span></th></tr>
           </thead>
           <tbody>
             {recent.map((s) => (
-              <tr key={s.id} data-click="true" onClick={() => nav(`/w/${wsId}/sessions/${s.id}`)}>
-                <td data-label={app.t("Session", "会话")}>
-                  <strong>{sessionDisplayTitle(s.title, s.agent.id, app.locale)}</strong>
+              <tr key={s.id}>
+                <td data-label={uiText("Session")}>
+                  <Link to={`/w/${encodeURIComponent(wsId)}/sessions/${encodeURIComponent(s.id)}`}><strong>{sessionDisplayTitle(s.title, s.agent.id, app.locale)}</strong></Link>
                   <TechnicalId value={s.id} />
                 </td>
                 <td data-label="Agent">{entityDisplayName(s.agent.name, identifierLabel(s.agent.id))}</td>
-                <td data-label={app.t("State", "状态")}>
+                <td data-label={uiText("State")}>
                   <StatusPill session={s} />
                 </td>
                 <td style={{ textAlign: "right", color: "var(--fg3)" }}><ChevronRight /></td>
@@ -113,7 +106,7 @@ export default function WorkspaceOverviewSurface() {
             {!sessions.error && recent.length === 0 && (
               <tr>
                 <td className="mut" colSpan={4}>
-                  {sessions.isLoading ? "…" : app.t("No Session evidence yet. Publish an Agent and complete a real run to establish the first result.", "还没有 Session 证据。请发布 Agent 并完成一次真实运行，建立首个结果。")}
+                  {(sessions.isLoading ? "…" : uiText("No Session evidence yet. Publish an Agent and complete a real run to establish the first result."))}
                 </td>
               </tr>
             )}
@@ -122,4 +115,83 @@ export default function WorkspaceOverviewSurface() {
       </Card></>}
     </div>
   );
+}
+
+/** A recorded reply is inspectable output, never human review or acceptance.
+ * Session existence, live preview and a still-active/failed Run cannot prove it. */
+export function firstRunReplyAvailable(session: Session, events: readonly SessionEvent[]): boolean {
+  const runtime = projectManagedSessionRuntime(events);
+  if (managedSessionPresentationPhase(runtime, session.status) !== "idle" || runtime.pendingToolIds.size > 0 || runtime.resolvingInputIds.size > 0) return false;
+  return events.some(event => event.type === "agent.message" && event.content.some(block =>
+    block.type === "text" && Boolean(block.text.trim())));
+}
+
+/** One selected existing Session, using the conversation's complete history
+ * reader/cache. No SSE, privileged tool-review read or mutation is started. */
+function FirstRunChecklist({ steps, facts, workspaceId, session }: {
+  steps: readonly SetupStep[]; facts: SetupFacts; workspaceId: string; session: Session;
+}) {
+  const qc = useQueryClient();
+  const historyKey = ["session-events", workspaceId, session.id];
+  const health = useQuery<Error | null>({ queryKey: sessionProjectionErrorKey(historyKey), queryFn: skipToken, enabled: false });
+  const result = useQuery({
+    ...sessionHistoryQuery(qc, ws(`/v1/sessions/${encodeURIComponent(session.id)}`), historyKey),
+    refetchInterval: isManagedSessionActiveStatus(session.status) ? 5_000 : false,
+  });
+  const readError = health.data ?? result.error;
+  const available = result.isSuccess && health.data === null && !readError ? firstRunReplyAvailable(session, result.data) : undefined;
+  const status = result.isPending ? <span role="status">{uiText("Loading run evidence…")}</span>
+    : readError ? <ApiProblemNotice intent="read" error={readError} actions={<Button onClick={() => void result.refetch()}>{uiText("Retry read")}</Button>} />
+      : <span>{uiText(available
+        ? "A reply is recorded. Inspect it in the Session; this is not a review or acceptance receipt."
+        : isManagedSessionActiveStatus(session.status)
+          ? "The Session is still running. A completed result has not been established."
+          : "A Session has been created. Open it to inspect its execution and result.")}</span>;
+  return <SetupChecklist steps={steps} facts={{ ...facts, runResultAvailable: available }} workspaceId={workspaceId}
+    run={{ href: `/w/${encodeURIComponent(workspaceId)}/sessions/${encodeURIComponent(session.id)}`, status }} />;
+}
+
+/** The single first-use checklist. The first step that is not done carries
+ * the page's one primary action; once the work steps are done it folds away. */
+function SetupChecklist({ steps, facts, workspaceId, run }: {
+  steps: readonly SetupStep[]; facts: SetupFacts; workspaceId: string;
+  run?: { href: string; status: ReactNode };
+}) {
+  useTranslationUpdates();
+  const nav = useNavigate();
+  const next = nextSetupStep(steps, facts);
+  // Integration is a subsequent guide, not an unprovable completion target.
+  // These are derived views of the same steps/facts, never persisted progress.
+  const milestones = steps.filter((step) => step !== "integrate");
+  const doneCount = milestones.filter((step) => setupStepDone(step, facts)).length;
+  const settled = next === undefined || next === "integrate";
+  const firstReplyRecorded = next === "integrate" && facts.runResultAvailable === true;
+  const list = <ol className="setup-checklist__steps">
+    {steps.map((step, index) => {
+      const done = setupStepDone(step, facts);
+      const path = step === "run" && run ? run.href : navPath(setupStepDestination(step), workspaceId);
+      return <li key={step} className="setup-checklist__step" data-state={done ? "done" : step === next ? "current" : "upcoming"}
+        aria-current={step === next ? "step" : undefined}>
+        <span className="setup-checklist__marker" aria-hidden="true">{done ? <Check /> : index + 1}</span>
+        <div className="setup-checklist__text">
+          <strong>{setupStepLabel(step)}</strong>
+          <span className="mut">{setupStepDetail(step)}</span>
+          {step === "run" && run ? <div className="mut">{run.status}</div> : null}
+        </div>
+        {step === next
+          ? <Button variant="primary" onClick={() => nav(path)}>{step === "run" && run ? uiText("Open Session") : setupStepLabel(step)} <ChevronRight aria-hidden="true" /></Button>
+          : <Link to={path}>{done ? uiText("Review") : uiText("Open")}</Link>}
+      </li>;
+    })}
+  </ol>;
+  const summary = uiText("{value0} of {value1} done", { values: { value0: doneCount, value1: milestones.length } });
+  return settled
+    ? <details className="setup-checklist">
+      <summary><strong>{uiText(firstReplyRecorded ? "First reply recorded" : "Get started")}</strong> <span className="mut">{summary}</span></summary>
+      {list}
+    </details>
+    : <section className="setup-checklist" aria-label={uiText("Get started")}>
+      <h2><span>{uiText("Get started")}</span> <span className="mut">{summary}</span></h2>
+      {list}
+    </section>;
 }

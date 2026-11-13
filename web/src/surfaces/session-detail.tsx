@@ -2,30 +2,41 @@
 // @formal surface requirement=session.lifecycle.session_state
 // @formal reason: Session detail queries and commands project durable Session state into browser
 // @formal reason: workflows.
-import { ArrowRight, Square } from "@awaken/ui/icons";
+import { agentEditorPath } from "../lib/navigation/paths";
+import { editorDestinationForPath } from "../components/agent/agent-editor-navigation";
+import { text as uiText, useTranslationUpdates, RichText as UiText } from "../i18n";
+import ApiProblemNotice from "../components/app/ApiProblemNotice";
+import { ArrowRight, Flag, Package, Pencil, Square } from "@awaken/ui/icons";
 import { InlineNotice, Button, Card, TabNav, TabNavItem } from "@awaken/ui";
+import { isManagedSessionActiveStatus } from "@awaken/managed-session-projection";
 // Session detail: header actions (rename/archive/interrupt) + an
 // agent/properties aside around the shared TranscriptView. This surface owns
 // exactly one live SessionLog; header, chat, approvals, and trace consume it.
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
+import SessionExecutionDetails from "../components/session/SessionExecutionDetails";
+import { useSessionExecutionEvidence, sessionRuntime } from "../lib/session-execution-evidence";
+export { sessionRuntime } from "../lib/session-execution-evidence";
+import SessionConfigurationDetails from "../components/session/SessionConfigurationDetails";
 import { TranscriptView } from "../components/session/Transcript";
-import TraceView from "../components/session/TraceView";
 import SessionFiles from "../components/session/SessionFiles";
 import SessionIntegrations from "../components/session/SessionIntegrations";
 import SessionThreads from "../components/session/SessionThreads";
-import { Modal, Pill, TechnicalId, TextField, useConfirm, useToast } from "../components/ui";
+import { Drawer, Modal, Pill, TechnicalId, TextField, useConfirm, useToast } from "../components/ui";
+import { PageHelp } from "../components/app/PageIntentHeader";
 import { api, ws } from "../lib/api/client";
 import type { Environment, Page, Session, SessionAgent } from "../lib/api/types";
 import { mcpToolsetPolicySummary, type McpToolsetPolicySummary } from "../lib/agent-toolsets";
 import { useApp } from "../lib/app-state";
+import { formatDateTime } from "../lib/format";
 import { sessionDisplayTitle } from "../lib/presentation";
 import { sessionErrorText } from "../lib/session-log";
 import { useSessionLog } from "../lib/useSessionLog";
 import QuickstartIntegrateNotice from "../components/session/QuickstartIntegrateNotice";
 import SessionOutcomeDialog from "../components/session/SessionOutcomeDialog";
+import { sessionPrimaryView, sessionViewFromSearch, sessionViewSearch } from "../lib/session-view";
 import {
   type OutcomeDraft,
   activeOutcome,
@@ -38,18 +49,6 @@ function modelText(m: unknown): string {
   if (typeof m === "string") return m;
   if (m && typeof m === "object" && "id" in m) return String((m as { id: unknown }).id);
   return "";
-}
-
-/** Runtime is a derived execution coordinate, never caller-authored metadata.
- * Managed model ids preserve an ACP/A2A backend even when the Session API keeps
- * metadata empty, so the UI must not mislabel those runs as native. */
-export function sessionRuntime(session: Session | undefined): string | null {
-  const model = modelText(session?.agent.model);
-  const acp = model.match(/^(acp:[^@/;]+)/)?.[1]
-    ?? model.match(/(?:^|;)executor=(acp:[^;]+)/)?.[1];
-  if (acp) return acp;
-  if (model.startsWith("a2a:")) return "A2A remote";
-  return session ? "native" : null;
 }
 
 export function sessionEnvironmentName(
@@ -104,21 +103,19 @@ export function sessionConfigDestinations(
   agent: SessionAgent | undefined,
 ): SessionConfigDestination[] {
   if (!agent?.id) return [];
-  const root = `/w/${encodeURIComponent(workspaceId)}/agents/${encodeURIComponent(agent.id)}`;
+  const repairPath = (field: string) => agentEditorPath(workspaceId, agent.id, editorDestinationForPath(field).section);
   const destinations: SessionConfigDestination[] = [
-    { kind: "instructions", href: `${root}?stage=build&section=instructions` },
+    { kind: "instructions", href: repairPath("system") },
   ];
   if ((agent.tools?.length ?? 0) > 0) {
-    destinations.push({ kind: "tools", href: `${root}?stage=build&section=tools`, count: agent.tools?.length });
+    destinations.push({ kind: "tools", href: repairPath("tools"), count: agent.tools?.length });
   }
-  if ((agent.mcp_servers?.length ?? 0) > 0) {
-    destinations.push({ kind: "integrations", href: `${root}?stage=build&section=integrations`, count: agent.mcp_servers?.length });
-  }
-  if ((agent.skills?.length ?? 0) > 0) {
-    destinations.push({ kind: "knowledge", href: `${root}?stage=build&section=knowledge`, count: agent.skills?.length });
+  const integrations = (agent.mcp_servers?.length ?? 0) + (agent.skills?.length ?? 0);
+  if (integrations > 0) {
+    destinations.push({ kind: "integrations", href: repairPath("skills"), count: integrations });
   }
   if ((agent.multiagent?.agents?.length ?? 0) > 0) {
-    destinations.push({ kind: "orchestration", href: `${root}?stage=advanced&section=orchestration`, count: agent.multiagent?.agents?.length });
+    destinations.push({ kind: "orchestration", href: repairPath("multiagent"), count: agent.multiagent?.agents?.length });
   }
   return destinations;
 }
@@ -132,23 +129,6 @@ export function sessionMcpPolicies(agent: SessionAgent | undefined): SessionMcpP
   }));
 }
 
-const SESSION_VIEWS = ["chat", "collaboration", "inputs", "artifacts", "integrations", "trace"] as const;
-type SessionView = typeof SESSION_VIEWS[number];
-
-export function sessionViewFromSearch(view: string | null, event: string | null): SessionView {
-  if (event) return "trace";
-  return SESSION_VIEWS.includes(view as SessionView) ? view as SessionView : "chat";
-}
-
-/** Build a destination from the same URL-owned view projection. Navigation
- * pushes history so Back restores the exact prior view and selected event. */
-export function sessionViewSearch(searchParams: URLSearchParams, next: SessionView): URLSearchParams {
-  const params = new URLSearchParams(searchParams);
-  if (next === "chat") params.delete("view"); else params.set("view", next);
-  if (next !== "trace") params.delete("event");
-  return params;
-}
-
 /** Remove only presentational Quickstart provenance; Session view and exact
  * event coordinates remain owned by the existing URL projection. */
 export function withoutQuickstartProvenance(searchParams: URLSearchParams): URLSearchParams {
@@ -157,7 +137,15 @@ export function withoutQuickstartProvenance(searchParams: URLSearchParams): URLS
   return next;
 }
 
+/** Refresh the authoritative aggregate promptly while it can still change.
+ * Event truth never overrules a stale active aggregate; once settled, the
+ * ordinary slower background refresh is enough for a reviewable Session. */
+export function sessionSummaryRefetchInterval(status?: Session["status"]): number {
+  return isManagedSessionActiveStatus(status) ? 2_000 : 15_000;
+}
+
 export default function SessionDetailSurface() {
+  useTranslationUpdates();
   const app = useApp();
   const { ws: wsId = "default", sid = "" } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -170,7 +158,8 @@ export default function SessionDetailSurface() {
   const eventsKey = ["session-events", wsId, sid];
   const selectedEventId = searchParams.get("event")?.trim() || undefined;
   const view = sessionViewFromSearch(searchParams.get("view"), selectedEventId ?? null);
-  const [controlResult, setControlResult] = useState<string | null>(null);
+  const primaryView = sessionPrimaryView(view);
+  const [controlResult, setControlResult] = useState<{ kind: "interrupt" | "outcome"; id: string; type: string } | null>(null);
   const [renaming, setRenaming] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [definingOutcome, setDefiningOutcome] = useState(false);
@@ -179,8 +168,14 @@ export default function SessionDetailSurface() {
   const session = useQuery({
     queryKey: ["session", wsId, sid],
     queryFn: () => api.get<Session>(base),
-    refetchInterval: 15_000,
+    refetchInterval: (query) => sessionSummaryRefetchInterval(query.state.data?.status),
   });
+  const executionEvidence = useSessionExecutionEvidence(base, {
+    // Read once for frozen runtime provenance; only poll the full committed
+    // history while its inspector is open, rather than on every chat page.
+    refetchInterval: view === "configuration" ? sessionSummaryRefetchInterval(session.data?.status) : false,
+  });
+  useEffect(() => { if (view === "configuration") void executionEvidence.refetch(); }, [base, view, executionEvidence.refetch]);
   const environments = useQuery({
     queryKey: ["environments", wsId],
     queryFn: () => api.get<Page<Environment>>(ws("/v1/environments")),
@@ -197,13 +192,13 @@ export default function SessionDetailSurface() {
   const presentation = sessionLog.presentation;
   const admission = presentation.admission;
   const effectiveStatus = presentation.phase;
-  const runtimeName = sessionRuntime(session.data);
+  const runtimeName = sessionRuntime(executionEvidence.data);
   const mcpPolicies = sessionMcpPolicies(session.data?.agent);
   const configDestinations = sessionConfigDestinations(wsId, session.data?.agent);
   const environmentName = sessionEnvironmentName(
     session.data?.environment_id,
     environments.data?.data,
-    app.t("Default", "默认"),
+    uiText("Default"),
   );
   const outcomes = session.data?.outcome_evaluations ?? [];
   const ungradedOutcome = activeOutcome(session.data);
@@ -213,10 +208,18 @@ export default function SessionDetailSurface() {
   const outputTokens = session.data?.usage?.output_tokens;
   const hasUsageEvidence = budgetLabel != null || costLabel != null
     || inputTokens != null || outputTokens != null || outcomes.length > 0;
-  // The shared presentation classifies both a visible committed tool wait and
-  // an unhealthy projection as recovery. Resolving healthy input remains an
-  // ordinary active turn, so it continues to present Stop rather than Recover.
+  // The shared presentation owns admission. A healthy, visible tool wait is
+  // an operator choice to end pending work, not a damaged-run recovery; only
+  // an unhealthy projection needs the recovery wording. Both send the same
+  // authoritative user.interrupt event.
   const needsRecovery = presentation.needsRecovery;
+  const hasPendingReview = needsRecovery
+    && !sessionLog.projectionError
+    && !sessionLog.loadError
+    && presentation.pendingToolIds.size > 0;
+  const runControlLabel = hasPendingReview
+    ? uiText("End pending run")
+    : needsRecovery ? uiText("Recover run") : uiText("Stop run");
 
   const rename = useMutation({
     mutationFn: (title: string) => api.post<Session>(base, { title }),
@@ -224,38 +227,37 @@ export default function SessionDetailSurface() {
       qc.setQueryData(["session", wsId, sid], s);
       void qc.invalidateQueries({ queryKey: ["sessions", wsId] });
       setRenaming(false);
-      toast.ok(app.t("Session renamed.", "会话已重命名。"));
+      toast.ok(uiText("Session renamed."));
     },
-    onError: (cause) => toast.err(cause instanceof Error ? cause.message : String(cause)),
   });
   const archive = useMutation({
     mutationFn: () => api.post<Session>(`${base}/archive`),
     onSuccess: (s) => {
       qc.setQueryData(["session", wsId, sid], s);
       void qc.invalidateQueries({ queryKey: ["sessions", wsId] });
-      toast.ok(app.t("Session archived.", "会话已归档。"));
+      toast.ok(uiText("Session archived."));
     },
-    onError: (cause) => toast.err(cause instanceof Error ? cause.message : String(cause)),
+    onError: (cause) => toast.err(cause instanceof Error ? cause : String(cause)),
   });
   const archiveSession = async () => {
     const approved = await confirm({
-      title: app.t("Archive this session?", "归档该会话？"),
-      body: app.t("It remains readable, but no new work should be sent to it.", "它仍可读取，但不应再向其发送新任务。"),
-      confirmLabel: app.t("Archive", "归档"),
+      title: uiText("Archive this session?"),
+      body: uiText("It remains readable, but no new work should be sent to it."),
+      confirmLabel: uiText("Archive"),
     });
     if (approved) archive.mutate();
   };
   const interruptSession = async () => {
     const approved = await confirm({
-      title: needsRecovery
-        ? app.t("Recover this stuck run?", "恢复这个卡住的运行？")
-        : app.t("Stop the current run?", "停止当前运行？"),
-      body: needsRecovery
-        ? app.t("The committed pending tool requests are interrupted through the Session event stream. Conversation, repository changes, and history remain available, and a new message can be sent after the terminal event is projected.", "将通过 Session 事件流中断已提交的待处理工具请求；对话、仓库修改和历史都会保留，终止事件投影后即可发送新消息。")
-        : app.t("The current model turn is interrupted. The conversation and completed work remain available, and you can send a new message afterwards.", "当前模型回合会被中断；对话与已完成工作仍会保留，之后可以继续发送新消息。"),
-      confirmLabel: needsRecovery
-        ? app.t("Recover run", "恢复运行")
-        : app.t("Stop run", "停止运行"),
+      title: hasPendingReview
+        ? uiText("End this pending run?")
+        : needsRecovery ? uiText("Recover this unresolved run?") : uiText("Stop the current run?"),
+      body: hasPendingReview
+        ? uiText("Unresolved tool requests will be interrupted without approving them. Completed work and Session history remain available. You can send a new message after the run settles.")
+        : needsRecovery
+          ? uiText("The unresolved run will be interrupted through the Session event stream. Completed work and history remain available. A new message can be sent once the run settles.")
+          : uiText("The current model turn is interrupted. The conversation and completed work remain available, and you can send a new message afterwards."),
+      confirmLabel: runControlLabel,
       danger: true,
     });
     if (!approved) return;
@@ -263,7 +265,7 @@ export default function SessionDetailSurface() {
     try {
       const result = await sessionLog.send([{ type: "user.interrupt" }]);
       const receipt = result.data?.at(-1);
-      setControlResult(receipt ? `${receipt.type} accepted · ${receipt.id}` : null);
+      setControlResult(receipt ? { kind: "interrupt", id: receipt.id, type: receipt.type } : null);
       void session.refetch();
     } catch {
       // The shared hook owns and presents the exact transport/projection error.
@@ -281,7 +283,7 @@ export default function SessionDetailSurface() {
     try {
       const result = await sessionLog.send([defineOutcomeEvent(draft)]);
       const receipt = result.data?.at(-1);
-      setControlResult(receipt ? `${receipt.type} accepted · ${receipt.id}` : null);
+      setControlResult(receipt ? { kind: "outcome", id: receipt.id, type: receipt.type } : null);
       setDefiningOutcome(false);
       void session.refetch();
     } catch {
@@ -291,65 +293,168 @@ export default function SessionDetailSurface() {
     }
   };
 
+  // A deep link to a section opens it on its tab and brings it into view.
+  useEffect(() => { document.getElementById(`session-${view}`)?.scrollIntoView?.({ block: "start" }); }, [view]);
+  const configurationDetails = <>
+          <Card style={{ padding: "12px 14px" }}>
+            <h2 style={{ fontSize: 12, textTransform: "uppercase", letterSpacing: ".06em", color: "var(--fg3)" }}>
+              {uiText("Configuration")}
+            </h2>
+            {(session.data ? (
+              <>
+                <div className="row">
+                  <Pill tone="agent" title={session.data.agent.id}>{session.data.agent.name || session.data.agent.id}</Pill>
+                  {session.data.agent.version != null && (
+                    <Pill tone="neutral">{uiText("revision")} {session.data.agent.version}</Pill>
+                  )}
+                  {modelText(session.data.agent.model) && <code>{modelText(session.data.agent.model)}</code>}
+                </div>
+                <div className="mut" style={{ marginTop: 8, fontSize: 12 }}><UiText message="{value0} {value1} · Skills {value2} · MCP {value3}" values={{ value0: uiText("Tools"), value1: session.data.agent.tools?.length ?? 0, value2: session.data.agent.skills?.length ?? 0, value3: session.data.agent.mcp_servers?.length ?? 0 }} /></div>
+                <p className="hint" style={{ margin: "10px 0 0" }}>
+                  {uiText("These values are reported for this Session. Original publication and Run evidence are shown below when available. Links open the current Agent draft; published edits apply to future Sessions.")}
+                </p>
+                <SessionConfigurationDetails session={session.data} />
+                <SessionExecutionDetails evidence={executionEvidence.data} loading={executionEvidence.isLoading}
+                  error={executionEvidence.error instanceof Error ? executionEvidence.error : null}
+                  retry={() => void executionEvidence.refetch()} />
+                <nav className="session-config-links" aria-label={uiText("Open current Agent configuration")}>
+                  {configDestinations.map((destination) => {
+                    const labels = {
+                      instructions: uiText("Model & instructions"),
+                      tools: uiText("Tools & permissions"),
+                      integrations: uiText("Skills & MCP"),
+                      knowledge: uiText("Memory & files"),
+                      orchestration: uiText("Orchestration"),
+                    };
+                    return (
+                      <Link key={destination.kind} to={destination.href}>
+                        {labels[destination.kind]}{(destination.count == null ? "" : uiText(" · {value0}", { values: { value0: destination.count } }))} <ArrowRight />
+                      </Link>
+                    );
+                  })}
+                </nav>
+                {mcpPolicies.length > 0 && (
+                  <div style={{ borderTop: "1px solid var(--line)", marginTop: 10, paddingTop: 10 }}>
+                    <strong style={{ fontSize: 12 }}>
+                      {uiText("Effective MCP policy")}
+                    </strong>
+                    <div className="mut" style={{ fontSize: 11, marginTop: 3 }}>
+                      {uiText("Frozen for this Session")}
+                    </div>
+                    {mcpPolicies.map((policy) => (
+                      <div className="row" key={policy.name} style={{ marginTop: 7, gap: 5 }}>
+                        <strong style={{ fontSize: 12 }}>{policy.name}</strong>
+                        <Pill tone={policy.enabled ? "ok" : "neutral"}>
+                          {(policy.enabled ? uiText("enabled") : uiText("disabled"))}
+                        </Pill>
+                        <Pill tone={policy.permission === "always_allow" ? "ok" : "warn"}>
+                          {(policy.permission === "always_allow" ? uiText("allow by default") : uiText("ask by default"))}
+                        </Pill>
+                        {policy.namedOverrides > 0 && (
+                          <span className="mut" style={{ fontSize: 11 }}>
+                            {policy.namedOverrides} {uiText("overrides")}
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
+            ) : (
+              <span className="mut">…</span>
+            ))}
+          </Card>
+          <Card style={{ padding: "12px 14px" }}>
+            <h2 style={{ fontSize: 12, textTransform: "uppercase", letterSpacing: ".06em", color: "var(--fg3)" }}>
+              {uiText("Properties")}
+            </h2>
+            <div className="mut" style={{ fontSize: 12, display: "flex", flexDirection: "column", gap: 4 }}>
+              <span>{uiText("Created")} {(session.data?.created_at ? formatDateTime(session.data.created_at, app.locale) : "—")}</span>
+              <span>{uiText("Status")} {(effectiveStatus === "running" ? uiText("running") : (effectiveStatus === "idle" ? uiText("idle") : (effectiveStatus === "submitting" ? uiText("submitting") : effectiveStatus ?? "—")))}</span>
+              <span>{uiText("Pending tools")} {presentation.pendingToolIds.size}</span>
+              <span>{uiText("Resolving tools")} {runtime.resolvingToolIds.size}</span>
+              <span>{uiText("Resolving inputs")} {runtime.resolvingInputIds.size}</span>
+              <span>{uiText("Can send message")} {(admission.canSendMessage ? uiText("yes") : uiText("no"))}</span>
+              {runtime.latestError && <span className="err">{uiText("Last error")} {sessionErrorText(runtime.latestError)}</span>}
+              <span>
+                {uiText("Environment")} <strong title={session.data?.environment_id ?? undefined}>{environmentName}</strong>
+              </span>
+              {/* Runtime provenance: which backend was frozen for this Session (native vs an
+                  ACP CLI), read off the session metadata the environment stamped at create. */}
+              <span className="row" style={{ gap: 6, alignItems: "center" }}>
+                {uiText("Runtime")}
+                <Pill tone={runtimeName && runtimeName !== "native" ? "agent" : "neutral"}>
+                  {(runtimeName === "native" ? uiText("Awaken native") : runtimeName ?? uiText("Not recorded"))}
+                </Pill>
+              </span>
+            </div>
+          </Card>
+  </>;
   return (
     <>
-      <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-start" }}>
-        <div style={{ minWidth: 0 }}>
-          <Link to={`/w/${wsId}/sessions`}>‹ {app.t("Sessions", "会话")}</Link>
+      <div className="session-workbench-header">
+        <Link to={`/w/${wsId}/sessions`}>‹ {uiText("Sessions")}</Link>
+        <div className="session-title-block">
           <div className="row" style={{ marginTop: 6 }}>
-            <h2 style={{ margin: 0, fontSize: 20 }}>
+            <h1 className="entity-title">
               {sessionDisplayTitle(session.data?.title, session.data?.agent.id, app.locale)}
-            </h2>
+            </h1>
             {session.data?.archived_at && (
               <Pill tone="neutral">
-                {app.t("archived", "已归档")}
+                {uiText("archived")}
               </Pill>
             )}
           </div>
           <TechnicalId value={sid} />
         </div>
-        <span className="row">
+        <div className="session-header-actions">
+          <details className="session-more-actions"><summary>{uiText("More actions")}</summary>
+          <div className="row">
+          <PageHelp />
           {/* One Outcome is graded at a time: the aggregate back-pressures a
               second definition into a pending batch instead of failing it, so
               authoring is disabled rather than silently queued. */}
           <Button
             variant="ghost"
+            icon={<Flag />}
             disabled={Boolean(session.data?.archived_at) || ungradedOutcome != null}
-            title={ungradedOutcome
-              ? app.t("An Outcome is still being graded.", "已有结果仍在评价中。")
-              : undefined}
+            title={(ungradedOutcome ? uiText("An Outcome is still being graded.") : undefined)}
             onClick={() => setDefiningOutcome(true)}
           >
-            ◇ {app.t("Define outcome", "定义结果")}
+            {uiText("Define outcome")}
           </Button>
           <Button
             variant="ghost"
+            icon={<Pencil />}
             onClick={() => {
               setTitleDraft(session.data?.title ?? "");
               setRenaming(true);
             }}
           >
-            ✎ {app.t("Rename", "重命名")}
+            {uiText("Rename")}
           </Button>
           {!session.data?.archived_at && (
-            <Button variant="ghost" disabled={archive.isPending} onClick={() => void archiveSession()}>
-              ⌫ {archive.isPending ? app.t("Archiving…", "正在归档…") : app.t("Archive", "归档")}
+            <Button variant="ghost" icon={<Package />} disabled={archive.isPending} onClick={() => void archiveSession()}>
+              {(archive.isPending ? uiText("Archiving…") : uiText("Archive"))}
             </Button>
           )}
-          <Button variant="danger" disabled={!admission.canInterrupt} onClick={() => void interruptSession()}>
-            <Square /> {needsRecovery ? app.t("Recover run", "恢复运行") : app.t("Stop run", "停止运行")}
-          </Button>
-        </span>
+          </div></details>
+          {admission.canInterrupt && (
+            <Button variant="danger" onClick={() => void interruptSession()}>
+              <Square /> {runControlLabel}
+            </Button>
+          )}
+        </div>
       </div>
 
       {renaming && (
-        <Modal title={app.t("Rename session", "重命名会话")} onClose={() => setRenaming(false)}>
-          <TextField label={app.t("Title", "标题")} value={titleDraft} onChange={(event) => setTitleDraft(event.target.value)} />
-          {rename.error instanceof Error && <div className="err">{rename.error.message}</div>}
+        <Modal title={uiText("Rename session")} onClose={() => setRenaming(false)}>
+          <TextField label={uiText("Title")} value={titleDraft} onChange={(event) => setTitleDraft(event.target.value)} />
+          {rename.error instanceof Error && <ApiProblemNotice error={rename.error} />}
           <div className="row" style={{ justifyContent: "flex-end" }}>
-            <Button onClick={() => setRenaming(false)}>{app.t("Cancel", "取消")}</Button>
+            <Button onClick={() => setRenaming(false)}>{uiText("Cancel")}</Button>
             <Button variant="primary" disabled={rename.isPending} onClick={() => rename.mutate(titleDraft)}>
-              {rename.isPending ? app.t("Saving…", "正在保存…") : app.t("Save", "保存")}
+              {(rename.isPending ? uiText("Saving…") : uiText("Save"))}
             </Button>
           </div>
         </Modal>
@@ -363,170 +468,85 @@ export default function SessionDetailSurface() {
         />
       )}
 
-      {controlResult && <InlineNotice tone="info">{controlResult}</InlineNotice>}
-      {fromQuickstart && (
+      {controlResult && <InlineNotice tone="info">
+        <p>{uiText(controlResult.kind === "interrupt"
+          ? "Stop request received. Follow the execution status below."
+          : "Outcome criteria received. Evaluation results will appear in Usage.")}</p>
+        <details className="technical-id"><summary>{uiText("Command receipt")}</summary>
+          <code>{controlResult.type} · {controlResult.id}</code>
+        </details>
+      </InlineNotice>}
+      {fromQuickstart && session.data?.agent.id && session.data.agent.version != null && session.data.agent.version > 0 && (
         <QuickstartIntegrateNotice
           workspaceId={wsId}
           agentId={session.data?.agent.id}
+          agentVersion={session.data?.agent.version}
           environmentId={session.data?.environment_id}
           onDismiss={() => setSearchParams(withoutQuickstartProvenance(searchParams), { replace: true })}
         />
       )}
-      {sessionLog.sendError && <InlineNotice tone="danger">{sessionLog.sendError.message}</InlineNotice>}
-      {view !== "chat" && sessionLog.projectionError && (
+      {primaryView !== "chat" && sessionLog.sendError && <ApiProblemNotice error={sessionLog.sendError} />}
+      {primaryView !== "chat" && sessionLog.projectionError && (
         <InlineNotice tone="danger">
-          {app.t(
-            "Committed Session history is inconsistent; input is disabled until the projection is reloaded.",
-            "已提交的会话历史不一致；重新加载投影前将禁用输入。",
-          )}
+          {uiText("Committed Session history is inconsistent; input is disabled until the projection is reloaded.")}
         </InlineNotice>
       )}
 
-      <div className="session-detail-layout" style={{ display: "flex", gap: 14, alignItems: "flex-start" }}>
-        <div className="session-detail-main" style={{ flex: 1.8, minWidth: 0 }}>
-          {session.error instanceof Error && <div className="err">{session.error.message}</div>}
-          <TabNav label={app.t("Session views", "会话视图")} style={{ maxWidth: "100%", overflowX: "auto" }}>
-            {([
-              { value: "chat", label: app.t("Chat", "对话") },
-              { value: "collaboration", label: app.t("Child runs", "子运行") },
-              { value: "inputs", label: app.t("Inputs", "输入") },
-              { value: "artifacts", label: app.t("Artifacts", "产物") },
-              { value: "integrations", label: app.t("Integrations", "集成") },
-              { value: "trace", label: app.t("Trace", "追踪") },
-            ] as const).map((tab) => (
-              <TabNavItem key={tab.value} current={view === tab.value}
-                render={<Link to={`?${sessionViewSearch(searchParams, tab.value)}`} />}>
-                {tab.label}
-              </TabNavItem>
-            ))}
-          </TabNav>
-          {view === "chat" && <TranscriptView key={sid} sessionLog={sessionLog} />}
-          {view === "collaboration" && <SessionThreads base={base} workspaceId={wsId} />}
-          {view === "inputs" && <SessionFiles base={base} sid={sid} view="inputs" />}
-          {view === "artifacts" && <SessionFiles base={base} sid={sid} view="artifacts" />}
-          {view === "integrations" && <SessionIntegrations session={session.data} workspaceId={wsId} />}
-          {view === "trace" && (
-            <TraceView
-              log={sessionLog.log}
-              loadError={sessionLog.projectionError ? null : sessionLog.loadError}
-              selectedEventId={selectedEventId}
-            />
-          )}
+      <div className="session-runtime-summary" data-phase={presentation.phase} aria-label={uiText("Execution status")}>
+        <Pill tone={presentation.pendingToolIds.size > 0 ? "warn" : presentation.active ? "agent" : "neutral"}>
+          {uiText(presentation.pendingToolIds.size > 0 && admission.canResolveTools ? "Needs your response" : presentation.sending ? "Sending request"
+            : presentation.needsRecovery ? "Status needs verification" : effectiveStatus === "rescheduling" ? "Waiting to resume"
+              : presentation.active ? "Agent is working" : effectiveStatus === "terminated" || effectiveStatus === "deleted" ? "Stopped"
+                : !session.data || effectiveStatus === "unknown" ? "Checking execution status" : "Ready for your next message")}
+        </Pill>
+        {runtime.latestError ? <span className="err">{sessionErrorText(runtime.latestError)}</span> : null}
+      </div>
+      <div className="session-detail-layout" data-view={primaryView}>
+        <div className="session-detail-main">
+          {session.error instanceof Error && <ApiProblemNotice error={session.error} />}
+          <div className="session-workbench-nav">
+            <TabNav label={uiText("Session views")}>
+              {([
+                { value: "chat", label: uiText("Conversation") },
+                { value: "artifacts", label: uiText("Artifacts") },
+                { value: "activity", label: uiText("Trace") },
+              ] as const).map(tab => <TabNavItem key={tab.value} current={primaryView === tab.value}
+                render={<Link to={`?${sessionViewSearch(searchParams, tab.value)}`} />}>{tab.label}</TabNavItem>)}
+            </TabNav>
+            <nav className="session-inspection-nav" aria-label={uiText("Session details")}>
+              <Link className="ui-button" data-variant="ghost" data-size="sm" aria-current={view === "usage" ? "page" : undefined}
+                to={`?${sessionViewSearch(searchParams, "usage")}`}>{uiText("Results & usage")}</Link>
+            </nav>
+          </div>
+          <div className="session-chat-pane" hidden={primaryView !== "chat"}><TranscriptView key={JSON.stringify([app.principalScopeKey, base])} sessionLog={sessionLog} draftKey={app.principalScopeKey ? JSON.stringify([app.principalScopeKey, base]) : undefined} inputBase={base} /></div>
+          {primaryView === "activity" && <SessionThreads base={base} workspaceId={wsId} log={sessionLog.log}
+            loadError={sessionLog.loadError} selectedEventId={selectedEventId} />}
+          {primaryView === "artifacts" && <SessionFiles sid={sid} />}
+          {primaryView === "activity" && <>
+            <details id="session-configuration" className="session-trace-section" open={view === "configuration" || undefined}><summary>{uiText("Configuration")}</summary>
+              {configurationDetails}</details>
+            <details id="session-integrations" className="session-trace-section" open={view === "integrations" || undefined}><summary>{uiText("Integrations")}</summary>
+              <SessionIntegrations session={session.data} workspaceId={wsId} /></details>
+          </>}
         </div>
-
-        <aside className="session-detail-aside" style={{ width: 300, flex: "none", display: "flex", flexDirection: "column", gap: 12 }}>
-          <Card style={{ padding: "12px 14px" }}>
-            <h2 style={{ fontSize: 12, textTransform: "uppercase", letterSpacing: ".06em", color: "var(--fg3)" }}>
-              {app.t("Effective configuration", "本次生效配置")}
-            </h2>
-            {session.data ? (
-              <>
-                <div className="row">
-                  <Pill tone="agent" title={session.data.agent.id}>{session.data.agent.name || session.data.agent.id}</Pill>
-                  {session.data.agent.version != null && (
-                    <Pill tone="neutral">{app.t("revision", "修订")} {session.data.agent.version}</Pill>
-                  )}
-                  {modelText(session.data.agent.model) && <code>{modelText(session.data.agent.model)}</code>}
-                </div>
-                <div className="mut" style={{ marginTop: 8, fontSize: 12 }}>
-                  {app.t("Tools", "工具")} {session.data.agent.tools?.length ?? 0} · Skills {session.data.agent.skills?.length ?? 0} · MCP {session.data.agent.mcp_servers?.length ?? 0}
-                </div>
-                <p className="hint" style={{ margin: "10px 0 0" }}>
-                  {app.t(
-                    "This immutable snapshot is pinned to this Session. The links below open the current Agent draft; changes affect only future Sessions after publication.",
-                    "这是固定到本次 Session 的不可变快照。下方链接打开当前 Agent 草稿；修改只有重新发布后才会影响新的 Session。",
-                  )}
-                </p>
-                <nav className="session-config-links" aria-label={app.t("Open current Agent configuration", "打开当前 Agent 配置")}>
-                  {configDestinations.map((destination) => {
-                    const labels = {
-                      instructions: app.t("Model & instructions", "模型与指令"),
-                      tools: app.t("Tools & permissions", "工具与权限"),
-                      integrations: app.t("MCP integrations", "MCP 集成"),
-                      knowledge: app.t("Skills & knowledge", "技能与知识"),
-                      orchestration: app.t("Orchestration", "编排"),
-                    };
-                    return (
-                      <Link key={destination.kind} to={destination.href}>
-                        {labels[destination.kind]}{destination.count == null ? "" : ` · ${destination.count}`} <ArrowRight />
-                      </Link>
-                    );
-                  })}
-                </nav>
-                {mcpPolicies.length > 0 && (
-                  <div style={{ borderTop: "1px solid var(--line)", marginTop: 10, paddingTop: 10 }}>
-                    <strong style={{ fontSize: 12 }}>
-                      {app.t("Effective MCP policy", "实际 MCP 策略")}
-                    </strong>
-                    <div className="mut" style={{ fontSize: 11, marginTop: 3 }}>
-                      {app.t("Frozen for this Session", "已固化到本次会话")}
-                    </div>
-                    {mcpPolicies.map((policy) => (
-                      <div className="row" key={policy.name} style={{ marginTop: 7, gap: 5 }}>
-                        <strong style={{ fontSize: 12 }}>{policy.name}</strong>
-                        <Pill tone={policy.enabled ? "ok" : "neutral"}>
-                          {policy.enabled ? app.t("enabled", "已启用") : app.t("disabled", "已停用")}
-                        </Pill>
-                        <Pill tone={policy.permission === "always_allow" ? "ok" : "warn"}>
-                          {policy.permission === "always_allow"
-                            ? app.t("allow by default", "默认允许")
-                            : app.t("ask by default", "默认询问")}
-                        </Pill>
-                        {policy.namedOverrides > 0 && (
-                          <span className="mut" style={{ fontSize: 11 }}>
-                            {policy.namedOverrides} {app.t("overrides", "项覆盖")}
-                          </span>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </>
-            ) : (
-              <span className="mut">…</span>
-            )}
-          </Card>
-          <Card style={{ padding: "12px 14px" }}>
-            <h2 style={{ fontSize: 12, textTransform: "uppercase", letterSpacing: ".06em", color: "var(--fg3)" }}>
-              {app.t("Properties", "属性")}
-            </h2>
-            <div className="mut" style={{ fontSize: 12, display: "flex", flexDirection: "column", gap: 4 }}>
-              <span>{app.t("Created", "创建时间")} {session.data?.created_at ? new Date(session.data.created_at).toLocaleString() : "—"}</span>
-              <span>{app.t("Status", "状态")} {effectiveStatus === "running" ? app.t("running", "运行中") : effectiveStatus === "idle" ? app.t("idle", "空闲") : effectiveStatus === "submitting" ? app.t("submitting", "提交中") : effectiveStatus ?? "—"}</span>
-              <span>{app.t("Pending tools", "待审批工具")} {presentation.pendingToolIds.size}</span>
-              <span>{app.t("Resolving tools", "处理中工具")} {runtime.resolvingToolIds.size}</span>
-              <span>{app.t("Resolving inputs", "处理中输入")} {runtime.resolvingInputIds.size}</span>
-              <span>{app.t("Can send message", "允许发送消息")} {admission.canSendMessage ? app.t("yes", "是") : app.t("no", "否")}</span>
-              {runtime.latestError && <span className="err">{app.t("Last error", "最近错误")} {sessionErrorText(runtime.latestError)}</span>}
-              <span>
-                {app.t("Environment", "运行环境")} <strong title={session.data?.environment_id ?? undefined}>{environmentName}</strong>
-              </span>
-              {/* Runtime provenance: which backend actually executed this run (native vs an
-                  ACP CLI), read off the session metadata the environment stamped at create. */}
-              <span className="row" style={{ gap: 6, alignItems: "center" }}>
-                {app.t("Runtime", "运行时")}
-                <Pill tone={runtimeName && runtimeName !== "native" ? "agent" : "neutral"}>
-                  {runtimeName === "native" ? app.t("Awaken native", "Awaken 原生") : runtimeName ?? "—"}
-                </Pill>
-              </span>
-            </div>
-          </Card>
-          {hasUsageEvidence && (
+        {view === "usage" ?
+          <Drawer title={uiText("Results & usage")} onClose={() => setSearchParams(sessionViewSearch(searchParams, "chat"))}>
+          {view === "usage" && (hasUsageEvidence ? (
             <Card style={{ padding: "12px 14px" }}>
               <h2 style={{ fontSize: 12, textTransform: "uppercase", letterSpacing: ".06em", color: "var(--fg3)" }}>
-                {app.t("Outcome & usage", "结果与用量")}
+                {uiText("Outcome & usage")}
               </h2>
               <div className="mut" style={{ fontSize: 12, display: "grid", gap: 5 }}>
-                {budgetLabel && <span>{app.t("Cost limit", "费用上限")} <strong>{budgetLabel}</strong></span>}
-                {costLabel && <span>{app.t("Tracked cost", "累计费用")} <strong>{costLabel}</strong></span>}
+                {budgetLabel && <span>{uiText("Cost limit")} <strong>{budgetLabel}</strong></span>}
+                {costLabel && <span>{uiText("Tracked cost")} <strong>{costLabel}</strong></span>}
                 {(inputTokens != null || outputTokens != null) && (
                   <span>
-                    {app.t("Tokens", "Token")} <strong>{inputTokens ?? 0}</strong> {app.t("in", "输入")} · <strong>{outputTokens ?? 0}</strong> {app.t("out", "输出")}
+                    {uiText("Tokens")} <strong>{inputTokens ?? "—"}</strong> {uiText("in")} · <strong>{outputTokens ?? "—"}</strong> {uiText("out")}
                   </span>
                 )}
               </div>
               {outcomes.length > 0 && (
-                <div className="session-outcome-list" aria-label={app.t("Defined outcomes", "已定义结果")}>
+                <div className="session-outcome-list" aria-label={uiText("Defined outcomes")}>
                   {outcomes.map((outcome) => (
                     <div key={outcome.outcome_id}>
                       <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-start" }}>
@@ -540,8 +560,8 @@ export default function SessionDetailSurface() {
                 </div>
               )}
             </Card>
-          )}
-        </aside>
+          ) : <p>{uiText("Usage has not been reported for this Session yet.")}</p>)}
+          </Drawer> : null}
       </div>
     </>
   );

@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { CredentialSource, ProviderDriverDescriptor } from "../lib/api/types";
-import { CloudModelNotice, cloudModelUiState, modelCatalogPresentation } from "./model-cloud-capability";
+import { CloudModelBadge, CloudModelNotice, cloudModelUiState, modelCatalogPresentation } from "./model-cloud-capability";
 import { fmtTokens, modelTestAgentConfig, modelTestAgentId } from "./models";
 import {
   providerConnectionBaseUrl,
@@ -11,13 +11,15 @@ import {
   credentialReusableForProvider,
   providerModelCountLabel,
 } from "./provider-connection-panel";
-import { visibleAgents } from "../lib/visible-agents";
+import { authoredAgents } from "../lib/visible-agents";
 
 vi.mock("../lib/app-state", () => ({ useApp: () => ({ t: (en: string) => en }) }));
 
 it("renders a notice action only when the product can start Cloud sign-in", () => {
-  // N1 loading/ready -> no notice; N2 local/managed -> copy without an action
-  // region; N3 sign-in-required + callback -> one action; N4 pending -> disabled.
+  // N1 loading/local/managed/ready -> no permanent setup notice; model sources
+  // already explain access. N2 sign-in-required + callback -> one action;
+  // N3 pending -> disabled. Local OAuth/API-key access share the same directory,
+  // so default local presentation must not claim that all accounts use keys.
   // Cross state x callback presence x pending: a false predicate must supply
   // null to the shared slot, rather than an empty fragment reserving layout.
   for (const state of ["loading", "local", "managed", "ready", "sign_in_required"] as const) {
@@ -25,13 +27,14 @@ it("renders a notice action only when the product can start Cloud sign-in", () =
       const html = renderToStaticMarkup(createElement(CloudModelNotice, {
         state, loginPending, onSignIn: available ? () => {} : undefined,
       }));
-      const hasNotice = state !== "loading" && state !== "ready";
+      const hasNotice = state === "sign_in_required";
       const hasAction = state === "sign_in_required" && available;
       expect(html.includes('data-tone="info"')).toBe(hasNotice);
       expect(html.includes("ui-inline-notice__actions")).toBe(hasAction);
       expect(html.includes('disabled=""')).toBe(hasAction && loginPending);
     }
   }
+  expect(renderToStaticMarkup(createElement(CloudModelBadge, { state: "local" }))).toBe("");
 });
 
 // UI cause/effect rules kept beside the executable tests:
@@ -161,6 +164,16 @@ describe("provider credential compatibility", () => {
 });
 
 describe("provider model count copy", () => {
+  it.each([
+    ["ja", 0, "0 モデル"], ["ja", 1, "1 モデル"], ["ja", 3, "3 モデル"],
+    ["ar", 0, "عدد النماذج: 0"], ["ar", 1, "1 نموذج"], ["ar", 2, "عدد النماذج: 2"],
+    ["ar", 3, "عدد النماذج: 3"],
+  ] as const)("%s count %s uses the canonical catalog", (locale, count, label) => {
+    // C1 explicit admitted locale + C2 singular/zero/plural count -> translated
+    // count, exact number and no language-specific formatter owner. Cold calls
+    // use the same bootstrap catalog as first paint, before async page loading.
+    expect(providerModelCountLabel(count, locale)).toBe(label);
+  });
   it("uses natural singular and plural labels", () => {
     expect(providerModelCountLabel(1, "en")).toBe("1 model");
     expect(providerModelCountLabel(3, "en")).toBe("3 models");
@@ -221,18 +234,31 @@ describe("cloud model capability state", () => {
 });
 
 describe("live model test publication", () => {
+  it("pins the chosen source in the existing real test publication", () => {
+    // C1 same model id + C2 different exact endpoint -> R1 separate test
+    // publication identities and exact Target; testing cannot fall through to
+    // another account/endpoint merely because its model spelling is equal.
+    const first = { mode: "target" as const, backend_ref: "genai", target: { model_id: "m", provider_id: "p", protocol_endpoint_id: "one", api_dialect: "open_ai_chat" } };
+    const second = { ...first, target: { ...first.target, protocol_endpoint_id: "two" } };
+    expect(modelTestAgentConfig(first).model).toEqual(first);
+    expect(modelTestAgentId(first)).not.toBe(modelTestAgentId(second));
+  });
   it("creates a deterministic hidden Agent pinned to the selected model", () => {
     expect(modelTestAgentId("deepseek-e2e")).toBe(modelTestAgentId("deepseek-e2e"));
     expect(modelTestAgentId("deepseek-e2e")).not.toBe(modelTestAgentId("other"));
     expect(modelTestAgentConfig("deepseek-e2e")).toMatchObject({
       id: modelTestAgentId("deepseek-e2e"),
       model: { id: "deepseek-e2e" },
+      // DT-TOOLS: an empty legacy tool list means deployment defaults, not
+      // zero capability. A connection-only test explicitly disables the typed
+      // toolset default, including tools discovered after this publication.
+      tools: [{ type: "agent_toolset_20260401", default_config: { enabled: false, permission_policy: { type: "always_ask" } }, configs: [] }],
       metadata: { "awaken.internal": "model-test" },
     });
   });
 
   it("does not expose internal model-test publications in Agent choices", () => {
-    expect(visibleAgents([
+    expect(authoredAgents([
       modelTestAgentConfig("deepseek-e2e"),
       { ...modelTestAgentConfig("other"), id: "human-agent", metadata: {} },
     ])).toHaveLength(1);

@@ -1,6 +1,9 @@
 // @formal surface requirement=runtime.executable_snapshots.immutable_snapshot
 // @formal reason: Environment authoring selects snapshot inputs; browser state does not prove immutable
 // @formal reason: execution.
+import { textForLocale } from "../i18n";
+import ApiProblemNotice from "../components/app/ApiProblemNotice";
+import { text as uiText, useTranslationUpdates } from "../i18n";
 import { Info, Plus } from "@awaken/ui/icons";
 import { InlineNotice, Button, Card, SegmentedControl as Segmented } from "@awaken/ui";
 // Workspace · Environments: the reusable execution templates sessions run in
@@ -8,8 +11,10 @@ import { InlineNotice, Button, Card, SegmentedControl as Segmented } from "@awak
 // `environment_id`. cloud = platform-managed; self_hosted = your own worker.
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
-import { api, ws } from "../lib/api/client";
+import { useRef, useState } from "react";
+import { api, ApiClientError, IdempotencyScope, ws } from "../lib/api/client";
+import { assertRequestWorkspace } from "../lib/agent-session-preparation";
+import { useUnsavedGuard } from "../lib/useUnsavedGuard";
 import type {
   Environment,
   EnvironmentConfig,
@@ -22,6 +27,7 @@ import type {
 } from "../lib/api/types";
 import { useApp } from "../lib/app-state";
 import { Modal, Pill, TechnicalId, TextAreaField, TextField, useConfirm, useToast } from "../components/ui";
+import { PageNextStep } from "../components/app/PageIntentHeader";
 
 const PACKAGE_MANAGERS = ["apt", "cargo", "gem", "go", "npm", "pip"] as const;
 type PackageManager = typeof PACKAGE_MANAGERS[number];
@@ -43,18 +49,15 @@ function hasPackageRequirements(packages: PackageDraft): boolean {
 }
 
 function PackageFields({ value, onChange }: { value: PackageDraft; onChange: (value: PackageDraft) => void }) {
-  const app = useApp();
+  useTranslationUpdates();
   return (
     <details>
-      <summary className="mut" style={{ cursor: "pointer" }}>{app.t("Packages · optional", "Packages · 可选")}</summary>
-      <p className="mut">{app.t("One package requirement per line. Versions are allowed; command options are rejected by the server.", "每行一个 package，可带版本；服务端会拒绝命令行选项。")}</p>
-      <InlineNotice tone="info" icon={<Info />}><span>{app.t(
-        "Package lists are requirements for the Environment provider. A local runtime without package provisioning will reject the run instead of ignoring them.",
-        "Package 列表是对 Environment Provider 的要求。若本地运行时不支持安装 Package，运行会明确失败，不会静默忽略。",
-      )}</span></InlineNotice>
+      <summary className="mut" style={{ cursor: "pointer" }}>{uiText("Packages · optional")}</summary>
+      <p className="mut">{uiText("One package requirement per line. Versions are allowed; command options are rejected by the server.")}</p>
+      <InlineNotice tone="info" icon={<Info />}><span>{uiText("Package lists are requirements for the Environment provider. A local runtime without package provisioning will reject the run instead of ignoring them.")}</span></InlineNotice>
       <div className="grid-2">
         {PACKAGE_MANAGERS.map((manager) => (
-          <TextAreaField key={manager} label={manager} mono rows={3} value={value[manager]} onChange={(event) => onChange({ ...value, [manager]: event.target.value })} placeholder={manager === "npm" ? "typescript@5" : manager === "pip" ? "httpx==0.28" : ""} />
+          <TextAreaField key={manager} label={manager} mono rows={3} value={value[manager]} onChange={(event) => onChange({ ...value, [manager]: event.target.value })} placeholder={(manager === "npm" ? "typescript@5" : (manager === "pip" ? uiText("httpx==0.28") : ""))} />
         ))}
       </div>
     </details>
@@ -66,40 +69,62 @@ function PackageFields({ value, onChange }: { value: PackageDraft; onChange: (va
  * `pending` = items a worker has claimed and is processing. Polls alongside the env
  * list so a freshly-seeded healthcheck shows up. */
 function EnvQueue({ id }: { id: string }) {
-  const app = useApp();
+  useTranslationUpdates();
+  const path = ws(`/v1/environments/${encodeURIComponent(id)}/work/stats`);
   const stats = useQuery({
-    queryKey: ["env-work-stats", id],
-    queryFn: () => api.get<WorkQueueStats>(ws(`/v1/environments/${id}/work/stats`)),
+    queryKey: ["env-work-stats", path],
+    queryFn: () => api.get<WorkQueueStats>(path),
     refetchInterval: 15_000,
     retry: false,
   });
   const s = stats.data;
   if (!s) return <span className="mut">—</span>;
-  if (s.depth === 0 && s.pending === 0) return <Pill tone="neutral">{app.t("idle", "空闲")}</Pill>;
+  if (s.depth === 0 && s.pending === 0) return <Pill tone="neutral">{uiText("idle")}</Pill>;
   const title = `${s.depth} queued · ${s.pending} in-flight · ${s.workers_polling} workers polling`;
   return (
     <Pill tone={s.pending > 0 ? "ok" : "info"} title={title}>
-      {s.depth > 0 ? app.t(`${s.depth} queued`, `${s.depth} 排队`) : app.t(`${s.pending} active`, `${s.pending} 进行中`)}
+      {(s.depth > 0 ? uiText("{value0} queued", { values: { value0: s.depth } }) : uiText("{value0} active", { values: { value0: s.pending } }))}
     </Pill>
   );
 }
 
 function SandboxTiming({ id }: { id: string }) {
-  const app = useApp();
+  useTranslationUpdates();
+  const path = ws(`/v1/awaken/environments/${encodeURIComponent(id)}/sandbox-execution-policy`);
   const binding = useQuery({
-    queryKey: ["environment-sandbox-policy", id],
-    queryFn: () => api.get<SandboxPolicyBinding>(ws(`/v1/awaken/environments/${id}/sandbox-execution-policy`)),
+    queryKey: ["environment-sandbox-policy", path],
+    queryFn: () => api.get<SandboxPolicyBinding>(path),
     retry: false,
   });
-  const deferred = binding.data?.provisioning === "on_tool_use";
+  if (binding.isPending) return <Pill tone="neutral">{uiText("Loading…")}</Pill>;
+  if (binding.error) return <span className="stack">
+    <Pill tone="warn">{uiText("Unknown")}</Pill>
+    <ApiProblemNotice intent="read" error={binding.error} actions={<Button variant="ghost" onClick={() => void binding.refetch()}>{uiText("Retry read")}</Button>} />
+  </span>;
+  if (!binding.data) return <Pill tone="warn">{uiText("Not reported")}</Pill>;
+  const deferred = binding.data.provisioning === "on_tool_use";
   return (
     <Pill tone={deferred ? "info" : "neutral"}>
-      {deferred ? app.t("first Hand tool", "首次 Hand 工具") : app.t("eager", "预先创建")}
+      {(deferred ? uiText("first Hand tool") : uiText("eager"))}
     </Pill>
   );
 }
 
+/** Read recovery never replays an unkeyed command or proves its original result. */
+function EnvironmentCurrentRead({ id }: { id: string }) {
+  useTranslationUpdates();
+  const path = ws(`/v1/environments/${encodeURIComponent(id)}`);
+  const current = useQuery({ queryKey: ["environment", path], queryFn: () => api.get<Environment>(path), enabled: false, retry: false });
+  return <section className="stack" aria-label={uiText("Current Environment")}>
+    <Button disabled={current.isFetching} onClick={() => void current.refetch()}>{uiText("Read current state")}</Button>
+    {current.error && <ApiProblemNotice intent="read" error={current.error} />}
+    {current.isSuccess && current.isFetchedAfterMount && <><h3>{uiText("Current Environment")}</h3><TechnicalId value={current.data.id} /><strong>{current.data.name}</strong>
+      <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{JSON.stringify(current.data, null, 2)}</pre></>}
+  </section>;
+}
+
 function CreateModal({ onClose }: { onClose: () => void }) {
+  useTranslationUpdates();
   const app = useApp();
   const workspace = app.workspaceId;
   const qc = useQueryClient();
@@ -112,65 +137,125 @@ function CreateModal({ onClose }: { onClose: () => void }) {
   const [allowPackageManagers, setAllowPackageManagers] = useState(true);
   const [packages, setPackages] = useState<PackageDraft>(emptyPackages);
   const [provisioning, setProvisioning] = useState<SandboxProvisioning>("eager");
+  const confirm = useConfirm();
+  const identity = useRef(new IdempotencyScope("console-environment-create"));
+  const attempt = useRef<{
+    scope: string;
+    input: { command_id: string; name: string; description: string; config: EnvironmentConfig; sandbox_policy?: { policy_id: string; version: number } };
+    policy: ReturnType<typeof buildDeferredSandboxPolicy>;
+    policyReady: boolean;
+    uncertain: boolean;
+  } | undefined>(undefined);
   const create = useMutation({
     mutationFn: async () => {
-      const config = buildEnvironmentConfig(placement, net, hosts, packages, allowMcpServers, allowPackageManagers);
-      assertSandboxProvisioningPlacement(placement, provisioning);
-      const environment = await api.post<Environment>(ws("/v1/environments"), { name: name || "environment", description, config });
-      const policy = buildDeferredSandboxPolicy(environment.id, placement, provisioning);
-      if (policy) {
-        const created = await api.post<SandboxExecutionPolicy>(ws("/v1/awaken/sandbox-execution-policies"), policy);
-        await api.post<SandboxPolicyBinding>(
-          ws(`/v1/awaken/environments/${environment.id}/sandbox-execution-policy`),
-          { policy_id: created.id, version: created.version },
-        );
+      if (!attempt.current) {
+        assertSandboxProvisioningPlacement(placement, provisioning);
+        const intent = { name: name || "environment", description, config: buildEnvironmentConfig(placement, net, hosts, packages, allowMcpServers, allowPackageManagers), provisioning };
+        const commandId = identity.current.headersFor(intent)["idempotency-key"];
+        const policy = buildDeferredSandboxPolicy(commandId, placement, provisioning);
+        attempt.current = { scope: ws("/v1/"), input: {
+          command_id: commandId, name: intent.name, description, config: intent.config,
+          ...(policy ? { sandbox_policy: { policy_id: policy.id, version: 1 } } : {}),
+        }, policy, policyReady: false, uncertain: false };
       }
+      const original = attempt.current;
+      assertRequestWorkspace(original.scope);
+      if (original.policy && !original.policyReady) {
+        const path = `${original.scope}awaken/sandbox-execution-policies`;
+        let policy: SandboxExecutionPolicy;
+        try { policy = await api.post<SandboxExecutionPolicy>(path, original.policy); }
+        catch (error) {
+          // This immutable resource has one exact id/version. A repeated create
+          // conflicts instead of appending; only its original read can confirm it.
+          if (!(error instanceof ApiClientError) || error.status !== 409) throw error;
+          policy = await api.get<SandboxExecutionPolicy>(`${path}/${encodeURIComponent(original.policy.id)}/versions/1`);
+        }
+        assertRequestWorkspace(original.scope);
+        if (policy.id !== original.policy.id || policy.version !== 1 || policy.disabled || policy.provisioning !== "on_tool_use"
+          || !policy.config || Array.isArray(policy.config) || !Object.entries(policy.config).every(([key, value]) => ["requests", "limits"].includes(key)
+            && value != null && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 0)) {
+          throw new Error(uiText("The Sandbox policy does not match the original Environment request."));
+        }
+        original.policyReady = true;
+      }
+      assertRequestWorkspace(original.scope);
+      // The existing application atomically owns Environment + exact binding
+      // + registration intent. Never create an Environment and bind it later.
+      const environment = await api.post<{ id: string }>(`${original.scope}awaken/environments`, original.input);
+      assertRequestWorkspace(original.scope);
+      if (!environment.id?.trim()) throw new Error(uiText("The Environment creation receipt is not confirmed."));
       return environment;
     },
     onSuccess: () => {
+      identity.current.complete();
+      attempt.current = undefined;
       void qc.invalidateQueries({ queryKey: ["environments", workspace] });
       onClose();
     },
+    onError: (error) => {
+      if (!attempt.current) return;
+      const refused = error instanceof ApiClientError && [400, 401, 403, 404, 409, 422].includes(error.status);
+      if (!attempt.current.uncertain && refused && !(error as ApiClientError).environmentCommit) attempt.current = undefined;
+      else attempt.current.uncertain = true;
+    },
   });
+  const committed = create.error instanceof ApiClientError ? create.error.environmentCommit : undefined;
+  const originalUnavailable = Boolean(committed && !committed.revision);
+  const unconfirmed = create.isError && Boolean(attempt.current);
+  const locked = create.isPending || unconfirmed;
+  const dirty = Boolean(name || description || placement !== "cloud" || net !== "unrestricted" || hosts || !allowMcpServers || !allowPackageManagers || provisioning !== "eager" || hasPackageRequirements(packages));
+  useUnsavedGuard(locked || dirty, uiText("Your Environment request is not confirmed. Keep it here to continue."));
+  const requestClose = () => {
+    if (create.isPending || (unconfirmed && !committed)) return false;
+    if (committed) {
+      void confirm({ title: uiText("Close the saved Environment receipt?"), body: uiText(committed.revision ? "The Environment is saved. Registration is pending; creating another Environment will not recover this request."
+        : "Read the current Environment before starting another request. This does not confirm the original result."), confirmLabel: uiText("Close") }).then(yes => {
+        if (yes) { void qc.invalidateQueries({ queryKey: ["environments", workspace] }); onClose(); }
+      });
+      return false;
+    }
+    if (!dirty) { onClose(); return; }
+    void confirm({ title: uiText("Discard this Environment request?"), confirmLabel: uiText("Discard") }).then(yes => { if (yes) onClose(); });
+    return false;
+  };
 
   return (
-    <Modal title={app.t("New environment", "新建运行环境")} onClose={onClose}>
-        <TextField label={app.t("Name", "名称")} value={name} onChange={(e) => setName(e.target.value)} placeholder="claude-sandbox-github" />
-        <TextField label={app.t("Description", "描述")} value={description} onChange={(e) => setDescription(e.target.value)} placeholder={app.t("What this Environment is for", "这个 Environment 的用途")} />
+    <Modal title={uiText("New environment")} onClose={requestClose}>
+        <fieldset disabled={locked} style={{ border: 0, padding: 0, margin: 0 }}>
+        <TextField label={uiText("Name")} value={name} onChange={(e) => setName(e.target.value)} placeholder={uiText("claude-sandbox-github")} />
+        <TextField label={uiText("Description")} value={description} onChange={(e) => setDescription(e.target.value)} placeholder={uiText("What this Environment is for")} />
 
         <div className="ui-field">
-          <label>{app.t("Placement", "运行位置")}</label>
+          <label>{uiText("Placement")}</label>
           <Segmented
             options={[
-              { value: "cloud", label: app.t("cloud", "云托管") },
-              { value: "self_hosted", label: app.t("self-hosted", "自管") },
+              { value: "cloud", label: uiText("cloud") },
+              { value: "self_hosted", label: uiText("self-hosted") },
             ]}
             value={placement}
             onChange={setPlacement}
           />
           <span className="mut">
-            {placement === "cloud"
-              ? app.t("Managed by your configured Awaken Agents deployment.", "由当前配置的 Awaken Agents 部署托管。")
-              : app.t("Your own worker polls the work queue.", "你自己的 worker 拉取工作队列。")}
+            {(placement === "cloud" ? uiText("Managed by your configured Awaken Agents deployment.") : uiText("Your own worker polls the work queue."))}
           </span>
         </div>
 
         {placement === "cloud" && (
             <div className="ui-field">
-              <label>{app.t("Networking", "网络")}</label>
+              <label>{uiText("Networking")}</label>
               <Segmented
                 options={[
-                  { value: "unrestricted", label: app.t("unrestricted", "不限") },
-                  { value: "limited", label: app.t("limited", "白名单") },
+                  { value: "unrestricted", label: uiText("unrestricted") },
+                  { value: "limited", label: uiText("limited") },
                 ]}
                 value={net}
                 onChange={setNet}
               />
               {net === "limited" && (
                 <>
-                  <input className="ui-input mono" placeholder="api.example.com, *.foo.com" value={hosts} onChange={(e) => setHosts(e.target.value)} />
-                  <label className="row"><input type="checkbox" checked={allowMcpServers} onChange={(event) => setAllowMcpServers(event.target.checked)} />{app.t("Allow configured MCP servers", "允许已配置的 MCP Server")}</label>
-                  <label className="row"><input type="checkbox" checked={allowPackageManagers} onChange={(event) => setAllowPackageManagers(event.target.checked)} />{app.t("Allow public package registries", "允许公共 Package Registry")}</label>
+                  <input className="ui-input mono" placeholder={uiText("api.example.com, *.foo.com")} value={hosts} onChange={(e) => setHosts(e.target.value)} />
+                  <label className="row"><input type="checkbox" checked={allowMcpServers} onChange={(event) => setAllowMcpServers(event.target.checked)} />{uiText("Allow configured MCP servers")}</label>
+                  <label className="row"><input type="checkbox" checked={allowPackageManagers} onChange={(event) => setAllowPackageManagers(event.target.checked)} />{uiText("Allow public package registries")}</label>
                 </>
               )}
             </div>
@@ -180,41 +265,43 @@ function CreateModal({ onClose }: { onClose: () => void }) {
 
         {placement === "self_hosted" && (
           <div className="ui-field">
-            <label>{app.t("Sandbox creation", "Sandbox 创建时机")}</label>
+            <label>{uiText("Sandbox creation")}</label>
             <Segmented
               options={[
-                { value: "eager", label: app.t("before first turn", "首次运行前") },
-                { value: "on_tool_use", label: app.t("on first Hand tool", "首次 Hand 工具时") },
+                { value: "eager", label: uiText("before first turn") },
+                { value: "on_tool_use", label: uiText("on first Hand tool") },
               ]}
               value={provisioning}
               onChange={setProvisioning}
             />
             <span className="mut">
-              {provisioning === "on_tool_use"
-                ? app.t(
-                    "Native Awaken can answer with text, MCP, and instruction-only Skills without creating a Sandbox. The first filesystem, process, or sandbox-network tool waits for it to become ready.",
-                    "原生 Awaken 可在不创建 Sandbox 的情况下完成文本、MCP 和纯指令 Skill；首次使用文件、进程或 Sandbox 网络工具时会等待其就绪。",
-                  )
-                : app.t(
-                    "Create the Sandbox while the Session runtime is prepared.",
-                    "在准备 Session 运行时创建 Sandbox。",
-                  )}
+              {(provisioning === "on_tool_use" ? uiText("Native Awaken can answer with text, MCP, and instruction-only Skills without creating a Sandbox. The first filesystem, process, or sandbox-network tool waits for it to become ready.") : uiText("Create the Sandbox while the Session runtime is prepared."))}
             </span>
           </div>
         )}
 
-        {create.error instanceof Error && <div className="err">{create.error.message}</div>}
+        </fieldset>
+        {create.error instanceof Error && <ApiProblemNotice error={create.error} />}
+        {committed && <EnvironmentCurrentRead id={committed.id} />}
+        {unconfirmed && !originalUnavailable && <InlineNotice tone="warning">{uiText("The Environment request is unconfirmed. Retry the same request before changing its settings.")}</InlineNotice>}
         <div className="row" style={{ justifyContent: "flex-end" }}>
-          <Button onClick={onClose}>{app.t("Cancel", "取消")}</Button>
-          <Button variant="primary" disabled={create.isPending} onClick={() => create.mutate()}>
-            {app.t("Create", "创建")}
-          </Button>
+          <Button disabled={create.isPending || (unconfirmed && !committed)} onClick={requestClose}>{uiText(committed ? "Close" : "Cancel")}</Button>
+          {!originalUnavailable && <Button variant="primary" disabled={create.isPending} onClick={() => create.mutate()}>
+            {uiText(unconfirmed ? "Retry the same request" : "Create")}
+          </Button>}
         </div>
     </Modal>
   );
 }
 
+/** Only an explicit rejection proves an unkeyed write did not commit. */
+export function environmentCommandNeedsRead(error: unknown): boolean {
+  return !(error instanceof ApiClientError) || Boolean(error.environmentCommit)
+    || ![400, 401, 403, 404, 409, 422].includes(error.status);
+}
+
 function EditModal({ environment, onClose }: { environment: Environment; onClose: () => void }) {
+  useTranslationUpdates();
   const app = useApp();
   const qc = useQueryClient();
   const [name, setName] = useState(environment.name);
@@ -237,29 +324,56 @@ function EditModal({ environment, onClose }: { environment: Environment; onClose
       onClose();
     },
   });
+  const unconfirmed = update.isError && environmentCommandNeedsRead(update.error);
+  const confirm = useConfirm();
+  const dirty = name !== environment.name || description !== (environment.description ?? "")
+    || JSON.stringify(buildEnvironmentUpdateConfig(placement, net, hosts, packages, allowMcpServers, allowPackageManagers))
+      !== JSON.stringify(buildEnvironmentUpdateConfig(environment.config.type,
+        initialNetworking?.type === "limited" ? "limited" : "unrestricted",
+        initialNetworking?.type === "limited" ? (initialNetworking.allowed_hosts ?? []).join(", ") : "",
+        packageDraft(environment.config.packages), initialNetworking?.type === "limited" ? initialNetworking.allow_mcp_servers ?? false : true,
+        initialNetworking?.type === "limited" ? initialNetworking.allow_package_managers ?? false : true));
+  useUnsavedGuard(update.isPending || dirty || unconfirmed, uiText("You have unsaved changes. Leave anyway?"));
+  const requestClose = () => {
+    if (update.isPending) return false;
+    if (!dirty && !unconfirmed) { onClose(); return; }
+    void confirm({ title: uiText(unconfirmed ? "Leave this unconfirmed Environment request?" : "Discard this Environment request?"),
+      body: unconfirmed ? uiText("Read the current Environment before starting another request. This does not confirm the original result.") : undefined,
+      confirmLabel: uiText(unconfirmed ? "Leave" : "Discard") }).then(yes => { if (yes) onClose(); });
+    return false;
+  };
   return (
     <Modal
-      title={<>{app.t("Edit environment", "编辑运行环境")} · {environment.name}</>}
-      onClose={onClose}
+      title={<>{uiText("Edit environment")} · {environment.name}</>}
+      onClose={requestClose}
       width="min(820px, 94vw)"
-      footer={<><Button onClick={onClose}>{app.t("Cancel", "取消")}</Button><Button variant="primary" disabled={update.isPending} onClick={() => update.mutate()}>{app.t("Save new revision", "保存新修订")}</Button></>}
+      footer={<><Button disabled={update.isPending} onClick={requestClose}>{uiText("Close")}</Button>{!unconfirmed && <Button variant="primary" disabled={update.isPending} onClick={() => update.mutate()}>{uiText("Save new revision")}</Button>}</>}
     >
       <div className="stack">
-        <div className="grid-2"><TextField label={app.t("Name", "名称")} value={name} onChange={(event) => setName(event.target.value)} /><TextField label={app.t("Description", "描述")} value={description} onChange={(event) => setDescription(event.target.value)} /></div>
-        <div className="ui-field"><label>{app.t("Placement", "运行位置")}</label><Segmented value={placement} onChange={setPlacement} options={[{ value: "cloud", label: app.t("cloud", "云托管") }, { value: "self_hosted", label: app.t("self-hosted", "自管") }]} /></div>
+        <fieldset disabled={update.isPending || unconfirmed} style={{ border: 0, padding: 0, margin: 0 }} className="stack">
+        <div className="grid-2"><TextField label={uiText("Name")} value={name} onChange={(event) => setName(event.target.value)} /><TextField label={uiText("Description")} value={description} onChange={(event) => setDescription(event.target.value)} /></div>
+        <div className="ui-field"><label>{uiText("Placement")}</label><Segmented value={placement} onChange={setPlacement} options={[{ value: "cloud", label: uiText("cloud") }, { value: "self_hosted", label: uiText("self-hosted") }]} /></div>
         {placement === "cloud" && <>
-          <div className="ui-field"><label>{app.t("Networking", "网络")}</label><Segmented value={net} onChange={setNet} options={[{ value: "unrestricted", label: app.t("unrestricted", "不限") }, { value: "limited", label: app.t("limited", "白名单") }]} />
-          {net === "limited" && <><TextField label={app.t("Allowed hosts", "允许的 Host")} mono value={hosts} onChange={(event) => setHosts(event.target.value)} /><label className="row"><input type="checkbox" checked={allowMcpServers} onChange={(event) => setAllowMcpServers(event.target.checked)} />{app.t("Allow configured MCP servers", "允许已配置的 MCP Server")}</label><label className="row"><input type="checkbox" checked={allowPackageManagers} onChange={(event) => setAllowPackageManagers(event.target.checked)} />{app.t("Allow public package registries", "允许公共 Package Registry")}</label></>}</div>
+          <div className="ui-field"><label>{uiText("Networking")}</label><Segmented value={net} onChange={setNet} options={[{ value: "unrestricted", label: uiText("unrestricted") }, { value: "limited", label: uiText("limited") }]} />
+          {net === "limited" && <><TextField label={uiText("Allowed hosts")} mono value={hosts} onChange={(event) => setHosts(event.target.value)} /><label className="row"><input type="checkbox" checked={allowMcpServers} onChange={(event) => setAllowMcpServers(event.target.checked)} />{uiText("Allow configured MCP servers")}</label><label className="row"><input type="checkbox" checked={allowPackageManagers} onChange={(event) => setAllowPackageManagers(event.target.checked)} />{uiText("Allow public package registries")}</label></>}</div>
           <PackageFields value={packages} onChange={setPackages} />
         </>}
-        <InlineNotice tone="info" icon={<Info />}><span>{app.t("Saving creates a new immutable Environment revision. Existing Sessions keep their frozen revision.", "保存会生成新的不可变 Environment 修订；已有 Session 继续使用其冻结版本。")}</span></InlineNotice>
-        {update.error instanceof Error && <div className="err">{update.error.message}</div>}
+        <InlineNotice tone="info" icon={<Info />}><span>{uiText("Saving creates a new immutable Environment revision. Existing Sessions keep their frozen revision.")}</span></InlineNotice>
+        </fieldset>
+        {unconfirmed && <InlineNotice tone="warning">{uiText("Read the current Environment before starting another request. This does not confirm the original result.")}</InlineNotice>}
+        {unconfirmed && <EnvironmentCurrentRead id={environment.id} />}
+        {update.error instanceof Error && <ApiProblemNotice error={update.error} />}
       </div>
     </Modal>
   );
 }
 
 export default function EnvironmentsSurface() {
+  return <EnvironmentsWorkspace key={ws("/v1/environments")} />;
+}
+
+function EnvironmentsWorkspace() {
+  useTranslationUpdates();
   const app = useApp();
   const workspace = app.workspaceId;
   const qc = useQueryClient();
@@ -276,15 +390,15 @@ export default function EnvironmentsSurface() {
     mutationFn: (id: string) => api.post(ws(`/v1/environments/${id}/archive`)),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["environments", workspace] });
-      toast.ok(app.t("Environment archived.", "运行环境已归档。"));
+      toast.ok(uiText("Environment archived."));
     },
-    onError: (cause) => toast.err(cause instanceof Error ? cause.message : String(cause)),
+    onError: () => { void qc.invalidateQueries({ queryKey: ["environments", workspace] }); },
   });
   const archiveEnvironment = async (id: string) => {
     const approved = await confirm({
-      title: app.t("Archive this environment?", "归档该运行环境？"),
-      body: app.t("New sessions can no longer select it. Existing sessions are not deleted.", "新会话将不能再选择它；已有会话不会被删除。"),
-      confirmLabel: app.t("Archive", "归档"),
+      title: uiText("Archive this environment?"),
+      body: uiText("New sessions can no longer select it. Existing sessions are not deleted."),
+      confirmLabel: uiText("Archive"),
     });
     if (approved) archive.mutate(id);
   };
@@ -295,57 +409,63 @@ export default function EnvironmentsSurface() {
       <div className="row" style={{ justifyContent: "space-between" }}>
         <span />
         <Button variant="primary" onClick={() => setCreating(true)}>
-          <Plus /> {app.t("New environment", "新建环境")}
+          <Plus /> {uiText("New environment")}
         </Button>
       </div>
-      {envs.error instanceof Error && <div className="err">{envs.error.message}</div>}
+      {archive.error && <ApiProblemNotice error={archive.error} actions={<Button onClick={() => {
+        // An unkeyed archive is never replayed by read recovery. A successful
+        // fresh list lets the user inspect current facts before a new decision.
+        void envs.refetch().then(result => { if (result.isSuccess) archive.reset(); });
+      }}>{uiText("Read current state")}</Button>} />}
+      {envs.error instanceof Error && <ApiProblemNotice intent="read" error={envs.error} actions={<Button onClick={() => void envs.refetch()}>{uiText("Try again")}</Button>} />}
       <Card className="responsive-table-card" style={{ padding: 0 }}>
         <table className="ui-data-grid__table">
           <thead>
             <tr>
-              <th>{app.t("Environment", "运行环境")}</th>
-              <th>{app.t("Placement", "运行位置")}</th>
-              <th>{app.t("Networking", "网络")}</th>
-              <th>{app.t("Sandbox creation", "Sandbox 创建")}</th>
-              <th>{app.t("Queue", "队列")}</th>
+              <th>{uiText("Environment")}</th>
+              <th>{uiText("Placement")}</th>
+              <th>{uiText("Networking")}</th>
+              <th>{uiText("Sandbox creation")}</th>
+              <th>{uiText("Queue")}</th>
               <th />
             </tr>
           </thead>
           <tbody>
             {rows.map((e) => (
               <tr key={e.id}>
-                <td data-label={app.t("Environment", "运行环境")}>
+                <td data-label={uiText("Environment")}>
                   <strong>{e.name}</strong>
                   <TechnicalId value={e.id} />
                 </td>
-                <td data-label={app.t("Placement", "运行位置")}>
+                <td data-label={uiText("Placement")}>
                   <Pill tone={e.config.type === "self_hosted" ? "agent" : "neutral"}>
-                    {e.config.type === "self_hosted" ? app.t("self-hosted", "自管") : app.t("cloud", "云托管")}
+                    {(e.config.type === "self_hosted" ? uiText("self-hosted") : uiText("cloud"))}
                   </Pill>
                 </td>
-                <td className="mut" data-label={app.t("Networking", "网络")}>{networkingLabel(e.config, app.locale === "zh")}</td>
-                <td data-label={app.t("Sandbox creation", "Sandbox 创建")}><SandboxTiming id={e.id} /></td>
-                <td data-label={app.t("Queue", "队列")}>{e.archived_at ? <span className="mut">—</span> : <EnvQueue id={e.id} />}</td>
+                <td className="mut" data-label={uiText("Networking")}>{networkingLabel(e.config, app.locale)}</td>
+                <td data-label={uiText("Sandbox creation")}><SandboxTiming id={e.id} /></td>
+                <td data-label={uiText("Queue")}>{(e.archived_at ? <span className="mut">—</span> : <EnvQueue id={e.id} />)}</td>
                 <td className="responsive-table-actions" style={{ textAlign: "right" }}>
-                  {e.id !== "env_local" && <Button variant="ghost" onClick={() => setEditing(e)}>{app.t("Edit", "编辑")}</Button>}
-                  {e.archived_at ? (
-                    <Pill tone="neutral">{app.t("archived", "已归档")}</Pill>
+                  {e.id !== "env_local" && <Button variant="ghost" onClick={() => setEditing(e)}>{uiText("Edit")}</Button>}
+                  {(e.archived_at ? (
+                    <Pill tone="neutral">{uiText("archived")}</Pill>
                   ) : (
                     <Button
                       variant="ghost"
-                      disabled={archive.isPending && archive.variables === e.id}
+                      disabled={archive.variables === e.id && (archive.isPending || (archive.isError && environmentCommandNeedsRead(archive.error)))}
                       onClick={() => void archiveEnvironment(e.id)}
                     >
-                      {archive.isPending && archive.variables === e.id ? app.t("Archiving…", "正在归档…") : app.t("Archive", "归档")}
+                      {(archive.isPending && archive.variables === e.id ? uiText("Archiving…") : uiText("Archive"))}
                     </Button>
-                  )}
+                  ))}
                 </td>
               </tr>
             ))}
-            {rows.length === 0 && (
+            {!envs.error && rows.length === 0 && (
               <tr>
                 <td colSpan={6} className="mut">
-                  {envs.isLoading ? "…" : app.t("No Environments yet. Create one when placement, packages, network, or Sandbox policy differs from the local default.", "还没有 Environment。运行位置、软件包、网络或 Sandbox 策略不同于本地默认值时，请创建一个。")}
+                  {(envs.isLoading ? "…" : uiText("No Environments yet. Create one when placement, packages, network, or Sandbox policy differs from the local default."))}
+                  {!envs.isLoading && <PageNextStep />}
                 </td>
               </tr>
             )}
@@ -386,10 +506,9 @@ export function isolationLabel(config: EnvironmentConfig): string {
   return config.networking?.type ?? "provider default";
 }
 
-export function networkingLabel(config: EnvironmentConfig, zh = false): string {
+export function networkingLabel(config: EnvironmentConfig, locale: import("../i18n").AgentsLocale = "en"): string {
   const value = isolationLabel(config);
-  if (!zh) return value === "provider default" ? "Provider default" : value === "unrestricted" ? "Unrestricted" : "Allowlist";
-  return value === "provider default" ? "由 Provider 决定" : value === "unrestricted" ? "不限" : "白名单";
+  return textForLocale(locale, value === "provider default" ? "Provider default" : value === "unrestricted" ? "Unrestricted" : "Allowlist");
 }
 
 export function buildEnvironmentConfig(

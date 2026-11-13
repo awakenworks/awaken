@@ -2,7 +2,10 @@
 // @formal surface requirement=session.lifecycle.session_state
 // @formal reason: Session inventory and creation mutations are browser adapters over the Session
 // @formal reason: lifecycle.
-import { ArrowRight, ExternalLink, Info, Plus, X } from "@awaken/ui/icons";
+import { useUnsavedGuard } from "../lib/useUnsavedGuard";
+import { text as uiText, useTranslationUpdates } from "../i18n";
+import ApiProblemNotice from "../components/app/ApiProblemNotice";
+import { ArrowRight, ExternalLink, Plus, X } from "@awaken/ui/icons";
 import { InlineNotice, Button, Card, SegmentedControl as Segmented } from "@awaken/ui";
 
 // Workspace · Sessions: the scoped session list (GET /v1/sessions,
@@ -15,11 +18,13 @@ import {
   isManagedSessionActiveStatus,
   managedSessionStatusPresentation,
 } from "@awaken/managed-session-projection";
-import { useRef, useState } from "react";
-import { useNavigate, useParams } from "react-router";
+import { useEffect, useRef, useState } from "react";
+import { Link, useNavigate, useParams } from "react-router";
 import VaultPicker from "../components/session/VaultPicker";
+import SessionEnvironmentPicker from "../components/session/SessionEnvironmentPicker";
+import { useSessionEnvironments, sessionEnvironmentAvailable } from "../lib/session-environments";
 import Drawer from "../components/ui/Drawer";
-import { Modal, Pill, TechnicalId, TextField, useConfirm, useToast } from "../components/ui";
+import { Modal, Pill, TechnicalId, TextAreaField, TextField, useConfirm, useToast } from "../components/ui";
 import {
   BUILTIN_LOCAL_ENVIRONMENT_ID,
   api,
@@ -30,135 +35,134 @@ import {
 import type {
   AgentConfigList,
   CreateSessionRequest,
-  Environment,
   ListSessionsResponse,
-  Page,
   Session,
 } from "../lib/api/types";
 import { entityDisplayName, identifierLabel, sessionDisplayTitle } from "../lib/presentation";
 import { useApp } from "../lib/app-state";
-import { visibleAgents } from "../lib/visible-agents";
+import { authoredAgents } from "../lib/visible-agents";
 import EnvironmentsSurface from "./environments";
 import AgentsSurface from "./agents";
+import { PageNextStep } from "../components/app/PageIntentHeader";
 
 export function StatusPill({ session }: { session: Session }) {
-  const app = useApp();
+  useTranslationUpdates();
   if (session.archived_at) {
-    return <Pill tone="neutral">{app.t("archived", "已归档")}</Pill>;
+    return <Pill tone="neutral">{uiText("archived")}</Pill>;
   }
   const status = managedSessionStatusPresentation(session.status);
   if (status === "running") {
     return (
       <span className="ui-status-pill ui-status-pill--agent">
         <span className="dot pulse" style={{ background: "var(--agent)" }} />
-        {app.t("running", "运行中")}
+        {uiText("running")}
       </span>
     );
   }
   if (status === "idle") {
-    return <Pill tone="ok">{app.t("idle", "空闲")}</Pill>;
+    return <Pill tone="ok">{uiText("idle")}</Pill>;
   }
   if (status === "rescheduling") {
-    return <Pill tone="info">{app.t("rescheduling", "重新调度中")}</Pill>;
+    return <Pill tone="info">{uiText("rescheduling")}</Pill>;
   }
   if (status === "terminated") {
-    return <Pill tone="neutral">{app.t("terminated", "已终止")}</Pill>;
+    return <Pill tone="neutral">{uiText("terminated")}</Pill>;
   }
-  return <Pill tone="warn">{app.t("unknown", "状态未知")}</Pill>;
+  return <Pill tone="warn">{uiText("unknown")}</Pill>;
 }
 
 function NewSessionModal({ wsId, onClose }: { wsId: string; onClose: () => void }) {
+  useTranslationUpdates();
   const app = useApp();
   const nav = useNavigate();
   const [agent, setAgent] = useState("");
   const [environmentId, setEnvironmentId] = useState(BUILTIN_LOCAL_ENVIRONMENT_ID);
   const [title, setTitle] = useState("");
+  const [task, setTask] = useState("");
   const [vaultIds, setVaultIds] = useState<string[]>([]);
   const [mcp, setMcp] = useState<{ name: string; url: string }[]>([]);
   const [manage, setManage] = useState<"agents" | "environments" | null>(null);
   const createIdentity = useRef(new IdempotencyScope("console-session-create"));
+  const requestAttempt = useRef<CreateSessionRequest | undefined>(undefined);
+  const confirm = useConfirm();
   // Inline pickers over the config plane (published agents) + environments.
   const agents = useQuery({
     queryKey: ["config-agents", wsId],
     queryFn: () => api.get<AgentConfigList>(ws("/v1/config/agents")),
   });
-  const envs = useQuery({
-    queryKey: ["environments", wsId],
-    queryFn: () => api.get<Page<Environment>>(ws("/v1/environments")),
-  });
+  const envs = useSessionEnvironments();
   const create = useMutation({
-    mutationFn: (body: CreateSessionRequest) =>
-      createManagedSession(body, createIdentity.current),
-    onSuccess: (session) => {
+    mutationFn: (body: CreateSessionRequest) => {
+      requestAttempt.current ??= structuredClone(body);
+      return createManagedSession(requestAttempt.current, createIdentity.current);
+    },
+    onError: (cause) => {
+      const status = (cause as { status?: number }).status;
+      if (status && [400, 401, 403, 404, 409, 422].includes(status)) requestAttempt.current = undefined;
+    },
+    onSuccess: () => {
       createIdentity.current.complete();
-      nav(`/w/${wsId}/sessions/${session.id}`);
+      requestAttempt.current = undefined;
     },
   });
-  const selectedEnvironment = (envs.data?.data ?? []).find((environment) => environment.id === environmentId);
-  const selectedEnvironmentHasPackages = selectedEnvironment?.config.packages
-    && Object.entries(selectedEnvironment.config.packages)
-      .some(([key, packages]) => key !== "type" && Array.isArray(packages) && packages.length > 0);
+  const unconfirmed = Boolean(create.error && requestAttempt.current);
+  const locked = create.isPending || unconfirmed;
+  const dirty = Boolean(task || title || mcp.length || vaultIds.length);
+  useUnsavedGuard(!create.isSuccess && (locked || dirty), uiText("Your Session request has not been confirmed. Keep it here to continue."));
+  useEffect(() => {
+    if (create.data) nav(`/w/${encodeURIComponent(wsId)}/sessions/${encodeURIComponent(create.data.id)}`);
+  }, [create.data, nav, wsId]);
+  const requestClose = () => {
+    if (locked) return false;
+    if (!dirty) { onClose(); return; }
+    void confirm({ title: uiText("Discard this Session request?"), body: uiText("Your unsent task and options will be discarded."), confirmLabel: uiText("Discard") }).then(yes => { if (yes) onClose(); });
+    return false;
+  };
   return (
     <>
-      <Modal title={<>{app.t("New session", "新建会话")} · {app.workspaceName}</>} onClose={onClose}>
+      <Modal title={<>{uiText("New session")} · {app.workspaceName}</>} onClose={requestClose}>
+        <fieldset disabled={locked} style={{ border: 0, padding: 0, margin: 0 }}>
         <div className="ui-field">
           <label className="row" style={{ justifyContent: "space-between" }}>
             <span>Agent</span>
             <button className="manage-link" onClick={() => setManage("agents")}>
-              {app.t("Manage", "管理")} <ExternalLink />
+              {uiText("Manage")} <ExternalLink />
             </button>
           </label>
           <select className="ui-input" aria-label="Agent" value={agent} onChange={(e) => setAgent(e.target.value)}>
-            <option value="">{app.t("Select a published Agent…", "选择已发布的 Agent…")}</option>
-            {visibleAgents(agents.data?.data).filter((a) => a.published).map((a) => (
+            <option value="">{uiText("Select a published Agent…")}</option>
+            {authoredAgents(agents.data?.data).filter((a) => a.published).map((a) => (
               <option key={a.id} value={a.id}>
                 {entityDisplayName(a.name, identifierLabel(a.id))}
               </option>
             ))}
           </select>
-          {!agents.isLoading && visibleAgents(agents.data?.data).filter((a) => a.published).length === 0 && (
-            <InlineNotice tone="warning" icon={<ArrowRight />}><span>{app.t("No published Agent is available. Create and publish an Agent before starting a Session.", "没有可用的已发布 Agent。请先创建并发布 Agent，再启动会话。")}</span></InlineNotice>
+          {agents.error ? <ApiProblemNotice intent="read" error={agents.error} actions={<Button onClick={() => void agents.refetch()}>{uiText("Try again")}</Button>} /> : null}
+          {!agents.error && !agents.isLoading && authoredAgents(agents.data?.data).filter((a) => a.published).length === 0 && (
+            <InlineNotice tone="warning" icon={<ArrowRight />}><span>{uiText("No published Agent is available. Create and publish an Agent before starting a Session.")}</span></InlineNotice>
           )}
         </div>
-        <div className="ui-field">
-          <label className="row" style={{ justifyContent: "space-between" }}>
-            <span>{app.t("Environment", "运行环境")}</span>
-            <button className="manage-link" onClick={() => setManage("environments")}>
-              {app.t("Manage", "管理")} <ExternalLink />
-            </button>
-          </label>
-          <select
-            className="ui-input"
-            aria-label={app.t("Environment", "运行环境")}
-            value={environmentId}
-            onChange={(e) => setEnvironmentId(e.target.value)}
-          >
-            <option value={BUILTIN_LOCAL_ENVIRONMENT_ID}>{app.t("Local Environment", "本地运行环境")}</option>
-            {(envs.data?.data ?? []).filter((environment) => (
-              !environment.archived_at && environment.id !== BUILTIN_LOCAL_ENVIRONMENT_ID
-            )).map((e) => (
-              <option key={e.id} value={e.id}>
-                {entityDisplayName(e.name, identifierLabel(e.id))}
-              </option>
-            ))}
-          </select>
-          {selectedEnvironmentHasPackages && <InlineNotice tone="info" icon={<Info />}><span>{app.t(
-            "This Environment requires package installation. Use it only with a package-capable Environment provider.",
-            "此 Environment 需要安装 Package；请仅在具备 Package 安装能力的 Environment Provider 上使用。",
-          )}</span></InlineNotice>}
-        </div>
-        <TextField
-          label={app.t("Session title · optional", "会话标题 · 可选")}
-          hint={app.t("Use a task or customer reference that will make this run easy to find later.", "填写任务或客户标识，便于之后找到这次运行。")}
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
+        <TextAreaField
+          label={uiText("Task · optional")}
+          hint={uiText("Sent as the first message when the Session starts. Leave empty to write it in the conversation.")}
+          rows={3}
+          value={task}
+          onChange={(e) => setTask(e.target.value)}
         />
-        <details>
-          <summary>{app.t("Advanced runtime overrides", "高级运行覆盖")}</summary>
-          <p className="mut">{app.t("Usually leave these empty. The Agent's published MCP and resource configuration is included automatically.", "通常无需设置。Agent 已发布的 MCP 与资源配置会自动包含。")}</p>
+        <details className="new-session-more">
+          <summary>{uiText("More options")}</summary>
+          <p className="mut">{uiText("Usually leave these as they are. The Agent's published MCP and resource configuration is included automatically.")}</p>
+          <SessionEnvironmentPicker value={environmentId} onChange={setEnvironmentId} environments={envs.data?.data}
+            disabled={create.isPending} error={envs.error} onRetry={() => void envs.refetch()} onManage={() => setManage("environments")} />
+          <TextField
+            label={uiText("Session title · optional")}
+            hint={uiText("Use a task or customer reference that will make this run easy to find later.")}
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+          />
           <VaultPicker selected={vaultIds} onChange={setVaultIds} />
           <div className="ui-field">
-          <label>{app.t("Temporary MCP servers for this Session", "仅用于本次会话的临时 MCP 服务器")}</label>
+          <label>{uiText("Temporary MCP servers for this Session")}</label>
           {mcp.map((m, i) => (
             <div className="row" key={i}>
               <input
@@ -174,50 +178,53 @@ function NewSessionModal({ wsId, onClose }: { wsId: string; onClose: () => void 
                 value={m.url}
                 onChange={(e) => setMcp(mcp.map((x, j) => (j === i ? { ...x, url: e.target.value } : x)))}
               />
-              <Button variant="ghost" aria-label={app.t(`Remove MCP server ${i + 1}`, `移除 MCP 服务器 ${i + 1}`)} onClick={() => setMcp(mcp.filter((_, j) => j !== i))}>
+              <Button variant="ghost" aria-label={uiText("Remove MCP server {value0}", { values: { value0: i + 1 } })} onClick={() => setMcp(mcp.filter((_, j) => j !== i))}>
                 <X />
               </Button>
             </div>
           ))}
           <Button variant="ghost" onClick={() => setMcp([...mcp, { name: "", url: "" }])}>
-            <Plus /> {app.t("Add temporary server", "添加临时服务器")}
+            <Plus /> {uiText("Add temporary server")}
           </Button>
-          <span className="mut">{app.t("A non-empty list is an official one-session replacement of the Agent's MCP servers. Add reusable servers to the Agent instead.", "非空列表会按官方协议在本次 Session 中替换 Agent 的 MCP 服务器。可复用服务器应添加到 Agent。")}</span>
+          <span className="mut">{uiText("A non-empty list is an official one-session replacement of the Agent's MCP servers. Add reusable servers to the Agent instead.")}</span>
           </div>
         </details>
-        {create.error instanceof Error && <div className="err">{create.error.message}</div>}
+        </fieldset>
+        {create.error instanceof Error && <ApiProblemNotice error={create.error} />}
+        {unconfirmed ? <InlineNotice tone="warning">{uiText("Your Session request has not been confirmed. Keep it here to continue.")}</InlineNotice> : null}
         <div className="row" style={{ justifyContent: "flex-end" }}>
-          <Button onClick={onClose}>
-            {app.t("Cancel", "取消")}
+          <Button disabled={locked} onClick={requestClose}>
+            {uiText("Cancel")}
           </Button>
           <Button
             variant="primary"
-            disabled={create.isPending || !agent || !environmentId}
+            disabled={create.isPending || !agent || !sessionEnvironmentAvailable(environmentId, envs.data?.data)}
             onClick={() => {
               const mcpServers = mcp
                 .filter((server) => server.name && server.url)
                 .map((server) => ({ type: "url" as const, ...server }));
-              create.mutate({
+              create.mutate(requestAttempt.current ?? {
                 agent: mcpServers.length > 0
                   ? { id: agent, type: "agent_with_overrides", mcp_servers: mcpServers }
                   : agent,
                 environment_id: environmentId,
                 title: title || undefined,
                 vault_ids: vaultIds,
+                ...(task.trim() ? { initial_events: [{ type: "user.message" as const, content: [{ type: "text" as const, text: task.trim() }] }] } : {}),
               });
             }}
           >
-            {app.t("Create", "创建")} <ArrowRight />
+            {uiText(unconfirmed ? "Retry the same request" : "Create")} <ArrowRight />
           </Button>
         </div>
       </Modal>
       {manage === "agents" && (
-        <Drawer title={app.t("Agents", "Agents")} onClose={() => setManage(null)}>
+        <Drawer title={uiText("Agents")} onClose={() => setManage(null)}>
           <AgentsSurface />
         </Drawer>
       )}
       {manage === "environments" && (
-        <Drawer title={app.t("Environments", "运行环境")} onClose={() => setManage(null)}>
+        <Drawer title={uiText("Environments")} onClose={() => setManage(null)}>
           <EnvironmentsSurface />
         </Drawer>
       )}
@@ -225,7 +232,15 @@ function NewSessionModal({ wsId, onClose }: { wsId: string; onClose: () => void 
   );
 }
 
+/** Draft trial runs execute a temporary `preview-` Agent registered by the
+ * editor's run dialog (see lib/draft-preview). They are ordinary Sessions;
+ * this only filters the existing list. */
+export function isDraftTrialSession(session: { agent: { id: string } }): boolean {
+  return session.agent.id.startsWith("preview-");
+}
+
 export default function SessionsSurface() {
+  useTranslationUpdates();
   const app = useApp();
   const nav = useNavigate();
   const qc = useQueryClient();
@@ -235,7 +250,7 @@ export default function SessionsSurface() {
   const [creating, setCreating] = useState(false);
   const [openId, setOpenId] = useState("");
   // Anthropic's ListSessions is not server-filtered; scope by status client-side.
-  const [filter, setFilter] = useState<"all" | "running" | "archived">("all");
+  const [filter, setFilter] = useState<"all" | "running" | "draft" | "archived">("all");
 
   const sessions = useQuery({
     queryKey: ["sessions", wsId],
@@ -246,15 +261,15 @@ export default function SessionsSurface() {
     mutationFn: (sid: string) => api.post<Session>(ws(`/v1/sessions/${sid}/archive`)),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["sessions", wsId] });
-      toast.ok(app.t("Session archived.", "会话已归档。"));
+      toast.ok(uiText("Session archived."));
     },
-    onError: (cause) => toast.err(cause instanceof Error ? cause.message : String(cause)),
+    onError: (cause) => toast.err(cause instanceof Error ? cause : String(cause)),
   });
   const archiveSession = async (sid: string) => {
     const approved = await confirm({
-      title: app.t("Archive this session?", "归档该会话？"),
-      body: app.t("It remains readable, but no new work should be sent to it.", "它仍可读取，但不应再向其发送新任务。"),
-      confirmLabel: app.t("Archive", "归档"),
+      title: uiText("Archive this session?"),
+      body: uiText("It remains readable, but no new work should be sent to it."),
+      confirmLabel: uiText("Archive"),
     });
     if (approved) archive.mutate(sid);
   };
@@ -263,7 +278,9 @@ export default function SessionsSurface() {
       ? true
       : filter === "archived"
         ? !!s.archived_at
-        : isManagedSessionActiveStatus(s.status) && !s.archived_at,
+        : filter === "draft"
+          ? isDraftTrialSession(s)
+          : isManagedSessionActiveStatus(s.status) && !s.archived_at,
   );
 
   return (
@@ -273,37 +290,38 @@ export default function SessionsSurface() {
             value={filter}
             onChange={setFilter}
             options={[
-              { value: "all", label: app.t("All", "全部") },
-              { value: "running", label: app.t("Running", "运行中") },
-              { value: "archived", label: app.t("Archived", "已归档") },
+              { value: "all", label: uiText("All") },
+              { value: "running", label: uiText("Running") },
+              { value: "draft", label: uiText("Draft trial runs") },
+              { value: "archived", label: uiText("Archived") },
             ]}
           />
         <Button variant="primary" onClick={() => setCreating(true)}>
-          <Plus /> {app.t("New session", "新建会话")}
+          <Plus /> {uiText("New session")}
         </Button>
       </div>
-      {sessions.error instanceof Error && <div className="err">{sessions.error.message}</div>}
+      {sessions.error instanceof Error && <ApiProblemNotice intent="read" error={sessions.error} actions={<Button onClick={() => void sessions.refetch()}>{uiText("Try again")}</Button>} />}
       <Card className="responsive-table-card" style={{ padding: 0 }}>
         <table className="ui-data-grid__table">
           <thead>
             <tr>
-              <th>{app.t("Session", "会话")}</th>
+              <th>{uiText("Session")}</th>
               <th>Agent</th>
-              <th>{app.t("Status", "状态")}</th>
+              <th>{uiText("Status")}</th>
               <th />
             </tr>
           </thead>
           <tbody>
             {rows.map((s) => (
-              <tr key={s.id} data-click="true" onClick={() => nav(`/w/${wsId}/sessions/${s.id}`)}>
-                <td data-label={app.t("Session", "会话")}>
-                  <strong>{sessionDisplayTitle(s.title, s.agent.id, app.locale)}</strong>
+              <tr key={s.id}>
+                <td data-label={uiText("Session")}>
+                  <Link to={`/w/${encodeURIComponent(wsId)}/sessions/${encodeURIComponent(s.id)}`}><strong>{sessionDisplayTitle(s.title, s.agent.id, app.locale)}</strong></Link>
                   <TechnicalId value={s.id} />
                 </td>
                 <td data-label="Agent">
                   <Pill tone="agent">{entityDisplayName(s.agent.name, identifierLabel(s.agent.id))}</Pill>
                 </td>
-                <td data-label={app.t("Status", "状态")}>
+                <td data-label={uiText("Status")}>
                   <StatusPill session={s} />
                 </td>
                 <td className="responsive-table-actions" style={{ textAlign: "right" }}>
@@ -317,20 +335,17 @@ export default function SessionsSurface() {
                         void archiveSession(s.id);
                       }}
                     >
-                      {archive.isPending && archive.variables === s.id ? app.t("Archiving…", "正在归档…") : app.t("Archive", "归档")}
+                      {(archive.isPending && archive.variables === s.id ? uiText("Archiving…") : uiText("Archive"))}
                     </Button>
                   )}
                 </td>
               </tr>
             ))}
-            {rows.length === 0 && (
+            {!sessions.error && rows.length === 0 && (
               <tr>
                 <td colSpan={4} className="mut">
-                  {sessions.isLoading
-                    ? "…"
-                    : filter === "all"
-                      ? app.t("No Sessions yet. Publish an Agent, then use New session to give it real work.", "还没有 Session。请先发布 Agent，再通过“新建会话”交付真实工作。")
-                      : app.t("No Sessions in this state. Switch to All to review the complete history.", "该状态下没有 Session。切换到“全部”可查看完整历史。")}
+                  {(sessions.isLoading ? "…" : (filter === "all" ? uiText("No Sessions yet. Publish an Agent, then use New session to give it real work.") : uiText("No Sessions in this state. Switch to All to review the complete history.")))}
+                  {!sessions.isLoading && filter === "all" && <PageNextStep />}
                 </td>
               </tr>
             )}
@@ -338,10 +353,10 @@ export default function SessionsSurface() {
         </table>
       </Card>
       <details>
-        <summary>{app.t("Open a Session by ID", "按 ID 打开会话")}</summary>
+        <summary>{uiText("Open a Session by ID")}</summary>
         <div className="row" style={{ marginTop: 8 }}>
-          <input className="ui-input mono" aria-label={app.t("Session ID", "会话 ID")} style={{ width: 320 }} placeholder="sesn_…" value={openId} onChange={(e) => setOpenId(e.target.value)} />
-          <Button disabled={!openId.trim()} onClick={() => nav(`/w/${wsId}/sessions/${openId.trim()}`)}>{app.t("Open Session", "打开会话")}</Button>
+          <input className="ui-input mono" aria-label={uiText("Session ID")} style={{ width: 320 }} placeholder={uiText("sesn_…")} value={openId} onChange={(e) => setOpenId(e.target.value)} />
+          <Button disabled={!openId.trim()} onClick={() => nav(`/w/${encodeURIComponent(wsId)}/sessions/${encodeURIComponent(openId.trim())}`)}>{uiText("Open Session")}</Button>
         </div>
       </details>
       {creating && <NewSessionModal wsId={wsId} onClose={() => setCreating(false)} />}

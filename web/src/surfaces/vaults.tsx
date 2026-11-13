@@ -1,6 +1,8 @@
 // @formal surface requirement=credential.plaintext_boundary.exact_holder
 // @formal reason: Vault secret entry and mutations cross the browser plaintext boundary; masking is not
 // @formal reason: custody proof.
+import { text as uiText, useTranslationUpdates } from "../i18n";
+import ApiProblemNotice from "../components/app/ApiProblemNotice";
 import { Info, Plus } from "@awaken/ui/icons";
 import { InlineNotice, Button, Card } from "@awaken/ui";
 // Workspace · Runtime secrets: tool/integration credentials only. Inference
@@ -20,18 +22,19 @@ import { api, ws } from "../lib/api/client";
 import type { Page, Vault, VaultCredential } from "../lib/api/types";
 import { useApp } from "../lib/app-state";
 import { entityDisplayName, identifierLabel } from "../lib/presentation";
+import { PageNextStep } from "../components/app/PageIntentHeader";
 
 type RuntimeCredentialType = "environment_variable" | "static_bearer" | "mcp_oauth";
 
 export const RUNTIME_CREDENTIAL_TYPES: ReadonlyArray<{ type: RuntimeCredentialType; label: string; labelZh: string; consumer: string; consumerZh: string }> = [
-  { type: "environment_variable", label: "Environment variable", labelZh: "环境变量", consumer: "Packages and command-line tools", consumerZh: "供 Package 和命令行工具使用" },
-  { type: "static_bearer", label: "MCP bearer token", labelZh: "MCP Bearer Token", consumer: "One matching HTTP MCP server", consumerZh: "供一个匹配的 HTTP MCP Server 使用" },
-  { type: "mcp_oauth", label: "MCP OAuth", labelZh: "MCP OAuth", consumer: "One MCP server with optional renewal", consumerZh: "供一个 MCP Server 使用，可自动续期" },
+  { type: "environment_variable", get label() { return uiText("Environment variable"); }, labelZh: "环境变量", get consumer() { return uiText("Packages and command-line tools"); }, consumerZh: "供 Package 和命令行工具使用" },
+  { type: "static_bearer", get label() { return uiText("MCP bearer token"); }, labelZh: "MCP Bearer Token", get consumer() { return uiText("One matching HTTP MCP server"); }, consumerZh: "供一个匹配的 HTTP MCP Server 使用" },
+  { type: "mcp_oauth", get label() { return uiText("MCP OAuth"); }, labelZh: "MCP OAuth", get consumer() { return uiText("One MCP server with optional renewal"); }, consumerZh: "供一个 MCP Server 使用，可自动续期" },
 ];
 
 
 function CredentialRow({ vaultId, cred }: { vaultId: string; cred: VaultCredential }) {
-  const app = useApp();
+  useTranslationUpdates();
   const validate = useMutation({
     mutationFn: () =>
       api.post<{ status?: string }>(ws(`/v1/vaults/${vaultId}/credentials/${cred.id}/mcp_oauth_validate`)),
@@ -42,37 +45,39 @@ function CredentialRow({ vaultId, cred }: { vaultId: string; cred: VaultCredenti
   return (
     <tr>
       <td>
-        <Pill tone="neutral">{typeInfo ? app.t(typeInfo.label, typeInfo.labelZh) : kind}</Pill>
+        <Pill tone="neutral">{(typeInfo ? typeInfo.label : kind)}</Pill>
       </td>
       <td><strong>{entityDisplayName(cred.display_name, identifierLabel(target))}</strong>{cred.display_name && <div className="mono mut">{target}</div>}<TechnicalId value={cred.id} /></td>
       <td style={{ textAlign: "right" }}>
-        {kind === "mcp_oauth" ? (
+        {(kind === "mcp_oauth" ? (
           <span className="row" style={{ justifyContent: "flex-end" }}>
+            {validate.error ? <ApiProblemNotice error={validate.error} /> : null}
             {validate.data && (
               <Pill tone={validate.data.status === "valid" ? "ok" : "warn"}>
                 {validate.data.status ?? "checked"}
               </Pill>
             )}
             <Button variant="ghost" style={{ height: 22 }} disabled={validate.isPending} onClick={() => validate.mutate()}>
-              {app.t("Validate", "验证")}
+              {uiText("Validate")}
             </Button>
           </span>
         ) : (
           <span className="mut">—</span>
-        )}
+        ))}
       </td>
     </tr>
   );
 }
 
 function VaultCard({ id, name }: { id: string; name?: string }) {
-  const app = useApp();
+  useTranslationUpdates();
   const qc = useQueryClient();
+  const credentialPath = ws(`/v1/vaults/${encodeURIComponent(id)}/credentials`);
   const confirm = useConfirm();
   const toast = useToast();
   const creds = useQuery({
-    queryKey: ["vault-credentials", id],
-    queryFn: () => api.get<Page<VaultCredential>>(ws(`/v1/vaults/${id}/credentials`)),
+    queryKey: ["vault-credentials", credentialPath],
+    queryFn: () => api.get<Page<VaultCredential>>(credentialPath),
   });
   const [adding, setAdding] = useState(false);
   const [renaming, setRenaming] = useState(false);
@@ -94,7 +99,7 @@ function VaultCard({ id, name }: { id: string; name?: string }) {
       setAdding(false);
       setSecret("");
       setRefreshToken("");
-      void qc.invalidateQueries({ queryKey: ["vault-credentials", id] });
+      void qc.invalidateQueries({ queryKey: ["vault-credentials", credentialPath] });
     },
   });
   const rename = useMutation({
@@ -107,17 +112,17 @@ function VaultCard({ id, name }: { id: string; name?: string }) {
   const del = useMutation({
     mutationFn: () => api.del(ws(`/v1/vaults/${id}`)),
     onSuccess: () => {
-      toast.ok(app.t("Vault deleted.", "Vault 已删除。"));
+      toast.ok(uiText("Vault deleted."));
       void qc.invalidateQueries({ queryKey: ["vaults"] });
     },
-    onError: (e) => toast.err(e instanceof Error ? e.message : "error"),
+    onError: (e) => toast.err(e instanceof Error ? e : "error"),
   });
   const confirmDelete = async () => {
     const ok = await confirm({
-      title: app.t("Delete this vault?", "删除此 Vault?"),
-      body: app.t(`“${entityDisplayName(name, identifierLabel(id))}” and its credentials will be permanently removed.`, `“${entityDisplayName(name, identifierLabel(id))}”及其中的凭证将被永久移除。`),
+      title: uiText("Delete this vault?"),
+      body: uiText("“{value0}” and its credentials will be permanently removed.", { values: { value0: entityDisplayName(name, identifierLabel(id)) } }),
       danger: true,
-      confirmLabel: app.t("Delete", "删除"),
+      confirmLabel: uiText("Delete"),
     });
     if (ok) del.mutate();
   };
@@ -125,14 +130,14 @@ function VaultCard({ id, name }: { id: string; name?: string }) {
   return (
     <Card style={{ padding: 0 }}>
       <div className="row" style={{ padding: "12px 16px" }}>
-        {renaming ? <span className="row"><input className="ui-input" aria-label={app.t("Vault name", "Vault 名称")} value={vaultName} onChange={(event) => setVaultName(event.target.value)} /><Button disabled={rename.isPending || !vaultName.trim()} onClick={() => rename.mutate()}>{app.t("Save", "保存")}</Button></span> : <div><strong>{entityDisplayName(name, app.t("Unnamed vault", "未命名 Vault"))}</strong><TechnicalId value={id} /></div>}
+        {(renaming ? <span className="row"><input className="ui-input" aria-label={uiText("Vault name")} value={vaultName} onChange={(event) => setVaultName(event.target.value)} /><Button disabled={rename.isPending || !vaultName.trim()} onClick={() => rename.mutate()}>{uiText("Save")}</Button></span> : <div><strong>{entityDisplayName(name, uiText("Unnamed vault"))}</strong><TechnicalId value={id} /></div>)}
         <span style={{ flex: 1 }} />
-        {!renaming && <Button variant="ghost" onClick={() => setRenaming(true)}>{app.t("Rename", "重命名")}</Button>}
+        {!renaming && <Button variant="ghost" onClick={() => setRenaming(true)}>{uiText("Rename")}</Button>}
         <Button variant="ghost" onClick={() => { setSecret(""); setRefreshToken(""); setRefreshEnabled(false); setAdding(true); }}>
-          <Plus /> {app.t("Add credential", "添加凭证")}
+          <Plus /> {uiText("Add credential")}
         </Button>
         <Button variant="danger" disabled={del.isPending} onClick={confirmDelete}>
-          {app.t("Delete", "删除")}
+          {uiText("Delete")}
         </Button>
       </div>
       {rows.length > 0 && (
@@ -144,17 +149,16 @@ function VaultCard({ id, name }: { id: string; name?: string }) {
           </tbody>
         </table>
       )}
-      {rows.length === 0 && (
+      {!creds.error && rows.length === 0 && (
         <div className="mut" style={{ padding: "0 16px 12px", fontSize: 12 }}>
-          {creds.isLoading ? "…" : app.t("No credentials yet.", "还没有凭证。")}
+          {(creds.isLoading ? "…" : uiText("No credentials yet."))}
         </div>
       )}
+      {creds.error ? <ApiProblemNotice intent="read" error={creds.error} actions={<Button onClick={() => void creds.refetch()}>{uiText("Try again")}</Button>} /> : null}
+      {rename.error ? <ApiProblemNotice error={rename.error} /> : null}
       {adding && (
-        <Modal title={app.t("Add runtime credential", "添加运行时凭证")} onClose={() => { if (!create.isPending) { setAdding(false); setSecret(""); setRefreshToken(""); } }} width="min(760px, 94vw)">
-            <p className="hint">{app.t(
-              "Choose the credential authentication type. The Vault name does not restrict credential types.",
-              "选择凭证认证类型；Vault 名称不限制凭证类型。",
-            )}</p>
+        <Modal title={uiText("Add runtime credential")} onClose={() => { if (!create.isPending) { setAdding(false); setSecret(""); setRefreshToken(""); } }} width="min(760px, 94vw)">
+            <p className="hint">{uiText("Choose the credential authentication type. The Vault name does not restrict credential types.")}</p>
             <div className="row" style={{ alignItems: "stretch" }}>
               {allowedTypes.map((option) => (
                 <Button
@@ -168,24 +172,24 @@ function VaultCard({ id, name }: { id: string; name?: string }) {
                     setRefreshEnabled(false);
                   }}
                 >
-                  <span style={{ display: "flex", flexDirection: "column", alignItems: "flex-start" }}><strong>{app.t(option.label, option.labelZh)}</strong><small>{app.t(option.consumer, option.consumerZh)}</small></span>
+                  <span style={{ display: "flex", flexDirection: "column", alignItems: "flex-start" }}><strong>{option.label}</strong><small>{option.consumer}</small></span>
                 </Button>
               ))}
             </div>
-            <TextField label={app.t("Credential name", "凭证名称")} value={displayName} onChange={(event) => setDisplayName(event.target.value)} placeholder={type === "environment_variable" ? "GitHub · build token" : "Docs MCP · production"} />
+            <TextField label={uiText("Credential name")} value={displayName} onChange={(event) => setDisplayName(event.target.value)} placeholder={(type === "environment_variable" ? uiText("GitHub · build token") : uiText("Docs MCP · production"))} />
             <TextField
-              label={type === "environment_variable" ? app.t("Environment variable", "环境变量名") : "MCP server URL"}
+              label={(type === "environment_variable" ? uiText("Environment variable") : uiText("MCP server URL"))}
               mono
               value={target}
               onChange={(event) => setTarget(event.target.value)}
-              placeholder={type === "environment_variable" ? "GITHUB_TOKEN" : "https://mcp.example.com/mcp"}
+              placeholder={(type === "environment_variable" ? uiText("GITHUB_TOKEN") : "https://mcp.example.com/mcp")}
             />
-            <SecretField key={type} label={type === "mcp_oauth" ? app.t("Access token (write-only)", "Access Token（仅写入）") : app.t("Secret (write-only)", "Secret（仅写入）")} hasStored={false} onChange={(intent) => setSecret(intent.value ?? "")} />
-            {type === "environment_variable" && <TextField label={app.t("Allowed hosts", "允许的 Host")} mono value={allowedHosts} onChange={(event) => setAllowedHosts(event.target.value)} placeholder="api.github.com, github.com" />}
-            {type === "mcp_oauth" && <details open={refreshEnabled}><summary><label className="row" onClick={(event) => event.stopPropagation()}><input type="checkbox" checked={refreshEnabled} onChange={(event) => { setRefreshEnabled(event.target.checked); setRefreshToken(""); }} />{app.t("Refresh this token automatically", "自动刷新 Token")}</label></summary>{refreshEnabled && <div className="stack" style={{ marginTop: 10 }}><div className="grid-2"><TextField label="Client id" mono value={clientId} onChange={(event) => setClientId(event.target.value)} /><SecretField label={app.t("Refresh token", "Refresh Token")} hasStored={false} onChange={(intent) => setRefreshToken(intent.value ?? "")} /></div><TextField label="Token endpoint" mono value={tokenEndpoint} onChange={(event) => setTokenEndpoint(event.target.value)} placeholder="https://provider.example.com/oauth/token" /></div>}</details>}
-            {type === "mcp_oauth" && <TextField label={app.t("Expires at · optional", "过期时间 · 可选")} mono value={expiresAt} onChange={(event) => setExpiresAt(event.target.value)} placeholder="2026-12-31T00:00:00Z" />}
-            <InlineNotice tone="info" icon={<Info />}><span>{app.t("Runtime Secrets stores integration and execution credentials. Add model API keys under Models & providers so Awaken can verify and rotate them with the matching provider.", "Runtime Secrets 用于保存集成和执行凭证。模型 API Key 请在“模型与供应商”中添加，以便 Awaken 按对应供应商验证和轮换。")}</span></InlineNotice>
-            {create.error instanceof Error && <div className="err">{create.error.message}</div>}
+            <SecretField key={type} label={(type === "mcp_oauth" ? uiText("Access token (write-only)") : uiText("Secret (write-only)"))} hasStored={false} onChange={(intent) => setSecret(intent.value ?? "")} />
+            {type === "environment_variable" && <TextField label={uiText("Allowed hosts")} mono value={allowedHosts} onChange={(event) => setAllowedHosts(event.target.value)} placeholder={uiText("api.github.com, github.com")} />}
+            {type === "mcp_oauth" && <details open={refreshEnabled}><summary><label className="row" onClick={(event) => event.stopPropagation()}><input type="checkbox" checked={refreshEnabled} onChange={(event) => { setRefreshEnabled(event.target.checked); setRefreshToken(""); }} />{uiText("Refresh this token automatically")}</label></summary>{refreshEnabled && <div className="stack" style={{ marginTop: 10 }}><div className="grid-2"><TextField label={uiText("Client id")} mono value={clientId} onChange={(event) => setClientId(event.target.value)} /><SecretField label={uiText("Refresh token")} hasStored={false} onChange={(intent) => setRefreshToken(intent.value ?? "")} /></div><TextField label={uiText("Token endpoint")} mono value={tokenEndpoint} onChange={(event) => setTokenEndpoint(event.target.value)} placeholder="https://provider.example.com/oauth/token" /></div>}</details>}
+            {type === "mcp_oauth" && <TextField label={uiText("Expires at · optional")} mono value={expiresAt} onChange={(event) => setExpiresAt(event.target.value)} placeholder={uiText("2026-12-31T00:00:00Z")} />}
+            <InlineNotice tone="info" icon={<Info />}><span>{uiText("Runtime secrets stores integration and execution credentials. Add model provider keys under Models.")}</span></InlineNotice>
+            {create.error instanceof Error && <ApiProblemNotice error={create.error} />}
             <div className="row" style={{ justifyContent: "flex-end" }}>
               <Button
                 variant="primary"
@@ -201,7 +205,7 @@ function VaultCard({ id, name }: { id: string; name?: string }) {
                   }
                 }}
               >
-                {create.isPending ? app.t("Saving…", "正在保存…") : app.t("Save", "保存")}
+                {(create.isPending ? uiText("Saving…") : uiText("Save"))}
               </Button>
             </div>
         </Modal>
@@ -211,6 +215,11 @@ function VaultCard({ id, name }: { id: string; name?: string }) {
 }
 
 export default function VaultsSurface() {
+  return <VaultsWorkspace key={ws("/v1/vaults")} />;
+}
+
+function VaultsWorkspace() {
+  useTranslationUpdates();
   const app = useApp();
   const workspace = app.workspaceId;
   const qc = useQueryClient();
@@ -231,39 +240,35 @@ export default function VaultsSurface() {
     <>
       <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-end" }}>
         <span className="mut" style={{ flex: 1, marginRight: 10 }}>
-          {app.t(
-            "Vaults group credentials; their resource type stays vault. Each credential declares its own authentication type and target.",
-            "Vault 用于分组凭证，资源类型保持 vault。每份凭证独立声明认证类型和目标。",
-          )}
+          {uiText("Vaults group credentials; their resource type stays vault. Each credential declares its own authentication type and target.")}
         </span>
         <form className="row" style={{ alignItems: "flex-end" }} onSubmit={(event) => { event.preventDefault(); create.mutate(); }}>
           <div className="ui-field">
-            <label htmlFor="new-vault-name">{app.t("Vault name", "Vault 名称")}</label>
+            <label htmlFor="new-vault-name">{uiText("Vault name")}</label>
             <input
               id="new-vault-name"
               className="ui-input"
               style={{ width: 160 }}
               value={vaultName}
               onChange={(e) => setVaultName(e.target.value)}
-              placeholder={app.t("for example, Docs production", "例如：文档生产环境")}
+              placeholder={uiText("for example, Docs production")}
             />
           </div>
           <Button type="submit" variant="primary" disabled={create.isPending || !vaultName.trim()}>
-            <Plus /> {app.t("Create Vault", "创建 Vault")}
+            <Plus /> {uiText("Create Vault")}
           </Button>
         </form>
       </div>
       {(create.error instanceof Error || vaults.error instanceof Error) && (
-        <div className="err">{(create.error || vaults.error)?.message}</div>
+        <ApiProblemNotice error={create.error || vaults.error} actions={vaults.error ? <Button onClick={() => void vaults.refetch()}>{uiText("Try again")}</Button> : undefined} />
       )}
-      <div className="row" role="group" aria-label={app.t("Credential grouping", "凭证分组")}>
-        <Button onClick={() => { setGrouping("vault"); setFocusedVault(undefined); }}>{app.t("By Vault", "按 Vault")}</Button>
-        <Button onClick={() => setGrouping("service")}>{app.t("By MCP service", "按 MCP 服务")}</Button>
+      <div className="row" role="group" aria-label={uiText("Credential grouping")}>
+        <Button onClick={() => { setGrouping("vault"); setFocusedVault(undefined); }}>{uiText("By Vault")}</Button>
+        <Button onClick={() => setGrouping("service")}>{uiText("By MCP service")}</Button>
       </div>
-      {grouping === "service" ? <VaultMcpGroups onOpenVault={(id) => { setFocusedVault(id); setGrouping("vault"); }} />
-        : rows.filter((v) => !focusedVault || focusedVault === v.id).map((v) => <VaultCard key={v.id} id={v.id} name={v.display_name} />)}
-      {rows.length === 0 && (
-        <div className="mut">{vaults.isLoading ? "…" : app.t("No Vaults yet. Create one for an integration, Sandbox Environment, or shared runtime purpose.", "还没有 Vault。请为集成、Sandbox 环境或共享运行用途创建一个。")}</div>
+      {(grouping === "service" ? <VaultMcpGroups onOpenVault={(id) => { setFocusedVault(id); setGrouping("vault"); }} /> : rows.filter((v) => !focusedVault || focusedVault === v.id).map((v) => <VaultCard key={v.id} id={v.id} name={v.display_name} />))}
+      {!vaults.error && rows.length === 0 && (
+        <div className="mut">{(vaults.isLoading ? "…" : uiText("No Vaults yet. Create one for an integration, Sandbox Environment, or shared runtime purpose."))}{!vaults.isLoading && <PageNextStep />}</div>
       )}
     </>
   );
