@@ -60,3 +60,11 @@ The installed host policy owns memory reservations and cooperative admission.
 The existing gate-freshness reader reports stale local gate groups; failed,
 refused, interrupted and synthetic fixture runs do not establish a passing run.
 Fixture refusals stay inside their fixture-owned run directory.
+
+## Actionable diagnostics
+
+Architecture guards report the owning source sites and their next action.
+Mechanical repairs may only lower or remove allowances; ambiguous or semantic
+changes require an explicit decision. Formal-surface diagnostics suggest nearby
+classifications without assigning one automatically. The Session acceptance
+checker owns binding identity and immutable evidence commitments.
