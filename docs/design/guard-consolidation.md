@@ -53,3 +53,10 @@ the owning architecture ADRs for component responsibilities.
 
 Python source line counts are reported by the existing principle-status reader;
 they do not impose a growth ceiling or block a commit.
+
+## Host admission and freshness
+
+The installed host policy owns memory reservations and cooperative admission.
+The existing gate-freshness reader reports stale local gate groups; failed,
+refused, interrupted and synthetic fixture runs do not establish a passing run.
+Fixture refusals stay inside their fixture-owned run directory.
