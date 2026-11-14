@@ -1,10 +1,12 @@
 // @formal surface requirement=control.agent_profiles.immutable_profile
 // @formal reason: The Workspace MCP server list and its create/remove entry points, projected from the
 // @formal reason: config plane. Classification only, not formal evidence.
-import { useEffect, useState } from "react";
+import { text as uiText, useTranslationUpdates } from "../../i18n";
+import ApiProblemNotice from "../app/ApiProblemNotice";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Button } from "@awaken/ui";
-import { Link } from "react-router";
+import { Button, InlineNotice } from "@awaken/ui";
+import { Link, useParams, useSearchParams } from "react-router";
 import { api, ws } from "../../lib/api/client";
 import { useApp } from "../../lib/app-state";
 import type { McpConfigurationView, McpDefinition } from "../../lib/api/mcp-types";
@@ -13,15 +15,47 @@ import McpServerForm from "./McpServerForm";
 import McpServerDetail from "./McpServerDetail";
 import McpAgentInventory from "./McpAgentInventory";
 import { TextField, useConfirm } from "../ui";
+import { objectsAuthoringHandoff, objectAuthoringServer, objectAuthoringServers, type ObjectsAuthoringHandoff } from "../../lib/objects-authoring-handoff";
 
 export default function McpServers({ credentialsOnly = false }: { credentialsOnly?: boolean }) {
+  return <McpWorkspace key={ws("/v1/config/mcp-servers")} credentialsOnly={credentialsOnly} />;
+}
+
+function McpWorkspace({ credentialsOnly }: { credentialsOnly: boolean }) {
+  useTranslationUpdates();
   const app = useApp(); const confirm = useConfirm(); const qc = useQueryClient();
-  const queryKey = ["mcp-configuration", app.workspaceId];
+  const { ws: workspaceId = "default" } = useParams();
+  const queryKey = ["mcp-configuration", workspaceId];
   const data = useQuery({ queryKey, queryFn: () => api.get<McpConfigurationView>(ws("/v1/config/mcp-servers")), retry: false });
   const [search, setSearch] = useState("");
-  const [selected, setSelected] = useState("");
+  const [searchParams, setSearchParams] = useSearchParams();
+  const selected = searchParams.get("server") ?? "";
+  const setSelected = (key: string) => setSearchParams(current => {
+    const next = new URLSearchParams(current);
+    if (key) next.set("server", key); else next.delete("server");
+    return next;
+  });
   const [editing, setEditing] = useState<McpDefinition | null | undefined>();
   const [sourceUrl, setSourceUrl] = useState("");
+  const [handoff, setHandoff] = useState<ObjectsAuthoringHandoff>();
+  const handoffEndpoint = useRef<string | undefined>(undefined);
+  const embedded = new URLSearchParams(location.search).get("embed") === "object-authoring";
+  useEffect(() => {
+    if (!embedded || window.parent === window) return;
+    setHandoff(undefined); handoffEndpoint.current = undefined;
+    const receive = (event: MessageEvent) => {
+      if (event.source !== window.parent || event.origin === "null") return;
+      const request = objectsAuthoringHandoff(event.data);
+      if (!request) return;
+      const accepted = !handoffEndpoint.current || handoffEndpoint.current === request.endpoint;
+      if (accepted) { handoffEndpoint.current = request.endpoint; setHandoff(request); }
+      window.parent.postMessage({ type: "awaken.objects-authoring.received", version: 1, id: request.id, accepted }, event.origin);
+    };
+    window.addEventListener("message", receive);
+    // No content, token or user identity is present in this readiness signal.
+    window.parent.postMessage({ type: "awaken.objects-authoring.ready", version: 1 }, "*");
+    return () => window.removeEventListener("message", receive);
+  }, [embedded, app.workspaceId]);
   useEffect(() => setSourceUrl(data.data?.catalog.source_url ?? ""), [data.data?.catalog.source_url]);
   const refresh = () => { void qc.invalidateQueries({ queryKey }); };
   const reload = async () => { await data.refetch(); save.reset(); remove.reset(); source.reset(); sync.reset(); };
@@ -29,39 +63,46 @@ export default function McpServers({ credentialsOnly = false }: { credentialsOnl
   const remove = useMutation({ mutationFn: (key: string) => api.post(ws(`/v1/config/mcp-servers/${encodeURIComponent(key)}/remove`), { expected_revision: data.data!.revision }), onSuccess: () => { setSelected(""); refresh(); } });
   const source = useMutation({ mutationFn: () => api.put(ws("/v1/config/mcp-catalog/source"), { expected_revision: data.data!.revision, url: sourceUrl.trim() || null }), onSuccess: refresh });
   const sync = useMutation({ mutationFn: () => api.post(ws("/v1/config/mcp-catalog/sync")), onSuccess: refresh });
-  const filtered = data.data?.servers.filter((row) => `${row.definition.name} ${row.definition.description} ${mcpAddress(row.definition)}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()));
-  const current = data.data?.servers.find((row) => row.key === selected);
-  const error = data.error || save.error || remove.error || source.error || sync.error;
+  const offered = handoff ? objectAuthoringServers(data.data?.servers ?? [], handoff.endpoint) : data.data?.servers;
+  const filtered = offered?.filter((row) => `${row.definition.name} ${row.definition.description} ${mcpAddress(row.definition)}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()));
+  const current = handoff ? objectAuthoringServer(data.data?.servers ?? [], handoff.endpoint, selected)
+    : data.data?.servers.find((row) => row.key === selected);
+  // The open form owns save rejection; do not announce it again behind it.
+  const error = data.error || (editing === undefined ? save.error : null) || remove.error || source.error || sync.error;
   return <div className="ui-stack mcp-config">
-    <p className="hint">{app.t("Choose a server, select the account to use, and test it. Credentials stay in their existing Vault.", "选择服务器、使用账户并进行测试。凭证仍保存在原有 Vault 中。")}</p>
-    {!credentialsOnly && <div className="row"><Button variant="primary" disabled={!data.data || data.isError} onClick={() => { save.reset(); setEditing(null); }}>{app.t("Add MCP server", "添加 MCP 服务器")}</Button>
-      <Link to={`/w/${app.workspaceId}/vaults`}>{app.t("Manage Vaults", "管理 Vault")}</Link></div>}
-    {data.isPending && <p role="status">{app.t("Loading MCP servers…", "正在加载 MCP 服务器…")}</p>}
-    {error instanceof Error && <div role="alert" className="err">{error.message}<p>{app.t("Reload the latest configuration, review your changes, then retry. Draft fields are kept.", "请重新加载最新配置，核对修改后重试。草稿字段会保留。")}</p><Button disabled={data.isFetching} onClick={() => void reload()}>{app.t("Reload configuration", "重新加载配置")}</Button></div>}
-    <TextField label={app.t("Search MCP servers", "搜索 MCP 服务器")} value={search} onChange={(e) => setSearch(e.target.value)} />
-    {data.isSuccess && !filtered?.length && <p role="status">{app.t(search ? "No servers match your search." : "No MCP servers configured yet.", search ? "没有符合搜索条件的服务器。" : "尚未配置 MCP 服务器。")}</p>}
+    {handoff ? <details><summary>{uiText("Object type authoring")}</summary><p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{handoff.text}</p></details> : null}
+    <p className="hint">{uiText("Choose a server, select the account to use, and test it. Credentials stay in their existing Vault.")}</p>
+    {!credentialsOnly && <div className="row"><Button variant="primary" disabled={!data.data || data.isError} onClick={() => { save.reset(); setEditing(null); }}>{uiText("Add MCP server")}</Button>
+      <Link to={`/w/${app.workspaceId}/vaults`}>{uiText("Manage Vaults")}</Link></div>}
+    {data.isPending && <p role="status">{uiText("Loading MCP servers…")}</p>}
+    {error instanceof Error && <ApiProblemNotice error={error} actions={<Button disabled={data.isFetching} onClick={() => void reload()}>{uiText("Reload configuration")}</Button>}><p>{uiText("Reload the latest configuration, review your changes, then retry. Draft fields are kept.")}</p></ApiProblemNotice>}
+    <TextField label={uiText("Search MCP servers")} value={search} onChange={(e) => setSearch(e.target.value)} />
+    {data.isSuccess && !filtered?.length && <p role="status">{(search ? uiText("No servers match your search.") : uiText("No MCP servers configured yet."))}</p>}
     <div className="template-grid">
-      {filtered?.map((row) => <button className="template-card" key={row.key} aria-pressed={selected === row.key} data-selected={selected === row.key} onClick={() => setSelected(row.key)}>
-        <strong>{row.definition.name}</strong><span>{row.definition.description}</span><small>{row.definition.transport.type === "url" ? "HTTP" : "Sandbox stdio"} · {row.origin}</small>
+      {(!handoff || !current) && filtered?.map((row) => <button className="template-card" key={row.key} aria-pressed={selected === row.key} data-selected={selected === row.key} onClick={() => setSelected(row.key)}>
+        <strong>{row.definition.name}</strong><span>{row.definition.description}</span><small>{(row.definition.transport.type === "url" ? "HTTP" : uiText("Sandbox stdio"))} · {row.origin}</small>
       </button>)}
     </div>
-    {current && <><Button onClick={() => setSelected("")}>{app.t("Back to server list", "返回服务器列表")}</Button><McpServerDetail key={`${current.key}:${current.target_fingerprint}`} row={current} revision={data.data!.revision} onChanged={refresh} />
+    {selected && data.isSuccess && !current && <InlineNotice tone="warning" actions={<Button onClick={() => setSelected("")}>{uiText("Back to server list")}</Button>}>
+      {uiText("This MCP server is not available in the current Workspace.")}
+    </InlineNotice>}
+    {current && <>{(!handoff || (offered?.length ?? 0) > 1) && <Button onClick={() => setSelected("")}>{uiText("Back to server list")}</Button>}<McpServerDetail key={`${workspaceId}:${current.key}:${current.target_fingerprint}`} row={current} revision={data.data!.revision} onChanged={refresh} authoringRequest={handoff} />
       {!credentialsOnly && current.origin === "local" && <div className="row">
-        <Button onClick={() => { save.reset(); setEditing(current.definition); }}>{app.t("Edit server", "编辑服务器")}</Button>
+        <Button onClick={() => { save.reset(); setEditing(current.definition); }}>{uiText("Edit server")}</Button>
         <Button disabled={remove.isPending} onClick={async () => {
-          if (await confirm({ title: app.t("Remove this local definition?", "移除此本地定义？"), body: app.t("Its default account selection is removed too. Published Agents and Sessions keep their existing bindings.", "默认账户选择也将移除。已发布 Agent 和 Session 保留原有绑定。"), confirmLabel: app.t("Remove definition", "移除定义"), danger: true })) remove.mutate(current.key);
-        }}>{app.t("Remove local definition", "移除本地定义")}</Button>
+          if (await confirm({ title: uiText("Remove this local definition?"), body: uiText("Its default account selection is removed too. Published Agents and Sessions keep their existing bindings."), confirmLabel: uiText("Remove definition"), danger: true })) remove.mutate(current.key);
+        }}>{uiText("Remove local definition")}</Button>
       </div>}</>}
-    {editing !== undefined && <McpServerForm onReload={() => void reload()} key={editing?.id ?? "new"} initial={editing ?? undefined} pending={save.isPending} error={save.error instanceof Error ? save.error : null} onSave={(definition) => save.mutate(definition)} onClose={() => setEditing(undefined)} />}
-    {sync.isSuccess && <p role="status">{app.t("Catalog synchronized.", "目录已同步。")}</p>}
-    {source.isSuccess && <p role="status">{app.t("Catalog source saved.", "目录源已保存。")}</p>}
-    {!credentialsOnly && <details><summary>{app.t("Catalog synchronization", "目录同步")}</summary><div className="ui-stack">
-      <p className="hint">{app.t("Optional HTTPS catalog source. Background refresh runs every 5 minutes. Failed downloads retain the last accepted catalog; local definitions and account defaults are not overwritten.", "可选 HTTPS 目录源，每 5 分钟后台刷新。下载失败保留上次有效目录；本地定义和默认账户不被覆盖。")}</p>
-      <TextField label={app.t("Catalog source URL", "目录源 URL")} value={sourceUrl} disabled={source.isPending || sync.isPending} onChange={(e) => { setSourceUrl(e.target.value); source.reset(); sync.reset(); }} placeholder="https://…/mcp-catalog.json" />
-      <div className="row"><Button disabled={source.isPending || !data.data} onClick={() => source.mutate()}>{app.t("Save catalog source", "保存目录源")}</Button>
-        <Button disabled={sync.isPending || !data.data?.catalog.source_url} onClick={() => sync.mutate()}>{app.t("Sync now", "立即同步")}</Button></div>
-      <span className="mut">{app.t("Catalog revision", "目录修订")} {data.data?.catalog.revision}</span>
+    {editing !== undefined && <McpServerForm onReload={() => void reload()} key={editing?.id ?? "new"} initial={editing ?? undefined} suggestedUrl={editing === null ? handoff?.endpoint : undefined} pending={save.isPending} error={save.error instanceof Error ? save.error : null} onSave={(definition) => save.mutate(definition)} onClose={() => setEditing(undefined)} />}
+    {sync.isSuccess && <p role="status">{uiText("Catalog synchronized.")}</p>}
+    {source.isSuccess && <p role="status">{uiText("Catalog source saved.")}</p>}
+    {!credentialsOnly && <details><summary>{uiText("Catalog synchronization")}</summary><div className="ui-stack">
+      <p className="hint">{uiText("Optional HTTPS catalog source. Background refresh runs every 5 minutes. Failed downloads retain the last accepted catalog; local definitions and account defaults are not overwritten.")}</p>
+      <TextField label={uiText("Catalog source URL")} value={sourceUrl} disabled={source.isPending || sync.isPending} onChange={(e) => { setSourceUrl(e.target.value); source.reset(); sync.reset(); }} placeholder="https://…/mcp-catalog.json" />
+      <div className="row"><Button disabled={source.isPending || !data.data} onClick={() => source.mutate()}>{uiText("Save catalog source")}</Button>
+        <Button disabled={sync.isPending || !data.data?.catalog.source_url} onClick={() => sync.mutate()}>{uiText("Sync now")}</Button></div>
+      <span className="mut">{uiText("Catalog revision")} {data.data?.catalog.revision}</span>
     </div></details>}
-    {!credentialsOnly && <details><summary>{app.t("Existing Agent bindings", "已有 Agent 绑定")}</summary><McpAgentInventory /></details>}
+    {!credentialsOnly && <details><summary>{uiText("Existing Agent bindings")}</summary><McpAgentInventory /></details>}
   </div>;
 }

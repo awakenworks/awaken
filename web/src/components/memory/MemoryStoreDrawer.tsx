@@ -1,21 +1,26 @@
 // @formal surface requirement=resource.memory.memory_consistency
 // @formal reason: The drawer issues MemoryStore queries and mutations; database consistency is not a UI
 // @formal reason: claim.
+import { text as uiText, useTranslationUpdates, RichText as UiText } from "../../i18n";
 import { ChevronDown, Plus } from "@awaken/ui/icons";
 import { Button, Card, SegmentedControl as Segmented } from "@awaken/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
+import { useSearchParams } from "react-router";
 import type {
   MemoryEntry,
   MemoryStore,
   MemoryVersion,
   Page,
 } from "../../lib/api/types";
-import { api, ws } from "../../lib/api/client";
+import { api, memoryEntriesQuery, ws } from "../../lib/api/client";
 import { useApp } from "../../lib/app-state";
-import { Drawer, EmptyState, Modal, Pill, SkeletonRows, TextAreaField, TextField, useConfirm, useToast } from "../ui";
+import { formatDateTime } from "../../lib/format";
+import { Drawer, Modal, Pill, SkeletonRows, TextAreaField, TextField, useConfirm, useToast } from "../ui";
 import DreamList from "./DreamList";
 import DreamPolicyPanel from "./DreamPolicyPanel";
+import ApiProblemNotice from "../app/ApiProblemNotice";
+import { useUnsavedGuard } from "../../lib/useUnsavedGuard";
 
 type Tab = "content" | "history" | "dreams" | "automation";
 
@@ -73,9 +78,12 @@ function MemoryEditor({
   onClose: () => void;
   onSaved: () => void;
 }) {
-  const app = useApp();
+  useTranslationUpdates();
   const [path, setPath] = useState(memory?.path.replace(/^\/+/, "") ?? "notes/new.md");
   const [content, setContent] = useState(memory?.content ?? "");
+  const confirm = useConfirm();
+  const dirty = path !== (memory?.path.replace(/^\/+/, "") ?? "notes/new.md") || content !== (memory?.content ?? "");
+  useUnsavedGuard(dirty, uiText("You have unsaved changes. Leave anyway?"));
   const save = useMutation({
     mutationFn: () => {
       const durablePath = `/${path.trim().replace(/^\/+/, "")}`;
@@ -89,47 +97,45 @@ function MemoryEditor({
     },
     onSuccess: onSaved,
   });
+  const close = async () => {
+    if (save.isPending) return;
+    if (!dirty || await confirm({ title: uiText("Discard unsaved memory changes?"), confirmLabel: uiText("Discard") })) onClose();
+  };
   return (
     <Modal
-      title={memory ? app.t("Edit memory", "编辑记忆") : app.t("New memory", "新建记忆")}
-      onClose={onClose}
+      title={(memory ? uiText("Edit memory") : uiText("New memory"))}
+      onClose={() => void close()}
       width="min(760px, 94vw)"
-      footer={<><Button onClick={onClose}>{app.t("Cancel", "取消")}</Button><Button variant="primary" disabled={!path.trim() || save.isPending} onClick={() => save.mutate()}>{app.t("Save", "保存")}</Button></>}
+      footer={<><Button disabled={save.isPending} onClick={() => void close()}>{uiText("Cancel")}</Button><Button variant="primary" disabled={!path.trim() || save.isPending} onClick={() => save.mutate()}>{uiText("Save")}</Button></>}
     >
-      <TextField label={app.t("Path", "路径")} mono value={path} onChange={(event) => setPath(event.target.value)} placeholder="customers/acme/preferences.md" />
-      <span className="mut">{app.t("Slash-separated paths are rendered as virtual folders. Awaken adds the required leading slash when saving.", "以 / 分隔的路径会显示为虚拟目录；保存时 Awaken 会自动补齐根路径斜杠。")}</span>
-      <TextAreaField label={app.t("Content", "内容")} mono rows={16} value={content} onChange={(event) => setContent(event.target.value)} />
-      {save.error instanceof Error && <div className="err">{save.error.message}</div>}
+      <fieldset disabled={save.isPending} style={{ border: 0, padding: 0, margin: 0 }}>
+      <TextField label={uiText("Path")} mono value={path} onChange={(event) => setPath(event.target.value)} placeholder={uiText("customers/acme/preferences.md")} />
+      <span className="mut">{uiText("Slash-separated paths are rendered as virtual folders. Awaken adds the required leading slash when saving.")}</span>
+      <TextAreaField label={uiText("Content")} mono rows={16} value={content} onChange={(event) => setContent(event.target.value)} />
+      </fieldset>
+      {save.error instanceof Error && <ApiProblemNotice error={save.error} />}
     </Modal>
   );
 }
 
-function QueryError({ message, retry }: { message: string; retry: () => void }) {
-  const app = useApp();
-  return (
-    <EmptyState
-      title={app.t("This data could not be loaded", "数据加载失败")}
-      hint={message}
-      action={<Button onClick={retry}>{app.t("Try again", "重试")}</Button>}
-    />
-  );
-}
-
 export default function MemoryStoreDrawer({ store, onClose }: { store: MemoryStore; onClose: () => void }) {
+  useTranslationUpdates();
   const app = useApp();
   const toast = useToast();
   const confirm = useConfirm();
   const qc = useQueryClient();
-  const [tab, setTab] = useState<Tab>("content");
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedTab = searchParams.get("store_tab");
+  const tab: Tab = requestedTab === "history" || requestedTab === "dreams" || requestedTab === "automation" ? requestedTab : "content";
   const [editing, setEditing] = useState<MemoryEntry | "new" | null>(null);
   const base = ws(`/v1/memory_stores/${encodeURIComponent(store.id)}`);
+  const entries = memoryEntriesQuery(store.id);
   const memories = useQuery({
-    queryKey: ["memory-store-entries", store.id],
-    queryFn: () => api.get<Page<MemoryEntry>>(`${base}/memories?view=full&limit=100`),
+    ...entries,
     enabled: tab === "content",
   });
   const versions = useQuery({
-    queryKey: ["memory-store-versions", store.id],
+    queryKey: ["memory-store-versions", base],
     queryFn: () => api.get<Page<MemoryVersion>>(`${base}/memory_versions`),
     enabled: tab === "history",
   });
@@ -137,60 +143,64 @@ export default function MemoryStoreDrawer({ store, onClose }: { store: MemorySto
   const redact = useMutation({
     mutationFn: (versionId: string) => api.post(`${base}/memory_versions/${encodeURIComponent(versionId)}/redact`),
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["memory-store-versions", store.id] });
-      toast.ok(app.t("Version content redacted.", "版本内容已遮盖。"));
+      void qc.invalidateQueries({ queryKey: ["memory-store-versions", base] });
+      toast.ok(uiText("Version content redacted."));
     },
-    onError: (cause) => toast.err(cause instanceof Error ? cause.message : String(cause)),
+    onError: (cause) => toast.err(cause instanceof Error ? cause : String(cause)),
   });
   const remove = useMutation({
     mutationFn: (memoryId: string) => api.del(`${base}/memories/${encodeURIComponent(memoryId)}`),
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["memory-store-entries", store.id] });
-      void qc.invalidateQueries({ queryKey: ["memory-store-versions", store.id] });
-      toast.ok(app.t("Memory deleted.", "记忆已删除。"));
+      void qc.invalidateQueries({ queryKey: entries.queryKey });
+      void qc.invalidateQueries({ queryKey: ["memory-store-versions", base] });
+      toast.ok(uiText("Memory deleted."));
     },
-    onError: (cause) => toast.err(cause instanceof Error ? cause.message : String(cause)),
+    onError: (cause) => toast.err(cause instanceof Error ? cause : String(cause)),
   });
   const refreshContent = () => {
     setEditing(null);
-    void qc.invalidateQueries({ queryKey: ["memory-store-entries", store.id] });
-    void qc.invalidateQueries({ queryKey: ["memory-store-versions", store.id] });
+    void qc.invalidateQueries({ queryKey: entries.queryKey });
+    void qc.invalidateQueries({ queryKey: ["memory-store-versions", base] });
   };
 
   return (
-    <Drawer title={`${store.name || store.id} · ${app.t("Memory Store", "记忆库")}`} onClose={onClose}>
+    <Drawer title={uiText("{value0} · {value1}", { values: { value0: store.name || store.id, value1: uiText("Memory Store") } })} onClose={onClose}>
       <div className="stack">
         <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-start" }}>
           <div>
             <div className="mono">{store.id}</div>
-            <div className="mut">{store.description || app.t("No description", "暂无描述")}</div>
+            <div className="mut">{store.description || uiText("No description")}</div>
           </div>
-          {store.archived_at ? <Pill tone="neutral">{app.t("Archived", "已归档")}</Pill> : <Pill tone="ok">{app.t("Active", "使用中")}</Pill>}
+          {(store.archived_at ? <Pill tone="neutral">{uiText("Archived")}</Pill> : <Pill tone="ok">{uiText("Active")}</Pill>)}
         </div>
 
         <Segmented
           value={tab}
-          onChange={setTab}
+          onChange={(value) => setSearchParams(current => {
+            const next = new URLSearchParams(current);
+            if (value === "content") next.delete("store_tab"); else next.set("store_tab", value);
+            return next;
+          })}
           options={[
-            { value: "content", label: app.t("Content", "内容") },
-            { value: "history", label: app.t("History", "版本历史") },
-            { value: "dreams", label: "Dreams" },
-            { value: "automation", label: app.t("Automation", "自动化") },
+            { value: "content", label: uiText("Content") },
+            { value: "history", label: uiText("History") },
+            { value: "dreams", get label() { return uiText("Dreams"); } },
+            { value: "automation", label: uiText("Automation") },
           ]}
         />
 
         {tab === "content" && memories.error instanceof Error && (
-          <QueryError message={memories.error.message} retry={() => void memories.refetch()} />
+          <ApiProblemNotice error={memories.error} actions={<Button onClick={() => void memories.refetch()}>{uiText("Try again")}</Button>} />
         )}
         {tab === "content" && !memories.error && (
           <Card style={{ padding: 0, overflow: "hidden" }}>
             <div className="row" style={{ justifyContent: "space-between", padding: "10px 12px", borderBottom: "1px solid var(--line)" }}>
-              <span className="mut">{app.t("ID is stable and machine-owned; name is the human label. Memory paths form virtual folders.", "ID 是稳定的机器标识，名称用于人类识别；记忆路径组成虚拟目录。")}</span>
-              <Button variant="primary" onClick={() => setEditing("new")}><Plus /> {app.t("New memory", "新建记忆")}</Button>
+              <span className="mut">{uiText("ID is stable and machine-owned; name is the human label. Memory paths form virtual folders.")}</span>
+              <Button variant="primary" onClick={() => setEditing("new")}><Plus /> {uiText("New memory")}</Button>
             </div>
             <table className="ui-data-grid__table">
-              <thead><tr><th>{app.t("Path", "路径")}</th><th>{app.t("Content", "内容")}</th><th>{app.t("Size", "大小")}</th><th>{app.t("Updated", "更新时间")}</th><th /></tr></thead>
-              {memories.isLoading ? <SkeletonRows rows={4} cols={5} /> : (
+              <thead><tr><th>{uiText("Path")}</th><th>{uiText("Content")}</th><th>{uiText("Size")}</th><th>{uiText("Updated")}</th><th /></tr></thead>
+              {(memories.isLoading ? <SkeletonRows rows={4} cols={5} /> : (
                 <tbody>
                   {memoryTreeRows(memories.data?.data ?? []).map((row) => row.directory ? (
                     <tr key={row.key}>
@@ -201,51 +211,51 @@ export default function MemoryStoreDrawer({ store, onClose }: { store: MemorySto
                       <td className="mono" style={{ paddingLeft: 12 + row.depth * 18 }}>└ {row.path.split("/").at(-1)}</td>
                       <td style={{ minWidth: 220, maxWidth: 360 }}>
                         <details>
-                          <summary style={{ cursor: "pointer" }}>{app.t("View content", "查看内容")}</summary>
-                          <pre className="mono" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: 260, overflowY: "auto", overflowX: "hidden" }}>{row.memory.content || app.t("Empty", "空内容")}</pre>
+                          <summary style={{ cursor: "pointer" }}>{uiText("View content")}</summary>
+                          <pre className="mono" tabIndex={0} aria-label={row.path} style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: 260, overflowY: "auto", overflowX: "hidden" }}>{row.memory.content || uiText("Empty")}</pre>
                         </details>
                       </td>
-                      <td>{row.memory.content_size_bytes} B</td>
-                      <td className="mut">{new Date(row.memory.updated_at).toLocaleString()}</td>
-                      <td><span className="row" style={{ justifyContent: "flex-end" }}><Button onClick={() => setEditing(row.memory!)}>{app.t("Edit", "编辑")}</Button><Button variant="danger" disabled={remove.isPending} onClick={async () => {
-                        const approved = await confirm({ title: app.t("Delete this memory?", "删除这条记忆？"), body: app.t("The current head is deleted and a deletion version is recorded.", "当前内容会删除，并记录一个删除版本。"), confirmLabel: app.t("Delete", "删除"), danger: true });
+                      <td><UiText message="{value0} B" values={{ value0: row.memory.content_size_bytes }} /></td>
+                      <td className="mut">{formatDateTime(row.memory.updated_at, app.locale)}</td>
+                      <td><span className="row" style={{ justifyContent: "flex-end" }}><Button onClick={() => setEditing(row.memory!)}>{uiText("Edit")}</Button><Button variant="danger" disabled={remove.isPending} onClick={async () => {
+                        const approved = await confirm({ title: uiText("Delete this memory?"), body: uiText("The current head is deleted and a deletion version is recorded."), confirmLabel: uiText("Delete"), danger: true });
                         if (approved) remove.mutate(row.memory!.id);
-                      }}>{app.t("Delete", "删除")}</Button></span></td>
+                      }}>{uiText("Delete")}</Button></span></td>
                     </tr>
                   ))}
                   {(memories.data?.data.length ?? 0) === 0 && (
-                    <tr><td colSpan={5} className="mut">{app.t("This store has no memory entries yet.", "该记忆库还没有内容。")}</td></tr>
+                    <tr><td colSpan={5} className="mut">{uiText("This store has no memory entries yet.")}</td></tr>
                   )}
                 </tbody>
-              )}
+              ))}
             </table>
           </Card>
         )}
 
         {tab === "history" && versions.error instanceof Error && (
-          <QueryError message={versions.error.message} retry={() => void versions.refetch()} />
+          <ApiProblemNotice error={versions.error} actions={<Button onClick={() => void versions.refetch()}>{uiText("Try again")}</Button>} />
         )}
         {tab === "history" && !versions.error && (
           <Card style={{ padding: 0, overflow: "auto" }}>
             <table className="ui-data-grid__table">
-              <thead><tr><th>{app.t("Version", "版本")}</th><th>{app.t("Path", "路径")}</th><th>{app.t("Operation", "操作")}</th><th>{app.t("Created", "创建时间")}</th><th /></tr></thead>
-              {versions.isLoading ? <SkeletonRows rows={4} cols={5} /> : (
+              <thead><tr><th>{uiText("Version")}</th><th>{uiText("Path")}</th><th>{uiText("Operation")}</th><th>{uiText("Created")}</th><th /></tr></thead>
+              {(versions.isLoading ? <SkeletonRows rows={4} cols={5} /> : (
                 <tbody>
                   {(versions.data?.data ?? []).map((version) => (
                     <tr key={version.id}>
                       <td className="mono">{version.id}</td>
                       <td className="mono">{version.path}</td>
                       <td><Pill tone={version.operation === "deleted" ? "neutral" : "agent"}>{version.operation}</Pill></td>
-                      <td className="mut">{new Date(version.created_at).toLocaleString()}</td>
-                      <td style={{ textAlign: "right" }}>{version.redacted_at ? <Pill tone="neutral">{app.t("Redacted", "已遮盖")}</Pill> : <Button variant="danger" disabled={redact.isPending} onClick={async () => {
-                        const approved = await confirm({ title: app.t("Redact this version?", "遮盖该版本？"), body: app.t("Its historical content will be permanently removed. The audit record remains.", "历史内容将被永久移除，但审计记录会保留。"), confirmLabel: app.t("Redact", "遮盖"), danger: true });
+                      <td className="mut">{formatDateTime(version.created_at, app.locale)}</td>
+                      <td style={{ textAlign: "right" }}>{(version.redacted_at ? <Pill tone="neutral">{uiText("Redacted")}</Pill> : <Button variant="danger" disabled={redact.isPending} onClick={async () => {
+                        const approved = await confirm({ title: uiText("Redact this version?"), body: uiText("Its historical content will be permanently removed. The audit record remains."), confirmLabel: uiText("Redact"), danger: true });
                         if (approved) redact.mutate(version.id);
-                      }}>{app.t("Redact", "遮盖")}</Button>}</td>
+                      }}>{uiText("Redact")}</Button>)}</td>
                     </tr>
                   ))}
-                  {(versions.data?.data.length ?? 0) === 0 && <tr><td colSpan={5} className="mut">{app.t("No memory versions yet.", "暂无记忆版本。")}</td></tr>}
+                  {(versions.data?.data.length ?? 0) === 0 && <tr><td colSpan={5} className="mut">{uiText("No memory versions yet.")}</td></tr>}
                 </tbody>
-              )}
+              ))}
             </table>
           </Card>
         )}

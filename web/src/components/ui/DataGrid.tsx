@@ -1,3 +1,4 @@
+import { text as uiText, useTranslationUpdates } from "../../i18n";
 import { ArrowLeft, ArrowRight } from "@awaken/ui/icons";
 import {
   DataGrid as SharedDataGrid,
@@ -5,7 +6,6 @@ import {
   type DataGridColumn,
 } from "@awaken/ui";
 import type { ReactNode } from "react";
-import { useApp } from "../../lib/app-state";
 import type { ListState } from "../../lib/useListState";
 import { EmptyState, SkeletonRows } from "./primitives";
 
@@ -22,6 +22,7 @@ export interface DataGridProps<Row> {
   readonly loading?: boolean;
   readonly emptyTitle?: string;
   readonly emptyHint?: string;
+  readonly emptyAction?: ReactNode;
   readonly toolbar?: ReactNode;
   readonly searchPlaceholder?: string;
 }
@@ -29,26 +30,28 @@ export interface DataGridProps<Row> {
 export function DataGrid<Row>({
   emptyTitle,
   emptyHint,
+  emptyAction,
   searchPlaceholder,
   ...props
 }: DataGridProps<Row>) {
-  const app = useApp();
+  useTranslationUpdates();
   return (
     <SharedDataGrid
       {...props}
       labels={{
         formatRange: ({ from, to, total }) =>
-          app.t(`${from}–${to} of ${total}`, `${from}–${to} / ${total}`),
-        next: <>{app.t("Next", "下一页")} <ArrowRight /></>,
-        previous: <><ArrowLeft /> {app.t("Prev", "上一页")}</>,
-        searchPlaceholder: searchPlaceholder ?? app.t("Filter…", "过滤…"),
+          uiText("{value0}–{value1} of {value2}", { values: { value0: from, value1: to, value2: total } }),
+        next: <>{uiText("Next")} <ArrowRight /></>,
+        previous: <><ArrowLeft /> {uiText("Prev")}</>,
+        searchPlaceholder: searchPlaceholder ?? uiText("Filter…"),
       }}
       mobileCards
-      mobileRowActionLabel={app.t("Open", "打开")}
+      mobileRowActionLabel={uiText("Open")}
       renderEmpty={() => (
         <EmptyState
+          action={emptyAction}
           hint={emptyHint}
-          title={emptyTitle ?? app.t("Nothing here yet.", "暂无数据。")}
+          title={emptyTitle ?? uiText("Nothing here yet.")}
         />
       )}
       renderLoading={(columns) => <SkeletonRows cols={columns} rows={4} />}

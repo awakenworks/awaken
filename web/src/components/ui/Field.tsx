@@ -13,6 +13,7 @@ import { cx } from "./cx";
 
 export interface TextFieldProps extends InputHTMLAttributes<HTMLInputElement> {
   readonly label?: ReactNode;
+  readonly error?: ReactNode;
   readonly action?: ReactNode;
   readonly hint?: ReactNode;
   readonly mono?: boolean;
@@ -39,6 +40,7 @@ export function TextField({
 
 export interface TextAreaFieldProps extends TextareaHTMLAttributes<HTMLTextAreaElement> {
   readonly label?: ReactNode;
+  readonly error?: ReactNode;
   readonly hint?: ReactNode;
   readonly mono?: boolean;
 }
@@ -56,6 +58,7 @@ export function TextAreaField({ hint, mono, className, ...props }: TextAreaField
 
 export interface SelectFieldProps extends SelectHTMLAttributes<HTMLSelectElement> {
   readonly label?: ReactNode;
+  readonly error?: ReactNode;
   readonly action?: ReactNode;
   readonly mono?: boolean;
   readonly children: ReactNode;

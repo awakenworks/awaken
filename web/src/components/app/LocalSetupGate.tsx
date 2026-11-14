@@ -1,9 +1,10 @@
 // @formal surface requirement=product.admin_console.console_workflows
 // @formal reason: Local setup coordinates authentication requests, route state, and mutations at the
 // @formal reason: browser boundary.
-import { Button, Card } from "@awaken/ui";
+import { text as uiText, useTranslationUpdates } from "../../i18n";
+import { Button, Card, CopyButton } from "@awaken/ui";
 import { useQueryClient } from "@tanstack/react-query";
-import { FormEvent, ReactNode, useEffect, useState } from "react";
+import { FormEvent, ReactNode, useEffect, useRef, useState } from "react";
 import {
   ApiClientError,
   AUTHENTICATION_REQUIRED_EVENT,
@@ -20,18 +21,36 @@ import {
 } from "../../lib/suite-navigation";
 
 import { useApp } from "../../lib/app-state";
+import { LanguageSelect } from "../../i18n";
+import { SecretField } from "../ui/SecretField";
 
 type State = "checking" | "ready" | "setup" | "denied" | "unavailable";
 
 export default function LocalSetupGate({ children }: { children: ReactNode }) {
+  useTranslationUpdates();
   const app = useApp();
   const queryClient = useQueryClient();
   const [state, setState] = useState<State>("checking");
   const [token, setToken] = useState("");
+  const [secretRevision, setSecretRevision] = useState(0);
   const [error, setError] = useState("");
   const [requestId, setRequestId] = useState("");
   const [cloudEntryUrl, setCloudEntryUrl] = useState("");
   const [attempt, setAttempt] = useState(0);
+  const [submitting, setSubmitting] = useState(false);
+  const [checkRequired, setCheckRequired] = useState(false);
+  const exchangePending = useRef(false);
+  // Parsing is pure during StrictMode's repeated render. The committed effect
+  // removes the dedicated fragment before any asynchronous discovery or read.
+  const handoff = useRef((() => {
+    const values = new URLSearchParams(window.location.hash.slice(1));
+    const tokens = values.getAll("local-setup");
+    return {
+      present: values.has("local-setup"),
+      token: values.size === 1 && tokens.length === 1 && tokens[0].trim()
+        ? tokens[0].trim() : undefined,
+    };
+  })());
 
   useEffect(() => {
     // Initialization owns its own 401 -> setup transition. Listening while the
@@ -52,6 +71,10 @@ export default function LocalSetupGate({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     let active = true;
+    if (handoff.current.present) {
+      window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
+      handoff.current.present = false;
+    }
     async function initialize() {
       let navigation;
       try {
@@ -65,6 +88,7 @@ export default function LocalSetupGate({ children }: { children: ReactNode }) {
         }
         return;
       }
+      if (!active) return;
       const bootstrap = hostedBootstrapDecision(
         navigation,
         getToken(),
@@ -76,6 +100,7 @@ export default function LocalSetupGate({ children }: { children: ReactNode }) {
         return;
       }
       if (bootstrap.kind === "verify") {
+        handoff.current.token = undefined;
         try {
           await resolveWorkspaceContext();
           if (active) setState("ready");
@@ -106,16 +131,30 @@ export default function LocalSetupGate({ children }: { children: ReactNode }) {
       } catch (cause: unknown) {
         if (!active) return;
         if (cause instanceof ApiClientError && cause.status === 401) {
+          const automatic = handoff.current.token;
+          handoff.current.token = undefined;
+          if (automatic) {
+            await authorize(automatic, () => active);
+            return;
+          }
+          setCheckRequired(false);
           setState("setup");
           return;
         }
+        if (!(cause instanceof ApiClientError && cause.status === 404)) {
+          setState("unavailable");
+          return;
+        }
       }
+      handoff.current.token = undefined;
+      if (!active) return;
       try {
         const context = await resolveWorkspaceContext();
         app.setIdentityPresentation({
           workspaceName: context.workspace_display_name,
           organizationName: context.organization_display_name,
           userName: context.user_display_name,
+          principalScopeKey: context.principal_scope_key,
         });
         if (active) setState("ready");
       } catch (cause) {
@@ -127,63 +166,63 @@ export default function LocalSetupGate({ children }: { children: ReactNode }) {
     return () => { active = false; };
   }, [attempt, queryClient]);
 
-  async function submit(event: FormEvent) {
-    event.preventDefault();
+  async function authorize(value: string, active: () => boolean = () => true) {
+    if (!value || exchangePending.current || checkRequired) return;
+    exchangePending.current = true;
+    setSubmitting(true);
+    setToken("");
+    setSecretRevision(current => current + 1);
     setError("");
     try {
-      await api.post("/v1/auth/local/exchange", { setup_token: token.trim() });
-      const context = await resolveWorkspaceContext();
-      app.setIdentityPresentation({
-        workspaceName: context.workspace_display_name,
-        organizationName: context.organization_display_name,
-        userName: context.user_display_name,
-      });
-      setToken("");
-      setState("ready");
+      await api.post("/v1/auth/local/exchange", { setup_token: value });
+      if (!active()) return;
+      // Acknowledged authentication is not replayed if a later Workspace read
+      // fails. Initialization observes the original HttpOnly session instead.
+      setState("checking");
+      setAttempt((current) => current + 1);
     } catch (cause) {
-      setError(
-        cause instanceof ApiClientError && [400, 401, 403].includes(cause.status)
-          ? app.t(
-              "This setup token is invalid, expired, or already used. Copy the current token from the terminal and try again.",
-              "此 Setup Token 无效、已过期或已使用。请从终端复制当前 Token 后重试。",
-            )
-          : cause instanceof Error
-            ? cause.message
-            : app.t(
-                "Awaken could not authorize this browser. Try again with the current setup token.",
-                "Awaken 无法授权此浏览器。请使用当前 Setup Token 重试。",
-              ),
-      );
+      if (!active()) return;
+      const refused = cause instanceof ApiClientError && [400, 401, 403].includes(cause.status);
+      setCheckRequired(!refused);
+      setState("setup");
+      setError(refused
+        ? "This setup token is invalid, expired, or already used. Run the command below for a new one; Awaken can keep running."
+        : "Browser authorization was not confirmed. Check this browser before entering another setup token.");
+    } finally {
+      exchangePending.current = false;
+      if (active()) setSubmitting(false);
     }
   }
 
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    await authorize(token.trim());
+  }
+
   if (state === "ready") return children;
-  if (state === "checking") return <div className="local-setup-loading" role="status">{app.t("Checking access to Awaken…", "正在检查 Awaken 访问权限…")}</div>;
+  if (state === "checking") return <div className="local-setup-loading" role="status">{uiText("Checking access to Awaken…")}</div>;
   if (state === "unavailable") return (
     <main className="local-setup-page">
       <Card>
-        <p className="eyebrow">{app.t("CONNECTION FAILED", "连接失败")}</p>
-        <h1>{app.t("Awaken is not reachable", "无法连接 Awaken")}</h1>
-        <p className="hint">{app.t("Check that the Awaken service is running and that this address is correct, then try again.", "请确认 Awaken 服务正在运行且当前地址正确，然后重试。")}</p>
+        <p className="eyebrow">{uiText("CONNECTION FAILED")}</p>
+        <h1>{uiText("Awaken is not reachable")}</h1>
+        <p className="hint">{uiText("Check that the Awaken service is running and that this address is correct, then try again.")}</p>
         <Button variant="primary" onClick={() => {
           setState("checking");
           setAttempt((current) => current + 1);
-        }}>{app.t("Try again", "重试")}</Button>
+        }}>{uiText("Try again")}</Button>
       </Card>
     </main>
   );
   if (state === "denied") return (
     <main className="local-setup-page">
       <Card>
-        <p className="eyebrow">{app.t("ACCESS DENIED", "访问被拒绝")}</p>
-        <h1>{app.t("This Workspace is not available to your account", "当前账户无权访问此 Workspace")}</h1>
-        <p className="hint">{app.t(
-          "Choose another organization or ask an administrator to assign this Awaken Workspace role.",
-          "请选择其他组织，或请管理员分配此 Awaken Workspace 角色。",
-        )}</p>
-        {requestId && <p className="hint">{app.t("Request ID", "请求 ID")}: <code>{requestId}</code></p>}
+        <p className="eyebrow">{uiText("ACCESS DENIED")}</p>
+        <h1>{uiText("This Workspace is not available to your account")}</h1>
+        <p className="hint">{uiText("Choose another organization or ask an administrator to assign this Awaken Workspace role.")}</p>
+        {requestId && <p className="hint">{uiText("Request ID")}: <code>{requestId}</code></p>}
         <Button variant="primary" onClick={() => window.location.replace(cloudEntryUrl)}>
-          {app.t("Choose organization", "选择组织")}
+          {uiText("Choose organization")}
         </Button>
       </Card>
     </main>
@@ -192,23 +231,29 @@ export default function LocalSetupGate({ children }: { children: ReactNode }) {
     <main className="local-setup-page">
       <Card>
         <div className="row" style={{ justifyContent: "space-between" }}>
-          <p className="eyebrow">{app.t("LOCAL SIGN-IN", "本地登录")}</p>
-          <Button variant="ghost" type="button" onClick={app.toggleLocale}>{app.locale === "en" ? "中文" : "EN"}</Button>
+          <p className="eyebrow">{uiText("LOCAL SIGN-IN")}</p>
+          <LanguageSelect />
         </div>
-        <h1>{app.t("Authorize this browser", "授权此浏览器")}</h1>
-        <p className="hint">{app.t("Copy the one-time setup token from the terminal that started Awaken. The token expires after five minutes and is used only to authorize this browser.", "复制启动 Awaken 的终端中显示的一次性 Setup Token。它会在五分钟后过期，仅用于授权当前浏览器。")}</p>
+        <h1>{uiText("Authorize this browser")}</h1>
+        <p className="hint">{uiText("Your browser normally signs in when Awaken opens. To authorize it again, run this command on the computer running Awaken. Your work stays in place.")}</p>
+        <div className="row" style={{ flexWrap: "wrap" }}>
+          <code dir="ltr" style={{ minWidth: 0, overflowWrap: "anywhere" }}>awaken console{window.location.port ? ` --port ${window.location.port}` : ""} --no-browser</code>
+          <CopyButton value={`awaken console${window.location.port ? ` --port ${window.location.port}` : ""} --no-browser`}
+            label={uiText("Copy command")} copiedLabel={uiText("Copied")} />
+        </div>
+        <p className="hint">{uiText("Use the same --config or --data-dir as the running service if you changed the defaults. Paste the new setup token below to continue on this page. No restart is needed.")}</p>
+        <p className="hint">{uiText("The token works once within five minutes. After authorization, this browser stays signed in for up to 30 days unless you sign out.")}</p>
         <form onSubmit={submit}>
-          <label htmlFor="local-setup-token">{app.t("Setup token", "Setup Token")}</label>
-          <input
-            id="local-setup-token"
-            autoFocus
-            autoComplete="off"
-            value={token}
-            onChange={(event) => setToken(event.target.value)}
-          />
-          {error && <p className="error" role="alert">{error}</p>}
-          <Button variant="primary" type="submit" disabled={!token.trim()}>{app.t("Continue to Awaken", "进入 Awaken")}</Button>
+          <fieldset disabled={submitting || checkRequired} style={{ border: 0, padding: 0, margin: 0 }}>
+            <SecretField key={secretRevision} label={uiText("Setup token")} hasStored={false}
+              onChange={intent => setToken(intent.mode === "replace" ? intent.value ?? "" : "")} />
+          </fieldset>
+          {error && <p className="error" role="alert">{uiText(error)}</p>}
+          <Button variant="primary" type="submit" disabled={!token.trim() || checkRequired} loading={submitting}>{uiText("Continue to Awaken")}</Button>
         </form>
+        {checkRequired ? <Button onClick={() => { setState("checking"); setAttempt((current) => current + 1); }}>
+          {uiText("Check browser authorization")}
+        </Button> : null}
       </Card>
     </main>
   );

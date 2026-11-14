@@ -1,5 +1,7 @@
 // @formal surface requirement=resource.files.resource_lifecycle
 // @formal reason: File upload, listing, routing, and deletion cross the browser/file effect boundary.
+import { text as uiText, useTranslationUpdates } from "../../i18n";
+import ApiProblemNotice from "../app/ApiProblemNotice";
 import { ArrowDown, ArrowRight, ChevronDown, Plus } from "@awaken/ui/icons";
 import { Button, SegmentedControl as Segmented } from "@awaken/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -8,11 +10,12 @@ import { Link } from "react-router";
 import { DataGrid, type Column } from "../ui/DataGrid";
 import { Pill, TechnicalId } from "../ui";
 import { useToast } from "../ui/Toast";
-import { api, ws } from "../../lib/api/client";
-import type { FileArtifact, FileListResponse } from "../../lib/api/types";
+import { api, filesQuery, ws } from "../../lib/api/client";
+import type { FileArtifact } from "../../lib/api/types";
 import { useApp } from "../../lib/app-state";
 import { useListState } from "../../lib/useListState";
 import { dateTimeLabel } from "../../lib/presentation";
+import { PageNextStep } from "../app/PageIntentHeader";
 
 function bytesLabel(value: number | undefined): string {
   if (value == null) return "—";
@@ -46,7 +49,19 @@ export function filesForPurpose(files: readonly FileArtifact[], purpose: "input"
   return files.filter((file) => purpose === "artifact" ? file.scope?.type === "session" : file.scope == null);
 }
 
+/** Both presentations retain the same output-to-Session evidence destination. */
+function ArtifactSessionLink({ file, workspaceId }: { file: FileArtifact; workspaceId: string }) {
+  useTranslationUpdates();
+  return file.scope?.id ? <span style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+    <Link to={`/w/${encodeURIComponent(workspaceId)}/sessions/${encodeURIComponent(file.scope.id)}`}>
+      {uiText("Open Session")}
+    </Link>
+    <TechnicalId value={file.scope.id} />
+  </span> : <span className="mut">—</span>;
+}
+
 export default function FileCatalog({ purpose }: { purpose: "input" | "artifact" }) {
+  useTranslationUpdates();
   const app = useApp();
   const toast = useToast();
   const queryClient = useQueryClient();
@@ -54,27 +69,26 @@ export default function FileCatalog({ purpose }: { purpose: "input" | "artifact"
   const [view, setView] = useState<"tree" | "list">("tree");
   const list = useListState("created_at");
   const files = useQuery({
-    queryKey: ["files", app.workspaceId, purpose],
-    queryFn: () => api.get<FileListResponse>(ws("/v1/files?limit=1000")),
+    ...filesQuery(),
     refetchInterval: purpose === "artifact" ? 15_000 : false,
   });
   const upload = useMutation({
     mutationFn: (file: File) => api.upload<FileArtifact>(ws("/v1/files"), file),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["files", app.workspaceId, "input"] });
-      toast.ok(app.t("File uploaded.", "文件已上传。"));
+      void queryClient.invalidateQueries({ queryKey: ["files"] });
+      toast.ok(uiText("File uploaded."));
     },
-    onError: (error) => toast.err(error instanceof Error ? error.message : String(error)),
+    onError: (error) => toast.err(error instanceof Error ? error : String(error)),
   });
   const download = (file: FileArtifact) =>
     api.download(ws(`/v1/files/${file.id}/content`), file.filename).catch((error) =>
-      toast.err(error instanceof Error ? error.message : app.t("Download failed.", "下载失败。")),
+      toast.err(error instanceof Error ? error : uiText("Download failed.")),
     );
 
   const columns: Column<FileArtifact>[] = [
     {
       key: "filename",
-      header: app.t(purpose === "artifact" ? "Artifact" : "File", purpose === "artifact" ? "产物" : "文件"),
+      header: (purpose === "artifact" ? uiText("Artifact") : uiText("File")),
       sortValue: (file) => file.filename,
       cell: (file) => (
         <span style={{ display: "flex", flexDirection: "column", gap: 3 }}>
@@ -86,37 +100,30 @@ export default function FileCatalog({ purpose }: { purpose: "input" | "artifact"
     ...(purpose === "artifact"
       ? [{
           key: "session",
-          header: app.t("Session", "会话"),
+          header: uiText("Session"),
           sortValue: (file: FileArtifact) => file.scope?.id ?? "",
-          cell: (file: FileArtifact) => file.scope?.id ? (
-            <span style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-              <Link to={`/w/${app.workspaceId}/sessions/${file.scope.id}`}>
-                {app.t("Open Session", "打开会话")}
-              </Link>
-              <TechnicalId value={file.scope.id} />
-            </span>
-          ) : <span className="mut">—</span>,
+          cell: (file: FileArtifact) => <ArtifactSessionLink file={file} workspaceId={app.workspaceId} />,
         } satisfies Column<FileArtifact>]
       : [{
           key: "availability",
-          header: app.t("Use", "用途"),
-          cell: () => <Pill tone="info">{app.t("Agent input", "Agent 输入")}</Pill>,
+          header: uiText("Use"),
+          cell: () => <Pill tone="info">{uiText("Agent input")}</Pill>,
         } satisfies Column<FileArtifact>]),
     {
       key: "type",
-      header: app.t("Type", "类型"),
+      header: uiText("Type"),
       sortValue: (file) => file.mime_type ?? "",
       cell: (file) => <span className="mut">{file.mime_type || "—"}</span>,
     },
     {
       key: "size",
-      header: app.t("Size", "大小"),
+      header: uiText("Size"),
       sortValue: (file) => file.size_bytes ?? 0,
       cell: (file) => <span className="mut">{bytesLabel(file.size_bytes)}</span>,
     },
     {
       key: "created_at",
-      header: app.t("Created", "创建时间"),
+      header: uiText("Created"),
       sortValue: (file) => file.created_at ?? "",
       cell: (file) => <span className="mut">{dateTimeLabel(file.created_at, app.locale)}</span>,
     },
@@ -130,37 +137,29 @@ export default function FileCatalog({ purpose }: { purpose: "input" | "artifact"
               disabled={file.downloadable === false}
               onClick={() => void download(file)}
             >
-              ↓ {app.t("Download", "下载")}
+              ↓ {uiText("Download")}
             </Button>
           ),
         } satisfies Column<FileArtifact>]
       : []),
   ];
 
-  const rows = filesForPurpose(files.data?.data ?? [], purpose);
+  const rows = filesForPurpose(files.data ?? [], purpose);
   const tree = useMemo(() => fileTreeRows(rows), [rows]);
   return (
     <>
       <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-start" }}>
         <p className="mut" style={{ margin: 0, maxWidth: 760 }}>
-          {purpose === "artifact"
-            ? app.t(
-                "The Session link is the evidence trail for each output: it opens the conversation, runtime inputs, and Trace that produced the file.",
-                "每个产物的 Session 链接都是其证据链入口，可查看生成该文件的对话、运行输入和 Trace。",
-              )
-            : app.t(
-                "Upload inputs that can be reused by Agents in this Workspace. Files become available during runs only after you bind them to an Agent.",
-                "上传当前工作区内可复用的 Agent 输入。文件只有绑定到 Agent 后，才会在运行中可用。",
-              )}
+          {(purpose === "artifact" ? uiText("The Session link is the evidence trail for each output: it opens the conversation, runtime inputs, and Trace that produced the file.") : uiText("Upload inputs that can be reused by Agents in this Workspace. Add files to an Agent or directly to a conversation before using them."))}
         </p>
         <span className="row">
-          <Segmented value={view} onChange={setView} options={[{ value: "tree", label: app.t("Folders", "目录") }, { value: "list", label: app.t("List", "列表") }]} />
+          <Segmented value={view} onChange={setView} options={[{ value: "tree", label: uiText("Folders") }, { value: "list", label: uiText("List") }]} />
           {purpose === "input" && <>
             <input
               ref={picker}
               type="file"
               hidden
-              aria-label={app.t("Choose file", "选择文件")}
+              aria-label={uiText("Choose file")}
               onChange={(event) => {
                 const file = event.target.files?.[0];
                 if (file) upload.mutate(file);
@@ -172,13 +171,12 @@ export default function FileCatalog({ purpose }: { purpose: "input" | "artifact"
               disabled={upload.isPending}
               onClick={() => picker.current?.click()}
             >
-              <Plus /> {upload.isPending ? app.t("Uploading…", "上传中…") : app.t("Upload file", "上传文件")}
+              <Plus /> {(upload.isPending ? uiText("Uploading…") : uiText("Upload file"))}
             </Button>
           </>}
         </span>
       </div>
-      {files.error instanceof Error && <div className="err">{files.error.message}</div>}
-      {view === "list" ? <DataGrid
+      {files.error ? <ApiProblemNotice intent="read" error={files.error} actions={<Button onClick={() => void files.refetch()}>{uiText("Try again")}</Button>} /> : (view === "list" ? <DataGrid
         rows={rows}
         columns={columns}
         rowKey={(file) => file.id}
@@ -190,39 +188,24 @@ export default function FileCatalog({ purpose }: { purpose: "input" | "artifact"
           file.scope?.id,
           file.mime_type,
         ].some((value) => value?.toLowerCase().includes(query.toLowerCase()))}
-        searchPlaceholder={app.t(
-          purpose === "artifact" ? "Filter artifacts…" : "Filter files…",
-          purpose === "artifact" ? "过滤产物…" : "过滤文件…",
-        )}
-        emptyTitle={app.t(
-          purpose === "artifact" ? "No artifacts yet." : "No input files yet.",
-          purpose === "artifact" ? "还没有产物。" : "还没有输入文件。",
-        )}
-        emptyHint={app.t(
-          purpose === "artifact"
-            ? "Files written by Agents under their output mount appear here."
-            : "Upload a file, then bind it to an Agent under Memory & resources.",
-          purpose === "artifact"
-            ? "Agent 写入输出挂载目录的文件会显示在这里。"
-            : "上传文件后，可在 Agent 的 Memory 与资源中绑定。",
-        )}
+        searchPlaceholder={(purpose === "artifact" ? uiText("Filter artifacts…") : uiText("Filter files…"))}
+        emptyTitle={(purpose === "artifact" ? uiText("No artifacts yet.") : uiText("No input files yet."))}
+        emptyHint={(purpose === "artifact" ? uiText("Files written by Agents under their output mount appear here.") : uiText("Upload a file, then bind it to an Agent under Memory & resources."))}
+        emptyAction={<PageNextStep />}
       /> : <div className="ui-card responsive-table-card" style={{ padding: 0, overflow: "hidden" }}>
-        <div className="mut" style={{ padding: "10px 14px", borderBottom: "1px solid var(--line)" }}>{app.t("Names containing / are grouped into folders for easier browsing. Moving between folder and list views does not change the files.", "名称中的 / 会显示为目录，便于浏览。切换目录或列表视图不会修改文件。")}</div>
-        <table className="ui-data-grid__table"><thead><tr><th>{app.t("Folder / file", "目录 / 文件")}</th><th>{app.t("Type", "类型")}</th><th>{app.t("Size", "大小")}</th>{purpose === "artifact" && <th />}</tr></thead><tbody>
-          {tree.map((row) => row.directory ? <tr key={row.key}><td colSpan={purpose === "artifact" ? 4 : 3} className="mono mut" style={{ paddingLeft: 14 + row.depth * 18 }}><ChevronDown /> {row.path.split("/").at(-1)}/</td></tr> : row.file && <tr key={row.key}><td data-label={app.t("Folder / file", "目录 / 文件")} style={{ paddingLeft: 14 + row.depth * 18 }}><strong>└ {row.path.split("/").at(-1)}</strong><TechnicalId value={row.file.id} /></td><td data-label={app.t("Type", "类型")} className="mut">{row.file.mime_type || "—"}</td><td data-label={app.t("Size", "大小")} className="mut">{bytesLabel(row.file.size_bytes)}</td>{purpose === "artifact" && <td className="responsive-table-actions" style={{ textAlign: "right" }}><Button variant="ghost" disabled={row.file.downloadable === false} onClick={() => void download(row.file!)}><ArrowDown /> {app.t("Download", "下载")}</Button></td>}</tr>)}
-          {!files.isLoading && tree.length === 0 && <tr><td colSpan={purpose === "artifact" ? 4 : 3}>
+        <div className="mut" style={{ padding: "10px 14px", borderBottom: "1px solid var(--line)" }}>{uiText("Names containing / are grouped into folders for easier browsing. Moving between folder and list views does not change the files.")}</div>
+        <table className="ui-data-grid__table"><thead><tr><th>{uiText("Folder / file")}</th>{purpose === "artifact" && <th>{uiText("Session")}</th>}<th>{uiText("Type")}</th><th>{uiText("Size")}</th>{purpose === "artifact" && <th />}</tr></thead><tbody>
+          {tree.map((row) => row.directory ? <tr key={row.key}><td colSpan={purpose === "artifact" ? 5 : 3} className="mono mut" style={{ paddingLeft: 14 + row.depth * 18 }}><ChevronDown /> {row.path.split("/").at(-1)}/</td></tr> : row.file && <tr key={row.key}><td data-label={uiText("Folder / file")} style={{ paddingLeft: 14 + row.depth * 18 }}><strong>└ {row.path.split("/").at(-1)}</strong><TechnicalId value={row.file.id} /></td>{purpose === "artifact" && <td data-label={uiText("Session")}><ArtifactSessionLink file={row.file} workspaceId={app.workspaceId} /></td>}<td data-label={uiText("Type")} className="mut">{row.file.mime_type || "—"}</td><td data-label={uiText("Size")} className="mut">{bytesLabel(row.file.size_bytes)}</td>{purpose === "artifact" && <td className="responsive-table-actions" style={{ textAlign: "right" }}><Button variant="ghost" disabled={row.file.downloadable === false} onClick={() => void download(row.file!)}><ArrowDown /> {uiText("Download")}</Button></td>}</tr>)}
+          {!files.isLoading && tree.length === 0 && <tr><td colSpan={purpose === "artifact" ? 5 : 3}>
             <div className="empty-inline">
-              <strong>{app.t(purpose === "artifact" ? "No artifacts yet." : "No input files yet.", purpose === "artifact" ? "还没有产物。" : "还没有输入文件。")}</strong>
-              <span className="mut">{app.t(
-                purpose === "artifact" ? "Run a published Agent that writes an output file." : "Upload a reusable input, then bind it under Agent → Build → Knowledge.",
-                purpose === "artifact" ? "运行一个会写出文件的已发布 Agent，产物会出现在这里。" : "上传可复用输入后，在“Agent → 构建 → 知识”中绑定。",
-              )}</span>
-              {purpose === "artifact" && <Link to={`/w/${app.workspaceId}/sessions`}>{app.t("Open Sessions", "前往会话")} <ArrowRight /></Link>}
-              {purpose === "input" && <Button variant="primary" onClick={() => picker.current?.click()}>{app.t("Upload first file", "上传第一个文件")}</Button>}
+              <strong>{(purpose === "artifact" ? uiText("No artifacts yet.") : uiText("No input files yet."))}</strong>
+              <span className="mut">{(purpose === "artifact" ? uiText("Run a published Agent that writes an output file.") : uiText("Upload a reusable input, then bind it under Agent → Build → Knowledge."))}</span>
+              {purpose === "artifact" && <Link to={`/w/${app.workspaceId}/sessions`}>{uiText("Open Sessions")} <ArrowRight /></Link>}
+              {purpose === "input" && <Button variant="primary" onClick={() => picker.current?.click()}>{uiText("Upload first file")}</Button>}
             </div>
           </td></tr>}
         </tbody></table>
-      </div>}
+      </div>)}
     </>
   );
 }

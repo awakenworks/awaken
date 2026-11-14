@@ -1,17 +1,18 @@
 // @formal surface requirement=product.admin_console.console_workflows
 // @formal reason: Toast state reports workflow effects and has no authority semantics.
+import { text as uiText, useTranslationUpdates } from "../../i18n";
 import {
   ToastProvider as SharedToastProvider,
   useToast as useSharedToast,
 } from "@awaken/ui";
-import { createContext, useContext, useMemo, type ReactNode } from "react";
-import { useApp } from "../../lib/app-state";
+import { createContext, useContext, useMemo, useRef, type ReactNode } from "react";
+import ApiProblemNotice from "../app/ApiProblemNotice";
 
 export type ToastTone = "ok" | "err" | "info";
 export type ToastApi = {
   readonly push: (tone: ToastTone, text: string) => void;
   readonly ok: (text: string) => void;
-  readonly err: (text: string) => void;
+  readonly err: (error: unknown) => void;
   readonly info: (text: string) => void;
 };
 
@@ -24,19 +25,32 @@ export function useToast(): ToastApi {
 }
 
 function Bridge({ children }: { readonly children: ReactNode }) {
+  useTranslationUpdates();
   const shared = useSharedToast();
+  // An opaque shared-Toast handle, not a parallel notification list/timer.
+  const latestError = useRef<number | undefined>(undefined);
   const api = useMemo<ToastApi>(() => {
-    const push = (tone: ToastTone, text: string) => {
-      shared.push({
-        message: text,
+    const push = (tone: ToastTone, value: string | Error) => {
+      if ((value instanceof Error || tone === "ok") && latestError.current !== undefined) {
+        shared.dismiss(latestError.current);
+        latestError.current = undefined;
+      }
+      const id = shared.push({
+        message: value instanceof Error
+          ? <ApiProblemNotice error={value} announce={false} style={{ border: 0, padding: 0, background: "transparent" }} />
+          : value,
         tone: tone === "ok" ? "success" : tone === "err" ? "error" : "info",
-        duration: tone === "err" ? 6_000 : 3_200,
+        // One latest protocol failure remains operable until dismissal or
+        // subsequent error/success feedback; retries cannot pile up overlays.
+        // Authored string notifications keep their existing finite lifetime.
+        duration: value instanceof Error ? 0 : tone === "err" ? 6_000 : 3_200,
       });
+      if (value instanceof Error) latestError.current = id;
     };
     return {
       push,
       ok: (text) => push("ok", text),
-      err: (text) => push("err", text),
+      err: (error) => push("err", error instanceof Error ? error : String(error)),
       info: (text) => push("info", text),
     };
   }, [shared]);
@@ -44,11 +58,11 @@ function Bridge({ children }: { readonly children: ReactNode }) {
 }
 
 export function ToastProvider({ children }: { readonly children: ReactNode }) {
-  const app = useApp();
+  useTranslationUpdates();
   return (
     <SharedToastProvider
-      dismissLabel={app.t("Dismiss notification", "关闭通知")}
-      regionLabel={app.t("Notifications", "通知")}
+      dismissLabel={uiText("Dismiss notification")}
+      regionLabel={uiText("Notifications")}
     >
       <Bridge>{children}</Bridge>
     </SharedToastProvider>

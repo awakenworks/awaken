@@ -4,7 +4,6 @@
 // Product adapters for copy, domain projections, and page composition.
 // Product-neutral primitives are imported directly from @awaken/ui.
 export { cx, type Tone, type ClassValue } from "./cx";
-export { CopyButton, type CopyButtonProps } from "./CopyButton";
 export { CardHeader } from "./Card";
 export { Pill, Badge } from "./Pill";
 export { TextField, TextAreaField, SelectField } from "./Field";

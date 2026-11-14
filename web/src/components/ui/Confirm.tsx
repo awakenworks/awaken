@@ -1,3 +1,4 @@
+import { text as uiText } from "../../i18n";
 import {
   useConfirm as useSharedConfirm,
 } from "@awaken/ui";
@@ -21,8 +22,8 @@ export function useConfirm(): ConfirmFn {
   return useCallback((options: ConfirmOpts) => confirm({
     title: options.title,
     description: options.body,
-    confirmLabel: options.confirmLabel ?? app.t("Confirm", "确认"),
-    cancelLabel: options.cancelLabel ?? app.t("Cancel", "取消"),
+    confirmLabel: options.confirmLabel ?? uiText("Confirm"),
+    cancelLabel: options.cancelLabel ?? uiText("Cancel"),
     danger: options.danger,
   }), [app, confirm]);
 }

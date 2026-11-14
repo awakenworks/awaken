@@ -1,13 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { UIMessage } from "ai";
 import {
-  draftPreviewAccessRequest,
   draftPreviewRequest,
   draftPreviewSignature,
-  previewToolView,
   selectDraftPreviewAttempt,
-  uiMessageText,
-} from "./SandboxPane";
+} from "../../lib/draft-preview";
+import { applicationProtocolAccessRequest } from "../../lib/api/application-protocol";
+import { PREVIEW_RECONNECT_LIMIT, previewReconnectPath, previewRequestLabel, previewToolView, uiMessageText, previewMessageSections } from "./AgentTestConversation";
 import {
   agUiMessageText,
   inspectProtocolSse,
@@ -17,6 +16,27 @@ import {
 } from "./ProtocolDebugger";
 
 describe("AI SDK Live Preview helpers", () => {
+  it("reconnects to the Thread's stream route after the last committed message", () => {
+    // C1 exact Thread identity, C2 optional committed cursor. C1+C2 adds the
+    // encoded cursor to the observation route. C1+!C2 keeps the bare route.
+    expect(previewReconnectPath("sesn 1")).toBe("/v1/ai-sdk/threads/sesn%201/stream");
+    expect(previewReconnectPath("t1", "msg/7")).toBe("/v1/ai-sdk/threads/t1/stream?after=msg%2F7");
+    expect(previewReconnectPath("t1", "")).toBe("/v1/ai-sdk/threads/t1/stream");
+  });
+
+  it("labels reconnects separately from submissions in the protocol inspector", () => {
+    // A GET observes the exact existing Run. POST/default belongs to Run submission.
+    expect(previewRequestLabel({ method: "GET" })).toBe("GET_STREAM");
+    expect(previewRequestLabel({ method: "post" })).toBe("POST_RUN");
+    expect(previewRequestLabel()).toBe("POST_RUN");
+  });
+
+  it("bounds consecutive automatic reconnects", () => {
+    // Consecutive errors consume a finite retry allowance before explicit recovery.
+    expect(PREVIEW_RECONNECT_LIMIT).toBeGreaterThan(0);
+    expect(PREVIEW_RECONNECT_LIMIT).toBeLessThanOrEqual(5);
+  });
+
   it("projects only AI SDK text parts into transcript text", () => {
     const message = {
       id: "m1",
@@ -30,9 +50,34 @@ describe("AI SDK Live Preview helpers", () => {
     expect(uiMessageText(message)).toBe("hello world");
   });
 
+  it("keeps tool-separated prose readable without joining independent sentences", () => {
+    // DT-TEXT: adjacent chunks -> exact concatenation; tool/step boundary
+    // without whitespace -> paragraph separator; existing whitespace -> keep
+    // it; empty text -> retain the pending boundary. No model words are edited.
+    const parts = [{ type: "text", text: "I read the policy." }, { type: "step-start" },
+      { type: "text", text: "" }, { type: "text", text: "The claim exceeds its cap." }];
+    expect(uiMessageText({ id: "m", role: "assistant", parts } as UIMessage))
+      .toBe("I read the policy.\n\nThe claim exceeds its cap.");
+    expect(uiMessageText({ id: "m", role: "assistant", parts: [{ type: "text", text: "hel" }, { type: "text", text: "lo" }] } as UIMessage)).toBe("hello");
+  });
+
+  it("separates the actual answer from retained tool narration and preserves pending activity", () => {
+    // DT-SECTIONS: no tools -> normal text; pending tool/no tail -> retain
+    // current progress; completed tool+tail -> answer primary and original
+    // narration as visible activity. Logical text identity changes, so a
+    // completed answer replacing progress cannot masquerade as a live stream.
+    const prefix = { type: "text", text: "I read the policy." };
+    const tool = { type: "dynamic-tool", toolName: "read", toolCallId: "call", state: "output-available", input: {}, output: "policy" };
+    const pending = { id: "m", role: "assistant", parts: [prefix, tool] } as UIMessage;
+    expect(previewMessageSections(pending).text).toBe("I read the policy.");
+    const complete = { ...pending, parts: [...pending.parts, { type: "text", text: "The claim exceeds its cap." }] } as UIMessage;
+    expect(previewMessageSections(complete)).toMatchObject({ text: "The claim exceeds its cap.", activity: "I read the policy." });
+    expect(previewMessageSections(complete).textPartKey).not.toBe(previewMessageSections(pending).textPartKey);
+  });
+
   it("gives preview tool disclosures an explicit localized accessible name", () => {
-    expect(previewToolLabel("write", false)).toBe("Tool write");
-    expect(previewToolLabel("write", true)).toBe("工具 write");
+    expect(previewToolLabel("write", "en")).toBe("Tool write");
+    expect(previewToolLabel("write", "zh")).toBe("工具 write");
   });
 
   it("projects AI SDK tool states into the shared conversation language", () => {
@@ -42,7 +87,7 @@ describe("AI SDK Live Preview helpers", () => {
       state: "output-available",
       input: { file_path: "report.md" },
       output: { ok: true },
-    } as never, false)).toEqual({
+    } as never, "en")).toEqual({
       name: "write",
       tone: "done",
       statusLabel: "done",
@@ -55,7 +100,7 @@ describe("AI SDK Live Preview helpers", () => {
       state: "output-error",
       input: { file_path: "report.md" },
       errorText: "permission denied",
-    } as never, true)).toMatchObject({
+    } as never, "zh")).toMatchObject({
       name: "write",
       tone: "error",
       statusLabel: "失败",
@@ -66,7 +111,7 @@ describe("AI SDK Live Preview helpers", () => {
 
 describe("cross-protocol Live Preview", () => {
   it("binds both frontend protocols to one short-lived Session token", () => {
-    expect(draftPreviewAccessRequest("thread-1", "session-1")).toEqual({
+    expect(applicationProtocolAccessRequest("thread-1", "session-1")).toEqual({
       protocols: ["ai-sdk", "ag-ui"],
       operations: ["thread.run", "thread.messages.read"],
       thread_bindings: [{ external_thread_id: "thread-1", managed_session_id: "session-1" }],

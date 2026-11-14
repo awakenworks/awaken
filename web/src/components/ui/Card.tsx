@@ -13,7 +13,7 @@ export function CardHeader({
       {...props}
       className={cx("row", className)}
     >
-      {typeof title === "string" ? <h2>{title}</h2> : title}
+      {(typeof title === "string" ? <h2>{title}</h2> : title)}
       {actions}
     </SharedCardHeader>
   );

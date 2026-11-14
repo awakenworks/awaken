@@ -1,6 +1,6 @@
+import { text as uiText, useTranslationUpdates } from "../../i18n";
 import { Drawer as SharedDrawer } from "@awaken/ui";
 import type { ReactNode } from "react";
-import { useApp } from "../../lib/app-state";
 
 /** Awaken always-open API adapter over the shared focus-managed drawer. */
 export default function Drawer({
@@ -9,18 +9,18 @@ export default function Drawer({
   children,
 }: {
   readonly title: string;
-  readonly onClose: () => void;
+  readonly onClose: () => void | false;
   readonly children: ReactNode;
 }) {
-  const app = useApp();
+  useTranslationUpdates();
   return (
     <SharedDrawer
       open
       onOpenChange={(open) => {
-        if (!open) onClose();
+        if (!open) return onClose();
       }}
       title={title}
-      closeLabel={app.t("Close", "关闭")}
+      closeLabel={uiText("Close")}
     >
       {children}
     </SharedDrawer>

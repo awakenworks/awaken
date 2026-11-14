@@ -1,12 +1,11 @@
 // @formal surface requirement=product.admin_console.console_workflows
 // @formal reason: Shared UI primitives carry action and permission presentation props but do not enforce
 // @formal reason: policy.
-import { Skeleton, EmptyState as SharedEmptyState, JsonInspector as SharedJsonInspector } from "@awaken/ui";
+import { text as uiText, useTranslationUpdates, RichText as UiText } from "../../i18n";
+import { CopyButton, Skeleton, EmptyState as SharedEmptyState, JsonInspector as SharedJsonInspector } from "@awaken/ui";
 // Small stateless display primitives used across Awaken surfaces.
 
 import { type ReactNode } from "react";
-
-import { useApp } from "../../lib/app-state";
 import type { SessionUsage } from "../../lib/api/types";
 
 // ---- usage badges (tokens / cache / client-measured latency) ----
@@ -33,24 +32,23 @@ export function UsageBadges({
   usage?: SessionUsage;
   latencyMs?: number;
 }) {
+  useTranslationUpdates();
   const hasTokens = usageTotal(usage) > 0;
   const cache = (usage?.cache_read_input_tokens ?? 0) + cacheCreationTotal(usage);
   if (!hasTokens && latencyMs == null) return null;
   return (
     <span className="row" style={{ gap: 6, flexWrap: "wrap" }}>
       {hasTokens && (
-        <span className="ui-status-pill ui-status-pill--neutral" title="input → output tokens">
-          {usage!.input_tokens}↑ {usage!.output_tokens}↓
+        <span className="ui-status-pill ui-status-pill--neutral" title={uiText("input → output tokens")}>
+          {usage!.input_tokens ?? "—"}↑ {usage!.output_tokens ?? "—"}↓
         </span>
       )}
       {cache > 0 && (
-        <span className="ui-status-pill ui-status-pill--neutral" title="cache read + creation tokens">
-          ⚡ {cache} cache
-        </span>
+        <span className="ui-status-pill ui-status-pill--neutral" title={uiText("cache read + creation tokens")}><UiText message="⚡ {value0} cache" values={{ value0: cache }} /></span>
       )}
       {latencyMs != null && (
-        <span className="ui-status-pill ui-status-pill--neutral" title="round-trip latency">
-          {latencyMs < 1000 ? `${latencyMs}ms` : `${(latencyMs / 1000).toFixed(1)}s`}
+        <span className="ui-status-pill ui-status-pill--neutral" title={uiText("round-trip latency")}>
+          {(latencyMs < 1000 ? uiText("{value0}ms", { values: { value0: latencyMs } }) : uiText("{value0}s", { values: { value0: (latencyMs / 1000).toFixed(1) } }))}
         </span>
       )}
     </span>
@@ -59,13 +57,13 @@ export function UsageBadges({
 
 // ---- JSON inspector (pretty, collapsible, copyable) ----
 export function JsonInspector({ value, collapsed = false }: { value: unknown; collapsed?: boolean }) {
-  const app = useApp();
+  useTranslationUpdates();
   return (
     <SharedJsonInspector
       collapsed={collapsed}
       labels={{
-        copy: app.t("Copy", "复制"),
-        copied: app.t("Copied", "已复制"),
+        copy: uiText("Copy"),
+        copied: uiText("Copied"),
       }}
       value={value}
     />
@@ -74,6 +72,7 @@ export function JsonInspector({ value, collapsed = false }: { value: unknown; co
 
 // ---- empty state ----
 export function EmptyState({ title, hint, action }: { title: string; hint?: string; action?: ReactNode }) {
+  useTranslationUpdates();
   return (
     <SharedEmptyState
       title={title}
@@ -84,17 +83,18 @@ export function EmptyState({ title, hint, action }: { title: string; hint?: stri
 }
 
 export function TechnicalId({ value }: { value: string }) {
-  const app = useApp();
+  useTranslationUpdates();
   return (
-    <details className="technical-id" onClick={(event) => event.stopPropagation()}>
-      <summary>{app.t("Technical ID", "技术 ID")}</summary>
+    <span className="technical-id" onClick={(event) => event.stopPropagation()}>
       <code>{value}</code>
-    </details>
+      <CopyButton value={value} label={uiText("Copy ID")} copiedLabel={uiText("Copied")} />
+    </span>
   );
 }
 
 // ---- skeletons ----
 export function SkeletonRows({ rows = 4, cols = 4 }: { rows?: number; cols?: number }) {
+  useTranslationUpdates();
   return (
     <tbody>
       {Array.from({ length: rows }).map((_, r) => (

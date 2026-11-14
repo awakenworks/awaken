@@ -1,6 +1,7 @@
 // @formal surface requirement=product.admin_console.console_workflows
 // @formal reason: Surface routing selects the visible workspace page; React routing remains outside Rust
 // @formal reason: proofs.
+import { text as uiText, useTranslationUpdates } from "../../i18n";
 import { Skeleton, Button, Card } from "@awaken/ui";
 
 import type { ReactNode } from "react";
@@ -8,7 +9,7 @@ import { useNavigate, useParams } from "react-router";
 import type { ConfigCapabilitiesView } from "../../lib/api/types";
 import { hasSurface } from "../../lib/navigation/paths";
 import { useConfigCapabilities } from "../../lib/useConfigCapabilities";
-import { useApp } from "../../lib/app-state";
+import ApiProblemNotice from "./ApiProblemNotice";
 
 export default function SurfaceRoute({
   surface,
@@ -17,8 +18,8 @@ export default function SurfaceRoute({
   surface: keyof ConfigCapabilitiesView["surfaces"];
   children: ReactNode;
 }) {
+  useTranslationUpdates();
   const capabilities = useConfigCapabilities();
-  const app = useApp();
   const navigate = useNavigate();
   const { ws = "default" } = useParams();
 
@@ -26,7 +27,7 @@ export default function SurfaceRoute({
   if (capabilities.isError) {
     return (
       <Card>
-        <div className="err">{capabilities.error.message}</div>
+        <ApiProblemNotice intent="read" error={capabilities.error} actions={<Button onClick={() => void capabilities.refetch()}>{uiText("Try again")}</Button>} />
       </Card>
     );
   }
@@ -35,14 +36,11 @@ export default function SurfaceRoute({
       <Card className="capability-unavailable">
         <span className="readiness-icon attention" aria-hidden="true">!</span>
         <div>
-          <h2>{app.t("Not available in this deployment", "当前部署未开放此能力")}</h2>
-          <p className="mut">{app.t(
-            "This URL is valid, but the running Awaken role does not expose this capability. No data was changed.",
-            "此页面地址有效，但当前 Awaken 运行角色没有开放该能力。本次访问未修改任何数据。",
-          )}</p>
+          <h2>{uiText("Not available in this deployment")}</h2>
+          <p className="mut">{uiText("This URL is valid, but the running Awaken role does not expose this capability. No data was changed.")}</p>
           <span className="row">
-            <Button variant="primary" onClick={() => navigate(`/w/${encodeURIComponent(ws)}/overview`)}>{app.t("Return to overview", "返回概览")}</Button>
-            <Button onClick={() => navigate(`/w/${encodeURIComponent(ws)}/settings`)}>{app.t("Review available configuration", "查看可用配置")}</Button>
+            <Button variant="primary" onClick={() => navigate(`/w/${encodeURIComponent(ws)}/overview`)}>{uiText("Return to overview")}</Button>
+            <Button onClick={() => navigate(`/w/${encodeURIComponent(ws)}/models`)}>{uiText("Review available configuration")}</Button>
           </span>
         </div>
       </Card>

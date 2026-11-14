@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { sessionResourceAccess } from "./SessionFiles";
+import { sessionResourceAccess } from "../../lib/session-resources";
 
 describe("Session input access presentation", () => {
   it("makes the protocol-defined read-only File boundary visible", () => {

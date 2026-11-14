@@ -1,45 +1,48 @@
 // @formal surface requirement=product.admin_console.console_workflows
 // @formal reason: The Quickstart integrate step's notice pointing at the SDK example; it renders guidance
 // @formal reason: and owns no configuration. Classification only, not formal evidence.
+import { text as uiText, useTranslationUpdates } from "../../i18n";
 // Step 4 of the Quickstart arc, rendered on the durable Session route. The
-// editor owns steps 1–3; this completes the rail where the work actually landed
-// and hands over the one integration the operator needs next. It is guidance
-// driven entirely by the presentational `from=quickstart` query, so dismissing
-// it changes nothing about the Session.
+// editor owns steps 1–3; this points from a server-read Session to integration.
+// The query is presentational, not proof that prior steps or the first task
+// finished. Dismissing the notice changes no Session fact.
 
-import { ArrowRight, Check, X } from "@awaken/ui/icons";
-import { InlineNotice, Button } from "@awaken/ui";
+import { ArrowRight, Info, X } from "@awaken/ui/icons";
+import { InlineNotice, Button, CopyButton } from "@awaken/ui";
 import { Link } from "react-router";
 import QuickstartProgress from "../agent/QuickstartProgress";
-import { CopyButton } from "../ui";
-import { useApp } from "../../lib/app-state";
 import { protocolHelpPath } from "../../lib/navigation/paths";
 import { managedSdkExample } from "../../lib/sdk-examples";
+import { useConfigCapabilities } from "../../lib/useConfigCapabilities";
 
 export default function QuickstartIntegrateNotice({
   workspaceId,
   agentId,
+  agentVersion,
   environmentId,
   onDismiss,
 }: {
   workspaceId: string;
   agentId?: string;
+  agentVersion?: number;
   environmentId?: string | null;
   onDismiss: () => void;
 }) {
-  const app = useApp();
+  useTranslationUpdates();
+  const capabilities = useConfigCapabilities();
   // The same template the protocol directory shows, with this Session's own
   // execution coordinates filled in. Copy-time convenience only: the snippet is
   // never configuration authority.
-  const snippet = managedSdkExample({ agentId, environmentId, workspaceId });
+  const snippet = managedSdkExample({ agentId, agentVersion, environmentId, workspaceId,
+    noLogin: capabilities.data?.identity.mode === "no-login" });
   return (
     <InlineNotice
       tone="info"
-      icon={<Check />}
+      icon={<Info />}
       actions={
         <Button
           variant="ghost"
-          aria-label={app.t("Dismiss Quickstart guidance", "关闭 Quickstart 引导")}
+          aria-label={uiText("Dismiss Quickstart guidance")}
           onClick={onDismiss}
         >
           <X />
@@ -48,25 +51,22 @@ export default function QuickstartIntegrateNotice({
     >
       <span style={{ flex: 1, minWidth: 0 }}>
         <QuickstartProgress current="integrate" />
-        {app.t(
-          "The Agent is published and its first task was submitted to this durable Session. Review the live result below, then connect the same Agent from your trusted backend with the Managed Agents SDK.",
-          "Agent 已发布，首次任务也已提交到这个持久 Session。先在下方检查实时结果，再通过可信后端使用 Managed Agents SDK 接入同一个 Agent。",
-        )}{" "}
+        {uiText("This Session uses the Agent revision shown below. Review its recorded events, then connect the same Agent from your trusted backend with the Managed Agents SDK.")}{" "}
         <Link
           className="protocol-help-link"
-          to={protocolHelpPath(workspaceId, "managed", { agentId, environmentId })}
+          to={protocolHelpPath(workspaceId, "managed", { agentId, agentVersion, environmentId })}
         >
-          {app.t("Open Managed Agents SDK setup", "打开 Managed Agents SDK 配置")} <ArrowRight />
+          {uiText("Open Managed Agents SDK setup")} <ArrowRight />
         </Link>
         <details>
           <summary style={{ cursor: "pointer", marginTop: 8 }}>
-            {app.t("Export as code", "导出为代码")}
+            {uiText("Export as code")}
           </summary>
           <div className="row" style={{ justifyContent: "flex-end", marginTop: 6 }}>
             <CopyButton
               value={snippet}
-              label={app.t("copy", "复制")}
-              copiedLabel={app.t("copied", "已复制")}
+              label={uiText("copy")}
+              copiedLabel={uiText("copied")}
             />
           </div>
           <pre className="quickstart-code">{snippet}</pre>

@@ -1,6 +1,7 @@
 // @formal surface requirement=product.admin_console.console_workflows
 // @formal reason: The application shell reconciles route Workspace and browser state; it is a central UI
 // @formal reason: boundary.
+import { text as uiText, textForLocale, useTranslationUpdates } from "../../i18n";
 import { Suspense, useEffect, useLayoutEffect, useState } from "react";
 import { Dialog, LoadingState, useCommandPalette, useCommandPaletteShortcut, ConfirmProvider } from "@awaken/ui";
 import { Outlet, useLocation, useNavigate } from "react-router";
@@ -23,11 +24,15 @@ export function navItemMatchesQuery(
   if (!needle) return true;
   return item.label.toLowerCase().includes(needle)
     || item.labelZh.toLowerCase().includes(needle)
-    || GROUP_CAPTIONS[item.group].some((caption) => caption.toLowerCase().includes(needle));
+    || textForLocale("en", item.labelKey).toLowerCase().includes(needle)
+    || item.searchTerms?.some(term => term.toLowerCase().includes(needle)) === true
+    || [uiText(GROUP_CAPTIONS[item.group]), textForLocale("en", GROUP_CAPTIONS[item.group]), textForLocale("zh", GROUP_CAPTIONS[item.group])]
+      .some((caption) => caption.toLowerCase().includes(needle));
 }
 
 /** ⌘K command palette. Opens on the shortcut or the topbar search box's event. */
 function CommandPalette() {
+  useTranslationUpdates();
   const app = useApp();
   const nav = useNavigate();
   const capabilities = useConfigCapabilities();
@@ -41,7 +46,7 @@ function CommandPalette() {
         .slice(0, 8),
     onOpenChange: setOpen,
     onSelect: (item) => {
-      nav(navPath(item, app.workspaceId));
+      nav(navPath(item, app.workspaceId, palette.query));
       setOpen(false);
     },
   });
@@ -53,15 +58,15 @@ function CommandPalette() {
   if (!open) return null;
   return (
     <Dialog
-      title={app.t("Command palette", "命令面板")}
-      closeLabel={app.t("Close", "关闭")}
+      title={uiText("Command palette")}
+      closeLabel={uiText("Close")}
       onOpenChange={setOpen}
       open={open}
     >
         <input
           ref={palette.inputRef}
           className="ui-input"
-          placeholder={app.t("Search pages and workflows…", "搜索页面与流程…")}
+          placeholder={uiText("Search pages and workflows…")}
           value={palette.query}
           onChange={(e) => palette.setQuery(e.target.value)}
           onKeyDown={palette.onInputKeyDown}
@@ -74,16 +79,16 @@ function CommandPalette() {
             onMouseEnter={() => palette.setSelectedIndex(index)}
             onClick={() => palette.activate(n)}
           >
-            {app.t(n.label, n.labelZh)}
+            {n.label}
             <span className="mut" style={{ marginLeft: "auto", fontSize: 11 }}>
-              {app.t(...GROUP_CAPTIONS[n.group])}
+              {uiText(GROUP_CAPTIONS[n.group])}
             </span>
           </button>
         ))}
         {palette.query && palette.filteredItems.length === 0 && (
           <div className="empty-inline" role="status">
-            <strong>{app.t("No matching page", "没有匹配的页面")}</strong>
-            <span className="mut">{app.t("Try a page name or workflow such as Build, Run, or Connect.", "可尝试页面名称，或“构建”“运行”“连接”等流程。")}</span>
+            <strong>{uiText("No matching page")}</strong>
+            <span className="mut">{uiText("Try a page name or group such as Resources or Integrations.")}</span>
           </div>
         )}
     </Dialog>
@@ -109,35 +114,37 @@ export function resetRouteScroll(container: { scrollTop: number } | null): void 
 /** The shell, not window, owns vertical scrolling. Every new page starts at its
  * intent header instead of inheriting the previous page's reading position. */
 function RouteScrollReset() {
-  const { pathname, search } = useLocation();
+  const { pathname } = useLocation();
   useLayoutEffect(() => {
     resetRouteScroll(document.querySelector<HTMLElement>(".content"));
-  }, [pathname, search]);
+  }, [pathname]);
   return null;
 }
 
 function RouteFallback() {
-  const app = useApp();
+  useTranslationUpdates();
   return (
-    <LoadingState label={app.t("Loading page…", "正在加载页面…")} />
+    <LoadingState label={uiText("Loading page…")} />
   );
 }
 
 export default function AppShell() {
+  useTranslationUpdates();
+  const location = useLocation();
+  const embedded = location.pathname.endsWith("/mcp") && new URLSearchParams(location.search).get("embed") === "object-authoring";
   return (
     <ToastProvider>
       <ConfirmProvider>
         <div className="shell">
           <RouteScope />
           <RouteScrollReset />
-          <div className="dawn" />
-          <TopChrome />
+          <TopChrome assistant={!embedded ? <AssistantFab /> : null} />
           <div className="shell-body">
-            <Sidebar />
+            {!embedded && <Sidebar />}
             <main className="main">
               <div className="content">
                 <div className="content-inner">
-                  <PageIntentHeader />
+                  {!embedded && <PageIntentHeader />}
                   <Suspense fallback={<RouteFallback />}>
                     <Outlet />
                   </Suspense>
@@ -145,8 +152,7 @@ export default function AppShell() {
               </div>
             </main>
           </div>
-          <CommandPalette />
-          <AssistantFab />
+          {!embedded && <CommandPalette />}
         </div>
       </ConfirmProvider>
     </ToastProvider>

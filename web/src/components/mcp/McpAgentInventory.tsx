@@ -2,6 +2,9 @@
 // @formal reason: Read-only inventory of which Agents bind a configured MCP server, projected from the
 // @formal reason: config plane; it selects nothing and stores no credential. Classification only, not
 // @formal reason: formal evidence.
+import { agentEditorPath } from "../../lib/navigation/paths";
+import { text as uiText, useTranslationUpdates } from "../../i18n";
+import ApiProblemNotice from "../app/ApiProblemNotice";
 import { ExternalLink, Info, Plus } from "@awaken/ui/icons";
 import { InlineNotice, Button } from "@awaken/ui";
 import { useQuery } from "@tanstack/react-query";
@@ -16,7 +19,7 @@ import {
 } from "../../lib/agent-toolsets";
 import { useApp } from "../../lib/app-state";
 import { useListState } from "../../lib/useListState";
-import { visibleAgents } from "../../lib/visible-agents";
+import { authoredAgents } from "../../lib/visible-agents";
 import {
   MCP_CAPABILITY_COVERAGE,
   type McpSupport,
@@ -59,7 +62,7 @@ function addDistinctPolicy(
 }
 
 function McpProtocolCoverage() {
-  const app = useApp();
+  useTranslationUpdates();
   const copy: Record<string, { label: [string, string]; detail: [string, string] }> = {
     tools: { label: ["Tools", "Tools"], detail: ["Discover and call namespaced tools.", "发现并调用带命名空间的工具。"] },
     transport: { label: ["Transport", "传输"], detail: ["Streamable HTTP in both directions; sandbox stdio for Agent integrations.", "双向支持 Streamable HTTP；Agent 集成支持 sandbox stdio。"] },
@@ -73,10 +76,10 @@ function McpProtocolCoverage() {
     tasks: { label: ["MCP Tasks extension", "MCP Tasks 扩展"], detail: ["Not advertised or implemented. Awaken Background execution is a separate Runtime capability.", "尚未声明或实现；Awaken 后台执行是独立的 Runtime 能力。"] },
   };
   const supportLabel = (support: McpSupport) => support === "supported"
-    ? app.t("Supported", "支持")
+    ? uiText("Supported")
     : support === "conditional"
-      ? app.t("Conditional", "有条件支持")
-      : app.t("Unavailable", "不可用");
+      ? uiText("Conditional")
+      : uiText("Unavailable");
   const supportTone = (support: McpSupport) => support === "supported"
     ? "ok" as const
     : support === "conditional"
@@ -85,34 +88,32 @@ function McpProtocolCoverage() {
   return (
     <details className="runtime-capability-summary" open>
       <summary>
-        <span><strong>{app.t("MCP support matrix", "MCP 支持矩阵")}</strong><span className="mut"> · 2025-11-25</span></span>
-        <span className="mut">{app.t("Product-level behavior", "产品级行为")}</span>
+        <span><strong>{uiText("MCP support matrix")}</strong><span className="mut"> · 2025-11-25</span></span>
+        <span className="mut">{uiText("Product-level behavior")}</span>
       </summary>
       <div className="runtime-capability-grid">
         {MCP_CAPABILITY_COVERAGE.map((row) => (
           <div className="runtime-capability-row" key={row.id}>
             <div>
-              <strong>{app.t(...copy[row.id].label)}</strong>
-              <p>{app.t(...copy[row.id].detail)}</p>
+              <strong>{uiText((copy[row.id].label)[0])}</strong>
+              <p>{uiText((copy[row.id].detail)[0])}</p>
             </div>
             <div className="mcp-capability-statuses">
-              <span><small>{app.t("Agent integration", "Agent 集成")}</small><Pill tone={supportTone(row.integration)}>{supportLabel(row.integration)}</Pill></span>
-              <span><small>{app.t("Exported server", "导出 Server")}</small><Pill tone={supportTone(row.exportedServer)}>{supportLabel(row.exportedServer)}</Pill></span>
+              <span><small>{uiText("Agent integration")}</small><Pill tone={supportTone(row.integration)}>{supportLabel(row.integration)}</Pill></span>
+              <span><small>{uiText("Exported server")}</small><Pill tone={supportTone(row.exportedServer)}>{supportLabel(row.exportedServer)}</Pill></span>
             </div>
           </div>
         ))}
       </div>
       <InlineNotice tone="info" icon={<Info />}>
-        <span>{app.t(
-          "This is Awaken's platform baseline, not a live claim about every configured server. Confirm negotiated capabilities and real behavior in a Session.",
-          "这是 Awaken 平台基线，并非对每个已配置 Server 的实时声明；请在 Session 中确认协商能力和真实行为。",
-        )}</span>
+        <span>{uiText("This is Awaken's platform baseline, not a live claim about every configured server. Confirm negotiated capabilities and real behavior in a Session.")}</span>
       </InlineNotice>
     </details>
   );
 }
 
 export default function McpAgentInventory() {
+  useTranslationUpdates();
   const app = useApp();
   const nav = useNavigate();
   const { ws: wsId = "default" } = useParams();
@@ -123,7 +124,7 @@ export default function McpAgentInventory() {
     refetchInterval: 30_000,
   });
   const inventory = new Map<string, McpInventoryRow>();
-  for (const agent of visibleAgents(agents.data?.data)) {
+  for (const agent of authoredAgents(agents.data?.data)) {
     const agentName = typeof agent.name === "string" && agent.name.trim()
       ? agent.name.trim()
       : undefined;
@@ -161,7 +162,7 @@ export default function McpAgentInventory() {
   const columns: Column<McpInventoryRow>[] = [
     {
       key: "name",
-      header: app.t("MCP server", "MCP 服务器"),
+      header: uiText("MCP server"),
       sortValue: (row) => row.name,
       cell: (row) => (
         <span style={{ display: "flex", flexDirection: "column", gap: 3 }}>
@@ -172,55 +173,45 @@ export default function McpAgentInventory() {
     },
     {
       key: "skills",
-      header: app.t("Prompts", "Prompts"),
+      header: uiText("Prompts"),
       sortValue: (row) => row.promptsAsSkills ? 1 : 0,
       cell: (row) => row.promptsAsSkills
-        ? <Pill tone="agent">{app.t("as remote Skills", "作为远程 Skills")}</Pill>
-        : <Pill tone="neutral">{app.t("ordinary prompts", "普通 Prompts")}</Pill>,
+        ? <Pill tone="agent">{uiText("as remote Skills")}</Pill>
+        : <Pill tone="neutral">{uiText("ordinary prompts")}</Pill>,
     },
     {
       key: "policy",
-      header: app.t("ToolSet policy", "ToolSet 策略"),
+      header: uiText("ToolSet policy"),
       sortValue: (row) => row.policies.length,
       cell: (row) => {
         const policy = row.policies[0];
         if (row.policies.length > 1) {
-          return <Pill tone="warn">{app.t(
-            `${row.policies.length} Agent policies`,
-            `${row.policies.length} 个 Agent 策略`,
-          )}</Pill>;
+          return <Pill tone="warn">{uiText("{value0} Agent policies", { values: { value0: row.policies.length } })}</Pill>;
         }
         return (
           <span style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "flex-start" }}>
             <Pill tone={!policy.enabled ? "neutral" : policy.permission === "always_allow" ? "ok" : "warn"}>
-              {!policy.enabled
-                ? app.t("Unavailable by default", "默认不可用")
-                : policy.permission === "always_allow"
-                  ? app.t("Allow without asking", "无需询问即可使用")
-                  : app.t("Ask before use", "使用前询问")}
+              {(!policy.enabled ? uiText("Unavailable by default") : (policy.permission === "always_allow" ? uiText("Allow without asking") : uiText("Ask before use")))}
             </Pill>
-            {policy.namedOverrides > 0 && <span className="mut">{app.t(
-              `${policy.namedOverrides} named override${policy.namedOverrides === 1 ? "" : "s"}`,
-              `${policy.namedOverrides} 个指定工具覆盖`,
-            )}</span>}
+            {policy.namedOverrides > 0 && <span className="mut">{uiText("Named overrides: {value0}", { values: { value0: policy.namedOverrides } })}</span>}
           </span>
         );
       },
     },
     {
       key: "credential",
-      header: app.t("Credential reference", "凭据引用"),
+      header: uiText("Credential reference"),
       sortValue: (row) => row.credential ?? "",
-      cell: (row) => <code className="mut">{row.credential ?? app.t("Session Vault selection", "由 Session Vault 选择")}</code>,
+      cell: (row) => <code className="mut">{row.credential ?? uiText("Session Vault selection")}</code>,
     },
     {
       key: "agents",
-      header: app.t("Used by Agents", "使用此连接的 Agents"),
+      header: uiText("Used by Agents"),
       sortValue: (row) => row.agents.length,
       cell: (row) => (
         <span className="row" style={{ flexWrap: "wrap" }}>
           {row.agents.map((agent) => (
-            <Link key={agent.id} to={`/w/${wsId}/agents/${agent.id}?stage=build&section=integrations`}>
+            <Link key={agent.id} to={agentEditorPath(wsId, agent.id, "integrations")}>
               <Pill tone="info">
                 <span style={{ display: "inline-flex", alignItems: "baseline", gap: 6 }}>
                   <span>{agent.name?.trim() || agent.id}</span>
@@ -234,8 +225,8 @@ export default function McpAgentInventory() {
     },
     {
       key: "status",
-      header: app.t("Status", "状态"),
-      cell: () => <Pill tone="neutral">{app.t("configured", "已配置")}</Pill>,
+      header: uiText("Status"),
+      cell: () => <Pill tone="neutral">{uiText("configured")}</Pill>,
     },
   ];
 
@@ -243,30 +234,24 @@ export default function McpAgentInventory() {
     <>
       <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-start" }}>
         <p className="mut" style={{ margin: 0, maxWidth: 780 }}>
-          {app.t(
-            "This list is built from Agent drafts. Open the owning Agent to change its connection, credential, ToolSet policy, or prompt exposure.",
-            "此清单来自 Agent 草稿。需要修改连接、凭证、ToolSet 策略或 Prompt 暴露方式时，请打开对应 Agent。",
-          )}{" "}
+          {uiText("This list is built from Agent drafts. Open the owning Agent to change its connection, credential, ToolSet policy, or prompt exposure.")}{" "}
           <a
             href={`https://awakenworks.com${app.locale === "zh" ? "/zh" : ""}/docs/agents/protocols/mcp/`}
             target="_blank"
             rel="noreferrer"
           >
-            {app.t("Review the MCP and ToolSet guide", "查看 MCP 与 ToolSet 指南")} <ExternalLink />
+            {uiText("Review the MCP and ToolSet guide")} <ExternalLink />
           </a>
         </p>
         <Button variant="primary" onClick={() => nav(`/w/${wsId}/agents/new`)}>
-          <Plus /> {app.t("Configure in an Agent", "在 Agent 中配置")}
+          <Plus /> {uiText("Configure in an Agent")}
         </Button>
       </div>
       <InlineNotice tone="info" icon={<Info />}>
-        <span>{app.t(
-          "Configured means the Agent draft references this server. Confirm the connection in a real Session before relying on its tools.",
-          "“已配置”表示 Agent 草稿已引用该服务器。请在真实会话中确认连接后，再依赖其中的工具。",
-        )}</span>
+        <span>{uiText("Configured means the Agent draft references this server. Confirm the connection in a real Session before relying on its tools.")}</span>
       </InlineNotice>
       <McpProtocolCoverage />
-      {agents.error instanceof Error && <div className="err">{agents.error.message}</div>}
+      {agents.error instanceof Error && <ApiProblemNotice error={agents.error} />}
       <DataGrid
         rows={rows}
         columns={columns}
@@ -280,12 +265,9 @@ export default function McpAgentInventory() {
           ...row.policies.map((policy) => `${policy.enabled} ${policy.permission} ${policy.namedOverrides}`),
           ...row.agents.flatMap((agent) => [agent.name, agent.id]),
         ].some((value) => value?.toLowerCase().includes(query.toLowerCase()))}
-        searchPlaceholder={app.t("Filter MCP servers…", "过滤 MCP 服务器…")}
-        emptyTitle={app.t("No MCP bindings yet.", "还没有 MCP 绑定。")}
-        emptyHint={app.t(
-          "Open an Agent, then add a direct server under Build → Skills & MCP.",
-          "打开一个 Agent，然后在“构建 → Skills 与 MCP”中添加直接服务器。",
-        )}
+        searchPlaceholder={uiText("Filter MCP servers…")}
+        emptyTitle={uiText("No MCP bindings yet.")}
+        emptyHint={uiText("Open an Agent, then add a direct server under Build → Skills & MCP.")}
       />
     </>
   );

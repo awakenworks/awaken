@@ -1,10 +1,12 @@
 // @formal surface requirement=product.dream.dream_job
 // @formal reason: Dream list routing and query state project the durable job API into the browser.
+import { text as uiText, useTranslationUpdates, RichText as UiText } from "../../i18n";
+import ApiProblemNotice from "../app/ApiProblemNotice";
 import { Plus } from "@awaken/ui/icons";
-import { Button, Card, SegmentedControl as Segmented } from "@awaken/ui";
+import { Button, Card, InlineNotice, SegmentedControl as Segmented } from "@awaken/ui";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { useState } from "react";
-import { useNavigate, useParams } from "react-router";
+import { Link, useParams, useSearchParams } from "react-router";
 import type { DreamPage, DreamStatus } from "../../lib/api/types";
 import { api, ws } from "../../lib/api/client";
 import { dreamMemoryStoreId, dreamSessionIds } from "../../lib/dreams";
@@ -12,21 +14,30 @@ import { useApp } from "../../lib/app-state";
 import { EmptyState, Pill, SkeletonRows, TechnicalId, TextField } from "../ui";
 import DreamCreateModal from "./DreamCreateModal";
 import { dateTimeLabel, identifierLabel, statusLabel } from "../../lib/presentation";
+import { dreamDetailPath } from "../../lib/navigation/paths";
 
 export function DreamStatusPill({ status }: { status: DreamStatus }) {
+  useTranslationUpdates();
   const app = useApp();
   const tone = status === "completed" ? "ok" : status === "failed" ? "danger" : status === "canceled" ? "neutral" : status === "running" ? "agent" : "info";
   return <Pill tone={tone} dot={status === "running"}>{statusLabel(status, app.locale)}</Pill>;
 }
 
 export default function DreamList({ storeId }: { storeId?: string }) {
+  useTranslationUpdates();
   const app = useApp();
-  const nav = useNavigate();
   const { ws: wsId = "default" } = useParams();
-  const [filter, setFilter] = useState<"all" | "active" | "failed">("all");
-  const [archived, setArchived] = useState(false);
-  const [createdAfter, setCreatedAfter] = useState("");
-  const [createdBefore, setCreatedBefore] = useState("");
+  const [search, setSearch] = useSearchParams();
+  const filter = search.get("dream_status") === "active" ? "active" : search.get("dream_status") === "failed" ? "failed" : "all";
+  const archived = search.get("dream_archived") === "1";
+  const createdAfter = search.get("dream_after") ?? "";
+  const createdBefore = search.get("dream_before") ?? "";
+  const invalidDates = [createdAfter, createdBefore].some(value => value && !Number.isFinite(new Date(value).valueOf()));
+  const update = (key: string, value: string) => setSearch(current => {
+    const next = new URLSearchParams(current);
+    if (value) next.set(key, value); else next.delete(key);
+    return next;
+  });
   const [creating, setCreating] = useState(false);
   const queryParams = (page: string | null) => {
     const params = new URLSearchParams({ limit: "25", include_archived: String(archived) });
@@ -38,8 +49,9 @@ export default function DreamList({ storeId }: { storeId?: string }) {
     return params;
   };
   const dreams = useInfiniteQuery({
-    queryKey: ["dreams", filter, archived, createdAfter, createdBefore],
+    queryKey: ["dreams", app.workspaceId, filter, archived, createdAfter, createdBefore],
     initialPageParam: null as string | null,
+    enabled: !invalidDates,
     queryFn: ({ pageParam }) => api.get<DreamPage>(ws(`/v1/dreams?${queryParams(pageParam)}`)),
     getNextPageParam: (lastPage) => lastPage.next_page ?? undefined,
     refetchInterval: (query) => query.state.data?.pages.some((page) => page.data.some((dream) => dream.status === "pending" || dream.status === "running")) ? 3_000 : 30_000,
@@ -50,43 +62,46 @@ export default function DreamList({ storeId }: { storeId?: string }) {
   return <div className="stack">
     <div className="row" style={{ justifyContent: "space-between" }}>
       <span className="row">
-        <Segmented value={filter} onChange={setFilter} options={[
-          { value: "all", label: app.t("All", "全部") },
-          { value: "active", label: app.t("Active", "运行中") },
-          { value: "failed", label: app.t("Failed", "失败") },
+        <Segmented value={filter} onChange={(value) => update("dream_status", value === "all" ? "" : value)} options={[
+          { value: "all", label: uiText("All") },
+          { value: "active", label: uiText("Active") },
+          { value: "failed", label: uiText("Failed") },
         ]} />
-        <label className="row mut"><input type="checkbox" checked={archived} onChange={(event) => setArchived(event.target.checked)} />{app.t("Archived", "已归档")}</label>
+        <label className="row mut"><input type="checkbox" checked={archived} onChange={(event) => update("dream_archived", event.target.checked ? "1" : "")} />{uiText("Archived")}</label>
       </span>
-      <Button variant="primary" onClick={() => setCreating(true)}><Plus /> {app.t("Start Dream", "启动 Dream")}</Button>
+      <Button variant="primary" onClick={() => setCreating(true)}><Plus /> {uiText("Start Dream")}</Button>
     </div>
     <div className="row dream-date-filters">
-      <TextField type="datetime-local" label={app.t("Created after", "创建晚于")} value={createdAfter} onChange={(event) => setCreatedAfter(event.target.value)} />
-      <TextField type="datetime-local" label={app.t("Created before", "创建早于")} value={createdBefore} onChange={(event) => setCreatedBefore(event.target.value)} />
-      {(createdAfter || createdBefore) && <Button onClick={() => { setCreatedAfter(""); setCreatedBefore(""); }}>{app.t("Clear dates", "清除时间")}</Button>}
+      <TextField type="datetime-local" label={uiText("Created after")} value={createdAfter} onChange={(event) => update("dream_after", event.target.value)} />
+      <TextField type="datetime-local" label={uiText("Created before")} value={createdBefore} onChange={(event) => update("dream_before", event.target.value)} />
+      {(createdAfter || createdBefore) && <Button onClick={() => setSearch(current => {
+        const next = new URLSearchParams(current); next.delete("dream_after"); next.delete("dream_before"); return next;
+      })}>{uiText("Clear dates")}</Button>}
     </div>
+    {invalidDates && <InlineNotice tone="warning">{uiText("Choose valid dates to filter Dreams.")}</InlineNotice>}
     <Card className="responsive-table-card" style={{ padding: 0, overflow: "hidden" }}>
       <div className="grid-scroll"><table className="ui-data-grid__table">
-        <thead><tr><th>Dream</th><th>{app.t("Status", "状态")}</th><th>{app.t("Source", "来源")}</th><th>{app.t("Sessions", "会话")}</th><th>{app.t("Model", "模型")}</th><th>{app.t("Created", "创建时间")}</th><th>{app.t("Output", "输出")}</th></tr></thead>
-        {dreams.isLoading ? <SkeletonRows rows={4} cols={7} /> : <tbody>
-          {rows.map((dream) => <tr key={dream.id} data-click="true" onClick={() => nav(`/w/${wsId}/memory/dreams/${dream.id}`)}>
-            <td data-label="Dream"><strong>{app.t("Dream run", "Dream 运行")}</strong><TechnicalId value={dream.id} /></td>
-            <td data-label={app.t("Status", "状态")}><DreamStatusPill status={dream.status} /></td>
-            <td data-label={app.t("Source", "来源")}>{dreamMemoryStoreId(dream) ? <>{app.t("Memory Store", "记忆库")}<TechnicalId value={dreamMemoryStoreId(dream)!} /></> : "—"}</td>
-            <td data-label={app.t("Sessions", "会话")}>{dreamSessionIds(dream).length}</td>
-            <td data-label={app.t("Model", "模型")}>{identifierLabel(dream.model.id)}</td>
-            <td data-label={app.t("Created", "创建时间")} className="mut">{dateTimeLabel(dream.created_at, app.locale)}</td>
-            <td data-label={app.t("Output", "输出")}>{dream.outputs[0]?.memory_store_id ? <>{app.t("Memory Store", "记忆库")}<TechnicalId value={dream.outputs[0].memory_store_id} /></> : "—"}</td>
+        <thead><tr><th><UiText message="Dream" /></th><th>{uiText("Status")}</th><th>{uiText("Source")}</th><th>{uiText("Sessions")}</th><th>{uiText("Model")}</th><th>{uiText("Created")}</th><th>{uiText("Output")}</th></tr></thead>
+        {(dreams.isLoading ? <SkeletonRows rows={4} cols={7} /> : <tbody>
+          {rows.map((dream) => <tr key={dream.id}>
+            <td data-label="Dream"><Link to={dreamDetailPath(wsId, dream.id, search)}><strong>{uiText("Dream run")}</strong></Link><TechnicalId value={dream.id} /></td>
+            <td data-label={uiText("Status")}><DreamStatusPill status={dream.status} /></td>
+            <td data-label={uiText("Source")}>{(dreamMemoryStoreId(dream) ? <>{uiText("Memory Store")}<TechnicalId value={dreamMemoryStoreId(dream)!} /></> : "—")}</td>
+            <td data-label={uiText("Sessions")}>{dreamSessionIds(dream).length}</td>
+            <td data-label={uiText("Model")}>{identifierLabel(dream.model.id)}</td>
+            <td data-label={uiText("Created")} className="mut">{dateTimeLabel(dream.created_at, app.locale)}</td>
+            <td data-label={uiText("Output")}>{(dream.outputs[0]?.memory_store_id ? <>{uiText("Memory Store")}<TechnicalId value={dream.outputs[0].memory_store_id} /></> : "—")}</td>
           </tr>)}
-          {rows.length === 0 && <tr><td colSpan={7}><EmptyState title={app.t("No Dreams yet", "还没有 Dream")} hint={app.t("Start one from reviewed Sessions and a source Memory Store.", "从已检查的会话和来源记忆库启动一次 Dream。")}/></td></tr>}
-        </tbody>}
+          {!invalidDates && !dreams.error && rows.length === 0 && <tr><td colSpan={7}><EmptyState title={uiText("No Dreams yet")} hint={uiText("Start one from reviewed Sessions and a source Memory Store.")}/></td></tr>}
+        </tbody>)}
       </table></div>
     </Card>
     {dreams.hasNextPage && <div className="row" style={{ justifyContent: "center" }}>
       <Button disabled={dreams.isFetchingNextPage} onClick={() => dreams.fetchNextPage()}>
-        {dreams.isFetchingNextPage ? app.t("Loading…", "加载中…") : app.t("Load more", "加载更多")}
+        {(dreams.isFetchingNextPage ? uiText("Loading…") : uiText("Load more"))}
       </Button>
     </div>}
-    {dreams.error instanceof Error && <div className="err">{dreams.error.message}</div>}
+    {dreams.error instanceof Error && <ApiProblemNotice intent="read" error={dreams.error} actions={<Button onClick={() => void dreams.refetch()}>{uiText("Try again")}</Button>} />}
     {creating && <DreamCreateModal initialStoreId={storeId} onClose={() => setCreating(false)} />}
   </div>;
 }

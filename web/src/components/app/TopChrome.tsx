@@ -1,35 +1,71 @@
 // @formal surface requirement=product.admin_console.console_workflows
 // @formal reason: Top chrome displays Workspace context but is not an authority source.
+import { text as uiText, useTranslationUpdates } from "../../i18n";
 import { ChevronDown, Search } from "@awaken/ui/icons";
 import { AppearanceSelect, BrandMark } from "@awaken/ui/brand/react";
-import { Button as SharedButton, MenuPopover, SuiteSwitcher } from "@awaken/ui";
+import { Button as SharedButton, Popover, SuiteSwitcher } from "@awaken/ui";
 
 import { useApp } from "../../lib/app-state";
-import { suiteCloudUrl, suiteHubUrl, suiteProductEntryUrl, useSuiteNavigation } from "../../lib/suite-navigation";
+import { hostedSessionEntry, suiteCloudUrl, suiteHubUrl, suiteObjectsWorkspaceChoiceUrl, suiteProductEntryUrl, useSuiteNavigation } from "../../lib/suite-navigation";
+import { LanguageSelect } from "../../i18n";
+import { type ReactNode, useRef, useState } from "react";
+import { api, AUTHENTICATION_REQUIRED_EVENT } from "../../lib/api/client";
+import { useConfigCapabilities } from "../../lib/useConfigCapabilities";
+import LocalBrowserHandoff from "./LocalBrowserHandoff";
 
 export function openPalette() {
   window.dispatchEvent(new CustomEvent("awaken:open-palette"));
 }
 
-export default function TopChrome() {
+export default function TopChrome({ assistant }: { assistant?: ReactNode } = {}) {
+  useTranslationUpdates();
   const app = useApp();
   const suiteNavigation = useSuiteNavigation();
+  const capabilities = useConfigCapabilities();
+  const signOutPending = useRef(false);
+  const [signingOut, setSigningOut] = useState(false);
+  const [signOutFailed, setSignOutFailed] = useState(false);
+  const [identityEpoch, setIdentityEpoch] = useState(0);
   const hubUrl = suiteHubUrl(suiteNavigation.data, suiteNavigation.isError);
+  // Reuse the existing untrusted-continuation encoder. Cloud must reauthorize
+  // this page on return; no product token or launch target is transported.
+  const currentPage = globalThis.location?.href;
+  const workContext = hostedSessionEntry({ hub_url: hubUrl && currentPage ? suiteCloudUrl(hubUrl, "/home") : null }, "", currentPage ?? "");
+  const cloudContext = workContext.kind === "redirect" ? new URL(workContext.url).search : "";
+  async function signOut() {
+    if (signOutPending.current) return;
+    signOutPending.current = true;
+    setSigningOut(true);
+    setSignOutFailed(false);
+    try {
+      await api.del("/v1/session", AbortSignal.timeout(15_000));
+      // The existing gate clears all scoped queries and re-observes IAM. The
+      // menu never owns a second authenticated-state flag or credential store.
+      window.dispatchEvent(new Event(AUTHENTICATION_REQUIRED_EVENT));
+    } catch {
+      setSignOutFailed(true);
+    } finally {
+      signOutPending.current = false;
+      setSigningOut(false);
+    }
+  }
   return (
     <header className="topbar">
-      {hubUrl ? (
+      {(hubUrl ? (
         <SuiteSwitcher
-          aria-label={app.t("Awaken products", "Awaken 产品")}
-          currentLabel={app.t("Current product and Workspace", "当前产品与工作区")}
+          aria-label={uiText("Awaken products")}
+          currentLabel={uiText("Current product and Workspace")}
           destinations={[
-            { id: "products", label: app.t("All products and Workspaces", "所有产品与工作区"), href: suiteCloudUrl(hubUrl, "/products") },
-            { id: "billing", label: app.t("Usage & Billing", "用量与账单"), href: suiteCloudUrl(hubUrl, "/usage-billing") },
-            { id: "settings", label: app.t("Cloud settings", "Cloud 设置"), href: suiteCloudUrl(hubUrl, "/settings") },
+            { id: "home", label: uiText("Cloud home"), href: suiteCloudUrl(hubUrl, "/home") + cloudContext },
+            { id: "products", label: uiText("All products and Workspaces"), href: suiteCloudUrl(hubUrl, "/products") },
+            { id: "business-data", label: uiText("Business Data & Actions"), description: uiText("Workforce module"), href: suiteObjectsWorkspaceChoiceUrl(hubUrl), icon: <BrandMark mark="objects" /> },
+            { id: "billing", label: uiText("Usage & Billing"), href: suiteCloudUrl(hubUrl, "/usage-billing") + cloudContext },
+            { id: "settings", label: uiText("Cloud settings"), href: suiteCloudUrl(hubUrl, "/settings") + cloudContext },
           ]}
           placement="bottom-start"
           products={[
             { id: "awaken", label: "Awaken Agents", description: app.workspaceName, icon: <BrandMark mark="agents" />, isCurrent: true },
-            { id: "flow", label: "Awaken Workforce", description: app.t("Plan work and coordinate outcomes", "规划工作并协同成果"), href: suiteProductEntryUrl(hubUrl, "flow"), icon: <BrandMark mark="workforce" /> },
+            { id: "flow", label: "Awaken Workforce", description: uiText("Plan work and coordinate outcomes"), href: suiteProductEntryUrl(hubUrl, "flow"), icon: <BrandMark mark="workforce" /> },
           ]}
           trigger={<button className="brand-anchor brand-anchor--switcher" type="button">
             <BrandMark mark="agents" />
@@ -48,44 +84,50 @@ export default function TopChrome() {
             <small>Agents</small>
           </span>
         </div>
-      )}
+      ))}
       <span className="crumb-sep" />
       <div className="workspace-context" title={app.workspaceId}>
-        <span className="mut">{app.t("Workspace", "工作区")}</span>
+        <span className="mut">{uiText("Workspace")}</span>
         <strong>{app.workspaceName}</strong>
       </div>
 
       <span style={{ flex: 1 }} />
       <div className="topbar-actions">
-        <button className="search-box" onClick={openPalette}>
+        <button className="search-box" onClick={openPalette} aria-label={uiText("Search…")}>
           <Search />
-          <span>{app.t("Search…", "搜索…")}</span>
+          <span>{uiText("Search…")}</span>
           <kbd>⌘K</kbd>
         </button>
-        <SharedButton className="chrome-btn" onClick={app.toggleLocale} title={app.t("Switch language", "切换语言")} aria-label={app.t("Switch language", "切换语言")}>
-          {app.locale === "en" ? "EN" : "中"}
-        </SharedButton>
-        <AppearanceSelect labels={{
-          label: app.t("Appearance", "外观"),
-          system: app.t("System", "跟随系统"),
-          light: app.t("Light", "浅色"),
-          dark: app.t("Dark", "深色"),
-        }} />
-        <MenuPopover
-          aria-label={app.t("Account and organization", "账号与组织")}
+        {assistant}
+        <Popover
+          onOpenChange={() => setIdentityEpoch(epoch => epoch + 1)}
+          aria-label={uiText("Account and organization")}
           content={<div className="identity-menu">
-            <small>{app.t("Signed in as", "当前用户")}</small>
+            <small>{uiText("Signed in as")}</small>
             <strong>{app.userName}</strong>
             <span>{app.organizationName}</span>
             <span className="mono mut" title={app.workspaceId}>{app.workspaceName}</span>
-            {hubUrl ? <a href={suiteCloudUrl(hubUrl, "/logout")} role="menuitem">{app.t("Sign out of Awaken Cloud", "退出 Awaken Cloud")}</a> : null}
+            <small>{uiText("Preferences")}</small>
+            <LanguageSelect />
+            <AppearanceSelect labels={{
+              label: uiText("Appearance"),
+              system: uiText("System"),
+              light: uiText("Light"),
+              dark: uiText("Dark"),
+            }} />
+            {(hubUrl ? <a href={suiteCloudUrl(hubUrl, "/logout")}>{uiText("Sign out of Awaken Cloud")}</a> : null)}
+            {capabilities.data?.identity.mode === "self-managed" && <>
+              <LocalBrowserHandoff key={identityEpoch} />
+              <SharedButton disabled={signingOut} onClick={() => void signOut()}>{uiText("Sign out of this browser")}</SharedButton>
+              {signOutFailed && <p role="alert">{uiText("Sign-out was not confirmed. Try again.")}</p>}
+            </>}
           </div>}
           placement="bottom-end"
         >
-          <SharedButton className="chrome-btn identity-trigger" type="button" title={app.userName} aria-label={app.t(`Account: ${app.userName}`, `账号：${app.userName}`)}>
+          <SharedButton className="chrome-btn identity-trigger" type="button" title={app.userName} aria-label={uiText("Account: {value0}", { values: { value0: app.userName } })}>
             {app.userName.trim().charAt(0).toUpperCase() || "U"}
           </SharedButton>
-        </MenuPopover>
+        </Popover>
       </div>
     </header>
   );
