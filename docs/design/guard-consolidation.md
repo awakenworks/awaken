@@ -68,3 +68,10 @@ Mechanical repairs may only lower or remove allowances; ambiguous or semantic
 changes require an explicit decision. Formal-surface diagnostics suggest nearby
 classifications without assigning one automatically. The Session acceptance
 checker owns binding identity and immutable evidence commitments.
+
+## Commit-time Rust linting
+
+Quick and push modes reuse the same workspace Clippy arguments when Rust inputs
+are affected. Distinct CLIPPY_ARGS sets use distinct Cargo target and build
+directories. Cargo owns graph resolution and freshness; cache layout must not
+weaken the authored lint set or substitute a package subset for the workspace.
