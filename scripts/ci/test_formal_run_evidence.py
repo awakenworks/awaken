@@ -20,32 +20,9 @@ import formal_budget
 import formal_plan
 import formal_sources
 from formal_sources import detached_git_environment
+from _shell_fixture import nested_shell_function, run_shell_fixture
 from formal_run_evidence import FULL_SELECTION, ROOT, begin_record, finish_record, validate_record, write_record, begin_artifacts, finish_artifacts, verify_artifacts, source_snapshot, digest_bytes, committed_file_digest, proof_toolchain
 
-
-
-def run_shell_fixture(arguments, **kwargs):
-    """Keep multiline shell payloads out of native Windows argv quoting.
-
-    The file contains the exact gate slice. A short source trampoline retains
-    its original $0 and positional arguments, so receipt/EXIT behavior remains
-    the behavior under test. The file stays outside the fixture's Git source.
-    """
-    if arguments[1:2] != ["-c"]:
-        return subprocess.run(arguments, **kwargs)
-    script, *positionals = arguments[2:]
-    argv0 = positionals[0] if positionals else arguments[0]
-    with tempfile.TemporaryDirectory(prefix="awaken-formal-shell-") as directory:
-        entry = Path(directory) / "gate-slice.sh"
-        entry.write_text(script, encoding="utf-8", newline="\n")
-        return subprocess.run([arguments[0], "-c", 'entry=$1; shift; source "$entry"',
-                               argv0, entry.as_posix(), *positionals[1:]], **kwargs)
-
-
-def nested_shell_function(source: str, name: str) -> str:
-    marker = f"  {name}() {{\n"
-    body = source.split(marker, 1)[1].split("\n  }", 1)[0]
-    return f"{name}() {{\n{body}\n}}"
 
 
 def formal_gate_initialization(root: Path, *, with_tlc_fixture: bool = True) -> str:
@@ -802,9 +779,9 @@ class EvidenceTests(unittest.TestCase):
         # E4 an inherited admission executes directly, without reacquiring it.
         # Rules: phase+0=>E1/E2; phase+75=>E1/E3; inherited+75=>E1/E4.
         # The Java body is an explicit recording port, not a model or proof.
-        # FullGateAdmissionTests owns the fake Cargo/admission protocol; execute
+        # _host_admission_fixture owns the fake Cargo/admission protocol; execute
         # the real gate prefix, original adapter bytes and shared deadline here.
-        from test_full_gate_admission import FullGateAdmissionTests
+        from _host_admission_fixture import host_admission_fixture
 
         source = (self.root / "scripts/ci/check_formal.sh").read_text()
         marker = 'if [ "${AWAKEN_ADMISSION_PHASE_MODE:-}" = 1 ]; then\n'
@@ -818,7 +795,7 @@ class EvidenceTests(unittest.TestCase):
         for inherited, status in ((False, 0), (False, 75), (True, 75)):
             with self.subTest(inherited=inherited, admission=status), tempfile.TemporaryDirectory() as tmp:
                 fixture = Path(tmp)
-                host, env = FullGateAdmissionTests().fixture(fixture)
+                host, env = host_admission_fixture(fixture)
                 bindir = fixture / "recording-java"
                 bindir.mkdir()
                 java = bindir / "java"
