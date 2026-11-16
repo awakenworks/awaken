@@ -10,6 +10,24 @@ if [ "$#" -ne 0 ]; then
   exit 2
 fi
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+(
+  release_evidence=$(mktemp -d)
+  trap 'rm -rf -- "$release_evidence"' EXIT
+  export ADR71_ROLLING_EVIDENCE_DIR="$release_evidence"
+  export ADR71_ROLLING_LEGACY_IMAGE=old ADR71_ROLLING_CANDIDATE_IMAGE=new
+  export ADR71_ROLLING_LEGACY_WORKER_IMAGE=old-worker ADR71_ROLLING_CANDIDATE_WORKER_IMAGE=new-worker
+  for registry in "" ghcr.io; do
+    status=0
+    ADR71_ROLLING_REGISTRY="$registry" bash "$REPO_ROOT/e2e/k3d/rolling_release_gate.sh" \
+      >/dev/null || status=$?
+    [[ "$status" = 2 ]]
+  done
+  results=("$release_evidence"/rolling-release-*/exit-code)
+  [[ "${#results[@]}" = 2 && "$(cat "${results[@]}")" = $'2\n2' ]]
+  grep -Fq 'Missing ADR71_ROLLING_REGISTRY' "$release_evidence"/rolling-release-*/run.log
+  grep -Fq 'Configure the internal image registry' "$release_evidence"/rolling-release-*/run.log
+)
+
 # Cluster selection cause/effect table: C1 absent/empty override => original
 # identity; C2 valid explicit identity => isolated cluster and forwarder log;
 # C3 malformed identity => exit 2 before any infrastructure or cleanup call.
@@ -45,7 +63,7 @@ grep -Fq 'CONTROL_BIN=$(resolve_cargo_executable awaken-control-process awaken-c
   "$REPO_ROOT/e2e/k3d/distributed_control_e2e.sh"
 grep -Fq 'COORDINATOR_BIN=$(resolve_cargo_executable awaken-coordinator-process awaken-coordinator --features container-k8s)' \
   "$REPO_ROOT/e2e/k3d/distributed_control_e2e.sh"
-grep -Fq 'if [[ -n "${ADR71_DISPATCH_WAKE_BENCHMARK:-}" && -n "${ADR71_CACHED_SANDBOX_IMAGE:-}" ]]; then' \
+grep -Fq 'if [[ -n "${ADR71_DISPATCH_WAKE_BENCHMARK:-}$ROLLING_LEGACY_IMAGE" && -n "${ADR71_CACHED_SANDBOX_IMAGE:-}" ]]; then' \
   "$REPO_ROOT/e2e/k3d/distributed_control_e2e.sh"
 grep -Fq 'SANDBOX_BUILD_IMAGE="${ADR71_SANDBOX_BUILD_IMAGE:-awaken-sandbox:local}"' \
   "$REPO_ROOT/e2e/k3d/distributed_control_e2e.sh"
