@@ -36,6 +36,9 @@ pub struct CredentialInferenceMaterializer {
     brokered:
         Option<Arc<dyn awaken_inference_endpoint::brokered_inference::BrokeredInferenceClient>>,
     brokered_mode_enabled: bool,
+    /// A registered Worker obtains every brokered grant under the attempt's
+    /// dispatch claim instead of from an in-process broker identity.
+    claim_brokered: bool,
 }
 
 impl CredentialInferenceMaterializer {
@@ -55,7 +58,16 @@ impl CredentialInferenceMaterializer {
             credentials,
             brokered: None,
             brokered_mode_enabled: false,
+            claim_brokered: false,
         }
+    }
+
+    /// Obtain brokered grants through the claim grant port the registered
+    /// Worker attaches to every attempt; the Coordinator decides each grant.
+    #[must_use]
+    pub fn with_claim_brokered_grants(mut self) -> Self {
+        self.claim_brokered = true;
+        self
     }
 
     #[must_use]
@@ -74,12 +86,47 @@ impl CredentialInferenceMaterializer {
         self
     }
 
+    /// The broker one brokered candidate uses: the attempt's claim grants on
+    /// a registered Worker, the in-process identity elsewhere.
+    fn brokered_client(
+        &self,
+        candidate: &ResolvedModelCandidate,
+        context: &RuntimeRunContext,
+    ) -> Result<
+        Arc<dyn awaken_inference_endpoint::brokered_inference::BrokeredInferenceClient>,
+        String,
+    > {
+        if self.claim_brokered {
+            let grants = AttemptCredentialRealization::from_context(context)
+                .and_then(AttemptCredentialRealization::claim_grants)
+                .cloned()
+                .ok_or_else(|| {
+                    "brokered model access requires the attempt's claim grant transport".to_string()
+                })?;
+            let fingerprint = awaken_credential_contract::candidate_fingerprint(candidate)
+                .map_err(|error| error.to_string())?;
+            return Ok(Arc::new(
+                awaken_inference_endpoint::brokered_inference::ClaimBrokeredInferenceClient::new(
+                    grants,
+                    fingerprint,
+                ),
+            ));
+        }
+        if !self.brokered_mode_enabled {
+            return Err("cloud_models_disabled: brokered model supply is disabled".into());
+        }
+        self.brokered.clone().ok_or_else(|| {
+            "cloud_sign_in_required: brokered inference needs an authenticated Awaken Cloud identity"
+                .to_string()
+        })
+    }
+
     async fn materialize_exact(
         &self,
         candidate: &ResolvedModelCandidate,
         context: &RuntimeRunContext,
         local_run_correlation: Option<String>,
-    ) -> Result<Option<Arc<dyn LlmExecutor>>, String> {
+    ) -> Result<Option<Arc<dyn LlmExecutor>>, LlmError> {
         let ModelProvisioning::Provider {
             provider_ref,
             access_kind,
@@ -100,13 +147,9 @@ impl CredentialInferenceMaterializer {
         };
 
         if *access_kind == ProviderAccessKind::Brokered {
-            if !self.brokered_mode_enabled {
-                return Err("cloud_models_disabled: brokered model supply is disabled".into());
-            }
-            let client = self.brokered.clone().ok_or_else(|| {
-                "cloud_sign_in_required: brokered inference needs an authenticated Awaken Cloud identity"
-                    .to_string()
-            })?;
+            let client = self
+                .brokered_client(candidate, context)
+                .map_err(LlmError::Binding)?;
             return awaken_inference_endpoint::brokered_inference::BrokeredCandidateExecutor::new(
                 client,
                 provider_ref,
@@ -116,17 +159,24 @@ impl CredentialInferenceMaterializer {
                 local_run_correlation,
                 context.ownership.clone(),
             )
-            .map(|executor| Some(shaped(Arc::new(executor))));
+            .map(|executor| Some(shaped(Arc::new(executor))))
+            .map_err(LlmError::Binding);
         }
 
         let secret = self
             .credentials
-            .materialize_claimed_provider(
+            .materialize_claimed_provider_material(
                 candidate,
                 context,
                 awaken_credential_contract::CredentialRealizationKind::WorkerProviderAdapter,
             )
-            .await?;
+            .await?
+            .map(|material| {
+                material
+                    .into_secret()
+                    .map_err(|error| LlmError::Binding(error.to_string()))
+            })
+            .transpose()?;
         if endpoint.upstream_model.is_empty() {
             return Ok(None);
         }
@@ -138,7 +188,7 @@ impl CredentialInferenceMaterializer {
             secret.as_ref(),
             *unspecified_reasoning,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| LlmError::Binding(error.to_string()))?;
         Ok(Some(shaped(Arc::new(PinnedModelExecutor {
             inner,
             upstream_model: endpoint.upstream_model.clone(),
@@ -254,8 +304,7 @@ impl PinnedCandidateExecutor {
                 },
                 self.local_run_correlation.clone(),
             )
-            .await
-            .map_err(LlmError::Binding)?
+            .await?
             .ok_or_else(|| {
                 LlmError::Binding(format!(
                     "publication-pinned model candidate is unavailable for {}",
@@ -329,10 +378,10 @@ impl LlmExecutor for PinnedCandidateExecutor {
 
 impl InferenceExecutorMaterializer for CredentialInferenceMaterializer {
     fn supported_access_schemes(&self) -> &'static [&'static str] {
-        if self.brokered.is_some() {
+        if self.brokered.is_some() || self.claim_brokered {
             return &[
                 awaken_worker_contract::PROVIDER_CREDENTIAL_SOURCE_CAPABILITY,
-                awaken_inference_endpoint::brokered_inference::BROKERED_INFERENCE_ACCESS_CAPABILITY,
+                awaken_worker_contract::BROKERED_MODEL_GRANT_CAPABILITY,
             ];
         }
         &[awaken_worker_contract::PROVIDER_CREDENTIAL_SOURCE_CAPABILITY]
@@ -667,7 +716,7 @@ mod tests {
             .await
             .err()
             .expect("N1 brokered access without an adapter must fail closed");
-        assert!(error.contains("cloud_models_disabled"), "N1/E1");
+        assert!(error.to_string().contains("cloud_models_disabled"), "N1/E1");
     }
 
     fn direct_candidate_with_brokered_looking_route(model: &str) -> ResolvedModelCandidate {
@@ -1009,6 +1058,7 @@ mod tests {
                 .await
                 .err()
                 .expect("anonymous direct route reaches direct materialization")
+                .to_string()
                 .contains("resolved inference carries no credential"),
             "B5/E5"
         );
@@ -1019,6 +1069,7 @@ mod tests {
                 .await
                 .err()
                 .expect("disabled brokered route must fail")
+                .to_string()
                 .contains("cloud_models_disabled"),
             "B1/E2"
         );
@@ -1030,14 +1081,17 @@ mod tests {
                 .await
                 .err()
                 .expect("enabled brokered route without a client must fail")
+                .to_string()
                 .contains("cloud_sign_in_required"),
             "B2/E3"
         );
 
         let materializer = materializer.with_brokered_client(Arc::new(NeverGrantClient));
-        assert!(materializer.supported_access_schemes().contains(
-            &awaken_inference_endpoint::brokered_inference::BROKERED_INFERENCE_ACCESS_CAPABILITY
-        ));
+        assert!(
+            materializer
+                .supported_access_schemes()
+                .contains(&awaken_worker_contract::BROKERED_MODEL_GRANT_CAPABILITY)
+        );
         let router = PinnedCandidateExecutor {
             materializer,
             candidates: vec![primary.clone(), fallback.clone()],
