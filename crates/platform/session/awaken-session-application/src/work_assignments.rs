@@ -83,7 +83,8 @@ impl SessionWorkAssignments {
 
     /// Project the still-current MCP demand after an accepted Session update.
     /// Replay may reconcile current desired truth, while a superseded observed
-    /// generation and a terminal root cannot wake another Work obligation.
+    /// generation, a terminal root and a root in a continuation step cannot
+    /// wake another Work obligation.
     pub(crate) async fn wake_for_mcp_update(
         &self,
         observed: &PersistedSession,
@@ -105,7 +106,13 @@ impl SessionWorkAssignments {
             .into_iter()
             .map(|attachment| &attachment.generation)
             .collect::<Vec<_>>();
+        // A Suspending, Restoring or Hibernated root's Work belongs to its
+        // continuation (`continuation_wakes_session_work`) and to the next
+        // admitted Run. The accepted desired MCP generation stays durable and
+        // the restore that re-realizes the Environment picks it up, so the
+        // update itself wakes nothing.
         if !current.is_run_free_preparation_candidate()
+            || !current.environment.admits_realization_effects()
             || current.revision < observed.revision
             || current.mcp.desired_fingerprint != observed.mcp.desired_fingerprint
             || current_generations != observed_generations
@@ -333,19 +340,39 @@ impl awaken_session_application_contract::SessionWorkerLeaseAuthority for Sessio
         worker_owner: &str,
         acquisition: SessionWorkAcquisition,
     ) -> Result<SessionWorkOwnership, RunError> {
-        let Some((environment_id, terminal)) =
-            self.self_hosted_work_environment(session_id).await?
-        else {
+        let session = match self.repository.get(session_id).await {
+            Ok(session) => session,
+            Err(SessionRepositoryError::NotFound) => {
+                return Ok(SessionWorkOwnership::NotRequired);
+            }
+            Err(error) => return Err(RunError::unavailable(error.to_string())),
+        };
+        let Some((environment_id, terminal)) = session_work_environment(&session) else {
             return Ok(SessionWorkOwnership::NotRequired);
         };
         if !acquisition.may_take_dispatched_work() {
-            return Ok(self
-                .leases
-                .renew_session(&environment_id, session_id, worker_owner)
-                .await?
-                .map(SessionWorkGrant::from_transfer)
-                .map(SessionWorkOwnership::Leased)
-                .unwrap_or(SessionWorkOwnership::Unowned));
+            return Ok(
+                match self
+                    .leases
+                    .renew_session(&environment_id, session_id, worker_owner)
+                    .await?
+                {
+                    Some(lease) => {
+                        SessionWorkOwnership::Leased(SessionWorkGrant::from_transfer(lease))
+                    }
+                    // The lease renewal alone is no Environment effect: an
+                    // idle source keeps its exact generation alive for its
+                    // own checkpoint while its stopped Work stays stopped.
+                    None if acquisition.renews_lease_only()
+                        && awaken_session_contract::idle_source_lease_outlives_session_work(
+                            &session,
+                        ) =>
+                    {
+                        SessionWorkOwnership::NotRequired
+                    }
+                    None => SessionWorkOwnership::Unowned,
+                },
+            );
         }
         let acquired = if acquisition == SessionWorkAcquisition::ClaimedPreparation {
             self.leases
