@@ -32,7 +32,7 @@ use std::time::Duration;
 use crate::McpTransportError;
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -209,6 +209,19 @@ impl JsonRpcPeer {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
+        Self::with_frame_limit(reader, writer, request_handler, crate::MAX_FRAME_BYTES)
+    }
+
+    fn with_frame_limit<R, W>(
+        reader: R,
+        writer: W,
+        request_handler: Option<Arc<dyn ServerRequestHandler>>,
+        max_frame_bytes: usize,
+    ) -> (Self, mpsc::Receiver<ServerNotification>)
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
         let (write_tx, mut write_rx) = mpsc::channel::<String>(256);
         let (notif_tx, notif_rx) = mpsc::channel::<ServerNotification>(256);
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
@@ -237,19 +250,30 @@ impl JsonRpcPeer {
         let closed_r = closed.clone();
         let write_tx_r = write_tx.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(reader).lines();
+            let mut reader = BufReader::new(reader);
+            let mut frame = Vec::new();
             loop {
+                frame.clear();
                 let next = tokio::select! {
                     biased;
                     _ = closed_r.cancelled() => break,
-                    next = lines.next_line() => next,
+                    next = read_frame(&mut reader, &mut frame, max_frame_bytes) => next,
                 };
                 match next {
-                    Ok(Some(line)) => {
-                        if line.trim().is_empty() {
-                            continue;
+                    Ok(true) => {
+                        if frame.len() > max_frame_bytes {
+                            for (_, sender) in pending_r.lock().await.drain() {
+                                let _ = sender.send(Err(McpTransportError::ProtocolError(
+                                    "stdio MCP frame exceeds the byte limit".into(),
+                                )));
+                            }
+                            break;
                         }
-                        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                        // Preserve the connection-close behavior of Lines on invalid UTF-8.
+                        let Ok(line) = std::str::from_utf8(&frame) else {
+                            break;
+                        };
+                        let Ok(value) = serde_json::from_str::<Value>(line) else {
                             continue;
                         };
                         tokio::select! {
@@ -258,12 +282,10 @@ impl JsonRpcPeer {
                             _ = dispatch(value, &pending_r, &notif_tx, &request_handler, &write_tx_r) => {},
                         }
                     }
-                    _ => {
-                        closed_r.cancel();
-                        break;
-                    }
+                    _ => break,
                 }
             }
+            closed_r.cancel();
             // On stream close, drop every pending sender so waiters unblock with
             // a connection-closed error rather than hanging until timeout.
             pending_r.lock().await.clear();
@@ -353,6 +375,30 @@ impl JsonRpcPeer {
     }
 }
 
+async fn read_frame(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    frame: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<bool> {
+    // Read at most one byte beyond the limit. At the boundary, only a CR
+    // might justify looking at one more byte to distinguish CRLF from overflow.
+    reader
+        .take((max + 1) as u64)
+        .read_until(b'\n', frame)
+        .await?;
+    if frame.len() == max + 1 && frame.last() == Some(&b'\r') {
+        reader.take(1).read_until(b'\n', frame).await?;
+    }
+    let present = !frame.is_empty();
+    if frame.last() == Some(&b'\n') {
+        frame.pop();
+        if frame.last() == Some(&b'\r') {
+            frame.pop();
+        }
+    }
+    Ok(present)
+}
+
 /// Classify one decoded message and route it.
 async fn dispatch(
     value: Value,
@@ -417,21 +463,28 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
 
-    /// Wire the peer to an in-memory "server" end. Returns the peer, its
-    /// notification receiver, and the server's read/write halves.
-    #[allow(clippy::type_complexity)]
-    fn wired(
-        handler: Option<Arc<dyn ServerRequestHandler>>,
-    ) -> (
+    type WiredPeer = (
         JsonRpcPeer,
         mpsc::Receiver<ServerNotification>,
         BufReader<ReadHalf<tokio::io::DuplexStream>>,
         WriteHalf<tokio::io::DuplexStream>,
-    ) {
+    );
+
+    /// Wire the peer to an in-memory "server" end. Returns the peer, its
+    /// notification receiver, and the server's read/write halves.
+    fn wired(handler: Option<Arc<dyn ServerRequestHandler>>) -> WiredPeer {
+        wired_with_frame_limit(handler, crate::MAX_FRAME_BYTES)
+    }
+
+    fn wired_with_frame_limit(
+        handler: Option<Arc<dyn ServerRequestHandler>>,
+        max_frame_bytes: usize,
+    ) -> WiredPeer {
         let (client_side, server_side) = tokio::io::duplex(8192);
         let (client_r, client_w) = tokio::io::split(client_side);
         let (server_r, server_w) = tokio::io::split(server_side);
-        let (peer, notif_rx) = JsonRpcPeer::new(client_r, client_w, handler);
+        let (peer, notif_rx) =
+            JsonRpcPeer::with_frame_limit(client_r, client_w, handler, max_frame_bytes);
         (peer, notif_rx, BufReader::new(server_r), server_w)
     }
 
@@ -439,6 +492,48 @@ mod tests {
         let mut line = String::new();
         server_r.read_line(&mut line).await.expect("read");
         serde_json::from_str(&line).expect("json")
+    }
+
+    #[tokio::test]
+    async fn stdio_bounds_raw_frames_before_decoding_and_without_eof() {
+        // Exercise the same boundary under Miri without scanning 8 MiB of JSON whitespace.
+        let limit = if cfg!(miri) {
+            64
+        } else {
+            crate::MAX_FRAME_BYTES
+        };
+        let (peer, _, mut server_r, mut server_w) = wired_with_frame_limit(None, limit);
+        let server = tokio::spawn(async move {
+            let request = read_line(&mut server_r).await;
+            let mut exact = serde_json::to_vec(
+                &json!({"jsonrpc":"2.0","id":request["id"],"result":{"ok":true}}),
+            )
+            .unwrap();
+            // JSON whitespace still counts toward the raw frame budget.
+            exact.resize(limit, b' ');
+            exact.extend_from_slice(b"\r\n");
+            server_w.write_all(&exact).await.unwrap();
+
+            let _ = read_line(&mut server_r).await;
+            server_w.write_all(&vec![b' '; limit + 1]).await.unwrap();
+            // Keep the pipe open until the transport itself rejects the frame.
+            let mut line = String::new();
+            assert_eq!(server_r.read_line(&mut line).await.unwrap(), 0);
+        });
+        let timeout = Duration::from_secs(10);
+        let exact = peer
+            .request("tools/list", json!({}), timeout)
+            .await
+            .unwrap();
+        assert_eq!(exact["ok"], true);
+        let error = peer
+            .request("tools/list", json!({}), timeout)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, McpTransportError::ProtocolError(message)
+            if message.contains("frame exceeds")));
+        peer.closed().await;
+        server.await.unwrap();
     }
 
     #[tokio::test]
