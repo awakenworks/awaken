@@ -307,6 +307,23 @@ pub trait SessionPreparationControl: Send + Sync {
     }
 }
 
+/// The Session Work side of a Run-free preparation's end. A preparation the
+/// root handed out takes the Session's Work when it is claimed; once the
+/// Worker reports it finished, the Work goes back when the current root admits
+/// no Run and still holds the preparation's grant, and only while
+/// `worker_owner` still holds that Work under the preparation's claim. The
+/// last condition is one compare-and-release in the Work store, so a Run that
+/// acquired the Work after the root was read keeps it. Returns whether Work
+/// was released.
+#[async_trait]
+pub trait SessionPreparationWorkRelease: Send + Sync {
+    async fn release_finished_preparation_work(
+        &self,
+        command: FinishSessionPreparation,
+        worker_owner: &str,
+    ) -> Result<bool, SessionRealizationControlFailure>;
+}
+
 /// The Runtime Host's canonical physical placement compiler, injected into
 /// the Session application so its root-CAS selector never reimplements
 /// Sandbox requirements. This pure read port has no effect or authority store.
