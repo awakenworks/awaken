@@ -49,6 +49,10 @@ pub async fn build_acp_control_router(
         scenario_deployment(),
         awaken_execution_composition::LaunchSource::Fixed(Box::new(launch)),
         None,
+        // Its live inbox never becomes active for a Session on a registered
+        // Worker (`acp_control_lifecycle_e2e.ts`, w5-slices.md §16), so these
+        // Sessions stay on this executor's claim pool.
+        crate::deployment::ExecutorPlacement::InProcess,
         trace_file_present,
         lifecycle.clone(),
     )
@@ -108,6 +112,9 @@ pub async fn build_acp_relaunch_failure_router(
         scenario_deployment(),
         awaken_execution_composition::LaunchSource::Projected(registry),
         None,
+        // Its failure is reached through the live inbox, which never becomes
+        // active for a Session on a registered Worker (w5-slices.md §16).
+        crate::deployment::ExecutorPlacement::InProcess,
         trace_file_present,
         lifecycle.clone(),
     )
@@ -209,6 +216,10 @@ pub async fn build_acp_jsonrpc_router_with_deployment(
         trace_file_present,
     )
     .await
+    .select_worker_backend({
+        let launch = launch.clone();
+        move |worker| worker.with_acp_launch(launch.clone(), None)
+    })
     .map_dependencies_async(|host| async move {
         awaken_execution_composition::with_acp_launch_source(
             host.with_agent_publications(host_publication),
@@ -252,6 +263,7 @@ pub async fn build_acp_permission_router_with_deployment(
         deployment,
         awaken_execution_composition::LaunchSource::FixedAcp(Box::new(launch)),
         None,
+        crate::deployment::ExecutorPlacement::Registered,
         trace_file_present,
         lifecycle.clone(),
     )
@@ -539,6 +551,9 @@ pub async fn build_acp_managed_mcp_service(
     let deployment = scenario_deployment();
     let store_dir = deployment.storage_dir.clone();
     let installed = deployment.clone();
+    // On a registered Worker its A4 row (a Session that names no MCP server)
+    // reaches the fake CLI with a `search` server (`acp_managed_mcp_e2e.mjs`,
+    // w5-slices.md §16), so it stays on this process's own claim pool.
     awaken_cli::build_all_in_one_service_with_host_customizer(
         Arc::new(McpToolModel),
         ModelBinding::new("scenario", "acp-managed-mcp", "acp:claude"),
@@ -579,15 +594,13 @@ pub async fn build_acp_real_mcp_service(
     trace_file_present: bool,
 ) -> (Router, awaken_service_lifecycle::ServiceLifecycle) {
     let deployment = scenario_deployment();
-    let store_dir = deployment.storage_dir.clone();
-    let installed = deployment.clone();
     let cli_id = std::env::var("AWAKEN_ACP_CLI")
         .ok()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "claude".to_string());
     let cli = *awaken_acp_catalog::acp_cli(&cli_id)
         .unwrap_or_else(|| panic!("{cli_id} is not an ACP catalog row"));
-    let wrapper_root = store_dir.clone().unwrap_or_else(|| {
+    let wrapper_root = deployment.storage_dir.clone().unwrap_or_else(|| {
         std::env::temp_dir().join(format!("awaken-acp-sbx-{}", std::process::id()))
     });
     let launch_argv = awaken_run_executor_acp::host::AcpWrapperInstaller::resolved_argv(
@@ -608,6 +621,10 @@ pub async fn build_acp_real_mcp_service(
         .unwrap_or_else(|error| {
             panic!("ANTHROPIC_MODEL `{model_ref}` / AWAKEN_ACP_CLI `{cli_id}`: {error}")
         });
+    let store_dir = deployment.storage_dir.clone();
+    let installed = deployment.clone();
+    // The live twin of `acp-managed-mcp`, kept on the same claim pool
+    // (w5-slices.md §16).
     awaken_cli::build_all_in_one_service_with_host_customizer(
         Arc::new(McpToolModel),
         binding,
@@ -701,6 +718,7 @@ pub async fn build_acp_gateway_router_with_deployment(
         deployment,
         awaken_execution_composition::LaunchSource::Projected(registry),
         broker,
+        crate::deployment::ExecutorPlacement::Registered,
         trace_file_present,
         lifecycle.clone(),
     )
@@ -738,6 +756,11 @@ pub async fn build_acp_sandboxed_router_with_deployment(
         deployment,
         awaken_execution_composition::LaunchSource::Fixed(Box::new(launch)),
         None,
+        // Its specs observe a Session created with an initial event as
+        // `running` at once: the status law of a Coordinator-realized Session.
+        // A Worker-placed Session reports `rescheduling` until a Worker
+        // realizes it (w5-slices.md §16), so these stay on the claim pool.
+        crate::deployment::ExecutorPlacement::InProcess,
         trace_file_present,
         lifecycle.clone(),
     )
@@ -753,6 +776,7 @@ async fn build_acp_session_environment_router(
     mut deployment: awaken_deployment_config::DeploymentConfig,
     source: awaken_execution_composition::LaunchSource,
     secret_broker: Option<Arc<dyn awaken_run_executor_acp::SecretBroker>>,
+    placement: crate::deployment::ExecutorPlacement,
     trace_file_present: bool,
 
     lifecycle: awaken_service_lifecycle::ServiceLifecycle,
@@ -773,11 +797,12 @@ async fn build_acp_session_environment_router(
         .sandbox_dir
         .get_or_insert_with(|| storage_dir.join("sandboxes"));
     let platform = bind_acp_session_environment(
-        resource_host_with_deployment(
+        crate::deployment::resource_host_with_placement(
             Arc::new(EchoModel),
             "awaken",
             deployment,
             trace_file_present,
+            placement,
         )
         .await,
         source,
@@ -820,7 +845,14 @@ pub(crate) async fn bind_acp_session_environment(
     secret_broker: Option<Arc<dyn awaken_run_executor_acp::SecretBroker>>,
 ) -> crate::deployment::ScenarioPlatform {
     let deployment = platform.deployment().clone();
+    let worker_source = source.clone();
+    let worker_broker = secret_broker.clone();
     platform
+        // The registered Worker that runs the Session serves the same launch
+        // and secret broker through its own builder.
+        .select_worker_backend(move |worker| {
+            worker.with_acp_launch(worker_source.clone(), worker_broker.clone())
+        })
         .map_dependencies_async(|host| async move {
             let host = awaken_execution_composition::with_acp_launch_source(
                 host,
@@ -977,6 +1009,10 @@ pub async fn build_acp_container_router(
     let platform =
         resource_host_with_deployment(model, "awaken", deployment.clone(), trace_file_present)
             .await
+            .select_worker_backend({
+                let launch = launch.clone();
+                move |worker| worker.with_acp_launch(launch.clone(), None)
+            })
             .map_dependencies_async(|host| async move {
                 awaken_execution_composition::with_acp_launch_source(
                     host.with_agent_publications(host_publication),
