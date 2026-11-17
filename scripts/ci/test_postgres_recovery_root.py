@@ -3,6 +3,7 @@
 
 import os
 import json
+import re
 from pathlib import Path
 import shutil
 import shlex
@@ -10,12 +11,25 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import _strict_unittest as strict_unittest
 from _native_shell import bash_executable
 
 
 DRILL = Path(__file__).resolve().with_name("postgres_recovery_drill.sh")
 DEADLINE = DRILL.with_name("deadline.py")
+# pg_tests.sh honours these caller overrides (`${NAME:-default}`). Each fixture
+# run judges pg_tests.sh's own defaults and the values the test sets, never the
+# caller's: a land run exporting AWAKEN_CI_OBJECT_IMAGE skipped the image build
+# the startup table asserts. Derived from the script, so a new override is
+# isolated the day it is added.
+CALLER_OVERRIDES = frozenset(re.findall(r"\$\{([A-Z_][A-Z0-9_]*):-",
+                                        DRILL.with_name("pg_tests.sh").read_text(encoding="utf-8")))
+
+
+def caller_environment():
+    """The caller's environment without any pg_tests.sh override."""
+    return {name: value for name, value in os.environ.items() if name not in CALLER_OVERRIDES}
 
 
 def directory_alias(alias, target):
@@ -131,8 +145,14 @@ if args[:2] == ["image", "inspect"]:
     # decisively: a probe that neither confirms nor denies the image is
     # undecidable, and an undecidable probe now refuses the gate outright --
     # correctly, but it would refuse before these startup phases could run.
+    # The object-image modes make the pinned object-store images absent.
+    if mode.startswith("object-image") and any(a.startswith("awaken-ci-") for a in args):
+        print("Error: No such image: " + args[-1], file=sys.stderr)
+        sys.exit(1)
     print("[]")
     sys.exit(0)
+if args[0] == "build":
+    sys.exit(0 if mode == "object-image-build" else 9)
 if args[0] == "run":
     name = args[args.index("--name") + 1]
     owner = next(arg.removeprefix("io.awaken.ci.postgres-run=")
@@ -144,7 +164,7 @@ if args[0] == "run":
         state["volumes"]["data-" + identifier] = {"container": identifier, "anonymous": True}
     state_path.write_text(json.dumps(state))
     if mount is None:
-        sys.exit(73 if mode == "object-create" else 0)
+        sys.exit(73 if mode in ("object-create", "object-image-build") else 0)
     base = Path(mount.removesuffix(":/recovery-base"))
     if report := os.environ.get("AWAKEN_TEST_ALLOCATION"):
         Path(report).write_text(json.dumps({
@@ -156,7 +176,7 @@ if args[0] == "port":
     print("invalid" if mode == "port" else "127.0.0.1:49152")
     sys.exit(0)
 if args[0] == "exec":
-    sys.exit(0 if mode == "object-create" else 1)
+    sys.exit(0 if mode == "object-create" or mode.startswith("object-image") else 1)
 if args[0] in ("inspect", "logs"):
     print("fixture " + args[0])
     sys.exit(79 if mode == "create" else 0)
@@ -180,7 +200,7 @@ class RecoveryRootTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="awaken-pg-python-argv-") as tmp:
             binary = Path(tmp).resolve()
             write_startup_docker(binary / "docker")
-            environment = dict(os.environ, **fixture_environment(binary),
+            environment = dict(caller_environment(), **fixture_environment(binary),
                                PATH=f"{binary}{os.pathsep}{os.environ['PATH']}")
             arguments = ["space value", 'embedded "quote"', "trailing\\"]
             result = invoke_fixture(
@@ -192,7 +212,7 @@ class RecoveryRootTests(unittest.TestCase):
             self.assertEqual(json.loads(result.stdout), arguments)
 
     def test_producer_allocates_and_cleans_only_its_own_directory(self):
-        # P1 absolute/trailing-slash/symlink TMPDIR x failed Docker startup:
+        # P1 absolute/trailing-slash/symlink TMPDIR x failed Docker startup (75):
         # the real pg_tests producer allocates base+wal under that physical
         # parent and removes only this new root. An inherited caller-owned
         # AWAKEN_RECOVERY_ROOT must remain byte-for-byte untouched (P2).
@@ -216,7 +236,7 @@ class RecoveryRootTests(unittest.TestCase):
                     report.unlink(missing_ok=True)
                     result = invoke_fixture(
                         [bash_executable(), str(DRILL.with_name("pg_tests.sh")), "--require-docker"],
-                        env=dict(os.environ, TMPDIR=str(selected),
+                        env=dict(caller_environment(), TMPDIR=str(selected),
                                  **fixture_values,
                                  PATH=f"{binary}{os.pathsep}{os.environ['PATH']}",
                                  CARGO_TARGET_DIR=str(fixture / "target"),
@@ -225,7 +245,7 @@ class RecoveryRootTests(unittest.TestCase):
                                  AWAKEN_TEST_ALLOCATION=str(report)),
                         text=True, capture_output=True,
                     )
-                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertEqual(result.returncode, 75, result.stderr)
                     self.assertIn("Docker could not create", result.stderr)
                     allocated = json.loads(report.read_text())
                     self.assertTrue(allocated["base"] and allocated["wal"])
@@ -239,7 +259,9 @@ class RecoveryRootTests(unittest.TestCase):
     def test_startup_failures_report_phases_and_diagnose_before_cleanup(self):
         # Cause/effect table: C1 create fails (possibly accepted remotely), C2
         # port response malformed, C3 final TCP readiness never arrives; C4
-        # diagnostics also fail. Effects: E1 retain original exit 1; E2 trace the
+        # diagnostics also fail. Effects: E1 exit 75 (substrate unavailable, so
+        # check-all and land.py rerun later and eject no lane; C4 never turns it
+        # into another status); E2 trace the
         # exact failed phase/status even when output was suppressed; E3 inspect
         # and logs precede cleanup, only for the attempted container; E4 C4 never
         # masks C1. P13=C1+C4, P14=C2, P15=C3 => E1-E3 (and E4 for P13).
@@ -268,13 +290,15 @@ class RecoveryRootTests(unittest.TestCase):
             for mode, phase, status in (("create", "postgres-create", 73),
                                         ("port", "postgres-port", 0),
                                         ("ready", "postgres-ready", 1),
-                                        ("object-create", "object-create", 73)):
+                                        ("object-create", "object-create", 73),
+                                        ("object-image-build", "object-create", 73),
+                                        ("object-image-fail", "object-image-build-minio", 9)):
                 with self.subTest(mode=mode):
                     calls.unlink(missing_ok=True)
                     state_path.write_text(json.dumps(foreign))
                     result = invoke_fixture(
                         [bash_executable(), str(DRILL.with_name("pg_tests.sh")), "--require-docker"],
-                        env=dict(os.environ, TMPDIR=str(fixture),
+                        env=dict(caller_environment(), TMPDIR=str(fixture),
                                  **fixture_values,
                                  PATH=f"{binary}{os.pathsep}{os.environ['PATH']}",
                                  CARGO_TARGET_DIR=str(fixture / "target"),
@@ -285,7 +309,9 @@ class RecoveryRootTests(unittest.TestCase):
                                  AWAKEN_PG_OPERATION_TIMEOUT_SECONDS="30"),
                         text=True, capture_output=True,
                     )
-                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertEqual(result.returncode, 75, result.stderr)
+                    self.assertIn("PostgreSQL substrate unavailable on this host; exiting 75",
+                                  result.stderr)
                     self.assertIn(f"stage={phase} event=start", result.stderr)
                     self.assertIn(f"stage={phase} event=finish status={status}", result.stderr)
                     commands = [json.loads(line) for line in calls.read_text().splitlines()]
@@ -301,7 +327,25 @@ class RecoveryRootTests(unittest.TestCase):
                     for verb in ("inspect", "logs"):
                         diagnosed = {c[-1] for c in commands if c[0] == verb}
                         self.assertEqual(diagnosed, created, "P13-P16 exact attempted containers")
-                    if mode == "object-create":
+                    builds = [c for c in commands if c[0] == "build"]
+                    if mode.startswith("object-image"):
+                        # P19 an absent pinned image is built from its recipe on the
+                        # host network; a failed build is the host's (75), not a lane's.
+                        expected = [("awaken-ci-minio:release-2024-12-18-88182336ab57",
+                                     "scripts/ci/fixtures/object-store/minio.Dockerfile"),
+                                    ("awaken-ci-mc:release-2024-11-21-0312010a9d0a",
+                                     "scripts/ci/fixtures/object-store/mc.Dockerfile")]
+                        # A failed server build stops before the client is built.
+                        expected = expected[:1] if mode == "object-image-fail" else expected
+                        self.assertEqual([(c[c.index("--tag") + 1], c[c.index("--file") + 1])
+                                          for c in builds], expected, "P19 builds")
+                        self.assertTrue(all(c[c.index("--network") + 1] == "host" for c in builds))
+                        if mode == "object-image-fail":
+                            self.assertIn("could not build awaken-ci-minio", result.stderr)
+                            self.assertEqual(len(creations), 1, "P19 no object store without its image")
+                    else:
+                        self.assertEqual(builds, [], "a present pinned image is not rebuilt")
+                    if mode in ("object-create", "object-image-build"):
                         self.assertEqual(len(creations), 2, "P16 PG then MinIO")
                         self.assertEqual(creations[1][creations[1].index("--tmpfs") + 1],
                                          "/data:rw,nosuid,nodev,noexec,size=4g", "P16/E5")
@@ -316,7 +360,7 @@ class RecoveryRootTests(unittest.TestCase):
             calls.unlink(missing_ok=True)
             result = invoke_fixture(
                 [bash_executable(), str(DRILL.with_name("pg_tests.sh")), "--require-docker"],
-                env=dict(os.environ, TMPDIR=str(fixture),
+                env=dict(caller_environment(), TMPDIR=str(fixture),
                          **fixture_values,
                          PATH=f"{binary}{os.pathsep}{os.environ['PATH']}",
                          CARGO_TARGET_DIR=str(fixture / "target"),
@@ -329,9 +373,19 @@ class RecoveryRootTests(unittest.TestCase):
             self.assertFalse(any(command[0] in ("run", "rm", "exec") for command in commands))
             self.assertFalse(list(fixture.glob("awaken-pg-recovery.*")))
 
+    def test_caller_overrides_never_reach_a_fixture_gate(self):
+        # P20 a caller exporting every pg_tests.sh override (an object-image
+        # mirror, a port, a database URL, short budgets) leaves the startup
+        # table exactly as pg_tests.sh's own defaults decide it.
+        self.assertTrue({"AWAKEN_CI_OBJECT_IMAGE", "AWAKEN_CI_OBJECT_CLIENT_IMAGE",
+                         "AWAKEN_TEST_DATABASE_URL"} <= CALLER_OVERRIDES, CALLER_OVERRIDES)
+        with mock.patch.dict(os.environ, {name: "1" for name in CALLER_OVERRIDES}):
+            self.assertFalse(CALLER_OVERRIDES & caller_environment().keys())
+            self.test_startup_failures_report_phases_and_diagnose_before_cleanup()
+
     def test_cleanup_failure_retains_resources_and_original_failure(self):
         # C7 discovery fails or C8 removal fails after a real producer readiness
-        # failure. E6 preserve the original1, expose23/31 in its cleanup phase,
+        # failure. E6 preserve the original 75, expose 23/31 in its cleanup phase,
         # and retain the uncertain container/anonymous volume/recovery root.
         # Every Docker effect is simulated; parent disk capacity is fixed by the
         # same fixture observer, never borrowed from the executing workstation.
@@ -346,14 +400,14 @@ class RecoveryRootTests(unittest.TestCase):
                 allocation = fixture / "allocation.json"
                 result = invoke_fixture(
                     [bash_executable(), str(DRILL.with_name("pg_tests.sh")), "--require-docker"],
-                    env=dict(os.environ, TMPDIR=str(fixture), **values,
+                    env=dict(caller_environment(), TMPDIR=str(fixture), **values,
                              PATH=f"{binary}{os.pathsep}{os.environ['PATH']}",
                              CARGO_TARGET_DIR=str(fixture / "target"), AWAKEN_ADMISSION_PROFILE="cargo",
                              AWAKEN_TEST_STARTUP_FAILURE=mode, AWAKEN_TEST_ALLOCATION=str(allocation),
                              AWAKEN_PG_READY_TIMEOUT_SECONDS="1", AWAKEN_PG_OPERATION_TIMEOUT_SECONDS="30"),
                     text=True, capture_output=True,
                 )
-                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(result.returncode, 75, result.stdout + result.stderr)
                 self.assertIn("stage=postgres-ready event=finish status=1", result.stderr)
                 self.assertIn(f"stage={phase} event=finish status={status}", result.stderr)
                 self.assertIn("retaining its owned recovery directory", result.stderr)

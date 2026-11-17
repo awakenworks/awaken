@@ -797,6 +797,21 @@ else
   PUBLISH="127.0.0.1::5432"
   echo "-> starting ephemeral Postgres ($NAME) on a Docker-assigned free port"
 fi
+# Substrate acquisition decision table: S1 container creation fails (image
+# absent and its registry refuses or is unreachable, daemon error, deadline),
+# S2 Docker publishes no valid port, S3 the server never becomes ready. Each is
+# the host's substrate, not the change under test: the image tags are pinned
+# and the containers run no repository code. Effect: exit 75 (resource
+# unavailable), so check-all and land.py rerun later instead of blaming a lane.
+# Diagnostics and owned cleanup still run from the EXIT trap, which keeps 75.
+# Repository inputs (the fixture policy below, every suite) still fail with 1.
+substrate_unavailable() {
+  local line
+  for line in "$@"; do echo "$line" >&2; done
+  echo "  PostgreSQL substrate unavailable on this host; exiting 75 (resource refusal, rerun later)" >&2
+  exit 75
+}
+
 POSTGRES_CREATE_ATTEMPTED=1
 if ! pg_run_with_deadline postgres-create "$PG_OPERATION_TIMEOUT_SECONDS" \
   docker run -d --name "$NAME" --label "io.awaken.ci.postgres-run=$PG_OWNER" \
@@ -810,14 +825,12 @@ if ! pg_run_with_deadline postgres-create "$PG_OPERATION_TIMEOUT_SECONDS" \
   -c archive_timeout=1s \
   -c "archive_command=test ! -f /wal-archive/%f && cp %p /wal-archive/%f" \
   >/dev/null; then
-  echo "✗ Docker could not create the ephemeral Postgres container" >&2
-  exit 1
+  substrate_unavailable "✗ Docker could not create the ephemeral Postgres container"
 fi
 
 if [ -z "$REQUESTED_PORT" ]; then
   if ! PORT="$(published_port "$(pg_run_with_deadline postgres-port "$PG_OPERATION_TIMEOUT_SECONDS" docker port "$NAME" 5432/tcp)")"; then
-    echo "✗ Docker did not publish a valid Postgres TCP port" >&2
-    exit 1
+    substrate_unavailable "✗ Docker did not publish a valid Postgres TCP port"
   fi
   echo "-> Docker published ephemeral Postgres on :$PORT"
 fi
@@ -833,23 +846,62 @@ while (( SECONDS < ready_deadline )); do
   sleep 1
 done
 if [ "$ready" -ne 1 ]; then
-  echo "✗ ephemeral Postgres never became ready"
-  exit 1
+  substrate_unavailable "✗ ephemeral Postgres never became ready"
 fi
 
 export AWAKEN_TEST_DATABASE_URL="postgres://postgres:$PASSWORD@127.0.0.1:$PORT/$DB" # awaken-allow(secret):
 export AWAKEN_TEST_REQUIRE_POSTGRES=1
 echo "-> AWAKEN_TEST_DATABASE_URL configured for ephemeral Postgres :$PORT"
 
-# Exact, reviewed tags, served from MinIO's own registry. Docker Hub answers
-# `docker pull minio/minio` with "pull access denied ... repository does not
-# exist", which reads as a credentials problem but is not one: upstream publishes
-# to quay.io, and the Hub repository is gone. A runner that cannot reach quay.io
-# may point these at a mirror holding the same digests; the tag stays exact
-# either way, because a floating tag would let the object substrate change under
-# the recovery drill.
-MINIO_IMAGE="${AWAKEN_CI_OBJECT_IMAGE:-quay.io/minio/minio:RELEASE.2024-12-18T13-15-44Z}"
-MC_IMAGE="${AWAKEN_CI_OBJECT_CLIENT_IMAGE:-quay.io/minio/mc:RELEASE.2024-11-21T17-21-54Z}"
+# Exact, reviewed object-store images. MinIO stopped publishing images: the
+# quay.io/minio manifests are gone, Docker Hub refuses the pull ("pull access
+# denied", which reads as a credentials problem but is not one) and dl.min.io
+# answers 410. Each image is therefore built here, once per host, from
+# scripts/ci/fixtures/object-store/<component>.Dockerfile: the pinned upstream
+# release binary from its GitHub release, verified by sha256, on a
+# digest-pinned Alpine. The tag names the release and the first 12 hex digits
+# of the amd64 pin, and object_image refuses (exit 2) a tag the recipe does not
+# pin, so the two cannot drift. A floating tag would let the object substrate
+# change under the recovery drill. AWAKEN_CI_OBJECT_IMAGE and
+# AWAKEN_CI_OBJECT_CLIENT_IMAGE select a mirror of the same release instead.
+readonly OBJECT_SERVER_IMAGE="awaken-ci-minio:release-2024-12-18-88182336ab57"
+readonly OBJECT_CLIENT_IMAGE="awaken-ci-mc:release-2024-11-21-0312010a9d0a"
+PG_IMAGE_BUILD_TIMEOUT_SECONDS="${AWAKEN_PG_IMAGE_BUILD_TIMEOUT_SECONDS:-600}"
+
+# object_image <component> <tag>: make the pinned image present locally.
+# Decision table: T1 the tag disagrees with the recipe's RELEASE or amd64 pin
+# => exit 2 (a repository defect, never a host refusal); T2 the image is present
+# => use it; T3 absent => build it (host network: the build fetches from
+# GitHub, and container DNS is not the host's); T4 the build fails (registry,
+# network, deadline) => substrate unavailable, exit 75.
+object_image() {
+  local component="$1" tag="$2" recipe release pin expected
+  recipe="scripts/ci/fixtures/object-store/$component.Dockerfile"
+  release="$(sed -n 's/^ARG RELEASE=//p' "$recipe")"
+  pin="$(sed -n 's/^ARG SHA256_amd64=//p' "$recipe")"
+  # RELEASE.2024-12-18T13-15-44Z + 88182336ab57... => release-2024-12-18-88182336ab57
+  expected="awaken-ci-$component:release-$(printf '%s' "${release#RELEASE.}" | cut -c1-10)-$(printf '%s' "$pin" | cut -c1-12)"
+  if [ -z "$release" ] || [ -z "$pin" ] || [ "$tag" != "$expected" ]; then
+    echo "✗ $tag does not name the release and amd64 pin of $recipe (expected $expected)" >&2
+    exit 2
+  fi
+  if pg_run_with_deadline "object-image-$component" "$PG_OPERATION_TIMEOUT_SECONDS" \
+    docker image inspect "$tag" >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "-> building $tag from $recipe (pinned $release binary, sha256-verified)"
+  pg_run_with_deadline "object-image-build-$component" "$PG_IMAGE_BUILD_TIMEOUT_SECONDS" \
+    docker build --quiet --network host --tag "$tag" --file "$recipe" \
+    scripts/ci/fixtures/object-store >/dev/null \
+    || substrate_unavailable "✗ could not build $tag from $recipe" \
+      "  the build downloads $release from github.com/minio/$component releases; check that" \
+      "  host's reachability, or set AWAKEN_CI_OBJECT_IMAGE / AWAKEN_CI_OBJECT_CLIENT_IMAGE to a mirror"
+}
+
+MINIO_IMAGE="${AWAKEN_CI_OBJECT_IMAGE:-$OBJECT_SERVER_IMAGE}"
+MC_IMAGE="${AWAKEN_CI_OBJECT_CLIENT_IMAGE:-$OBJECT_CLIENT_IMAGE}"
+[ -n "${AWAKEN_CI_OBJECT_IMAGE:-}" ] || object_image minio "$MINIO_IMAGE"
+[ -n "${AWAKEN_CI_OBJECT_CLIENT_IMAGE:-}" ] || object_image mc "$MC_IMAGE"
 export FILE_STORE_ACCESS_KEY="awaken-file-store" # awaken-allow(secret): (throwaway fixture identity)
 FILE_STORE_INITIAL_SECRET_KEY="awaken-file-store-initial" # awaken-allow(secret): (throwaway fixture)
 export FILE_STORE_SECRET_KEY="$FILE_STORE_INITIAL_SECRET_KEY" # awaken-allow(secret):
@@ -869,14 +921,13 @@ if ! pg_run_with_deadline object-create "$PG_OPERATION_TIMEOUT_SECONDS" \
   # repository with the same "pull access denied" text, so name the image and
   # the override rather than letting the reader conclude it is a permission
   # problem. The image is only absent here because it was never pulled.
-  echo "✗ Docker could not create the ephemeral object store from $MINIO_IMAGE" >&2
-  echo "  if the pull failed, check registry reachability (docker's \"access denied\" also" >&2
-  echo "  covers network and rate-limit failures), or set AWAKEN_CI_OBJECT_IMAGE to a mirror" >&2
-  exit 1
+  substrate_unavailable "✗ Docker could not create the ephemeral object store from $MINIO_IMAGE" \
+    "  if the pull failed, check registry reachability (docker's \"access denied\" also" \
+    "  covers network and rate-limit failures), or set AWAKEN_CI_OBJECT_IMAGE and" \
+    "  AWAKEN_CI_OBJECT_CLIENT_IMAGE to a local copy or mirror of the same release"
 fi
 if ! OBJECT_PORT="$(published_port "$(pg_run_with_deadline object-port "$PG_OPERATION_TIMEOUT_SECONDS" docker port "$OBJECT_NAME" 9000/tcp)")"; then
-  echo "✗ Docker did not publish a valid object-store TCP port" >&2
-  exit 1
+  substrate_unavailable "✗ Docker did not publish a valid object-store TCP port"
 fi
 
 object_ready=0
@@ -893,8 +944,7 @@ while (( SECONDS < object_ready_deadline )); do
   sleep 1
 done
 if [ "$object_ready" -ne 1 ]; then
-  echo "✗ ephemeral object store never became ready"
-  exit 1
+  substrate_unavailable "✗ ephemeral object store never became ready (client image $MC_IMAGE)"
 fi
 export AWAKEN_TEST_S3_ENDPOINT="http://127.0.0.1:$OBJECT_PORT"
 export AWAKEN_TEST_S3_ACCESS_KEY="$FILE_STORE_ACCESS_KEY" # awaken-allow(secret):
