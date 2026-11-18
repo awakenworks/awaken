@@ -40,7 +40,8 @@ ROOT = Path(__file__).resolve().parents[2]
 INPUT_GLOBS: tuple[str, ...] = (
     ".gitattributes",
     "Cargo.toml", "Cargo.lock", "crates/**/*.rs", "crates/**/Cargo.toml",
-    "docs/design/session-execution-test-acceptance/**", "scripts/ci/*.py", "scripts/ci/*.json",
+    "docs/design/session-execution-test-acceptance/**", "scripts/ci/*.py", "scripts/ci/*.json", "scripts/ci/*.mjs",
+    "package.json", "pnpm-lock.yaml",
     "examples/**", "e2e/**", "rust-toolchain.toml", ".cargo/**", "scripts/ci/*.sh", "packages/managed-sdk-oracle/package.json",
 )
 SHARED_CONTRACT = "crates/platform/environment/awaken-provisioning-contract/src/lib.rs"
@@ -71,6 +72,12 @@ def reverse_dependants(metadata: dict, package: str) -> set[str]:
             found.add(consumer)
             pending.append(consumer)
     return {names[identity] for identity in found}
+
+
+def assert_ledger_valid(case: unittest.TestCase, errors: list[str]) -> None:
+    """Fail with every refusal and its next step; unittest's list diff truncates both."""
+    if errors:
+        case.fail("the committed acceptance ledger refuses:\n" + check_session_acceptance.report(errors, ROOT))
 
 
 class BoundaryGateTests(unittest.TestCase):
@@ -142,7 +149,7 @@ class BoundaryGateTests(unittest.TestCase):
 
     def test_every_group_owner_entrypoint_is_traceable_and_a_move_is_refused(self) -> None:
         data = check_session_acceptance._load(ROOT)
-        self.assertEqual(check_session_acceptance.ledger_errors(data, ROOT), [])
+        assert_ledger_valid(self, check_session_acceptance.ledger_errors(data, ROOT))
         for group in ("T01", "T16", "T20", "T22"):
             with self.subTest(group=group):
                 moved = copy.deepcopy(data)
@@ -335,7 +342,7 @@ class EvidenceValidityTests(unittest.TestCase):
     def test_committed_ledger_satisfies_every_rule(self) -> None:
         data = check_session_acceptance._load(ROOT)
         frozen = check_session_acceptance.committed_registry(ROOT)
-        self.assertEqual(check_session_acceptance.ledger_errors(data, ROOT, frozen), [])
+        assert_ledger_valid(self, check_session_acceptance.ledger_errors(data, ROOT, frozen))
         self.assertEqual(check_session_acceptance.self_test(), 0)
 
 
@@ -446,7 +453,9 @@ class EvidenceRecorderTests(unittest.TestCase):
             binding = check_session_acceptance.bind_test(root, "B900", "test_holds", "probe.py", "E90",
                                                          "ProbeTests.test_holds", "probe", "probe.py",
                                                          "T00-C01", [0], True, "fixture")
-            self.assertEqual([site["line"] for site in binding["assertion_locations"]], [7])
+            self.assertEqual([site["function"] for site in binding["assertion_locations"]], ["test_holds"])
+            self.assertNotIn("line", binding["source_locations"][0])
+            self.assertNotIn("line", binding["assertion_locations"][0])
             data = check_session_acceptance._load(root)
             case = data["groups"][0]["cases"][0]
             self.assertEqual(case["binding_ids"], ["B900"])
@@ -468,6 +477,230 @@ class EvidenceRecorderTests(unittest.TestCase):
             report = (root / entry["receipt"]).with_name("unittest.json")
             self.assertEqual(json.loads(report.read_bytes())["cases"]["ProbeTests.test_may_fail"],
                              "skipped")
+
+
+class LineDriftFixTests(unittest.TestCase):
+    """Legacy line-only bindings still support explicit, conservative --fix."""
+
+    git = EvidenceRecorderTests.git
+    ledger = EvidenceRecorderTests.ledger
+    record = EvidenceRecorderTests.record
+
+    def bound(self, directory: str) -> Path:
+        root = self.ledger(directory)
+        self.record(root)
+        check_session_acceptance.bind_test(root, "B900", "test_holds", "probe.py", "E90", "ProbeTests.test_holds",
+                                           "probe", "probe.py", "T00-C01", [0], True, "fixture")
+        self.legacy(root)
+        self.git(root, "add", "--all")
+        self.git(root, "commit", "--quiet", "-m", "bound")
+        self.assertEqual(check_session_acceptance.ledger_errors(check_session_acceptance._load(root), root), [])
+        return root
+
+    def ledger_bytes(self, root: Path) -> dict[str, bytes]:
+        return {path.name: path.read_bytes() for path in (root / check_session_acceptance.LEDGER).glob("*.json")}
+
+    def binding(self, root: Path) -> dict:
+        return check_session_acceptance._load(root)["bindings"][0]
+
+    def legacy(self, root: Path) -> None:
+        part = root / check_session_acceptance.LEDGER / "bindings-1.json"
+        rows = json.loads(part.read_text(encoding="utf-8"))
+        for binding in rows:
+            for location in binding["source_locations"] + binding["assertion_locations"]:
+                lines = (root / location["path"]).read_text(encoding="utf-8").splitlines()
+                function = location["function"]
+                if "assertion_sha256" in location:
+                    location["line"] = next(anchor["line"] for anchor in
+                        check_session_acceptance._assertion_anchors(lines, location["path"], function)
+                        if anchor["assertion_sha256"] == location["assertion_sha256"])
+                else:
+                    location["line"] = check_session_acceptance._function_spans(lines, location["path"], function)[0][0]
+                location.pop("function", None)
+                location.pop("assertion_sha256", None)
+        check_session_acceptance._write_json(part, rows)
+
+    def test_a_test_moved_within_its_file_is_relocated_and_the_ledger_validates(self) -> None:
+        for label, edit, start, assertion in (
+            ("lines above", lambda text: "# a\n# b\n# c\n" + text, 8, 10),
+            # The cited assertion text changed too: every assertion of the body is cited, as bind does.
+            ("assertion edited", lambda text: "# a\n" + text.replace("self.assertEqual(1 + 1, 2)",
+                                                                      "self.assertEqual(2, 2)"), 6, 8),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory(prefix="acceptance-drift-") as directory:
+                root = self.bound(directory)
+                before = self.binding(root)
+                probe = root / "probe.py"
+                probe.write_text(edit(probe.read_text(encoding="utf-8")), encoding="utf-8")
+                errors = check_session_acceptance.ledger_errors(check_session_acceptance._load(root), root)
+                self.assertIn("L03 B900 probe.py:5 is not test_holds", errors)
+                text = check_session_acceptance.report(errors, root)
+                self.assertIn("next: the test moved within its file; run `python3 scripts/ci/"
+                              "check_session_acceptance.py --fix` to re-point B900", text)
+                moved, refused = check_session_acceptance.relocate_bindings(root)
+                self.assertEqual((len(moved), refused), (1, []))
+                self.assertEqual(check_session_acceptance.ledger_errors(check_session_acceptance._load(root), root), [])
+                after = self.binding(root)
+                self.assertEqual(after["source_locations"][0]["line"], start)
+                self.assertEqual([site["line"] for site in after["assertion_locations"]], [assertion])
+                # Only coordinates move: evidence, witness, covers and review are the bound ones.
+                strip = {"source_locations", "assertion_locations"}
+                self.assertEqual({k: v for k, v in after.items() if k not in strip},
+                                 {k: v for k, v in before.items() if k not in strip})
+                self.assertEqual(after["source_locations"][0]["file_sha256"],
+                                 before["source_locations"][0]["file_sha256"])
+
+    def test_a_cited_helper_line_follows_its_own_move_not_a_twin_line(self) -> None:
+        # The test cites an assertion in a helper whose text also appears in its
+        # body. Only the helper moves; the citation must follow it, not the twin.
+        with tempfile.TemporaryDirectory(prefix="acceptance-drift-") as directory:
+            root = self.ledger(directory)
+            probe = root / "probe.py"
+            text = probe.read_text(encoding="utf-8")
+            marker = "\n\nclass NoisyStream:"
+            helper = "\n\nclass Helper:\n    def helper(self):\n        self.assertEqual(1 + 1, 2)\n"
+            probe.write_text(text.replace(marker, helper + marker, 1), encoding="utf-8")
+            self.git(root, "commit", "--quiet", "--all", "-m", "helper")
+            self.record(root)
+            check_session_acceptance.bind_test(root, "B900", "test_holds", "probe.py", "E90", "ProbeTests.test_holds",
+                                               "probe", "probe.py", "T00-C01", [0], True, "fixture")
+            self.legacy(root)
+            lines = probe.read_text(encoding="utf-8").splitlines()
+            cited = lines.index("    def helper(self):") + 2
+            part = root / check_session_acceptance.LEDGER / "bindings-1.json"
+            rows = json.loads(part.read_text(encoding="utf-8"))
+            rows[0]["assertion_locations"].append({"path": "probe.py", "line": cited})
+            check_session_acceptance._write_json(part, rows)
+            self.git(root, "add", "--all")
+            self.git(root, "commit", "--quiet", "-m", "bound")
+            probe.write_text(probe.read_text(encoding="utf-8").replace(
+                "\n\nclass Helper:", "\n" + "# spacer\n" * 30 + "\n\nclass Helper:", 1), encoding="utf-8")
+            self.assertIn(f"L04 B900 probe.py:{cited} is not an assertion",
+                          check_session_acceptance.ledger_errors(check_session_acceptance._load(root), root))
+            moved, refused = check_session_acceptance.relocate_bindings(root)
+            self.assertEqual((len(moved), refused), (1, []))
+            self.assertEqual([site["line"] for site in self.binding(root)["assertion_locations"]], [7, cited + 31])
+            self.assertEqual(check_session_acceptance.ledger_errors(check_session_acceptance._load(root), root), [])
+
+    def test_a_rename_or_an_ambiguous_definition_is_refused_and_nothing_is_written(self) -> None:
+        for label, edit, code in (
+            ("renamed", lambda text: text.replace("def test_holds", "def test_renamed"), "does not define"),
+            ("defined twice", lambda text: "class Other:\n    def test_holds(self):\n        assert True\n\n" + text,
+             "is not test_holds"),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory(prefix="acceptance-drift-") as directory:
+                root = self.bound(directory)
+                probe = root / "probe.py"
+                probe.write_text(edit(probe.read_text(encoding="utf-8")), encoding="utf-8")
+                held = self.ledger_bytes(root)
+                errors = check_session_acceptance.ledger_errors(check_session_acceptance._load(root), root)
+                self.assertTrue(any(code in error for error in errors), errors)
+                moved, refused = check_session_acceptance.relocate_bindings(root)
+                self.assertEqual(moved, [])
+                self.assertEqual(self.ledger_bytes(root), held)
+                self.assertEqual(check_session_acceptance.ledger_errors(check_session_acceptance._load(root), root),
+                                 errors)
+                if label == "renamed":
+                    self.assertEqual(refused, [])
+                    self.assertIn("Decide: renamed -> set B900.name", check_session_acceptance.report(errors, root))
+                else:
+                    self.assertEqual(len(refused), 1)
+                    self.assertTrue(refused[0].startswith("X01 B900: probe.py defines test_holds 2 times"), refused)
+
+    def test_a_cited_line_that_was_no_assertion_at_head_is_not_rebound(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="acceptance-drift-") as directory:
+            root = self.bound(directory)
+            part = root / check_session_acceptance.LEDGER / "bindings-1.json"
+            rows = json.loads(part.read_text(encoding="utf-8"))
+            rows[0]["assertion_locations"] = [{"path": "probe.py", "line": 6}]  # the print line
+            check_session_acceptance._write_json(part, rows)
+            self.git(root, "commit", "--quiet", "--all", "-m", "a cited print")
+            errors = check_session_acceptance.ledger_errors(check_session_acceptance._load(root), root)
+            self.assertIn("L04 B900 probe.py:6 is not an assertion", errors)
+            held = self.ledger_bytes(root)
+            moved, refused = check_session_acceptance.relocate_bindings(root)
+            self.assertEqual(moved, [])
+            self.assertTrue(refused and refused[0].startswith("X03 B900"), refused)
+            self.assertEqual(self.ledger_bytes(root), held)
+
+
+class StableBindingTests(unittest.TestCase):
+    """Source motion is harmless; missing, changed and ambiguous assertions fail closed."""
+
+    git = EvidenceRecorderTests.git
+    ledger = EvidenceRecorderTests.ledger
+    record = EvidenceRecorderTests.record
+
+    def bound(self, directory: str) -> Path:
+        root = self.ledger(directory)
+        self.record(root)
+        check_session_acceptance.bind_test(root, "B900", "test_holds", "probe.py", "E90",
+                                           "ProbeTests.test_holds", "probe", "probe.py", "T00-C01",
+                                           [0], True, "fixture")
+        return root
+
+    def test_source_motion_and_python_formatting_need_no_ledger_write(self) -> None:
+        for edit in (
+            lambda text: "# unrelated\n\n" + text,
+            lambda text: text.replace("self.assertEqual(1 + 1, 2)",
+                                      "self.assertEqual(\n            1 + 1,\n            2,\n        )", 1),
+        ):
+            with tempfile.TemporaryDirectory(prefix="acceptance-symbol-") as directory:
+                root = self.bound(directory)
+                before = LineDriftFixTests.ledger_bytes(self, root)
+                probe = root / "probe.py"
+                probe.write_text(edit(probe.read_text(encoding="utf-8")), encoding="utf-8")
+                self.assertEqual(check_session_acceptance.ledger_errors(check_session_acceptance._load(root), root), [])
+                self.assertEqual(check_session_acceptance.relocate_bindings(root), ([], []))
+                self.assertEqual(LineDriftFixTests.ledger_bytes(self, root), before)
+
+    def test_renames_duplicate_functions_and_changed_assertions_are_refused(self) -> None:
+        for code, edit in (
+            ("L03", lambda text: text.replace("def test_holds", "def renamed")),
+            ("L03", lambda text: text + "\nclass Other:\n    def test_holds(self):\n        assert True\n"),
+            ("L04", lambda text: text.replace("self.assertEqual(1 + 1, 2)", "self.assertEqual(2, 2)", 1)),
+            ("L04", lambda text: text.replace("self.assertEqual(1 + 1, 2)", 'print("self.assertEqual(1 + 1, 2)")', 1)),
+        ):
+            with self.subTest(code), tempfile.TemporaryDirectory(prefix="acceptance-refusal-") as directory:
+                root = self.bound(directory)
+                probe = root / "probe.py"
+                probe.write_text(edit(probe.read_text(encoding="utf-8")), encoding="utf-8")
+                errors = check_session_acceptance.ledger_errors(check_session_acceptance._load(root), root)
+                self.assertTrue(any(error.startswith(code) for error in errors), errors)
+
+    def test_rust_anchors_ignore_comments_and_formatting_but_preserve_literals(self) -> None:
+        original = 'fn holds() { assert_eq!(actual, "a b", "oracle"); }'
+        formatted = '// fn holds() { assert!(false); }\nfn holds() {\n    assert_eq!(\n actual, /* moved */ "a b",\n "oracle",\n );\n}'
+        first = check_session_acceptance._assertion_anchors(original.splitlines(), "probe.rs", "holds")
+        moved = check_session_acceptance._assertion_anchors(formatted.splitlines(), "probe.rs", "holds")
+        self.assertEqual(len(first), 1)
+        self.assertEqual(len(moved), 1)
+        self.assertEqual(first[0]["assertion_sha256"], moved[0]["assertion_sha256"])
+        changed = check_session_acceptance._assertion_anchors(
+            original.replace('"a b"', '"ab"').splitlines(), "probe.rs", "holds")
+        self.assertNotEqual(first[0]["assertion_sha256"], changed[0]["assertion_sha256"])
+        quoted = 'fn holds() { let report = r#"assert!(false); } fn holds() {"#; }'
+        self.assertEqual(check_session_acceptance._assertion_anchors(quoted.splitlines(), "probe.rs", "holds"), [])
+        declaration = 'trait Port { fn holds(); } fn other() { assert!(false); }'
+        self.assertEqual(check_session_acceptance._assertion_anchors(declaration.splitlines(), "probe.rs", "holds"), [])
+        adjacent = original + ' fn other() { assert!(false); }'
+        self.assertEqual(len(check_session_acceptance._assertion_anchors(adjacent.splitlines(), "probe.rs", "holds")), 1)
+
+    def test_duplicated_assertions_cannot_silently_choose_an_occurrence(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="acceptance-ambiguous-") as directory:
+            root = Path(directory)
+            data = check_session_acceptance._fixture(root)
+            binding = data["bindings"][0]
+            binding["source_locations"][0]["function"] = "real_case"
+            file = root / "src/lib.rs"
+            text = file.read_text(encoding="utf-8")
+            binding["assertion_locations"] = [
+                {"path": "src/lib.rs", **anchor} for anchor in
+                check_session_acceptance._assertion_anchors(text.splitlines(), "src/lib.rs", "real_case")]
+            self.assertEqual(check_session_acceptance.ledger_errors(data, root), [])
+            file.write_text(text.replace("assert_eq!(x, 1);", "assert_eq!(x, 1);\n    assert_eq!(x, 1);", 1), encoding="utf-8")
+            errors = check_session_acceptance.ledger_errors(data, root)
+            self.assertTrue(any(error.startswith("L04") for error in errors), errors)
 
 
 class EvidenceArtifactByteTests(unittest.TestCase):
@@ -549,6 +782,181 @@ class EvidenceArtifactByteTests(unittest.TestCase):
                 self.assertFalse(len(receipt) > 1 and receipt[1] == ":")
                 self.assertRegex(entry["receipt_sha256"], r"^[0-9a-f]{64}$")
                 self.assertEqual(check_session_acceptance.entry_digest(entry), frozen[entry["id"]])
+
+
+class CompleteSymbolMigrationTests(unittest.TestCase):
+    """Every live location uses syntax identity; historical evidence stays historical."""
+
+    def test_catalog_has_no_line_based_source_or_assertion_locations(self):
+        data = check_session_acceptance._load(ROOT)
+        self.assertEqual(data["catalog"].get("binding_format"), "symbols-v1")
+        for binding in data["bindings"]:
+            for location in binding["source_locations"]:
+                with self.subTest(binding=binding["id"], source=location["path"]):
+                    self.assertNotIn("line", location)
+                    self.assertTrue(location.get("function") or location.get("statement_sha256"))
+            for location in binding.get("assertion_locations", []):
+                with self.subTest(binding=binding["id"], assertion=location["path"]):
+                    self.assertNotIn("line", location)
+                    self.assertTrue(location.get("assertion_sha256"))
+        self.assertEqual(check_session_acceptance.ledger_errors(data, ROOT,
+                         check_session_acceptance.committed_registry(ROOT)), [])
+
+    def test_symbol_catalog_refuses_reintroduced_legacy_locations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = check_session_acceptance._fixture(root)
+            data["catalog"]["binding_format"] = "symbols-v1"
+            errors = check_session_acceptance.ledger_errors(data, root)
+            self.assertTrue(any(error.startswith("L15") for error in errors), errors)
+
+    def test_every_migrated_binding_survives_unrelated_source_motion(self):
+        from unittest import mock
+        data = check_session_acceptance._load(ROOT)
+        read = check_session_acceptance._source_lines
+        def moved(root, path, cache):
+            value = read(root, path, cache)
+            return ["", "", *value] if value is not None else None
+        with mock.patch.object(check_session_acceptance, "_source_lines", side_effect=moved):
+            self.assertEqual(check_session_acceptance.ledger_errors(data, ROOT), [])
+
+    def test_unknown_catalog_format_is_refused(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = check_session_acceptance._fixture(root)
+            data["catalog"]["binding_format"] = "future-format"
+            self.assertTrue(any(e.startswith("L15") for e in check_session_acceptance.ledger_errors(data, root)))
+
+    def test_javascript_parser_and_pinned_dependencies_trigger_the_same_gate(self):
+        import generate_hooks
+        from _input_closure import Confinement
+        from generate_hooks import glob_matches
+        patterns = generate_hooks.trigger_patterns("test_session_acceptance.py",
+                   generate_hooks.declared_input_globs(ROOT / "scripts/ci"))
+        for path in ("scripts/ci/session_acceptance_source.mjs", "package.json", "pnpm-lock.yaml"):
+            self.assertTrue(any(glob_matches(pattern, path) for pattern in patterns), path)
+        guard = Confinement(ROOT, patterns)
+        guard.tools.add("node")
+        self.assertEqual(guard.escapes(), [])
+        for missing in ("package.json", "pnpm-lock.yaml"):
+            narrowed = tuple(pattern for pattern in patterns if not glob_matches(pattern, missing))
+            guard = Confinement(ROOT, narrowed)
+            guard.tools.add("node")
+            self.assertTrue(any(missing in error for error in guard.escapes()))
+
+    def test_qualified_python_helper_and_assertion_context_manager_are_anchored(self):
+        text = ('class One:\n'
+                '    def refused(self):\n'
+                '        with self.assertRaisesRegex(ValueError, "bad input"):\n'
+                '            fail()\n'
+                '        self.assertEqual(1, 1)\n'
+                'class Two:\n'
+                '    def refused(self):\n'
+                '        self.assertTrue(False)\n')
+        anchors = check_session_acceptance._assertion_anchors(text.splitlines(), "probe.py", "One.refused")
+        self.assertEqual(len(anchors), 2)
+        self.assertEqual(check_session_acceptance._assertion_anchors(text.splitlines(), "probe.py", "refused"), [])
+        moved = check_session_acceptance._assertion_anchors(
+            ("# inserted\n" + text.replace('self.assertRaisesRegex(ValueError, "bad input")',
+              'self.assertRaisesRegex(\n            ValueError, "bad input",\n        )')).splitlines(),
+            "probe.py", "One.refused")
+        self.assertEqual([a["assertion_sha256"] for a in anchors], [a["assertion_sha256"] for a in moved])
+
+    def test_repeated_assertion_is_distinguished_by_its_python_control_context(self):
+        text = ('def probe():\n    assert actual == wanted\n'
+                '    with fixture():\n        assert actual == wanted\n')
+        anchors = check_session_acceptance._assertion_anchors(text.splitlines(), "probe.py", "probe")
+        self.assertEqual(anchors[0]["assertion_sha256"], anchors[1]["assertion_sha256"])
+        self.assertNotEqual(anchors[0]["context_sha256"], anchors[1]["context_sha256"])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = check_session_acceptance._fixture(root)
+            (root / "probe.py").write_text(text, encoding="utf-8")
+            binding = data["bindings"][0]
+            binding.update(name="probe", source_locations=[{"path": "probe.py", "function": "probe"}],
+                           assertion_locations=[{"path": "probe.py", **{k: v for k, v in anchors[0].items()
+                                                if k not in ("line", "end_line")}}])
+            self.assertEqual(check_session_acceptance.ledger_errors(data, root), [])
+            (root / "probe.py").write_text(text.replace('    assert actual == wanted\n', '', 1), encoding="utf-8")
+            self.assertTrue(any(e.startswith("L04") for e in check_session_acceptance.ledger_errors(data, root)))
+
+    def test_explicit_repeated_assertion_count_refuses_added_or_removed_copies(self):
+        text = 'fn real_case() { assert!(ok); assert!(ok); }'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = check_session_acceptance._fixture(root)
+            file = root / "src/lib.rs"
+            file.write_text(text, encoding="utf-8")
+            anchor = check_session_acceptance._assertion_anchors(text.splitlines(), "src/lib.rs", "real_case")[0]
+            binding = data["bindings"][0]
+            binding["source_locations"] = [{"path": "src/lib.rs", "function": "real_case"}]
+            binding["assertion_locations"] = [{"path": "src/lib.rs", "function": "real_case",
+                                               "assertion_sha256": anchor["assertion_sha256"], "occurrences": 2}]
+            self.assertEqual(check_session_acceptance.ledger_errors(data, root), [])
+            for count in (1, 3):
+                file.write_text('fn real_case() {' + 'assert!(ok);' * count + '}', encoding="utf-8")
+                self.assertTrue(any(e.startswith("L04") for e in check_session_acceptance.ledger_errors(data, root)))
+            file.write_text(text, encoding="utf-8")
+            binding["assertion_locations"][0]["occurrences"] = True
+            self.assertTrue(any(e.startswith("L04") for e in check_session_acceptance.ledger_errors(data, root)))
+
+    def test_compile_fail_doctest_is_attached_to_its_function_and_content(self):
+        text = ('/// ```compile_fail,E0599\n'
+                '/// fn forbidden() { writer.purge(); }\n'
+                '/// ```\n#[must_use]\nfn writer() {}\n')
+        anchors = check_session_acceptance._assertion_anchors(text.splitlines(), "probe.rs", "writer")
+        self.assertEqual(len(anchors), 1)
+        moved = check_session_acceptance._assertion_anchors(
+            ("// unrelated\n" + text.replace('writer.purge();', 'writer . purge ( ) ;')).splitlines(), "probe.rs", "writer")
+        self.assertEqual(anchors[0]["assertion_sha256"], moved[0]["assertion_sha256"])
+        for changed in (text.replace('compile_fail,E0599', 'rust'),
+                        text.replace('writer.purge()', 'writer.read()'),
+                        text.replace('#[must_use]', 'fn other() {}\n#[must_use]')):
+            other = check_session_acceptance._assertion_anchors(changed.splitlines(), "probe.rs", "writer")
+            self.assertNotIn(anchors[0]["assertion_sha256"], [a["assertion_sha256"] for a in other])
+
+    def test_javascript_ast_distinguishes_markers_assertions_and_quoted_impostors(self):
+        text = ('async function main() {\n'
+                '  assert.equal(actual, 1, "oracle");\n'
+                '  pass("case: durable output");\n}\n'
+                'console.log("assert.equal(fake, 1)");\n')
+        parsed = check_session_acceptance._javascript_index(text)
+        self.assertEqual(len(parsed["assertions"]), 1)
+        self.assertEqual(parsed["assertions"][0]["function"], "main")
+        marker = next(s for s in parsed["statements"] if "case: durable output" in s["literals"])
+        changed = check_session_acceptance._javascript_index(
+            "// assert.equal(fake, 1);\n" + text.replace('actual, 1', 'actual, /* formatting */\n    1')
+            .replace('"oracle"', "'oracle'"))
+        self.assertEqual(parsed["assertions"][0]["assertion_sha256"], changed["assertions"][0]["assertion_sha256"])
+        self.assertIn(marker["statement_sha256"], [s["statement_sha256"] for s in changed["statements"]])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = check_session_acceptance._fixture(root)
+            file = root / "probe.mjs"
+            file.write_text(text, encoding="utf-8")
+            binding = data["bindings"][0]
+            binding.update(name="case: durable output",
+                           source_locations=[{"path": "probe.mjs", "statement_sha256": marker["statement_sha256"]}],
+                           assertion_locations=[{"path": "probe.mjs", **{k: v for k, v in parsed["assertions"][0].items()
+                                                if k not in ("line", "end_line")}}])
+            self.assertEqual(check_session_acceptance.ledger_errors(data, root), [])
+            for mutation, code in ((text.replace('actual, 1', 'actual, 2'), "L04"),
+                                   (text.replace('assert.equal(actual, 1, "oracle");', 'console.log("assert.equal(actual, 1)");'), "L04"),
+                                   (text.replace('case: durable output', 'different case'), "L03"),
+                                   (text + '\npass("case: durable output");\n', "L03")):
+                file.write_text(mutation, encoding="utf-8")
+                errors = check_session_acceptance.ledger_errors(data, root)
+                self.assertTrue(any(e.startswith(code) for e in errors), errors)
+
+    def test_javascript_parser_failure_is_not_a_success_or_a_regex_fallback(self):
+        from unittest import mock
+        with mock.patch.object(check_session_acceptance.subprocess, "run", side_effect=FileNotFoundError("node")):
+            with self.assertRaisesRegex(check_session_acceptance.Refused, "L02 JavaScript source"):
+                check_session_acceptance._javascript_index('// unavailable parser fixture\nassert.ok(true);')
+        with self.assertRaisesRegex(check_session_acceptance.Refused, "L02 JavaScript source"):
+            check_session_acceptance._javascript_index('function broken( {')
+        parsed = check_session_acceptance._javascript_index('throw new Error("must not execute"); assert.ok(true);')
+        self.assertEqual(len(parsed["assertions"]), 1)
 
 
 if __name__ == "__main__":

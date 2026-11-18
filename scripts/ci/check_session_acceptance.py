@@ -8,6 +8,13 @@ whose source identity was rewritten, or a suite total. This checker decides
 those questions from the ledger and the source it cites; it does not run any
 test and it is not a second runner.
 
+The symbols-v1 catalog identifies functions, named JavaScript statements and
+assertion syntax, never source line numbers. Identical assertions cited together
+carry their explicit multiplicity; Python control context distinguishes copies
+in different branches. Source relocation never rewrites execution receipts.
+Legacy catalogs retain --fix compatibility, but cannot introduce line-based
+locations into the migrated catalog.
+
 Decision table (each rule refuses with its code; ``--self-test`` executes every
 refusal against a mutated copy of a minimal ledger):
 
@@ -16,7 +23,7 @@ refusal against a mutated copy of a minimal ledger):
 | L01  | counts disagree with the cases they summarize              | refuse  |
 | L02  | a binding, group entrypoint or cited source path is absent | refuse  |
 | L03  | a clause binding names a function its file does not define | refuse  |
-| L04  | a clause binding cites no assertion, or a line without one | refuse  |
+| L04  | a cited assertion is absent, changed or ambiguous          | refuse  |
 | L05  | a clause witness is skipped, compile-only or not passed    | refuse  |
 | L06  | a witness disagrees with its receipt's source identity     | refuse  |
 | L07  | a clause-complete case leaves an oracle or control unbound | refuse  |
@@ -27,6 +34,7 @@ refusal against a mutated copy of a minimal ledger):
 | L12  | a product gap has no reason, follow-up or ignored reproducer | refuse |
 | L13  | group, binding or evidence identities collide               | refuse |
 | L14  | not-applicable without a reason or an executed refusal proof | refuse |
+| L15  | a symbols-v1 catalog contains legacy or unknown locations | refuse  |
 
 Evidence is produced by two subcommands, never by hand:
 
@@ -37,7 +45,7 @@ Evidence is produced by two subcommands, never by hand:
 ``record`` runs ARGV (a verbose unittest run or a cargo nextest run), keeps its
 log and receipt under ``target/session-acceptance-evidence/ID/`` and appends a
 registry entry with exactly the fields E11/E12/E15 carry. ``bind`` locates the
-test and its assertion lines in the tree, cites the evidence and the executed
+function and fingerprints its assertions, cites the evidence and the executed
 case, adds the id to the covered case and refuses unless the whole ledger still
 validates. Evidence state and slices stay a reviewed edit. ``record`` refuses:
 
@@ -50,12 +58,30 @@ validates. Evidence state and slices stay a reviewed edit. ``record`` refuses:
 | R05  | HEAD or the tree changed while the command ran              |
 | R06  | the id or its receipt directory already exists              |
 | R07  | the log does not name every case its summary counts         |
+
+Every refusal is printed with its next step (``remedy``). One cause is purely
+mechanical: an edit above a bound test moves its definition and assertions to
+other lines (L03 ``... is not NAME`` / L04 ``... is not an assertion``).
+``--fix`` re-points such a binding at the one definition of the same name in the
+same file, and each cited assertion at the line a diff of the file against HEAD
+moves it to (an edited line: the same text nearest its old place; when neither
+holds, every assertion line of the body, as ``bind`` derives them). It never
+renames a binding, changes a path, evidence, witness, state or count, and
+refuses (writing nothing for that binding):
+
+| Code | Cause                                                       |
+| ---- | ----------------------------------------------------------- |
+| X01  | the bound name is not defined exactly once in its file      |
+| X02  | the relocated test body has no assertion line to cite       |
+| X03  | a cited line was no assertion at HEAD either (a choice)     |
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import copy
+import difflib
 import hashlib
 import json
 import os
@@ -66,10 +92,12 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from functools import lru_cache
 from pathlib import Path
 
-from _session_acceptance_locations import location_line
 from xml.etree import ElementTree
+
+import _crate_boundary_workspace as rust_source
 
 ROOT = Path(__file__).resolve().parents[2]
 LEDGER = Path("docs/design/session-execution-test-acceptance")
@@ -143,6 +171,206 @@ def _defines(lines: list[str], path: str, name: str) -> bool:
     return not path.endswith((".rs", ".py")) and any(name in line for line in lines)
 
 
+@lru_cache(maxsize=32)
+def _rust_functions(text: str) -> list[tuple[str, int, int, int]]:
+    syntax = rust_source.rust_syntax(text)
+    bodies = []
+    for match in re.finditer(r"\bfn\s+(\w+)\s*[<(]", syntax):
+        end = rust_source._rust_item_end(syntax, match.start())
+        opening = None if end is None else rust_source._rust_body_start(syntax, match.end(), end)
+        if opening is not None:
+            bodies.append((match[1], match.start(), opening, end))
+    return bodies
+
+
+def _rust_function_bodies(text: str, name: str) -> list[tuple[int, int, int]]:
+    return [(start, opening, end) for function, start, opening, end in _rust_functions(text) if function == name]
+
+
+@lru_cache(maxsize=32)
+def _python_functions(text: str) -> list[tuple[str, ast.AST]]:
+    result = []
+    def visit(node, prefix):
+        named = isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+        name = ".".join((*prefix, node.name)) if named else ""
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            result.append((name, node))
+        for child in ast.iter_child_nodes(node):
+            visit(child, (*prefix, node.name) if named else prefix)
+    visit(ast.parse(text), ())
+    return result
+
+
+@lru_cache(maxsize=32)
+def _javascript_index(text: str) -> dict:
+    # Reuse the repository's pinned TypeScript parser; quoted code and comments
+    # must never become assertions. Parse only, without running the cited E2E.
+    try:
+        result = subprocess.run(["node", str(ROOT / "scripts/ci/session_acceptance_source.mjs")],
+                                input=text, text=True, encoding="utf-8", capture_output=True, timeout=30)
+        if result.returncode:
+            raise ValueError(result.stderr.strip())
+        return json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        raise Refused(f"L02 JavaScript source could not be parsed with the pinned repository tools: {error}") from error
+
+
+def _function_spans(lines: list[str], path: str, name: str) -> list[tuple[int, int]]:
+    """Exact function bodies; comments and quoted function names are not definitions."""
+    if not isinstance(name, str) or not name:
+        return []
+    text = "\n".join(lines)
+    if path.endswith(".py"):
+        try:
+            functions = _python_functions(text)
+        except SyntaxError:
+            return []
+        return [(node.lineno, node.end_lineno) for qualified, node in functions
+                if qualified == name or "." not in name and node.name == name]
+    if path.endswith((".mjs", ".js")):
+        return [(node["line"], node["end_line"]) for node in _javascript_index(text)["functions"]
+                if node["function"] == name]
+    if not path.endswith(".rs"):
+        return []
+    return [(text.count("\n", 0, start) + 1, text.count("\n", 0, end) + 1)
+            for start, _opening, end in _rust_function_bodies(text, name)]
+
+
+def _rust_assertion_digest(text: str) -> str:
+    """Ignore formatting/comments, preserving every string and character literal byte."""
+    text = rust_source.rust_without_comments(text)
+    parts, cursor = [], 0
+    while cursor < len(text):
+        match = rust_source._RUST_LEXEME_START.search(text, cursor)
+        if match is None:
+            parts.append(re.sub(r"\s+", "", text[cursor:]))
+            break
+        start = match.start()
+        parts.append(re.sub(r"\s+", "", text[cursor:start]))
+        end = rust_source._raw_string_end(text, start)
+        if end is None and text[start] == '"':
+            end = rust_source._quoted_string_end(text, start)
+        if end is None and text[start] == "'":
+            end = rust_source._character_literal_end(text, start)
+        end = end if end is not None else start + 1
+        parts.append(text[start:end])
+        cursor = end
+    canonical = "".join(parts)
+    if canonical[-2:-1] == "," and canonical[-1:] in (")", "]", "}"):
+        canonical = canonical[:-2] + canonical[-1]
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _rust_declaration_prefix(syntax: str) -> bool:
+    syntax = syntax.strip()
+    while syntax.startswith("#"):
+        end = rust_source._outer_attribute_end(syntax, 0)
+        if end is None:
+            return False
+        syntax = syntax[end:].strip()
+    return re.fullmatch(r"(?:(?:pub(?:\s*\([^)]*\))?|async|const|unsafe)\s*)*", syntax) is not None
+
+
+def _rust_test_identity(text: str, function: str) -> tuple[str, list[str]]:
+    """The current test's body and attached attributes, independent of file layout."""
+    bodies = _rust_function_bodies(text, function)
+    if len(bodies) != 1:
+        return "", []
+    start, _opening, end = bodies[0]
+    syntax = rust_source.rust_syntax(text)
+    modifiers = re.search(r"(?:(?:pub(?:\s*\([^)]*\))?|async|const|unsafe)\s+)+$", syntax[:start])
+    declaration = modifiers.start() if modifiers else start
+    attributes = []
+    for match in re.finditer(r"#\s*\[", syntax[:start]):
+        through = rust_source._outer_attribute_end(syntax, match.start())
+        if through is not None and _rust_declaration_prefix(syntax[through:start]):
+            attributes.append(syntax[match.start():through])
+    return _rust_assertion_digest(text[declaration:end]), attributes
+
+
+def _rust_doc_assertions(text: str, function: str) -> list[dict]:
+    bodies = _rust_function_bodies(text, function)
+    if len(bodies) != 1:
+        return []
+    start = bodies[0][0]
+    groups = list(re.finditer(r"(?m)(?:^[ \t]*///[^\n]*(?:\n|$))+", text[:start]))
+    if not groups:
+        return []
+    group = groups[-1]
+    if not _rust_declaration_prefix(rust_source.rust_syntax(text[group.end():start])):
+        return []
+    doc = re.sub(r"(?m)^[ \t]*/// ?", "", group[0])
+    anchors = []
+    for block in re.finditer(r"(?m)^```(compile_fail[^\n]*)\n(.*?)^```", doc, re.DOTALL):
+        digest = hashlib.sha256((block[1].strip() + ":" + _rust_assertion_digest(block[2])).encode()).hexdigest()
+        anchors.append({"line": text.count("\n", 0, group.start()) + doc.count("\n", 0, block.start()) + 1,
+                        "function": function, "assertion_sha256": digest})
+    return anchors
+
+
+def _assertion_anchors(lines: list[str], path: str, function: str) -> list[dict]:
+    text = "\n".join(lines)
+    if path.endswith((".mjs", ".js")):
+        parsed = _javascript_index(text)
+        if function != "<module>" and len(_function_spans(lines, path, function)) != 1:
+            return []
+        return [node for node in parsed["assertions"] if node["function"] == function]
+    spans = _function_spans(lines, path, function)
+    if len(spans) != 1:
+        return []
+    first, last = spans[0]
+    anchors = []
+    if path.endswith(".py"):
+        tree = ast.parse(text)
+        parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+        target = next(node for node in ast.walk(tree)
+                      if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.lineno == first)
+        for node in ast.walk(tree):
+            if not (first <= getattr(node, "lineno", 0) <= last):
+                continue
+            if isinstance(node, ast.Call) and ASSERTION.search(ast.unparse(node.func) + "("):
+                assertion = parents[node] if isinstance(parents.get(node), ast.Expr) else node
+            elif isinstance(node, ast.Assert):
+                assertion = node
+            else:
+                continue
+            current = parents.get(node)
+            while current is not None and not isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                current = parents.get(current)
+            if current is not target:
+                continue
+            digest = hashlib.sha256(ast.dump(assertion, include_attributes=False).encode("utf-8")).hexdigest()
+            context, current = [], parents.get(assertion)
+            while current is not None and not isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if isinstance(current, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.ExceptHandler)):
+                    header = copy.copy(current)
+                    for field in ("body", "orelse", "finalbody"):
+                        if hasattr(header, field):
+                            setattr(header, field, [])
+                    context.append(ast.dump(header, include_attributes=False))
+                current = parents.get(current)
+            anchors.append({"line": assertion.lineno, "end_line": assertion.end_lineno,
+                            "function": function, "assertion_sha256": digest,
+                            "context_sha256": hashlib.sha256(json.dumps(context).encode()).hexdigest()})
+    else:
+        syntax = rust_source.rust_syntax(text)
+        _start, offset, through = _rust_function_bodies(text, function)[0]
+        for match in ASSERTION.finditer(syntax, offset, through):
+            opening = match.end() if syntax[match.end() - 1] != "(" else match.end() - 1
+            while opening < len(syntax) and syntax[opening].isspace():
+                opening += 1
+            if opening >= len(syntax) or syntax[opening] not in "([{":
+                continue
+            delimiter = syntax[opening]
+            end = rust_source._balanced_end(syntax, opening, delimiter, {"(": ")", "[": "]", "{": "}"}[delimiter])
+            if end is not None:
+                anchors.append({"line": syntax.count("\n", 0, match.start()) + 1,
+                                "function": function,
+                                "assertion_sha256": _rust_assertion_digest(text[match.start():end])})
+        anchors += _rust_doc_assertions(text, function)
+    return anchors
+
+
 def _witness_errors(binding: dict, registry: dict, root: Path) -> list[str]:
     errors = []
     for witness in binding["execution_witnesses"]:
@@ -179,39 +407,67 @@ def _witness_errors(binding: dict, registry: dict, root: Path) -> list[str]:
     return errors
 
 
-def _binding_errors(binding: dict, registry: dict, root: Path, cache: dict) -> list[str]:
+def _binding_errors(binding: dict, registry: dict, root: Path, cache: dict, symbols: bool = False) -> list[str]:
     errors = []
     for location in binding["source_locations"]:
         lines = _source_lines(root, location["path"], cache)
         if lines is None:
             errors.append(f"L02 {binding['id']} source {location['path']} is absent")
+        elif location.get("statement_sha256") and location["path"].endswith((".mjs", ".js")):
+            statements = _javascript_index("\n".join(lines))["statements"]
+            matches = [node for node in statements if node["statement_sha256"] == location["statement_sha256"]
+                       and any(binding["name"] in literal for literal in node["literals"])]
+            if len(matches) != 1:
+                errors.append(f"L03 {binding['id']} {location['path']} does not uniquely define {binding['name']}")
         elif not _defines(lines, location["path"], binding["name"]):
             errors.append(f"L03 {binding['id']} {location['path']} does not define {binding['name']}")
-        elif binding["relation"] == CLAUSE_RELATION:
-            line = location_line(root, LEDGER, binding, "source_locations", location, lines,
-                                 lambda text: binding["name"] in text, cache)
-            if line is None or not (0 < line <= len(lines)) or binding["name"] not in lines[line - 1]:
-                errors.append(f"L03 {binding['id']} {location['path']}:{line} is not {binding['name']}")
+        elif location.get("function") or binding["relation"] == CLAUSE_RELATION:
+            function = location.get("function")
+            if function is not None:
+                if (not isinstance(function, str) or function.rsplit(".", 1)[-1] != binding["name"]
+                        or len(_function_spans(lines, location["path"], function)) != 1):
+                    errors.append(f"L03 {binding['id']} {location['path']} does not uniquely define {binding['name']}")
+            else:
+                line = location.get("line", 0)
+                if not (0 < line <= len(lines)) or binding["name"] not in lines[line - 1]:
+                    errors.append(f"L03 {binding['id']} {location['path']}:{line} is not {binding['name']}")
+        if symbols and ("line" in location or not (location.get("function") or location.get("statement_sha256"))):
+            errors.append(f"L15 {binding['id']} source must use a symbol or statement anchor, without a line number")
+        if symbols and "statement_sha256" in location and (location.get("function") or not location["path"].endswith((".mjs", ".js"))):
+            errors.append(f"L15 {binding['id']} statement anchors are only valid for named JavaScript cases")
     if binding["relation"] == GAP_RELATION:
         for location in binding["source_locations"]:
             lines = _source_lines(root, location["path"], cache) or []
-            line = location.get("line", 0)
+            spans = _function_spans(lines, location["path"], location.get("function", ""))
+            line = spans[0][0] if len(spans) == 1 else location.get("line", 0)
             window = lines[max(0, line - 4):line]
             if not any(IGNORED.search(text) for text in window):
                 errors.append(f"L12 {binding['id']} reproducer is not ignored as a product gap")
         if binding["execution_witnesses"]:
             errors.append(f"L12 {binding['id']} counts a gap reproducer as execution evidence")
-    if binding["relation"] == CLAUSE_RELATION:
-        sites = binding.get("assertion_locations", [])
-        if not sites:
+    sites = binding.get("assertion_locations", [])
+    if binding["relation"] == CLAUSE_RELATION or symbols:
+        if not sites and binding["relation"] == CLAUSE_RELATION:
             errors.append(f"L04 {binding['id']} cites no assertion")
         for site in sites:
             lines = _source_lines(root, site["path"], cache)
-            line = location_line(root, LEDGER, binding, "assertion_locations", site, lines or [],
-                                 ASSERTION.search, cache)
-            if lines is None or line is None or not (0 < line <= len(lines)) or not ASSERTION.search(lines[line - 1]):
+            if symbols and ("line" in site or not site.get("function") or not site.get("assertion_sha256")):
+                errors.append(f"L15 {binding['id']} assertion must use a function and syntax digest, without a line number")
+            if "function" in site or "assertion_sha256" in site:
+                key = (site["path"], site.get("function"))
+                if key not in cache:
+                    cache[key] = _assertion_anchors(lines or [], site["path"], site.get("function", ""))
+                matches = [anchor for anchor in cache[key]
+                           if anchor["assertion_sha256"] == site.get("assertion_sha256")
+                           and ("context_sha256" not in site or anchor.get("context_sha256") == site["context_sha256"])]
+                expected = site.get("occurrences", 1)
+                if type(expected) is not int or expected < 1 or len(matches) != expected:
+                    errors.append(f"L04 {binding['id']} {site['path']}::{site.get('function')} does not uniquely contain the cited assertion")
+                continue
+            line = site.get("line", 0)
+            if lines is None or not (0 < line <= len(lines)) or not ASSERTION.search(lines[line - 1]):
                 errors.append(f"L04 {binding['id']} {site['path']}:{line} is not an assertion")
-        if not binding["execution_witnesses"]:
+        if binding["relation"] == CLAUSE_RELATION and not binding["execution_witnesses"]:
             errors.append(f"L05 {binding['id']} has no execution witness")
     return errors + _witness_errors(binding, registry, root)
 
@@ -273,6 +529,8 @@ def ledger_errors(data: dict, root: Path = ROOT, frozen: dict | None = None) -> 
     registry = {e["id"]: e for e in data["evidence_registry"]}
     cache: dict = {}
     errors = []
+    if data["catalog"].get("binding_format") not in (None, "symbols-v1"):
+        errors.append("L15 catalog has an unknown binding format")
     tally = Counter(case["evidence_state"] for _group, case in _cases(data))
     counts = data["catalog"]["counts"]
     if dict(tally) != {k: v for k, v in counts["case_evidence_states"].items() if v}:
@@ -289,7 +547,11 @@ def ledger_errors(data: dict, root: Path = ROOT, frozen: dict | None = None) -> 
             errors.append(f"L02 {group['id']} entrypoint {group['entrypoint']} is absent")
         errors += _case_errors(case, bindings, gates_closed)
     for binding in data["bindings"]:
-        errors += _binding_errors(binding, registry, root, cache)
+        try:
+            errors += _binding_errors(binding, registry, root, cache,
+                                      data["catalog"].get("binding_format") == "symbols-v1")
+        except Refused as refusal:
+            errors.append(f"{refusal} ({binding['id']})")
     for entry in data["evidence_registry"]:
         recorded = entry.get("entry_sha256")
         if recorded is not None and recorded != entry_digest(entry):
@@ -624,15 +886,16 @@ def bind_test(root: Path, binding_id: str, name: str, source: str, evidence_id: 
     starts = [number for number, line in enumerate(lines, 1) if regex.search(line)]
     if len(starts) != 1:
         raise Refused(f"L03 {source} defines {name} {len(starts)} times; bind exactly one definition")
-    asserts = [number for number in _test_body(lines, starts[0], source)
-               if ASSERTION.search(lines[number - 1])]
+    anchors = _assertion_anchors(lines, source, name)
+    asserts = [anchor["line"] for anchor in anchors]
     if not asserts:
         raise Refused(f"L04 {name} in {source} has no assertion line to cite")
     binding = {
         "name": name,
-        "source_locations": [{"path": source, "line": starts[0],
+        "source_locations": [{"path": source, "function": name,
                               "file_sha256": hashlib.sha256(file.read_bytes()).hexdigest()}],
-        "assertion_locations": [{"path": source, "line": number} for number in asserts],
+        "assertion_locations": [{"path": source, **{key: value for key, value in anchor.items() if key not in ("line", "end_line")}}
+                                for anchor in anchors],
         "execution_witnesses": [{
             "evidence": evidence_id, "case": case, "package": package, "target": target,
             "result": "passed", "skipped": False, "source_head": evidence["source"]["head"],
@@ -665,6 +928,203 @@ def bind_test(root: Path, binding_id: str, name: str, source: str, evidence_id: 
     _write_json(part_path, json.loads(part_path.read_text(encoding="utf-8")) + [binding])
     _write_json(owner[0], owner[1])
     return binding
+
+
+FIX = "python3 scripts/ci/check_session_acceptance.py --fix"
+DRIFT = re.compile(r"^L0[34] (?P<binding>\S+) (?P<path>[^\s:]+):(?P<line>\d+) is not ")
+
+
+def _part_holding(root: Path, key: str, identity: str) -> str:
+    """The ledger part file that holds row ``identity`` of ``key``, for a message."""
+    for path in _part_files(root, key):
+        try:
+            rows = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if key == "groups":
+            if any(row["id"] == identity or any(case["id"] == identity for case in row["cases"])
+                   for row in rows):
+                return path.relative_to(root).as_posix()
+        elif any(row.get("id") == identity for row in rows):
+            return path.relative_to(root).as_posix()
+    return (LEDGER / "catalog.json").as_posix()
+
+
+def remedy(error: str, root: Path = ROOT) -> str:
+    """The one next step for a refusal: a command, or the decision and where to record it."""
+    code, _, rest = error.partition(" ")
+    subject = rest.split(" ", 1)[0]
+    try:
+        if DRIFT.match(error):
+            return f"the test moved within its file; run `{FIX}` to re-point {subject} at it"
+        if code == "L03":
+            if "does not uniquely define" in error:
+                return "select an unambiguous function and bind its executed case again; changing a line number cannot restore its identity"
+            name = error.rsplit(" ", 1)[-1]
+            return (f"{name} is gone from that file. Decide: renamed -> set {subject}.name and run `{FIX}` "
+                    "(its evidence still names the old case; record and bind again if the body changed); "
+                    f"moved to another file -> change {subject}.source_locations/assertion_locations paths "
+                    f"and run `{FIX}`; deleted -> bind the case to a test that proves it "
+                    f"(`check_session_acceptance.py bind ...`). `git log -S '{name}' --oneline` finds the change. "
+                    f"Edit {_part_holding(root, 'bindings', subject)}")
+        if code == "L02" and " source " in error:
+            return (f"the cited file moved or was deleted; `git log --follow --name-status -- <old path>` "
+                    f"finds it. Update {subject}'s paths in {_part_holding(root, 'bindings', subject)}, "
+                    f"then run `{FIX}`")
+        if code == "L02" and " entrypoint " in error:
+            return f"point {subject}.entrypoint at the group's current owner file in {_part_holding(root, 'groups', subject)}"
+        if code == "L02":
+            return "record the evidence first (`check_session_acceptance.py record ...`) or bind an existing id"
+        if code == "L04":
+            if "does not uniquely contain" in error:
+                return "review the missing, changed or duplicated assertion and record/bind a fresh execution; line-number repair cannot validate it"
+            return (f"cite an assertion line of {subject}'s test body in "
+                    f"{_part_holding(root, 'bindings', subject)}, or bind it again with `check_session_acceptance.py bind`")
+        if code == "L11":
+            return (f"evidence entries are immutable: restore {subject} from `git show HEAD:{LEDGER.as_posix()}/<registry part>`; "
+                    "new evidence needs a new id from `check_session_acceptance.py record`")
+        if code == "L01":
+            return (f"if the case state change is intended, write the counts the cases produce into "
+                    f"{(LEDGER / 'catalog.json').as_posix()} counts; otherwise restore the case state")
+        if code in ("L05", "L06"):
+            return ("re-record a passing run with `check_session_acceptance.py record ...` and rebind with "
+                    "`check_session_acceptance.py bind ...`; a witness is never edited by hand")
+        if code in ("L07", "L08", "L09", "L10", "L12", "L14"):
+            return (f"decide the case's evidence state in {_part_holding(root, 'groups', subject)}: bind what it "
+                    "still lacks, or record the reason the decision table asks for")
+        if code == "L13":
+            return "give the duplicated row a new id"
+        if code == "L15":
+            return "use the catalog's symbols-v1 function/statement and assertion digests; line-number repair cannot establish proof identity"
+    except (OSError, ValueError, KeyError):
+        pass
+    return "see the decision table in scripts/ci/check_session_acceptance.py"
+
+
+def report(errors: list[str], root: Path = ROOT) -> str:
+    """Every refusal with its next step, then the one command when some are mechanical."""
+    lines = [f"session-acceptance: {error}\n  next: {remedy(error, root)}" for error in errors]
+    fixable = sum(bool(DRIFT.match(error)) for error in errors)
+    if fixable:
+        lines.append(f"session-acceptance: {fixable} of {len(errors)} refusal(s) are line drift; "
+                     f"run `{FIX}`, review the diff, and stage {LEDGER.as_posix()}/")
+    return "\n".join(lines)
+
+
+def _head_lines(root: Path, path: str) -> list[str] | None:
+    import formal_sources
+
+    try:
+        if not formal_sources.git_output(root, "ls-tree", "--name-only", "HEAD", "--", path).strip():
+            return None
+        return formal_sources.git_output(root, "show", f"HEAD:{path}").decode("utf-8").splitlines()
+    except (OSError, ValueError, subprocess.CalledProcessError, formal_sources.SourceError):
+        return None
+
+
+def _relocated_assertions(binding: dict, path: str, lines: list[str], start: int,
+                          head: list[str] | None) -> tuple[list[int], str]:
+    """Each cited assertion where the same line moved since HEAD, else every body assertion.
+
+    A cited line may sit in a helper the test calls, outside its body, so the
+    move is read from a line diff of the whole file against HEAD; an edited
+    line is found by its unchanged text nearest to where it would be.
+    """
+    body = [number for number in _test_body(lines, start, path) if ASSERTION.search(lines[number - 1])]
+    old_start = next((location["line"] for location in binding["source_locations"]
+                      if location["path"] == path), 0)
+    sites = [site for site in binding.get("assertion_locations", []) if site["path"] == path]
+    if head and 0 < old_start <= len(head) and binding["name"] in head[old_start - 1]:
+        unchanged: dict[int, int] = {}
+        matcher = difflib.SequenceMatcher(None, head, lines, autojunk=False)
+        for tag, old, old_end, new, _new_end in matcher.get_opcodes():
+            if tag == "equal":
+                unchanged.update({old + offset + 1: new + offset + 1 for offset in range(old_end - old)})
+        mapped = []
+        for site in sites:
+            line = site.get("line", 0)
+            text = head[line - 1].strip() if 0 < line <= len(head) else ""
+            if not ASSERTION.search(text):
+                # HEAD already cited a non-assertion: a choice, not a move.
+                raise Refused(f"X03 {binding['id']}: {path}:{line} was not an assertion at HEAD either; "
+                              "choose the assertion lines by hand")
+            if line in unchanged:
+                mapped.append(unchanged[line])
+                continue
+            matches = [number for number, current in enumerate(lines, 1) if current.strip() == text]
+            if not matches:
+                break
+            expected = start + (line - old_start)
+            mapped.append(min(matches, key=lambda number: (abs(number - expected), number)))
+        else:
+            return mapped, "same assertion lines"
+    return body, "every assertion of the body, as `bind` derives them"
+
+
+def relocate_bindings(root: Path = ROOT) -> tuple[list[str], list[str]]:
+    """Re-point bindings whose test moved within its file; write only line numbers.
+
+    Returns (what moved, what was refused). A refusal leaves its binding as it was.
+    """
+    moved, refused = [], []
+    cache: dict = {}
+    data = _load(root)
+    by_id = {binding["id"]: binding for binding in data["bindings"]}
+    stale = sorted({match["binding"] for error in ledger_errors(data, root)
+                    if (match := DRIFT.match(error))})
+    for identity in stale:
+        binding = by_id[identity]
+        updated, notes = copy.deepcopy(binding), []
+        try:
+            for location in updated["source_locations"]:
+                path = location["path"]
+                lines = _source_lines(root, path, cache)
+                if lines is None:
+                    continue
+                regex = re.compile(DEFINITION.format(name=re.escape(binding["name"])))
+                starts = [number for number, line in enumerate(lines, 1) if regex.search(line)]
+                if len(starts) != 1:
+                    raise Refused(f"X01 {identity}: {path} defines {binding['name']} {len(starts)} times; "
+                                  "bind exactly one definition by hand")
+                how = "definition only"
+                if updated["relation"] == CLAUSE_RELATION:
+                    assertions, how = _relocated_assertions(binding, path, lines, starts[0],
+                                                            _head_lines(root, path))
+                    if not assertions:
+                        raise Refused(f"X02 {identity}: {binding['name']} in {path} has no assertion line to cite")
+                    kept = [site for site in updated.get("assertion_locations", []) if site["path"] != path]
+                    updated["assertion_locations"] = kept + [{"path": path, "line": number}
+                                                             for number in assertions]
+                notes.append(f"{identity} {binding['name']}: {path}:{location['line']} -> {starts[0]} ({how})")
+                location["line"] = starts[0]
+        except Refused as refusal:
+            refused.append(str(refusal))
+            continue
+        by_id[identity] = updated
+        moved += notes
+    if not moved:
+        return moved, refused
+    for path in _part_files(root, "bindings"):
+        rows = json.loads(path.read_text(encoding="utf-8"))
+        rewritten = [by_id.get(row["id"], row) for row in rows]
+        if rewritten != rows:
+            _write_json(path, rewritten)
+    return moved, refused
+
+
+def fix(root: Path = ROOT) -> int:
+    moved, refused = relocate_bindings(root)
+    for line in moved:
+        print(f"session-acceptance --fix: relocated {line}")
+    for line in refused:
+        print(f"session-acceptance --fix: refused {line}", file=sys.stderr)
+    errors = ledger_errors(_load(root), root, committed_registry(root))
+    if errors:
+        print(report(errors, root), file=sys.stderr)
+        return 1
+    if moved:
+        print(f"session-acceptance --fix: the ledger validates; review and stage {LEDGER.as_posix()}/")
+    return 1 if refused else 0
 
 
 def _subcommand(argv: list[str]) -> int:
@@ -706,14 +1166,16 @@ def _subcommand(argv: list[str]) -> int:
 def main(argv: list[str]) -> int:
     if argv == ["--self-test"]:
         return self_test()
+    if argv == ["--fix"]:
+        return fix(ROOT)
     if argv[:1] in (["record"], ["bind"]):
         return _subcommand(argv)
     if argv:
-        print("usage: check_session_acceptance.py [--self-test | record ... | bind ...]", file=sys.stderr)
+        print("usage: check_session_acceptance.py [--self-test | --fix | record ... | bind ...]", file=sys.stderr)
         return 2
     errors = ledger_errors(_load(ROOT), ROOT, committed_registry(ROOT))
-    for error in errors:
-        print(f"session-acceptance: {error}", file=sys.stderr)
+    if errors:
+        print(report(errors, ROOT), file=sys.stderr)
     return 1 if errors else 0
 
 
