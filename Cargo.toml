@@ -23,6 +23,7 @@ license = "Apache-2.0"
 sdk_semver_baseline = "bc827fddd1560d2bc3edc6624118b17bcedf31aa"
 
 [workspace.dependencies]
+awaken-object-storage = { path = "crates/platform/storage/awaken-object-storage", version = "1.0.0" }
 awaken-conversation = { path = "crates/sdk/runtime/awaken-conversation", version = "0.1.0" }
 awaken-process-win32 = { path = "crates/sdk/support/awaken-process-win32", version = "1.0.0" }
 awaken-plugin-composition = { path = "crates/apps/awaken-plugin-composition" }
