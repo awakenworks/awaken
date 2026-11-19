@@ -57,9 +57,13 @@ pub mod memory;
 #[cfg(all(feature = "durable", not(any(test, feature = "test-support"))))]
 mod memory;
 #[cfg(feature = "durable")]
+mod object;
 #[cfg(feature = "durable")]
+pub use object::ObjectDispatchPartition;
 #[cfg(feature = "durable")]
+mod object_router;
 #[cfg(feature = "durable")]
+pub use object_router::ObjectDispatchStore;
 #[cfg(feature = "durable")]
 mod postgres;
 #[cfg(feature = "durable")]
