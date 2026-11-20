@@ -49,7 +49,7 @@ pub use model_configuration::{
 pub use model_routing::{build_model_route_router, scenario_model};
 pub use scenario_platform::build_unscoped_resource_router;
 pub use web::build_management_web_service;
-pub use worker::run_echo_worker;
+pub use worker::{run_echo_worker, run_worker_with_model};
 
 mod scenario_shell;
 
@@ -404,7 +404,7 @@ pub async fn build_probe_router(
     let binding = ModelBinding::parse("scenario", &model_ref, "native")
         .unwrap_or_else(|error| panic!("scenario model `{model_ref}`: {error}"));
     let snapshot = ExecutableAgentSnapshot::builder("assistant")
-        .resolved_model(ResolvedModelCandidate::host(binding))
+        .resolved_model(ResolvedModelCandidate::host(binding.clone()))
         .metadata(awaken_runtime_contract::snapshot::AgentSnapshotMetadata {
             source: awaken_runtime_contract::snapshot::AgentConfigRevisionRef {
                 agent_id: AgentId("assistant".into()),
@@ -414,7 +414,19 @@ pub async fn build_probe_router(
         })
         .agent_bindings(ask_tool_bindings("write"))
         .build();
-    let publication = fixed_agent_publication([snapshot]);
+    let max1_snapshot = ExecutableAgentSnapshot::builder("assistant-max1")
+        .resolved_model(ResolvedModelCandidate::host(binding))
+        .max_steps(1)
+        .metadata(awaken_runtime_contract::snapshot::AgentSnapshotMetadata {
+            source: awaken_runtime_contract::snapshot::AgentConfigRevisionRef {
+                agent_id: AgentId("assistant-max1".into()),
+                revision: 1,
+            },
+            ..Default::default()
+        })
+        .agent_bindings(ask_tool_bindings("write"))
+        .build();
+    let publication = fixed_agent_publication([snapshot, max1_snapshot]);
     let platform = resource_host(model, model_ref, trace_file_present)
         .await
         .map_dependencies(|host| host.with_agent_publications(publication.clone()));
@@ -460,6 +472,11 @@ const FAKE_ACP_JSONRPC_SCRIPT: &str = "runtime=${AWAKEN_MATRIX_RUNTIME:-unknown}
               request_permission;; \
             *matrix-hitl*) \
               request_permission;; \
+            *matrix-review-kinds*) \
+              for k in read edit delete move search execute think fetch switch_mode other; do \
+                printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"matrix-permission-call\",\"title\":\"review-%s\",\"kind\":\"%s\",\"locations\":[{\"path\":\"matrix.txt\",\"line\":7}],\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"review text\"}},{\"type\":\"diff\",\"path\":\"matrix.txt\",\"oldText\":\"before\",\"newText\":\"after\"},{\"type\":\"terminal\",\"terminalId\":\"term-1\"}]}}}\\n' \"$k\" \"$k\"; \
+              done; \
+              printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"toolCall\":{\"toolCallId\":\"matrix-permission-call\",\"title\":\"write\",\"kind\":\"edit\",\"rawInput\":{\"path\":\"matrix.txt\"},\"locations\":[{\"path\":\"matrix.txt\",\"line\":7}],\"content\":[{\"type\":\"diff\",\"path\":\"matrix.txt\",\"oldText\":\"before\",\"newText\":\"after\"},{\"type\":\"terminal\",\"terminalId\":\"term-1\"}]},\"options\":[{\"optionId\":\"ok\",\"name\":\"Allow\",\"kind\":\"allow_always\"},{\"optionId\":\"no\",\"name\":\"Reject\",\"kind\":\"reject_always\"}]}}';; \
             *matrix-error*) printf '%s\\n' 'not-json: deterministic ACP adapter failure'; exit 0;; \
             *matrix-interrupt*) while :; do :; done; \
               printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"matrix-%s-uncancelled\"}}}}\\n' \"$runtime\"; \
@@ -1433,6 +1450,7 @@ pub async fn build_config_router(
         awaken_protocol_managed_testkit::environment_fixture(awaken_time::system_clock())
             .application,
         Arc::new(awaken_admin_assistant::TracingAuditSink),
+        Arc::new(awaken_resource_application::CanonicalSkillBundlePreparer),
     );
     let host = resource_host_with_deployment(model, model_ref, deployment, trace_file_present)
         .await

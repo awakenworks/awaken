@@ -64,14 +64,12 @@ async fn app(lifecycle: awaken_service_lifecycle::ServiceLifecycle) -> Router {
     };
     AUTHORITY_INSTALLED
         .get_or_init(|| async {
-            let authority = awaken_process_startup::scenario_runtime_authority(
+            awaken_scenario_host::install_scenario_runtime_authority(
                 &deployment.coordinator_storage(),
                 awaken_time::system_clock(),
             )
             .await
-            .expect("select Coordinator-owned durable Scenario Runtime");
-            awaken_scenario_host::install_scenario_runtime_authority(authority)
-                .expect("install the single Scenario Runtime authority");
+            .expect("install the single Coordinator-owned Scenario Runtime authority");
         })
         .await;
     build_router_with_deployment(

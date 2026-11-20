@@ -68,7 +68,7 @@ impl ManagedState {
         id: &str,
         body: crate::types::resource::ResourceManifestReplaceParams,
         idempotency_key: Option<String>,
-        expected_resource_revision: Option<u64>,
+        expected_resource_version: Option<String>,
         request_fingerprint: String,
     ) -> Result<crate::types::resource::SessionResourceManifest, StateError> {
         let request = awaken_session_application::SessionResourceManifestRequest {
@@ -77,7 +77,7 @@ impl ManagedState {
                 .iter()
                 .map(crate::types::resource::ResourceInput::to_input_request)
                 .collect(),
-            expected_resource_revision,
+            expected_resource_version,
             idempotency_key,
             request_fingerprint,
         };
@@ -88,14 +88,21 @@ impl ManagedState {
             ))
             .await,
         )?;
-        Ok(Self::resource_manifest_view(&outcome.session))
+        Self::resource_manifest_view(&outcome.session)
     }
 
     fn resource_manifest_view(
         session: &awaken_session_contract::PersistedSession,
-    ) -> crate::types::resource::SessionResourceManifest {
+    ) -> Result<crate::types::resource::SessionResourceManifest, StateError> {
         let applying = session.resources.pending.is_some();
-        crate::types::resource::SessionResourceManifest {
+        Ok(crate::types::resource::SessionResourceManifest {
+            etag: format!(
+                "\"{}\"",
+                session
+                    .resources
+                    .mutation_fingerprint()
+                    .map_err(|error| StateError::Run(RunError::internal(error.to_string())))?
+            ),
             desired_revision: session.resources.revision,
             applied_revision: session.resources.active_revision(),
             phase: if applying {
@@ -110,7 +117,7 @@ impl ManagedState {
                 .iter()
                 .map(|input| resolved_resource_dto(session.session_id.as_str(), input))
                 .collect(),
-        }
+        })
     }
 
     fn map_resource_manifest_error(
@@ -173,9 +180,9 @@ impl ManagedState {
     pub async fn list_resources(
         &self,
         id: &str,
-    ) -> Result<(u64, Vec<crate::types::resource::SessionResource>), StateError> {
+    ) -> Result<(String, Vec<crate::types::resource::SessionResource>), StateError> {
         let observation = observe_resource_manifest(self, id).await?;
-        Ok((observation.revision, observation.manifest.resources))
+        Ok((observation.manifest.etag, observation.manifest.resources))
     }
 
     pub async fn create_resource(
@@ -269,7 +276,7 @@ pub(crate) async fn observe_resource_manifest(
 ) -> Result<crate::types::resource::SessionResourceObservation, StateError> {
     let session = state.read_persisted_session_projection(id).await?.session;
     let policy = session.baseline.resource_mutation_policy();
-    let mut manifest = ManagedState::resource_manifest_view(&session);
+    let mut manifest = ManagedState::resource_manifest_view(&session)?;
     // The watermark survives rollback; the desired/active pairs do not advance
     // unless their manifests do. The read must not pair old inputs with a new
     // attempted-generation number, nor strand the Console in Preparing.

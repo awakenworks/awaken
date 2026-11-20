@@ -351,6 +351,16 @@ awaken_session_execution_contract::neutral_role!(LiveInboxAccess for RehydrateFa
 
 #[async_trait::async_trait]
 impl awaken_session_execution_contract::RealizationRuntime for RehydrateFake {
+    async fn bind_run_free_realization_driver(
+        &self,
+        permit: awaken_session_execution_contract::SessionRealizationPermit,
+    ) -> Result<
+        awaken_session_execution_contract::SessionRealizationPermit,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        Ok(permit)
+    }
+
     fn observe_realization_request(
         &self,
     ) -> Result<
@@ -750,7 +760,7 @@ impl awaken_session_execution_contract::SessionCoordinationReads for RehydrateFa
             activity: awaken_session_contract::SessionThreadToolReplyActivity::Session {
                 prior_epoch: Some(1),
             },
-            already_applied: false,
+            observation: awaken_session_contract::SessionThreadToolReplyObservation::Fresh,
         })
     }
 

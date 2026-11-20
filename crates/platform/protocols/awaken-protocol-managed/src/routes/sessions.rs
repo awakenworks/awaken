@@ -144,7 +144,7 @@ fn session_time_v2(
 pub use profiled_run::{
     cancel_profiled_session_run, get_profiled_session_run_events,
     get_profiled_session_run_reply_receipt, get_session_event_batch_receipt,
-    resume_profiled_session_run, submit_profiled_session_run,
+    profiled_session_run_operator_router, resume_profiled_session_run, submit_profiled_session_run,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1238,12 +1238,24 @@ pub async fn get_resource_manifest(
     ManagedRequestState(state): ManagedRequestState,
     Path(id): Path<String>,
     RequiredWorkspaceScope(workspace): RequiredWorkspaceScope,
-) -> Result<Json<crate::types::resource::SessionResourceObservation>, WireErr> {
+) -> Result<
+    (
+        HeaderMap,
+        Json<crate::types::resource::SessionResourceObservation>,
+    ),
+    WireErr,
+> {
     ensure_session_scope(state.as_ref(), &id, Some(&WorkspaceScope(workspace))).await?;
-    crate::state::observe_resource_manifest(state.as_ref(), &id)
+    let observation = crate::state::observe_resource_manifest(state.as_ref(), &id)
         .await
-        .map(Json)
-        .map_err(error_response)
+        .map_err(error_response)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::ETAG,
+        HeaderValue::from_str(&observation.manifest.etag)
+            .expect("derived Resource version is a valid ETag"),
+    );
+    Ok((headers, Json(observation)))
 }
 
 /// Lower the Awaken Resource Manifest wire request into the canonical Session
@@ -1264,7 +1276,7 @@ pub async fn replace_resource_manifest(
 > {
     ensure_session_scope(state.as_ref(), &id, Some(&WorkspaceScope(workspace))).await?;
     let idempotency_key = parse_idempotency_key(&headers)?;
-    let if_match = super::parse_if_match(&headers, "Resource manifest")?;
+    let if_match = super::parse_quoted_if_match(&headers, "Resource manifest")?;
     let fingerprints = body
         .resources
         .iter()
@@ -1286,8 +1298,7 @@ pub async fn replace_resource_manifest(
     let mut response_headers = HeaderMap::new();
     response_headers.insert(
         header::ETAG,
-        HeaderValue::from_str(&format!("\"{}\"", manifest.desired_revision))
-            .expect("numeric Resource manifest revision is a valid ETag"),
+        HeaderValue::from_str(&manifest.etag).expect("derived Resource version is a valid ETag"),
     );
     Ok((response_headers, Json(manifest)))
 }
@@ -1542,12 +1553,11 @@ async fn list_resources(
     ),
     WireErr,
 > {
-    let (revision, resources) = state.list_resources(&id).await.map_err(error_response)?;
+    let (etag, resources) = state.list_resources(&id).await.map_err(error_response)?;
     let mut headers = HeaderMap::new();
     headers.insert(
         header::ETAG,
-        HeaderValue::from_str(&format!("\"{revision}\""))
-            .expect("numeric Resource manifest revision is a valid ETag"),
+        HeaderValue::from_str(&etag).expect("derived Resource version is a valid ETag"),
     );
     Ok((headers, Json(PageCursor::single(resources))))
 }

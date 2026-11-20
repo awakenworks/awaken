@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [package.metadata.awaken]
-context = "coordinator"
+context = "protocol"
 product = "platform"
 bounded_context = "protocols"
 layer = "interface"
@@ -14,6 +14,7 @@ separation = "protocol"
 protocol = "awaken-http"
 
 [dependencies]
+awaken-environment-command-headers.workspace = true
 awaken-runtime-contract.workspace = true
 awaken-session-application-contract.workspace = true
 awaken-agent-contract.workspace = true

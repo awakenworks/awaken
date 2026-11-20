@@ -299,18 +299,97 @@ impl ScenarioPlatform {
     }
 }
 
-static SCENARIO_RUNTIME_AUTHORITY: std::sync::OnceLock<
-    Arc<dyn awaken_dispatch_erasure::RuntimeAuthority>,
-> = std::sync::OnceLock::new();
+struct ScenarioRuntime {
+    authority: Arc<dyn awaken_dispatch_erasure::RuntimeAuthority>,
+    postgres: Option<ScenarioPostgres>,
+}
+
+struct ScenarioPostgres {
+    worker_directory: Arc<dyn awaken_coordinator::WorkerDirectory>,
+    work_release: awaken_process_startup::SessionWorkReleasePersistence,
+    committed_store: awaken_deployment_config::StoreKind,
+}
+
+static SCENARIO_RUNTIME: std::sync::OnceLock<ScenarioRuntime> = std::sync::OnceLock::new();
 
 /// Install the one Coordinator-owned authority selected by the scenario entry
 /// point before any router is assembled.
-pub fn install_scenario_runtime_authority(
-    authority: Arc<dyn awaken_dispatch_erasure::RuntimeAuthority>,
-) -> Result<(), std::io::Error> {
-    SCENARIO_RUNTIME_AUTHORITY
-        .set(authority)
-        .map_err(|_| std::io::Error::other("scenario runtime authority was already installed"))
+pub async fn install_scenario_runtime_authority(
+    storage: &awaken_deployment_config::CoordinatorStorage,
+    clock: Arc<dyn awaken_time::WallClock>,
+) -> Result<(), String> {
+    let (authority, postgres) = if storage.dispatch_backend
+        == awaken_deployment_config::DispatchBackend::Postgres
+    {
+        // Registered admission carries the original Registry transaction.
+        // All guarded operations use the Dispatch pool from this opener.
+        let persistence = awaken_coordinator::open_coordinator_persistence(storage, clock).await?;
+        let work_release = awaken_process_startup::SessionWorkReleasePersistence::Postgres {
+            pool: persistence
+                .postgres_pool
+                .ok_or("scenario Postgres Dispatch pool is missing")?,
+            roots: awaken_process_startup::ClaimConnectionUse::Independent,
+            work: awaken_process_startup::ClaimConnectionUse::Independent,
+        };
+        (
+            persistence.runtime_authority,
+            Some(ScenarioPostgres {
+                worker_directory: persistence.worker_directory,
+                work_release,
+                committed_store: storage.store,
+            }),
+        )
+    } else {
+        (
+            awaken_process_startup::scenario_runtime_authority(storage, clock).await?,
+            None,
+        )
+    };
+    SCENARIO_RUNTIME
+        .set(ScenarioRuntime {
+            authority,
+            postgres,
+        })
+        .map_err(|_| "scenario runtime authority was already installed".to_owned())
+}
+
+pub(crate) fn scenario_worker_directory() -> Arc<dyn awaken_coordinator::WorkerDirectory> {
+    SCENARIO_RUNTIME
+        .get()
+        .and_then(|runtime| runtime.postgres.as_ref())
+        .map(|postgres| postgres.worker_directory.clone())
+        .unwrap_or_else(awaken_coordinator::test_worker_directory)
+}
+
+pub(crate) fn scenario_worker_persistence(
+    application: &Arc<awaken_session_application::SessionApplication>,
+    clock: &Arc<dyn awaken_time::WallClock>,
+) -> (
+    awaken_process_startup::SessionWorkReleasePersistence,
+    awaken_coordinator::WorkerClaimPersistence,
+) {
+    if let Some(runtime) = SCENARIO_RUNTIME.get()
+        && let Some(postgres) = &runtime.postgres
+    {
+        let work_release = postgres.work_release.clone();
+        let claims = awaken_process_startup::worker_claimed_persistence(
+            work_release.clone(),
+            postgres.committed_store,
+            runtime.authority.clone(),
+            application.clone(),
+            clock.clone(),
+        );
+        return (work_release, claims);
+    }
+    (
+        awaken_process_startup::SessionWorkReleasePersistence::Independent,
+        awaken_coordinator::WorkerClaimPersistence::Independent,
+    )
+}
+
+fn scenario_runtime_authority()
+-> Option<&'static Arc<dyn awaken_dispatch_erasure::RuntimeAuthority>> {
+    SCENARIO_RUNTIME.get().map(|runtime| &runtime.authority)
 }
 
 /// Resolve the scenario-only process fixture into the same typed deployment
@@ -419,7 +498,7 @@ pub(crate) async fn resource_host_with_deployment(
         llm,
         model_ref,
         deployment,
-        SCENARIO_RUNTIME_AUTHORITY.get(),
+        scenario_runtime_authority(),
         trace_file_present,
         ExecutorPlacement::Registered,
     )
@@ -439,7 +518,7 @@ pub(crate) async fn resource_host_with_placement(
         llm,
         model_ref,
         deployment,
-        SCENARIO_RUNTIME_AUTHORITY.get(),
+        scenario_runtime_authority(),
         trace_file_present,
         placement,
     )
@@ -458,7 +537,7 @@ pub(crate) async fn in_process_resource_host_with_deployment(
         llm,
         model_ref,
         deployment,
-        SCENARIO_RUNTIME_AUTHORITY.get(),
+        scenario_runtime_authority(),
         trace_file_present,
         ExecutorPlacement::InProcess,
     )

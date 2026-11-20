@@ -70,7 +70,10 @@ impl CrashProcess {
             .arg(&self.test_name)
             .arg("--nocapture")
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            // Let the existing parent test runner capture a child's panic.
+            // Discarding it leaves an early exit indistinguishable from a
+            // fixture assertion, runtime failure, or database error.
+            .stderr(Stdio::inherit());
         for (name, value) in &self.environment {
             command.env(name, value);
         }

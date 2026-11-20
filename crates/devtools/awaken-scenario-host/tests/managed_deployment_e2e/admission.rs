@@ -164,6 +164,7 @@ async fn nonlocal_environment_refusals_precede_agent_reads_and_session_creation(
         let launcher = ManagedDeploymentSessionLauncher::new(managed.managed.clone());
         let outcome = launcher
             .launch(DeploymentLaunch {
+                display_name: None,
                 deployment_id: "depl_catalog_refusal".into(),
                 deployment_run_id: format!("drun_catalog_{rule}"),
                 trigger: Some(awaken_deployment_application::DeploymentTrigger::Manual),

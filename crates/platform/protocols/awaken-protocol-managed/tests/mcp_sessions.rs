@@ -139,6 +139,16 @@ awaken_session_execution_contract::neutral_role!(CapabilityRuntime for Preparing
 
 #[async_trait::async_trait]
 impl awaken_session_execution_contract::RealizationRuntime for PreparingFake {
+    async fn bind_run_free_realization_driver(
+        &self,
+        permit: awaken_session_execution_contract::SessionRealizationPermit,
+    ) -> Result<
+        awaken_session_execution_contract::SessionRealizationPermit,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        Ok(permit)
+    }
+
     fn observe_realization_request(
         &self,
     ) -> Result<
@@ -396,31 +406,46 @@ impl awaken_session_execution_contract::ThreadReads for PreparingFake {
         Ok(None)
     }
 
-    // Former `awaken_session_execution_contract::SessionRuntime` default, kept verbatim: this implementation never
-    // answered this role method with anything but the refusal below.
-    /// Read one exact committed Run through the same internally consistent
-    /// logical-Thread prefix. Settlement already owns the immutable Run id from
-    /// its guarded dispatch and must not rediscover it through a process-local
-    /// "latest Run" projection.
-    ///
-    /// The compatibility default filters the existing Thread snapshot. Shared
-    /// durable adapters override this method so a cold replica can query its
-    /// authoritative [`RunRecoverySource`](awaken_agent_contract::thread::read::recovery::RunRecoverySource)
-    /// directly by `run_id`.
+    // R0 None preserves the original fixture behavior. R1 Some refuses
+    // before any recorded-prefix read; this fake owns no transaction resource.
     async fn session_thread_run_recovery_snapshot(
         &self,
         session_id: &awaken_session_types::SessionId,
         thread_id: &str,
         run_id: &awaken_agent_contract::agent::run::Id,
+        resource: Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
     ) -> Result<
         Option<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
         awaken_runtime_contract::runs::RunError,
     > {
+        if resource.is_some() {
+            return Err(::awaken_runtime_contract::runs::RunError::unavailable(
+                "this fixture does not support retained recovery resources",
+            ));
+        }
         awaken_session_execution_contract::select_recovery_snapshot_run(
             self.session_thread_recovery_snapshot(session_id, thread_id)
                 .await?,
             run_id,
         )
+    }
+
+    async fn session_model_request_usage(
+        &self,
+        session_id: &::awaken_session_types::SessionId,
+        current: &::awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot,
+        resource: Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
+    ) -> Result<
+        Vec<::awaken_session_contract::SessionUsage>,
+        ::awaken_runtime_contract::runs::RunError,
+    > {
+        ::awaken_session_execution_contract::ThreadReads::session_model_request_usage(
+            &::awaken_session_execution_contract::NeutralRuntime,
+            session_id,
+            current,
+            resource,
+        )
+        .await
     }
 
     // Former `awaken_session_execution_contract::SessionRuntime` default, kept verbatim: this implementation never
@@ -751,6 +776,16 @@ awaken_session_execution_contract::neutral_role!(CapabilityRuntime for HotRuntim
 
 #[async_trait::async_trait]
 impl awaken_session_execution_contract::RealizationRuntime for HotRuntime {
+    async fn bind_run_free_realization_driver(
+        &self,
+        permit: awaken_session_execution_contract::SessionRealizationPermit,
+    ) -> Result<
+        awaken_session_execution_contract::SessionRealizationPermit,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        Ok(permit)
+    }
+
     fn observe_realization_request(
         &self,
     ) -> Result<
@@ -961,31 +996,46 @@ impl awaken_session_execution_contract::ThreadReads for HotRuntime {
         Ok(None)
     }
 
-    // Former `awaken_session_execution_contract::SessionRuntime` default, kept verbatim: this implementation never
-    // answered this role method with anything but the refusal below.
-    /// Read one exact committed Run through the same internally consistent
-    /// logical-Thread prefix. Settlement already owns the immutable Run id from
-    /// its guarded dispatch and must not rediscover it through a process-local
-    /// "latest Run" projection.
-    ///
-    /// The compatibility default filters the existing Thread snapshot. Shared
-    /// durable adapters override this method so a cold replica can query its
-    /// authoritative [`RunRecoverySource`](awaken_agent_contract::thread::read::recovery::RunRecoverySource)
-    /// directly by `run_id`.
+    // R0 None preserves the original fixture behavior. R1 Some refuses
+    // before any recorded-prefix read; this fake owns no transaction resource.
     async fn session_thread_run_recovery_snapshot(
         &self,
         session_id: &awaken_session_types::SessionId,
         thread_id: &str,
         run_id: &awaken_agent_contract::agent::run::Id,
+        resource: Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
     ) -> Result<
         Option<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
         awaken_runtime_contract::runs::RunError,
     > {
+        if resource.is_some() {
+            return Err(::awaken_runtime_contract::runs::RunError::unavailable(
+                "this fixture does not support retained recovery resources",
+            ));
+        }
         awaken_session_execution_contract::select_recovery_snapshot_run(
             self.session_thread_recovery_snapshot(session_id, thread_id)
                 .await?,
             run_id,
         )
+    }
+
+    async fn session_model_request_usage(
+        &self,
+        session_id: &::awaken_session_types::SessionId,
+        current: &::awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot,
+        resource: Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
+    ) -> Result<
+        Vec<::awaken_session_contract::SessionUsage>,
+        ::awaken_runtime_contract::runs::RunError,
+    > {
+        ::awaken_session_execution_contract::ThreadReads::session_model_request_usage(
+            &::awaken_session_execution_contract::NeutralRuntime,
+            session_id,
+            current,
+            resource,
+        )
+        .await
     }
 
     // Former `awaken_session_execution_contract::SessionRuntime` default, kept verbatim: this implementation never
@@ -3548,6 +3598,16 @@ async fn minting_namespace_cannot_alias_committed_truth() {
 
     #[async_trait::async_trait]
     impl awaken_session_execution_contract::RealizationRuntime for HauntedRuntime {
+        async fn bind_run_free_realization_driver(
+            &self,
+            permit: awaken_session_execution_contract::SessionRealizationPermit,
+        ) -> Result<
+            awaken_session_execution_contract::SessionRealizationPermit,
+            awaken_runtime_contract::runs::RunError,
+        > {
+            Ok(permit)
+        }
+
         fn observe_realization_request(
             &self,
         ) -> Result<
@@ -3676,31 +3736,46 @@ async fn minting_namespace_cannot_alias_committed_truth() {
             Ok(None)
         }
 
-        // Former `awaken_session_execution_contract::SessionRuntime` default, kept verbatim: this implementation never
-        // answered this role method with anything but the refusal below.
-        /// Read one exact committed Run through the same internally consistent
-        /// logical-Thread prefix. Settlement already owns the immutable Run id from
-        /// its guarded dispatch and must not rediscover it through a process-local
-        /// "latest Run" projection.
-        ///
-        /// The compatibility default filters the existing Thread snapshot. Shared
-        /// durable adapters override this method so a cold replica can query its
-        /// authoritative [`RunRecoverySource`](awaken_agent_contract::thread::read::recovery::RunRecoverySource)
-        /// directly by `run_id`.
+        // R0 None preserves the original fixture behavior. R1 Some refuses
+        // before any recorded-prefix read; this fake owns no transaction resource.
         async fn session_thread_run_recovery_snapshot(
             &self,
             session_id: &awaken_session_types::SessionId,
             thread_id: &str,
             run_id: &awaken_agent_contract::agent::run::Id,
+            resource: Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
         ) -> Result<
             Option<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
             awaken_runtime_contract::runs::RunError,
         > {
+            if resource.is_some() {
+                return Err(::awaken_runtime_contract::runs::RunError::unavailable(
+                    "this fixture does not support retained recovery resources",
+                ));
+            }
             awaken_session_execution_contract::select_recovery_snapshot_run(
                 self.session_thread_recovery_snapshot(session_id, thread_id)
                     .await?,
                 run_id,
             )
+        }
+
+        async fn session_model_request_usage(
+            &self,
+            session_id: &::awaken_session_types::SessionId,
+            current: &::awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot,
+            resource: Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
+        ) -> Result<
+            Vec<::awaken_session_contract::SessionUsage>,
+            ::awaken_runtime_contract::runs::RunError,
+        > {
+            ::awaken_session_execution_contract::ThreadReads::session_model_request_usage(
+                &::awaken_session_execution_contract::NeutralRuntime,
+                session_id,
+                current,
+                resource,
+            )
+            .await
         }
 
         // Former `awaken_session_execution_contract::SessionRuntime` default, kept verbatim: this implementation never

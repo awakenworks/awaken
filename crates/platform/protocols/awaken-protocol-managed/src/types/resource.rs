@@ -242,6 +242,8 @@ pub enum ResourceManifestPhase {
 /// SDK: none — response of the Awaken Resource Manifest extension.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct SessionResourceManifest {
+    /// Opaque strong authored-selection tag; forward verbatim as If-Match.
+    pub etag: String,
     pub desired_revision: u64,
     pub applied_revision: u64,
     pub phase: ResourceManifestPhase,
@@ -252,7 +254,7 @@ pub struct SessionResourceManifest {
 /// SDK: none — Awaken Resource Manifest observation over the existing Session root.
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionResourceObservation {
-    /// Resource mutation watermark for If-Match; not the selected manifest generation.
+    /// Resource activation watermark for diagnostics; If-Match uses manifest.etag.
     pub revision: u64,
     /// A newer attempted generation ended without replacing the selected inputs.
     #[serde(skip_serializing_if = "Option::is_none")]

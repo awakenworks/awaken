@@ -1166,6 +1166,7 @@ async fn child_stream_previews_only_ordinary_text_and_never_the_terminal_report(
             &awaken_session_types::SessionId::from(&id),
             child_epoch,
             Some(child_boundary),
+            None,
         )
         .await
         .unwrap();

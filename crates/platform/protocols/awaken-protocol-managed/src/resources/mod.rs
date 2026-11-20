@@ -234,6 +234,28 @@ mod tests {
                 "{rule}"
             );
         }
+        // R5 missing trusted scope -> the original extractor's 404 envelope,
+        // not a missing route's empty 404. This proves the explicit extension
+        // is composed once while disclosing no File identity or content.
+        let preview = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/awaken/files/input/preview")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview.status(), axum::http::StatusCode::NOT_FOUND, "R5");
+        let body = axum::body::to_bytes(preview.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"]["message"],
+            "workspace not found",
+            "R5"
+        );
         let response = router
             .oneshot(
                 axum::http::Request::builder()

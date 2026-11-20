@@ -303,6 +303,7 @@ mod tests {
         for path in [
             "/v1/awaken/sessions/ses_1/runs",
             "/v1/awaken/sessions/ses_1/runs/run_1/resume",
+            "/v1/awaken/sessions/ses_1/runs/run_1/cancel",
             "/v1/awaken/sessions/ses_1/release",
         ] {
             assert_eq!(classify(&Method::POST, path), None, "X3 {path}");

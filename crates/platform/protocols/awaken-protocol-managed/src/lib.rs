@@ -87,9 +87,9 @@ pub use routes::{
     cancel_profiled_session_run, close_event_admission, create_profiled_session,
     enforce_managed_beta, get_profiled_session_run_events, get_profiled_session_run_reply_receipt,
     get_resource_manifest, get_session_content_capture, get_session_event_batch_receipt,
-    get_session_execution_evidence, list_thread_messages, release_profiled_session,
-    replace_resource_manifest, resume_profiled_session_run, router, run_evidence_at,
-    session_timeline, submit_profiled_session_run, tunnels_router,
+    get_session_execution_evidence, list_thread_messages, profiled_session_run_operator_router,
+    release_profiled_session, replace_resource_manifest, resume_profiled_session_run, router,
+    run_evidence_at, session_timeline, submit_profiled_session_run, tunnels_router,
 };
 pub use state::{
     AdmittedPrivateSessionRequest, COMMITTED_PREFIX_READ_CONFLICT, ManagedRequestState,

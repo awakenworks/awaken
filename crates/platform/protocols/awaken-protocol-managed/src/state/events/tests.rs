@@ -124,6 +124,7 @@ async fn indeterminate_root_projects_one_standard_error_across_warm_and_cold_rea
                 lifecycle_cursor: lifecycle_cursor(2),
                 source_commit_cursor: 2,
             }),
+            None,
         )
         .await
         .unwrap();
@@ -603,6 +604,7 @@ async fn pending_tail_does_not_hide_processed_interrupt_history() {
                 lifecycle_cursor: lifecycle_cursor(2),
                 source_commit_cursor: 2,
             }),
+            None,
         )
         .await
         .unwrap();
@@ -4777,6 +4779,7 @@ async fn newer_same_run_terminal_replaces_deferred_scheduled_awaiting_reason() {
             &awaken_session_types::SessionId::from(&session.id),
             active.activity_epoch,
             None,
+            None,
         )
         .await
         .expect("S3 settles the exact activity epoch");
@@ -4925,6 +4928,7 @@ async fn recovered_terminal_brackets_output_in_warm_and_cold_projections() {
                 lifecycle_cursor: lifecycle_cursor(2),
                 source_commit_cursor: 2,
             }),
+            None,
         )
         .await
         .expect("C2 closes the durable aggregate interval");
@@ -5259,6 +5263,7 @@ async fn first_interval_lineage_preserves_the_issued_legacy_lifecycle_prefix() {
                 lifecycle_cursor: lifecycle_cursor(4),
                 source_commit_cursor: 4,
             }),
+            None,
         )
         .await
         .unwrap();
@@ -5501,6 +5506,7 @@ async fn two_closed_turns_have_one_canonical_payload_and_every_cross_replica_suf
                         lifecycle_cursor: lifecycle_cursor(14),
                         source_commit_cursor: 14,
                     }),
+                    None,
                 )
                 .await
                 .unwrap();
@@ -5516,6 +5522,7 @@ async fn two_closed_turns_have_one_canonical_payload_and_every_cross_replica_suf
                         lifecycle_cursor: lifecycle_cursor(16),
                         source_commit_cursor: 16,
                     }),
+                    None,
                 )
                 .await
                 .unwrap();
@@ -5621,6 +5628,7 @@ async fn two_closed_turns_have_one_canonical_payload_and_every_cross_replica_suf
                     lifecycle_cursor: lifecycle_cursor(22),
                     source_commit_cursor: 22,
                 }),
+                None,
             )
             .await
             .unwrap();
@@ -6367,6 +6375,7 @@ async fn primary_reschedule_projects_one_complete_sequence_warm_and_after_restar
         .settle_activity_observed(
             &awaken_session_types::SessionId::from(&session.id),
             active.activity_epoch,
+            None,
             None,
         )
         .await
@@ -8633,6 +8642,7 @@ async fn accepted_agent_cross_post_is_anchored_to_the_late_tool_result() {
                 lifecycle_cursor: lifecycle_cursor(32),
                 source_commit_cursor: 32,
             }),
+            None,
         )
         .await
         .unwrap();
@@ -8648,6 +8658,7 @@ async fn accepted_agent_cross_post_is_anchored_to_the_late_tool_result() {
                 lifecycle_cursor: lifecycle_cursor(33),
                 source_commit_cursor: 33,
             }),
+            None,
         )
         .await
         .unwrap();
@@ -12795,6 +12806,7 @@ async fn recovered_running_interval_refresh_preserves_unique_events_and_terminat
                             lifecycle_cursor: lifecycle_cursor(2),
                             source_commit_cursor: 2,
                         }),
+                        None,
                     )
                     .await
                     .unwrap();
@@ -12928,6 +12940,7 @@ async fn recovered_running_interval_refresh_preserves_unique_events_and_terminat
                                     lifecycle_cursor: lifecycle_cursor(terminal_cursor),
                                     source_commit_cursor: terminal_cursor,
                                 }),
+                                None,
                             )
                             .await
                             .unwrap();

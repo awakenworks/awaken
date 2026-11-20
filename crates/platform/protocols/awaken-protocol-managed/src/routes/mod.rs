@@ -34,9 +34,9 @@ pub use sessions::{
     cancel_profiled_session_run, close_event_admission, create_profiled_session,
     enforce_managed_beta, get_profiled_session_run_events, get_profiled_session_run_reply_receipt,
     get_resource_manifest, get_session_content_capture, get_session_event_batch_receipt,
-    get_session_execution_evidence, list_thread_messages, release_profiled_session,
-    replace_resource_manifest, resume_profiled_session_run, router, run_evidence_at,
-    session_timeline, submit_profiled_session_run,
+    get_session_execution_evidence, list_thread_messages, profiled_session_run_operator_router,
+    release_profiled_session, replace_resource_manifest, resume_profiled_session_run, router,
+    run_evidence_at, session_timeline, submit_profiled_session_run,
 };
 pub use tunnels::tunnels_router;
 
@@ -57,34 +57,127 @@ fn parse_if_match(
     headers: &HeaderMap,
     representation: &str,
 ) -> Result<Option<u64>, (StatusCode, Json<ErrorResponse>)> {
-    let invalid_revision = |message| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse::new("invalid_request_error", message)),
-        )
-    };
+    parse_quoted_if_match(headers, representation)?
+        .map(|value| {
+            value.parse::<u64>().map_err(|_| {
+                invalid_if_match(format!(
+                    "If-Match must be `*` or a quoted {representation} revision"
+                ))
+            })
+        })
+        .transpose()
+}
+
+fn invalid_if_match(message: String) -> (StatusCode, Json<ErrorResponse>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(ErrorResponse::new("invalid_request_error", message)),
+    )
+}
+
+/// Shared header parser for numeric revisions and opaque Resource-manifest ETags.
+/// The owning application validates the meaning of a successfully parsed value.
+fn parse_quoted_if_match(
+    headers: &HeaderMap,
+    representation: &str,
+) -> Result<Option<String>, (StatusCode, Json<ErrorResponse>)> {
     headers
         .get(header::IF_MATCH)
         .map(|value| {
             let raw = value.to_str().map_err(|_| {
-                invalid_revision(format!(
+                invalid_if_match(format!(
                     "If-Match must be a quoted {representation} revision"
                 ))
             })?;
             if raw == "*" {
                 return Ok(None);
             }
-            let revision = raw
-                .strip_prefix('"')
+            raw.strip_prefix('"')
                 .and_then(|value| value.strip_suffix('"'))
-                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|value| {
+                    value
+                        .bytes()
+                        .all(|byte| byte == b'!' || (b'#'..=b'~').contains(&byte))
+                })
+                .map(|value| Some(value.to_string()))
                 .ok_or_else(|| {
-                    invalid_revision(format!(
+                    invalid_if_match(format!(
                         "If-Match must be `*` or a quoted {representation} revision"
                     ))
-                })?;
-            Ok(Some(revision))
+                })
         })
         .transpose()
         .map(Option::flatten)
+}
+
+#[cfg(test)]
+mod if_match_tests {
+    use super::*;
+
+    #[test]
+    fn one_header_parser_preserves_numeric_and_opaque_preconditions() {
+        // Cause/effect decision table: C1 absent/wildcard, numeric quoted,
+        // opaque quoted or malformed header; C2 numeric or opaque consumer.
+        // R1 absent/wildcard -> None for both; R2 quoted number -> same exact
+        // string and numeric revision; R3 opaque/empty quoted -> opaque value
+        // only, numeric refuses; R4 unquoted/weak/list/invalid bytes -> refusal.
+        // Application owners still validate the parsed precondition; no header
+        // shape grants an unconditional mutation or duplicates a CAS owner.
+        for value in [None, Some("*")] {
+            let mut headers = HeaderMap::new();
+            if let Some(value) = value {
+                headers.insert(header::IF_MATCH, value.parse().unwrap());
+            }
+            assert_eq!(parse_if_match(&headers, "Session").unwrap(), None, "R1");
+            assert_eq!(
+                parse_quoted_if_match(&headers, "Resource manifest").unwrap(),
+                None,
+                "R1"
+            );
+        }
+        for value in ["\"7\"", "\"007\""] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::IF_MATCH, value.parse().unwrap());
+            assert_eq!(parse_if_match(&headers, "Session").unwrap(), Some(7), "R2");
+            assert_eq!(
+                parse_quoted_if_match(&headers, "Resource manifest").unwrap(),
+                Some(value.trim_matches('"').into()),
+                "R2"
+            );
+        }
+        for value in ["\"sha256:original-selection\"", "\"\""] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::IF_MATCH, value.parse().unwrap());
+            assert!(parse_if_match(&headers, "Session").is_err(), "R3");
+            assert_eq!(
+                parse_quoted_if_match(&headers, "Resource manifest").unwrap(),
+                Some(value.trim_matches('"').into()),
+                "R3"
+            );
+        }
+        for value in [
+            "7",
+            "W/\"7\"",
+            "\"7\", \"8\"",
+            "\"bad space\"",
+            "\"bad\tvalue\"",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::IF_MATCH, value.parse().unwrap());
+            assert!(parse_if_match(&headers, "Session").is_err(), "R4");
+            assert!(
+                parse_quoted_if_match(&headers, "Resource manifest").is_err(),
+                "R4"
+            );
+        }
+        let mut invalid = HeaderMap::new();
+        invalid.insert(
+            header::IF_MATCH,
+            axum::http::HeaderValue::from_bytes(&[0xff]).unwrap(),
+        );
+        assert!(
+            parse_quoted_if_match(&invalid, "Resource manifest").is_err(),
+            "R4"
+        );
+    }
 }

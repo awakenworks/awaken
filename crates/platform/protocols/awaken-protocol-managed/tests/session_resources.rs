@@ -6,6 +6,7 @@
 //! `github_repository` and `memory_store` bind in the create-time snapshot.
 //! Repository tokens use the official write-only create/update fields and are
 //! sealed into the canonical Vault before a Session snapshot is persisted.
+use awaken_credential_vault::{CredentialSourceRead, SecretRead};
 use awaken_runtime_contract::agent_bindings::InferenceSpeed;
 use awaken_session_application::SessionRootReads as _;
 use awaken_session_types::SessionId;
@@ -1792,6 +1793,7 @@ async fn settle_coordinated_user_run_activity(
                 .active_activity_epochs
                 .first()
                 .expect("one canonical User Run activity"),
+            None,
             None,
         )
         .await
@@ -4098,7 +4100,7 @@ async fn complete_manifest_is_atomic_idempotent_and_queryable() {
     // Cause/effect graph: C1 complete manifest valid/invalid; C2 key
     // absent/same/different payload; C3 Resource If-Match current/stale; C4
     // Runtime realization succeeds. Effects: E1 GET and PUT expose the one
-    // Resource generation ETag; E2 one desired generation is persisted and
+    // Resource selection ETag; E2 one desired generation is persisted and
     // realized; E3 exact replay wins before a stale precondition and returns
     // current truth without another generation; E4 key mismatch or a new
     // command based on a stale Resource generation is 409; E5 invalid input
@@ -4136,10 +4138,12 @@ async fn complete_manifest_is_atomic_idempotent_and_queryable() {
         .await
         .expect_for(StatusCode::OK, "initial Resource manifest");
     let initial_etag = initial_headers["etag"].to_str().unwrap().to_string();
-    let initial_revision = initial_etag
-        .trim_matches('"')
-        .parse::<u64>()
-        .expect("M1 current Resource ETag");
+    let initial_view = call(&app, "GET", &uri, None).await.expect(StatusCode::OK);
+    let initial_revision = initial_view["revision"].as_u64().unwrap();
+    assert_eq!(
+        initial_view["etag"], initial_etag,
+        "one opaque tag across read surfaces"
+    );
     let _rejected = call_with_headers(
         &app,
         "PUT",
@@ -4165,10 +4169,15 @@ async fn complete_manifest_is_atomic_idempotent_and_queryable() {
     assert_eq!(first["resources"].as_array().unwrap().len(), 2, "M1/E2");
     let first_etag = first_headers["etag"].to_str().unwrap().to_string();
     assert_eq!(
-        first_etag,
-        format!("\"{}\"", initial_revision + 1),
+        first["desired_revision"],
+        initial_revision + 1,
         "M1/E1 one Resource generation"
     );
+    assert_ne!(
+        first_etag, initial_etag,
+        "authored selection changes its opaque tag"
+    );
+    assert_eq!(first["etag"], first_etag, "one response version");
     assert_eq!(applied.lock().unwrap().len(), before + 1, "M1/E2");
 
     let (replay_headers, _replay) = call_with_headers(
@@ -4271,7 +4280,8 @@ async fn whole_manifest_resource_loser_compensates_its_applied_repository() {
         .await
         .unwrap()
         .resources
-        .revision;
+        .mutation_fingerprint()
+        .unwrap();
     let remote_url = "https://github.com/awaken/manifest-race.git";
     let normalized_mount = "workspace/manifest-race";
     let initial_branch = Some("main".to_string());
@@ -4366,12 +4376,9 @@ async fn whole_manifest_rebases_over_unrelated_root_revision_changes() {
         .await
         .unwrap()
         .id;
-    let resource_revision = repo
-        .get(&SessionId::from(&id))
-        .await
-        .unwrap()
-        .resources
-        .revision;
+    let resources = repo.get(&SessionId::from(&id)).await.unwrap().resources;
+    let resource_revision = resources.revision;
+    let resource_version = resources.mutation_fingerprint().unwrap();
     repo.metadata_change_on_next(1, "realization-lease", "renewed");
 
     // The HTTP adapter owns this same Box boundary because the complete
@@ -4390,7 +4397,7 @@ async fn whole_manifest_rebases_over_unrelated_root_revision_changes() {
             }))
             .unwrap(),
             Some("manifest-root-rebase".into()),
-            Some(resource_revision),
+            Some(resource_version),
             "manifest-root-rebase-request".into(),
         ),
     )
@@ -6770,7 +6777,8 @@ async fn resource_reads_use_durable_root_without_runtime_history_or_cache_rehydr
                     .await
                     .unwrap()
                     .resources
-                    .revision
+                    .mutation_fingerprint()
+                    .unwrap()
             )
         );
         let detail = call(
@@ -6821,7 +6829,8 @@ async fn resource_reads_use_durable_root_without_runtime_history_or_cache_rehydr
                 .await
                 .unwrap()
                 .resources
-                .revision
+                .mutation_fingerprint()
+                .unwrap()
         )
     );
     for uri in [

@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct ProfiledSessionRunEventsQuery {
     #[serde(default)]
+    pub include_tool_review: bool,
+    #[serde(default)]
     pub dispatch_after: u64,
     #[serde(default)]
     pub lifecycle_after: u64,
@@ -24,6 +26,42 @@ pub struct ProfiledSessionRunEventsQuery {
 
 const fn default_limit() -> usize {
     64
+}
+
+/// Closed intake intent. The stable caller key is not a Root operation id.
+/// Root supplies all ordering/provenance; request data grants no extra authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfiledSessionRunOperatorInput {
+    pub message_id: String,
+    pub input: awaken_agent_contract::agent::operator_input::OperatorInput,
+}
+
+/// Immutable original Root intake ACK. Application is observed separately on
+/// the exact Run page, never inferred from this value or the caller message key.
+#[derive(Debug, Clone, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfiledSessionRunOperatorReceipt {
+    pub session_id: String,
+    pub run_id: awaken_agent_contract::RunId,
+    pub message_id: String,
+    pub operation_id: String,
+}
+impl ProfiledSessionRunOperatorReceipt {
+    #[must_use]
+    pub fn identity(&self) -> (&str, &awaken_agent_contract::RunId, &str, &str) {
+        (
+            &self.session_id,
+            &self.run_id,
+            &self.message_id,
+            &self.operation_id,
+        )
+    }
+}
+impl PartialEq for ProfiledSessionRunOperatorReceipt {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity() == other.identity()
+    }
 }
 
 /// Exact reply intent; the Session and Run identities come only from the path.
@@ -123,6 +161,16 @@ where
     Router::new().route("/v1/awaken/sessions/{id}/runs/{run}/events", get(handler))
 }
 
+/// Pure declaration, callable only by the source-bound handler-owner factory.
+pub(crate) fn profiled_session_run_operator_declaration<H, T, S>(handler: H) -> Router<S>
+where
+    H: Handler<T, S>,
+    T: 'static,
+    S: Clone + Send + Sync + 'static,
+{
+    Router::new().route("/v1/awaken/sessions/{id}/runs/{run}/inputs", post(handler))
+}
+
 pub fn profiled_session_run_resume_router<H, T, S>(handler: H) -> Router<S>
 where
     H: Handler<T, S>,
@@ -135,6 +183,65 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operator_receipt_identity_requires_every_original_coordinate() {
+        // R1 same Session/Run/caller key/Root opref -> same receipt identity;
+        // R2 change any ONE coordinate -> distinct. Caller key cannot alias
+        // another Root operation, and an operation cannot migrate across scope.
+        let original = ProfiledSessionRunOperatorReceipt {
+            session_id: "session".into(),
+            run_id: awaken_agent_contract::RunId("run".into()),
+            message_id: "caller".into(),
+            operation_id: "root-op".into(),
+        };
+        assert_eq!(original, original.clone());
+        for field in ["session", "run", "message", "operation"] {
+            let mut changed = original.clone();
+            match field {
+                "session" => changed.session_id.push('x'),
+                "run" => changed.run_id.0.push('x'),
+                "message" => changed.message_id.push('x'),
+                _ => changed.operation_id.push('x'),
+            }
+            assert_ne!(original, changed, "R2 {field}");
+        }
+    }
+
+    #[test]
+    fn operator_request_has_no_caller_provenance_role_or_scope_selector() {
+        // I1 exact Guide/Pause closed body roundtrips, preserving whitespace;
+        // I2 caller position/scope/role/target or malformed blank Guide refuses.
+        // message_id is the caller retry key; ACK operation_id is a distinct
+        // original Root reference, not proof of application.
+        for value in [
+            serde_json::json!({"message_id":"caller","input":{"kind":"guidance","text":" exact "}}),
+            serde_json::json!({"message_id":"caller","input":{"kind":"pause"}}),
+        ] {
+            let decoded: ProfiledSessionRunOperatorInput =
+                serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), value);
+        }
+        for value in [
+            serde_json::json!({"message_id":"caller","run_id":"other","input":{"kind":"pause"}}),
+            serde_json::json!({"message_id":"caller","position":1,"input":{"kind":"pause"}}),
+            serde_json::json!({"message_id":"caller","input":{"kind":"pause","role":"System"}}),
+            serde_json::json!({"message_id":"caller","input":{"kind":"guidance","text":"  "}}),
+            serde_json::json!({"message_id":"caller","input":null}),
+        ] {
+            assert!(
+                serde_json::from_value::<ProfiledSessionRunOperatorInput>(value).is_err(),
+                "I2"
+            );
+        }
+        let receipt = ProfiledSessionRunOperatorReceipt {
+            session_id: "session".into(),
+            run_id: awaken_agent_contract::RunId("run".into()),
+            message_id: "caller".into(),
+            operation_id: "root-operation".into(),
+        };
+        assert_ne!(receipt.message_id, receipt.operation_id);
+    }
 
     #[test]
     fn native_reply_replay_retains_its_original_version_and_payload_identity() {

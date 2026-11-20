@@ -504,6 +504,7 @@ impl RootTimeline {
                         lifecycle_cursor: lifecycle_cursor(cursor),
                         source_commit_cursor: cursor,
                     }),
+                    None,
                 )
                 .await
                 .unwrap();
@@ -1616,6 +1617,7 @@ async fn closed_interval_usage_keeps_its_committed_value_when_clock_and_activity
                 lifecycle_cursor: lifecycle_cursor(2),
                 source_commit_cursor: 2,
             }),
+            None,
         )
         .await
         .unwrap();
@@ -1883,6 +1885,7 @@ async fn root_terminal_defers_idle_until_the_session_activity_cas_settles() {
         .settle_activity_observed(
             &awaken_session_types::SessionId::from(&session.id),
             active.activity_epoch,
+            None,
             None,
         )
         .await

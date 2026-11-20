@@ -172,32 +172,14 @@ fn versioned_environment(item: &EnvItem) -> Result<VersionedEnvironment, WireErr
 /// an authoring command whose definition transaction already committed.
 fn map_environment_command_error(error: EnvironmentApplicationError) -> axum::response::Response {
     use axum::response::IntoResponse as _;
-    let committed = error.committed_environment_id().map(str::to_owned);
-    let revision = error
-        .committed_environment()
-        .map(|environment| environment.revision.0);
+    let headers = awaken_environment_command_headers::committed_environment_headers(
+        error.committed_environment_id(),
+        error
+            .committed_environment()
+            .map(|environment| environment.revision.0),
+    );
     let mut response = map_environment_application_error(error).into_response();
-    if let Some(environment_id) = committed {
-        response.headers_mut().insert(
-            "x-awaken-command-status",
-            axum::http::HeaderValue::from_static("committed"),
-        );
-        if let Ok(value) = axum::http::HeaderValue::from_str(&environment_id) {
-            response
-                .headers_mut()
-                .insert("x-awaken-environment-id", value);
-        }
-        if let Some(revision) = revision {
-            response.headers_mut().insert(
-                "x-awaken-environment-revision",
-                axum::http::HeaderValue::from(revision),
-            );
-        }
-        response.headers_mut().insert(
-            "x-should-retry",
-            axum::http::HeaderValue::from_static("false"),
-        );
-    }
+    response.headers_mut().extend(headers);
     response
 }
 

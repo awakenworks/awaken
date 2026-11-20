@@ -24,6 +24,34 @@ fn project_execution_evidence(
     let (operation_footprint, preparation, operation_inventory) =
         recovery.take_projection_details(selection);
     crate::awaken_extensions::SessionExecutionEvidence {
+        primary_activity_run_id: observation
+            .primary_activity_run_id
+            .filter(|_| selection.include_inspection),
+        current_requests: if selection.include_tool_review {
+            observation
+                .current_requests
+                .into_iter()
+                .map(|request| {
+                    let thread = crate::state::public_thread_id(
+                        &observation.session_id,
+                        &request.thread_id.0,
+                    );
+                    let tool_use_id = request
+                        .source_message_id
+                        .as_ref()
+                        .zip(request.call_id.as_deref())
+                        .map(|(source, call)| {
+                            crate::project::managed_tool_event_id(&thread, &source.0, call)
+                        });
+                    crate::awaken_extensions::SessionCurrentRequest {
+                        tool_use_id,
+                        request,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
         configuration: observation
             .configuration
             .filter(|_| selection.include_inspection),
@@ -87,7 +115,11 @@ pub async fn get_session_execution_evidence(
     let observation = state
         .roles
         .observation
-        .session_execution_observation(&owner_scope, &awaken_session_types::SessionId::from(id))
+        .session_execution_observation(
+            &owner_scope,
+            &awaken_session_types::SessionId::from(id),
+            query,
+        )
         .await
         .map_err(session_projection_error)?;
     Ok(Json(project_execution_evidence(observation, query)))
@@ -127,6 +159,8 @@ mod tests {
             },
         };
         let mut observation = awaken_session_application::SessionExecutionObservation {
+            primary_activity_run_id: Some(RunId("run-admitted-before-commit".into())),
+                current_requests: Vec::new(),
                 configuration: None,
                 environment: (&hibernated).into(),
                 artifact_capture: Some(serde_json::from_value(serde_json::json!({
@@ -189,6 +223,9 @@ mod tests {
         let legacy_wire = serde_json::to_value(&projected).unwrap();
         assert!(legacy_wire.get("configuration").is_none(), "P8");
         assert!(legacy_wire.get("environment").is_none());
+        // P10 default strict readers retain their original wire field set;
+        // inspection carries only the original admission coordinate, not state.
+        assert!(legacy_wire.get("primary_activity_run_id").is_none());
         assert!(
             legacy_wire["runs"][0].get("model_operations").is_none(),
             "P8"
@@ -199,6 +236,30 @@ mod tests {
                 include_inspection: true,
                 ..Default::default()
             },
+        );
+        assert_eq!(
+            inspected
+                .primary_activity_run_id
+                .as_ref()
+                .map(|run| run.0.as_str()),
+            Some("run-admitted-before-commit")
+        );
+        let mut precommit = observation.clone();
+        precommit.runs.clear();
+        let precommit = project_execution_evidence(
+            precommit,
+            SessionExecutionEvidenceSelection {
+                include_inspection: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            precommit.runs.is_empty(),
+            "P10 no fabricated committed Run/state"
+        );
+        assert!(
+            precommit.primary_activity_run_id.is_some(),
+            "P10 exact admission survives absence of Runtime"
         );
         let wire = serde_json::to_value(&inspected).unwrap();
         assert_eq!(wire["environment"]["phase"], "hibernated");

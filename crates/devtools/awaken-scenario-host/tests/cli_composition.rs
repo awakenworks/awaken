@@ -7,6 +7,9 @@ use awaken_dispatch::ClaimedOperationCoordinatorResolver;
 use awaken_process_startup::SessionCommitOwner;
 use awaken_session_executor::AgentCoordinationInstallError;
 
+#[path = "cli_composition/local_configuration.rs"]
+mod local_configuration;
+
 #[tokio::test]
 async fn composition_selects_the_executor_components_and_binds_once() {
     // C1: the scenario root composes through `coordinator_execution`; its
@@ -122,7 +125,7 @@ async fn composition_rejects_started_dispatch_before_binding_applications() {
                         awaken_session_application::ExecutionObservationProbe::default(),
                     );
                     awaken_session_application::SessionExecutionAdmission::new(
-                        host.coordination().dispatch_observation_source().unwrap(),
+                        host.coordination().coordinator_dispatch().unwrap(),
                         probe.clone(),
                         probe,
                     )

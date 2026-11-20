@@ -9,11 +9,53 @@ use awaken_session_contract::SessionExecutionState;
 use axum::{Router, handler::Handler, routing::get};
 use serde::{Deserialize, Serialize};
 
+/// Parse review selection through the SAME closed codecs as the two existing
+/// handlers. Front-door policy may add its existing response grant, but this
+/// wire predicate never grants permission or Session/Run membership.
+pub fn current_tool_review_selected(
+    method: &axum::http::Method,
+    uri: &axum::http::Uri,
+) -> Result<bool, String> {
+    if !matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD) {
+        return Ok(false);
+    }
+    let parts: Vec<_> = uri.path().split('/').collect();
+    match parts.as_slice() {
+        ["", "v1", "awaken", "sessions", id, "execution-evidence"] if !id.is_empty() => {
+            axum::extract::Query::<
+                awaken_session_execution_contract::SessionExecutionEvidenceSelection,
+            >::try_from_uri(uri)
+            .map(|value| value.include_tool_review)
+            .map_err(|error| error.to_string())
+        }
+        [
+            "",
+            "v1",
+            "awaken",
+            "sessions",
+            session,
+            "runs",
+            run,
+            "events",
+        ] if !session.is_empty() && !run.is_empty() => {
+            axum::extract::Query::<super::ProfiledSessionRunEventsQuery>::try_from_uri(uri)
+                .map(|value| value.include_tool_review)
+                .map_err(|error| error.to_string())
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Product-facing projection of one immutable Session execution selection and
 /// its committed primary-Thread Runs. This is evidence, not another authority.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionExecutionEvidence {
+    /// Opt-in original Root admission coordinate, not a committed Run state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_activity_run_id: Option<awaken_agent_contract::RunId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub current_requests: Vec<SessionCurrentRequest>,
     /// SDK: none — optional safe original-configuration inspection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub configuration:
@@ -47,6 +89,15 @@ pub struct SessionExecutionEvidence {
     pub backend_ref: Option<String>,
     pub execution: SessionExecutionState,
     pub runs: Vec<SessionRunExecutionEvidence>,
+}
+
+/// Managed wire identity is derived only from an actual committed Message
+/// source. Absence never selects an arbitrary historical tool card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionCurrentRequest {
+    pub tool_use_id: Option<String>,
+    pub request: awaken_agent_contract::agent::awaiting::CurrentRunRequest,
 }
 
 /// One committed Run and its model-request completion coordinates.
@@ -100,6 +151,8 @@ mod tests {
 
     fn evidence_fixture() -> SessionExecutionEvidence {
         SessionExecutionEvidence {
+            primary_activity_run_id: None,
+            current_requests: Vec::new(),
             configuration: None,
             environment: None,
             preparation: None,
@@ -170,6 +223,22 @@ mod tests {
         let historical = serde_json::from_value::<SessionExecutionEvidence>(historical)
             .expect("R2 optional coordinates");
         assert_eq!(historical.agent_revision, None, "R2/E2");
+        // W5 absence in historical/default evidence is unknown, not a guessed
+        // primary Run. An explicit inspection coordinate round-trips losslessly.
+        assert_eq!(historical.primary_activity_run_id, None);
+        let mut admitted = evidence.clone();
+        admitted.primary_activity_run_id =
+            Some(awaken_agent_contract::RunId("admitted-original".into()));
+        let admitted = serde_json::to_value(&admitted).unwrap();
+        assert_eq!(admitted["primary_activity_run_id"], "admitted-original");
+        assert_eq!(
+            serde_json::from_value::<SessionExecutionEvidence>(admitted)
+                .unwrap()
+                .primary_activity_run_id
+                .unwrap()
+                .0,
+            "admitted-original"
+        );
         assert_eq!(
             historical.application_origin, None,
             "R2 legacy has no invented origin"

@@ -230,6 +230,7 @@ async fn initial_event_failure_preserves_the_committed_deployment_session() {
             .state;
     let launcher = ManagedDeploymentSessionLauncher::new(managed.managed.clone());
     let request = DeploymentLaunch {
+        display_name: None,
         deployment_id: "depl_failed_initial".into(),
         deployment_run_id: "drun_failed_initial".into(),
         trigger: Some(awaken_deployment_application::DeploymentTrigger::Manual),
@@ -463,6 +464,7 @@ async fn deployment_run_identity_replays_one_session_and_rejects_payload_reuse()
             .layer(axum::Extension(WorkspaceScope(workspace_id.clone())));
     let launcher = ManagedDeploymentSessionLauncher::new(managed.managed.clone());
     let request = DeploymentLaunch {
+        display_name: None,
         deployment_id: "depl_retry".into(),
         deployment_run_id: "drun_retry".into(),
         trigger: Some(awaken_deployment_application::DeploymentTrigger::Manual),

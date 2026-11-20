@@ -193,10 +193,25 @@ async fn get_exact_sandbox_policy(
     Ok(Json(policy))
 }
 
+// Keep this adapter's original status/empty-body contract. Only committed
+// command facts share an HTTP presentation owner with the Managed adapter.
+fn map_command_error(error: EnvironmentApplicationError) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let headers = awaken_environment_command_headers::committed_environment_headers(
+        error.committed_environment_id(),
+        error
+            .committed_environment()
+            .map(|environment| environment.revision.0),
+    );
+    let mut response = map_application_error(error).into_response();
+    response.headers_mut().extend(headers);
+    response
+}
+
 async fn create_environment(
     State(state): State<Arc<EnvironmentExtensionsState>>,
     Json(input): Json<EnvironmentCreateInput>,
-) -> Result<(StatusCode, Json<awaken_environment_contract::EnvItem>), StatusCode> {
+) -> Result<(StatusCode, Json<awaken_environment_contract::EnvItem>), axum::response::Response> {
     let sandbox_policy = input.sandbox_policy.map(|reference| {
         awaken_environment_contract::EnvironmentSandboxPolicyRef {
             policy_id: reference.policy_id,
@@ -215,7 +230,7 @@ async fn create_environment(
             sandbox_policy,
         })
         .await
-        .map_err(map_application_error)?;
+        .map_err(map_command_error)?;
     Ok((StatusCode::CREATED, Json(item)))
 }
 
@@ -405,6 +420,57 @@ mod tests {
                 "x".into()
             )),
             StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[tokio::test]
+    async fn committed_create_error_keeps_native_status_and_empty_body() {
+        // R1 definition committed, original revision known -> existing 503/empty
+        // body plus exact receipt. R2 precommit -> same status, no false receipt.
+        // R3 legacy identity -> 409 with id only, never a made-up revision.
+        let mut environment = awaken_environment_application::builtin_local_environment();
+        environment.id = "env_original".into();
+        environment.revision = awaken_environment_contract::EnvironmentRevision(u64::MAX);
+        let response =
+            map_command_error(EnvironmentApplicationError::CommittedRegistrationPending {
+                environment: Box::new(environment),
+                cause: Box::new(EnvironmentApplicationError::RegistrationInvariant(
+                    "private".into(),
+                )),
+            });
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers()["x-awaken-environment-id"],
+            "env_original"
+        );
+        assert_eq!(
+            response.headers()["x-awaken-environment-revision"],
+            "18446744073709551615"
+        );
+        assert_eq!(response.headers()["x-should-retry"], "false");
+        assert!(
+            to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let response = map_command_error(EnvironmentApplicationError::RegistrationInvariant(
+            "private".into(),
+        ));
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.headers().get("x-awaken-command-status").is_none());
+        let legacy = map_command_error(EnvironmentApplicationError::Create(
+            awaken_environment_contract::CreateEnvironmentError::OriginalResultUnavailable {
+                environment_id: "env_legacy".into(),
+            },
+        ));
+        assert_eq!(legacy.status(), StatusCode::CONFLICT);
+        assert_eq!(legacy.headers()["x-awaken-environment-id"], "env_legacy");
+        assert!(
+            legacy
+                .headers()
+                .get("x-awaken-environment-revision")
+                .is_none()
         );
     }
 

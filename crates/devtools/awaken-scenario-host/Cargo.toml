@@ -62,6 +62,7 @@ awaken-resource-store = { workspace = true, features = ["test-support"] }
 # ACP runtime (R3/R4): drive an external ACP CLI as a peer RunExecutor when a
 # session selects `runtime: "acp:*"`.
 awaken-acp-catalog.workspace = true
+awaken-acp-contract.workspace = true
 awaken-run-executor-acp = { workspace = true, features = ["real-acp"] }
 # Management plane (ADR-0043): process startup resolves a run's inference
 # (adapter_kind + base_url + already-resolved credential) and builds the host's
@@ -152,6 +153,8 @@ container-k8s = ["awaken-execution-composition/k8s"]
 workspace = true
 
 [dev-dependencies]
+# The local composition regression observes the existing installed projection.
+awaken-session-realization.workspace = true
 # Fixed-source rejection tests construct the protocol-owned Session options.
 awaken-protocol-acp.workspace = true
 # Cross-component suites exercise the existing scenario composition.

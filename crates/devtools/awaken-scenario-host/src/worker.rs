@@ -17,9 +17,32 @@ pub async fn run_echo_worker(
     clock: Arc<dyn awaken_time::WallClock>,
     trace_file_present: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    struct EchoWorkerProvider;
+    run_worker_with_model(
+        upstream,
+        worker_id,
+        admin_listen,
+        request_authorizer,
+        Arc::new(EchoModel),
+        clock,
+        trace_file_present,
+    )
+    .await
+}
 
-    impl InferenceExecutorMaterializer for EchoWorkerProvider {
+pub async fn run_worker_with_model(
+    upstream: &str,
+    worker_id: &str,
+    admin_listen: Option<&str>,
+    request_authorizer: Option<Arc<dyn awaken_worker_transport_security::WorkerRequestAuthorizer>>,
+    model: Arc<dyn LlmExecutor>,
+    clock: Arc<dyn awaken_time::WallClock>,
+    trace_file_present: bool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    struct StaticWorkerProvider {
+        model: Arc<dyn LlmExecutor>,
+    }
+
+    impl InferenceExecutorMaterializer for StaticWorkerProvider {
         fn supported_access_schemes(&self) -> &'static [&'static str] {
             &[awaken_dispatch::HOST_EXECUTOR_CAPABILITY]
         }
@@ -35,7 +58,7 @@ pub async fn run_echo_worker(
             ) {
                 return None;
             }
-            Some(Arc::new(EchoModel))
+            Some(self.model.clone())
         }
     }
 
@@ -46,7 +69,7 @@ pub async fn run_echo_worker(
     }
     let mut builder = echo_worker_builder(
         worker_upstream,
-        Arc::new(EchoWorkerProvider),
+        Arc::new(StaticWorkerProvider { model }),
         clock,
         trace_file_present,
     );

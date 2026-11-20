@@ -240,7 +240,30 @@ pub fn preparing_session_with_mcp_source(
 pub struct RolloutCredentialSource;
 
 #[async_trait::async_trait]
+impl awaken_credential_contract::SessionCredentialPinSource for RolloutCredentialSource {
+    async fn credential_access_for_source(
+        &self,
+        _source_id: &awaken_credential_contract::CredentialSourceId,
+        _workspace_id: &str,
+        _request: awaken_credential_contract::SessionCredentialAccessRequest,
+    ) -> Result<awaken_agent_contract::credential::CredentialAccess, String> {
+        Err("not used by MCP rollout fixture".into())
+    }
+}
+
+#[async_trait::async_trait]
 impl awaken_credential_contract::SessionCredentialSource for RolloutCredentialSource {
+    fn prepare_pin_source(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn awaken_credential_contract::SessionCredentialPinSource>, String>
+    {
+        if resource.is_some() {
+            return Err("fixture has no retained credential source".into());
+        }
+        Ok(self)
+    }
+
     async fn has_vault(&self, _workspace_id: &str, _id: &str) -> Result<bool, String> {
         Ok(true)
     }
@@ -287,14 +310,5 @@ impl awaken_credential_contract::SessionCredentialSource for RolloutCredentialSo
             awaken_agent_contract::credential::CredentialPurpose::McpAuthorization,
             audience,
         )))
-    }
-
-    async fn credential_access_for_source(
-        &self,
-        _source_id: &awaken_credential_contract::CredentialSourceId,
-        _workspace_id: &str,
-        _request: awaken_credential_contract::SessionCredentialAccessRequest,
-    ) -> Result<awaken_agent_contract::credential::CredentialAccess, String> {
-        Err("not used by MCP rollout fixture".into())
     }
 }

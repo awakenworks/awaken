@@ -141,8 +141,9 @@ pub struct ProfiledSessionRunSubmit {
     pub execution_requirements: SessionRunExecutionRequirements,
 }
 
-/// Stable acknowledgement that the canonical Session Run is durably admitted
-/// and linked for execution. It is intentionally not a second Run status.
+/// Stable acknowledgement of an accepted command for this exact Session/Run.
+/// Submission, reply and cancellation retain their original owners; this value
+/// is never a second Run status or proof of a committed terminal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfiledSessionRunReceipt {

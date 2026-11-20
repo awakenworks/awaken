@@ -148,7 +148,7 @@ async fn a_guarded_live_session_delivers_a_signed_scoped_webhook() {
                     );
                     awaken_session_application::SessionExecutionAdmission::new(
                         host.coordination()
-                            .dispatch_observation_source()
+                            .coordinator_dispatch()
                             .expect("original Host dispatch observation"),
                         probe.clone(),
                         host.dispatch().preparation_placement(),

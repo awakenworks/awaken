@@ -282,7 +282,7 @@ async fn local_managed_state_over(
         dependencies
     };
     let persistence =
-        awaken_session_application::SessionPersistence::new(session_repo, clock.clone());
+        awaken_session_application::SessionPersistence::new(session_repo.clone(), clock.clone());
     let repository_bindings = Arc::new(
         awaken_resource_application::RegistryRepositoryBindingVerifier::new(catalog.clone()),
     );
@@ -319,22 +319,27 @@ async fn local_managed_state_over(
     let local_realization_owner = host.dispatch().topology().lease_owner.as_str().to_owned();
     let environments =
         environments.unwrap_or_else(|| volatile_environment_execution(clock.clone()));
+    // A scenario may hold a Postgres dispatch guard while its original Session
+    // repository and Work application remain independent fixture stores.
+    let claimed_persistence =
+        awaken_process_startup::independent_session_persistence(session_repo, environments.clone());
     // Select the original scenario Registry once, before sharing the App.
     // The mounts consume this same handle; no post-build completion remains.
-    let worker_directory = awaken_coordinator::test_worker_directory();
+    let worker_directory = crate::deployment::scenario_worker_directory();
     let mut builder = awaken_session_application::SessionApplicationBuilder::new(
         host.session_execution_roles(),
         persistence,
         environments.clone(),
         awaken_session_application::SessionExecutionAdmission::new(
             host.coordination()
-                .dispatch_observation_source()
+                .coordinator_dispatch()
                 .expect("fixture canonical dispatch feed"),
             worker_directory.clone(),
             host.dispatch().preparation_placement(),
         ),
         Arc::new(awaken_ext_builtin_tools::WebToolConfigurationCompiler),
     )
+    .claimed_persistence_sources(claimed_persistence)
     .configuration(
         awaken_session_application::SessionApplicationConfiguration {
             execution_placement,
@@ -363,8 +368,10 @@ async fn local_managed_state_over(
         .build()
         .expect("scenario Session capabilities are complete");
     let application = Arc::new(application);
+    let (work_release, worker_claim_persistence) =
+        crate::deployment::scenario_worker_persistence(&application, &clock);
     let worker_work_release = awaken_process_startup::conditional_session_work_release(
-        awaken_process_startup::SessionWorkReleasePersistence::Independent,
+        work_release,
         host.coordination()
             .coordinator_dispatch()
             .expect("scenario dispatch"),
@@ -375,7 +382,7 @@ async fn local_managed_state_over(
         &host,
         &application,
         worker_work_release,
-        awaken_coordinator::WorkerClaimPersistence::Independent,
+        worker_claim_persistence,
     )
     .expect("scenario Session application binds into its executor once");
     let managed = awaken_protocol_managed::ManagedState::from_application(

@@ -639,6 +639,7 @@ async fn assert_late_hitl_frontier(
                 lifecycle_cursor: awaiting.cursor,
                 source_commit_cursor: 7,
             }),
+            None,
         )
         .await
         .unwrap();

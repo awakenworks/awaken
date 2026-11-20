@@ -180,7 +180,7 @@ impl DeploymentSessionLauncher for ManagedDeploymentSessionLauncher {
                 .map(crate::types::BudgetLimit::from_minor),
             initial_events,
             environment_id: request.environment_id,
-            title: None,
+            title: request.display_name,
             metadata,
             vault_ids: request.vault_ids,
             resources,

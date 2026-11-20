@@ -538,3 +538,351 @@ async fn budget_paused_mixed_batch_interrupt_follows_the_interrupt_only_target_l
         "A1 zero interrupt calls"
     );
 }
+
+#[tokio::test]
+async fn guidance_receipt_reuses_the_original_input_identity_without_claiming_application() {
+    // G1 unanchored intake -> one Guide receipt, no history; G2 admission anchor
+    // -> same User identity, unprocessed; exact committed Message -> original
+    // deduper suppresses a second input but is NOT Applied. G3 actual same-prefix
+    // audit+Message -> positive application; only the Root owner's subsequent
+    // marker changes processed_at, never id/body/order. G4 Pause -> no fake
+    // Interrupt or empty input, before/after the Guide is processed. This is a
+    // controlled projection/read-decoder case; it does not claim the still-
+    // unsupported production operator admission/physical reader is installed.
+    use awaken_agent_contract::agent::operator_input::OperatorInput;
+    use awaken_agent_contract::audit::{record::Record, run_event::RunEvent};
+    use awaken_session_contract::{SessionEventBatch, SessionEventProjectionAnchor};
+    use awaken_session_types::SessionRevision;
+    let session = SessionId::from("operator-projection");
+    let run = RunId("exact-run".into());
+    let mut batch = SessionEventBatch::compile(
+        &session,
+        awaken_session_contract::session_event_batch_id(&session, SessionRevision(2)).unwrap(),
+        vec![
+            SessionEventInput::RunOperator {
+                run_id: run.clone(),
+                input: OperatorInput::Guidance {
+                    text: "  retain exact guidance  ".into(),
+                },
+            },
+            SessionEventInput::RunOperator {
+                run_id: run.clone(),
+                input: OperatorInput::Pause {},
+            },
+        ],
+    )
+    .unwrap();
+    batch.admitted_revision = SessionRevision(2);
+    let issued = accepted_inbound_receipts(session.as_str(), &batch);
+    assert_eq!(issued.len(), 1, "G1/G4 Pause has no inbound echo");
+    assert!(issued[0].event.processed_at.is_none());
+    assert!(durable_inbound_projections(session.as_str(), &[batch.clone()]).is_empty());
+    batch
+        .anchor_admission_projection(SessionEventProjectionAnchor {
+            source_commit_cursor: 1,
+        })
+        .unwrap();
+    let before = serde_json::to_value(&batch).unwrap();
+    let input = awaken_session_contract::accepted_session_operator_inputs(
+        &session,
+        &run,
+        std::slice::from_ref(&batch),
+    )
+    .unwrap()
+    .remove(0)
+    .into_input();
+    let message = input.guidance_message().unwrap();
+    assert_eq!(
+        message.id,
+        MessageId::session_event_input(session.as_str(), &input.operation_id)
+    );
+    assert!(
+        !awaken_managed_session_events::is_public_user_input(
+            &message,
+            session.as_str(),
+            &[batch.clone()],
+            &[],
+        ),
+        "G2 original transcript owner suppresses the same retained input"
+    );
+    let runtime = LifecycleRuntime::default();
+    runtime.lifecycle.lock().unwrap().push(lifecycle(
+        1,
+        session.as_str(),
+        &run,
+        RunLifecycleEventKind::Running,
+        RunState::Running,
+    ));
+    runtime.replace_committed_messages(vec![(2, message)]);
+    let snapshot = runtime
+        .session_thread_recovery_snapshot(&session, session.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        snapshot.applied_operator_inputs(&run).unwrap().is_empty(),
+        "G2 Message is not Applied"
+    );
+    let pending = durable_inbound_projections(session.as_str(), &[batch.clone()]);
+    assert_eq!(
+        serde_json::to_vec(&pending[0].event).unwrap(),
+        serde_json::to_vec(&issued[0].event).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(&batch).unwrap(),
+        before,
+        "G2 no projection/read mutates Root"
+    );
+    let draft: awaken_agent_contract::audit::draft::Draft =
+        RunEvent::OperatorInputApplied { input }.into();
+    runtime.audit_events.lock().unwrap().push(Record {
+        sequence: encode_run_lifecycle_cursor(2, 1).unwrap().0,
+        run_id: run.clone(),
+        kind: draft.kind,
+        payload: draft.payload,
+    });
+    let snapshot = runtime
+        .session_thread_recovery_snapshot(&session, session.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    let applied = snapshot.applied_operator_inputs(&run).unwrap();
+    assert_eq!(
+        applied.len(),
+        1,
+        "G3 actual atomic application, not a queue fact"
+    );
+    assert_eq!(
+        serde_json::to_value(&batch).unwrap(),
+        before,
+        "G3 audit read is not a Root write"
+    );
+    // Exercise only the existing Root-owned marker/projection rule after a
+    // positive decoder result; production materialization still must not mark it.
+    batch
+        .mark_processed(
+            &applied[0].input().operation_id,
+            SessionEventProjectionAnchor {
+                source_commit_cursor: applied[0].source_commit_cursor(),
+            },
+            1_700_000_000_000,
+        )
+        .unwrap();
+    let processed = durable_inbound_projections(session.as_str(), &[batch.clone()]);
+    assert_eq!(
+        processed.len(),
+        1,
+        "G4 no Pause echo even after later progress"
+    );
+    assert_eq!(processed[0].event.id, issued[0].event.id);
+    assert_eq!(
+        serde_json::to_vec(&processed[0].event.kind).unwrap(),
+        serde_json::to_vec(&issued[0].event.kind).unwrap()
+    );
+    assert!(processed[0].event.processed_at.is_some());
+    assert!(
+        accepted_inbound_receipts(session.as_str(), &batch)[0]
+            .event
+            .processed_at
+            .is_none(),
+        "G3 immutable admission receipt hides later progress"
+    );
+}
+
+#[test]
+fn older_inbound_families_keep_their_wire_identity_content_and_progress_rules() {
+    // O1 each old User/System/Outcome/Confirmation/Custom/Tool/Interrupt family
+    // -> exact existing JSON payload and stable original receipt identity.
+    // O2 omitted vs empty content, allow vs deny, primary vs child and text vs
+    // file rubric stay distinct. O3 unanchored history stays invisible; an exact
+    // Root processed marker enriches history only, never its admission receipt.
+    use awaken_session_contract::{SessionEventBatch, SessionEventProjectionAnchor};
+    let session = SessionId::from("old-projection");
+    let child = SessionThreadTarget::Child(ThreadId("child".into()));
+    let public_child = public_thread_id(session.as_str(), "child");
+    let mut cases = vec![
+        (
+            SessionEventInput::UserMessage {
+                content: vec![ContentBlock::text("user")],
+            },
+            serde_json::json!({"type":"user.message","content":[{"type":"text","text":"user"}]}),
+        ),
+        (
+            SessionEventInput::SystemMessage {
+                content: vec![ContentBlock::text("system")],
+            },
+            serde_json::json!({"type":"system.message","content":[{"type":"text","text":"system"}]}),
+        ),
+        (
+            SessionEventInput::DefineOutcome {
+                description: "outcome".into(),
+                rubric: SessionOutcomeRubric::Text {
+                    content: "rubric".into(),
+                },
+                max_iterations: None,
+            },
+            serde_json::json!({"type":"user.define_outcome","description":"outcome","rubric":{"type":"text","content":"rubric"},"max_iterations":null}),
+        ),
+        (
+            SessionEventInput::DefineOutcome {
+                description: "outcome".into(),
+                rubric: SessionOutcomeRubric::File {
+                    file_id: "file".into(),
+                },
+                max_iterations: Some(3),
+            },
+            serde_json::json!({"type":"user.define_outcome","description":"outcome","rubric":{"type":"file","file_id":"file"},"max_iterations":3}),
+        ),
+        (
+            SessionEventInput::Interrupt(SessionEventInterrupt {
+                requested_target: None,
+                targets: vec![SessionThreadTarget::Primary],
+            }),
+            serde_json::json!({"type":"user.interrupt"}),
+        ),
+        (
+            SessionEventInput::Interrupt(SessionEventInterrupt {
+                requested_target: Some(child.clone()),
+                targets: vec![child.clone()],
+            }),
+            serde_json::json!({"type":"user.interrupt","session_thread_id":public_child}),
+        ),
+    ];
+    for (target, session_thread_id) in [
+        (SessionThreadTarget::Primary, None),
+        (child, Some(public_child)),
+    ] {
+        for (reply, mut expected) in [
+            (
+                SessionEventToolReplyKind::Confirmation {
+                    allow: true,
+                    deny_message: None,
+                },
+                serde_json::json!({"type":"user.tool_confirmation","tool_use_id":"public-tool","result":"allow"}),
+            ),
+            (
+                SessionEventToolReplyKind::Confirmation {
+                    allow: false,
+                    deny_message: Some("reason".into()),
+                },
+                serde_json::json!({"type":"user.tool_confirmation","tool_use_id":"public-tool","result":"deny","deny_message":"reason"}),
+            ),
+            (
+                SessionEventToolReplyKind::CustomToolResult {
+                    content: None,
+                    is_error: false,
+                },
+                serde_json::json!({"type":"user.custom_tool_result","custom_tool_use_id":"public-tool","is_error":false}),
+            ),
+            (
+                SessionEventToolReplyKind::CustomToolResult {
+                    content: Some(vec![]),
+                    is_error: true,
+                },
+                serde_json::json!({"type":"user.custom_tool_result","custom_tool_use_id":"public-tool","content":[],"is_error":true}),
+            ),
+            (
+                SessionEventToolReplyKind::ToolResult {
+                    content: None,
+                    is_error: false,
+                },
+                serde_json::json!({"type":"user.tool_result","tool_use_id":"public-tool","is_error":false}),
+            ),
+            (
+                SessionEventToolReplyKind::ToolResult {
+                    content: Some(vec![]),
+                    is_error: true,
+                },
+                serde_json::json!({"type":"user.tool_result","tool_use_id":"public-tool","content":[],"is_error":true}),
+            ),
+        ] {
+            if let Some(id) = &session_thread_id {
+                expected["session_thread_id"] = serde_json::json!(id);
+            }
+            cases.push((
+                SessionEventInput::ToolReply(SessionEventToolReply {
+                    tool_request_event_id: "public-tool".into(),
+                    target: target.clone(),
+                    expected_run_id: RunId("run".into()),
+                    expected_correlation_id: "correlation".into(),
+                    expected_thread_version: Some(2),
+                    answered_pending_commit_cursor: Some(1),
+                    runtime_tool_use_id: "call".into(),
+                    reply,
+                }),
+                expected,
+            ));
+        }
+    }
+    for (ordinal, (input, mut expected)) in cases.into_iter().enumerate() {
+        // Preserve the original legal System placement: it follows a User
+        // within the same batch, rather than invent a singleton System plan.
+        let system = matches!(input, SessionEventInput::SystemMessage { .. });
+        let mut inputs = vec![input];
+        if system {
+            inputs.insert(
+                0,
+                SessionEventInput::UserMessage {
+                    content: vec![ContentBlock::text("preceding user")],
+                },
+            );
+        }
+        let mut batch =
+            SessionEventBatch::compile(&session, format!("old-{ordinal}"), inputs).unwrap();
+        let target = batch.events.len() - 1;
+        let operation = batch.events[target].event.operation_id().to_string();
+        let id = durable_inbound_event_id(session.as_str(), &operation);
+        if expected["type"] == "user.define_outcome" {
+            let SessionEventCommand::DefineOutcome { outcome_id, .. } = &batch.events[target].event
+            else {
+                unreachable!()
+            };
+            expected["outcome_id"] = serde_json::json!(outcome_id);
+        }
+        let receipt = accepted_inbound_receipts(session.as_str(), &batch);
+        assert_eq!(
+            receipt.len(),
+            if system { 2 } else { 1 },
+            "O1 row {ordinal}"
+        );
+        assert_eq!(receipt[target].event.id, id);
+        assert_eq!(
+            serde_json::to_value(&receipt[target].event.kind).unwrap(),
+            expected,
+            "O1/O2 row {ordinal}"
+        );
+        assert!(durable_inbound_projections(session.as_str(), &[batch.clone()]).is_empty());
+        batch
+            .anchor_admission_projection(SessionEventProjectionAnchor {
+                source_commit_cursor: 1,
+            })
+            .unwrap();
+        let pending = durable_inbound_projections(session.as_str(), &[batch.clone()]);
+        assert_eq!(
+            serde_json::to_vec(&pending[target].event).unwrap(),
+            serde_json::to_vec(&receipt[target].event).unwrap(),
+            "O3 row {ordinal}"
+        );
+        batch
+            .mark_processed(
+                &operation,
+                SessionEventProjectionAnchor {
+                    source_commit_cursor: 2,
+                },
+                1_700_000_000_000,
+            )
+            .unwrap();
+        let processed = durable_inbound_projections(session.as_str(), &[batch.clone()]);
+        assert_eq!(processed[target].event.id, id);
+        assert_eq!(
+            serde_json::to_value(&processed[target].event.kind).unwrap(),
+            expected
+        );
+        assert!(processed[target].event.processed_at.is_some());
+        assert_eq!(
+            serde_json::to_vec(&accepted_inbound_receipts(session.as_str(), &batch)[target].event)
+                .unwrap(),
+            serde_json::to_vec(&receipt[target].event).unwrap()
+        );
+    }
+}

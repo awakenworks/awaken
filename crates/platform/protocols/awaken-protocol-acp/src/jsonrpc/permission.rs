@@ -7,6 +7,8 @@
 use super::*;
 use crate::{PermissionConsensus, permission_consensus_class};
 
+mod review;
+
 /// Shared fail-closed policy for prompt-free discovery and cancelled-turn drain.
 pub(super) struct RejectPermission;
 #[async_trait::async_trait]
@@ -23,6 +25,7 @@ struct ObservedToolCall {
     // Disposable projection guard: closed by a terminal fact or an ambiguous
     // post-Await identity change, never a durable execution-state assertion.
     result_open: bool,
+    presentation: Option<awaken_agent_contract::agent::awaiting::ToolApprovalReview>,
 }
 
 /// Attempt-local permission facts already projected from ACP `session/update`.
@@ -97,12 +100,22 @@ impl PermissionContext {
         if let AcpProjectedEvent::ToolCall { id, name, input } = event
             && !id.is_empty()
         {
+            let presentation = self
+                .observed_tools
+                .get(id)
+                .filter(|previous| {
+                    previous.result_open
+                        && previous.input == crate::exact_mcp_tool_arguments(name, input)
+                        && previous.name == *name
+                })
+                .and_then(|previous| previous.presentation.clone());
             self.observed_tools.insert(
                 id.clone(),
                 ObservedToolCall {
                     name: name.clone(),
                     input: crate::exact_mcp_tool_arguments(name, input),
                     result_open: true,
+                    presentation,
                 },
             );
         }
@@ -273,7 +286,8 @@ pub(super) async fn answer_request(
             })
             .await;
     };
-    let ask = permission_ask(&raw, context);
+    let mut ask = permission_ask(&raw, context);
+    ask.review = context.permission_review(&request, &ask);
     let mut verdict = None;
     for effect in permission_effect_plan(!context.is_settling()) {
         match effect {
@@ -353,6 +367,7 @@ fn permission_ask(raw: &serde_json::Value, context: &PermissionContext) -> Permi
         ),
         call_id,
         arguments,
+        review: None,
     };
     if let Some(observed) = context.matching_observed_tool(&ask.call_id) {
         // Claude reports alias display text during streaming, then the resolved
@@ -411,6 +426,9 @@ fn select_outcome(
     req: &RequestPermissionRequest,
     verdict: PermissionVerdict,
 ) -> RequestPermissionOutcome {
+    if matches!(verdict, PermissionVerdict::Cancelled) {
+        return RequestPermissionOutcome::Cancelled;
+    }
     let offered = |kind| req.options.iter().any(|option| option.kind == kind);
     let selected_kind = project_permission_option(
         permission_consensus_class(&verdict),
@@ -422,6 +440,13 @@ fn select_outcome(
     let chosen = selected_kind
         .permission_kind()
         .and_then(|kind| req.options.iter().find(|option| option.kind == kind));
+    let chosen = chosen.filter(|selected| {
+        req.options
+            .iter()
+            .filter(|option| option.option_id == selected.option_id)
+            .count()
+            == 1
+    });
     match chosen {
         Some(option) => RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
             option.option_id.clone(),

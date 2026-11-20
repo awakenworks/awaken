@@ -57,6 +57,9 @@ pub(super) fn files_router_with_session_reads(
         .route("/v1/files", post(upload_file).get(list_files))
         .route("/v1/files/{id}", get(get_file).delete(delete_file))
         .route("/v1/files/{id}/content", get(download_file))
+        .merge(crate::awaken_extensions::file_preview_router(
+            preview_input_file,
+        ))
         .with_state(FileHttpState {
             application: files,
             sessions,
@@ -477,6 +480,88 @@ async fn delete_file(
     }
 }
 
+const INPUT_PREVIEW_LIMIT: u64 = 1_000_000;
+
+fn expired_file(expires_at: Option<&str>, now: UtcTime) -> bool {
+    expires_at.is_some_and(|at| {
+        UtcTime::parse_rfc3339(at).is_some_and(|deadline| Expiry::at(deadline).is_expired_at(now))
+    })
+}
+
+fn input_preview_policy(
+    scope: Option<&str>,
+    size: u64,
+    expires_at: Option<&str>,
+    now: UtcTime,
+) -> Result<(), (StatusCode, &'static str)> {
+    if scope.is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "only Workspace input Files can be previewed here",
+        ));
+    }
+    if expired_file(expires_at, now) {
+        return Err((StatusCode::NOT_FOUND, "file content has expired"));
+    }
+    if size > INPUT_PREVIEW_LIMIT {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "input preview supports at most 1000000 bytes",
+        ));
+    }
+    Ok(())
+}
+
+/// Private bounded read over the original Files application and FILE_READ PEP.
+/// The public SDK download path below retains its downloadable semantics.
+async fn preview_input_file(
+    State(FileHttpState {
+        application: files, ..
+    }): State<FileHttpState>,
+    Extension(clock): Extension<Arc<dyn WallClock>>,
+    RequiredWorkspaceScope(workspace): RequiredWorkspaceScope,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    match files.get(&workspace, &id).await {
+        Ok(Some(record)) => {
+            if let Err((status, message)) = input_preview_policy(
+                record.scope_id.as_deref(),
+                record.size_bytes,
+                record.expires_at.as_deref(),
+                clock.now(),
+            ) {
+                return error(status, message);
+            }
+        }
+        Ok(None) => return error(StatusCode::NOT_FOUND, "file not found"),
+        Err(cause) => return error(StatusCode::INTERNAL_SERVER_ERROR, cause.to_string()),
+    }
+    match files.bytes(&workspace, &id).await {
+        Ok(Some((record, bytes))) => {
+            if let Err((status, message)) = input_preview_policy(
+                record.scope_id.as_deref(),
+                record.size_bytes.max(bytes.len() as u64),
+                record.expires_at.as_deref(),
+                clock.now(),
+            ) {
+                return error(status, message);
+            }
+            let mut response = (StatusCode::OK, bytes).into_response();
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            response.headers_mut().insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            response
+        }
+        Ok(None) => error(StatusCode::NOT_FOUND, "file not found"),
+        Err(cause) => error(StatusCode::INTERNAL_SERVER_ERROR, cause.to_string()),
+    }
+}
+
 async fn download_file(
     State(files): State<FileHttpState>,
     private: Option<Extension<AdmittedPrivateSessionRequest>>,
@@ -501,12 +586,7 @@ async fn download_file(
         Ok(Some((record, _))) if !record.downloadable => {
             error(StatusCode::BAD_REQUEST, "file is not downloadable")
         }
-        Ok(Some((record, _)))
-            if record.expires_at.as_deref().is_some_and(|expires_at| {
-                UtcTime::parse_rfc3339(expires_at)
-                    .is_some_and(|deadline| Expiry::at(deadline).is_expired_at(clock.now()))
-            }) =>
-        {
+        Ok(Some((record, _))) if expired_file(record.expires_at.as_deref(), clock.now()) => {
             error(StatusCode::NOT_FOUND, "file content has expired")
         }
         Ok(Some((record, bytes))) => {
@@ -524,6 +604,35 @@ async fn download_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_preview_is_bounded_to_live_workspace_inputs() {
+        // DT-PREVIEW C1 Workspace input(no Session scope), C2 unexpired,
+        // C3 <=1MB -> allow inspection. Any scoped output/expiry/oversize ->
+        // refusal. FileApplication and FILE_READ own Workspace/deletion checks;
+        // this projection neither changes downloadable nor grants a File id.
+        let now = UtcTime::parse_rfc3339("2026-11-05T00:00:00Z").unwrap();
+        assert!(input_preview_policy(None, INPUT_PREVIEW_LIMIT, None, now).is_ok());
+        assert!(input_preview_policy(None, 1, Some("2027-01-01T00:00:00Z"), now).is_ok());
+        assert_eq!(
+            input_preview_policy(Some("session"), 1, None, now)
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            input_preview_policy(None, INPUT_PREVIEW_LIMIT + 1, None, now)
+                .unwrap_err()
+                .0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            input_preview_policy(None, 1, Some("2026-01-01T00:00:00Z"), now)
+                .unwrap_err()
+                .0,
+            StatusCode::NOT_FOUND
+        );
+    }
 
     #[test]
     fn fixed_file_responses_are_owned_by_typed_dtos() {

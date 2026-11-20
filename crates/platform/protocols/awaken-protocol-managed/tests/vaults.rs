@@ -13,9 +13,9 @@ mod delivery_fixtures;
 #[path = "vaults/probe_fixture.rs"]
 mod probe_fixture;
 mod support;
-use awaken_credential_vault::SecretStore;
 use awaken_credential_vault::catalog::ManagedVaultRepo;
 use awaken_credential_vault::repo::ManagedCredentialRepository;
+use awaken_credential_vault::{CredentialSourceRead, SecretRead};
 use delivery_fixtures::{
     AdversarialEnvelopeIssuer, AdversarialEnvelopeResponse, RecordingCustodian,
     RecordingEnvelopeIssuer, SelectiveCustodian,
@@ -596,10 +596,7 @@ async fn vault_credential_lifecycle_and_resolution() {
         .await
         .expect("vault credential maps to a domain source");
     let catalog = seed_catalog(&h).await;
-    let source: CredentialSource = {
-        use awaken_credential_vault::repo::CredentialRepo;
-        h.credentials.get(&source_id).await.unwrap()
-    };
+    let source: CredentialSource = { h.credentials.get(&source_id).await.unwrap() };
     assert_eq!(
         h.secrets
             .get(source.material_ref.as_ref().expect("sealed material ref"))
@@ -1088,10 +1085,7 @@ async fn archive_credential_soft_deletes_and_hides_from_list() {
         .credential_source_id("default", &vault_id, &gone)
         .await
         .unwrap();
-    let gone_before = {
-        use awaken_credential_vault::repo::CredentialRepo;
-        h.credentials.get(&gone_source_id).await.unwrap()
-    };
+    let gone_before = { h.credentials.get(&gone_source_id).await.unwrap() };
     let gone_ref = gone_before.material_ref.unwrap();
 
     let archived = call(
@@ -1106,10 +1100,7 @@ async fn archive_credential_soft_deletes_and_hides_from_list() {
     assert!(archived["archived_at"].is_string());
     // Cause/effect rule V1: archive keeps the wire audit projection but retires
     // the canonical source and physically reclaims its material.
-    let gone_after = {
-        use awaken_credential_vault::repo::CredentialRepo;
-        h.credentials.get(&gone_source_id).await.unwrap()
-    };
+    let gone_after = { h.credentials.get(&gone_source_id).await.unwrap() };
     assert_eq!(
         gone_after.status,
         awaken_credential_vault::CredentialStatus::Archived
@@ -1322,10 +1313,7 @@ async fn update_credential_patches_fields_reseals_secret_and_rejects_type_change
         .credential_source_id("default", &vault_id, &cred_id)
         .await
         .unwrap();
-    let before = {
-        use awaken_credential_vault::repo::CredentialRepo;
-        h.credentials.get(&source_id).await.unwrap()
-    };
+    let before = { h.credentials.get(&source_id).await.unwrap() };
     let old_ref = before.material_ref.clone().unwrap();
 
     // Patch networking + re-seal the secret + set display_name + patch metadata.
@@ -1360,10 +1348,7 @@ async fn update_credential_patches_fields_reseals_secret_and_rejects_type_change
     );
 
     // The re-seal reached the domain: materialize yields the new secret.
-    let source = {
-        use awaken_credential_vault::repo::CredentialRepo;
-        h.credentials.get(&source_id).await.unwrap()
-    };
+    let source = { h.credentials.get(&source_id).await.unwrap() };
     assert_eq!(source.version, before.version + 1);
     assert_ne!(source.material_ref, before.material_ref);
     assert!(h.secrets.get(&old_ref).await.is_err());
@@ -1718,7 +1703,6 @@ async fn update_mcp_oauth_refresh_rotates_sealed_secrets() {
         .credential_source_id("default", &vault_id, &cred_id)
         .await
         .unwrap();
-    use awaken_credential_vault::repo::CredentialRepo;
     let before = h.credentials.get(&source_id).await.unwrap();
 
     // Rotate the refresh token + client secret and change the scheme + scope.
@@ -1838,7 +1822,6 @@ async fn update_refresh_token_endpoint_auth_omitting_client_secret_keeps_the_sea
         .credential_source_id("default", &vault_id, &cred_id)
         .await
         .unwrap();
-    use awaken_credential_vault::repo::CredentialRepo;
     let before = h.credentials.get(&source_id).await.unwrap();
 
     // Switch scheme to `post` WITHOUT a client_secret — a valid SDK payload.
@@ -1932,10 +1915,7 @@ async fn update_credential_covers_static_and_mcp_auth_branches() {
         .credential_source_id("default", &vault_id, &bearer_id)
         .await
         .unwrap();
-    let bearer_row = {
-        use awaken_credential_vault::repo::CredentialRepo;
-        h.credentials.get(&bearer_source).await.unwrap()
-    };
+    let bearer_row = { h.credentials.get(&bearer_source).await.unwrap() };
     assert_eq!(
         awaken_credential_vault::materialize(&bearer_row, &*h.secrets)
             .await
@@ -2006,10 +1986,7 @@ async fn update_credential_covers_static_and_mcp_auth_branches() {
         .credential_source_id("default", &vault_id, &oauth_id)
         .await
         .unwrap();
-    let oauth_row = {
-        use awaken_credential_vault::repo::CredentialRepo;
-        h.credentials.get(&oauth_source).await.unwrap()
-    };
+    let oauth_row = { h.credentials.get(&oauth_source).await.unwrap() };
     assert_eq!(
         awaken_credential_vault::materialize(&oauth_row, &*h.secrets)
             .await
@@ -2210,10 +2187,7 @@ async fn static_bearer_credential_is_secret_free_and_round_trips() {
         .credential_source_id("default", &vault_id, &cred_id)
         .await
         .unwrap();
-    let source = {
-        use awaken_credential_vault::repo::CredentialRepo;
-        h.credentials.get(&source_id).await.unwrap()
-    };
+    let source = { h.credentials.get(&source_id).await.unwrap() };
     assert!(
         !serde_json::to_string(&source)
             .unwrap()
@@ -2501,7 +2475,6 @@ async fn exact_vault_admission_publishes_one_revision_to_external_custody() {
         .credential_source_id("default", &vault_id, credential["id"].as_str().unwrap())
         .await
         .unwrap();
-    use awaken_credential_vault::repo::CredentialRepo;
     let workspace = h.credentials.get(&source_id).await.unwrap().workspace_id;
     let custodian = Arc::new(RecordingCustodian::default());
     let state = VaultState::new(
@@ -2575,7 +2548,6 @@ async fn external_custody_never_observes_an_unowned_plaintext_path() {
         .credential_source_id("default", &vault_id, credential["id"].as_str().unwrap())
         .await
         .unwrap();
-    use awaken_credential_vault::repo::CredentialRepo;
     let workspace = h.credentials.get(&source_id).await.unwrap().workspace_id;
     let custodian = Arc::new(SelectiveCustodian {
         holder: awaken_agent_contract::credential::PlaintextHolder::new(
@@ -2706,7 +2678,6 @@ async fn mcp_oauth_credential_with_refresh_never_leaks_secrets() {
         .credential_source_id("default", &vault_id, &cred_id)
         .await
         .unwrap();
-    use awaken_credential_vault::repo::CredentialRepo;
     let source = h.credentials.get(&source_id).await.unwrap();
     let sealed = h
         .secrets
@@ -3607,7 +3578,6 @@ async fn exact_mcp_access_compiles_public_and_confidential_refresh() {
         assert_eq!(binding.client_id, "cli_conf");
         // The auth binding carries the aggregate-owned sealed client-secret
         // ref, never material.
-        use awaken_credential_vault::repo::CredentialRepo;
         let source = h.credentials.get(&confidential_source).await.unwrap();
         let secret_ref = &source
             .auxiliary_material_ref(awaken_credential_vault::OAUTH_CLIENT_SECRET_SLOT)

@@ -270,6 +270,9 @@ mod tests {
             (Method::POST, "/v1/memory_stores/mem_ro/memories"),
             (Method::GET, "/v1/memory_stores/mem_other/memories"),
             (Method::POST, "/v1/agents"),
+            // A leased Work's read/events capability cannot become native
+            // exact-Run operator authority or bypass its ordinary write PDP.
+            (Method::POST, "/v1/awaken/sessions/sesn_1/runs/run/inputs"),
         ] {
             assert!(!permits(&method, path, &access, &scope), "{method} {path}");
         }

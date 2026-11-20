@@ -55,8 +55,9 @@ async fn manifest_observation_is_a_read_of_exact_resources_and_existing_policy()
 async fn observation_separates_rolled_back_manifest_from_the_mutation_watermark() {
     // DT-ROLLBACK: C1 File generation 1 is active; C2 a live File addition fails
     // and rollback succeeds. R1 retain exact generation-1 resources and paired
-    // desired/applied versions; R2 expose watermark 2 for the next If-Match and
-    // mark its unapplied change. A read must not enable the rejected File, nor
+    // desired/applied versions; R2 expose diagnostic watermark 2 and the same
+    // opaque selection tag for conditional writes, marking its unapplied change.
+    // A read must not enable the rejected File, nor
     // strand the prior usable manifest in a permanent Preparing indication.
     let runtime = AcceptingFake::default();
     let fail_next = runtime.fail_next_apply.clone();
@@ -100,8 +101,8 @@ async fn observation_separates_rolled_back_manifest_from_the_mutation_watermark(
     assert_eq!(view["unapplied_revision"], 2);
     assert_eq!(
         state.list_resources(id).await.unwrap().0,
-        2,
-        "official list ETag retains the CAS watermark"
+        view["etag"].as_str().unwrap(),
+        "official list and private observation share the exact selection tag"
     );
 }
 

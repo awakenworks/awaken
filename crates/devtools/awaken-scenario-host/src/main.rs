@@ -180,8 +180,32 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 )
             })
             .transpose()?;
-        // Test-only echo-draining worker (the worker-pool e2e). The production
+        // Test-only draining worker (worker-pool / remote-worker e2e). The production
         // worker with real per-run model resolution lives in `awaken-worker`.
+        if model_mode.as_deref() == Ok("probe") {
+            return awaken_scenario_host::run_worker_with_model(
+                &upstream,
+                &worker_id,
+                admin_listen.as_deref(),
+                request_authorizer,
+                std::sync::Arc::new(awaken_scenario_host::ProbeModel),
+                clock,
+                trace_file_present,
+            )
+            .await;
+        }
+        if model_mode.as_deref() == Ok("revise") {
+            return awaken_scenario_host::run_worker_with_model(
+                &upstream,
+                &worker_id,
+                admin_listen.as_deref(),
+                request_authorizer,
+                std::sync::Arc::new(awaken_scenario_host::ReviseModel),
+                clock,
+                trace_file_present,
+            )
+            .await;
+        }
         return awaken_scenario_host::run_echo_worker(
             &upstream,
             &worker_id,
@@ -222,12 +246,11 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // Host-backed scenarios share one explicit test-support runtime authority.
         // AllInOne and split-Control modes assemble their own canonical authority;
         // installing this one as well would create a redundant, unused owner.
-        let runtime_authority = awaken_process_startup::scenario_runtime_authority(
+        awaken_scenario_host::install_scenario_runtime_authority(
             &deployment.coordinator_storage(),
             awaken_time::system_clock(),
         )
         .await?;
-        awaken_scenario_host::install_scenario_runtime_authority(runtime_authority)?;
     }
     // Host-backed scenarios own no Control plane, so they serve the production
     // admin config API over their own model configuration; that API is the

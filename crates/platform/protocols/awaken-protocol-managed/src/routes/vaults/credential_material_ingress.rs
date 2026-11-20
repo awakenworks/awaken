@@ -15,7 +15,8 @@ mod tests {
     use awaken_agent_contract::RedactedString;
     use awaken_credential_contract::CredentialSourceId;
     use awaken_credential_contract::http_basic_material;
-    use awaken_credential_vault::repo::{CredentialRepo, InMemoryCredentialRepo};
+    use awaken_credential_vault::CredentialSourceRead;
+    use awaken_credential_vault::repo::InMemoryCredentialRepo;
     use awaken_credential_vault::{
         CredentialCreateParams as DomainCredentialCreateParams, CredentialKind,
     };

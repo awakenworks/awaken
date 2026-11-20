@@ -99,13 +99,16 @@ fn inbound_projections(
 ) -> Vec<DurableInboundProjection> {
     let mut projections = Vec::new();
     for batch in batches {
-        for entry in &batch.events {
-            if inbound_projection_visible(
-                view,
-                inbound_admission_order(batch.admission_projection_anchor).is_some(),
-            ) {
-                projections.push(inbound_projection(session_id, entry, view));
-            }
+        if inbound_projection_visible(
+            view,
+            inbound_admission_order(batch.admission_projection_anchor).is_some(),
+        ) {
+            projections.extend(
+                batch
+                    .events
+                    .iter()
+                    .filter_map(|entry| inbound_projection(session_id, entry, view)),
+            );
         }
     }
     projections
@@ -137,22 +140,22 @@ fn inbound_projection(
     session_id: &str,
     entry: &awaken_session_contract::SessionEventEntry,
     view: InboundProjectionView,
-) -> DurableInboundProjection {
-    DurableInboundProjection {
+) -> Option<DurableInboundProjection> {
+    Some(DurableInboundProjection {
         event: Event {
             id: durable_inbound_event_id(session_id, entry.event.operation_id()),
-            kind: public_inbound_kind_from_command(session_id, &entry.event),
+            kind: public_inbound_kind_from_command(session_id, &entry.event)?,
             processed_at: inbound_processed_at_visible(view, entry.processed)
                 .then(|| super::constants::persisted_time(entry.processed_at_unix_ms)),
         },
-    }
+    })
 }
 
 fn public_inbound_kind_from_command(
     session_id: &str,
     command: &SessionEventCommand,
-) -> OutboundKind {
-    match command {
+) -> Option<OutboundKind> {
+    Some(match command {
         SessionEventCommand::UserMessage { content, .. } => OutboundKind::UserMessage {
             content: content.clone(),
         },
@@ -215,13 +218,25 @@ fn public_inbound_kind_from_command(
                 }
             }
         }
+        SessionEventCommand::RunOperator { input, .. } => match input {
+            awaken_agent_contract::agent::operator_input::OperatorInput::Guidance { text } => {
+                OutboundKind::UserMessage {
+                    content: vec![awaken_agent_contract::agent::content::ContentBlock::text(
+                        text,
+                    )],
+                }
+            }
+            // Pause is a control intent, not a second public Interrupt or an
+            // empty User input. Its committed ManualAwait stays lifecycle truth.
+            awaken_agent_contract::agent::operator_input::OperatorInput::Pause {} => return None,
+        },
         SessionEventCommand::Interrupt { interrupt, .. } => OutboundKind::UserInterrupt {
             session_thread_id: interrupt.requested_target.as_ref().map(|target| {
                 let internal = target.thread_id(&awaken_session_types::SessionId::from(session_id));
                 public_thread_id(session_id, &internal.0)
             }),
         },
-    }
+    })
 }
 
 /// Merge rebuildable inbound projections into the disposable record. Root CAS

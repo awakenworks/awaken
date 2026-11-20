@@ -8,6 +8,7 @@
 mod content_capture;
 mod event_admissions;
 mod execution_evidence;
+mod file_previews;
 mod memory_copy_conflicts;
 mod profiled_run_events;
 mod profiled_sessions;
@@ -21,12 +22,15 @@ pub use event_admissions::{
     session_event_admission_router,
 };
 pub use execution_evidence::{
-    SessionExecutionEvidence, SessionRunExecutionEvidence, session_diagnostics_router,
-    session_execution_evidence_router,
+    SessionCurrentRequest, SessionExecutionEvidence, SessionRunExecutionEvidence,
+    current_tool_review_selected, session_diagnostics_router, session_execution_evidence_router,
 };
+pub use file_previews::file_preview_router;
 pub use memory_copy_conflicts::memory_copy_conflicts_router;
+pub(crate) use profiled_run_events::profiled_session_run_operator_declaration;
 pub use profiled_run_events::{
-    ProfiledSessionRunEventsQuery, ProfiledSessionRunReplyReceipt, ProfiledSessionRunResume,
+    ProfiledSessionRunEventsQuery, ProfiledSessionRunOperatorInput,
+    ProfiledSessionRunOperatorReceipt, ProfiledSessionRunReplyReceipt, ProfiledSessionRunResume,
     SessionEventBatchReceipt, profiled_session_run_cancel_router,
     profiled_session_run_events_router, profiled_session_run_reply_receipt_router,
     profiled_session_run_resume_router, session_event_batch_receipt_router,

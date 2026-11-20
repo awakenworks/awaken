@@ -49,10 +49,76 @@ pub async fn get_profiled_session_run_events(
             awaken_dispatch_contract::DispatchCursor(query.dispatch_after),
             awaken_agent_contract::RunLifecycleCursor(query.lifecycle_after),
             query.limit,
+            query.include_tool_review,
         )
         .await
         .map(Json)
         .map_err(session_projection_error)
+}
+
+/// Bind the exact operator route to BOTH actual narrowed roles. Neither a
+/// neighboring App nor an unchecked later with_state can replace that source.
+pub fn profiled_session_run_operator_router(
+    state: Arc<ManagedState>,
+    commands: Arc<awaken_session_application::SessionEventBatchCommands>,
+) -> Result<axum::Router<()>, &'static str> {
+    let selected: Arc<dyn awaken_session_application::SessionEventBatches> = commands.clone();
+    if !Arc::ptr_eq(&state.roles.events, &selected) {
+        return Err("Managed Event commands differ from the selected application");
+    }
+    commands.verify_profiled_operator_source(&state.roles.profiled)?;
+    Ok(
+        crate::awaken_extensions::profiled_session_run_operator_declaration(
+            submit_profiled_session_run_operator,
+        )
+        .with_state(state),
+    )
+}
+
+async fn submit_profiled_session_run_operator(
+    State(state): State<Arc<ManagedState>>,
+    Path((id, run)): Path<(String, String)>,
+    RequiredWorkspaceScope(owner_scope): RequiredWorkspaceScope,
+    body: Result<Json<crate::awaken_extensions::ProfiledSessionRunOperatorInput>, JsonRejection>,
+) -> Result<Json<crate::awaken_extensions::ProfiledSessionRunOperatorReceipt>, WireErr> {
+    let Json(body) = body.map_err(|error| {
+        error_response(StateError::Run(RunError::bad_request(
+            crate::routes::extractors::managed_json_message(error.body_text()),
+        )))
+    })?;
+    let session = awaken_session_types::SessionId::from(id.as_str());
+    let run = awaken_agent_contract::RunId(run);
+    let access = crate::state::authorize_session(&state, &owner_scope, &session)
+        .await
+        .map_err(|error| session_projection_error(error.into()))?;
+    let admission = state
+        .roles
+        .events
+        .submit_profiled_run_operator(&access, &run, &body.message_id, body.input)
+        .await
+        .map_err(session_projection_error)?;
+    let awaken_session_contract::SessionEventAdmission::Accepted {
+        operation_ids: Some(mut operations),
+        ..
+    } = admission
+    else {
+        return Err(error_response(StateError::Run(RunError::internal(
+            "operator intake has no original Root operation reference",
+        ))));
+    };
+    if operations.len() != 1 {
+        return Err(error_response(StateError::Run(RunError::internal(
+            "operator intake returned an ambiguous Root operation reference",
+        ))));
+    }
+    Ok(Json(
+        crate::awaken_extensions::ProfiledSessionRunOperatorReceipt {
+            session_id: id,
+            run_id: run,
+            message_id: body.message_id,
+            operation_id: operations.remove(0),
+        },
+    ))
 }
 
 /// Reuse Session reply admission, native ticket validation and durable receipt.

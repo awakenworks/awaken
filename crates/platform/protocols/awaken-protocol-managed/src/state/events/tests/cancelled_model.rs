@@ -133,6 +133,7 @@ async fn cancelled_model_evidence_projects_without_rewriting_logical_outcome() {
                         lifecycle_cursor: lifecycle_cursor(3),
                         source_commit_cursor: 3,
                     }),
+                    None,
                 )
                 .await
                 .unwrap();

@@ -140,11 +140,23 @@ pub async fn build_acp_jsonrpc_router(
 /// scenario entry point remains the sole environment-reading boundary and
 /// delegates here, matching the sandboxed and gateway ACP fixtures.
 pub async fn build_acp_jsonrpc_router_with_deployment(
-    deployment: awaken_deployment_config::DeploymentConfig,
+    mut deployment: awaken_deployment_config::DeploymentConfig,
     trace_file_present: bool,
 
     lifecycle: awaken_service_lifecycle::ServiceLifecycle,
 ) -> Router {
+    if deployment.acp.is_none()
+        && std::env::var("AWAKEN_SCENARIO_EXECUTION_BINDING")
+            .ok()
+            .is_some_and(|value| !value.is_empty() && value != "0")
+    {
+        deployment.acp = Some(
+            awaken_acp_contract::AcpWorkerProfile::all_known(
+                awaken_acp_catalog::acp_adapter_policy(),
+            )
+            .expect("known ACP catalog forms a valid worker profile"),
+        );
+    }
     // One catalog-driven route set owns every production ACP identity. Only the
     // acquisition command is replaced by the canonical deterministic fixture;
     // model/MCP delivery, config-home isolation, and session-model projection
@@ -320,7 +332,24 @@ pub async fn build_acp_tool_bridge_router(
     trace_file_present: bool,
     lifecycle: awaken_service_lifecycle::ServiceLifecycle,
 ) -> Router {
-    let deployment = scenario_deployment();
+    let mut deployment = scenario_deployment();
+    if deployment.acp.is_none()
+        && std::env::var("AWAKEN_SCENARIO_EXECUTION_BINDING")
+            .ok()
+            .is_some_and(|value| !value.is_empty() && value != "0")
+    {
+        deployment.acp = Some(
+            awaken_acp_contract::AcpWorkerProfile::all_known(
+                awaken_acp_catalog::acp_adapter_policy(),
+            )
+            .expect("known ACP catalog forms a valid worker profile"),
+        );
+    }
+    let extra_env = std::env::var("AWAKEN_ACP_AUTO_BARRIER_URL")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(|value| vec![("AWAKEN_ACP_AUTO_BARRIER_URL".into(), value)])
+        .unwrap_or_default();
     let mut launch = awaken_run_executor_acp::AcpLaunch::custom(
         vec![
             "node".into(),
@@ -328,7 +357,7 @@ pub async fn build_acp_tool_bridge_router(
             "--eval".into(),
             embedded_acp_tool_bridge_fixture(),
         ],
-        vec![],
+        extra_env,
     );
     // The deterministic ACP loop checks the exact SDK projection, while the
     // existing host still owns tool dispatch, permissions, restart and artifacts.

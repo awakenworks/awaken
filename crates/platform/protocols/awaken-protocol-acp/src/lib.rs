@@ -261,6 +261,8 @@ pub struct PermissionAsk {
     pub call_id: String,
     /// The tool's arguments (`rawInput`), or `Null` when the agent supplied none.
     pub arguments: serde_json::Value,
+    /// Explicitly human-facing protocol fields, never raw input/output/meta.
+    pub review: Option<awaken_agent_contract::agent::awaiting::ToolApprovalReview>,
 }
 
 /// The authorization verdict for one [`PermissionAsk`]. Immediate allow/deny is
@@ -270,7 +272,12 @@ pub struct PermissionAsk {
 pub enum PermissionVerdict {
     Allow,
     Deny,
-    Await { correlation_id: String },
+    Await {
+        correlation_id: String,
+    },
+    /// Refuse this protocol request without selecting any offered permission.
+    /// Unlike a policy Deny, this must never become a remembered rejection.
+    Cancelled,
 }
 
 /// Correlation-free authorization lattice used when several existing policy
@@ -287,7 +294,7 @@ pub fn permission_consensus_class(verdict: &PermissionVerdict) -> PermissionCons
     match verdict {
         PermissionVerdict::Allow => PermissionConsensus::Allow,
         PermissionVerdict::Await { .. } => PermissionConsensus::Await,
-        PermissionVerdict::Deny => PermissionConsensus::Deny,
+        PermissionVerdict::Deny | PermissionVerdict::Cancelled => PermissionConsensus::Deny,
     }
 }
 

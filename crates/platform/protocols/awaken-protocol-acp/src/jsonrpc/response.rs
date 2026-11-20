@@ -210,6 +210,7 @@ async fn project_notification(
         sink.append(*seq, &event).await?;
         permission_context.observe(&event);
     }
+    permission_context.observe_review_update(&notification.update);
     Ok(())
 }
 

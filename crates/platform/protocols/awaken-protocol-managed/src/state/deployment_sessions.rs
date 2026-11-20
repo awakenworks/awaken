@@ -279,6 +279,7 @@ mod tests {
         // This distinction lets Deployment make absence terminal while retaining
         // a pending run for an indeterminate catalog outage.
         let request = |environment_id: &str| DeploymentLaunch {
+            display_name: None,
             deployment_id: "depl_a".into(),
             deployment_run_id: "deprun_a".into(),
             trigger: Some(awaken_deployment_application::DeploymentTrigger::Manual),
@@ -338,6 +339,7 @@ mod tests {
         let state = Arc::new(ManagedState::new(RehydrateFake::default()).await);
         let launcher = crate::ManagedDeploymentSessionLauncher::new(state);
         let request = DeploymentLaunch {
+            display_name: None,
             deployment_id: "depl_version".into(),
             deployment_run_id: "deprun_version".into(),
             trigger: Some(awaken_deployment_application::DeploymentTrigger::Manual),
