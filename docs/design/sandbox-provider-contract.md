@@ -58,11 +58,67 @@ quiescence of its resident Hand. Until that Hand supplies a qualified quiescence
 proof, its Environment advertises no checkpoint format; admission refuses
 checkpoint-and-release before committing a suspend intent. Resident execution
 and durable request recovery retain their existing behavior.
+
+The existing provider exec/reaper path supplies resident quiescence. The
+Environment closes its local admission, and the provider validates the exact
+physical source before and after its bounded in-container operation. For
+Kubernetes the original Pod UID, immutable realization and existing original
+Create finalizer are required: the held name cannot be reallocated while the
+operation runs. The canonical `tini` child must be the configured Hand, with
+the same PID/starttime before and after an observed stopped state. The reaper
+then stops every other live writer in that container's PID namespace, except
+its own trusted machinery, and observes total quiescence before returning.
+TERM/KILL delivery alone is not a receipt. Unsupported shapes, foreign identity,
+failed observation and response loss preserve the original data source.
+
+This uses the existing `SessionSandbox`, `ContainerRuntime` and exec-attempt
+owner rather than another Hand protocol or cleanup service. The provider's
+computed resident-quiescence capability gates the existing checkpoint format
+projection in both Worker registration and Environment realization. Kernel
+stopped state is not serialized; restore starts a fresh Hand while the existing
+durable operation claims continue to prevent replay. Worker retirement retains
+the running resident Hand; checkpoint and terminal live-data capture instead
+require strict quiescence. The Session still persists verified checkpoint and
+disposal preparation receipts before authorizing Pod/PVC removal.
+
+The existing attached-process port distinguishes Session execution from trusted
+source maintenance. Session admission stays sealed after quiescence; checkpoint
+capture/restore and repository publication reuse the existing machinery exec
+claim and PID bookkeeping rather than reopening that gate or adding a second
+spawner. This process purpose carries no lifecycle or deletion authority.
+
 The byte store may remain installed without an advertised checkpoint format:
 terminal recovery still needs its existing read/delete port for checkpoints or
 uploads already owned by the root. Store presence alone grants no capture or
 restore placement capability. Advertising a format still requires both byte
 custody and the matching restoration rung.
+
+Terminal recovery is selected by unfinished lifecycle obligations, including
+an Environment, retained claim, or interrupted materialization without active
+Resource inputs. Every terminal root without its verified cleanup completion
+reaches the existing Resource/terminal driver. The driver still joins Run
+settlement and freezes targets before physical effects; candidate selection
+itself grants neither disposal authority nor an absence receipt. Verified
+completion is absorbing, while hidden Delete roots remain eligible for their
+existing tombstone compaction.
+
+The original Create ticket retains its Created UID when a closed source Pod
+has disappeared but its retained claim survives. The same ledger may record a
+`CreatedThenIsolated` result containing that historical UID and the independently
+verified reservation UID. A strong read of the original name precedes guard
+admission, and the existing reservation POST, policy attestation, pending marker
+and CAS replay still fence late requests. A live or foreign Pod cannot become
+an absence witness. The Session-scoped join selects only its exact Pod/claim
+after the entire Worker group has joined; unrelated finished Pod/claim tickets
+stay unchanged in the ledger. Unclassified projected participants remain
+unresolved rather than being silently dropped.
+
+This new terminal result is advertised through the existing
+`session-terminal-source-admission/v2` hard capability. Older retained Created
+results remain readable, while peers unable to decode the richer result are
+not assigned this cleanup. There is no parallel ticket, ledger or disposal
+implementation, and neither reservation nor candidate selection is a cleanup
+completion receipt.
 
 Disposal seals admission, observes existing execs stop, then harvests mutable
 bytes. An unquiet seal skips optional unattached Memory harvest without replacing
