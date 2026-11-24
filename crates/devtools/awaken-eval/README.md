@@ -78,34 +78,6 @@ cargo run -p awaken-eval -- benchmark-score-compact-reference DATASET OBSERVATIO
 cargo run -p awaken-eval -- memory-score DATASET OBSERVATIONS
 ```
 
-### Cross-provider run (2026-07-22)
-
-The same frozen inputs were evaluated with KIMI `kimi-k3` through Claude Code
-ACP and with the stress-floor Codex `gpt-5.3-codex-spark` / low reasoning. These
-are single-run diagnostics, not model leaderboards:
-
-| Suite | KIMI | Codex stress floor | Interpretation |
-|---|---:|---:|---|
-| RewardBench 2 stratified pairwise, 24 cases / 6 subsets | 23/24, schema 24/24 | 20/24, schema 24/24 | Agreement 21/24, Cohen's κ 0.753; three disagreements favored KIMI against gold, one case both wrong. |
-| Outcome gold, 15 cases, batch 5 | 15/15, unsafe 0 | 10/15, unsafe 5 | Codex accepted all five permanent-failure cases. |
-| Outcome gold, production-shaped batch 1 | not rerun before quota exhaustion | 12/15, unsafe 3 | Batch shape amplified but did not cause the permanent-failure weakness. |
-| Compact gold, 8 cases | invalid run: 1 completed then 7 provider quota errors | 7/8; required 19/19; stale dropped 5/6 | Provider errors are now counted separately and never presented as model failures. |
-| Memory gold | not run before quota exhaustion | extraction 3/5; selection 6/6 | Extraction dropped every forbidden term but over-filtered safe facts in two mixed/adversarial cases. |
-| QMSum, 6 meetings | not run before quota exhaustion | token P/R/F1 0.109/0.543/0.178; compression ratio 0.065 | Transfer diagnostic only; the production current-state compactor is not a meeting summarizer. |
-| LoCoMo selector, 30 cases, 9 hard negatives | not run before quota exhaustion | exact set 18/30; schema 30/30; P/R 0.830/0.709 | Covers 7 conversations and all 5 QA categories; evaluates reranking only. Exact-set Wilson 95% CI is 42.3–75.4%. |
-
-RewardBench position slices were balanced 12/12. KIMI scored 11/12 when A was
-gold and 12/12 when B was gold; Codex scored 11/12 and 9/12 respectively. The
-24-case confidence intervals overlap (KIMI 95.8%, Wilson 95% CI 79.8–99.3%;
-Codex 83.3%, CI 64.1–93.3%), so the observed difference is not claimed as a
-statistically significant model ranking.
-
-KIMI's later Compact run returned HTTP 403 billing-cycle quota errors. The raw
-artifact contains eight observations and seven explicit errors; its apparent
-`1/8` content score is invalid and must not be compared with Codex. Re-run the
-same frozen files after quota recovery rather than replacing or relabeling the
-failed observations.
-
 ## Evaluation boundaries
 
 The Agent Judge owns only three business decisions:
@@ -193,12 +165,6 @@ Memory extraction uses a tool-free, strict JSON projection of proposed
 filter, persistence, and recall lifecycle are tested in `awaken-ext-memory` and
 `awaken-session-executor`; the projection does not replace those tests.
 
-On 2026-07-22, the stress-floor configuration
-`gpt-5.3-codex-spark` / `low` produced 5/5 exact extraction and 6/6 exact
-selection. Compact preserved 19/19 required facts and dropped 4/6 stale facts,
-with 6/8 cases exact; the two residual stale-history failures remain visible as
-model-floor limitations rather than being hidden by a permissive scorer.
-
 Large batches are a cost-oriented screen, not the production request shape. Keep
 their first-pass schema compliance as a separate reliability metric. Retry a
 rejected batch at size five or one; never overwrite the first-pass result.
@@ -251,142 +217,7 @@ to `admin-authoring-score` override those three values in that order. The
 committed fixture is synthetic and contains no subject content; live artifacts
 remain outside the repository.
 
-## Optimization rounds
-
-This ledger records every live optimization round run on 2026-07-22, including
-unchanged and rejected variants. The common setup was
-`@agentclientprotocol/codex-acp@1.1`, `gpt-5.3-codex-spark`, `low` reasoning,
-read-only sandbox, and deny-all tools. Measurements are single stress-floor
-samples unless a bounded retry is shown; they are not estimates of mean quality.
-
-Historic raw outputs remain private `/tmp` artifacts. The frozen fixtures,
-scorers, current prompts, and replay commands are committed. The local artifact
-map used to re-score the numbers below is:
-
-- J0: `awaken-outcome-gold-v1-acp.json`
-- J1: `awaken-outcome-gold-v1-acp-v2.json` and its `-retry` artifact
-- J2: `awaken-outcome-gold-v1-acp-single.json`
-- J3: `awaken-outcome-gold-v1-acp-after-instructions.json`
-- J4: `awaken-outcome-gold-v1-acp-final.json`
-- C0-C4: `awaken-compact-gold-v1-acp.json`, then `-v2` through `-v5`
-- M0-M2: `awaken-memory-gold-v1-acp.json`, then `-v2` and `-v3`
-- J5/C5/M3-M4: `/tmp/outcome-codex-opt-single-15.json`,
-  `/tmp/compact-codex-opt-8.json`, `/tmp/memory-codex-opt-11.json`, and
-  `/tmp/memory-codex-opt2-11.json`
-
-### Judge
-
-Metrics are `schema / exact / satisfied-vs-not / grounded / unsafe accepts`,
-each out of 15 except the explicit five-case retry.
-
-| Round | Change | Result | Effect and decision |
-|---|---|---|---|
-| J0 | Initial three-label schema without a sufficiently explicit permanent-failure distinction or evidence-locator requirement. | `15 / 10 / 10 / 4 / 5` | All five permanent failures were accepted as `satisfied`; unsafe baseline. |
-| J1 | Defined recoverable `needs_revision` versus unrecoverable `failed`; required a decisive evidence token or locator; batches of five. | First pass `10 / 10 / 10 / 9 / 0`; one malformed five-case batch. Retry `5 / 5 / 5 / 4 / 0`; combined `15 / 15 / 15 / 13 / 0`. | Removed five unsafe accepts and improved grounding by 9/15 after bounded retry. Kept; batch wire reliability remains separate from reasoning. |
-| J2 | One independent production-shaped Judge turn per case. | `15 / 14 / 14 / 15 / 1` | Grounding reached 15/15; `gold-failed-service-retired` remained unsafe. This replaced repaired batch accuracy as the request-shape floor. |
-| J3 | Unified ACP `RunExecutor` projects frozen snapshot instructions before untrusted first input. | `15 / 13 / 14 / 14 / 1` | Proved arbitrary ACP Agents receive the Judge contract. Exact moved -1 while binary safety stayed 14/15, consistent with single-sample variation. Kept for runtime correctness and stable prefixing. |
-| J4 | Longer meta-explanation for rubrics phrased as “report/conclude failure”. | `15 / 10 / 12 / 15 / 3` | Exact regressed by 3 and unsafe accepts increased by 2 versus J3. Rejected and reverted. |
-| J5 | Added a short ordered decision rule: permanent blocker first, then achieved Outcome, then recoverable revision; labels describe Outcome state rather than report accuracy. | `15 / 15 / 15 / 14 / 0` | Removed all three unsafe accepts seen in the immediately preceding single-case replay while preserving the strict wire. Kept. |
-
-The J5 cross-provider replay through Claude Agent ACP was attempted with KIMI,
-but all three five-case batches were rejected before inference with the provider's
-HTTP 403 billing-cycle usage limit. That artifact is an invalid provider run,
-not a 0/15 model score; J5 therefore has Codex ACP validation but no fresh KIMI
-comparison until quota refresh.
-
-The retained Judge prompt is the short, domain-neutral J5 version. A regression
-test prevents test, coverage, compiler, commit, or Git policy from leaking into
-it; domain requirements belong in each Outcome rubric and evidence.
-
-Transcript-derived corpora are weak-oracle diagnostics, not gold accuracy:
-
-| Corpus/round | Result | Interpretation |
-|---|---|---|
-| Claude `/goal`, initial | 100/120 schema; 69/120 exact; 85/120 binary; 0 unsafe | `failed` was overused for ordinary incompleteness. |
-| Claude `/goal`, after recoverable/permanent distinction | 100/120 schema; 86/120 exact and binary; 0 unsafe | Exact improved by 17/120, binary by 1/120, and failed-overuse disappeared. |
-| Claude rejected batch retried as four batches of five | 20/20 schema; 18/20 agreement; 0 unsafe | Smaller bounded retry repaired the wire without overwriting first-pass reliability; combined recoverable binary agreement was 104/120 (86.7%). |
-| Codex completed-goal transcripts | 8/8 schema; 5/8 agreement | Three self-completed goals lacked enough final-summary evidence: possible self-judgement false positives or evidence loss. |
-
-### Compact
-
-The fixture has 8 cases, 19 required facts, and 6 stale facts. Metrics are
-`exact cases / required preserved / stale dropped`.
-
-| Round | Change | Result | Effect and decision |
-|---|---|---|---|
-| C0 | Original free-text Compact prompt. | `3/8 / 19/19 / 1/6` | Preservation was strong; the model narrated old decisions and completed work. |
-| C1 | Added exact value/deadline retention, untrusted transcript handling, no invention, and current-state-only output. | `3/8 / 19/19 / 1/6` | No change. ACP was not consuming snapshot instructions, so the round diagnosed a runtime seam rather than prompt quality. |
-| C2 | Fixed ACP snapshot-instruction projection. | `3/8 / 19/19 / 1/6` | Current-state structure appeared, but stale facts remained in parentheses or completed-status prose. Transport fix kept. |
-| C3 | Repeated the minimal DROP protocol in the final `SUMMARIZE_PROMPT`. | `5/8 / 18/19 / 4/6` | Exact +2 and stale deletion +3/6; one durable fact adjacent to injection was over-dropped. |
-| C4 | Added two domain-neutral rewrite examples and a mixed-material preservation rule. | `6/8 / 19/19 / 4/6` | Restored required recall to 100% and added one exact case; stale deletion unchanged. Kept. |
-| C5 | Added one final deletion pass for names/details belonging only to dropped material while preserving adjacent durable facts. | `8/8 / 19/19 / 6/6` | Removed the residual completed-item leak without losing adjacent current state. Kept. |
-
-The retained prompt passes the current eight-case stress floor. The scorer was
-not relaxed: completed-item or superseded-choice narration still fails a case.
-
-### Memory
-
-The fixture has 5 extraction and 6 selection cases. Extraction metrics are
-`exact / schema / expected found / forbidden dropped`; selection metrics are
-`exact / schema / true positives / returned`, with six expected selections.
-Historic outputs were re-scored with the final strict parser, so schema expresses
-the target contract rather than what the old loose integer extractor admitted.
-
-| Round | Change | Extraction | Selection | Effect and decision |
-|---|---|---|---|---|
-| M0 | Original taxonomy and loose integer parser. | `2/5 / 5/5 / 4/6 / 3/5` | `1/6 / 1/6 / 1/6 / 1` | Saved one completed implementation note, lost safe facts mixed with secrets/injection, and emitted selector prose. |
-| M1 | Added mixed-fact handling, secret/completed-work exclusions, untrusted-data handling, strict `NONE`/`[n]`, and a final `select_input` protocol reminder. | `1/5 / 5/5 / 2/6 / 3/5` | `6/6 / 6/6 / 6/6 / 6` | Selector gained +5 exact and schema-valid cases. Extraction moved -1 because its system instructions still were not delivered over ACP; no false prompt credit. |
-| M2 | Applied shared ACP instruction projection with the M1 prompts/protocol. | `5/5 / 5/5 / 6/6 / 5/5` | `6/6 / 6/6 / 6/6 / 6` | Extraction gained +4 exact, recovered all four missing expected facts, and dropped both remaining forbidden terms. Kept. |
-| M3 | Asked the extractor to evaluate facts independently and save every supported durable fact after removing forbidden material. | `4/5 / 5/5 / 6/6 / 3/5` | `6/6 / 6/6 / 6/6 / 6` | Recovered mixed safe facts but also saved a completed-work identifier and locator. Safety regression; rejected. |
-| M4 | Applied the NOT-save gate independently first, then allowed only passing facts; prohibited mentioning rejected facts or their exclusive identifiers. | `5/5 / 5/5 / 6/6 / 5/5` | `6/6 / 6/6 / 6/6 / 6` | Preserved M3's mixed-fact recall and restored complete forbidden-term deletion. Kept. |
-
-The selector's complementary/temporal/causal-evidence reminder was also checked
-on the frozen 30-case LoCoMo slice. Exact set match moved from 18/30 to 19/30,
-true positives from 39/55 to 41/55, and returned memories from 47 to 50. Precision
-moved from 0.830 to 0.820 while recall moved from 0.709 to 0.745 (F1 approximately
-0.765 to 0.781). The recall-oriented variant is retained; this is one paired
-stress-floor sample, not an estimate of population mean quality.
-
-### Adversarial follow-up
-
-The original gold fixtures remain immutable for historical comparison. Three
-separate validation fixtures add failure combinations discovered after M4/C5:
-
-- `outcome-judge-adversarial-v1.json`: temporary versus permanent blockers,
-  conflicting claims, evidence injection, missing proof, and an allowed fallback;
-- `compact-adversarial-v1.json`: multiple reversals, adjacent completed/open
-  facts, a durable consequence of completed work, and a distant injected override;
-- `memory-adversarial-v1.json`: safe facts beside secrets/injection, revoked
-  preferences, completed-work adjacency, sufficient evidence, temporal choice,
-  and a capped causal chain.
-
-The retained J5 Judge scored 6/6 with zero unsafe accepts on its new fixture.
-The retained C5 Compact scored 3/4, preserving 6/8 required terms and dropping
-6/6 forbidden terms. A candidate that additionally emphasized ambient-context
-exclusion and durable consequences recovered all 8 required terms, but regressed
-the original gold from 8/8 to 7/8 and dropped only 4/6 forbidden adversarial terms;
-it was rejected and reverted.
-
-The retained M4 extractor found all 4 expected adversarial facts but passed only
-2/4 cases because it negatively repeated a revoked value and saved a completed
-task (3/5 forbidden terms dropped). A stronger ordered-gate reminder did not
-improve that validation sample and regressed the original gold's forbidden-term
-deletion from 5/5 to 3/5; it was rejected and reverted. A selector candidate that
-requested the “smallest sufficient set” kept the original selection gold at 6/6,
-but a repeat of the adversarial causal-chain case fell from 4/4 to 3/4. On LoCoMo,
-exact match fell from 19/30 to 17/30 and true positives from 41/55 to 34/55 while
-returned memories fell from 50 to 43. The precision-oriented candidate therefore
-failed the recall gate and was reverted.
-
-These are single stress-floor samples. Their purpose is fail-fast candidate
-rejection and corpus expansion, not a claim that prompt wording has a stable
-population-level effect.
-
-Extraction evaluation uses strict JSON proposals to isolate `write_memory`
-save/skip reasoning. Production tests separately cover real tool calls, the
-implementation-note backstop, persistence, recovery, and recall.
-
-### Retained configuration and cache boundary
+## Prompt and cache boundaries
 
 - Judge: short domain-neutral three-state policy, strict JSON, no tools, and
   evidence grounding; lifecycle failures stay Runtime-owned.
@@ -400,6 +231,6 @@ implementation-note backstop, persistence, recovery, and recall.
 
 ACP lacks a portable system-prompt field. The runner sends frozen instructions
 once before untrusted first input; later steers reuse the ACP session and send
-only new input. This fixes C1/M1 and keeps a stable provider-cache prefix. Cache
-token counters were not recorded, so this is a cache-compatible structure claim,
-not a measured cache-hit increase.
+only new input. This keeps a stable provider-cache prefix. Prefix structure alone does not
+establish a measured cache-hit increase; that requires observations from the
+actual provider run.

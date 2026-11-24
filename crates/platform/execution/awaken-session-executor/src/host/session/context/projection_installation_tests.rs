@@ -67,9 +67,10 @@ fn projection(thread: &str, version: u64) -> McpGenerationProjection {
 }
 
 async fn host() -> Arc<crate::host::ExecutorComponents> {
+    // These HTTP projection cases need process custody, without stdio discovery.
     crate::SessionExecutorBuilder::ephemeral(Arc::new(NoInference), "stub")
         .await
-        .with_mcp_process_reaper(Arc::new(awaken_run_executor_acp::Supervisor))
+        .with_mcp_process_support(Arc::new(awaken_run_executor_acp::Supervisor), None)
         .build()
         .expect("validated context fixture")
 }

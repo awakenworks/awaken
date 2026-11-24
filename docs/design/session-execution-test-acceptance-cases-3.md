@@ -16,7 +16,7 @@
 - 必须断言：物理调用数为零；返回稳定 stale/expired 分类；不物化 mount 或材料。
 - 反向控制：只在最终 receipt 提交时检查授权不足。
 - 层级与基质：L3；actual selected native executor/provider；barrier-controlled fault or child death；effect/cleanup observer。实际启用模式；内核、引擎或物理恢复额外需要 L4。
-- 绑定及状态：B031；找到源码，未绑定本次选定运行证明。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T28-C01`；源码位置、执行证据身份和验收状态由台账维护。
 
 ### T28-C02 等待与替换窗口
 
@@ -24,7 +24,7 @@
 - 必须断言：在契约要求的最近 effect gate 再校验；旧缓存成功或未绑定 disposal 不能扩权。
 - 反向控制：把 barrier 移到效果之后的测试不能证明前置拒绝。
 - 层级与基质：L3；actual selected native executor/provider；barrier-controlled fault or child death；effect/cleanup observer。实际启用模式；内核、引擎或物理恢复额外需要 L4。
-- 绑定及状态：`t28_c02_change_at_pre_effect_barrier_is_denied_at_the_nearest_effect_gate`、`t28_c02_post_effect_barrier_cannot_prove_pre_effect_denial`、`t28_c02_cached_or_unbound_disposal_never_widens_authority`；当前提交本机 Windows 执行（E16），每条 oracle 与反向控制已具名绑定。完整场景：待验收（公共门禁 T35 未闭合）。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T28-C02`；源码位置、执行证据身份和验收状态由台账维护。
 
 ### T28-C03 已发出效果的未知结果
 
@@ -32,7 +32,7 @@
 - 必须断言：记录并观察原操作，不能声称零效果；无观察能力则保留 unknown，不进行不安全重发。
 - 反向控制：把 RPC 失败等同效果未发生必须失败。
 - 层级与基质：L3；actual selected native executor/provider；barrier-controlled fault or child death；effect/cleanup observer。实际启用模式；内核、引擎或物理恢复额外需要 L4。
-- 绑定及状态：`t28_c03_sent_native_request_stays_unknown_and_is_never_resent`；当前提交本机 Windows 执行（E16），每条 oracle 与反向控制已具名绑定。完整场景：待验收（公共门禁 T35 未闭合）。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T28-C03`；源码位置、执行证据身份和验收状态由台账维护。
 
 ## T29 进程 文件 资源和产物
 
@@ -48,7 +48,7 @@
 - 必须断言：拥有的完整进程范围退出；peer 不受影响；资源/pipe/端口释放且可再次运行。
 - 反向控制：只检查进程 PID 已退出而后代活着必须失败。
 - 层级与基质：L3；native Windows x86_64-pc-windows-msvc；actual owned child/descendant processes。所选 Windows 模式；不含 Linux 或未启用执行器。
-- 绑定及状态：B023, B068；当前提交有部分执行证明。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T29-C01`；源码位置、执行证据身份和验收状态由台账维护。
 
 ### T29-C02 Copy 数据责任
 
@@ -56,7 +56,7 @@
 - 必须断言：写回或冲突责任确立前不销毁源；只读不写回；恢复重复执行幂等。
 - 反向控制：清空目录后再尝试写回的负控必须失败。
 - 层级与基质：L3；actual selected native executor/provider；barrier-controlled fault or child death；effect/cleanup observer。实际启用模式；内核、引擎或物理恢复额外需要 L4。
-- 绑定及状态：B061, B005；当前提交有部分执行证明。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T29-C02`；源码位置、执行证据身份和验收状态由台账维护。
 
 ### T29-C03 产物来源与路径安全
 
@@ -64,7 +64,7 @@
 - 必须断言：不逃出受控根或写祖先；来源绑定原 Run；材料确认完整后才清理；日志和 origin 不含凭据。
 - 反向控制：用字符串前缀检查代替真实路径边界应被负控检测。
 - 层级与基质：L3；actual selected native executor/provider；barrier-controlled fault or child death；effect/cleanup observer。实际启用模式；内核、引擎或物理恢复额外需要 L4。
-- 绑定及状态：B037, B087；当前提交有部分执行证明。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T29-C03`；源码位置、执行证据身份和验收状态由台账维护。
 
 ## T30 Anthropic Managed Agents 兼容
 
@@ -80,7 +80,7 @@
 - 必须断言：各受支持版本形状和 capability selection 明确；升级 diff 可复核；不借内部重命名改变 wire。
 - 反向控制：仅 TypeScript 编译不能替代响应和请求行为。
 - 层级与基质：L1；pinned official TS/Python SDK, oracle, request/response witnesses。wire/transport；mock fetch 不代表实际服务。
-- 绑定及状态：待绑定现有用例或新增实现；只有套件级部分证明，尚不能签收完整场景。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T30-C01`；源码位置、执行证据身份和验收状态由台账维护。
 
 ### T30-C02 SDK 到真实本地服务
 
@@ -88,7 +88,7 @@
 - 必须断言：实际请求经路由/授权/application；返回原身份、版本和错误；两种 SDK 观察一致。
 - 反向控制：拦截 fetch 返回 data:[] 的测试不能算真实服务 E2E。
 - 层级与基质：L3；real Awaken service/process boundary；actual client/transport；declared backend and fixture。模型可用确定性测试 Provider；授权、路由、事务、传输不可全部 mock。
-- 绑定及状态：待绑定现有用例或新增实现；待绑定或新增，不能据此断言仓库完全无测试。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T30-C02`；源码位置、执行证据身份和验收状态由台账维护。
 
 | 客户端 | 服务 | 必需操作 |
 | --- | --- | --- |
@@ -102,7 +102,7 @@
 - 必须断言：公开身份、原回执和断连策略保持；不重启已完成效果；适配器恢复语义相同。
 - 反向控制：只做 hosted canary 的 happy path 不能替代本地可控故障注入。
 - 层级与基质：L3；real Awaken service/process boundary；actual client/transport；declared backend and fixture。模型可用确定性测试 Provider；授权、路由、事务、传输不可全部 mock。
-- 绑定及状态：待绑定现有用例或新增实现；待绑定或新增，不能据此断言仓库完全无测试。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T30-C03`；源码位置、执行证据身份和验收状态由台账维护。
 
 ## T31 持久投影与公开身份
 
@@ -118,7 +118,7 @@
 - 必须断言：同持久坐标得到相同公开 ID、ordinal 和 cursor；不会因缓存丢失重新编号。
 - 反向控制：随机新 ID 或按每次读取索引编号必须失败。
 - 层级与基质：L1；owned clocks/barriers, component public entrypoint。组件语义；若用真实 adapter，其属性另按 L2 签收；不代表进程崩溃。
-- 绑定及状态：B070；当前提交有部分执行证明。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T31-C01`；源码位置、执行证据身份和验收状态由台账维护。
 
 ### T31-C02 Outcome 投影
 
@@ -126,7 +126,7 @@
 - 必须断言：前缀不倒退；durable outcome 稳定；live preview 不冒充最终事实。
 - 反向控制：用文本预览生成 terminal outcome 的负控必须失败。
 - 层级与基质：L1；owned clocks/barriers, component public entrypoint。组件语义；若用真实 adapter，其属性另按 L2 签收；不代表进程崩溃。
-- 绑定及状态：B024；当前提交有部分执行证明。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T31-C02`；源码位置、执行证据身份和验收状态由台账维护。
 
 ### T31-C03 真实多进程恢复
 
@@ -134,7 +134,7 @@
 - 必须断言：公开 ID、内容顺序和 cursor 与重启前一致；不产生遗漏或重复终态。
 - 反向控制：同一进程的两个内存对象不能替代多进程资格。
 - 层级与基质：L3；real Awaken service/process boundary；actual client/transport；declared backend and fixture。模型可用确定性测试 Provider；授权、路由、事务、传输不可全部 mock。
-- 绑定及状态：待绑定现有用例或新增实现；待绑定或新增，不能据此断言仓库完全无测试。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T31-C03`；源码位置、执行证据身份和验收状态由台账维护。
 
 ## T32 连接与恢复策略
 
@@ -150,7 +150,7 @@
 - 必须断言：按照已选 detach/cancel 策略处理；连接 owner 不夺取 Run owner；显式取消有独立回执。
 - 反向控制：将 socket close 无条件映射为 Run terminal 必须失败。
 - 层级与基质：L3；real Awaken service/process boundary；actual client/transport；declared backend and fixture。模型可用确定性测试 Provider；授权、路由、事务、传输不可全部 mock。
-- 绑定及状态：待绑定现有用例或新增实现；待绑定或新增，不能据此断言仓库完全无测试。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T32-C01`；源码位置、执行证据身份和验收状态由台账维护。
 
 ### T32-C02 fanout 与重放
 
@@ -158,7 +158,7 @@
 - 必须断言：新事实可见；精确重放幂等；同一事实不产生重复公共身份。
 - 反向控制：通过单次直接读取而不经过 fanout 不能覆盖开放连接。
 - 层级与基质：L1；owned clocks/barriers, component public entrypoint。组件语义；若用真实 adapter，其属性另按 L2 签收；不代表进程崩溃。
-- 绑定及状态：B043；找到源码，未绑定本次选定运行证明。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T32-C02`；源码位置、执行证据身份和验收状态由台账维护。
 
 ### T32-C03 分页与 preview 交错
 
@@ -166,7 +166,7 @@
 - 必须断言：无遗漏、重复、倒退或错误终态；cursor 继续同一持久前缀。
 - 反向控制：只断流不恢复或只验证消息数不够。
 - 层级与基质：L3；real Awaken service/process boundary；actual client/transport；declared backend and fixture。模型可用确定性测试 Provider；授权、路由、事务、传输不可全部 mock。
-- 绑定及状态：待绑定现有用例或新增实现；待绑定或新增，不能据此断言仓库完全无测试。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T32-C03`；源码位置、执行证据身份和验收状态由台账维护。
 
 ## T33 错误分类与重试
 
@@ -182,7 +182,7 @@
 - 必须断言：分支只用类型/稳定 code；HTTP 与 Run 错误保留边界和可重试语义。
 - 反向控制：改为 message.contains 判断的负控必须失败。
 - 层级与基质：L1；owned clocks/barriers, component public entrypoint。组件语义；若用真实 adapter，其属性另按 L2 签收；不代表进程崩溃。
-- 绑定及状态：B040；找到源码，未绑定本次选定运行证明。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T33-C01`；源码位置、执行证据身份和验收状态由台账维护。
 
 ### T33-C02 重试原身份
 
@@ -190,7 +190,7 @@
 - 必须断言：确定未接纳可重新接纳；已提交回原回执；未知效果先观察原 operation。
 - 反向控制：对所有 5xx 无条件创建新 operation 的实现必须失败。
 - 层级与基质：L3；actual selected native executor/provider；barrier-controlled fault or child death；effect/cleanup observer。实际启用模式；内核、引擎或物理恢复额外需要 L4。
-- 绑定及状态：`retries_keep_the_original_admission_identity`、`minting_a_new_operation_on_unavailable_is_detected`（E16 本机 Windows 执行通过，覆盖已成立部分）；原产品缺口复现已按 [ADR-0102](../adr/0102-session-execution-product-gap-closure.md) 修复并取消忽略，状态为 `source_binding_only`，待本机 Windows 批量执行后登记证据。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T33-C02`；源码位置、执行证据身份和验收状态由台账维护。
 
 ### T33-C03 跨适配器一致
 
@@ -198,7 +198,7 @@
 - 必须断言：保留原权威、uncertainty 和 retry hint；不在某个适配器静默降级成功。
 - 反向控制：只测试 error enum 构造不验证投影链不能签收。
 - 层级与基质：L3；real Awaken service/process boundary；actual client/transport；declared backend and fixture。模型可用确定性测试 Provider；授权、路由、事务、传输不可全部 mock。
-- 绑定及状态：待绑定现有用例或新增实现；待绑定或新增，不能据此断言仓库完全无测试。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T33-C03`；源码位置、执行证据身份和验收状态由台账维护。
 
 ## T34 真实后端资格门禁
 
@@ -214,7 +214,7 @@
 - 必须断言：相同命令、CAS、receipt、历史、时钟和回滚语义；不由各后端自定义不同 oracle。
 - 反向控制：Volatile 通过不能证明 SQL 事务，in-memory SQLite 不能证明文件重启。
 - 层级与基质：L1/L2；Volatile logical model；file SQLite for persistence clauses；live PostgreSQL for supported SQL clauses。只覆盖该操作真实支持的 backend；不凭空要求 Volatile 持久性。
-- 绑定及状态：`file_sqlite_backend_conforms_with_a_fresh_file_per_rule`、`file_sqlite_reopen_preserves_authority_and_in_memory_reopen_is_detected`、`divergent_backends_fail_the_shared_behaviour_table`、`postgres_reopen_preserves_authority_through_an_independent_pool`、`file_sqlite_backend_conforms_with_a_fresh_file_per_rule`、`file_sqlite_reopen_preserves_authority_and_in_memory_reopen_is_detected`、`divergent_backends_fail_the_shared_behaviour_table`、`postgres_reopen_preserves_authority_through_an_independent_pool`、`file_sqlite_backend_conforms_with_a_fresh_file_per_rule`、`file_sqlite_reopen_preserves_authority_and_in_memory_reopen_is_detected`、`divergent_backend_fails_the_shared_behaviour_table`、`postgres_reopen_preserves_authority_through_an_independent_pool`；当前提交本机 Windows 执行（E16），每条 oracle 与反向控制已具名绑定。完整场景：待验收（公共门禁 T35 未闭合）。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T34-C01`；源码位置、执行证据身份和验收状态由台账维护。
 
 ### T34-C02 durability 与取消
 
@@ -222,7 +222,7 @@
 - 必须断言：完整提交/回滚且连接可再用；fixture 必需时不可因不可用而跳过。
 - 反向控制：catch 连接错误 return 绿色或只验证断言数量必须拒绝。
 - 层级与基质：L2；file SQLite；live PostgreSQL；independent clients/processes where required。需要持久性时真实文件和重开；仅 in-memory SQLite 不足。
-- 绑定及状态：`postgres_update_aborted_inside_its_transaction_rolls_back_and_retries_once`、`postgres_update_child_killed_inside_its_transaction_rolls_back_and_retries_once`、`postgres_archive_child_killed_inside_its_transaction_rolls_back_and_retries_once`、`sqlite_file_update_child_killed_inside_its_transaction_rolls_back_and_retries_once`、`sqlite_file_archive_child_killed_inside_its_transaction_rolls_back_and_retries_once`、`postgres_update_aborted_inside_its_transaction_fixture_admission`、`postgres_update_child_killed_inside_its_transaction_fixture_admission`、`postgres_archive_child_killed_inside_its_transaction_fixture_admission`；当前提交本机 Windows 执行（E16），每条 oracle 与反向控制已具名绑定。完整场景：待验收（公共门禁 T35 未闭合）。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T34-C02`；源码位置、执行证据身份和验收状态由台账维护。
 
 ### T34-C03 证明边界
 
@@ -230,13 +230,13 @@
 - 必须断言：逐条记录已执行切片和未验收切片；不以 suite 总数推断等价。
 - 反向控制：同名 mock 后端、仅 cargo check 或未执行 ignored 用例不能晋级。
 - 层级与基质：L0；source/metadata/static negative controls。静态守卫；不代表运行时效果。
-- 绑定及状态：`test_count_only_validator_accepts_what_name_alignment_refuses`、`test_unrun_slice_or_compile_only_run_cannot_be_promoted`；当前提交本机 Windows L0 执行（E11；rebase 到 origin/main 后复跑 E15），每条 oracle 与反向控制已具名绑定。完整场景：待验收（公共门禁 T35 未闭合）。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T34-C03`；源码位置、执行证据身份和验收状态由台账维护。
 
 ## T35 平台与执行器资格门禁
 
 责任组件：现有原生 OS/substrate 门禁。入口：[源码或现有门禁](../../scripts/ci/check-trusted-host-portability.sh)。风险基准：P0。类型：公共门禁。
 
-校准：改为公共门禁。平台是资格维度；本任务 Windows 限定不要求现在执行 Linux，但不得把范围外标为通过。
+校准：改为公共门禁。平台是资格维度；根据实际行为选择适用平台与执行器，未执行的切片不得标记通过。
 
 相关套件证明：E01, E04, E06, E08，只支持原证明声明的范围，不自动适用于下列全部场景。
 
@@ -246,7 +246,7 @@
 - 必须断言：保留 target、features、linker、companion 和实际病例；path/process/DLL/locking 行为实际运行。
 - 反向控制：Linux 容器、交叉编译或 Windows --no-run 不能替代。
 - 层级与基质：L3；native Windows x86_64-pc-windows-msvc；actual owned child/descendant processes。所选 Windows 模式；不含 Linux 或未启用执行器。
-- 绑定及状态：待绑定现有用例或新增实现；待绑定或新增，不能据此断言仓库完全无测试。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T35-C01`；源码位置、执行证据身份和验收状态由台账维护。
 
 ### T35-C02 Linux 物理基质
 
@@ -254,7 +254,7 @@
 - 必须断言：具有所需内核/引擎并实际发生 mount/process/effect；未具备时明确未验收或按模式不适用。
 - 反向控制：Windows fuse feature 编译/Copy 测试不得报告内核 FUSE 通过。
 - 层级与基质：L4；native Linux kernel/FUSE or applicable namespace/container substrate。本次 Windows 任务不执行；只可未验收或有能力拒绝证明的不适用。
-- 绑定及状态：待绑定现有用例或新增实现；待绑定或新增，不能据此断言仓库完全无测试。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T35-C02`；源码位置、执行证据身份和验收状态由台账维护。
 
 ### T35-C03 执行器与托管边界
 
@@ -262,7 +262,7 @@
 - 必须断言：每个模式有独立资格；未启用经能力拒绝证明可记不适用；外部部署资格不冒充仓库行为证明。
 - 反向控制：把 offline Kubernetes 测试、TLC 或 Stub 中介当真实集群/托管服务必须拒绝。
 - 层级与基质：L3；real Awaken service/process boundary；actual client/transport；declared backend and fixture。模型可用确定性测试 Provider；授权、路由、事务、传输不可全部 mock。
-- 绑定及状态：待绑定现有用例或新增实现；待绑定或新增，不能据此断言仓库完全无测试。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T35-C03`；源码位置、执行证据身份和验收状态由台账维护。
 
 ## T36 选取与证据有效性门禁
 
@@ -278,7 +278,7 @@
 - 必须断言：扩展到真实反向依赖和必要层级；未知信息扩大/拒绝；不静默零用例。
 - 反向控制：只按文件所在 crate 选测试的负控必须失败。
 - 层级与基质：L0；source/metadata/static negative controls。静态守卫；不代表运行时效果。
-- 绑定及状态：`test_shared_contract_change_selects_every_real_reverse_dependant`、`test_crate_only_selection_is_detected_as_too_narrow`、`test_unknown_or_global_input_widens_and_never_selects_zero`；当前提交本机 Windows L0 执行（E11；rebase 到 origin/main 后复跑 E15），每条 oracle 与反向控制已具名绑定。完整场景：待验收（公共门禁 T35 未闭合）。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T36-C01`；源码位置、执行证据身份和验收状态由台账维护。
 
 ### T36-C02 列出与执行一致
 
@@ -286,7 +286,7 @@
 - 必须断言：逐名和 occurrence 对齐；每个必须用例实际通过；失败和跳过不签收；source 不变。
 - 反向控制：记录总数等于期望数不能替代逐名对齐。
 - 层级与基质：L1；owned clocks/barriers, component public entrypoint。组件语义；若用真实 adapter，其属性另按 L2 签收；不代表进程崩溃。
-- 绑定及状态：`test_each_misalignment_is_refused_for_its_own_reason`、`test_count_only_validator_accepts_what_name_alignment_refuses`（本机 Windows L0 执行 E11；rebase 后复跑 E15）；“source 不变”条款随旧 libtest 验证器退役改由 `nextest_execution.run` 负责，绑定其自测 `test_a_source_change_during_the_run_is_rejected_and_nextest_status_is_kept`（本机 Linux 执行 E-NEXTEST-SELFTEST-20261107，由记录工具生成）；每条 oracle 与反向控制已具名绑定。完整场景：待验收（公共门禁 T35 未闭合）。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T36-C02`；源码位置、执行证据身份和验收状态由台账维护。
 
 ### T36-C03 历史证明复用
 
@@ -294,7 +294,7 @@
 - 必须断言：保留原 source/命令/日志；逐输入复用审查后才能继承资格；cache 命中与编译成功不是测试证据。
 - 反向控制：把历史 receipt 的 SHA 直接改为当前 HEAD 必须拒绝。
 - 层级与基质：L0；source/metadata/static negative controls。静态守卫；不代表运行时效果。
-- 绑定及状态：`test_unrun_slice_or_compile_only_run_cannot_be_promoted`、`test_historical_receipt_relabelled_as_current_is_refused`；当前提交本机 Windows L0 执行（E11；rebase 到 origin/main 后复跑 E15），每条 oracle 与反向控制已具名绑定。完整场景：待验收（公共门禁 T35 未闭合）。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T36-C03`；源码位置、执行证据身份和验收状态由台账维护。
 
 ## T37 持久格式迁移与跨版本恢复
 
@@ -310,7 +310,7 @@
 - 必须断言：原身份和 lease 不变；历史/command/outbox 只迁移一次；最高 ID 不复用。
 - 反向控制：只从空数据库建表不能证明升级。
 - 层级与基质：L2；file SQLite；live PostgreSQL；independent clients/processes where required。需要持久性时真实文件和重开；仅 in-memory SQLite 不足。
-- 绑定及状态：B074, B048, B041；当前提交有部分执行证明。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T37-C01`；源码位置、执行证据身份和验收状态由台账维护。
 
 ### T37-C02 allocator 事务与重启
 
@@ -318,7 +318,7 @@
 - 必须断言：work 与 watermark 同事务；无 reset/重复身份；旧标识继续被 fence。
 - 反向控制：仅使用内存原子计数器或同一连接串行执行不得签收。
 - 层级与基质：L2；file SQLite；live PostgreSQL；independent clients/processes where required。需要持久性时真实文件和重开；仅 in-memory SQLite 不足。
-- 绑定及状态：B073, B047, B078, B051；当前提交有部分执行证明。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T37-C02`；源码位置、执行证据身份和验收状态由台账维护。
 
 ### T37-C03 非法历史与版本耗尽
 
@@ -326,7 +326,7 @@
 - 必须断言：返回稳定错误且零修复性猜测/零覆盖；合法精确重放在耗尽时仍可返回原结果。
 - 反向控制：自动默认零、wrap 或重建空 catalog 的实现必须失败。
 - 层级与基质：L2；file SQLite；live PostgreSQL；independent clients/processes where required。需要持久性时真实文件和重开；仅 in-memory SQLite 不足。
-- 绑定及状态：B021, B053, B082；当前提交有部分执行证明。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T37-C03`；源码位置、执行证据身份和验收状态由台账维护。
 
 ## T38 容量 背压和故障隔离
 
@@ -342,7 +342,7 @@
 - 必须断言：异步等待不阻塞 runtime timer；按既有期限失败；peer 的授权和关闭仍可进展。
 - 反向控制：用阻塞数据库等待占满唯一 runtime 线程的负控必须失败。
 - 层级与基质：L1；owned clocks/barriers, component public entrypoint。组件语义；若用真实 adapter，其属性另按 L2 签收；不代表进程崩溃。
-- 绑定及状态：B085, B075；当前提交有部分执行证明。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T38-C01`；源码位置、执行证据身份和验收状态由台账维护。
 
 ### T38-C02 队列及慢消费者
 
@@ -350,7 +350,7 @@
 - 必须断言：资源增长受既有容量约束；背压/拒绝分类正确；不静默丢已接纳责任；关闭仍在共享预算内。
 - 反向控制：无界缓冲或依赖永不返回导致 drain 永不结束必须失败。
 - 层级与基质：L3；actual selected native executor/provider；barrier-controlled fault or child death；effect/cleanup observer。实际启用模式；内核、引擎或物理恢复额外需要 L4。
-- 绑定及状态：`saturated_pool_backpressures_without_dropping_and_drains_within_budget`（E16 本机 Windows 执行通过，覆盖已成立部分）；原产品缺口复现已按 [ADR-0102](../adr/0102-session-execution-product-gap-closure.md) 修复并取消忽略，状态为 `source_binding_only`，待本机 Windows 批量执行后登记证据。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T38-C02`；源码位置、执行证据身份和验收状态由台账维护。
 
 ### T38-C03 空间与资源失败
 
@@ -358,7 +358,7 @@
 - 必须断言：保留已提交/不确定责任；无 partial success/全局 panic；恢复原 operation；不以调大超时遮蔽失败。
 - 反向控制：真实磁盘填满主机不是合法 fixture，应使用受控配额/注入层。
 - 层级与基质：L3；actual selected native executor/provider；barrier-controlled fault or child death；effect/cleanup observer。实际启用模式；内核、引擎或物理恢复额外需要 L4。
-- 绑定及状态：`exhausted_capacity_rejects_atomically_and_retry_commits_once_with_original_receipt`、`sqlite_file_memory_quota_rejects_atomically_and_retry_commits_once`、`capacity_exhausted_snapshot_clone_keeps_protected_output_and_retry_rebuilds_once`（E16 本机 Windows 执行通过，覆盖已成立部分）；原产品缺口复现已按 [ADR-0102](../adr/0102-session-execution-product-gap-closure.md) 修复并取消忽略，状态为 `source_binding_only`，待本机 Windows 批量执行后登记证据。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T38-C03`；源码位置、执行证据身份和验收状态由台账维护。
 
 ## T39 Environment 镜像与软件包交付
 
@@ -374,7 +374,7 @@
 - 必须断言：非执行字段不改变 recipe identity；执行字段改变确切配方；冻结 Session 使用原 immutable image。
 - 反向控制：用 latest tag 或 mutable definition 推导已接纳 Session 必须失败。
 - 层级与基质：L1；owned clocks/barriers, component public entrypoint。组件语义；若用真实 adapter，其属性另按 L2 签收；不代表进程崩溃。
-- 绑定及状态：B035, B008；当前提交有部分执行证明。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T39-C01`；源码位置、执行证据身份和验收状态由台账维护。
 
 ### T39-C02 构建需求与 readiness
 
@@ -382,7 +382,7 @@
 - 必须断言：同需求身份幂等；未就绪不授予新接纳；失败按原状态重试且不饿死冻结历史。
 - 反向控制：Stub builder 的成功只能证明编排，不能证明 OCI 构建实际发生。
 - 层级与基质：L1；owned clocks/barriers, component public entrypoint。组件语义；若用真实 adapter，其属性另按 L2 签收；不代表进程崩溃。
-- 绑定及状态：B062, B036；当前提交有部分执行证明。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T39-C02`；源码位置、执行证据身份和验收状态由台账维护。
 
 ### T39-C03 构建 claim 与真实产物
 
@@ -390,7 +390,7 @@
 - 必须断言：只有当前 claim 发布确切 image digest；旧 owner 无权提交；支持引擎的真实产物符合配方与恢复身份。
 - 反向控制：PostgreSQL claim 测试和 fake image 字符串不能代替引擎产物证明。
 - 层级与基质：L3；actual selected native executor/provider；barrier-controlled fault or child death；effect/cleanup observer。实际启用模式；内核、引擎或物理恢复额外需要 L4。
-- 绑定及状态：B016；当前提交有部分执行证明。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T39-C03`；源码位置、执行证据身份和验收状态由台账维护。
 
 ## T40 Memory 缓存与投影能力边界
 
@@ -406,7 +406,7 @@
 - 必须断言：异总线构造在监听/挂载前拒绝；提交后对应 path/全 store 正确失效；lag 清全部相关缓存。
 - 反向控制：只比较总线类型或把无订阅者当写失败必须失败。
 - 层级与基质：L1；owned clocks/barriers, component public entrypoint。组件语义；若用真实 adapter，其属性另按 L2 签收；不代表进程崩溃。
-- 绑定及状态：B018, B034；历史提交有部分执行证明。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T40-C01`；源码位置、执行证据身份和验收状态由台账维护。
 
 ### T40-C02 远端能力拒绝
 
@@ -414,7 +414,7 @@
 - 必须断言：按公开能力边界拒绝或编译失败；正常 Copy 的快照/CAS 写回仍可用。
 - 反向控制：为了复用 mount 偷偷补原始全权限 backend 不得通过。
 - 层级与基质：L1；independent consumer, declared minimal/default features。SDK 本身与 API；不含服务端或物理 Provider。
-- 绑定及状态：B020；当前提交有部分执行证明。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T40-C02`；源码位置、执行证据身份和验收状态由台账维护。
 
 ### T40-C03 分布式实时模式
 
@@ -422,7 +422,7 @@
 - 必须断言：按明确版本/期限/重建契约收敛且无越权读取；没有该能力时记录不适用并证明拒绝，不报告通过。
 - 反向控制：本地 broadcast 两个订阅者不能证明跨进程一致性。
 - 层级与基质：L3；real Awaken service/process boundary；actual client/transport；declared backend and fixture。模型可用确定性测试 Provider；授权、路由、事务、传输不可全部 mock。
-- 绑定及状态：待绑定现有用例或新增实现；待绑定或新增，不能据此断言仓库完全无测试。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T40-C03`；源码位置、执行证据身份和验收状态由台账维护。
 
 ## T41 可诊断性与恢复操作
 
@@ -438,7 +438,7 @@
 - 必须断言：包含稳定 code、原 operation/资源身份及可执行恢复方向；secret、token、credential URL 不出现。
 - 反向控制：依赖英文文案或打印凭据以求可诊断的实现必须失败。
 - 层级与基质：L1；owned clocks/barriers, component public entrypoint。组件语义；若用真实 adapter，其属性另按 L2 签收；不代表进程崩溃。
-- 绑定及状态：`degraded_registration_health_is_observable_secret_free_and_leaks_are_detected`（E13 本机 Windows 执行通过，覆盖反向控制）、`degraded_registration_diagnostics_never_contain_the_secret_canary`、`degraded_registration_diagnostics_carry_stable_code_identity_and_recovery`（E40 本机 Windows 执行通过：supervisor 诊断只含稳定 code、领域与恢复方向，不含原始错误）。当前提交 oracle 与反向控制均已具名绑定。完整场景：待验收（公共门禁 T35 未闭合）。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T41-C01`；源码位置、执行证据身份和验收状态由台账维护。
 
 ### T41-C02 服务与投影就绪区分
 
@@ -446,7 +446,7 @@
 - 必须断言：readiness/health 与真实能力一致；不把 serving 绿色解释为全部投影就绪；恢复后退化状态消除。
 - 反向控制：将所有服务状态合成一个 bool 会丢失本用例要求。
 - 层级与基质：L1；owned clocks/barriers, component public entrypoint。组件语义；若用真实 adapter，其属性另按 L2 签收；不代表进程崩溃。
-- 绑定及状态：B071；当前提交有部分执行证明。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T41-C02`；源码位置、执行证据身份和验收状态由台账维护。
 
 ### T41-C03 恢复扫描完整可操作
 
@@ -454,4 +454,4 @@
 - 必须断言：不根据不完整扫描授权 purge/retirement；诊断保留失败域和原身份；修复后可接续而非人工改库。
 - 反向控制：只测第一页或每次用新身份重跑无法签收。
 - 层级与基质：L2；file SQLite；live PostgreSQL；independent clients/processes where required。需要持久性时真实文件和重开；仅 in-memory SQLite 不足。
-- 绑定及状态：B015, B098；当前提交有部分执行证明。完整场景：待验收。
+- 测试绑定：见[现有台账](session-execution-test-acceptance/catalog.json)中的 `T41-C03`；源码位置、执行证据身份和验收状态由台账维护。
