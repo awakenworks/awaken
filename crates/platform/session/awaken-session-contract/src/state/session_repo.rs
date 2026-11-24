@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod activity_state;
 pub use activity_state::{
-    SessionActivitySettlementPlan, SessionRunActivityAdmissionRecord,
+    SessionActivityBoundary, SessionActivitySettlementPlan, SessionRunActivityAdmissionRecord,
     session_activity_settlement_plan, validate_complete_run_activity,
 };
 mod disposition;
@@ -40,6 +40,8 @@ mod private_binding_tests;
 mod recovery;
 mod repository_publication;
 mod runtime_intervals;
+mod storage_patch;
+pub use storage_patch::session_storage_patch;
 
 use disposition::{SessionDeleteDispositionClass, session_delete_request_plan};
 pub use disposition::{SessionDisposition, SessionDispositionTransitionError};

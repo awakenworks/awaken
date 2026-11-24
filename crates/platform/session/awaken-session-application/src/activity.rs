@@ -431,45 +431,38 @@ impl SessionActivities {
         // Receipt absence/hash mismatch must not poll either snapshot source.
         // The caller selects its original fresh read or already-reloaded value.
         let session = snapshot.await?;
-        session
-            .validate_run_activity_replay(operation, epoch, source)
-            .map_err(|_| SessionActivityError::Conflict)?;
-        Self::validate_observed_activity_root(commit, &session).await?;
+        Self::validate_replayed_activity(
+            commit,
+            &session,
+            operation,
+            SessionRevision(epoch),
+            source,
+        )
+        .await?;
         Ok(Some((session, epoch)))
     }
 
-    async fn replay_activity_from_repository_using(
-        &self,
-        session_id: &awaken_session_types::SessionId,
-        record: &IdempotencyRecord,
-        operation_id: &str,
-        source: Option<(&ThreadId, &RunId)>,
-        commit: &dyn crate::SessionRootCommit,
-    ) -> Result<Option<(PersistedSession, u64)>, SessionActivityError> {
-        self.replayed_activity_operation_using(
-            session_id,
-            record,
-            operation_id,
-            source,
-            async {
-                self.mutations
-                    .session_aggregate(session_id)
-                    .await
-                    .map(SessionAggregate::into_snapshot)
-                    .map_err(repository_failure)
-                    .map_err(SessionActivityError::mutation)
-            },
-            commit,
-        )
-        .await
-    }
-
-    async fn validate_observed_activity_root(
+    async fn validate_replayed_activity(
         commit: &dyn crate::SessionRootCommit,
         session: &PersistedSession,
+        operation: &str,
+        admitted_revision: SessionRevision,
+        source: Option<(&ThreadId, &RunId)>,
+    ) -> Result<(), SessionActivityError> {
+        session
+            .validate_run_activity_replay(operation, admitted_revision.0, source)
+            .map_err(|_| SessionActivityError::Conflict)?;
+        Self::validate_observed_activity_revision(commit, &session.session_id, session.revision)
+            .await
+    }
+
+    async fn validate_observed_activity_revision(
+        commit: &dyn crate::SessionRootCommit,
+        session_id: &awaken_session_types::SessionId,
+        revision: SessionRevision,
     ) -> Result<(), SessionActivityError> {
         if commit
-            .validate(&session.session_id, session.revision)
+            .validate(session_id, revision)
             .await
             .map_err(SessionActivityError::mutation)?
         {
@@ -524,9 +517,8 @@ impl SessionActivities {
             return Ok(0);
         }
         thread_reads
-            .session_thread_recovery_snapshot(&session.session_id, session.session_id.as_str())
+            .session_thread_store_cursor(&session.session_id)
             .await
-            .map(|snapshot| snapshot.map_or(0, |snapshot| snapshot.store_cursor))
             .map_err(|error| SessionActivityError::Unavailable(error.to_string()))
     }
 
@@ -779,7 +771,13 @@ impl SessionActivities {
             .commit_session_snapshot_with_record_using(commit, &owner, session, record, Vec::new())
             .await
             .map_err(SessionActivityError::mutation)?;
-        Self::validate_observed_activity_root(commit, &committed_rejection.into_session()).await?;
+        let committed = committed_rejection.into_session();
+        Self::validate_observed_activity_revision(
+            commit,
+            &committed.session_id,
+            committed.revision,
+        )
+        .await?;
         Err(SessionActivityError::BudgetReached)
     }
 
@@ -809,25 +807,104 @@ impl SessionActivities {
         source: Option<(&ThreadId, &RunId)>,
         commit: &dyn crate::SessionRootCommit,
     ) -> Result<Option<(PersistedSession, u64)>, SessionActivityError> {
+        self.classify_activity_receipt(session_id, operation_id, commit, |epoch| async move {
+            let session = self.load_replay_session(session_id).await?;
+            Self::validate_replayed_activity(
+                commit,
+                &session,
+                operation_id,
+                SessionRevision(epoch),
+                source,
+            )
+            .await?;
+            Ok((session, epoch))
+        })
+        .await
+    }
+
+    pub(crate) async fn recover_activity_epoch(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+        operation_id: &str,
+        source: Option<(&ThreadId, &RunId)>,
+    ) -> Result<Option<u64>, SessionActivityError> {
+        self.recover_activity_epoch_using(session_id, operation_id, source, self.mutations.as_ref())
+            .await
+    }
+
+    pub(crate) async fn recover_activity_epoch_using(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+        operation_id: &str,
+        source: Option<(&ThreadId, &RunId)>,
+        commit: &dyn crate::SessionRootCommit,
+    ) -> Result<Option<u64>, SessionActivityError> {
+        self.classify_activity_receipt(session_id, operation_id, commit, |epoch| async move {
+            let revision = self
+                .mutations
+                .repository()
+                .matching_activity_revision(
+                    session_id,
+                    operation_id,
+                    SessionRevision(epoch),
+                    source.map(|(thread, run)| (thread.0.as_str(), run.0.as_str())),
+                )
+                .await
+                .map_err(repository_failure)
+                .map_err(SessionActivityError::mutation)?;
+            if let Some(revision) = revision {
+                Self::validate_observed_activity_revision(commit, session_id, revision).await?;
+            } else {
+                let session = self.load_replay_session(session_id).await?;
+                Self::validate_replayed_activity(
+                    commit,
+                    &session,
+                    operation_id,
+                    SessionRevision(epoch),
+                    source,
+                )
+                .await?;
+            }
+            Ok(epoch)
+        })
+        .await
+    }
+
+    async fn load_replay_session(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+    ) -> Result<PersistedSession, SessionActivityError> {
+        self.mutations
+            .session_aggregate(session_id)
+            .await
+            .map(SessionAggregate::into_snapshot)
+            .map_err(repository_failure)
+            .map_err(SessionActivityError::mutation)
+    }
+
+    async fn classify_activity_receipt<T, F, Fut>(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+        operation_id: &str,
+        commit: &dyn crate::SessionRootCommit,
+        accept: F,
+    ) -> Result<Option<T>, SessionActivityError>
+    where
+        F: Fn(u64) -> Fut + Send,
+        Fut: std::future::Future<Output = Result<T, SessionActivityError>> + Send,
+    {
         if operation_id.trim().is_empty() {
             return Err(SessionActivityError::Unavailable(
                 "Session activity operation identity is required".into(),
             ));
         }
         let record = Self::activity_operation_record(session_id.as_str(), operation_id);
-        let replayed = self
-            .replay_activity_from_repository_using(
-                session_id,
-                &record,
-                operation_id,
-                source,
-                commit,
-            )
-            .await?;
+        if let Some(epoch) = self.activity_operation_receipt(session_id, &record).await? {
+            return accept(epoch).await.map(Some);
+        }
         // A Run activity refused at the budget boundary keeps that answer for
         // its caller's retry, ordinary repair and cancellation alike.
-        let rejected = replayed.is_none()
-            && Self::is_run_activity_operation(operation_id)
+        let rejected = Self::is_run_activity_operation(operation_id)
             && self
                 .activity_operation_receipt(
                     session_id,
@@ -835,7 +912,7 @@ impl SessionActivities {
                 )
                 .await?
                 .is_some();
-        if replayed.is_none() {
+        {
             // No accepted receipt has polled a Root snapshot. Preserve that
             // original missing-root/None observation; final claim validation
             // is not evidence that a Root exists or a new epoch is authorized.
@@ -846,17 +923,11 @@ impl SessionActivities {
                     // the cold absence. Read that ORIGINAL receipt once through
                     // the same deferred Root/source law. Continued absence is
                     // uncertainty, never a normal rejection or a new epoch.
-                    return self
-                        .replay_activity_from_repository_using(
-                            session_id,
-                            &record,
-                            operation_id,
-                            source,
-                            commit,
-                        )
+                    let epoch = self
+                        .activity_operation_receipt(session_id, &record)
                         .await?
-                        .map(Some)
-                        .ok_or(SessionActivityError::Conflict);
+                        .ok_or(SessionActivityError::Conflict)?;
+                    return accept(epoch).await.map(Some);
                 }
                 Err(error) => return Err(SessionActivityError::mutation(error)),
             }
@@ -864,7 +935,7 @@ impl SessionActivities {
         if rejected {
             return Err(SessionActivityError::BudgetReached);
         }
-        Ok(replayed)
+        Ok(None)
     }
 
     /// Atomically replace an already-coordinated dispatch activity with the
@@ -918,19 +989,17 @@ impl SessionActivities {
     ) -> Result<Option<SessionRevision>, SessionActivityError> {
         let continuation_may_advance = match projected_revision {
             Some(projected_revision) => {
-                let projected_root = self
+                let (revision, environment) = self
                     .mutations
-                    .session_aggregate(session_id)
+                    .repository()
+                    .activity_environment(session_id)
                     .await
                     .map_err(repository_failure)
                     .map_err(SessionActivityError::mutation)?;
-                if !activity_projection_revision_matches(
-                    projected_root.revision.0,
-                    Some(projected_revision.0),
-                ) {
+                if !activity_projection_revision_matches(revision.0, Some(projected_revision.0)) {
                     return Err(SessionActivityError::ProjectionSuperseded);
                 }
-                !projected_root.environment.admits_realization_effects()
+                !environment.admits_realization_effects()
             }
             None => false,
         };
@@ -1129,8 +1198,8 @@ impl SessionActivities {
                 .owner(session_id)
                 .await
                 .map_err(SessionActivityError::mutation)?;
-            let mut session = mutations
-                .session_aggregate(session_id)
+            let (mut session, predecessor) = mutations
+                .session_mutation_input(session_id)
                 .await
                 .map_err(repository_failure)
                 .map_err(SessionActivityError::mutation)?;
@@ -1192,15 +1261,15 @@ impl SessionActivities {
                     .activity()
                     .settle_activity_epoch(prior_activity_epoch);
             }
-            match mutations
-                .commit_session_snapshot_with_record_using(
-                    commit,
-                    &owner_scope,
-                    session,
-                    record.clone(),
-                    Vec::new(),
-                )
-                .await
+            match Box::pin(mutations.commit_read_snapshot(
+                commit,
+                &owner_scope,
+                session,
+                record.clone(),
+                Vec::new(),
+                predecessor,
+            ))
+            .await
             {
                 Ok(snapshot_commit) if snapshot_commit.transitioned() => {
                     let session = snapshot_commit.into_session();

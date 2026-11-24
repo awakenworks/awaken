@@ -236,8 +236,13 @@ fn reconciliation_scan_sql(
     };
     let cursor = keyset_predicate("work.session_id", after_parameter, has_after);
     let limit = RECOVERY_BATCH_SIZE + 1;
+    let aggregate = if after_parameter == "$1::text" {
+        "managed_session_expand(session.session_id, session.revision, session.aggregate_json) AS aggregate_json"
+    } else {
+        "session.aggregate_json"
+    };
     format!(
-        "SELECT session.scope_id, session.session_id, session.aggregate_json, \
+        "SELECT session.scope_id, session.session_id, {aggregate}, \
                 session.revision, work.observed_revision \
          FROM managed_session_reconciliation_work work \
          JOIN managed_session session ON session.session_id = work.session_id \
@@ -605,9 +610,12 @@ fn classify_mutation_replay(
 /// even for callers that constructed their replacement without the application.
 fn validate_current_mutation(
     mutation: &SessionMutation,
-    current_row: EncodedSessionRow,
-) -> Result<(Option<String>, bool), SessionRepositoryError> {
-    let current = decode(current_row).map_err(corrupt)?;
+    current_row: impl Into<CurrentMutationRow>,
+) -> Result<(Option<String>, bool, PersistedSession), SessionRepositoryError> {
+    let current = match current_row.into() {
+        CurrentMutationRow::Encoded(row) => decode(row).map_err(corrupt)?,
+        CurrentMutationRow::Observed(root) => *root,
+    };
     if current.session_id != mutation.payload.session_id() {
         return Err(corrupt(
             "managed Session aggregate id does not match its mutation target",
@@ -630,7 +638,7 @@ fn validate_current_mutation(
                     "a keyed Event append requires its canonical Event receipt identity".into(),
                 ));
             }
-            Ok((None, private_content))
+            Ok((None, private_content, current))
         }
         SessionMutationPayload::Delete(tombstone) => {
             if !current.admits_tombstone(tombstone.session_id.as_str(), tombstone.deleted_revision)
@@ -640,7 +648,11 @@ fn validate_current_mutation(
                         .into(),
                 ));
             }
-            Ok((Some(event_admissions::encode(&current)?), private_content))
+            Ok((
+                Some(event_admissions::encode(&current)?),
+                private_content,
+                current,
+            ))
         }
         SessionMutationPayload::EventNoOp { .. } => {
             if !awaken_session_contract::session_budget_pause_may_absorb_interrupt(&current) {
@@ -655,8 +667,19 @@ fn validate_current_mutation(
                     SessionRepositoryConflict::IdempotencyMismatch,
                 ));
             }
-            Ok((None, private_content))
+            Ok((None, private_content, current))
         }
+    }
+}
+
+enum CurrentMutationRow {
+    Encoded(EncodedSessionRow),
+    Observed(Box<PersistedSession>),
+}
+
+impl From<EncodedSessionRow> for CurrentMutationRow {
+    fn from(row: EncodedSessionRow) -> Self {
+        Self::Encoded(row)
     }
 }
 
@@ -669,8 +692,9 @@ mod postgres;
 mod sqlite;
 
 pub use postgres::{
-    PostgresManagedSessionRepository, lock_postgres_session_root_on, lock_session_for_run_archive,
-    postgres_session_root_on, session_revision_at,
+    PostgresManagedSessionRepository, PostgresObservedSessionMutation,
+    lock_session_for_run_archive, postgres_session_fence_on, postgres_session_root_on,
+    session_activity_revision, session_revision_at,
 };
 pub use sqlite::SqliteManagedSessionRepository;
 

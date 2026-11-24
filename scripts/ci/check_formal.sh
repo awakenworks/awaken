@@ -741,6 +741,9 @@ if [ "$tlc_available" -eq 1 ]; then
     -metadir "$tlc_state_root/session-activity" \
     -config formal/tla/SessionActivity.cfg formal/tla/SessionActivity.tla
   java -XX:+UseParallelGC -jar "$tla_jar" \
+    -metadir "$tlc_state_root/session-history-storage" \
+    -config formal/tla/SessionHistoryStorage.cfg formal/tla/SessionHistoryStorage.tla
+  java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-root" \
     -config formal/tla/SessionRoot.cfg formal/tla/SessionRoot.tla
   java -XX:+UseParallelGC -jar "$tla_jar" \

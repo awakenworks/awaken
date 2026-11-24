@@ -17,6 +17,7 @@ use super::*;
 use awaken_sql_storage::postgres_pool_options as pool_options;
 
 mod mutation;
+pub use mutation::PostgresObservedSessionMutation;
 mod outbox;
 mod replay;
 use replay::insert_session_revision;
@@ -24,7 +25,7 @@ use replay::insert_session_revision;
 use replay::replay_bundle;
 #[cfg(test)]
 pub(crate) use replay::replay_bundle;
-pub use replay::{lock_session_for_run_archive, session_revision_at};
+pub use replay::{lock_session_for_run_archive, session_activity_revision, session_revision_at};
 
 /// A Postgres-backed [`SessionRepository`] — the network-DB sibling over
 /// the same `managed` migration scope.
@@ -32,54 +33,123 @@ pub struct PostgresManagedSessionRepository {
     pub(crate) pool: PgPool,
 }
 
+/// Minted only by the same-snapshot PostgreSQL read. Another backend or a
+/// caller-supplied payload cannot construct this concrete predecessor proof.
+struct PostgresPredecessor {
+    owner: String,
+    marker: String,
+    root: PersistedSession,
+}
+
 /// Read the canonical root on the caller's existing transaction connection.
 pub async fn postgres_session_root_on(
     connection: &mut sqlx::PgConnection,
     session_id: &awaken_session_types::SessionId,
 ) -> Result<PersistedSession, SessionRepositoryError> {
-    read_session_root_on(connection, session_id, RootReadLock::Read).await
+    let (aggregate_json, revision) = sqlx::query_as(
+        "SELECT managed_session_expand(session_id, revision, aggregate_json), revision
+             FROM managed_session WHERE session_id = $1",
+    )
+    .bind(session_id.as_str())
+    .fetch_optional(connection)
+    .await
+    .map_err(storage)?
+    .ok_or(SessionRepositoryError::NotFound)?;
+    decode(EncodedSessionRow {
+        aggregate_json,
+        revision,
+    })
+    .map_err(corrupt)
 }
 
-/// Serialize an exact Root observation with the original mutation/receipt CAS.
-/// A missing Root is still NotFound, never fabricated existence or revision0.
-pub async fn lock_postgres_session_root_on(
+/// Verify the original root coordinate used by a claim/receipt check. Compact
+/// roots prove a bounded baseline component. Taking the write lock before
+/// proving the locked tuple keeps READ COMMITTED waiters on the winning row.
+pub async fn postgres_session_fence_on(
     connection: &mut sqlx::PgConnection,
     session_id: &awaken_session_types::SessionId,
-) -> Result<PersistedSession, SessionRepositoryError> {
-    read_session_root_on(connection, session_id, RootReadLock::Update).await
-}
-
-enum RootReadLock {
-    Read,
-    Update,
-}
-
-/// Read the canonical root on the caller's existing transaction connection.
-async fn read_session_root_on(
-    connection: &mut sqlx::PgConnection,
-    session_id: &awaken_session_types::SessionId,
-    lock: RootReadLock,
-) -> Result<PersistedSession, SessionRepositoryError> {
-    // The complete statement has one owner; only the closed lock suffix varies.
-    const SELECT_ROOT: &str =
-        "SELECT aggregate_json, revision FROM managed_session WHERE session_id = $1";
-    let suffix = match lock {
-        RootReadLock::Read => "",
-        RootReadLock::Update => " FOR UPDATE",
-    };
-    let row = sqlx::query(sqlx::AssertSqlSafe(format!("{SELECT_ROOT}{suffix}")))
+    lock_for_receipt: bool,
+) -> Result<(SessionRevision, Option<String>), SessionRepositoryError> {
+    use awaken_session_configuration_contract::SessionBaselineState;
+    type Row = (i64, Option<sqlx::types::Json<Vec<SessionBaselineState>>>);
+    let document: &'static str =
+        "SELECT revision, CASE WHEN managed_session_is_compact(aggregate_json) THEN
+              managed_session_component_range(scope_id, session_id, revision, aggregate_json,
+                                              0::smallint, 'baseline', 0, 0)
+          END FROM managed_session WHERE session_id = $1";
+    if lock_for_receipt {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT revision FROM managed_session WHERE session_id = $1 FOR UPDATE",
+        )
         .bind(session_id.as_str())
         .fetch_optional(&mut *connection)
         .await
-        .map_err(storage)?;
-    let Some(row) = row else {
-        return Err(SessionRepositoryError::NotFound);
+        .map_err(storage)?
+        .ok_or(SessionRepositoryError::NotFound)?;
+    }
+    let (revision, baseline): Row = sqlx::query_as(document)
+        .bind(session_id.as_str())
+        .fetch_optional(&mut *connection)
+        .await
+        .map_err(storage)?
+        .ok_or(SessionRepositoryError::NotFound)?;
+    let Some(sqlx::types::Json(baseline)) = baseline else {
+        let root = postgres_session_root_on(connection, session_id).await?;
+        return Ok((
+            root.revision,
+            root.baseline.work_environment_id().map(str::to_owned),
+        ));
     };
-    decode(EncodedSessionRow {
-        aggregate_json: row.try_get("aggregate_json").map_err(storage)?,
-        revision: row.try_get("revision").map_err(storage)?,
+    let [baseline]: [SessionBaselineState; 1] = baseline
+        .try_into()
+        .map_err(|_| corrupt("Session fence has no exact baseline component"))?;
+    let revision = u64::try_from(revision).map_err(|_| corrupt("negative Session revision"))?;
+    Ok((
+        SessionRevision(revision),
+        baseline.work_environment_id().map(str::to_owned),
+    ))
+}
+
+/// A blocked READ COMMITTED lock can return a newer tuple than the SQL
+/// statement's snapshot. Read that tuple's components in a second statement
+/// while still holding the original root lock. Unlocked readers can expand
+/// directly in their single consistent SQL snapshot.
+async fn expand_locked_session_row(
+    connection: &mut sqlx::PgConnection,
+    session_id: &str,
+    row: &sqlx::postgres::PgRow,
+) -> Result<EncodedSessionRow, SessionRepositoryError> {
+    let revision: i64 = row.try_get("revision").map_err(storage)?;
+    let mut aggregate_json: String = row.try_get("aggregate_json").map_err(storage)?;
+    if row.try_get("expand_after_lock").map_err(storage)? {
+        aggregate_json = sqlx::query_scalar("SELECT managed_session_expand($1, $2, $3)")
+            .bind(session_id)
+            .bind(revision)
+            .bind(&aggregate_json)
+            .fetch_one(connection)
+            .await
+            .map_err(storage)?;
+    }
+    Ok(EncodedSessionRow {
+        aggregate_json,
+        revision,
     })
-    .map_err(corrupt)
+}
+
+fn stored_document_matches(
+    document: &str,
+    canonical: &str,
+    compact: bool,
+) -> Result<bool, SessionRepositoryError> {
+    if compact {
+        // SQL reassembly can choose a different member order. JSON number
+        // representations and all object and array values still agree.
+        let document: serde_json::Value = serde_json::from_str(document).map_err(corrupt)?;
+        let canonical: serde_json::Value = serde_json::from_str(canonical).map_err(corrupt)?;
+        Ok(document == canonical)
+    } else {
+        Ok(document == canonical)
+    }
 }
 
 impl PostgresManagedSessionRepository {
@@ -249,22 +319,40 @@ impl PostgresManagedSessionRepository {
             .execute(&mut *tx)
             .await
             .map_err(storage)?;
-        let rows = sqlx::query(
-            "SELECT session_id,aggregate_json,revision FROM managed_session ORDER BY session_id",
-        )
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(storage)?;
+        // Pre-convergence only runs before the PostgreSQL replay bundle exists.
+        let query = if sync_indexes {
+            "SELECT session_id, revision,
+                    managed_session_expand(session_id, revision, aggregate_json) AS aggregate_json,
+                    managed_session_is_compact(aggregate_json) AS compact
+             FROM managed_session ORDER BY session_id"
+        } else {
+            "SELECT session_id, aggregate_json, revision, FALSE AS compact
+             FROM managed_session ORDER BY session_id"
+        };
+        let rows = sqlx::query(query)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(storage)?;
         for row in rows {
             let stored_session_id: String = row.try_get("session_id").map_err(storage)?;
             let aggregate_json: Option<String> = row.try_get("aggregate_json").map_err(storage)?;
+            let compact: bool = row.try_get("compact").map_err(storage)?;
             let (session, canonical) = normalize_published_row(
                 &stored_session_id,
-                aggregate_json,
+                aggregate_json.clone(),
                 row.try_get("revision").map_err(storage)?,
             )
             .map_err(corrupt)?;
-            if let Some(canonical) = canonical {
+            if compact {
+                let document = aggregate_json
+                    .as_deref()
+                    .ok_or_else(|| corrupt("missing compact Session document"))?;
+                if !stored_document_matches(document, &aggregate_str(&session)?, true)? {
+                    return Err(corrupt(
+                        "compact Session root requires a versioned normalization",
+                    ));
+                }
+            } else if let Some(canonical) = canonical {
                 sqlx::query(
                     "UPDATE managed_session SET aggregate_json=$2, revision=$3 WHERE session_id=$1",
                 )
@@ -389,7 +477,9 @@ impl PostgresManagedSessionRepository {
             let cursor = keyset_predicate("root.session_id", "$1::text", after.is_some());
             let limit = RECOVERY_BATCH_SIZE;
             let sql = format!(
-                "SELECT root.session_id, root.aggregate_json, root.revision, \
+                "SELECT root.session_id, root.revision,
+                        managed_session_expand(root.session_id, root.revision, root.aggregate_json) AS aggregate_json,
+                        managed_session_is_compact(root.aggregate_json) AS compact, \
                         work.observed_revision, work.worker_owner, \
                         work.preparation_candidate::bigint AS preparation_candidate, \
                         work.unbound_preparation::bigint AS unbound_preparation, \
@@ -437,7 +527,9 @@ impl PostgresManagedSessionRepository {
                         "managed Session aggregate id does not match its index",
                     ));
                 }
-                if aggregate_str(&session)? != aggregate_json {
+                let canonical = aggregate_str(&session)?;
+                let compact: bool = row.try_get("compact").map_err(storage)?;
+                if !stored_document_matches(&aggregate_json, &canonical, compact)? {
                     return Err(corrupt(
                         "managed Session aggregate requires operational migration normalization",
                     ));
@@ -524,9 +616,12 @@ impl PostgresManagedSessionRepository {
         tx: &mut sqlx::PgConnection,
         session_id: &str,
     ) -> Result<TransactionalSessionIdentity, SessionRepositoryError> {
+        // The mutation receipt classifier consumes owner/revision only. The
+        // compact marker establishes a live row without expanding its history.
         let rows = sqlx::query(
             "SELECT identity_kind, scope_id, revision, aggregate_json FROM (
-                SELECT 0::bigint AS identity_kind, scope_id, revision, aggregate_json
+                SELECT 0::bigint AS identity_kind, scope_id, revision,
+                       aggregate_json
                 FROM managed_session WHERE session_id = $1
                 UNION ALL
                 SELECT 1::bigint AS identity_kind, scope_id,
@@ -565,7 +660,8 @@ impl PostgresManagedSessionRepository {
                 FROM managed_session_idempotency
                 WHERE session_id = $1 AND idempotency_key = $2
              ), identity AS (
-                SELECT 0::bigint AS identity_kind, scope_id, revision, aggregate_json
+                SELECT 0::bigint AS identity_kind, scope_id, revision,
+                       managed_session_expand(session_id, revision, aggregate_json) AS aggregate_json
                 FROM managed_session WHERE session_id = $1
                 UNION ALL
                 SELECT 1::bigint AS identity_kind, scope_id,
@@ -672,13 +768,124 @@ impl PostgresManagedSessionRepository {
 
 #[async_trait::async_trait]
 impl SessionRepositoryReads for PostgresManagedSessionRepository {
+    async fn matching_activity_revision(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+        operation_id: &str,
+        admitted: SessionRevision,
+        scope: Option<(&str, &str)>,
+    ) -> Result<Option<SessionRevision>, SessionRepositoryError> {
+        use awaken_session_contract::SessionRunActivityAdmissionRecord;
+        type Row = (
+            i64,
+            sqlx::types::Json<Vec<SessionRunActivityAdmissionRecord>>,
+        );
+        let row: Option<Row> = sqlx::query_as(
+            "SELECT revision, managed_session_component_range(scope_id, session_id, revision,
+                     aggregate_json, 1::smallint, 'run_activities', $2, $2)
+             FROM managed_session WHERE session_id = $1 AND managed_session_is_compact(aggregate_json)",
+        )
+        .bind(session_id.as_str())
+        .bind(db_revision(admitted)?)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage)?;
+        let Some((head, sqlx::types::Json(records))) = row else {
+            return Ok(None);
+        };
+        if !matches!(&records[..], [record] if record.operation_id() == operation_id
+            && record.activity_epoch().get() == admitted.0
+            && scope.is_none_or(|(thread, run)| record.thread_id().0 == thread && record.run_id().0 == run))
+        {
+            return Ok(None);
+        }
+        let head = u64::try_from(head).map_err(|_| corrupt("negative Session revision"))?;
+        Ok(Some(SessionRevision(head)))
+    }
+
+    async fn activity_boundary(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+    ) -> Result<(String, awaken_session_contract::SessionActivityBoundary), SessionRepositoryError>
+    {
+        type Row = (
+            String,
+            Option<sqlx::types::Json<awaken_session_contract::SessionActivityBoundary>>,
+        );
+        let (owner, boundary): Row = sqlx::query_as(
+            r#"WITH selected AS MATERIALIZED (
+                   SELECT scope_id, CASE WHEN managed_session_is_compact(aggregate_json) THEN
+                     managed_session_component_batch(scope_id, session_id, revision, aggregate_json,
+                         '[
+                           {"kind":0,"field":"status","first_item":0,"last_item":0},
+                           {"kind":0,"field":"disposition","first_item":0,"last_item":0},
+                           {"kind":0,"field":"activity_epoch","first_item":0,"last_item":0},
+                           {"kind":1,"field":"active_activity_epochs","first_item":0,"last_item":9223372036854775807}
+                         ]'::json) END AS parts
+                   FROM managed_session WHERE session_id = $1
+               )
+               SELECT scope_id, CASE WHEN parts IS NOT NULL THEN json_build_object(
+                 'execution', parts #> '{0,0}',
+                 'disposition', parts #> '{1,0}',
+                 'latest_activity', NULLIF(parts #>> '{2,0}', '0')::bigint,
+                 'active', parts->3
+               ) END FROM selected"#,
+        )
+        .bind(session_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage)?
+        .ok_or(SessionRepositoryError::NotFound)?;
+        if let Some(sqlx::types::Json(boundary)) = boundary {
+            return Ok((owner, boundary));
+        }
+        let root = self.get(session_id).await?;
+        Ok((owner, (&root).into()))
+    }
+
+    async fn activity_environment(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+    ) -> Result<
+        (
+            SessionRevision,
+            awaken_session_contract::SessionEnvironmentState,
+        ),
+        SessionRepositoryError,
+    > {
+        use awaken_session_contract::SessionEnvironmentState;
+        let row: Option<(i64, Option<sqlx::types::Json<Vec<SessionEnvironmentState>>>)> =
+            sqlx::query_as(
+                "SELECT revision, CASE WHEN managed_session_is_compact(aggregate_json) THEN
+                    managed_session_component_range(scope_id, session_id, revision, aggregate_json,
+                        0::smallint, 'environment', 0, 0)
+                 END FROM managed_session WHERE session_id = $1",
+            )
+            .bind(session_id.as_str())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(storage)?;
+        let (revision, projected) = row.ok_or(SessionRepositoryError::NotFound)?;
+        let Some(sqlx::types::Json(projected)) = projected else {
+            let root = self.get(session_id).await?;
+            return Ok((root.revision, root.environment));
+        };
+        let [environment]: [SessionEnvironmentState; 1] = projected.try_into().map_err(|_| {
+            corrupt("Session Environment projection must have one authenticated field")
+        })?;
+        let revision = u64::try_from(revision).map_err(|_| corrupt("negative Session revision"))?;
+        Ok((SessionRevision(revision), environment))
+    }
+
     async fn workspace_content_is_public(
         &self,
         owner_scope: &str,
         session_id: &awaken_session_types::SessionId,
     ) -> Result<bool, SessionRepositoryError> {
         let rows = sqlx::query_as::<_, (String, i64, Option<String>, Option<i64>)>(
-            "SELECT scope_id, revision, aggregate_json, NULL::BIGINT AS private_content \
+            "SELECT scope_id, revision,
+                    managed_session_expand(session_id, revision, aggregate_json) AS aggregate_json,
+                    NULL::BIGINT AS private_content \
              FROM managed_session WHERE session_id = $1 \
              UNION ALL \
              SELECT scope_id, deleted_revision AS revision, NULL::TEXT AS aggregate_json, private_content \
@@ -769,6 +976,62 @@ impl SessionRepositoryReads for PostgresManagedSessionRepository {
 
 #[async_trait]
 impl SessionRepository for PostgresManagedSessionRepository {
+    async fn read_for_mutation(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+    ) -> Result<
+        (
+            PersistedSession,
+            Option<awaken_session_contract::SessionPredecessor>,
+        ),
+        SessionRepositoryError,
+    > {
+        let (owner, marker, revision, expanded, compact): (String, String, i64, String, bool) =
+            sqlx::query_as(
+                "SELECT scope_id, aggregate_json, revision,
+                        managed_session_expand(session_id, revision, aggregate_json),
+                        managed_session_is_compact(aggregate_json)
+                 FROM managed_session WHERE session_id = $1",
+            )
+            .bind(session_id.as_str())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(storage)?
+            .ok_or(SessionRepositoryError::NotFound)?;
+        let root = decode(EncodedSessionRow {
+            aggregate_json: expanded,
+            revision,
+        })
+        .map_err(corrupt)?;
+        if root.session_id.as_str() != session_id.as_str() {
+            return Err(corrupt(
+                "Session observation identity differs from its root row",
+            ));
+        }
+        let proof = compact.then(|| {
+            Box::new(PostgresPredecessor {
+                owner,
+                marker,
+                root: root.clone(),
+            }) as awaken_session_contract::SessionPredecessor
+        });
+        Ok((root, proof))
+    }
+
+    async fn commit_observed(
+        &self,
+        owner_scope: &str,
+        mutation: SessionMutation,
+        predecessor: awaken_session_contract::SessionPredecessor,
+    ) -> Result<awaken_session_contract::SessionObservedCommit, SessionRepositoryError> {
+        self.commit_owned(
+            owner_scope,
+            PostgresObservedSessionMutation::new(mutation, Some(predecessor)),
+        )
+        .await
+        .map(awaken_session_contract::SessionObservedCommit::Committed)
+    }
+
     async fn create(
         &self,
         owner_scope: &str,
@@ -833,6 +1096,15 @@ impl SessionRepository for PostgresManagedSessionRepository {
             }
             Self::adopt_creation_intent(&mut tx, session.session_id.as_str()).await?;
             Self::sync_session_indexes(&mut tx, &session).await?;
+            sqlx::query(
+                "UPDATE managed_session
+                 SET aggregate_json = managed_session_write_document(session_id, revision, aggregate_json)
+                 WHERE session_id = $1 AND (SELECT compact FROM managed_session_storage_format)",
+            )
+            .bind(session.session_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
             insert_session_revision(&mut tx, owner_scope, &session).await?;
             sqlx::query(
                 "INSERT INTO managed_session_idempotency
@@ -919,7 +1191,10 @@ impl SessionRepository for PostgresManagedSessionRepository {
         &self,
         phase: SessionEnvironmentPhase,
     ) -> Result<u64, SessionRepositoryError> {
-        let rows = sqlx::query_as::<_, (String, String, i64)>(ENVIRONMENT_COUNT_SQL)
+        let rows = sqlx::query_as::<_, (String, String, i64)>(
+            "SELECT session_id, managed_session_expand(session_id, revision, aggregate_json), revision
+             FROM managed_session ORDER BY session_id",
+        )
             .fetch(&self.pool)
             .map_err(storage);
         count_environment_phase(rows, phase).await
@@ -1104,7 +1379,8 @@ impl PostgresManagedSessionRepository {
         // encoding. A malformed row fails the read; it cannot prove an empty
         // Worker domain. The application alone classifies cleanup completion.
         let rows = sqlx::query(
-            "SELECT scope_id, aggregate_json, revision FROM managed_session
+            "SELECT scope_id, managed_session_expand(session_id, revision, aggregate_json) AS aggregate_json, revision
+             FROM managed_session
              WHERE COALESCE(
                aggregate_json::jsonb #>> '{aggregate,realization,owner}',
                aggregate_json::jsonb #>> '{realization,owner}'
@@ -1144,7 +1420,7 @@ impl PostgresManagedSessionRepository {
         owner_scope: &str,
     ) -> Result<Vec<PersistedSession>, SessionRepositoryError> {
         sqlx::query(
-            "SELECT aggregate_json, revision FROM managed_session \
+            "SELECT managed_session_expand(session_id, revision, aggregate_json) AS aggregate_json, revision FROM managed_session \
              WHERE scope_id = $1 ORDER BY session_id",
         )
         .bind(owner_scope)
@@ -1168,7 +1444,7 @@ impl PostgresManagedSessionRepository {
         vault_id: &str,
     ) -> Result<Vec<PersistedSession>, SessionRepositoryError> {
         let rows = sqlx::query(
-            "SELECT session.aggregate_json, session.revision \
+            "SELECT managed_session_expand(session.session_id, session.revision, session.aggregate_json) AS aggregate_json, session.revision \
              FROM managed_session_vault_reference reference \
              JOIN managed_session session ON session.session_id = reference.session_id \
              WHERE reference.vault_id = $1 AND session.scope_id = $2 \
@@ -1199,7 +1475,7 @@ impl PostgresManagedSessionRepository {
         source_id: &awaken_credential_contract::CredentialSourceId,
     ) -> Result<Vec<PersistedSession>, SessionRepositoryError> {
         let rows = sqlx::query(
-            "SELECT session.aggregate_json, session.revision \
+            "SELECT managed_session_expand(session.session_id, session.revision, session.aggregate_json) AS aggregate_json, session.revision \
              FROM managed_session_credential_source_reference reference \
              JOIN managed_session session ON session.session_id = reference.session_id \
              WHERE reference.credential_source_id = $1 AND session.scope_id = $2 \

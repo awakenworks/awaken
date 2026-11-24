@@ -107,9 +107,13 @@ impl SessionRootCommit for RootGate {
             // Serialize this exact re-read with the original Root commit lock.
             match self.selected.roots {
                 ClaimConnectionUse::Borrowed => {
-                    awaken_session_store::lock_postgres_session_root_on(&mut transaction, &session)
-                        .await
-                        .map_err(mutation)?;
+                    awaken_session_store::postgres_session_fence_on(
+                        &mut transaction,
+                        &session,
+                        true,
+                    )
+                    .await
+                    .map_err(mutation)?;
                 }
                 ClaimConnectionUse::Independent => {
                     self.selected
@@ -184,12 +188,12 @@ impl SessionRootCommit for RootGate {
             .await
             .map_err(SessionMutationError::admission)?;
         self.check(&mut transaction).await?;
-        let current = self
+        let (current, _) = self
             .selected
-            .root(&mut transaction, session)
+            .root_fence(&mut transaction, session)
             .await
             .map_err(mutation)?;
-        let matches = current.revision == revision;
+        let matches = current == revision;
         if matches {
             transaction
                 .commit()
@@ -208,6 +212,28 @@ impl SessionRootCommit for RootGate {
         &self,
         owner: &str,
         mutation: SessionMutation,
+    ) -> Result<SessionMutationResult, SessionMutationError> {
+        self.write_root(owner, mutation, None).await
+    }
+
+    async fn commit_observed(
+        &self,
+        owner: &str,
+        mutation: SessionMutation,
+        predecessor: awaken_session_contract::SessionPredecessor,
+    ) -> Result<awaken_session_contract::SessionObservedCommit, SessionMutationError> {
+        self.write_root(owner, mutation, Some(predecessor))
+            .await
+            .map(awaken_session_contract::SessionObservedCommit::Committed)
+    }
+}
+
+impl RootGate {
+    async fn write_root(
+        &self,
+        owner: &str,
+        mutation: SessionMutation,
+        predecessor: Option<awaken_session_contract::SessionPredecessor>,
     ) -> Result<SessionMutationResult, SessionMutationError> {
         if mutation.payload.session_id().as_str() != self.original.session_thread_id().0 {
             return Err(SessionMutationError::admission(RunError::bad_request(
@@ -232,16 +258,29 @@ impl SessionRootCommit for RootGate {
                 awaken_session_store::PostgresManagedSessionRepository::commit_on(
                     &mut transaction,
                     owner,
-                    mutation,
+                    awaken_session_store::PostgresObservedSessionMutation::new(
+                        mutation,
+                        predecessor,
+                    ),
                 )
                 .await
             }
             ClaimConnectionUse::Independent => {
-                self.selected
-                    .application
-                    .session_repository_handle()
-                    .commit(owner, mutation)
-                    .await
+                use awaken_session_contract::SessionObservedCommit;
+                let repository = self.selected.application.session_repository_handle();
+                match predecessor {
+                    Some(predecessor) => match repository
+                        .commit_observed(owner, mutation, predecessor)
+                        .await
+                    {
+                        Ok(SessionObservedCommit::Committed(result)) => Ok(result),
+                        Ok(SessionObservedCommit::Unhandled(mutation)) => {
+                            repository.commit(owner, *mutation).await
+                        }
+                        Err(error) => Err(error),
+                    },
+                    None => repository.commit(owner, mutation).await,
+                }
             }
         };
         match staged {

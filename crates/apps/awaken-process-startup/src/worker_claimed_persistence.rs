@@ -202,16 +202,22 @@ impl PostgresWorkerClaims {
         Ok(observation)
     }
 
-    async fn root(
+    async fn root_fence(
         &self,
         connection: &mut PgConnection,
         session: &SessionId,
-    ) -> Result<awaken_session_contract::PersistedSession, SessionRepositoryError> {
+    ) -> Result<(awaken_session_types::SessionRevision, Option<String>), SessionRepositoryError>
+    {
         match self.roots {
             ClaimConnectionUse::Borrowed => {
-                awaken_session_store::postgres_session_root_on(connection, session).await
+                awaken_session_store::postgres_session_fence_on(connection, session, false).await
             }
-            ClaimConnectionUse::Independent => self.views.roots.get(session).await,
+            ClaimConnectionUse::Independent => self.views.roots.get(session).await.map(|root| {
+                (
+                    root.revision,
+                    root.baseline.work_environment_id().map(str::to_owned),
+                )
+            }),
         }
     }
 
@@ -228,15 +234,12 @@ impl PostgresWorkerClaims {
                 "Session Work authority identity does not match the claim",
             ));
         }
-        let root = match self.root(connection, &session).await {
-            Ok(root) => Some(root),
+        let environment = match self.root_fence(connection, &session).await {
+            Ok((_, environment)) => environment,
             Err(SessionRepositoryError::NotFound) => None,
             Err(error) => return Err(unavailable(error)),
         };
-        let observed = if let Some((environment, _)) = root
-            .as_ref()
-            .and_then(awaken_session_application::session_work_environment)
-        {
+        let observed = if let Some(environment) = environment {
             let lease = asserted
                 .lease_for_renewal()
                 .filter(|lease| lease.environment_id() == environment)

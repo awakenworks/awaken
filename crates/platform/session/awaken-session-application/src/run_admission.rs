@@ -186,7 +186,7 @@ impl SessionRunAdmissions {
         let thread_id = awaken_agent_contract::ThreadId(session.to_owned());
         let previous = self
             .activities
-            .recover_activity_for_operation(&session_id, &operation, Some((&thread_id, &run_id)))
+            .recover_activity_epoch(&session_id, &operation, Some((&thread_id, &run_id)))
             .await
             .map_err(crate::SessionActivityError::run_error)?;
         let root = self
@@ -380,14 +380,9 @@ impl SessionRunAdmissions {
             let existing_activity_epoch = match durable_owner.as_ref() {
                 Some(_) => self
                     .activities
-                    .recover_activity_for_operation(
-                        &session_id,
-                        &operation,
-                        Some((&thread_id, &run_id)),
-                    )
+                    .recover_activity_epoch(&session_id, &operation, Some((&thread_id, &run_id)))
                     .await
-                    .map_err(crate::SessionActivityError::run_error)?
-                    .map(|(_, epoch)| epoch),
+                    .map_err(crate::SessionActivityError::run_error)?,
                 None => None,
             };
             let owner_scope = durable_owner
@@ -867,7 +862,7 @@ impl awaken_session_execution_contract::PreparedSessionRunAdmission
                     && matches!(
                         self.admissions
                             .activities
-                            .recover_activity_for_operation(
+                            .recover_activity_epoch(
                                 &session_id,
                                 &operation,
                                 Some((&thread_id, &run_id)),
@@ -921,14 +916,9 @@ impl awaken_session_execution_contract::SessionRunActivityAdmitter for PreparedR
         let epoch = self
             .admissions
             .activities
-            .recover_activity_for_operation(
-                &self.session_id,
-                &operation,
-                Some((&thread, &self.run_id)),
-            )
+            .recover_activity_epoch(&self.session_id, &operation, Some((&thread, &self.run_id)))
             .await
-            .map_err(crate::SessionActivityError::run_error)?
-            .map(|(_, epoch)| epoch);
+            .map_err(crate::SessionActivityError::run_error)?;
         self.admissions
             .finish_run_admission(
                 RunActivityAdmission {

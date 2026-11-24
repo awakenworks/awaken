@@ -1740,7 +1740,7 @@ impl SessionEventBatchCommands {
             return Ok(());
         };
         self.lifecycle
-            .settle_activity_observed(
+            .acknowledge_activity_settlement(
                 &awaken_session_types::SessionId::from(session_id),
                 activity_epoch,
                 None,
@@ -1903,7 +1903,7 @@ impl SessionEventBatchCommands {
                 && session.active_activity_epochs.contains(&epoch)
             {
                 self.lifecycle
-                    .settle_activity_observed(&session.session_id, epoch, None)
+                    .acknowledge_activity_settlement(&session.session_id, epoch, None)
                     .await
                     .map_err(crate::SessionActivityError::run_error)?;
             }

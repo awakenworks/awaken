@@ -208,6 +208,18 @@ pub trait SessionRootCommit: Send + Sync {
         mutation: SessionMutation,
     ) -> Result<SessionMutationResult, SessionMutationError>;
 
+    /// Reuse a repository-owned predecessor observation under this same CAS.
+    async fn commit_observed(
+        &self,
+        _owner_scope: &str,
+        mutation: SessionMutation,
+        _predecessor: awaken_session_contract::SessionPredecessor,
+    ) -> Result<awaken_session_contract::SessionObservedCommit, SessionMutationError> {
+        Ok(awaken_session_contract::SessionObservedCommit::Unhandled(
+            Box::new(mutation),
+        ))
+    }
+
     /// Validate even a no-change/read result before it can leave this use case.
     async fn validate(
         &self,

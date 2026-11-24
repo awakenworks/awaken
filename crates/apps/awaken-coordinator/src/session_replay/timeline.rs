@@ -51,6 +51,11 @@ type EvidenceRow = (
     String,
     Json<serde_json::Value>,
 );
+type ExecutionContextRow = (
+    i64,
+    Option<Json<serde_json::Value>>,
+    Option<Json<serde_json::Value>>,
+);
 
 impl Cut {
     fn require_access(&self, scope: &str, session: &SessionId) -> Result<(), SessionReplayError> {
@@ -240,10 +245,11 @@ pub(crate) async fn timeline(
         .fetch_all(&mut *tx)
         .await
         .map_err(unavailable)?;
-    tx.commit().await.map_err(unavailable)?;
-
     let more = rows.len() > query.limit;
     rows.truncate(query.limit);
+    attach_execution_context(&mut tx, &cut, &mut rows).await?;
+    tx.commit().await.map_err(unavailable)?;
+
     let snapshot = TimelineSnapshot(seal(&key, b"awaken.timeline.snapshot.v1", &cut)?);
     let next_cursor = rows
         .last()
@@ -277,6 +283,66 @@ fn source_rank(source: EvidenceSource) -> i16 {
     }
 }
 
+async fn attach_execution_context(
+    tx: &mut PgConnection,
+    cut: &Cut,
+    rows: &mut [EvidenceRow],
+) -> Result<(), SessionReplayError> {
+    let positions: Vec<i64> = rows
+        .iter()
+        .filter(|row| row.0 == 2)
+        .map(|row| row.1)
+        .collect();
+    if positions.is_empty() {
+        return Ok(());
+    }
+    let evidence: Vec<ExecutionContextRow> =
+        sqlx::query_as(
+            "SELECT c.sequence, context.data, tool.entries
+             FROM runtime_commit c
+             LEFT JOIN LATERAL (
+                 SELECT data || jsonb_build_object('from_commit', commit_sequence) AS data
+                 FROM runtime_session_execution_segment
+                 WHERE scope_id = $1 AND session_id = $2 AND thread_id = c.thread_id AND run_id = c.run_id
+                   AND commit_sequence <= c.sequence
+                 ORDER BY commit_sequence DESC LIMIT 1
+             ) context ON TRUE
+             LEFT JOIN LATERAL (
+                 SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object(
+                     'call_id', d.call->'call'->>'call_id',
+                     'sandbox_generation', d.call#>>'{execution_domain,resource_origin}',
+                     'materialization_generation', d.call#>>'{materialization_domain,resource_origin}'
+                 )) ORDER BY s.id, d.ordinality) AS entries
+                 FROM runtime_state_command s
+                 CROSS JOIN LATERAL jsonb_array_elements(COALESCE(
+                     s.data#>'{action,Set,calls}', '[]'::jsonb
+                 )) WITH ORDINALITY d(call, ordinality)
+                 WHERE s.thread_id = c.thread_id AND s.commit_sequence = c.sequence
+                   AND s.data->>'key' = 'runtime.active_tool_batch.v1'
+                   AND COALESCE(d.call#>>'{execution_domain,resource_origin}',
+                                d.call#>>'{materialization_domain,resource_origin}') IS NOT NULL
+             ) tool ON TRUE
+             WHERE c.sequence = ANY($3)",
+        )
+        .bind(&cut.scope)
+        .bind(&cut.session)
+        .bind(&positions)
+        .fetch_all(tx)
+        .await
+        .map_err(unavailable)?;
+    for (sequence, context, tool) in evidence {
+        if let Some(row) = rows.iter_mut().find(|row| row.0 == 2 && row.1 == sequence) {
+            if let Some(Json(context)) = context {
+                row.7.0["session_execution"] = context;
+            }
+            if let Some(Json(tool)) = tool {
+                row.7.0["tool_domains"] = tool;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn entry(row: EvidenceRow) -> Result<TimelineEntry, SessionReplayError> {
     let (source, position, recorded_at_ms, thread, run, operation_id, kind, Json(mut detail)) = row;
     let source = match source {
@@ -302,7 +368,7 @@ fn entry(row: EvidenceRow) -> Result<TimelineEntry, SessionReplayError> {
                 }),
             ),
         };
-        detail = serde_json::json!({ "phase": phase });
+        detail["phase"] = phase.into();
         if let Some(cause) = end_cause {
             detail["end_cause"] = cause.into();
         }
@@ -370,7 +436,7 @@ pub(crate) async fn run_evidence_at(
         }
     };
 
-    let runtime: Option<EvidenceRow> = sqlx::query_as(
+    let mut runtime: Option<EvidenceRow> = sqlx::query_as(
         "SELECT 2::SMALLINT, c.sequence,
                 FLOOR(EXTRACT(EPOCH FROM c.committed_at) * 1000)::BIGINT,
                 c.thread_id, c.run_id,
@@ -417,6 +483,7 @@ pub(crate) async fn run_evidence_at(
         .or_else(|| admission.as_ref()?.4.clone().map(RunId));
     let (messages, more_messages) =
         related_messages(&mut tx, &cut, session, &thread, run, parent.as_ref()).await?;
+    attach_execution_context(&mut tx, &cut, runtime.as_mut_slice()).await?;
     tx.commit().await.map_err(unavailable)?;
 
     Ok(RunEvidence {
@@ -610,10 +677,56 @@ WITH members AS (
 ), records AS (
     SELECT 0::SMALLINT AS source, r.revision AS position, r.recorded_at_ms,
            NULL::TEXT AS thread_id, NULL::TEXT AS run_id, NULL::TEXT AS operation_id,
-           CASE WHEN r.configuration_changes IS NULL THEN 'session_revision'
-                ELSE 'configuration_changed' END AS kind,
-           COALESCE(r.configuration_changes, '{}'::JSONB) AS detail
+           CASE WHEN r.configuration_changes IS NOT NULL THEN 'configuration_changed'
+                WHEN sandbox.detail IS NOT NULL THEN 'sandbox_changed'
+                WHEN resource.detail IS NOT NULL THEN 'resources_changed'
+                ELSE 'session_revision' END AS kind,
+           COALESCE(r.configuration_changes, '{}'::JSONB)
+                || COALESCE(sandbox.detail, '{}'::JSONB)
+                || COALESCE(resource.detail, '{}'::JSONB) AS detail
     FROM managed_session_revision r
+    LEFT JOIN managed_session_component env
+      ON env.session_id = r.session_id AND env.kind = 0 AND env.field = 'environment'
+        AND env.since_revision = r.revision
+    LEFT JOIN managed_session_component previous_env
+      ON previous_env.session_id = r.session_id AND previous_env.kind = 0
+        AND previous_env.field = 'environment' AND previous_env.until_revision = r.revision
+    LEFT JOIN LATERAL (
+        SELECT jsonb_build_object('sandbox', jsonb_strip_nulls(jsonb_build_object(
+            'previous_phase', previous_env.value->>'phase',
+            'previous_generation_id', previous_env.value#>>'{generation,id}',
+            'previous_checkpoint_id', previous_env.value#>>'{checkpoint,id}',
+            'phase', env.value->>'phase',
+            'suspend_phase', env.value->>'suspend_phase',
+            'generation_id', env.value#>>'{generation,id}',
+            'checkpoint_id', env.value#>>'{checkpoint,id}',
+            'operation_id', COALESCE(env.value#>>'{operation,effect_id}',
+                env.value->>'effect_id', env.value#>>'{checkpoint,suspend_effect_id}')
+        ))) AS detail
+        WHERE env.value IS NOT NULL
+          AND (env.value::jsonb - 'idle_since_unix_ms')
+              IS DISTINCT FROM (previous_env.value::jsonb - 'idle_since_unix_ms')
+    ) sandbox ON TRUE
+    LEFT JOIN managed_session_component resources
+      ON resources.session_id = r.session_id AND resources.kind = 0
+        AND resources.field = 'resources' AND resources.since_revision = r.revision
+    LEFT JOIN managed_session_component previous_resources
+      ON previous_resources.session_id = r.session_id AND previous_resources.kind = 0
+        AND previous_resources.field = 'resources' AND previous_resources.until_revision = r.revision
+    LEFT JOIN LATERAL (
+        SELECT jsonb_build_object('resources', jsonb_strip_nulls(jsonb_build_object(
+            'previous_active_revision', previous_resources.value->'committed_revision',
+            'active_revision', resources.value->'committed_revision',
+            'attempted_revision', resources.value->'revision',
+            'pending', (resources.value->>'pending') IS NOT NULL
+        ))) AS detail
+        WHERE resources.value IS NOT NULL AND (
+            (resources.value->>'committed_revision')
+                IS DISTINCT FROM (previous_resources.value->>'committed_revision')
+            OR ((resources.value->>'pending') IS NOT NULL)
+                IS DISTINCT FROM ((previous_resources.value->>'pending') IS NOT NULL)
+        )
+    ) resource ON TRUE
     WHERE r.scope_id = $1 AND r.session_id = $2 AND r.revision <= $3
 
     UNION ALL

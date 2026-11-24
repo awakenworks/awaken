@@ -953,7 +953,7 @@ impl SessionUpdateCommands {
                     // dependency/internal failures remain active because their
                     // staging outcome is ambiguous and update replay repairs it.
                     self.lifecycle
-                        .settle_activity_observed(&session_id, session_activity_epoch, None)
+                        .acknowledge_activity_settlement(&session_id, session_activity_epoch, None)
                         .await
                         .map_err(|error| SessionUpdateError::ProjectionAfterCommit {
                             outcome: Box::new(outcome.clone()),
@@ -973,7 +973,7 @@ impl SessionUpdateCommands {
             };
             if disposition == SessionBudgetResumeDisposition::Stale {
                 self.lifecycle
-                    .settle_activity_observed(&session_id, session_activity_epoch, None)
+                    .acknowledge_activity_settlement(&session_id, session_activity_epoch, None)
                     .await
                     .map_err(|error| SessionUpdateError::ProjectionAfterCommit {
                         outcome: Box::new(outcome.clone()),

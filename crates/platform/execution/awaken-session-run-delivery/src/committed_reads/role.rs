@@ -4,12 +4,31 @@
 // @formal reason: path. This is a product-requirement classification, not a direct proof claim.
 //! The Session application's `ThreadReads` role, served by [`CommittedReads`].
 
+use awaken_agent_contract::thread::read::recovery::RunRecoverySource;
 use awaken_runtime_contract::runs::RunError;
 
 use super::CommittedReads;
 
 #[async_trait::async_trait]
 impl awaken_session_execution_contract::ThreadReads for CommittedReads {
+    async fn session_thread_store_cursor(
+        &self,
+        session: &awaken_session_types::SessionId,
+    ) -> Result<u64, RunError> {
+        let thread = awaken_agent_contract::ThreadId(session.to_string());
+        let commit = self.commit_for_read(session.as_str()).await?;
+        if let Some(cursor) = commit
+            .thread_store_cursor(&thread, &thread)
+            .await
+            .map_err(|error| RunError::internal(error.to_string()))?
+        {
+            return Ok(cursor);
+        }
+        self.session_thread_recovery_snapshot(session.as_str(), &thread)
+            .await
+            .map(|snapshot| snapshot.map_or(0, |snapshot| snapshot.store_cursor))
+    }
+
     async fn transcript_seek_page(
         &self,
         session: &awaken_session_types::SessionId,

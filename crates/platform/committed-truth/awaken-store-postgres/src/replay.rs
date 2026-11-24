@@ -12,7 +12,8 @@ use super::{
 pub struct RunArchive {
     pub scope_id: String,
     pub session_id: String,
-    pub data: serde_json::Value,
+    pub activation: Option<serde_json::Value>,
+    pub session_context: Option<serde_json::Value>,
 }
 
 pub(super) async fn insert_archive(
@@ -21,11 +22,35 @@ pub(super) async fn insert_archive(
     sequence: u64,
     archive: RunArchive,
 ) -> Result<(), Error> {
-    sqlx::query("INSERT INTO runtime_run_activation (scope_id, session_id, thread_id, run_id, first_commit_sequence, data) VALUES ($1, $2, $3, $4, $5, $6)")
-        .bind(archive.scope_id).bind(archive.session_id)
-        .bind(&commit.thread_id.0).bind(&commit.run_id().0)
-        .bind(encode_authority(sequence)?).bind(Json(archive.data))
-        .execute(tx).await.map_err(reject)?;
+    let sequence = encode_authority(sequence)?;
+    if let Some(activation) = archive.activation {
+        sqlx::query("INSERT INTO runtime_run_activation (scope_id, session_id, thread_id, run_id, first_commit_sequence, data) VALUES ($1, $2, $3, $4, $5, $6)")
+            .bind(&archive.scope_id).bind(&archive.session_id)
+            .bind(&commit.thread_id.0).bind(&commit.run_id().0)
+            .bind(sequence).bind(Json(activation))
+            .execute(&mut *tx).await.map_err(reject)?;
+    }
+    if let Some(context) = archive.session_context {
+        sqlx::query(
+            "INSERT INTO runtime_session_execution_segment
+                 (scope_id, session_id, thread_id, run_id, commit_sequence, data)
+             SELECT $1, $2, $3, $4, $5, $6::jsonb
+             WHERE $6::jsonb IS DISTINCT FROM (
+                 SELECT data FROM runtime_session_execution_segment
+                 WHERE scope_id = $1 AND session_id = $2 AND thread_id = $3 AND run_id = $4
+                 ORDER BY commit_sequence DESC LIMIT 1
+             )",
+        )
+        .bind(&archive.scope_id)
+        .bind(&archive.session_id)
+        .bind(&commit.thread_id.0)
+        .bind(&commit.run_id().0)
+        .bind(sequence)
+        .bind(Json(context))
+        .execute(tx)
+        .await
+        .map_err(reject)?;
+    }
     Ok(())
 }
 

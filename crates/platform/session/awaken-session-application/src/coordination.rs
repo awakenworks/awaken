@@ -266,7 +266,7 @@ impl SessionCoordination {
             // activity receipt: enqueue/delivery may have committed before its
             // response was lost, and exact retry must reuse the same epoch.
             self.lifecycle
-                .settle_activity_observed(
+                .acknowledge_activity_settlement(
                     &awaken_session_types::SessionId::from(session_id),
                     activity_epoch,
                     None,
@@ -697,12 +697,7 @@ impl SessionCoordination {
         let thread = ThreadId(session_id.to_string());
         match self
             .activities
-            .recover_activity_for_operation_using(
-                session_id,
-                &operation,
-                Some((&thread, run_id)),
-                commit,
-            )
+            .recover_activity_epoch_using(session_id, &operation, Some((&thread, run_id)), commit)
             .await
         {
             Ok(Some(_)) | Err(crate::SessionActivityError::BudgetReached) => return Ok(None),
@@ -749,9 +744,9 @@ impl SessionCoordination {
         let operation = session_run_activity_operation_id(session_id, run_id);
         let thread = ThreadId(session_id.to_string());
         let admitted = async {
-            if let Some((_, epoch)) = self
+            if let Some(epoch) = self
                 .activities
-                .recover_activity_for_operation_using(
+                .recover_activity_epoch_using(
                     session_id,
                     &operation,
                     Some((&thread, run_id)),
@@ -1322,7 +1317,7 @@ impl SessionAgentCoordination for SessionCoordination {
                 .await?;
             if !retained_user_event {
                 self.lifecycle
-                    .settle_activity_observed(
+                    .acknowledge_activity_settlement(
                         &command.session_id,
                         command.session_activity_epoch,
                         Some(observation),

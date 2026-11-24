@@ -146,6 +146,10 @@ const COMMIT_PG_FILES: &[(&str, &str)] = &[
         "V0004__history_query_ranges.sql",
         include_str!("migrations/V0004__history_query_ranges.sql"),
     ),
+    (
+        "V0005__session_execution_segments.sql",
+        include_str!("migrations/V0005__session_execution_segments.sql"),
+    ),
 ];
 
 /// Build the Postgres-only commit-order compatibility bundle. V1 records the
@@ -765,7 +769,10 @@ async fn persist_commit_operation(
     let thread_version =
         admit_commit_operation_append(operation, current_version, current_ordinal)?;
     let (next, committed_events) = append_commit(&mut tx, &operation.commit).await?;
-    if let Some(archive) = archive.filter(|_| current_ordinal == 0) {
+    if let Some(mut archive) = archive {
+        if current_ordinal != 0 {
+            archive.activation = None;
+        }
         replay::insert_archive(&mut tx, &operation.commit, next, archive).await?;
     }
     set_thread_version(&mut tx, &operation.commit.thread_id, thread_version).await?;
@@ -1206,6 +1213,26 @@ impl CheckpointReader for PostgresCommitCoordinator {
 
 #[async_trait]
 impl RunRecoverySource for PostgresCommitCoordinator {
+    async fn thread_store_cursor(
+        &self,
+        _session: &ThreadId,
+        thread: &ThreadId,
+    ) -> Result<Option<u64>, RecoveryError> {
+        let row = sqlx::query_as::<_, (Json<RunState>, i64)>(
+            "SELECT run.phase, (SELECT COALESCE(MAX(sequence), 0) FROM runtime_commit)
+             FROM (SELECT run_id FROM runtime_commit
+                   WHERE thread_id = $1 ORDER BY sequence DESC LIMIT 1) latest
+             JOIN runtime_run_record run USING (run_id)",
+        )
+        .bind(&thread.0)
+        .fetch_optional(&self.read_pool)
+        .await
+        .map_err(recovery_reject)?;
+        decode_authority(row.map_or(0, |(_, cursor)| cursor))
+            .map(Some)
+            .map_err(|error| RecoveryError::Rejected(error.to_string()))
+    }
+
     async fn load_recovery(
         &self,
         _session: &ThreadId,
@@ -1661,8 +1688,15 @@ mod migration_tests {
             .iter()
             .map(|migration| migration.version())
             .collect();
-        assert_eq!(versions, [1, 2, 3, 4]);
+        // Runtime execution segments continue the same ledger and are tied
+        // to a committed Runtime coordinate.
+        assert_eq!(versions, [1, 2, 3, 4, 5]);
         assert!(COMMIT_PG_FILES[1].1.contains("ROW_NUMBER()"));
         assert!(COMMIT_PG_FILES[1].1.contains("DROP SEQUENCE"));
+        assert!(
+            COMMIT_PG_FILES[4]
+                .1
+                .contains("REFERENCES {prefix}_commit(sequence)")
+        );
     }
 }

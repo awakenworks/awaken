@@ -241,6 +241,20 @@ impl SessionMutations {
             .and_then(aggregate_from_snapshot)
     }
 
+    pub(crate) async fn session_mutation_input(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+    ) -> Result<
+        (
+            SessionAggregate,
+            Option<awaken_session_contract::SessionPredecessor>,
+        ),
+        SessionRepositoryError,
+    > {
+        let (root, point) = self.repository.read_for_mutation(session_id).await?;
+        Ok((aggregate_from_snapshot(root)?, point))
+    }
+
     /// Allocate one process-call identity for a mutation that intentionally has
     /// no external idempotency key. The identity remains stable across this
     /// call's root-CAS retries, while two genuinely distinct concurrent calls
@@ -566,14 +580,47 @@ impl SessionMutations {
         &self,
         commit: &dyn SessionRootCommit,
         owner_scope: &str,
+        session: SessionAggregate,
+        idempotency: IdempotencyRecord,
+        lifecycle_facts: Vec<ManagedLifecycleFact>,
+    ) -> Result<SnapshotCommit, SessionMutationError> {
+        Box::pin(self.commit_read_snapshot(
+            commit,
+            owner_scope,
+            session,
+            idempotency,
+            lifecycle_facts,
+            None,
+        ))
+        .await
+    }
+
+    pub(crate) async fn commit_read_snapshot(
+        &self,
+        commit: &dyn SessionRootCommit,
+        owner_scope: &str,
         mut session: SessionAggregate,
         idempotency: IdempotencyRecord,
         lifecycle_facts: Vec<ManagedLifecycleFact>,
+        predecessor: Option<awaken_session_contract::SessionPredecessor>,
     ) -> Result<SnapshotCommit, SessionMutationError> {
         let session_id = session.session_id.clone();
         let now = self.clock.now_ms();
         let result = Self::commit_candidate(
-            |mutation| commit.commit(owner_scope, mutation),
+            |mutation| async move {
+                use awaken_session_contract::SessionObservedCommit;
+                let mutation = match predecessor {
+                    Some(predecessor) => match commit
+                        .commit_observed(owner_scope, mutation, predecessor)
+                        .await?
+                    {
+                        SessionObservedCommit::Committed(result) => return Ok(result),
+                        SessionObservedCommit::Unhandled(mutation) => *mutation,
+                    },
+                    None => mutation,
+                };
+                commit.commit(owner_scope, mutation).await
+            },
             session.compile_mutation(owner_scope, idempotency, lifecycle_facts, now),
             now,
         )
@@ -690,6 +737,18 @@ impl SessionRootCommit for SessionMutations {
     ) -> Result<SessionMutationResult, SessionMutationError> {
         self.repository
             .commit(owner_scope, mutation)
+            .await
+            .map_err(repository_failure)
+    }
+
+    async fn commit_observed(
+        &self,
+        owner_scope: &str,
+        mutation: SessionMutation,
+        predecessor: awaken_session_contract::SessionPredecessor,
+    ) -> Result<awaken_session_contract::SessionObservedCommit, SessionMutationError> {
+        self.repository
+            .commit_observed(owner_scope, mutation, predecessor)
             .await
             .map_err(repository_failure)
     }

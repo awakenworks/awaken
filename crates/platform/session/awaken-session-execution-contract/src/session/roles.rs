@@ -637,6 +637,15 @@ pub trait EnvironmentRuntime: Send + Sync {
 /// use awaken_session_execution_contract::ThreadReadRuntime;
 /// ```
 pub trait ThreadReads: Send + Sync {
+    async fn session_thread_store_cursor(
+        &self,
+        session_id: &crate::SessionId,
+    ) -> Result<u64, RunError> {
+        self.session_thread_recovery_snapshot(session_id, session_id.as_str())
+            .await
+            .map(|snapshot| snapshot.map_or(0, |snapshot| snapshot.store_cursor))
+    }
+
     async fn transcript_seek_page(
         &self,
         _session: &crate::SessionId,

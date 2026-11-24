@@ -12,7 +12,8 @@ pub use creation_intents::{
 };
 pub use lifecycle_outbox::{LifecycleOutbox, LifecycleOutboxBatch, LifecycleOutboxCursor};
 pub use repository_port::{
-    SessionConditionalPublication, SessionReconciliation, SessionRepository, SessionRepositoryReads,
+    SessionConditionalPublication, SessionObservedCommit, SessionPredecessor,
+    SessionReconciliation, SessionRepository, SessionRepositoryReads,
 };
 
 #[cfg(test)]

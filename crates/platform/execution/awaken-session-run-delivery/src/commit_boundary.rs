@@ -312,6 +312,17 @@ impl CommittedThreadView for SessionCommit {
 
 #[async_trait::async_trait]
 impl RunRecoverySource for SessionCommit {
+    async fn thread_store_cursor(
+        &self,
+        session: &ThreadId,
+        thread: &ThreadId,
+    ) -> Result<Option<u64>, RecoveryError> {
+        match self {
+            SessionCommit::Local(store) => store.thread_store_cursor(session, thread).await,
+            SessionCommit::Remote(_) => Ok(None),
+        }
+    }
+
     async fn load_recovery(
         &self,
         session: &ThreadId,

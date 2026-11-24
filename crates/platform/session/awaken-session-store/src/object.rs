@@ -192,7 +192,7 @@ impl ObjectManagedSessionRepository {
                     current_revision: current,
                 });
             }
-            let (mut admissions, private) = validate_current_mutation(
+            let (mut admissions, private, _) = validate_current_mutation(
                 &mutation,
                 EncodedSessionRow {
                     aggregate_json: state.root.clone().ok_or(SessionRepositoryError::NotFound)?,

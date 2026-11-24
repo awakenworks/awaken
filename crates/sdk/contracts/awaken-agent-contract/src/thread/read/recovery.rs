@@ -409,6 +409,17 @@ pub enum RecoveryError {
 /// database in one repeatable-read (or stronger) transaction.
 #[async_trait]
 pub trait RunRecoverySource: Send + Sync {
+    /// A bounded read of the store cursor a Thread recovery would observe.
+    /// Zero represents a Thread without a committed Run. None leaves the
+    /// already selected backend's full recovery as the canonical reader.
+    async fn thread_store_cursor(
+        &self,
+        _session: &ThreadId,
+        _thread: &ThreadId,
+    ) -> Result<Option<u64>, RecoveryError> {
+        Ok(None)
+    }
+
     async fn load_recovery(
         &self,
         session: &ThreadId,

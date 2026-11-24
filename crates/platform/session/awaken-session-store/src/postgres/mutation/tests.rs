@@ -91,6 +91,8 @@ fn replaced_root(mutation: &SessionMutation) -> PersistedSession {
     expected
 }
 
+mod compact_history;
+
 #[tokio::test]
 async fn postgres_borrowed_commit_keeps_caller_transaction_and_rolls_back_late_sql_failure() {
     // B1 cap1 + caller-held connection => the original kernel returns without
@@ -388,6 +390,10 @@ async fn postgres_borrowed_commit_preserves_private_binding_noop_and_delete_rece
         return;
     };
     let repository = &fixture.repository;
+    sqlx::query("SELECT managed_session_enable_compact_storage()")
+        .execute(&repository.pool)
+        .await
+        .unwrap();
     let mut seed = session("borrowed-private-noop", "private paused");
     seed.budget = SessionBudgetState::Active {
         max_list_cost_minor: 1,
@@ -586,6 +592,16 @@ async fn postgres_borrowed_commit_preserves_private_binding_noop_and_delete_rece
     assert_eq!(
         repository.pending_lifecycle().await.unwrap(),
         deletion.lifecycle_facts
+    );
+    let remaining_components: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM managed_session_component WHERE session_id = $1")
+            .bind(root.session_id.as_str())
+            .fetch_one(&repository.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        remaining_components, 0,
+        "C3 delete cascades Session history"
     );
     fixture.close().await;
 }

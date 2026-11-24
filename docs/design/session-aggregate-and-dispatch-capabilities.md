@@ -9,6 +9,73 @@ callback. Commands validate the whole candidate before replacing working state.
 `compile_mutation` feeds the existing repository CAS and replay identity; the
 aggregate adds no persistence store, revision source or transaction authority.
 
+## PostgreSQL Session revision storage
+
+The PostgreSQL repository keeps the same aggregate, original revision numbers,
+and replay points. Each compact root and revision holds an integrity digest
+and the existing realization-owner projection. Components carry the canonical
+field value over its visible revision interval. A change closes the previous
+interval and inserts its successor. Unchanged configuration and past event
+inputs occupy one row over that interval. The event body, batch provenance,
+and mutable processing fields have separate component keys, so settling a
+command preserves the input bytes.
+
+The compact writer serializes changed fields and appends named activity and
+closed-interval tails after predecessor validation. Activity admission and
+settlement retain the original predecessor decoded by their application read.
+PostgreSQL reuses that observation when its owner, Session, revision and seal
+still match the locked tuple. Other writes and observations without a matching
+proof use the original validator and expansion. Fresh commands still assemble
+the working aggregate in the application.
+
+The claim gate reads the sealed baseline and root revision together. Receipt
+recovery can verify a named activity by its retained epoch. Repeat settlement
+of an inactive ordinary activity reads current membership in a single batch.
+Opening a new interval can read its Thread's committed store cursor without
+loading the transcript or recovery state.
+
+Each revision authenticates an ordered, immutable tree of component digests.
+Leaf identities bind original JSON bytes and their validity start revision,
+including numeric spellings. Versions share unaffected subtrees. A batch of
+point or range reads shares one traversal of the required branches and verifies
+membership and completeness. The same commit publishes component changes, digest paths, root,
+revision, idempotency receipt and outbox. Removing a Session cascades its
+components and digest nodes. SQLite and object-store serialization use their
+existing representation.
+
+Thread messages, tools and Run facts stay with `ThreadCommit`. The Coordinator
+timeline reads confirmed Sandbox and resource changes from their Session
+components. Each claimed Thread commit can add an execution-segment reference
+when its Session activity or pin changes. It identifies the original named
+admission revision when verified, the dispatched resource revision, and the
+fingerprint of the frozen runtime projection. A timeline page looks up the
+closest reference at or before each displayed Runtime commit. Tool entries use
+the already committed execution and materialization domains for their Sandbox
+generation. Checkpoint bytes remain with the existing checkpoint authority.
+
+### PostgreSQL cutover
+
+1. Apply the additive replay-bundle migration with the existing operational
+   migrator. It installs compatible reads and leaves the database writing the
+   legacy form. Deploy compatible readers to every process using this schema.
+2. On a qualified copy, replay existing points, including the oldest retained
+   revisions. Run `SELECT managed_session_compact_history('<session-id>', 100)`
+   as the migration owner in separately committed calls until it returns zero
+   for each Session. The function takes the normal root lock and processes
+   original revisions in order. An invalid aggregate aborts the batch.
+3. Drain mutations for the cutover and verify the final candidate and recovery
+   point. Finish backfill for any revisions appended during step 2. Invoke
+   `SELECT managed_session_enable_compact_storage()` as the migration owner.
+   The existing root transaction fences stale writers at revision insertion.
+   A root that differs from its same-number historical revision remains readable
+   in its original format until its next accepted mutation.
+4. Verify current reads, exact replay, restart recovery and a real Run/Session
+   lifecycle. Measure root, history, component and digest relations with
+   `pg_total_relation_size`, including indexes and TOAST. A database rewrite
+   during qualified maintenance, or a verified destination copy, returns the
+   old allocated pages to the filesystem. Retain the recovery point and a
+   reader that supports the compact format through the rollback window.
+
 ## Role Catalog
 
 Session persistence has three caller capabilities over the same selected Store:

@@ -326,6 +326,16 @@ pub enum SessionBaselineState {
 }
 
 impl SessionBaselineState {
+    /// The environment of a frozen self-hosted Session can own a Work grant.
+    pub fn work_environment_id(&self) -> Option<&str> {
+        match self {
+            Self::Frozen(baseline) if baseline.environment.self_hosted => {
+                Some(baseline.environment.environment_id.as_str())
+            }
+            _ => None,
+        }
+    }
+
     /// Normalize only a baseline from the recognized pre-envelope Session format.
     /// Current snapshots still require every frozen fact during Deserialize;
     /// callers select the historical format before invoking this whole-shape law.

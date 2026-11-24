@@ -1100,7 +1100,7 @@ impl SessionRepository for SqliteManagedSessionRepository {
             if current_owner != owner_scope || current_revision != mutation.expected_revision {
                 return Ok(SessionMutationResult::Conflict { current_revision });
             }
-            let (mut deleted_admissions, private_content) = validate_current_mutation(&mutation, current_row)?;
+            let (mut deleted_admissions, private_content, _) = validate_current_mutation(&mutation, current_row)?;
             if matches!(&mutation.payload, SessionMutationPayload::Delete(_)) {
                 let noops = sqlx::query_as::<_, (String, String, i64)>(
                     "SELECT idempotency_key, payload_hash, committed_revision \

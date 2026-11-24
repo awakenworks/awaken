@@ -356,6 +356,14 @@ where
     S: RunRecoverySource + Send + Sync,
     Q: Send + Sync,
 {
+    async fn thread_store_cursor(
+        &self,
+        session: &ThreadId,
+        thread: &ThreadId,
+    ) -> Result<Option<u64>, RecoveryError> {
+        self.store.thread_store_cursor(session, thread).await
+    }
+
     async fn load_recovery(
         &self,
         session: &ThreadId,

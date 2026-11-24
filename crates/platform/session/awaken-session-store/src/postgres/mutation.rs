@@ -4,12 +4,35 @@
 // The original Session root SQL, with caller-owned or independently owned commit.
 // No admitted claim or ambient transaction is stored in this adapter.
 use super::{
-    EncodedSessionRow, PostgresManagedSessionRepository, Row, SessionCommandReceiptKind,
+    PostgresManagedSessionRepository, PostgresPredecessor, Row, SessionCommandReceiptKind,
     SessionMutation, SessionMutationPayload, SessionMutationResult, SessionRepositoryError,
     SessionRevision, aggregate_str, corrupt, db_revision, event_admissions,
     insert_session_revision, lifecycle_str, receipt_kind_value, replay, storage,
     validate_current_mutation, write_not_committed,
 };
+
+pub struct PostgresObservedSessionMutation {
+    mutation: SessionMutation,
+    predecessor: Option<Box<PostgresPredecessor>>,
+}
+
+impl PostgresObservedSessionMutation {
+    pub fn new(
+        mutation: SessionMutation,
+        proof: Option<awaken_session_contract::SessionPredecessor>,
+    ) -> Self {
+        Self {
+            mutation,
+            predecessor: proof.and_then(|proof| proof.downcast().ok()),
+        }
+    }
+}
+
+impl From<SessionMutation> for PostgresObservedSessionMutation {
+    fn from(mutation: SessionMutation) -> Self {
+        Self::new(mutation, None)
+    }
+}
 
 fn root_lock_error(error: sqlx::Error) -> SessionRepositoryError {
     if error
@@ -34,12 +57,16 @@ impl PostgresManagedSessionRepository {
     pub async fn commit_on(
         connection: &mut sqlx::PgConnection,
         owner_scope: &str,
-        mutation: SessionMutation,
+        observed: impl Into<PostgresObservedSessionMutation> + Send,
     ) -> Result<SessionMutationResult, SessionRepositoryError> {
+        let PostgresObservedSessionMutation {
+            mutation,
+            predecessor,
+        } = observed.into();
         let next = mutation
             .validate()
             .map_err(|error| SessionRepositoryError::InvalidMutation(error.to_string()))?;
-        Self::commit_validated_on(connection, owner_scope, mutation, next)
+        Self::commit_validated_on(connection, owner_scope, mutation, next, predecessor)
             .await
             .map(|(result, _)| result)
     }
@@ -47,8 +74,12 @@ impl PostgresManagedSessionRepository {
     pub(super) async fn commit_owned(
         &self,
         owner_scope: &str,
-        mutation: SessionMutation,
+        observed: impl Into<PostgresObservedSessionMutation> + Send,
     ) -> Result<SessionMutationResult, SessionRepositoryError> {
+        let PostgresObservedSessionMutation {
+            mutation,
+            predecessor,
+        } = observed.into();
         let mut commit_outcome_unknown = false;
         async {
             // Preserve the original pre-check before checkout.
@@ -56,8 +87,14 @@ impl PostgresManagedSessionRepository {
                 .validate()
                 .map_err(|error| SessionRepositoryError::InvalidMutation(error.to_string()))?;
             let mut transaction = self.pool.begin().await.map_err(storage)?;
-            let (result, writes) =
-                Self::commit_validated_on(&mut transaction, owner_scope, mutation, next).await?;
+            let (result, writes) = Self::commit_validated_on(
+                &mut transaction,
+                owner_scope,
+                mutation,
+                next,
+                predecessor,
+            )
+            .await?;
             if !writes {
                 // Exact replay/conflict retains the original rollback-on-drop.
                 return Ok(result);
@@ -82,6 +119,7 @@ impl PostgresManagedSessionRepository {
         owner_scope: &str,
         mutation: SessionMutation,
         next: SessionRevision,
+        predecessor: Option<Box<PostgresPredecessor>>,
     ) -> Result<(SessionMutationResult, bool), SessionRepositoryError> {
         let receipt_kind = mutation.receipt_kind();
         let session_id = mutation.payload.session_id().to_string();
@@ -91,7 +129,8 @@ impl PostgresManagedSessionRepository {
             return Ok((replay, false));
         }
         let current = sqlx::query(
-            "SELECT revision, scope_id, aggregate_json
+            "SELECT revision, scope_id, aggregate_json,
+                    managed_session_is_compact(aggregate_json) AS expand_after_lock
          FROM managed_session WHERE session_id = $1 FOR UPDATE",
         )
         .bind(&session_id)
@@ -129,13 +168,23 @@ impl PostgresManagedSessionRepository {
         {
             return Ok((replay, false));
         }
-        let (mut deleted_admissions, private_content) = validate_current_mutation(
-            &mutation,
-            EncodedSessionRow {
-                aggregate_json: current.try_get("aggregate_json").map_err(storage)?,
-                revision: current.try_get("revision").map_err(storage)?,
-            },
-        )?;
+        let compact: bool = current.try_get("expand_after_lock").map_err(storage)?;
+        let marker: &str = current.try_get("aggregate_json").map_err(storage)?;
+        let predecessor = predecessor.filter(|observed| {
+            compact
+                && observed.owner == owner_scope
+                && observed.marker == marker
+                && observed.root.revision == current_revision
+                && observed.root.session_id.as_str() == session_id
+        });
+        let previous = match predecessor {
+            Some(observed) => crate::CurrentMutationRow::Observed(Box::new(observed.root)),
+            None => crate::CurrentMutationRow::Encoded(
+                super::expand_locked_session_row(connection, &session_id, &current).await?,
+            ),
+        };
+        let (mut deleted_admissions, private_content, durable_current) =
+            validate_current_mutation(&mutation, previous)?;
         if matches!(&mutation.payload, SessionMutationPayload::Delete(_)) {
             let noops = sqlx::query_as::<_, (String, String, i64)>(
                 "SELECT idempotency_key, payload_hash, committed_revision \
@@ -161,20 +210,42 @@ impl PostgresManagedSessionRepository {
             SessionMutationPayload::Replace(replacement) => {
                 let mut replacement = replacement.clone();
                 replacement.revision = next;
-                let affected = sqlx::query(
-                    "UPDATE managed_session SET
-                    aggregate_json = $2, revision = $3
+                let old_revision = db_revision(current_revision)?;
+                let next_revision = db_revision(next)?;
+                let write = if compact {
+                    let (document, fields, added) = awaken_session_contract::session_storage_patch(
+                        &durable_current,
+                        &replacement,
+                    )
+                    .map_err(corrupt)?;
+                    sqlx::query(
+                        "UPDATE managed_session SET aggregate_json = managed_session_pack($1, $3, $2, $6, $7),
+                            revision = $3 WHERE session_id = $1 AND scope_id = $4 AND revision = $5",
+                    )
+                    .bind(replacement.session_id.as_str())
+                    .bind(document)
+                    .bind(next_revision)
+                    .bind(owner_scope)
+                    .bind(old_revision)
+                    .bind(fields)
+                    .bind(added)
+                    .execute(&mut *connection)
+                    .await
+                } else {
+                    sqlx::query(
+                        "UPDATE managed_session SET
+                    aggregate_json = managed_session_write_document($1, $3, $2), revision = $3
                  WHERE session_id = $1 AND scope_id = $4 AND revision = $5",
-                )
-                .bind(replacement.session_id.as_str())
-                .bind(aggregate_str(&replacement)?)
-                .bind(db_revision(next)?)
-                .bind(owner_scope)
-                .bind(db_revision(current_revision)?)
-                .execute(&mut *connection)
-                .await
-                .map_err(storage)?
-                .rows_affected();
+                    )
+                    .bind(replacement.session_id.as_str())
+                    .bind(aggregate_str(&replacement)?)
+                    .bind(next_revision)
+                    .bind(owner_scope)
+                    .bind(old_revision)
+                    .execute(&mut *connection)
+                    .await
+                };
+                let affected = write.map_err(storage)?.rows_affected();
                 if affected != 1 {
                     return Ok((SessionMutationResult::Conflict { current_revision }, false));
                 }

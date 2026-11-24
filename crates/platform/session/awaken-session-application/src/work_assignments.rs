@@ -208,14 +208,9 @@ impl SessionWorkAssignments {
 #[must_use]
 pub fn session_work_environment(session: &PersistedSession) -> Option<(String, bool)> {
     session
-        .frozen_baseline()
-        .filter(|baseline| baseline.environment.self_hosted)
-        .map(|baseline| {
-            (
-                baseline.environment.environment_id.clone(),
-                session.is_terminal(),
-            )
-        })
+        .baseline
+        .work_environment_id()
+        .map(|environment| (environment.to_owned(), session.is_terminal()))
 }
 
 pub(crate) async fn dispatch_session_work(

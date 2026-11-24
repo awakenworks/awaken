@@ -89,10 +89,12 @@ impl ClaimedRunCommit<RunError> for PostgresClaimedRunCommit {
             })?;
         awaken_dispatch_erasure::validate_claimed_operation(&observation.request, &command)?;
         let mut archive = None;
-        if command.operation.operation_id.ordinal == 0
-            && let Some(scope) = observation.request.execution_scope.as_ref()
+        let request = &observation.request;
+        let first = command.operation.operation_id.ordinal == 0;
+        if (first || request.session_thread_id.is_some())
+            && let Some(scope) = request.execution_scope.as_ref()
         {
-            let session = &observation.request.session_thread_id().0;
+            let session = &request.session_thread_id().0;
             if awaken_session_store::lock_session_for_run_archive(
                 &mut tx,
                 scope.0.as_str(),
@@ -101,15 +103,49 @@ impl ClaimedRunCommit<RunError> for PostgresClaimedRunCommit {
             .await
             .map_err(|error| RunError::unavailable(error.to_string()))?
             {
+                let admitted_revision = if let Some(epoch) = request.session_activity_epoch {
+                    awaken_session_store::session_activity_revision(
+                        &mut tx,
+                        scope.0.as_str(),
+                        session,
+                        &request.thread_id().0,
+                        &request.run_id().0,
+                        awaken_session_types::SessionRevision(epoch),
+                    )
+                    .await
+                    .map_err(|error| RunError::unavailable(error.to_string()))?
+                } else {
+                    None
+                };
+                let projection = request
+                    .session_runtime
+                    .as_ref()
+                    .map(|runtime| {
+                        awaken_agent_contract::content_fingerprint(&runtime.projection_json)
+                    })
+                    .transpose()
+                    .map_err(|error| RunError::internal(error.to_string()))?;
+                let session_context = request.session_thread_id.as_ref().map(|_| serde_json::json!({
+                    "activity_epoch": request.session_activity_epoch,
+                    "admitted_session_revision": admitted_revision,
+                    "resource_revision": request.session_resources.as_ref().map(|r| r.resource_revision),
+                    "runtime_projection_fingerprint": projection,
+                    "agent_publication_fingerprint": request.activation.snapshot.fingerprint.0,
+                }));
                 archive = Some(awaken_store_postgres::RunArchive {
                     scope_id: scope.0.as_str().to_owned(),
                     session_id: session.clone(),
-                    data: serde_json::to_value(
-                        awaken_dispatch_contract::run_dispatch::ArchivedRunActivation::from(
-                            &observation.request,
-                        ),
-                    )
-                    .map_err(|error| RunError::internal(error.to_string()))?,
+                    activation: first
+                        .then(|| {
+                            serde_json::to_value(
+                                awaken_dispatch_contract::run_dispatch::ArchivedRunActivation::from(
+                                    request,
+                                ),
+                            )
+                        })
+                        .transpose()
+                        .map_err(|error| RunError::internal(error.to_string()))?,
+                    session_context,
                 });
             }
         }

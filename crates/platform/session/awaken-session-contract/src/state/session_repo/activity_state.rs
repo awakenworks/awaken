@@ -4,7 +4,7 @@
 //! No receipt map or parallel state is stored here. SQL CAS, operation receipts,
 //! interval publication and the choice to close Idle remain application-owned.
 
-use super::{SessionExecutionState, SessionExecutionTransitionError};
+use super::{PersistedSession, SessionExecutionState, SessionExecutionTransitionError};
 #[cfg(test)]
 mod tests;
 
@@ -44,6 +44,43 @@ pub enum SessionActivitySettlementPlan {
     Stutter,
     RetainExecution,
     CloseRunningInterval,
+}
+
+/// Current activity membership for an exact settlement observation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct SessionActivityBoundary {
+    execution: SessionExecutionState,
+    disposition: super::SessionDisposition,
+    latest_activity: Option<Epoch>,
+    active: BTreeSet<u64>,
+}
+
+impl SessionActivityBoundary {
+    pub fn can_settle(&self, expected: Epoch) -> bool {
+        !super::session_is_terminal(self.execution, &self.disposition)
+            && (self.active.contains(&expected.get())
+                || (self.active.is_empty()
+                    && legacy_running_member(self.execution, self.latest_activity, expected)))
+    }
+}
+
+impl From<&PersistedSession> for SessionActivityBoundary {
+    fn from(root: &PersistedSession) -> Self {
+        Self {
+            execution: root.execution,
+            disposition: root.disposition.clone(),
+            latest_activity: Epoch::try_from(root.activity_epoch).ok(),
+            active: root.active_activity_epochs.clone(),
+        }
+    }
+}
+
+fn legacy_running_member(
+    execution: SessionExecutionState,
+    latest: Option<Epoch>,
+    expected: Epoch,
+) -> bool {
+    execution == SessionExecutionState::Running && latest == Some(expected)
 }
 
 impl SessionActivitySettlementPlan {
@@ -285,10 +322,13 @@ impl<Members: ActivityMembers> ActivityState<'_, Members> {
 
     pub(super) fn settle_activity_epoch(&mut self, expected_epoch: u64) -> Option<bool> {
         if self.active.is_empty() {
-            return (*self.execution == SessionExecutionState::Running
-                && expected_epoch != 0
-                && expected_epoch == *self.epoch)
-                .then_some(true);
+            let expected = Epoch::try_from(expected_epoch).ok()?;
+            return legacy_running_member(
+                *self.execution,
+                Epoch::try_from(*self.epoch).ok(),
+                expected,
+            )
+            .then_some(true);
         }
         self.active
             .remove(&expected_epoch)

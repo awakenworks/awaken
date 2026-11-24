@@ -489,8 +489,14 @@ impl SessionLifecycle {
         expected_epoch: u64,
         observation: Option<SessionRuntimeIntervalObservation>,
     ) -> Result<PersistedSession, SessionActivityError> {
-        self.settle_activity_observed_for_event(session_id, expected_epoch, observation, None)
-            .await
+        Box::pin(self.settle_activity_observed_for_event(
+            session_id,
+            expected_epoch,
+            observation,
+            None,
+            None,
+        ))
+        .await
     }
 
     /// Consume an already-applied Dispatch settlement by joining its exact
@@ -503,13 +509,48 @@ impl SessionLifecycle {
         run_id: &RunId,
         boundary: awaken_session_contract::SessionAgentRunBoundary,
     ) -> Result<PersistedSession, SessionActivityError> {
-        self.settle_activity_observed_for_event(
+        Box::pin(self.settle_activity_observed_for_event(
             session_id,
             expected_epoch,
             Some(observation),
             Some((run_id, boundary)),
-        )
+            None,
+        ))
         .await
+    }
+
+    /// Settle an activity for internal delivery, which needs acknowledgement
+    /// rather than a Session representation. Already-settled delivery can
+    /// return after the exact current membership observation.
+    pub(crate) async fn acknowledge_activity_settlement(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+        expected: impl TryInto<awaken_lease_contract::fence::Epoch> + Send,
+        observation: Option<SessionRuntimeIntervalObservation>,
+    ) -> Result<(), SessionActivityError> {
+        let (owner, boundary) = self
+            .mutations
+            .repository()
+            .activity_boundary(session_id)
+            .await
+            .map_err(repository_failure)
+            .map_err(SessionActivityError::mutation)?;
+        let Some(expected) = expected
+            .try_into()
+            .ok()
+            .filter(|epoch| boundary.can_settle(*epoch))
+        else {
+            return Ok(());
+        };
+        Box::pin(self.settle_activity_observed_for_event(
+            session_id,
+            expected.get(),
+            observation,
+            None,
+            Some(owner),
+        ))
+        .await
+        .map(|_| ())
     }
 
     async fn settle_activity_observed_for_event(
@@ -518,15 +559,19 @@ impl SessionLifecycle {
         expected_epoch: u64,
         observation: Option<SessionRuntimeIntervalObservation>,
         event_run_id: Option<(&RunId, awaken_session_contract::SessionAgentRunBoundary)>,
+        mut observed_owner: Option<String>,
     ) -> Result<PersistedSession, SessionActivityError> {
         let mutations = &self.mutations;
         for attempt in 0..ROOT_CAS_ATTEMPTS {
-            let owner_scope = mutations
-                .owner(session_id)
-                .await
-                .map_err(SessionActivityError::mutation)?;
-            let mut session = mutations
-                .session_aggregate(session_id)
+            let owner_scope = match observed_owner.take() {
+                Some(owner) => owner,
+                None => mutations
+                    .owner(session_id)
+                    .await
+                    .map_err(SessionActivityError::mutation)?,
+            };
+            let (mut session, predecessor) = mutations
+                .session_mutation_input(session_id)
                 .await
                 .map_err(repository_failure)
                 .map_err(SessionActivityError::mutation)?;
@@ -651,18 +696,23 @@ impl SessionLifecycle {
                 session_id,
             )?;
             let emitted_runtime_interval = !lifecycle_facts.is_empty();
-            match mutations
-                .commit_session_snapshot_with_outcome(
-                    &owner_scope,
-                    session,
-                    if event_run_id.is_some() {
-                        "settle-event-dispatch"
-                    } else {
-                        "settle-activity"
-                    },
-                    lifecycle_facts,
-                )
-                .await
+            let receipt = crate::mutation::compile_session_snapshot_idempotency(
+                &session,
+                if event_run_id.is_some() {
+                    "settle-event-dispatch"
+                } else {
+                    "settle-activity"
+                },
+            );
+            match Box::pin(mutations.commit_read_snapshot(
+                mutations.as_ref(),
+                &owner_scope,
+                session,
+                receipt,
+                lifecycle_facts,
+                predecessor,
+            ))
+            .await
             {
                 Ok(commit) => {
                     if emitted_runtime_interval {

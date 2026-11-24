@@ -9,6 +9,19 @@ use crate::state::SessionWorkerObligation;
 use async_trait::async_trait;
 use std::collections::HashSet;
 
+/// An adapter-owned observation of the predecessor already decoded by a
+/// mutation caller. A repository may reuse it only against the same durable
+/// tuple under the original write fence.
+pub type SessionPredecessor = Box<dyn std::any::Any + Send + Sync>;
+
+/// Adapters either consume the proof at the actual write boundary or return
+/// the untouched mutation for the caller to submit through its normal fence.
+#[derive(Debug)]
+pub enum SessionObservedCommit {
+    Committed(SessionMutationResult),
+    Unhandled(Box<SessionMutation>),
+}
+
 /// Durable Session observations without root mutation or reconciliation maintenance.
 ///
 /// The original Store implements this role directly. `scan` accepts only the
@@ -65,6 +78,45 @@ pub trait SessionRepositoryReads: Send + Sync {
     /// Caller: every `SessionApplication` command that reloads aggregate truth.
     async fn get(&self, session_id: &SessionId)
     -> Result<PersistedSession, SessionRepositoryError>;
+
+    /// Revision and Environment from one root snapshot for the admission
+    /// projection fence. It grants no authority to run continuation effects.
+    async fn activity_environment(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<
+        (
+            awaken_session_types::SessionRevision,
+            crate::state::SessionEnvironmentState,
+        ),
+        SessionRepositoryError,
+    > {
+        let root = self.get(session_id).await?;
+        Ok((root.revision, root.environment))
+    }
+
+    /// Current owner and activity membership for a settlement. The view can
+    /// prove an inert settlement; fresh writes still cross the original CAS.
+    async fn activity_boundary(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<(String, crate::SessionActivityBoundary), SessionRepositoryError> {
+        let owner = self.owner(session_id).await?;
+        let root = self.get(session_id).await?;
+        Ok((owner, (&root).into()))
+    }
+
+    /// A positive proof of the exact retained named activity and the current
+    /// root revision. Absence of this proof keeps the full replay validator.
+    async fn matching_activity_revision(
+        &self,
+        _session_id: &SessionId,
+        _operation_id: &str,
+        _admitted: awaken_session_types::SessionRevision,
+        _scope: Option<(&str, &str)>,
+    ) -> Result<Option<awaken_session_types::SessionRevision>, SessionRepositoryError> {
+        Ok(None)
+    }
 
     /// The atomically persisted owner scope of `session_id`. It is a separate
     /// read because ownership routing must stay answerable for a row whose
@@ -145,6 +197,22 @@ pub trait SessionConditionalPublication: Send + Sync {
 /// ```
 #[async_trait]
 pub trait SessionRepository: SessionRepositoryReads + SessionReconciliation {
+    async fn read_for_mutation(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<(PersistedSession, Option<SessionPredecessor>), SessionRepositoryError> {
+        self.get(session_id).await.map(|root| (root, None))
+    }
+
+    async fn commit_observed(
+        &self,
+        _owner_scope: &str,
+        mutation: SessionMutation,
+        _predecessor: SessionPredecessor,
+    ) -> Result<SessionObservedCommit, SessionRepositoryError> {
+        Ok(SessionObservedCommit::Unhandled(Box::new(mutation)))
+    }
+
     /// Insert one new aggregate together with owner, idempotency and outbox, or
     /// atomically return the exact durable aggregate for an owner-bound replay.
     /// Occupied, tombstoned and mismatched identities are the typed

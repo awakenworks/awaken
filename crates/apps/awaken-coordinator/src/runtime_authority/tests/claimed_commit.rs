@@ -76,13 +76,16 @@ async fn initial_claim(authority: &DurableRuntimeAuthority) -> ClaimedCommitComm
 async fn postgres_session_replay_keeps_a_child_before_the_parent_receipt_across_takeover() {
     use awaken_agent_contract::{ExecutionScopeRef, ScopeId};
     use awaken_session_configuration_contract::{SessionBaseline, SessionBaselineInputs};
-    use awaken_session_contract::{PersistedSession, SessionMutationPayload, SessionRepository};
+    use awaken_session_contract::{
+        IdempotencyRecord, PersistedSession, SessionActivityAdmissionPlan, SessionAggregate,
+        SessionMutationPayload, SessionRepository, SessionRepositoryReads,
+    };
     use awaken_session_execution_contract::{
         coordinated_activation_input, coordinated_run_id, coordinated_thread_id,
     };
     use awaken_session_types::SessionId;
     use awaken_tool_contract::tool::{ToolCall, ToolOutput};
-    use awaken_tool_contract::tool_batch::ToolBatch;
+    use awaken_tool_contract::tool_batch::{ResourceOriginRef, ToolBatch, ToolExecutionDomain};
 
     let Some((url, authority, pool)) = fixture().await else {
         return;
@@ -139,6 +142,22 @@ async fn postgres_session_replay_keeps_a_child_before_the_parent_receipt_across_
         .create(scope, state, idempotency, Vec::new())
         .await
         .unwrap();
+    // C1 original Session revision is backfilled before cutover. C2 a child
+    // can commit independently of its parent's receipt. C3 a failed child
+    // commit and takeover leave both old and new replay cuts exact. The
+    // existing Run/Thread fixture checks these effects against compact SQL.
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT managed_session_compact_history($1, 1)")
+            .bind(session.as_str())
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+    sqlx::query("SELECT managed_session_enable_compact_storage()")
+        .execute(&pool)
+        .await
+        .unwrap();
 
     let mut parent = awaken_dispatch_testkit::worker_http::activation("parent");
     parent.thread_id = root.clone();
@@ -164,12 +183,21 @@ async fn postgres_session_replay_keeps_a_child_before_the_parent_receipt_across_
         )],
     )
     .unwrap();
-    batch.mark_executing("send").unwrap();
+    // C5 exercised tool scope is recovered from the committed execution
+    // domain, even though the Session revision predates this commit.
+    let tool_domain = ToolExecutionDomain::worker()
+        .bind_resource_origin(Some(
+            &ResourceOriginRef::new("fixture-sandbox-generation").unwrap(),
+        ))
+        .unwrap();
+    batch
+        .mark_executing_in_domain("send", Some(tool_domain))
+        .unwrap();
     let operation_id = batch.operation_id("send");
     let child_thread = coordinated_thread_id(&session, &parent_run, &operation_id);
     let child_run = coordinated_run_id(&session, &child_thread, &parent_run, &operation_id);
     let writer = authority.clone().run_commits();
-    writer
+    let parent_commit = writer
         .commit_operation(replay_batch_commit(&parent.claim, &root, 0, 0, &batch))
         .await
         .unwrap();
@@ -200,6 +228,31 @@ async fn postgres_session_replay_keeps_a_child_before_the_parent_receipt_across_
         "send".into(),
         "agent-parent".into(),
     ));
+    // C4 the new context identifies the exact named receipt. The following
+    // failed commit, retry, and successful takeover leave one segment while
+    // the same Session context remains in use.
+    let mut session_head = SessionAggregate::try_from(store.get(&session).await.unwrap()).unwrap();
+    assert_eq!(
+        session_head.activity().open(
+            Some(2),
+            true,
+            false,
+            1,
+            0,
+            Some(("child-admission", &child_thread, &child_run))
+        ),
+        SessionActivityAdmissionPlan::Open(2)
+    );
+    let mutation = session_head.compile_mutation(
+        scope,
+        IdempotencyRecord {
+            key: "child-admission".into(),
+            payload_hash: "same-child-admission".into(),
+        },
+        Vec::new(),
+        1,
+    );
+    store.commit(scope, mutation).await.unwrap();
     let child = claim_dispatch(
         &authority,
         RunDispatch::new(child)
@@ -221,6 +274,19 @@ async fn postgres_session_replay_keeps_a_child_before_the_parent_receipt_across_
     let queued = timeline(&service, scope, &session, &page_query, None)
         .await
         .unwrap();
+    let parent_evidence = run_evidence_at(&service, scope, &session, &parent_run, &queued.snapshot)
+        .await
+        .unwrap()
+        .runtime
+        .unwrap();
+    assert_eq!(
+        parent_evidence.evidence.position,
+        i64::try_from(parent_commit.commit_sequence).unwrap()
+    );
+    assert_eq!(
+        parent_evidence.detail["tool_domains"][0]["sandbox_generation"],
+        "fixture-sandbox-generation"
+    );
     let child_evidence = run_evidence_at(&service, scope, &session, &child_run, &queued.snapshot)
         .await
         .unwrap();
@@ -386,6 +452,20 @@ async fn postgres_session_replay_keeps_a_child_before_the_parent_receipt_across_
     .await
     .unwrap();
     assert!(old_child.runtime.is_some());
+    let context = &old_child.runtime.as_ref().unwrap().detail["session_execution"];
+    assert_eq!(context["activity_epoch"], 2);
+    assert_eq!(context["admitted_session_revision"], 2);
+    assert_eq!(context["from_commit"], first.commit_sequence);
+    let segment_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM runtime_session_execution_segment WHERE scope_id = $1 AND session_id = $2 AND run_id = $3",
+    )
+    .bind(scope)
+    .bind(session.as_str())
+    .bind(&child_run.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(segment_count, 1);
     assert!(old_child.activation.is_some());
     assert_eq!(old_child.messages, before_receipt.messages);
 

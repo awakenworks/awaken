@@ -141,3 +141,93 @@ async fn activity_settlement_owner_survives_app_drop_and_root_cas_faults() {
         );
     }
 }
+
+#[tokio::test]
+#[ignore = "requires a dedicated local PostgreSQL database with compact writes enabled"]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the benchmark needs its explicitly prepared namespace"
+)]
+async fn postgres_activity_application_latency() {
+    // P1 history size changes, current active membership and operation inputs
+    // stay fixed. P2 each admitted operation is settled through the Lifecycle
+    // with the exact epoch and emits one interval. P3 no provider/model timing
+    // is included. An old revision can run this identical measurement source.
+    use awaken_session_contract::SessionRuntimeInterval;
+    use awaken_session_types::SessionRevision;
+    use std::time::{Duration, Instant};
+
+    let url =
+        std::env::var("AWAKEN_SESSION_LATENCY_DATABASE_URL").expect("compact latency fixture URL");
+    let repository = Arc::new(
+        awaken_session_store::PostgresManagedSessionRepository::connect(&url)
+            .await
+            .unwrap(),
+    );
+    let clock = Arc::new(awaken_lease_testkit::ManualClock::new(0));
+    let app = application_with_persistence(
+        Arc::new(NoopRuntime),
+        SessionPersistence::new(repository.clone(), clock.clone()),
+    );
+    for records in [256_u64, 1024, 10_000] {
+        let id = SessionId::from(format!("activity-latency-{records}"));
+        let mut root = persisted(id.as_str(), false, "idle");
+        root.closed_runtime_intervals = (1..=records)
+            .map(|record| SessionRuntimeInterval {
+                interval_id: format!("fixture-{record}"),
+                activity_epoch: record,
+                started_at_unix_ms: record * 10,
+                ended_at_unix_ms: record * 10 + 1,
+                opened_revision: SessionRevision(0),
+                closed_revision: SessionRevision(0),
+                admitted_after_commit_cursor: None,
+                observations: Vec::new(),
+                usage: Default::default(),
+                max_list_cost_minor: None,
+            })
+            .collect();
+        create(repository.as_ref(), root).await;
+        let mut admits = Vec::new();
+        let mut settles = Vec::new();
+        for sample in 0..25 {
+            let started_at = 200_000 + sample * 1000;
+            clock.set(started_at);
+            let start = Instant::now();
+            let (open, epoch) = app
+                .activities
+                .begin_activity_for_operation(&id, &format!("latency-{sample}"))
+                .await
+                .unwrap();
+            let admit = start.elapsed();
+            assert!(open.active_activity_epochs.contains(&epoch));
+            clock.set(started_at + 100);
+            let start = Instant::now();
+            let closed = app
+                .lifecycle()
+                .settle_activity_observed(&id, epoch, None)
+                .await
+                .unwrap();
+            let settle = start.elapsed();
+            assert!(closed.active_activity_epochs.is_empty());
+            assert_eq!(
+                closed.closed_runtime_intervals.len(),
+                usize::try_from(records + sample + 1).unwrap()
+            );
+            if sample >= 5 {
+                admits.push(admit);
+                settles.push(settle);
+            }
+        }
+        let percentile = |times: &mut Vec<Duration>, percent: usize| {
+            times.sort_unstable();
+            times[(times.len() * percent).div_ceil(100) - 1].as_secs_f64() * 1000.0
+        };
+        println!(
+            "activity_latency records={records} admit_p50_ms={:.2} admit_p95_ms={:.2} settle_p50_ms={:.2} settle_p95_ms={:.2}",
+            percentile(&mut admits, 50),
+            percentile(&mut admits, 95),
+            percentile(&mut settles, 50),
+            percentile(&mut settles, 95),
+        );
+    }
+}
