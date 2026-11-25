@@ -13,7 +13,7 @@ use awaken_agent_contract::agent::{
 use awaken_dispatch_contract::{DispatchSettlementError, DispatchSettlementObserver, RunDispatch};
 use awaken_dispatch_execution::SessionRunAdmissionObserver;
 use awaken_session_execution_contract::{
-    SessionAgentBoundaryCommand, SessionAgentCoordination, SessionRunActivityAdmission,
+    RetainedSessionAgentCoordination, SessionAgentBoundaryCommand, SessionRunActivityAdmission,
     SessionRunActivityAdmissionMode,
 };
 use awaken_session_types::SessionId;
@@ -24,13 +24,23 @@ use awaken_worker_contract::RunClaim;
 /// model or Sandbox port; the application retains its own collaborators. SDK
 /// weak endpoints borrow this same adapter per call.
 pub struct SessionDispatchObserver {
-    application: Arc<dyn SessionAgentCoordination>,
+    application: Arc<dyn RetainedSessionAgentCoordination>,
+    persistence: Arc<dyn awaken_session_application_contract::SessionPersistenceSource>,
+    recovery: Arc<dyn awaken_dispatch_contract::ClaimedRunRecoverySource>,
 }
 
 impl SessionDispatchObserver {
     #[must_use]
-    pub fn new(application: Arc<dyn SessionAgentCoordination>) -> Self {
-        Self { application }
+    pub fn new(
+        application: Arc<dyn RetainedSessionAgentCoordination>,
+        persistence: Arc<dyn awaken_session_application_contract::SessionPersistenceSource>,
+        recovery: Arc<dyn awaken_dispatch_contract::ClaimedRunRecoverySource>,
+    ) -> Self {
+        Self {
+            application,
+            persistence,
+            recovery,
+        }
     }
 
     /// The original reservation-repair guard: only an exact self-affine Run
@@ -110,8 +120,29 @@ impl SessionDispatchObserver {
     }
 }
 
+mod claimed_persistence;
+
 #[async_trait::async_trait]
 impl SessionRunAdmissionObserver for SessionDispatchObserver {
+    fn prepare_claimed_recovery(
+        &self,
+        guard: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<
+        Arc<dyn awaken_agent_contract::thread::read::recovery::RunRecoverySource>,
+        DispatchSettlementError,
+    > {
+        claimed_persistence::prepare_claimed_recovery(self, guard)
+    }
+    fn prepare_session_persistence(
+        &self,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<
+        awaken_session_application_contract::ClaimedSessionPersistence,
+        DispatchSettlementError,
+    > {
+        claimed_persistence::prepare_session_persistence(self, resource)
+    }
+
     async fn prepare_session_run_activity(
         &self,
         dispatch: &RunDispatch,
@@ -142,7 +173,10 @@ impl SessionRunAdmissionObserver for SessionDispatchObserver {
         dispatch: &RunDispatch,
         claim: &RunClaim,
         mode: SessionRunActivityAdmissionMode,
-        preparation: Option<awaken_session_execution_contract::PreparedSessionRunActivity>,
+        preparation: Option<(
+            awaken_session_execution_contract::PreparedSessionRunActivity,
+            awaken_session_application_contract::PreparedSessionPersistence,
+        )>,
     ) -> Result<SessionRunActivityAdmission, DispatchSettlementError> {
         let Some(session) = Self::activity_session(dispatch, claim) else {
             return Ok(SessionRunActivityAdmission::Rejected);
@@ -150,16 +184,17 @@ impl SessionRunAdmissionObserver for SessionDispatchObserver {
         if dispatch.identity_scope
             == awaken_dispatch_contract::DispatchIdentityScope::PreparedSessionCommand
         {
-            let preparation = preparation.ok_or_else(|| {
+            let (preparation, persistence) = preparation.ok_or_else(|| {
                 DispatchSettlementError("prepared reservation has no guarded preparation".into())
             })?;
             return self
                 .application
-                .admit_prepared_session_run_activity(
+                .admit_claimed_prepared_session_run_activity(
                     &SessionId::from(&session.0),
                     dispatch.run_id(),
                     mode,
                     preparation,
+                    persistence,
                 )
                 .await
                 .map_err(|error| DispatchSettlementError(error.to_string()));
@@ -186,6 +221,9 @@ impl DispatchSettlementObserver for SessionDispatchObserver {
         claim: &RunClaim,
         state: &RunState,
         cancellation_requested: bool,
+        _prefix: Option<
+            std::sync::Arc<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
+        >,
     ) -> Result<(), DispatchSettlementError> {
         let Some(command) = Self::boundary_command(dispatch, claim, state, cancellation_requested)?
         else {

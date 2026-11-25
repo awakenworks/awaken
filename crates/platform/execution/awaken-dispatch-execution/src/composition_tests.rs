@@ -53,7 +53,9 @@ async fn service_and_live_control_require_the_workers_exact_bound_owner() {
     let worker = Arc::new(DispatchWorker::new_bound(
         Arc::new(awaken_runtime::Runtime::new()),
         binding.clone(),
-        Arc::new(MemoryCommitCoordinator::new(clock.clone())),
+        Arc::new(awaken_dispatch_erasure::LocalCommitAdapter::projected(
+            MemoryCommitCoordinator::new(clock.clone()),
+        )),
         "composition-test",
     ));
     assert!(

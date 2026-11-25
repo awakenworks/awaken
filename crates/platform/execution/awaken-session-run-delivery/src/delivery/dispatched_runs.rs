@@ -89,6 +89,18 @@ impl<'a> DispatchedRuns<'a> {
 
 #[async_trait::async_trait]
 impl awaken_runtime_contract::execution::RunExecutor for DispatchedRuns<'_> {
+    fn capabilities_for_activation(
+        &self,
+        _activation: &awaken_runtime_contract::RunActivation,
+    ) -> awaken_runtime_contract::execution::Result<
+        awaken_runtime_contract::execution::ExecutorCapabilities,
+    > {
+        // This Coordinator dispatch facade does not observe the claiming Worker leaf; use its original registry/Worker owner.
+        Err(awaken_runtime_contract::execution::Error::Resolution(
+        "This Coordinator dispatch facade does not observe the claiming Worker leaf; use its original registry/Worker owner.".into(),
+    ))
+    }
+
     async fn execute(
         &self,
         activation: RunActivation,

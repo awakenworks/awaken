@@ -436,3 +436,17 @@ mod exhaustive {
         assert_eq!(cases, 4);
     }
 }
+
+impl awaken_dispatch_contract::ClaimedRunRecoverySource for SessionCommit {
+    fn prepare_claimed_recovery(
+        self: Arc<Self>,
+        guard: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<Arc<dyn RunRecoverySource>, awaken_runtime_contract::runs::RunError> {
+        match self.as_ref() {
+            Self::Local(commit) => commit.clone().prepare_claimed_recovery(guard),
+            Self::Remote(_) => Err(awaken_runtime_contract::runs::RunError::unavailable(
+                "a Worker projection is not original claimed recovery authority",
+            )),
+        }
+    }
+}

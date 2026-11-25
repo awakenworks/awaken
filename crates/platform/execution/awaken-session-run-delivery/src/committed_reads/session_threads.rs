@@ -14,7 +14,7 @@
 
 use awaken_agent_contract::agent::run::Id as RunId;
 use awaken_agent_contract::agent::thread::Id as ThreadId;
-use awaken_agent_contract::thread::read::recovery::{RunRecoverySnapshot, RunRecoverySource as _};
+use awaken_agent_contract::thread::read::recovery::{RunRecoverySnapshot, RunRecoverySource};
 use awaken_runtime_contract::runs::RunError;
 
 use super::committed_links::apply_lifecycle_latest_runs;
@@ -146,9 +146,17 @@ impl CommittedReads {
         session_id: &str,
         thread_id: &ThreadId,
         run_id: &RunId,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
     ) -> Result<RunRecoverySnapshot, RunError> {
-        self.commit_for_read(session_id)
-            .await?
+        let source: std::sync::Arc<dyn RunRecoverySource> = match resource {
+            Some(resource) => {
+                self.source
+                    .open_claimed_queries(session_id, Some(resource))
+                    .await?
+            }
+            None => self.commit_for_read(session_id).await?,
+        };
+        source
             .recovery_snapshot(thread_id, run_id)
             .await
             .map_err(|error| {

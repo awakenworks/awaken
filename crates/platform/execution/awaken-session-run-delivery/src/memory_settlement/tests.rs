@@ -1,5 +1,5 @@
 use super::*;
-use crate::{AdvisorModelSource, SessionCommitSource};
+use crate::{AdvisorModelSource, CommittedReads, SessionCommit, SessionCommitSource};
 use awaken_agent_contract::agent::run::{EndCause, Id as RunId};
 use awaken_agent_contract::agent::thread::Id as ThreadId;
 use awaken_runtime_contract::runs::RunError;
@@ -17,6 +17,18 @@ struct Source {
 impl SessionCommitSource for Source {
     async fn open_for_read(&self, session: &str) -> Result<Arc<SessionCommit>, RunError> {
         self.partitions.lock().unwrap().push(session.into());
+        if self.unavailable {
+            Err(RunError::unavailable("commit source unavailable"))
+        } else {
+            Ok(self.commit.clone())
+        }
+    }
+
+    fn claimed_recovery_source(
+        &self,
+        _: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<Arc<dyn awaken_agent_contract::thread::read::recovery::RunRecoverySource>, RunError>
+    {
         if self.unavailable {
             Err(RunError::unavailable("commit source unavailable"))
         } else {
@@ -67,8 +79,8 @@ async fn memory_settlement_checks_claim_and_state_before_opening_the_selected_pa
     // Causes: C1 exact/foreign claim Run; C2 committed Running/Awaiting/Ended.
     // Decision table: R1 !C1 => refuse before reads/factory for every C2;
     // R2 C1+Running => refuse, no reads/factory; R3 C1+Awaiting => success,
-    // no reads/factory; R4 C1+Ended => open only the physical parent partition
-    // and supply that exact commit once. The callback owns observer selection;
+    // no reads/factory; R4 C1+Ended => invoke the one selected factory, whose
+    // requested read opens only the physical parent partition exactly once. The callback owns observer selection;
     // no model, Session installation or alternate partition participates.
     for exact in [false, true] {
         for state in [
@@ -83,17 +95,15 @@ async fn memory_settlement_checks_claim_and_state_before_opening_the_selected_pa
             let calls = AtomicUsize::new(0);
             let factory_calls = &calls;
             let expected_commit = &source.commit;
-            let result = observe_dispatched_memory_terminal(
-                &reads,
-                &dispatch,
-                &claim,
-                &state,
-                |commit| async move {
-                    assert!(Arc::ptr_eq(&commit, expected_commit), "R4");
-                    factory_calls.fetch_add(1, Ordering::SeqCst);
-                    Ok(None)
-                },
-            )
+            let result = observe_dispatched_memory_terminal(&dispatch, &claim, &state, || async {
+                let commit = reads
+                    .commit_for_read(&dispatch.session_thread_id().0)
+                    .await
+                    .map_err(|error| DispatchSettlementError(error.to_string()))?;
+                assert!(Arc::ptr_eq(&commit, expected_commit), "R4");
+                factory_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            })
             .await;
             let opened = exact && matches!(state, RunState::Ended(_));
             assert_eq!(result.is_ok(), exact && state != RunState::Running, "R1-R4");
@@ -141,9 +151,9 @@ impl RunTerminalObserver for RecordingObserver {
 async fn memory_settlement_preserves_failures_and_redelivers_the_same_committed_fact() {
     // Causes: C1 commit source succeeds/fails; C2 factory succeeds/fails;
     // C3 selected observer absent/present; C4 observer succeeds/fails.
-    // Ordered rules: S1 !C1 => original read error, no factory/observation;
-    // S2 C1+!C2 => original selection error, no observation; S3 C1+C2+!C3
-    // => success; S4 C1+C2+C3+!C4 => SDK failure with stable observer id;
+    // Ordered rules: S1 !C1 with selected Memory => original read error, no observer;
+    // S2 C1+!C2 => original selection error, no observation; S3 !C3
+    // => success with zero opener (including M0's unavailable source); S4 C1+C2+C3+!C4 => SDK failure with stable observer id;
     // S5 all succeed => exact logical Run/Thread/cause, including redelivery.
     // S5 deliberately delivers twice: the existing Memory intent owns
     // idempotency; this adapter cannot suppress an unacknowledged observation.
@@ -157,11 +167,16 @@ async fn memory_settlement_preserves_failures_and_redelivers_the_same_committed_
         let repeats = if row == "success" { 2 } else { 1 };
         for _ in 0..repeats {
             let result = observe_dispatched_memory_terminal(
-                &reads,
                 &dispatch,
                 &claim,
                 &RunState::Ended(EndCause::Cancelled),
-                |_| async {
+                || async {
+                    if row != "absent" {
+                        reads
+                            .commit_for_read(&dispatch.session_thread_id().0)
+                            .await
+                            .map_err(|error| DispatchSettlementError(error.to_string()))?;
+                    }
                     calls.fetch_add(1, Ordering::SeqCst);
                     if row == "factory" {
                         return Err(DispatchSettlementError("frozen binding refused".into()));
@@ -201,6 +216,27 @@ async fn memory_settlement_preserves_failures_and_redelivers_the_same_committed_
             assert_eq!(fact.thread_id, *dispatch.thread_id());
             assert_eq!(fact.cause, EndCause::Cancelled);
         }
-        assert_eq!(source.partitions.lock().unwrap().len(), repeats);
+        assert_eq!(
+            source.partitions.lock().unwrap().len(),
+            if row == "absent" { 0 } else { repeats }
+        );
     }
+}
+
+#[tokio::test]
+async fn absent_memory_selection_needs_neither_commit_opener_nor_prefix() {
+    // M0 a frozen absent/disabled selection returns None before any opener;
+    // even an unavailable commit source must not turn absence into failure.
+    // Real enabled/readonly selection and prefix rejection live with the
+    // original concrete Memory factories; no fake enabled authority is supplied.
+    let (source, _reads, dispatch, claim) = fixture(true);
+    observe_dispatched_memory_terminal(
+        &dispatch,
+        &claim,
+        &RunState::Ended(EndCause::NaturalEnd),
+        || async { Ok(None) },
+    )
+    .await
+    .unwrap();
+    assert!(source.partitions.lock().unwrap().is_empty());
 }

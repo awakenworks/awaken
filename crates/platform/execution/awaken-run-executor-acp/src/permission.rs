@@ -168,6 +168,7 @@ impl PermissionResolver for AliasedMcpPermissionResolver<'_> {
         let mut confirmation = None;
         for server_name in self.mcp_server_names {
             let candidate = PermissionAsk {
+                review: ask.review.clone(),
                 tool: McpToolId::dotted(server_name, &tool_name),
                 call_id: ask.call_id.clone(),
                 arguments: ask.arguments.clone(),
@@ -176,6 +177,7 @@ impl PermissionResolver for AliasedMcpPermissionResolver<'_> {
             consensus =
                 combine_permission_consensus(consensus, permission_consensus_class(&verdict));
             match verdict {
+                PermissionVerdict::Cancelled => return PermissionVerdict::Cancelled,
                 PermissionVerdict::Deny => return PermissionVerdict::Deny,
                 PermissionVerdict::Await { correlation_id } => {
                     confirmation.get_or_insert(correlation_id);
@@ -278,10 +280,34 @@ impl PermissionResolver for ResumedPermissionResolver<'_> {
         if canonical_permission_tool_id(&ask.tool)
             == canonical_permission_tool_id(&self.decision.tool_id)
             && ask.arguments == self.decision.arguments
-            && !self
+            && !self.consumed.load(std::sync::atomic::Ordering::Acquire)
+        {
+            let original_review = self
+                .decision
+                .frozen_review
+                .as_ref()
+                .filter(|review| review.validate().is_ok());
+            let offered = match original_review {
+                Some(awaken_agent_contract::agent::awaiting::ToolApprovalReview::Operation {
+                    allow,
+                    deny,
+                    ..
+                }) => if self.decision.allow { allow } else { deny }.as_ref(),
+                _ => None,
+            };
+            // A bool/raw Null does not identify an opaque operation or its
+            // remembered scope. Exact captured human details are the narrowing
+            // proof; a changed Diff/path/content/offer cannot inherit approval.
+            // No missing/legacy proof falls back to an auto-allow policy.
+            if offered.is_none() || original_review != ask.review.as_ref() {
+                return PermissionVerdict::Cancelled;
+            }
+            if self
                 .consumed
                 .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
+            {
+                return self.base.resolve(ask).await;
+            }
             return if self.decision.allow {
                 if let Some(observer) = self.grant_observer {
                     observer.on_allow(&ToolCall {

@@ -3,7 +3,8 @@ use awaken_agent_contract::agent::run::EndCause;
 use awaken_runtime_contract::runs::RunError;
 use awaken_session_contract::SessionThreadToolReplyCommand;
 use awaken_session_execution_contract::{
-    SessionAgentMessageCommand, SessionAgentMessageReceipt, SessionAgentRosterEntry,
+    SessionAgentCoordination, SessionAgentMessageCommand, SessionAgentMessageReceipt,
+    SessionAgentRosterEntry,
 };
 use std::sync::Mutex;
 
@@ -26,6 +27,96 @@ enum Observed {
 struct RecordingApplication {
     calls: Mutex<Vec<Observed>>,
     fail: Option<&'static str>,
+}
+// These observer tables exercise callbacks, never persistence selection or a
+// recovery read. Keep the new required roles strict and on the same recorder
+// allocation; the real guarded SQL composition is covered by A/B PG cases.
+impl awaken_session_application_contract::SessionPersistenceSource for RecordingApplication {
+    fn prepare_session_persistence(
+        &self,
+        _: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<awaken_session_application_contract::ClaimedSessionPersistence, RunError> {
+        panic!("unused observer persistence selection")
+    }
+}
+#[async_trait::async_trait]
+impl awaken_agent_contract::thread::read::recovery::RunRecoverySource for RecordingApplication {
+    async fn recovery_snapshot(
+        &self,
+        _: &ThreadId,
+        _: &RunId,
+    ) -> Result<
+        awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot,
+        awaken_agent_contract::thread::read::recovery::RecoveryError,
+    > {
+        panic!("unused observer recovery read")
+    }
+}
+impl awaken_dispatch_contract::ClaimedRunRecoverySource for RecordingApplication {
+    fn prepare_claimed_recovery(
+        self: Arc<Self>,
+        guard: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<
+        Arc<dyn awaken_agent_contract::thread::read::recovery::RunRecoverySource>,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        guard.prepare_unshared_recovery(self)
+    }
+}
+#[async_trait::async_trait]
+impl awaken_session_application_contract::SessionWorkerLeases for RecordingApplication {
+    async fn renew_session(
+        &self,
+        _: &str,
+        _: &SessionId,
+        _: &str,
+    ) -> Result<Option<awaken_session_types::SessionWorkLease>, RunError> {
+        panic!("unused observer Work renewal")
+    }
+
+    async fn acquire_session(
+        &self,
+        _: &str,
+        _: &SessionId,
+        _: &str,
+    ) -> Result<Option<awaken_session_types::SessionWorkLease>, RunError> {
+        panic!("unused observer Work acquisition")
+    }
+    // This fixture models no Work row; Held never waives Work.
+    async fn observe_session_work(
+        &self,
+        _: &str,
+        _: &awaken_session_types::SessionId,
+    ) -> Result<awaken_session_types::SessionWorkRowState, awaken_runtime_contract::runs::RunError>
+    {
+        Ok(awaken_session_types::SessionWorkRowState::Held)
+    }
+
+    async fn release_session(
+        &self,
+        _: &awaken_session_types::SessionWorkLease,
+    ) -> Result<bool, RunError> {
+        panic!("unused observer Work release")
+    }
+    async fn release_owner(&self, _: &str) -> Result<usize, RunError> {
+        panic!("unused observer Work owner release")
+    }
+    async fn acquire_preparation_session(
+        &self,
+        _: &str,
+        _: &SessionId,
+        _: &str,
+    ) -> Result<Option<awaken_session_types::SessionWorkLease>, RunError> {
+        panic!("unused observer preparation Work acquisition")
+    }
+    async fn release_preparation_session(
+        &self,
+        _: &str,
+        _: &SessionId,
+        _: &str,
+    ) -> Result<bool, RunError> {
+        panic!("unused observer preparation Work release")
+    }
 }
 
 impl RecordingApplication {
@@ -141,10 +232,28 @@ async fn shared_session_observer_prepares_then_admits_only_guarded_prepared_inpu
     // (covered by the unchanged original observer table below). The Worker and
     // authenticated HTTP tests own the real lock/release boundary.
     let app = Arc::new(RecordingApplication::default());
-    let observer = SessionDispatchObserver::new(app.clone());
+    let observer = SessionDispatchObserver::new(app.clone(), app.clone(), app.clone());
     let request = dispatch("session", None).with_prepared_session_command_identity();
     let exact = claim();
     let mode = SessionRunActivityAdmissionMode::RecoverOrAdmit;
+    // This callback table transports a real selected repository without
+    // invoking it. It does not stand in for actual guarded PG participation.
+    let source = awaken_session_application_contract::ClaimedSessionPersistence::session(
+        Arc::new(
+            awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
+                .await
+                .unwrap(),
+        ),
+        app.clone(),
+    )
+    .for_prepared_activity()
+    .unwrap();
+    assert!(
+        awaken_session_application_contract::ClaimedSessionPersistence::ordinary()
+            .for_prepared_activity()
+            .is_err(),
+        "K2 missing source cannot create a prepared value"
+    );
     let revision = observer
         .prepare_session_run_activity(&request, &exact, mode)
         .await
@@ -167,13 +276,14 @@ async fn shared_session_observer_prepares_then_admits_only_guarded_prepared_inpu
                 &request,
                 &exact,
                 mode,
-                Some(
+                Some((
                     awaken_session_execution_contract::PreparedSessionRunActivity {
                         publication_condition: None,
                         projected_revision: revision,
                         admitted_after_cursor: 23
-                    }
-                )
+                    },
+                    source
+                ))
             )
             .await
             .unwrap(),
@@ -228,7 +338,11 @@ async fn shared_session_observer_preserves_admission_order_and_owned_application
     // observes a port only; Session/Dispatch persistence is not modeled here.
     let app = Arc::new(RecordingApplication::default());
     let weak = Arc::downgrade(&app);
-    let observer = Arc::new(SessionDispatchObserver::new(app.clone()));
+    let observer = Arc::new(SessionDispatchObserver::new(
+        app.clone(),
+        app.clone(),
+        app.clone(),
+    ));
     let admission: Arc<dyn SessionRunAdmissionObserver> = observer.clone();
     let settlement: Arc<dyn DispatchSettlementObserver> = observer.clone();
     assert_eq!(
@@ -298,7 +412,7 @@ async fn shared_session_observer_preserves_admission_order_and_owned_application
     let request = dispatch("child", Some(17));
     let state = RunState::Ended(EndCause::Cancelled);
     settlement
-        .before_settle(&request, &exact, &state, true)
+        .before_settle(&request, &exact, &state, true, None)
         .await
         .unwrap();
     settlement
@@ -346,7 +460,7 @@ async fn shared_session_observer_preserves_each_original_application_failure() {
             fail: Some(phase),
             ..Default::default()
         });
-        let observer = SessionDispatchObserver::new(app.clone());
+        let observer = SessionDispatchObserver::new(app.clone(), app.clone(), app.clone());
         let exact = claim();
         let error = match phase {
             "admit" => observer
@@ -364,6 +478,7 @@ async fn shared_session_observer_preserves_each_original_application_failure() {
                     &exact,
                     &RunState::Awaiting,
                     false,
+                    None,
                 )
                 .await
                 .unwrap_err(),
@@ -428,7 +543,11 @@ async fn selected_session_observer_configures_the_shared_worker_without_an_execu
     .unwrap();
     let app = Arc::new(RecordingApplication::default());
     let weak = Arc::downgrade(&app);
-    let observer = Arc::new(SessionDispatchObserver::new(app.clone()));
+    let observer = Arc::new(SessionDispatchObserver::new(
+        app.clone(),
+        app.clone(),
+        app.clone(),
+    ));
     let worker = crate::session_dispatch_worker(
         Arc::new(awaken_runtime::Runtime::new().with_clock(clock)),
         awaken_dispatch_erasure::DispatchBinding::local(Arc::new(
@@ -484,4 +603,34 @@ async fn selected_session_observer_configures_the_shared_worker_without_an_execu
     );
     drop(worker);
     assert!(weak.upgrade().is_none(), "W3 selected application released");
+}
+
+#[async_trait::async_trait]
+impl awaken_session_execution_contract::RetainedSessionAgentCoordination for RecordingApplication {
+    async fn admit_claimed_session_model_request(
+        &self,
+        _session: &SessionId,
+        _thread: &ThreadId,
+        _run: &RunId,
+        _persistence: awaken_session_application_contract::ClaimedSessionPersistence,
+        _resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        _condition: Option<&awaken_session_types::SessionPublicationCondition>,
+    ) -> Result<awaken_session_execution_contract::SessionModelAdmissionCompletion, RunError> {
+        Err(RunError::unavailable(
+            "this observer recorder has no model-admission capability",
+        ))
+    }
+    async fn admit_claimed_prepared_session_run_activity(
+        &self,
+        session: &SessionId,
+        run: &RunId,
+        mode: SessionRunActivityAdmissionMode,
+        preparation: awaken_session_execution_contract::PreparedSessionRunActivity,
+        persistence: awaken_session_application_contract::PreparedSessionPersistence,
+    ) -> Result<SessionRunActivityAdmission, RunError> {
+        // This original recorder observes a complete source handoff only. It
+        // performs no Root I/O and does not attest a PG/lease algorithm.
+        let _selected = persistence.into_repository();
+        awaken_session_execution_contract::SessionAgentCoordination::admit_prepared_session_run_activity(self, session, run, mode, preparation).await
+    }
 }

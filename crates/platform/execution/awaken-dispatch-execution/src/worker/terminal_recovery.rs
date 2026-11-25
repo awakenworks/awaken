@@ -247,7 +247,7 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
                     .pending
                     .iter()
                     .filter(|input| {
-                        pending_input_admission(true, None, input)
+                        pending_input_admission(true, None, input, false)
                             == PendingInputAdmission::ConsumedByCommittedTruth
                     })
                     .map(|input| input.message_id.clone()),
@@ -493,7 +493,7 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
             ExecutionAuthority::Remote { checkpoints, .. } => {
                 Some(self.terminal_reads.deliver(claimed, checkpoints.clone()))
             }
-            ExecutionAuthority::Local(_) => None,
+            ExecutionAuthority::Local { .. } => None,
         };
         let failures = deliver_committed_terminal(&context.terminal_observers, terminal).await;
         if failures.is_empty() {
@@ -564,7 +564,10 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
                     let guard = if observer.owns_dispatch_fence() {
                         None
                     } else {
-                        let ExecutionAuthority::Local(store) = &self.ports else {
+                        let ExecutionAuthority::Local {
+                            dispatch: store, ..
+                        } = &self.ports
+                        else {
                             return Err(Error::Dispatch(crate::DispatchError::Rejected(
                                 "remote settlement observer must own its dispatch fence".into(),
                             )));
@@ -579,6 +582,46 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
                             return Ok(SettleOutcome::Fenced);
                         }
                         Some(guard)
+                    };
+                    // Keep this one owned authoritative prefix across release.
+                    // The bare terminal-only constructor may have no read role;
+                    // disabled/absent Memory needs none, while enabled Memory
+                    // must explicitly refuse that missing proof in its owner.
+                    let prepared = match (guard.as_ref(), self.recovery_source.as_ref()) {
+                        (Some(guard), Some(source)) => Some((
+                            source.prepare(guard).map_err(|error| {
+                                Error::SettlementObservationPending(error.to_string())
+                            })?,
+                            guard.request().session_thread_id().clone(),
+                            guard.request().thread_id().clone(),
+                            guard.request().run_id().clone(),
+                        )),
+                        _ => None,
+                    };
+                    let prefix = match prepared {
+                        Some((source, session, thread, run)) => {
+                            let prefix = source
+                                .recovery_snapshot_in_session(&session, &thread, &run)
+                                .await
+                                .map_err(|error| {
+                                    Error::SettlementObservationPending(error.to_string())
+                                })?;
+                            if prefix.thread_id != thread
+                                || prefix.claimed_run_id != run
+                                || prefix
+                                    .run_record(&run)
+                                    .map_err(|error| {
+                                        Error::SettlementObservationPending(error.to_string())
+                                    })?
+                                    .is_none_or(|record| record.state != committed)
+                            {
+                                return Err(Error::SettlementObservationPending(
+                                    "settlement prefix does not contain its exact committed Run state".into(),
+                                ));
+                            }
+                            Some(std::sync::Arc::new(prefix))
+                        }
+                        None => None,
                     };
                     // Do not hold Dispatch's lock across a Session application
                     // callback: report/interrupt handling may re-enter Dispatch.
@@ -596,6 +639,7 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
                             &claim,
                             &committed,
                             claimed.cancellation_requested,
+                            prefix,
                         )
                         .await;
                     observed

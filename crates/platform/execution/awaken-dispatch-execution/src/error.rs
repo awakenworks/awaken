@@ -119,8 +119,17 @@ impl Error {
     /// after execution began, where it can no longer be absorbed before entry,
     /// so it counts as a failed attempt.
     #[must_use]
-    pub(crate) const fn claim_release(&self) -> ClaimRelease {
+    pub(crate) fn claim_release(&self) -> ClaimRelease {
         match self {
+            // Only the original typed read cause can defer here. Runtime
+            // verified current ownership before producing it; Fenced/unknown
+            // ownership uses the existing abandoned-attempt path instead.
+            Self::Execution(error)
+                if awaken_runtime_contract::operator_input::operator_input_read_failure(error)
+                    .is_some() =>
+            {
+                ClaimRelease::Defer
+            }
             Self::Execution(_) | Self::TerminalResolution(_) => ClaimRelease::Retry,
             Self::Dispatch(_)
             | Self::ResolutionNotReady(_)
@@ -163,7 +172,7 @@ impl Error {
 
 #[cfg(test)]
 mod error_scope_tests {
-    use super::{DispatchError, Error};
+    use super::{ClaimRelease, DispatchError, Error};
 
     #[test]
     fn pre_execution_settlement_preserves_owner_codes_without_reclassifying_text() {
@@ -252,7 +261,6 @@ mod error_scope_tests {
         // | C3 | ResolutionNotReady (Defer disposition) | Defer: keep the budget |
         // | C4 | SettlementObservationPending | Defer |
         // | C5 | Dispatch fault, conflict or otherwise | Defer |
-        use super::ClaimRelease;
         let execution = || awaken_runtime_contract::execution::Error::Execution("m".into());
         for (rule, error, release) in [
             ("C1", Error::Execution(execution()), ClaimRelease::Retry),
@@ -284,5 +292,57 @@ mod error_scope_tests {
         ] {
             assert_eq!(error.claim_release(), release, "{rule}");
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_current_ownership_typed_operator_read_uses_the_existing_deferral_class() {
+        // E1 exact-current SDK observation + all ten operation-specific causes
+        // or Pending/Unsupported -> Defer with no failed-attempt cost.
+        // E2 matching strings/ordinary execution errors
+        // keep Retry. Fenced maps to original abandonment upstream, never this
+        // classification; the owning abandoned-attempt test covers no release.
+        struct Current;
+        #[async_trait::async_trait]
+        impl awaken_runtime_contract::AttemptOwnershipVerifier for Current {
+            async fn verify_current(
+                &self,
+            ) -> Result<(), awaken_runtime_contract::AttemptOwnershipError> {
+                Ok(())
+            }
+        }
+        use awaken_agent_contract::agent::operator_input::OperatorInputError;
+        use awaken_runtime_contract::operator_input::{
+            OperatorInputReadError, operator_input_failure,
+        };
+        let context = awaken_runtime_contract::RuntimeRunContext::new()
+            .with_ownership(std::sync::Arc::new(Current));
+        for cause in [
+            OperatorInputReadError::Pending,
+            OperatorInputReadError::Unsupported,
+            OperatorInputReadError::InvalidPrefix(OperatorInputError::WrongTarget),
+            OperatorInputReadError::MissingWorkAuthority,
+            OperatorInputReadError::UnknownWorkTenure,
+            OperatorInputReadError::ClaimReadFailed("claim".into()),
+            OperatorInputReadError::SessionSourceFailed("source".into()),
+            OperatorInputReadError::WorkAuthorityFailed("work".into()),
+            OperatorInputReadError::RootReadFailed("root".into()),
+            OperatorInputReadError::RecoveryReadFailed("recovery".into()),
+            OperatorInputReadError::GuardReleaseFailed("release".into()),
+            OperatorInputReadError::PrefixObservationFailed("prefix".into()),
+        ] {
+            let actual = operator_input_failure(&context, cause).await;
+            assert_eq!(
+                Error::Execution(actual).claim_release(),
+                ClaimRelease::Defer,
+                "E1"
+            );
+        }
+        let legacy =
+            awaken_runtime_contract::execution::Error::Execution("operator_input_pending".into());
+        assert_eq!(
+            Error::Execution(legacy).claim_release(),
+            ClaimRelease::Retry,
+            "E2 no string parser"
+        );
     }
 }

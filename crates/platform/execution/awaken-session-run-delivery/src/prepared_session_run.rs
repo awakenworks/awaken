@@ -33,6 +33,7 @@ pub struct PreparedSessionRunDelivery<'a> {
     pub publication: &'a DispatchPublication,
     pub completion: &'a Arc<CompletionRegistry>,
     pub commit: Arc<SessionCommit>,
+    pub persistence: Arc<dyn awaken_session_application_contract::SessionPersistenceSource>,
     pub clock: &'a dyn awaken_time::WallClock,
 }
 
@@ -51,6 +52,7 @@ pub async fn run_prepared_session_run<'p>(
         publication,
         completion,
         commit,
+        persistence,
         clock,
     } = delivery;
     let fingerprint = command.command_fingerprint();
@@ -107,27 +109,26 @@ pub async fn run_prepared_session_run<'p>(
                         .await
                         .map_err(|error| pending(error.to_string()))?
                         .ok_or_else(|| pending("legacy Run adoption claim is stale"))?;
-                    // The remote projection cannot certify historical absence.
-                    // The canonical guarded composition owns the exact read,
-                    // root CAS, expiry recheck and asynchronous release.
-                    let recovery = if matches!(commit.as_ref(), SessionCommit::Local(_)) {
-                        Ok(awaken_dispatch_contract::PreparedRunRecovery::OriginalAuthority(
-                            &*commit,
-                        ))
-                    } else {
-                        Err(pending("legacy Run adoption requires original committed authority"))
+                    let prepared_source = awaken_dispatch_contract::ClaimedRunRecoverySource::prepare_claimed_recovery(commit.clone(), &guard);
+                    let repository = persistence.prepare_session_persistence(guard.resource_handle().clone())
+                        .and_then(|selected| selected.for_prepared_activity()).map_err(|error| pending(error.to_string()));
+                    let recovery = match (&prepared_source, &repository) {
+                        (Ok(source), Ok(_)) => Ok(awaken_dispatch_contract::PreparedRunRecovery::OriginalAuthority(source.as_ref())),
+                        (Err(error), _) => Err(pending(error.to_string())),
+                        (_, Err(error)) => Err(pending(error.to_string())),
                     };
                     let admission = guard
                         .admit_prepared_session_run(
                             clock,
                             recovery,
-                            |cursor, cancelled, publication_condition| {
-                                activity.admit_conditionally(
+                            |cursor, cancelled, publication_condition| async move {
+                                activity.admit_claimed(
                                     SessionRunReservation::AlreadyReserved,
                                     cancelled,
                                     Some(cursor),
                                     publication_condition,
-                                )
+                                    repository?,
+                                ).await
                             },
                             pending,
                         )

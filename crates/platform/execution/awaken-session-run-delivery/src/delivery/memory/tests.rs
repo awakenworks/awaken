@@ -516,6 +516,25 @@ async fn commit_parent(sessions: &WorkerPlacedSessions, request: &RunDispatch, s
         .unwrap();
 }
 
+async fn parent_prefix(
+    sessions: &WorkerPlacedSessions,
+    request: &RunDispatch,
+) -> Arc<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot> {
+    Arc::new(
+        sessions
+            .ports
+            .reads
+            .session_thread_run_recovery_snapshot(
+                &request.session_thread_id().0,
+                request.thread_id(),
+                request.run_id(),
+                None,
+            )
+            .await
+            .unwrap(),
+    )
+}
+
 #[tokio::test]
 async fn worker_memory_terminal_persists_intent_before_waiting_and_replays_one_content_effect() {
     // C1 a child Run ended in its original parent partition; C2 no Worker is
@@ -530,10 +549,38 @@ async fn worker_memory_terminal_persists_intent_before_waiting_and_replays_one_c
     let (request, claim) = parent_request(true, true);
     let state = RunState::Ended(EndCause::NaturalEnd);
     commit_parent(&sessions, &request, state.clone()).await;
+    // The callback owns the exact read captured by its caller; replay reuses
+    // this same Arc even after unrelated extraction commits advance storage.
+    let prefix = parent_prefix(&sessions, &request).await;
+    // T4 controlled release-window race: a later Run actually commits on the
+    // same logical Thread after A's read, before A's observer is constructed.
+    // The original commit owner writes B; no array/index is forged. A's stable
+    // intent must use the captured prefix, not a cold current reread of B.
+    let commit = sessions
+        .ports
+        .reads
+        .commit_for_read(&request.session_thread_id().0)
+        .await
+        .unwrap();
+    commit
+        .commit(awaken_agent_contract::ThreadCommit::assemble(
+            request.thread_id().clone(),
+            RunDisposition::running(RunId("later-parent-run".into())),
+            true,
+            vec![Message::text(
+                MessageId("later-parent-input".into()),
+                Role::User,
+                "belongs only to later B",
+            )],
+            Vec::new(),
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
     let observer = sessions.worker_memory_settlement_observer();
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        observer.before_settle(&request, &claim, &state, false),
+        observer.before_settle(&request, &claim, &state, false, Some(prefix.clone())),
     )
     .await
     .unwrap()
@@ -547,6 +594,18 @@ async fn worker_memory_terminal_persists_intent_before_waiting_and_replays_one_c
     let intent = outbox.get_extraction(&id).await.unwrap().unwrap();
     assert_eq!(intent.session_id, "session", "T1 physical partition");
     assert_eq!(intent.logical_thread_id(), "logical-child", "T1 transcript");
+    assert!(
+        intent
+            .transcript
+            .iter()
+            .all(|message| message.id.0 != "later-parent-input"),
+        "T4 later B never enters A's extraction input"
+    );
+    assert_eq!(
+        intent.transcript_snapshot.as_ref().unwrap().end_seq,
+        u64::try_from(prefix.messages.len()).unwrap(),
+        "T4 captured prefix identity"
+    );
     assert_eq!(
         intent.execution().commit_scope,
         MemoryExtractionCommitScope::AuxiliaryThread,
@@ -600,7 +659,7 @@ async fn worker_memory_terminal_persists_intent_before_waiting_and_replays_one_c
         "T2"
     );
     observer
-        .before_settle(&request, &claim, &state, false)
+        .before_settle(&request, &claim, &state, false, Some(prefix))
         .await
         .unwrap();
     assert!(
@@ -630,6 +689,9 @@ async fn worker_memory_terminal_selection_skips_disabled_or_proposal_work_and_re
     // conflicting committed state => refuse, no intent, background task or
     // content effect. N1's descriptor rule prevents recursive extraction.
     use awaken_resource_contract::MemoryVersionQueries as _;
+    // N3 enabled + missing/foreign exact prefix => typed refusal with no
+    // intent, trigger or content write. Disabled/readonly/proposal still need
+    // neither prefix nor opener; this cannot be a fallback for enabled Memory.
     for cause in [
         "disabled",
         "readonly",
@@ -637,6 +699,8 @@ async fn worker_memory_terminal_selection_skips_disabled_or_proposal_work_and_re
         "missing-manifest",
         "missing-record",
         "running-record",
+        "missing-prefix",
+        "foreign-prefix",
     ] {
         let (sessions, _, repository, _) =
             fixture(MemoryExtractionCommitScope::AuxiliaryThread).await;
@@ -655,6 +719,21 @@ async fn worker_memory_terminal_selection_skips_disabled_or_proposal_work_and_re
         } else if cause == "running-record" {
             commit_parent(&sessions, &request, RunState::Running).await;
         }
+        if matches!(cause, "missing-prefix" | "foreign-prefix") {
+            commit_parent(&sessions, &request, RunState::Ended(EndCause::NaturalEnd)).await;
+        }
+        let prefix = if matches!(
+            cause,
+            "missing-record" | "running-record" | "foreign-prefix"
+        ) {
+            let mut prefix = parent_prefix(&sessions, &request).await;
+            if cause == "foreign-prefix" {
+                Arc::get_mut(&mut prefix).unwrap().thread_id = ThreadId("foreign".into());
+            }
+            Some(prefix)
+        } else {
+            None
+        };
         let result = sessions
             .worker_memory_settlement_observer()
             .before_settle(
@@ -662,6 +741,7 @@ async fn worker_memory_terminal_selection_skips_disabled_or_proposal_work_and_re
                 &claim,
                 &RunState::Ended(EndCause::NaturalEnd),
                 false,
+                prefix,
             )
             .await;
         assert_eq!(

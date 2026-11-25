@@ -22,6 +22,18 @@ impl SessionCommitSource for OriginalSource {
         }
         Ok(self.commit.clone())
     }
+    fn claimed_recovery_source(
+        &self,
+        _: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<Arc<dyn awaken_agent_contract::thread::read::recovery::RunRecoverySource>, RunError>
+    {
+        if self.fail {
+            Err(RunError::unavailable("original commit source refusal"))
+        } else {
+            Ok(self.commit.clone())
+        }
+    }
+
     async fn durable_thread_exists(&self, _: &str) -> Result<bool, RunError> {
         unreachable!("raw factory open does not query or create a child partition")
     }

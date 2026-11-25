@@ -52,7 +52,7 @@ mod operation_receipts;
 mod terminal_pending;
 
 #[test]
-fn fresh_durable_cancel_consults_the_executor_continuation_authority() {
+fn only_recovered_execution_consults_the_executor_continuation_authority() {
     // Cause/effect decision table: C1=claim is recovered; C2=claim carries a
     // durable cancellation; C3=the executor recognizes an exact committed
     // continuation. E1=consult the executor and use its decision; E2=require
@@ -61,12 +61,14 @@ fn fresh_durable_cancel_consults_the_executor_continuation_authority() {
     // | Rule | C1 | C2 | C3 | Effect |
     // |---|---|---|---|---|
     // | R1 | no | no | * | E2 |
-    // | R2 | yes | * | yes/no | E1 |
-    // | R3 | no | yes | yes/no | E1 |
+    // | R2 | yes | no | yes/no | E1 |
+    // | R3 | no | yes | * | E2 |
+    // | R4 | yes | yes | * | E2 |
     //
     // The A2A executor's own decision table covers C3 using absent, wrong-
-    // endpoint, and exact committed task references. This test owns the Worker
-    // gate that used to omit R3 merely because the cancellation claim was fresh.
+    // endpoint, and exact committed task references. The live E2E proves R3/R4
+    // cannot send a POST over an occupied slot and an empty Awaiting slot can
+    // still enter the original remote cancellation path.
     use std::cell::Cell;
 
     for (recovered, cancellation_requested, executor_decision, expected_consulted, expected) in [
@@ -88,12 +90,19 @@ fn fresh_durable_cancel_consults_the_executor_continuation_authority() {
             false,
             true,
             AttemptRecoveryMode::ContinueDurableRemoteOperation,
-            true,
-            AttemptRecoveryMode::ContinueDurableRemoteOperation,
+            false,
+            AttemptRecoveryMode::RequirePredecessorQuiescence,
         ),
         (
-            false,
             true,
+            true,
+            AttemptRecoveryMode::ContinueDurableRemoteOperation,
+            false,
+            AttemptRecoveryMode::RequirePredecessorQuiescence,
+        ),
+        (
+            true,
+            false,
             AttemptRecoveryMode::RequirePredecessorQuiescence,
             true,
             AttemptRecoveryMode::RequirePredecessorQuiescence,
@@ -297,6 +306,16 @@ struct AbandoningExecutor(CancellationCause);
 
 #[async_trait::async_trait]
 impl awaken_runtime_contract::execution::RunExecutor for AbandoningExecutor {
+    fn capabilities_for_activation(
+        &self,
+        _activation: &awaken_runtime_contract::RunActivation,
+    ) -> awaken_runtime_contract::execution::Result<
+        awaken_runtime_contract::execution::ExecutorCapabilities,
+    > {
+        // Fixed abandonment fixture; capability observation does not invent terminal truth.
+        Ok(self.capabilities())
+    }
+
     async fn execute(
         &self,
         _activation: RunActivation,
@@ -397,7 +416,29 @@ fn claimed_snapshot_authority_admits_only_the_exact_attempt_identity() {
         epoch: 7,
     };
     let thread_id = ThreadId("claimed-thread".into());
-    let authority = ClaimedSnapshotAuthority::installed(&claim, &thread_id);
+    let empty_prefix = RunRecoverySnapshot {
+        thread_id: thread_id.clone(),
+        claimed_run_id: claim.run_id.clone(),
+        latest_run_id: None,
+        runs: Vec::new(),
+        messages: Vec::new(),
+        message_commit_cursors: Vec::new(),
+        commit_timestamps: Default::default(),
+        state: Vec::new(),
+        state_commit_cursors: Vec::new(),
+        events: Vec::new(),
+        resume_tickets: Vec::new(),
+        thread_version: 0,
+        store_cursor: 0,
+        next_commit_ordinal: 0,
+    };
+    let authority = ClaimedSnapshotAuthority::installed(&claim, &thread_id, Some(empty_prefix));
+    let bare = ClaimedSnapshotAuthority::installed(&claim, &thread_id, None);
+    assert!(
+        !bare.admits(&claim, &thread_id),
+        "identity labels without an installed prefix are not authority"
+    );
+    assert!(bare.prefix().is_err());
 
     for mismatch_mask in 0..8 {
         let mut candidate = claim.clone();
@@ -532,14 +573,16 @@ fn committed_truth_is_the_single_pending_input_admission_rule() {
     // the commit so settle may delete it without re-execution. Constraints:
     // ticket presence makes C4 irrelevant; terminal truth dominates all other
     // causes. The 16 Boolean rows below exhaust the decision table.
-    for mask in 0_u8..16 {
+    for mask in 0_u8..32 {
         let terminal = mask & 1 != 0;
         let ticket = mask & 2 != 0;
         let matches = mask & 4 != 0;
         let unbound = mask & 8 != 0;
-        let expected_deliver = !terminal && ((ticket && matches) || (!ticket && unbound));
+        let applied = mask & 16 != 0;
+        let expected_deliver =
+            !terminal && !applied && ((ticket && matches) || (!ticket && unbound));
         assert_eq!(
-            classify_pending_input_admission(terminal, ticket, matches, unbound),
+            classify_pending_input_admission(terminal, ticket, matches, unbound, applied),
             if expected_deliver {
                 PendingInputAdmission::Deliver
             } else {
@@ -587,31 +630,63 @@ fn only_a_recovered_claim_that_will_execute_records_a_reschedule() {
         message_id: "message".into(),
         run_id: run_id.clone(),
         thread_id: thread_id.clone(),
-        correlation_id: "match".into(),
+        payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+            "match".into(),
+            ResumeResult::Input("continue".into()),
+            Vec::new(),
+        ),
         available_at_ms: None,
-        context_messages: Vec::new(),
-        result: ResumeResult::Input("continue".into()),
     };
 
-    assert!(
-        recovered_attempt_disposition(false, &run_id, None, None, &[])
-            .unwrap()
-            .is_none(),
-        "R1/E2"
-    );
+    let decide = |recovered,
+                  state: Option<&RunState>,
+                  ticket: Option<ResumeTicket>,
+                  pending: &[PendingInput]| {
+        let prefix = RunRecoverySnapshot {
+            thread_id: thread_id.clone(),
+            claimed_run_id: run_id.clone(),
+            runs: state
+                .into_iter()
+                .map(|state| awaken_agent_contract::agent::run::Record {
+                    id: run_id.clone(),
+                    thread_id: thread_id.clone(),
+                    state: state.clone(),
+                })
+                .collect(),
+            latest_run_id: state.map(|_| run_id.clone()),
+            messages: Vec::new(),
+            message_commit_cursors: Vec::new(),
+            commit_timestamps: Default::default(),
+            state: Vec::new(),
+            state_commit_cursors: Vec::new(),
+            events: Vec::new(),
+            resume_tickets: ticket
+                .into_iter()
+                .map(
+                    |ticket| awaken_agent_contract::thread::read::recovery::RunResumeTicket {
+                        run_id: run_id.clone(),
+                        ticket,
+                    },
+                )
+                .collect(),
+            thread_version: 0,
+            store_cursor: 0,
+            next_commit_ordinal: 0,
+        };
+        recovered_attempt_disposition(recovered, &prefix, pending)
+    };
+    assert!(decide(false, None, None, &[]).unwrap().is_none(), "R1/E2");
     assert!(
         matches!(
-            recovered_attempt_disposition(true, &run_id, Some(&RunState::Running), None, &[],)
-                .unwrap(),
+            decide(true, Some(&RunState::Running), None, &[],).unwrap(),
             Some(RunDisposition::Running { .. })
         ),
         "R2/E1"
     );
     assert!(
         matches!(
-            recovered_attempt_disposition(
+            decide(
                 true,
-                &run_id,
                 Some(&RunState::Awaiting),
                 Some(ticket(
                     AwaitTarget::ToolCall {
@@ -634,9 +709,8 @@ fn only_a_recovered_claim_that_will_execute_records_a_reschedule() {
     );
     assert!(
         matches!(
-            recovered_attempt_disposition(
+            decide(
                 true,
-                &run_id,
                 Some(&RunState::Awaiting),
                 Some(ticket(
                     AwaitTarget::RemoteInput {
@@ -653,9 +727,8 @@ fn only_a_recovered_claim_that_will_execute_records_a_reschedule() {
         "R4/E1"
     );
     assert!(
-        recovered_attempt_disposition(
+        decide(
             true,
-            &run_id,
             Some(&RunState::Awaiting),
             Some(ticket(
                 AwaitTarget::RemoteInput {
@@ -671,9 +744,8 @@ fn only_a_recovered_claim_that_will_execute_records_a_reschedule() {
         "R5/E2"
     );
     assert!(
-        recovered_attempt_disposition(
+        decide(
             true,
-            &run_id,
             Some(&RunState::Ended(EndCause::NaturalEnd)),
             None,
             &[],
@@ -683,8 +755,7 @@ fn only_a_recovered_claim_that_will_execute_records_a_reschedule() {
         "R6/E2"
     );
     assert!(
-        recovered_attempt_disposition(true, &run_id, Some(&RunState::Awaiting), None, &[],)
-            .is_err(),
+        decide(true, Some(&RunState::Awaiting), None, &[],).is_err(),
         "R7/E3"
     );
 }
@@ -1200,7 +1271,10 @@ fn provider_redelivery_requires_complete_control_delivery() {
      * grant port; E2 every other row keeps the claim's original
      * published/cached envelope path (the grant port itself stays attached
      * for brokered grants). This reproduces the distributed k3d deployment
-     * whose Control intentionally has no delivery source. */
+     * whose Control intentionally has no delivery source.
+     * Topology selection remains Local { .. } => no remote port and Remote =>
+     * a port even with zero bindings. Its struct-pattern compatibility is
+     * compile-checked; this table owns only the redelivery decision. */
     for (bindings, deliveries, expected) in [
         (0, 0, false),
         (1, 0, false),
@@ -1235,7 +1309,12 @@ fn remote_constructors_install_one_required_snapshot_target() {
         );
         let commit = Arc::new(MemoryCommitCoordinator::new(awaken_time::system_clock()));
         let worker = if combined {
-            DispatchWorker::new_bound(Arc::new(Runtime::new()), binding, commit, "worker")
+            DispatchWorker::new_bound(
+                Arc::new(Runtime::new()),
+                binding,
+                Arc::new(awaken_dispatch_erasure::LocalCommitAdapter::projected_shared(commit)),
+                "worker",
+            )
         } else {
             DispatchWorker::from_binding(
                 Arc::new(Runtime::new()),

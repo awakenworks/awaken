@@ -39,6 +39,7 @@ pub(super) fn client_execution_outcome(
         Some(call) => Err(AcpError::PermissionAwait {
             correlation_id: format!("client-execution:{}", call.call_id),
             ask: Box::new(PermissionAsk {
+                review: None,
                 tool: call.tool_id,
                 call_id: call.call_id,
                 arguments: call.arguments,
@@ -359,7 +360,7 @@ pub(super) fn ensure_pending_tool_use(
     messages: &mut Vec<Message>,
     source: PendingToolUseSource,
     ask: &PermissionAsk,
-) -> Result<()> {
+) -> Result<MessageId> {
     let name = canonical_permission_tool_id(&ask.tool);
     let (first_staged_message, allow_committed) = match source {
         PendingToolUseSource::Arrival(first) => (first, false),
@@ -390,12 +391,13 @@ pub(super) fn ensure_pending_tool_use(
                     *existing_name = name;
                     input.clone_from(&ask.arguments);
                 }
-                return Ok(());
+                return Ok(message.id.clone());
             }
         }
     }
+    let source_id = take_assistant_message_id(run_id, next_assistant_step);
     messages.push(Message {
-        id: take_assistant_message_id(run_id, next_assistant_step),
+        id: source_id.clone(),
         role: Role::Assistant,
         content: vec![ContentBlock::tool_use(
             ask.call_id.clone(),
@@ -403,7 +405,7 @@ pub(super) fn ensure_pending_tool_use(
             ask.arguments.clone(),
         )],
     });
-    Ok(())
+    Ok(source_id)
 }
 
 #[cfg(test)]

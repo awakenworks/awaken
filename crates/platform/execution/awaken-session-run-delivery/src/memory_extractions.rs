@@ -76,13 +76,22 @@ impl MemoryExtractions {
         if !controller.has_recoverable(driver.as_ref()).await? {
             return Ok(false);
         }
+        let controller_owner = self.owner.clone();
         self.background
             .spawn(
                 BackgroundWorkClass::ExternalDurable {
                     durable_intent_id: format!("memory-extraction:{session}"),
                 },
                 async move {
+                    tracing::debug!(
+                        controller_owner = %controller_owner,
+                        "Memory extraction background drive began"
+                    );
                     controller.drive_recoverable(driver.as_ref()).await;
+                    tracing::debug!(
+                        controller_owner = %controller_owner,
+                        "Memory extraction background drive returned"
+                    );
                 },
             )
             .await;

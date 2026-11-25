@@ -63,6 +63,7 @@ pub(super) async fn begin_running(
         Vec::new(),
         Vec::new(),
         None,
+        None,
         accepted_resume,
     )
     .await
@@ -79,7 +80,8 @@ pub(super) async fn finish_failure(
 ) -> Result<RunState> {
     let disposition = RunDisposition::ended(activation.run_id.clone(), failure_cause(failure));
     let state = disposition.state();
-    let mut messages = activation.input.clone();
+    let (_, mut messages) =
+        context.committed_history_and_fresh_input(&activation.thread_id, activation.input.clone());
     let mut next_assistant_step = assistant_step_base(context, activation);
     push_assistant_text(
         &mut messages,
@@ -95,12 +97,14 @@ pub(super) async fn finish_failure(
         disposition,
         messages,
         Vec::new(),
+        None,
     )
     .await?;
     Ok(state)
 }
 
 /// Commit the Step's messages and disposition through the one boundary (G13).
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn commit(
     context: &RuntimeRunContext,
     audit: Vec<awaken_agent_contract::audit::draft::Draft>,
@@ -109,6 +113,7 @@ pub(super) async fn commit(
     disposition: RunDisposition,
     messages: Vec<Message>,
     state: Vec<StateCommand>,
+    public_review: Option<awaken_agent_contract::agent::awaiting::ToolApprovalReview>,
 ) -> Result<()> {
     commit_with_requested_tool(
         context,
@@ -119,6 +124,7 @@ pub(super) async fn commit(
         messages,
         state,
         None,
+        public_review,
         None,
     )
     .await
@@ -135,6 +141,7 @@ pub(super) async fn commit_requested_tool(
     call: ToolCall,
     messages: Vec<Message>,
     state: Vec<StateCommand>,
+    public_review: Option<awaken_agent_contract::agent::awaiting::ToolApprovalReview>,
 ) -> Result<()> {
     commit_with_requested_tool(
         context,
@@ -145,6 +152,7 @@ pub(super) async fn commit_requested_tool(
         messages,
         state,
         Some(call),
+        public_review,
         None,
     )
     .await
@@ -154,6 +162,8 @@ fn requested_batch(
     run_id: &RunId,
     messages: &[Message],
     call: ToolCall,
+    public_review: Option<awaken_agent_contract::agent::awaiting::ToolApprovalReview>,
+    recorded: &Store,
 ) -> Result<awaken_tool_contract::ToolBatch> {
     // Results must point to the actual ToolUse occurrence, not the next unused
     // Assistant step. Managed transcript attribution uses this exact coordinate.
@@ -176,13 +186,40 @@ fn requested_batch(
     let step = source.id.assistant_step_of(run_id).ok_or_else(|| {
         Error::Commit("tool handoff requires its current Run Assistant coordinate".into())
     })?;
-    awaken_tool_contract::ToolBatch::for_step(
+    let expected =
+        awaken_tool_contract::ToolBatch::operation_id_for_step(run_id, step, &call.call_id);
+    let previous = awaken_tool_contract::ActiveToolBatch::load(recorded)
+        .map_err(|error| Error::Commit(error.to_string()))?;
+    let review = if let Some(previous) = previous
+        .as_ref()
+        .filter(|previous| previous.operation_id(&call.call_id) == expected)
+    {
+        if previous
+            .calls()
+            .iter()
+            .find(|entry| entry.call.call_id == call.call_id)
+            .is_none_or(|entry| entry.call != call)
+        {
+            return Err(Error::Commit(
+                "tool handoff differs from its captured original call".into(),
+            ));
+        }
+        previous.captured_review(&call.call_id).cloned()
+    } else {
+        public_review
+    };
+    let reviews = review
+        .into_iter()
+        .map(|review| (call.call_id.clone(), review))
+        .collect::<Vec<_>>();
+    awaken_tool_contract::ToolBatch::for_step_with_reviews(
         run_id.clone(),
         step,
         [(
             call,
             awaken_tool_contract::tool::ToolRecoveryPolicy::default(),
         )],
+        reviews,
     )
     .map_err(|error| Error::Commit(error.to_string()))
 }
@@ -197,6 +234,7 @@ async fn commit_with_requested_tool(
     mut messages: Vec<Message>,
     state: Vec<StateCommand>,
     requested: Option<ToolCall>,
+    public_review: Option<awaken_agent_contract::agent::awaiting::ToolApprovalReview>,
     accepted_resume: Option<&ResumeCommit>,
 ) -> Result<()> {
     // An ACP Step that ended `TerminationReason::Cancelled` maps to
@@ -219,7 +257,7 @@ async fn commit_with_requested_tool(
         } else if pending.allow && context.tool_permission_policy.is_some() {
             "Tool request was not executed before this permission continuation ended. Earlier approval does not override current Run restrictions or approve a changed request."
         } else if pending.allow {
-            "Tool request was not executed: the resumed agent did not reissue the approved tool with its exact arguments before this permission continuation ended. A changed request requires its own approval."
+            "Tool request was not executed: the resumed agent did not reissue the exact reviewed operation and arguments before this permission continuation ended. A changed request requires its own approval."
         } else {
             "Tool request was not executed because permission was denied."
         };
@@ -263,7 +301,7 @@ async fn commit_with_requested_tool(
                 "automatic tool handoff requires Running".into(),
             ));
         }
-        let batch = requested_batch(disposition.run_id(), &messages, call)?;
+        let batch = requested_batch(disposition.run_id(), &messages, call, public_review, &store)?;
         state.push(awaken_tool_contract::ActiveToolBatch::write(&Some(batch)));
     } else if let Some(ticket) = disposition.resume_ticket()
         && let AwaitTarget::ToolCall {
@@ -285,6 +323,8 @@ async fn commit_with_requested_tool(
                 tool_id: tool.tool_id.clone(),
                 arguments: tool.arguments.clone(),
             },
+            public_review,
+            &store,
         )?;
         batch
             .mark_awaiting(
@@ -340,6 +380,87 @@ async fn commit_with_requested_tool(
 #[cfg(test)]
 mod requested_tests {
     use super::*;
+
+    #[test]
+    fn handoff_retains_its_first_captured_review_and_never_backfills_a_legacy_batch() {
+        // H1 first exact export capture -> same Requested batch; H2 later
+        // descriptor/public review changes -> original capture retained;
+        // H3 legacy existing batch has no capture -> still None; H4 same
+        // operation with changed raw call -> reject rather than recompute.
+        use awaken_agent_contract::agent::awaiting::ToolApprovalReview;
+        let run = RunId("review-run".into());
+        let call = ToolCall {
+            call_id: "call".into(),
+            tool_id: "tool".into(),
+            arguments: serde_json::json!({"secret":"raw-execution"}), // awaken-allow(secret): test-only privacy sentinel, not a credential
+        };
+        let message = |input| {
+            Message::new(
+                MessageId::assistant(&run, 0),
+                Role::Assistant,
+                vec![ContentBlock::tool_use("call", "tool", input)],
+            )
+        };
+        let original = ToolApprovalReview::Arguments {
+            arguments_json: "{\"secret\":\"[redacted]\"}".into(),
+        };
+        let batch = requested_batch(
+            &run,
+            &[message(call.arguments.clone())],
+            call.clone(),
+            Some(original.clone()),
+            &Store::new(),
+        )
+        .unwrap();
+        assert_eq!(batch.captured_review("call"), Some(&original));
+        let replacement = ToolApprovalReview::Arguments {
+            arguments_json: "{\"different\":true}".into(),
+        };
+        for legacy in [false, true] {
+            let previous = if legacy {
+                awaken_tool_contract::ToolBatch::for_step(
+                    run.clone(),
+                    0,
+                    [(
+                        call.clone(),
+                        awaken_tool_contract::tool::ToolRecoveryPolicy::default(),
+                    )],
+                )
+                .unwrap()
+            } else {
+                batch.clone()
+            };
+            let mut write = awaken_tool_contract::ActiveToolBatch::write(&Some(previous));
+            write.bind_run(&run);
+            let store = Store::rebuild(&[write]);
+            let replay = requested_batch(
+                &run,
+                &[message(call.arguments.clone())],
+                call.clone(),
+                Some(replacement.clone()),
+                &store,
+            )
+            .unwrap();
+            assert_eq!(
+                replay.captured_review("call"),
+                (!legacy).then_some(&original)
+            );
+            let changed = ToolCall {
+                arguments: serde_json::json!({"secret":"changed"}),
+                ..call.clone()
+            };
+            assert!(
+                requested_batch(
+                    &run,
+                    &[message(changed.arguments.clone())],
+                    changed,
+                    Some(replacement.clone()),
+                    &store
+                )
+                .is_err()
+            );
+        }
+    }
 
     #[tokio::test]
     async fn automatic_handoff_commits_requested_without_a_permission_ticket() {
@@ -398,6 +519,7 @@ mod requested_tests {
                     ),
                 ],
                 Vec::new(),
+                None,
             )
             .await
             .unwrap();
@@ -478,7 +600,8 @@ mod requested_tests {
                     run.clone(),
                     call.clone(),
                     invalid,
-                    Vec::new()
+                    Vec::new(),
+                    None,
                 )
                 .await
                 .is_err(),
@@ -495,7 +618,8 @@ mod requested_tests {
                 run,
                 call,
                 Vec::new(),
-                Vec::new()
+                Vec::new(),
+                None,
             )
             .await
             .is_err(),

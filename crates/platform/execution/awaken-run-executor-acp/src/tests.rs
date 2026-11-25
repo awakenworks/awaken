@@ -9,6 +9,10 @@
 mod channel_entry;
 mod durability_boundaries;
 mod permission_narrowing;
+#[cfg(feature = "real-acp")]
+mod permission_source;
+#[cfg(feature = "real-acp")]
+mod permission_source_identity;
 mod prompt;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -118,6 +122,7 @@ async fn acp_permission_titles_use_the_canonical_mcp_tool_identity() {
         assert_eq!(
             resolver
                 .resolve(&PermissionAsk {
+                    review: None,
                     tool: title.into(),
                     call_id: format!("{rule}-call"),
                     arguments: serde_json::json!({}),
@@ -170,6 +175,7 @@ async fn owned_client_result_uses_the_shared_tool_batch_before_reopening_acp() {
             )],
         )],
         Vec::new(),
+        None,
     )
     .await
     .expect("C1 commits one ExternalResult batch");
@@ -263,6 +269,7 @@ async fn acp_mcp_server_name_drift_uses_only_conservative_session_alias_consensu
             mcp_server_names: &["pilot".into(), "browser".into()],
         }
         .resolve(&PermissionAsk {
+            review: None,
             tool: tool.into(),
             call_id: "alias-call".into(),
             arguments: serde_json::json!({"url": "https://example.test"}),
@@ -401,6 +408,7 @@ async fn managed_acp_terminal_cannot_escape_without_commit_capability() {
         RunDisposition::ended(RunId("run-no-commit".into()), EndCause::NaturalEnd),
         Vec::new(),
         Vec::new(),
+        None,
     )
     .await
     .expect_err("A2 missing capability");
@@ -941,6 +949,7 @@ async fn unreissued_permission_is_settled_with_the_continuation_commit() {
                 RunDisposition::awaiting(ticket.clone()),
                 vec![original.clone()],
                 Vec::new(),
+                None,
             )
             .await
             .unwrap();
@@ -1038,6 +1047,7 @@ async fn permission_settlement_preserves_an_observed_result_and_an_unknown_outco
             tool_id: "bash".into(),
             arguments: serde_json::json!({}),
             allow: true,
+            frozen_review: Some(permission_narrowing::operation_review()),
         };
         let resolver = ResumedPermissionResolver::new(&AllowAll, &decision, None);
         let mut appender =
@@ -1058,6 +1068,7 @@ async fn permission_settlement_preserves_an_observed_result_and_an_unknown_outco
             assert_eq!(
                 resolver
                     .resolve(&PermissionAsk {
+                        review: Some(permission_narrowing::operation_review()),
                         call_id: "regenerated".into(),
                         tool: "bash".into(),
                         arguments: serde_json::json!({})
@@ -1079,6 +1090,7 @@ async fn permission_settlement_preserves_an_observed_result_and_an_unknown_outco
             disposition,
             appender.messages.clone(),
             vec![],
+            None,
         )
         .await
         .unwrap();
@@ -1263,6 +1275,7 @@ fn pending_tool_use_is_deduplicated_or_minted_in_the_canonical_step_family() {
     // | P2   | no               | E2     |
     let run = RunId("run-1".into());
     let ask = PermissionAsk {
+        review: None,
         tool: "bash".into(),
         call_id: "call-7".into(),
         arguments: serde_json::json!({"cmd": "pwd"}),
@@ -1289,6 +1302,7 @@ fn pending_tool_use_is_deduplicated_or_minted_in_the_canonical_step_family() {
     assert_eq!(next_step, 1, "P1/E1");
 
     let absent = PermissionAsk {
+        review: None,
         call_id: "call-8".into(),
         ..ask
     };
@@ -1310,6 +1324,7 @@ fn pending_tool_use_is_deduplicated_or_minted_in_the_canonical_step_family() {
     let before = messages.clone();
     let boundary = messages.len();
     let reused = PermissionAsk {
+        review: None,
         call_id: "call-7".into(),
         ..absent
     };
@@ -1324,6 +1339,7 @@ fn pending_tool_use_is_deduplicated_or_minted_in_the_canonical_step_family() {
     assert_eq!(messages.len(), boundary + 1, "P3");
     assert_eq!(messages[boundary].id, MessageId::assistant(&run, 2), "P3");
     let changed = PermissionAsk {
+        review: None,
         arguments: serde_json::json!({"cmd":"date"}),
         ..reused
     };
@@ -1351,6 +1367,7 @@ fn pending_tool_use_is_deduplicated_or_minted_in_the_canonical_step_family() {
 fn pending_permission_refines_only_the_uncommitted_tool_use() {
     let run = RunId("pending-refinement".into());
     let ask = PermissionAsk {
+        review: None,
         call_id: "call".into(),
         tool: "mcp__awaken_session__bash".into(),
         arguments: serde_json::json!({"command":"echo reviewed"}),
@@ -1501,6 +1518,7 @@ async fn regenerated_approved_tool_projects_as_one_logical_call() {
             tool_id: "bash".into(),
             arguments: serde_json::json!({"cmd":"echo approved"}),
             allow: true,
+            frozen_review: Some(permission_narrowing::operation_review()),
         };
         let mut appender = CollectingAppender::new(
             RunId("run-1".into()),
@@ -1992,12 +2010,12 @@ async fn terminal_business_outcome_cleanup_gates_relaunch_without_consuming_stee
                     let gate = Arc::new(AtomicUsize::new(if pending { 2 } else { 0 }));
                     let opens = Arc::new(AtomicUsize::new(0));
                     let prompts = Arc::new(AtomicUsize::new(0));
-                    let mut executor = AcpRunExecutor::new(Arc::new(CountingSource {
-                        opens: opens.clone(),
-                        prompts: prompts.clone(),
-                        process_polls: Arc::new(AtomicUsize::new(0)),
-                        observation: gate.clone(),
-                    }));
+                    let mut executor = AcpRunExecutor::new(Arc::new(CountingSource::new(
+                        opens.clone(),
+                        prompts.clone(),
+                        Arc::new(AtomicUsize::new(0)),
+                        gate.clone(),
+                    )));
                     executor.policy.reap_grace = std::time::Duration::from_millis(1);
                     let inbox = LiveInbox::new();
                     if queued {
@@ -2762,6 +2780,7 @@ async fn neutral_permission_resolver_projects_the_policy_decision() {
     }
 
     let ask = PermissionAsk {
+        review: None,
         tool: "bash".into(),
         call_id: "t1".into(),
         arguments: serde_json::json!({"cmd": "ls"}),
@@ -2832,6 +2851,7 @@ async fn every_acp_permission_decision_is_recorded_with_the_policy_that_made_it(
 
     fn ask(call_id: &str) -> PermissionAsk {
         PermissionAsk {
+            review: None,
             tool: "bash".into(),
             call_id: call_id.into(),
             arguments: serde_json::json!({"cmd": "ls"}),
@@ -2983,6 +3003,7 @@ async fn per_run_permission_is_an_intersection_with_acp_authority() {
     use permission_narrowing::{FixedPolicy, FixedResolver};
 
     let ask = PermissionAsk {
+        review: None,
         tool: "bash".into(),
         call_id: "tool-1".into(),
         arguments: serde_json::json!({"cmd": "echo unsafe"}),
@@ -3043,6 +3064,7 @@ async fn resumed_permission_is_one_shot_and_semantically_exact_across_new_wire_i
         tool_id: "bash".into(),
         arguments: serde_json::json!({"cmd": "echo approved"}),
         allow: true,
+        frozen_review: Some(permission_narrowing::operation_review()),
     };
     let resolver = ResumedPermissionResolver::new(&AskResolver, &decision, None);
     assert!(
@@ -3050,6 +3072,7 @@ async fn resumed_permission_is_one_shot_and_semantically_exact_across_new_wire_i
         "unused authorization is known not dispatched"
     );
     let altered = PermissionAsk {
+        review: Some(permission_narrowing::operation_review()),
         tool: "bash".into(),
         call_id: "old-wire-id".into(),
         arguments: serde_json::json!({"cmd": "echo changed"}),
@@ -3060,6 +3083,7 @@ async fn resumed_permission_is_one_shot_and_semantically_exact_across_new_wire_i
     ));
 
     let regenerated = PermissionAsk {
+        review: Some(permission_narrowing::operation_review()),
         tool: "bash".into(),
         call_id: "new-wire-id".into(),
         arguments: decision.arguments.clone(),
@@ -3080,6 +3104,7 @@ async fn resumed_permission_is_one_shot_and_semantically_exact_across_new_wire_i
 
     let denied = PermissionResume {
         allow: false,
+        frozen_review: Some(permission_narrowing::operation_review()),
         ..decision
     };
     assert_eq!(
@@ -3118,7 +3143,7 @@ async fn permission_wait_survives_executor_replacement_and_resumes_the_loaded_se
     // authoritative runtime resume state machine and are covered in
     // awaken-runtime/tests/awaiting.rs; this adapter test owns only ACP wire
     // projection plus replacement recovery, avoiding a duplicate validator.
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     use awaken_runtime_contract::permission::{ToolPermissionPolicy, ToolPermissionVerdict};
     use awaken_runtime_contract::resume::{ResumeCommand, ResumeResult};
@@ -3143,185 +3168,12 @@ async fn permission_wait_survives_executor_replacement_and_resumes_the_loaded_se
         }
     }
 
-    struct PermissionSource {
-        changed: bool,
-        settling_sibling: bool,
-        tool_name: &'static str,
-        opens: AtomicUsize,
-        permission_replies: Arc<Mutex<Vec<String>>>,
-        resumed_prompts: Arc<Mutex<Vec<String>>>,
-        permission_events: Arc<tokio::sync::Notify>,
-    }
+    use permission_source::PermissionSource;
 
-    #[async_trait]
-    impl AgentChannelSource for PermissionSource {
-        fn check_tool_narrowing(
-            &self,
-            narrowing: &awaken_runtime_contract::permission::ToolCapabilityNarrowing,
-        ) -> std::result::Result<(), OpenError> {
-            crate::opaque_tool_narrowing(narrowing)
-        }
-
-        async fn open(
-            &self,
-            _activation: &RunActivation,
-            _context: &RuntimeRunContext,
-            _door: ChannelOpenDoor,
-        ) -> std::result::Result<AgentSession, OpenError> {
-            let tool_name = self.tool_name;
-            let settling_sibling = self.settling_sibling;
-            let attempt = self.opens.fetch_add(1, Ordering::SeqCst);
-            let changed = self.changed && attempt > 0;
-            let wire_id = if attempt == 0 {
-                "tool-1"
-            } else if changed && attempt > 1 {
-                "tool-3"
-            } else {
-                "tool-2"
-            };
-            let arguments =
-                serde_json::json!({"cmd": if changed { "echo changed" } else { "echo ok" }});
-            let replies = self.permission_replies.clone();
-            let prompts = self.resumed_prompts.clone();
-            let events = self.permission_events.clone();
-            let (ours, theirs) = tokio::io::duplex(8192);
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(theirs);
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
-                        return;
-                    }
-                    let message: serde_json::Value =
-                        serde_json::from_str(line.trim()).expect("client JSON-RPC");
-                    let id = message.get("id").and_then(serde_json::Value::as_u64);
-                    let output = lines.get_mut();
-                    match id {
-                        Some(1) => {
-                            output.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}\n").await.unwrap();
-                            output.flush().await.unwrap();
-                        }
-                        Some(2) if attempt == 0 => {
-                            output.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"permission-session\"}}\n").await.unwrap();
-                            output.flush().await.unwrap();
-                        }
-                        Some(2) => {
-                            assert_eq!(
-                                message.get("method").and_then(serde_json::Value::as_str),
-                                Some("session/load"),
-                                "replacement resumes the committed ACP session"
-                            );
-                            output
-                                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n")
-                                .await
-                                .unwrap();
-                            output.flush().await.unwrap();
-                        }
-                        Some(3) => {
-                            if attempt > 0 {
-                                let prompt = message
-                                    .pointer("/params/prompt/0/content/text")
-                                    .or_else(|| message.pointer("/params/prompt/0/text"))
-                                    .and_then(serde_json::Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_string();
-                                prompts.lock().unwrap().push(prompt);
-                            }
-                            // AR0 Claude streams {} before asking with complete
-                            // arguments. The Await commit must refine this same
-                            // occurrence, with the exact policy input and ticket.
-                            if attempt == 0 {
-                                let initial = serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"permission-session","update":{"sessionUpdate":"tool_call","toolCallId":"tool-1","title":tool_name,"rawInput":{}}}});
-                                output
-                                    .write_all(format!("{initial}\n").as_bytes())
-                                    .await
-                                    .unwrap();
-                            }
-                            if attempt > 0 {
-                                // AR4 actual SDK emits a new placeholder and then
-                                // rawInput progress before the regenerated ask.
-                                for update in [
-                                    serde_json::json!({"sessionUpdate":"tool_call","toolCallId":wire_id,"title":tool_name,"rawInput":{}}),
-                                    serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":wire_id,"rawInput":arguments}),
-                                ] {
-                                    let frame = serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"permission-session","update":update}});
-                                    output
-                                        .write_all(format!("{frame}\n").as_bytes())
-                                        .await
-                                        .unwrap();
-                                }
-                            }
-                            if attempt == 0 && settling_sibling {
-                                let sibling = serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"permission-session",
-                                    "update":{"sessionUpdate":"tool_call","toolCallId":"sibling-read","title":"mcp__awaken_session__read","rawInput":{"file_path":"/workspace/.skills/example/SKILL.md"}}}});
-                                output
-                                    .write_all(format!("{sibling}\n").as_bytes())
-                                    .await
-                                    .unwrap();
-                            }
-                            // One wire request builder owns original/exact/changed
-                            // cases; only call identity and input vary.
-                            let permission = serde_json::json!({"jsonrpc":"2.0","id":42,"method":"session/request_permission","params":{
-                                "sessionId":"permission-session", "toolCall":{"toolCallId":wire_id,"title":tool_name,"rawInput":arguments},
-                                "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]
-                            }});
-                            output
-                                .write_all(format!("{permission}\n").as_bytes())
-                                .await
-                                .unwrap();
-                            output.flush().await.unwrap();
-                            line.clear();
-                            lines.read_line(&mut line).await.unwrap();
-                            replies.lock().unwrap().push(line.trim().to_string());
-                            events.notify_one();
-                            if attempt == 0 || (changed && attempt == 1) {
-                                if settling_sibling {
-                                    line.clear();
-                                    lines.read_line(&mut line).await.unwrap();
-                                    assert!(line.contains("session/cancel"));
-                                    let sibling = serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"permission-session",
-                                        "update":{"sessionUpdate":"tool_call_update","toolCallId":"sibling-read","status":"completed",
-                                        "content":[{"type":"content","content":{"type":"text","text":"# Exact Skill bytes"}}]}}});
-                                    let output = lines.get_mut();
-                                    output
-                                        .write_all(format!("{sibling}\n").as_bytes())
-                                        .await
-                                        .unwrap();
-                                    output.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"cancelled\"}}\n").await.unwrap();
-                                    output.flush().await.unwrap();
-                                }
-                                return;
-                            }
-                            let rejected = line.contains("reject");
-                            let terminal = serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"permission-session","update":{
-                                "sessionUpdate":"tool_call_update", "toolCallId":wire_id,
-                                "status":if rejected {"failed"} else {"completed"},
-                                "content":[{"type":"content","content":{"type":"text","text":if rejected {"denied"} else {"ok"}}}]
-                            }}});
-                            let output = lines.get_mut();
-                            output
-                                .write_all(format!("{terminal}\n").as_bytes())
-                                .await
-                                .unwrap();
-                            output.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"permission-session\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"continued\"}}}}\n").await.unwrap();
-                            output.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}\n").await.unwrap();
-                            output.flush().await.unwrap();
-                            return;
-                        }
-                        _ => return,
-                    }
-                }
-            });
-            Ok(fixture_session(
-                Box::new(ours),
-                Arc::new(FakeProcess),
-                Codec::Acp,
-                None,
-            ))
-        }
-    }
-
+    // These positive recovery rows explicitly provide typed human text. The
+    // original nonnull raw-only wire shape is separately preserved as reported
+    // input in the shared permission_narrowing table; normalized Null remains
+    // unavailable. Neither fixture is a live provider qualification.
     // AO decision table: installed continuation + canonical owned tool =>
     // RuntimeToolBatch ticket and matching durable batch; unowned tool =>
     // RunAttemptExecutor ticket and no batch. Cross the actual ACP request,
@@ -3333,6 +3185,8 @@ async fn permission_wait_survives_executor_replacement_and_resumes_the_loaded_se
     // sibling result as proof that the awaiting operation executed.
     for tool_name in ["write", "desktop_search", "bash"] {
         let source = Arc::new(PermissionSource {
+            omit_notifications: false,
+            presentation: permission_source::PermissionPresentation::Text,
             changed: false,
             settling_sibling: true,
             tool_name,
@@ -3422,6 +3276,8 @@ async fn permission_wait_survives_executor_replacement_and_resumes_the_loaded_se
         let prompts = Arc::new(Mutex::new(Vec::new()));
         let events = Arc::new(tokio::sync::Notify::new());
         let source: Arc<dyn AgentChannelSource> = Arc::new(PermissionSource {
+            omit_notifications: false,
+            presentation: permission_source::PermissionPresentation::Text,
             changed,
             settling_sibling: false,
             tool_name: "bash",
@@ -5219,9 +5075,11 @@ async fn canonical_mcp_ticket_and_transcript_survive_wire_name_changes() {
                 tool_id: stored.into(),
                 arguments: serde_json::json!({"path":"a"}),
                 allow: true,
+                frozen_review: Some(permission_narrowing::operation_review()),
             };
             let resolver = ResumedPermissionResolver::new(&Ask, &decision, None);
             let mut ask = PermissionAsk {
+                review: Some(permission_narrowing::operation_review()),
                 call_id: "new".into(),
                 tool: wire.into(),
                 arguments: serde_json::json!({"path":"b"}),
@@ -5260,6 +5118,13 @@ struct OwnedContinuationProbe {
 
 #[async_trait]
 impl awaken_runtime_contract::resume::OwnedToolContinuation for OwnedContinuationProbe {
+    fn tool_review(
+        &self,
+        _: &ToolCall,
+    ) -> Option<awaken_agent_contract::agent::awaiting::ToolApprovalReview> {
+        None
+    }
+
     fn tool_await_reason(&self, tool_id: &str) -> Option<ToolAwaitReason> {
         match tool_id {
             "write" => Some(ToolAwaitReason::Permission),
@@ -5352,6 +5217,7 @@ async fn owned_permission_uses_the_host_port_before_opening_an_acp_process() {
                         )],
                     )],
                     Vec::new(),
+                    None,
                 )
                 .await
                 .unwrap();

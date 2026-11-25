@@ -89,6 +89,18 @@ fn run_settlement(
 
 #[async_trait::async_trait]
 impl awaken_runtime_contract::execution::RunExecutor for OutcomeRunExecutor<'_> {
+    fn capabilities_for_activation(
+        &self,
+        _activation: &awaken_runtime_contract::RunActivation,
+    ) -> awaken_runtime_contract::execution::Result<
+        awaken_runtime_contract::execution::ExecutorCapabilities,
+    > {
+        // This prepared-admission facade cannot synchronously observe an activation leaf; use its original registry/Worker owner.
+        Err(awaken_runtime_contract::execution::Error::Resolution(
+        "This prepared-admission facade cannot synchronously observe an activation leaf; use its original registry/Worker owner.".into(),
+    ))
+    }
+
     async fn execute(
         &self,
         activation: awaken_runtime_contract::RunActivation,

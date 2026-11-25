@@ -259,6 +259,16 @@ mod tests {
 
     #[async_trait::async_trait]
     impl RunExecutor for BlockingCancel {
+        fn capabilities_for_activation(
+            &self,
+            _activation: &awaken_runtime_contract::RunActivation,
+        ) -> awaken_runtime_contract::execution::Result<
+            awaken_runtime_contract::execution::ExecutorCapabilities,
+        > {
+            // Fixed cancellation-only fixture; execute/resume remain unreachable.
+            Ok(self.capabilities())
+        }
+
         async fn execute(
             &self,
             _activation: RunActivation,

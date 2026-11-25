@@ -78,6 +78,7 @@ impl awaken_session_execution_contract::ThreadReads for CommittedReads {
         session_id: &awaken_session_types::SessionId,
         thread_id: &str,
         run_id: &awaken_agent_contract::agent::run::Id,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
     ) -> Result<Option<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>, RunError>
     {
         let snapshot = self
@@ -85,9 +86,20 @@ impl awaken_session_execution_contract::ThreadReads for CommittedReads {
                 session_id.as_str(),
                 &awaken_agent_contract::agent::thread::Id(thread_id.to_string()),
                 run_id,
+                resource,
             )
             .await?;
         awaken_session_execution_contract::select_recovery_snapshot_run(Some(snapshot), run_id)
+    }
+
+    async fn session_model_request_usage(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+        current: &awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Vec<awaken_session_contract::SessionUsage>, RunError> {
+        self.model_request_usage(session_id, current, resource)
+            .await
     }
 
     async fn session_thread_disposition(

@@ -68,6 +68,80 @@ fn context_over(rec: &Arc<Rec>) -> RuntimeRunContext {
 }
 
 #[tokio::test]
+async fn work_parking_evidence_uses_the_same_exact_accepted_remote_operation() {
+    use awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot;
+
+    // P1: an exact committed task, Run, Thread and endpoint prove an Accepted
+    // remote operation to the Work owner. P2–P5: respectively absent state,
+    // different Run, different Thread and foreign endpoint prove nothing.
+    // P6 missing Run record cannot prove this state is authoritative.
+    // Local closure and exact Work tenure are independent prerequisites.
+    let (rec, activation) = accepted_context("remote-9").await;
+    let committed = RunRecoverySnapshot {
+        thread_id: activation.thread_id.clone(),
+        claimed_run_id: activation.run_id.clone(),
+        runs: vec![rec.run(&activation.run_id).expect("committed Run")],
+        latest_run_id: Some(activation.run_id.clone()),
+        messages: Vec::new(),
+        message_commit_cursors: Vec::new(),
+        commit_timestamps: Default::default(),
+        state: rec.committed_state(&activation.thread_id),
+        state_commit_cursors: Vec::new(),
+        events: Vec::new(),
+        resume_tickets: Vec::new(),
+        thread_version: 1,
+        store_cursor: 1,
+        next_commit_ordinal: 1,
+    };
+    assert!(has_accepted_remote_operation(&activation, &committed), "P1");
+    for (rule, counterexample) in [
+        (
+            "P2",
+            RunRecoverySnapshot {
+                state: Vec::new(),
+                ..committed.clone()
+            },
+        ),
+        (
+            "P3",
+            RunRecoverySnapshot {
+                claimed_run_id: RunId("foreign".into()),
+                ..committed.clone()
+            },
+        ),
+        (
+            "P4",
+            RunRecoverySnapshot {
+                thread_id: ThreadId("foreign".into()),
+                ..committed.clone()
+            },
+        ),
+        (
+            "P6",
+            RunRecoverySnapshot {
+                runs: Vec::new(),
+                ..committed.clone()
+            },
+        ),
+    ] {
+        assert!(
+            !has_accepted_remote_operation(&activation, &counterexample),
+            "{rule}"
+        );
+    }
+    let mut foreign_endpoint = activation;
+    foreign_endpoint.snapshot.resolved_spec.model_binding =
+        super::activation("a2a:http://another.invalid")
+            .snapshot
+            .resolved_spec
+            .model_binding;
+    assert!(
+        !has_accepted_remote_operation(&foreign_endpoint, &committed),
+        "P5"
+    );
+}
+
+#[tokio::test]
 async fn rebuilt_executor_reattaches_the_original_operation_only_with_committed_evidence() {
     // | Row | committed evidence      | adapter decision            | remote effect          |
     // | R1  | Accepted task remote-9  | continue durable operation  | GET remote-9 only      |
@@ -122,6 +196,20 @@ async fn rebuilt_executor_reattaches_the_original_operation_only_with_committed_
         "R2 the refusal names the missing evidence: {error}"
     );
     assert!(paths(&transport).is_empty(), "R2 zero remote prompts");
+
+    // R3: if an admitted continuation loses its committed reference, the
+    // attempt still cannot enter Fresh. It makes no request or return ACK.
+    let fresh = Arc::new(Rec::default());
+    let mut reattachment = context_over(&fresh);
+    reattachment.remote_reattachment_only = true;
+    let transport = Arc::new(ScriptedTransport::new(Vec::new()));
+    let refusal = scripted_executor(transport.clone())
+        .execute(activation.clone(), reattachment.clone())
+        .await
+        .expect_err("R3 absent reference cannot become a send");
+    assert!(refusal.to_string().contains("requires its committed task"));
+    assert!(paths(&transport).is_empty(), "R3 zero remote requests");
+    assert!(!reattachment.physical_quiescence.can_acknowledge_return());
 
     // NC: an adapter without evidence that just starts a new operation.
     let fresh = Arc::new(Rec::default());

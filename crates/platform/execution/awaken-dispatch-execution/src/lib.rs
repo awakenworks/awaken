@@ -71,7 +71,7 @@ pub use service::{DispatchService, DispatchServiceConfig};
 pub use session_admission::SessionRunAdmissionObserver;
 pub use wake::{DispatchHint, LocalWakeSignal, publish_dispatch_hint};
 pub use worker::{DEFAULT_LEASE_MS, DispatchWorker, claim_bound_ownership_verifier};
-pub use worker_context::{ClaimedModelRequestGateFactory, InferenceMaterializerFn};
+pub use worker_context::{ClaimedRunContextFactory, InferenceMaterializerFn};
 pub use worker_evidence::{
     PhysicalAttemptReads, PhysicalAttemptRecoveryRead, WorkerEvidenceRelease,
     WorkerTerminalReconciliation, committed_terminal_ready,
@@ -79,8 +79,8 @@ pub use worker_evidence::{
 
 pub use awaken_dispatch_erasure::commit_claimed_operation;
 pub use awaken_dispatch_erasure::{
-    AnyCoordinatorDispatch, AnyDispatchStore, Dispatch, DispatchBinding, DispatchTopology,
-    DurableDispatch, RemoteDispatch,
+    AnyCoordinatorDispatch, AnyDispatchStore, CheckpointSource, CheckpointSourcePreparation,
+    Dispatch, DispatchBinding, DispatchTopology, DurableDispatch, RemoteDispatch,
 };
 
 mod execution_recovery;

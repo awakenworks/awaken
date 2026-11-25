@@ -62,6 +62,7 @@ mod run_commit;
 mod task_driver;
 mod task_projection;
 mod task_state;
+pub use task_state::has_accepted_remote_operation;
 
 #[cfg(test)]
 use awaken_protocol_a2a::HttpTransport;

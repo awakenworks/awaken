@@ -112,6 +112,59 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
             .acquire_thread_execution(thread_id, None)
             .await?;
         let timing = AuthorityLeaseTiming::from_ttl_ms(self.lease_ms);
+        // Prepare the exact reader/leaf selection before occupying a physical
+        // slot. Local preparation captures the original Work tenure under its
+        // logical claim guard without waking Work; neither that source nor
+        // leaf data grants physical entry. Failure cannot strand a fresh slot.
+        if claimed.request.durable_operator_boundary()
+            != awaken_agent_contract::agent::operator_input::DurableInput::Unsupported
+        {
+            use awaken_agent_contract::agent::operator_input::DurableInput;
+            let required = claimed.request.durable_operator_boundary();
+            let actual = self
+                .attempt_executor()
+                .capabilities_for_activation(&claimed.request.activation)?
+                .durable_input;
+            let supports = match required {
+                DurableInput::BeforeInferenceV1 => actual == DurableInput::BeforeInferenceV1,
+                DurableInput::OpaqueStepV1 => actual != DurableInput::Unsupported,
+                DurableInput::Unsupported => false,
+            };
+            if !supports {
+                return Err(Error::Execution(awaken_runtime_contract::operator_input::operator_input_failure(context,
+                    awaken_runtime_contract::operator_input::OperatorInputReadError::Unsupported).await));
+            }
+        }
+        let source = match &self.ports {
+            super::ExecutionAuthority::Local { dispatch, .. } => {
+                // Only the local read compares a locally selected binding.
+                // Remote admission obtains its binding from the Coordinator's
+                // original provider; the client must not invent that evidence.
+                self.execution_binding
+                    .as_ref()
+                    .zip(self.reservation_recovery.admission_observer())
+                    .map(|(binding, observer)| super::operator_input::ReadSource::Local {
+                        dispatch: dispatch.clone(),
+                        observer,
+                        binding: binding.clone(),
+                    })
+                    .ok_or(
+                    awaken_runtime_contract::operator_input::OperatorInputReadError::Unsupported,
+                    )
+            }
+            super::ExecutionAuthority::Remote { checkpoints, .. } => Ok(
+                super::operator_input::ReadSource::Remote(checkpoints.clone()),
+            ),
+        };
+        let operator_input = super::operator_input::ClaimBoundOperatorInputReader::prepare(
+            &claimed.request,
+            claim.clone(),
+            claimed.session_work_authority.clone(),
+            source,
+            clock.clone(),
+            context,
+        )
+        .await?;
         let admission = match recovery_mode {
             AttemptRecoveryMode::RequirePredecessorQuiescence => {
                 self.store
@@ -178,6 +231,10 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
         let _execution_capacity = execution_capacity.map(ExecutionCapacity::enter);
         let mut attempt_context = context.clone();
         attempt_context.physical_quiescence = Default::default();
+        // Never inherit another claim/physical attempt's durable input reader.
+        // A positive installed source must be bound at this actual slot before
+        // executor entry; codec support or a caller context is not that source.
+        attempt_context.operator_input = operator_input;
         // This freshly admitted physical slot may keep observing its own call;
         // the policy alone is never proof that the provider stopped.
         attempt_context.model_cancellation_observation =

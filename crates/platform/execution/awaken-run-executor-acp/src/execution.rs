@@ -65,7 +65,7 @@ pub use awaken_protocol_acp::{Codec, Supervisor};
 use awaken_provisioning_contract::ProcessHandle;
 pub use awaken_provisioning_contract::{SandboxError, SecretBroker, SecretWritebackTarget};
 use awaken_runtime_contract::activation::RunActivation;
-use awaken_runtime_contract::boundary::{BoundaryOutcome, evaluate_boundary};
+use awaken_runtime_contract::boundary::BoundaryOutcome;
 use awaken_runtime_contract::execution::{
     Cancellation, Error, ExecutorCapabilities, Result, RunAttemptExecutor, RunExecutor, Wait,
     verify_attempt_ownership,
@@ -428,17 +428,15 @@ fn initial_prompt(
     activation: &RunActivation,
     request_context: &[Message],
     instructions: &AcpInstructions,
+    durable_input: &[Message],
 ) -> String {
     let frozen = if instructions.in_system_prompt() {
         ""
     } else {
         activation.snapshot.resolved_spec.instructions.as_str()
     };
-    let normalized = awaken_runtime_contract::NormalizedModelInput::new(
-        frozen,
-        request_context,
-        &activation.input,
-    );
+    let normalized =
+        awaken_runtime_contract::NormalizedModelInput::new(frozen, request_context, durable_input);
     let trace = normalized.trace();
     tracing::debug!(
         run_id = %activation.run_id.0,
@@ -557,6 +555,16 @@ fn assistant_step_base(context: &RuntimeRunContext, activation: &RunActivation) 
 
 #[async_trait]
 impl RunExecutor for AcpRunExecutor {
+    fn capabilities_for_activation(
+        &self,
+        _activation: &awaken_runtime_contract::RunActivation,
+    ) -> awaken_runtime_contract::execution::Result<
+        awaken_runtime_contract::execution::ExecutorCapabilities,
+    > {
+        // The existing registry selected this ACP leaf; retain its host-turn declaration.
+        Ok(self.capabilities())
+    }
+
     fn capabilities(&self) -> ExecutorCapabilities {
         // The supervisor interrupts the opaque CLI Step when the cancel future
         // resolves, and the ACP permission flow awaits the Run on an authorization
@@ -566,6 +574,7 @@ impl RunExecutor for AcpRunExecutor {
             cancellation: Cancellation::RemoteAbort,
             wait: Wait::Auth,
             live_input: awaken_runtime_contract::execution::LiveInput::SafeBoundary,
+            durable_input: awaken_agent_contract::agent::operator_input::DurableInput::OpaqueStepV1,
         }
     }
 
@@ -624,6 +633,16 @@ impl RunAttemptExecutor for AcpRunExecutor {
         }
         let accepted_resume = ResumeCommit::new(command.operation_id.clone(), &ticket);
         match command.result {
+            ResumeResult::Continue if ticket.reason() == AwaitReason::ManualPause => {
+                activation.input.clear();
+                self.execute_with_permission_resume(
+                    activation,
+                    context,
+                    None,
+                    Some(accepted_resume),
+                )
+                .await
+            }
             ResumeResult::Input(input) if ticket.reason() == AwaitReason::ManualPause => {
                 activation.input = vec![Message::text(
                     MessageId(format!("acp-resume-{}", command.correlation_id)),
@@ -676,6 +695,7 @@ impl RunAttemptExecutor for AcpRunExecutor {
                         tool_id: pending.tool_id.clone(),
                         arguments: pending.arguments.clone(),
                         allow,
+                        frozen_review: ticket.tool_review().cloned(),
                     }),
                     Some(accepted_resume),
                 )
@@ -793,12 +813,28 @@ impl AcpRunExecutor {
             .identity()
             .2
             .to_owned();
-        let mut prompt =
-            initial_prompt(&activation, &context.request_context, &session.instructions);
+        let (mut history, fresh_input) = context
+            .committed_history_and_fresh_input(&activation.thread_id, activation.input.clone());
+        let prompt_input = if context.operator_input.is_some() {
+            // The same original Thread source as Native. A Manual Continue or
+            // gap recovery may have no new activation input and no saved CLI
+            // session yet; original task, applied guidance and committed tool
+            // receipts remain request-only context, never appended again.
+            history.extend(fresh_input.iter().cloned());
+            history
+        } else {
+            activation.input.clone()
+        };
+        let mut prompt = initial_prompt(
+            &activation,
+            &context.request_context,
+            &session.instructions,
+            &prompt_input,
+        );
         // `RunActivation::input` is a durable Run fact, not merely transport
         // prompt material. Commit it with the external Agent's facts so ACP and
         // Native expose the same Thread transcript and message-range semantics.
-        let mut committed = activation.input.clone();
+        let mut committed = fresh_input;
         // The ACP session id, carried across the per-Step relaunches so a resumed
         // Step reloads the CLI's own session (`session/load`) instead of starting
         // fresh — context survives the relaunch (the newline stand-in leaves it
@@ -1016,6 +1052,7 @@ impl AcpRunExecutor {
                     (state, _) => return Ok(state),
                 }
                 committed = Vec::new();
+                run_usage = TokenUsage::default();
                 continue;
             }
 
@@ -1065,9 +1102,10 @@ impl AcpRunExecutor {
                     correlation_id,
                     ask,
                 }) => {
+                    let public_review = ask.review.clone();
                     let first_staged_message = committed.len();
                     committed.extend(appender.messages);
-                    ensure_pending_tool_use(
+                    let review_source = ensure_pending_tool_use(
                         &run_id,
                         &mut next_assistant_step,
                         &mut committed,
@@ -1085,6 +1123,13 @@ impl AcpRunExecutor {
                     } else {
                         awaken_agent_contract::agent::awaiting::ToolCallAuthority::RunAttemptExecutor
                     };
+                    let captured_review = self.owned_tool_continuation.as_ref().and_then(|owner| {
+                        owner.tool_review(&ToolCall {
+                            tool_id: tool_id.clone(),
+                            call_id: ask.call_id.clone(),
+                            arguments: ask.arguments.clone(),
+                        })
+                    });
                     let ticket = ResumeTicket::new(
                         correlation_id,
                         run_id.clone(),
@@ -1109,6 +1154,10 @@ impl AcpRunExecutor {
                             .as_ref()
                             .map(|subject| subject.0.clone()),
                     );
+                    let ticket = if authority == awaken_agent_contract::agent::awaiting::ToolCallAuthority::RunAttemptExecutor {
+                        ticket.with_tool_review(public_review, review_source)
+                            .map_err(|error| Error::Execution(error.into()))?
+                    } else { ticket };
                     let disposition = RunDisposition::awaiting(ticket);
                     let state = disposition.state();
                     commit(
@@ -1129,6 +1178,7 @@ impl AcpRunExecutor {
                             acp_session_id.as_deref(),
                             acp_runtime.as_ref(),
                         )?,
+                        captured_review,
                     )
                     .await?;
                     return Ok(state);
@@ -1166,6 +1216,7 @@ impl AcpRunExecutor {
                             acp_session_id.as_deref(),
                             acp_runtime.as_ref(),
                         )?,
+                        None,
                     )
                     .await?;
                     return Ok(state);
@@ -1208,6 +1259,7 @@ impl AcpRunExecutor {
                         acp_session_id.as_deref(),
                         acp_runtime.as_ref(),
                     )?,
+                    None,
                 )
                 .await?;
                 return Ok(state);
@@ -1249,6 +1301,7 @@ impl AcpRunExecutor {
                         acp_session_id.as_deref(),
                         acp_runtime.as_ref(),
                     )?,
+                    None,
                 )
                 .await?;
                 return Ok(state);
@@ -1260,15 +1313,104 @@ impl AcpRunExecutor {
             // A failed reap must not overlap another per-Step process inside
             // this same physical attempt. Preserve the fixed terminal outcome
             // and leave queued input untouched for its durable owner.
-            let boundary = if cleanup.complete && context.physical_quiescence.permits_execution() {
-                evaluate_boundary(context, &run_id, &committed)
+            // Only an installed durable reader requires a Running commit at
+            // each continued boundary. Legacy Live input keeps its original
+            // single terminal commit, accumulated usage and permission audit.
+            // Draining/resetting those buffers early would erase prior turns
+            // for a caller with no durable reader to reconstruct that prefix.
+            let retain_running_boundary = context.operator_input.is_some();
+            let mut boundary_audit = if retain_running_boundary {
+                audit.drain()
             } else {
-                BoundaryOutcome::Idle
+                Vec::new()
             };
-            match boundary {
-                BoundaryOutcome::Continue { fold } => {
+            let boundary_state = if retain_running_boundary {
+                run_state(
+                    context,
+                    &activation.thread_id,
+                    &run_usage,
+                    &model_ref,
+                    &backend_ref,
+                    acp_session_id.as_deref(),
+                    acp_runtime.as_ref(),
+                )?
+            } else {
+                Vec::new()
+            };
+            let observed = if cleanup.complete && context.physical_quiescence.permits_execution() {
+                boundary::observe_retaining_step(
+                    context,
+                    &activation,
+                    &mut committed,
+                    &mut boundary_audit,
+                    &boundary_state,
+                    resumed_permission
+                        .as_ref()
+                        .and_then(ResumedPermissionResolver::unconsumed_decision),
+                    awaken_runtime_contract::boundary::BoundaryObservationScope::ModelCompletion,
+                )
+                .await?
+            } else {
+                awaken_runtime_contract::boundary::BoundaryObservation {
+                    outcome: BoundaryOutcome::Idle,
+                    operator_status: None,
+                }
+            };
+            let gap = observed.operator_status
+                == Some(
+                    awaken_agent_contract::agent::operator_input::OperatorInputStatus::BlockedGap,
+                );
+            if gap && matches!(&observed.outcome, BoundaryOutcome::Idle) {
+                commit(
+                    context,
+                    boundary_audit,
+                    resumed_permission
+                        .as_ref()
+                        .and_then(ResumedPermissionResolver::unconsumed_decision),
+                    &activation.thread_id,
+                    RunDisposition::running(run_id.clone()),
+                    committed,
+                    boundary_state,
+                    None,
+                )
+                .await?;
+                return Err(
+                    awaken_runtime_contract::operator_input::operator_input_failure(
+                        context,
+                        awaken_runtime_contract::operator_input::OperatorInputReadError::Pending,
+                    )
+                    .await,
+                );
+            }
+            match observed.outcome {
+                BoundaryOutcome::Continue {
+                    fold,
+                    audit: operator_audit,
+                } => {
+                    boundary_audit.extend(operator_audit);
                     prompt = prompt_of(&fold);
                     committed.extend(fold);
+                    if retain_running_boundary {
+                        // The same original commit owner makes the fold durable
+                        // BEFORE the next opaque Step. Retire local buffers only
+                        // after ACK, as the existing owned-tool handoff does.
+                        commit(
+                            context,
+                            boundary_audit,
+                            resumed_permission
+                                .as_ref()
+                                .and_then(ResumedPermissionResolver::unconsumed_decision),
+                            &activation.thread_id,
+                            RunDisposition::running(run_id.clone()),
+                            committed,
+                            boundary_state,
+                            None,
+                        )
+                        .await?;
+                        committed = Vec::new();
+                        run_usage = TokenUsage::default();
+                    }
+                    boundary::refuse_gap(context, gap).await?;
                     // Relaunch the CLI for the next Step (ACP is per-Step).
                     verify_attempt_ownership(context.ownership.as_deref()).await?;
                     *session = match open_agent_session(source, &activation, context).await {
@@ -1297,6 +1439,7 @@ impl AcpRunExecutor {
                                     acp_session_id.as_deref(),
                                     acp_runtime.as_ref(),
                                 )?,
+                                None,
                             )
                             .await?;
                             return Ok(state);
@@ -1309,14 +1452,20 @@ impl AcpRunExecutor {
                 // rode out with the await, then await durably on a no-tool awaiting
                 // ticket — the same clean commit-then-await the native engine does,
                 // resumed by an explicit operator resume, not a tool result.
-                BoundaryOutcome::Await { fold, reason } => {
+                BoundaryOutcome::Await {
+                    fold,
+                    audit: operator_audit,
+                    reason,
+                } => {
                     committed.extend(fold);
+                    boundary_audit.extend(audit.drain());
+                    boundary_audit.extend(operator_audit);
                     let ticket = pause_ticket(&activation, &run_id, reason);
                     let disposition = RunDisposition::awaiting(ticket);
                     let state = disposition.state();
                     commit(
                         context,
-                        audit.drain(),
+                        boundary_audit,
                         resumed_permission
                             .as_ref()
                             .and_then(ResumedPermissionResolver::unconsumed_decision),
@@ -1332,17 +1481,19 @@ impl AcpRunExecutor {
                             acp_session_id.as_deref(),
                             acp_runtime.as_ref(),
                         )?,
+                        None,
                     )
                     .await?;
                     return Ok(state);
                 }
                 // Idle: no queued input, no pause — the Step's own reason is terminal.
                 BoundaryOutcome::Idle => {
+                    boundary_audit.extend(audit.drain());
                     let disposition = RunDisposition::ended(run_id.clone(), end_cause(reason));
                     let state = disposition.state();
                     commit(
                         context,
-                        audit.drain(),
+                        boundary_audit,
                         resumed_permission
                             .as_ref()
                             .and_then(ResumedPermissionResolver::unconsumed_decision),
@@ -1358,6 +1509,7 @@ impl AcpRunExecutor {
                             acp_session_id.as_deref(),
                             acp_runtime.as_ref(),
                         )?,
+                        None,
                     )
                     .await?;
                     return Ok(state);

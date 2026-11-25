@@ -30,7 +30,7 @@ pub struct FencedStreamCheckpointStore {
 }
 enum CheckpointAuthority {
     Local {
-        inner: Option<Arc<dyn StreamCheckpointStore>>,
+        inner: Option<awaken_dispatch_erasure::CheckpointSource>,
         dispatch: Arc<dyn DispatchCommitAuthority>,
     },
     Remote(Arc<dyn ClaimedCheckpointTransport>),
@@ -38,7 +38,7 @@ enum CheckpointAuthority {
 impl FencedStreamCheckpointStore {
     #[must_use]
     pub fn new(
-        inner: Option<Arc<dyn StreamCheckpointStore>>,
+        inner: Option<awaken_dispatch_erasure::CheckpointSource>,
         dispatch: Arc<dyn DispatchCommitAuthority>,
         claim: RunClaim,
     ) -> Self {
@@ -73,10 +73,21 @@ impl StreamCheckpointStore for FencedStreamCheckpointStore {
         match &self.authority {
             CheckpointAuthority::Local { inner, dispatch } => {
                 match dispatch.lock_commit_epoch(&self.claim).await {
-                    Ok(Some(_guard)) => match inner {
-                        Some(inner) => inner.get(run_id).await,
-                        None => Observed::Absent,
-                    },
+                    Ok(Some(guard)) => {
+                        let prepared = inner
+                            .as_ref()
+                            .map(|source| source.prepare(&guard))
+                            .transpose();
+                        let observed = match prepared {
+                            Ok(Some(source)) => source.get(run_id).await,
+                            Ok(None) => Observed::Absent,
+                            Err(error) => Observed::Unknown(error.into()),
+                        };
+                        match guard.release().await {
+                            Ok(()) => observed,
+                            Err(error) => Observed::Unknown(UnknownCause::Storage(error)),
+                        }
+                    }
                     Ok(None) => Observed::Unknown(UnknownCause::Fenced(
                         "checkpoint claim is no longer current".into(),
                     )),
@@ -110,9 +121,14 @@ impl StreamCheckpointStore for FencedStreamCheckpointStore {
                             "checkpoint claim is no longer current".into(),
                         )
                     })?;
-                let result = match inner {
-                    Some(inner) => inner.put(checkpoint).await,
-                    None => Ok(()),
+                let prepared = inner
+                    .as_ref()
+                    .map(|source| source.prepare(&guard))
+                    .transpose();
+                let result = match prepared {
+                    Ok(Some(source)) => source.put(checkpoint).await,
+                    Ok(None) => Ok(()),
+                    Err(error) => Err(error),
                 };
                 guard
                     .release_after(result)
@@ -140,9 +156,14 @@ impl StreamCheckpointStore for FencedStreamCheckpointStore {
                             "checkpoint claim is no longer current".into(),
                         )
                     })?;
-                let result = match inner {
-                    Some(inner) => inner.delete(run_id).await,
-                    None => Ok(()),
+                let prepared = inner
+                    .as_ref()
+                    .map(|source| source.prepare(&guard))
+                    .transpose();
+                let result = match prepared {
+                    Ok(Some(source)) => source.delete(run_id).await,
+                    Ok(None) => Ok(()),
+                    Err(error) => Err(error),
                 };
                 guard
                     .release_after(result)

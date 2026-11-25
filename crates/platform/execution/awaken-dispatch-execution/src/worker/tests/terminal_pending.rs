@@ -15,6 +15,9 @@ impl DispatchSettlementObserver for PendingOnce {
         _claim: &RunClaim,
         _committed_state: &RunState,
         _cancellation_requested: bool,
+        _prefix: Option<
+            std::sync::Arc<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
+        >,
     ) -> Result<(), DispatchSettlementError> {
         if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
             Err(DispatchSettlementError(

@@ -21,6 +21,7 @@ async fn seed(
         run,
         vec![],
         vec![],
+        None,
     )
     .await
     .unwrap();
@@ -94,16 +95,17 @@ async fn entry_distinguishes_running_terminal_awaiting_and_missing_commit() {
 
 #[tokio::test]
 async fn accepted_pause_and_permission_resumes_replace_ticket_before_channel_entry() {
-    // C1 pause/opaque permission allow/deny; C2 named/unnamed delivery; C3 exact
-    // committed ticket. Six interacting G6 rows -> Running + ticket removal
+    // C1 text pause/message-free pause/opaque permission allow/deny; C2
+    // named/unnamed delivery; C3 exact committed ticket. Eight interacting G6
+    // rows -> Running + ticket removal
     // before open; named input has exactly one ResumeApplied in that same entry,
     // unnamed input has none. A CLI that does not reissue a permission-bound
     // tool gets the existing unexecuted-result settlement, never an effect.
-    for reason in ["pause", "allow", "deny"] {
+    for reason in ["pause", "continue", "allow", "deny"] {
         for named in [false, true] {
             let (executor, committed, observed) = fixture();
             let activation = activation_without_session_home();
-            let ticket = if reason == "pause" {
+            let ticket = if matches!(reason, "pause" | "continue") {
                 ResumeTicket::new(
                     "pause",
                     activation.run_id.clone(),
@@ -123,6 +125,7 @@ async fn accepted_pause_and_permission_resumes_replace_ticket_before_channel_ent
             .await;
             let answer = match reason {
                 "pause" => ResumeResult::Input("continue".into()),
+                "continue" => ResumeResult::Continue,
                 "allow" => ResumeResult::allow(),
                 _ => ResumeResult::Permission(PermissionDecision::Deny {
                     reason: Some("denied".into()),
@@ -165,6 +168,15 @@ async fn accepted_pause_and_permission_resumes_replace_ticket_before_channel_ent
                     .count(),
                 usize::from(named)
             );
+            if reason == "continue" {
+                assert!(
+                    commits
+                        .iter()
+                        .flat_map(|commit| &commit.messages)
+                        .all(|message| { !matches!(message.role, Role::User | Role::Tool) }),
+                    "G6 message-free resume cannot synthesize transcript content"
+                );
+            }
         }
     }
 }

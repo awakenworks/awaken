@@ -14,7 +14,7 @@ use awaken_agent_contract::stream::sink::Sink as StreamSink;
 use awaken_agent_contract::thread::commit::coordinator::Coordinator as CommitCoordinator;
 use awaken_agent_contract::thread::read::committed_thread_view::CommittedThreadView;
 use awaken_runtime_contract::activation::RunActivation;
-use awaken_runtime_contract::llm::{LlmExecutor, ModelRequestGate};
+use awaken_runtime_contract::llm::LlmExecutor;
 use awaken_runtime_contract::pause::PauseSignal;
 use awaken_runtime_contract::runtime_context::RuntimeRunContext;
 use tokio_util::sync::CancellationToken;
@@ -32,11 +32,10 @@ pub type InferenceMaterializerFn = Arc<
         + Sync,
 >;
 
-/// Rebind a Session model gate to the exact claim of each durable attempt.
+/// Bind attempt-local capabilities to the exact claim of each durable attempt.
 /// The worker already owns this claim; a shared Session slot cannot represent
 /// a parent and independently scheduled child at the same time.
-pub type ClaimedModelRequestGateFactory =
-    Arc<dyn Fn(&RunClaim) -> Arc<dyn ModelRequestGate> + Send + Sync>;
+pub type ClaimedRunContextFactory = Arc<dyn Fn(&RunClaim, &mut RuntimeRunContext) + Send + Sync>;
 
 // The serializable durable-run instruction moved to the dispatch contract
 // (ADR-0039 2.1); re-exported so `awaken_dispatch_contract::RunDispatch` is stable.
@@ -58,7 +57,7 @@ pub struct WorkerContext {
     /// Runtime-only materialization. Absent preserves an explicitly composed host
     /// executor; once installed, rejecting pinned access fails the run closed.
     inference_materializer: Option<InferenceMaterializerFn>,
-    claimed_model_request_gate: Option<ClaimedModelRequestGateFactory>,
+    claimed_run_context: Option<ClaimedRunContextFactory>,
 }
 
 impl WorkerContext {
@@ -70,7 +69,7 @@ impl WorkerContext {
             context: RuntimeRunContext::new(),
             stream_publisher: None,
             inference_materializer: None,
-            claimed_model_request_gate: None,
+            claimed_run_context: None,
         }
     }
 
@@ -88,6 +87,7 @@ impl WorkerContext {
         // A LiveInbox belongs to one physical attempt. Never inherit either the
         // parent context's inbox or a prior worker attempt's inbox here.
         context.live_inbox = None;
+        context.operator_input = None;
         context.ownership = None;
         self.context = context;
         self
@@ -101,11 +101,8 @@ impl WorkerContext {
     }
 
     #[must_use]
-    pub fn with_claimed_model_request_gate(
-        mut self,
-        factory: ClaimedModelRequestGateFactory,
-    ) -> Self {
-        self.claimed_model_request_gate = Some(factory);
+    pub fn with_claimed_run_context(mut self, factory: ClaimedRunContextFactory) -> Self {
+        self.claimed_run_context = Some(factory);
         self
     }
 
@@ -162,6 +159,10 @@ impl WorkerContext {
         self
     }
 
+    pub(crate) fn remote_reattachment_only(&self) -> bool {
+        self.context.remote_reattachment_only
+    }
+
     /// Build the runtime-facing context for one attempt, carrying the supplied
     /// cancellation token so the host can steer an in-flight run.
     pub fn runtime_context(
@@ -189,8 +190,8 @@ impl WorkerContext {
                 publisher.clone(),
             )));
         }
-        if let (Some(factory), Some(claim)) = (&self.claimed_model_request_gate, claim) {
-            context = context.with_model_request_gate(factory(claim));
+        if let (Some(factory), Some(claim)) = (&self.claimed_run_context, claim) {
+            factory(claim, &mut context);
         }
         context
     }
@@ -223,7 +224,7 @@ mod resolve_seam_tests {
     };
     use awaken_store_inmem::MemoryCommitCoordinator;
 
-    use super::{CancellationToken, ClaimedModelRequestGateFactory, RunClaim, WorkerContext};
+    use super::{CancellationToken, ClaimedRunContextFactory, RunClaim, WorkerContext};
 
     struct Labeled(&'static str);
     #[async_trait::async_trait]
@@ -280,16 +281,15 @@ mod resolve_seam_tests {
         // only its own gate; E2 C2 retains the base gate. Decision table:
         // R1=claim A=>gate A, R2=claim B=>gate B, R3=no claim=>base gate.
         // No Session-wide claim map or second admission authority is created.
-        let factory: ClaimedModelRequestGateFactory = Arc::new(|claim| {
-            let gate: Arc<dyn ModelRequestGate> = Arc::new(ExactModelGate(claim.run_id.0.clone()));
-            gate
+        let factory: ClaimedRunContextFactory = Arc::new(|claim, context| {
+            context.model_request_gate = Some(Arc::new(ExactModelGate(claim.run_id.0.clone())));
         });
         let worker = ctx()
             .with_context(
                 RuntimeRunContext::new()
                     .with_model_request_gate(Arc::new(ExactModelGate("direct".into()))),
             )
-            .with_claimed_model_request_gate(factory);
+            .with_claimed_run_context(factory);
         for run in ["parent", "child"] {
             let claim = RunClaim {
                 run_id: RunId(run.into()),

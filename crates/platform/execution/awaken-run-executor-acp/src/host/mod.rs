@@ -99,11 +99,11 @@ pub async fn discover_selected(
     observations
 }
 
+#[cfg(test)]
+use acquisition::installed_wrapper_matches;
 pub use acquisition::{
     AcpWrapperInstaller, NpmWrapperInstaller, prepared_host_argv, prepared_host_command,
 };
-#[cfg(test)]
-use acquisition::{canonical_launch_argv, installed_wrapper_matches};
 
 /// Worker-owned inputs for discovery/acquisition, without any authoring store.
 pub struct HostAcpPreparation {

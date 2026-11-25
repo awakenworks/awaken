@@ -13,22 +13,22 @@ use awaken_runtime_contract::terminal::{
 };
 use awaken_worker_contract::RunClaim;
 
-use crate::{CommittedReads, SessionCommit};
+use awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot;
 
 /// The common pre-settlement sequence for embedded and Worker-dispatched Memory.
-/// The caller supplies only its frozen-publication observer selection. This
-/// function neither settles Dispatch nor executes extraction: observer delivery
+/// The caller supplies its frozen-publication observer selection, including any
+/// needed original commit opener after release. Disabled extraction opens no
+/// commit and requires no prefix. This function neither settles Dispatch nor executes extraction: observer delivery
 /// must first persist the existing intent, and a failure leaves the guarded row
 /// available to the original settlement retry.
 pub async fn observe_dispatched_memory_terminal<F, O>(
-    reads: &CommittedReads,
     dispatch: &RunDispatch,
     claim: &RunClaim,
     committed_state: &RunState,
-    observer_for_commit: F,
+    observer_for_terminal: F,
 ) -> Result<(), DispatchSettlementError>
 where
-    F: FnOnce(Arc<SessionCommit>) -> O + Send,
+    F: FnOnce() -> O + Send,
     O: Future<Output = Result<Option<Arc<dyn RunTerminalObserver>>, DispatchSettlementError>>
         + Send,
 {
@@ -46,11 +46,7 @@ where
             ));
         }
     };
-    let commit = reads
-        .commit_for_read(&dispatch.session_thread_id().0)
-        .await
-        .map_err(|error| DispatchSettlementError(error.to_string()))?;
-    let observers = observer_for_commit(commit)
+    let observers = observer_for_terminal()
         .await?
         .into_iter()
         .collect::<Vec<_>>();
@@ -70,6 +66,34 @@ where
             .collect::<Vec<_>>()
             .join("; "),
     ))
+}
+
+/// Validate the one caller-owned exact prefix only after the concrete Memory
+/// owner selected enabled extraction. Absence is not permission to open a
+/// newer current reader. This pure binding check adds no claim authority.
+pub fn require_memory_terminal_prefix(
+    dispatch: &RunDispatch,
+    state: &RunState,
+    prefix: Option<Arc<RunRecoverySnapshot>>,
+) -> Result<Arc<RunRecoverySnapshot>, DispatchSettlementError> {
+    let prefix = prefix.ok_or_else(|| {
+        DispatchSettlementError(
+            "enabled Memory settlement requires its exact committed prefix".into(),
+        )
+    })?;
+    if prefix.thread_id != *dispatch.thread_id()
+        || prefix.claimed_run_id != *dispatch.run_id()
+        || !matches!(state, RunState::Ended(_))
+        || prefix
+            .run_record(dispatch.run_id())
+            .map_err(|error| DispatchSettlementError(error.to_string()))?
+            .is_none_or(|record| &record.state != state)
+    {
+        return Err(DispatchSettlementError(
+            "Memory terminal prefix does not match its original Run, Thread and state".into(),
+        ));
+    }
+    Ok(prefix)
 }
 
 #[cfg(test)]

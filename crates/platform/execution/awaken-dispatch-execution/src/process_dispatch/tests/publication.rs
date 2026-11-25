@@ -97,10 +97,12 @@ async fn publication_retains_the_original_outbox_and_cold_hint_delivery() {
             message_id: "original-publication-message".into(),
             thread_id: ThreadId("original-thread".into()),
             run_id: RunId("original-run".into()),
-            correlation_id: "original-ticket".into(),
+            payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+                "original-ticket".into(),
+                awaken_runtime_contract::resume::ResumeResult::Continue,
+                Vec::new(),
+            ),
             available_at_ms: None,
-            context_messages: Vec::new(),
-            result: awaken_runtime_contract::resume::ResumeResult::Continue,
         };
         publication
             .durable_run_control(fixture.owner.clone())
@@ -201,13 +203,15 @@ async fn publication_preserves_original_relay_failure_and_exact_retry() {
             message_id: "relay-conflict".into(),
             thread_id: ThreadId("thread".into()),
             run_id: RunId("run".into()),
-            correlation_id: "ticket".into(),
+            payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+                "ticket".into(),
+                awaken_runtime_contract::resume::ResumeResult::Continue,
+                Vec::new(),
+            ),
             available_at_ms: None,
-            context_messages: Vec::new(),
-            result: awaken_runtime_contract::resume::ResumeResult::Continue,
         };
         let mut staged = pending.clone();
-        staged.correlation_id = "original-staged-ticket".into();
+        staged.delivery_mut().unwrap().correlation_id = "original-staged-ticket".into();
         fixture.owner.append(pending.clone()).await.unwrap();
         fixture.owner.stage(staged.clone()).await.unwrap();
         let error = publication

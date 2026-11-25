@@ -139,7 +139,10 @@ pub fn coordinated_activation_matches(
             && baseline.agent_revision.is_some_and(|revision| revision > 0 && a.snapshot.metadata.source.revision == revision)
             && c.source_thread_id.0 != c.session_id.as_str()
             && c.message.role == Role::User && c.message.id.is_agent_thread_report_of(&c.source_run_id)
-            && a.delegation_origin.is_none() && a.inherited_toolsets().is_none()
+            && a.delegation_origin.is_none()
+            // Root lowering pins the wire format with an empty V1 marker.
+            // Legacy reports omit it. Neither representation has a caller.
+            && a.inherited_toolsets().is_none_or(|toolsets| toolsets.sources().is_empty())
             && a.input == [c.message.clone()],
     }
 }

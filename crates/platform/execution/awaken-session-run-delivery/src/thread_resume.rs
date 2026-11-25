@@ -135,10 +135,12 @@ pub fn durable_resume_input(command: ResumeCommand) -> PendingInput {
         message_id,
         run_id: command.run_id,
         thread_id: command.thread_id,
-        correlation_id: command.correlation_id,
+        payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+            command.correlation_id,
+            command.result,
+            Vec::new(),
+        ),
         available_at_ms: None,
-        context_messages: Vec::new(),
-        result: command.result,
     }
 }
 
@@ -154,14 +156,16 @@ pub fn decision_input(
         message_id: awaken_agent_contract::fresh_process_id("xthread"),
         run_id,
         thread_id: thread,
-        correlation_id: ticket.correlation_id,
+        payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+            ticket.correlation_id,
+            if allow {
+                ResumeResult::allow()
+            } else {
+                ResumeResult::deny(None)
+            },
+            Vec::new(),
+        ),
         available_at_ms: None,
-        context_messages: Vec::new(),
-        result: if allow {
-            ResumeResult::allow()
-        } else {
-            ResumeResult::deny(None)
-        },
     })
 }
 
@@ -182,10 +186,12 @@ pub fn manual_resume_input(
         message_id: awaken_agent_contract::fresh_process_id("manual-resume"),
         run_id,
         thread_id: thread,
-        correlation_id: ticket.correlation_id,
+        payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+            ticket.correlation_id,
+            ResumeResult::Input(text),
+            Vec::new(),
+        ),
         available_at_ms: None,
-        context_messages: Vec::new(),
-        result: ResumeResult::Input(text),
     })
 }
 
@@ -218,8 +224,14 @@ mod tests {
             true,
         )
         .expect("decision");
-        assert_eq!(decision.correlation_id, paused.correlation_id);
-        assert!(matches!(decision.result, ResumeResult::Permission(_)));
+        assert_eq!(
+            decision.delivery().unwrap().correlation_id,
+            paused.correlation_id
+        );
+        assert!(matches!(
+            decision.delivery().unwrap().result,
+            ResumeResult::Permission(_)
+        ));
         // A text resume answers only a manual pause.
         let input = manual_resume_input(
             thread.clone(),
@@ -227,7 +239,9 @@ mod tests {
             "go".into(),
         )
         .expect("manual");
-        assert!(matches!(input.result, ResumeResult::Input(ref text) if text == "go"));
+        assert!(
+            matches!(input.delivery().unwrap().result, ResumeResult::Input(ref text) if text == "go")
+        );
         let budget = ticket(awaken_agent_contract::agent::awaiting::PauseReason::BudgetReached);
         assert!(
             manual_resume_input(thread, Some((RunId("run".into()), budget)), "go".into()).is_err()

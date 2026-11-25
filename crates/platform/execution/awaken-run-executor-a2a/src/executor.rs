@@ -114,11 +114,22 @@ async fn commit_send_accept_remote_operation(
 
 #[async_trait]
 impl RunExecutor for A2aRunExecutor {
+    fn capabilities_for_activation(
+        &self,
+        _activation: &awaken_runtime_contract::RunActivation,
+    ) -> awaken_runtime_contract::execution::Result<
+        awaken_runtime_contract::execution::ExecutorCapabilities,
+    > {
+        // The existing registry selected this A2A leaf; durable input remains unsupported.
+        Ok(self.capabilities())
+    }
+
     fn capabilities(&self) -> ExecutorCapabilities {
         ExecutorCapabilities {
             cancellation: Cancellation::RemoteAbort,
             wait: Wait::Both,
             live_input: awaken_runtime_contract::execution::LiveInput::None,
+            durable_input: awaken_agent_contract::agent::operator_input::DurableInput::Unsupported,
         }
     }
 
@@ -187,6 +198,12 @@ impl RunExecutor for A2aRunExecutor {
                 .await?
             }
             RemoteOperationRoute::Fresh => {
+                if context.remote_reattachment_only {
+                    return preserve_remote_uncertainty(
+                        &context,
+                        Error::Execution("remote reattachment requires its committed task".into()),
+                    );
+                }
                 verify_attempt_ownership(context.ownership.as_deref()).await?;
                 let transport = self
                     .transport_resolver

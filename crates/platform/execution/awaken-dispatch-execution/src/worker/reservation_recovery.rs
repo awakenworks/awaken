@@ -7,13 +7,14 @@ use std::sync::Arc;
 use super::{ClaimFuture, ExecutionAuthority};
 use crate::dispatch::{Claimed, SessionRunReservationResolution};
 use crate::{DispatchSettlementObserver, SessionRunAdmissionObserver};
-use awaken_agent_contract::thread::read::recovery::RunRecoverySource;
 use awaken_dispatch_erasure::Dispatch;
 use awaken_session_execution_contract::{
     SessionRunActivityAdmission, SessionRunActivityAdmissionMode,
 };
 use awaken_time::WallClock;
 use awaken_worker_contract::RunClaim;
+
+mod local_prepared;
 
 #[derive(Default)]
 pub(super) struct SessionRunReservationRecovery {
@@ -24,11 +25,13 @@ pub(super) struct ReservationRecoveryContext<'a, S> {
     pub(super) store: &'a S,
     pub(super) execution_authority: &'a ExecutionAuthority,
     pub(super) settlement_observer: Option<&'a dyn DispatchSettlementObserver>,
-    pub(super) recovery_source: Option<&'a dyn RunRecoverySource>,
     pub(super) reservation_ttl_ms: u64,
 }
 
 impl SessionRunReservationRecovery {
+    pub(super) fn admission_observer(&self) -> Option<Arc<dyn SessionRunAdmissionObserver>> {
+        self.admission_observer.clone()
+    }
     pub(super) fn set_admission_observer(
         &mut self,
         observer: Arc<dyn SessionRunAdmissionObserver>,
@@ -110,64 +113,15 @@ impl SessionRunReservationRecovery {
             let resolution = if prepared_kind && !observer_owns_fence {
                 match local_guard.take() {
                     Some(guard) => {
-                        let (projected_revision, recovery) = match preparation {
-                            Ok(revision) => {
-                                let recovery = if revision.is_some() {
-                                    match context.recovery_source {
-                                        Some(source) => Ok(awaken_dispatch_contract::PreparedRunRecovery::OriginalAuthority(source)),
-                                        None => Err(awaken_dispatch_contract::DispatchSettlementError(
-                                            "prepared reservation requires its guarded original recovery source".into(),
-                                        )),
-                                    }
-                                } else {
-                                    Ok(awaken_dispatch_contract::PreparedRunRecovery::ReceiptOnly)
-                                };
-                                (revision, recovery)
-                            }
-                            Err(error) => (None, Err(error)),
-                        };
-                        let recovery = recovery.and_then(|source| {
-                            if guard.request().same_original_dispatch(&claimed.request) {
-                                Ok(source)
-                            } else {
-                                Err(awaken_dispatch_contract::DispatchSettlementError(
-                                    "prepared reservation changed during preparation".into(),
-                                ))
-                            }
-                        });
-                        let dispatch = &claimed.request;
-                        let admission_claim = &claim;
-                        guard
-                            .admit_prepared_session_run(
-                                clock,
-                                recovery,
-                                |cursor, cancelled, publication_condition| async move {
-                                    match observer {
-                                        Some(observer) => observer
-                                            .admit_session_run_activity(
-                                                dispatch,
-                                                admission_claim,
-                                                if cancelled {
-                                                    SessionRunActivityAdmissionMode::RecoverOnly
-                                                } else {
-                                                    SessionRunActivityAdmissionMode::RecoverOrAdmit
-                                                },
-                                                Some(awaken_session_execution_contract::PreparedSessionRunActivity {
-                                                    projected_revision,
-                                                    publication_condition,
-                                                    admitted_after_cursor: cursor,
-                                                }),
-                                            )
-                                            .await,
-                                        None => Err(awaken_dispatch_contract::DispatchSettlementError(
-                                            "Session Run activity admission observer is not installed".into(),
-                                        )),
-                                    }
-                                },
-                                awaken_dispatch_contract::DispatchSettlementError,
-                            )
-                            .await
-                            .map_err(|error| crate::Error::Dispatch(crate::DispatchError::unavailable(error)))?
+                        local_prepared::recover_local_prepared(
+                            guard,
+                            claimed,
+                            &claim,
+                            clock,
+                            observer,
+                            preparation,
+                        )
+                        .await?
                     }
                     None => match preparation {
                         Err(error) => Err(error),
@@ -184,21 +138,16 @@ impl SessionRunReservationRecovery {
             } else {
                 match (preparation, observer) {
                     (Err(error), _) => Err(error),
-                    (Ok(projected_revision), Some(observer))
-                        if observer_owns_fence || local_guard.is_some() =>
-                    {
+                    (Ok(_), Some(observer)) if observer_owns_fence || local_guard.is_some() => {
                         observer
                             .admit_session_run_activity(
                                 &claimed.request,
                                 &claim,
                                 mode,
-                                prepared_kind.then_some(
-                                    awaken_session_execution_contract::PreparedSessionRunActivity {
-                                        projected_revision,
-                                        publication_condition: None,
-                                        admitted_after_cursor: 0,
-                                    },
-                                ),
+                                // A remote observer selects its own source at
+                                // the authenticated server; no caller source or
+                                // untrusted preparation crosses that wire.
+                                None,
                             )
                             .await
                     }

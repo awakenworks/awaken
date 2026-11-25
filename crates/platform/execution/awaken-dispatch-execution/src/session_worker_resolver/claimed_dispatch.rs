@@ -3,9 +3,9 @@
 //! Claim-bound dispatch realization and worker selection.
 
 use super::{
-    AnyDispatchStore, Arc, ClaimedExecution, DispatchWorker, Error, RunId, RunMcpAttachments,
-    RunState, SessionWorkerResolver, WorkerResolver, execution_error, map_admission_error,
-    terminal_resolution_error,
+    AnyDispatchStore, Arc, ClaimedExecution, DispatchWorker, Error, ProjectionAuthority, RunId,
+    RunMcpAttachments, RunState, SessionWorkerResolver, WorkerResolver, execution_error,
+    map_admission_error, terminal_resolution_error,
 };
 
 use awaken_session_configuration_contract::SessionRuntimeProjection;
@@ -368,7 +368,35 @@ impl WorkerResolver<AnyDispatchStore> for SessionWorkerResolver {
                 ))
             })?;
         let (canonical_session_realization, dispatched_mcp_stages) =
-            self.install_claimed_dispatch(execution, claimed).await?;
+            match self.install_claimed_dispatch(execution, claimed).await {
+                Ok(installed) => installed,
+                Err(error) => {
+                    if matches!(&error, Error::ResolutionNotReady(_))
+                        && claimed.recovered
+                        && claimed.request.is_remote_session_root()
+                        && let (ProjectionAuthority::RemoteControl(control), Some(work)) = (
+                            &execution.projection,
+                            claimed.session_work_authority.as_ref(),
+                        )
+                        && control
+                            .observe_remote_reattachment(
+                                &awaken_worker_contract::RunClaim::from(&claimed.lease),
+                                &thread_id.0,
+                                work,
+                            )
+                            .await
+                            .map_err(|error| {
+                                super::claimed_session::map_claimed_session_control_error(
+                                    &claimed.lease.run_id().0,
+                                    error,
+                                )
+                            })?
+                    {
+                        return execution.runs.remote_reattachment_worker(claimed).await;
+                    }
+                    return Err(error);
+                }
+            };
         // A complete frozen Session projection owns MCP realization regardless
         // of whether it arrived through remote Control or was installed by the
         // co-located Runtime. The dispatch envelope remains a compatibility

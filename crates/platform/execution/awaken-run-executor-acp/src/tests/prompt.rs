@@ -29,7 +29,12 @@ fn acp_prompt_orders_frozen_policy_context_and_authoritative_input() {
         ),
     ];
 
-    let prompt = super::initial_prompt(&activation, &context, &crate::AcpInstructions::default());
+    let prompt = super::initial_prompt(
+        &activation,
+        &context,
+        &crate::AcpInstructions::default(),
+        &activation.input,
+    );
 
     let instructions = prompt.find("follow policy").expect("C1");
     let recalled = prompt.find("remember the user's preference").expect("C2");
@@ -44,7 +49,12 @@ fn acp_prompt_orders_frozen_policy_context_and_authoritative_input() {
 
     activation.snapshot.resolved_spec.instructions.clear();
     assert_eq!(
-        super::initial_prompt(&activation, &[], &crate::AcpInstructions::default()),
+        super::initial_prompt(
+            &activation,
+            &[],
+            &crate::AcpInstructions::default(),
+            &activation.input
+        ),
         "do it",
         "E3"
     );

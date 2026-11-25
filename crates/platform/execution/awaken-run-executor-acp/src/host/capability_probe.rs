@@ -2,7 +2,7 @@
 // @formal reason: ACP capability is projected from a completed live probe.
 //! Bounded Worker-side ACP capability negotiation and evidence fingerprinting.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use awaken_acp_contract::{
     NegotiatedAcpCapabilities,
 };
 use awaken_agent_channel::{AgentChannel, SplitChannel};
-use awaken_local_process::LocalProcess;
+use awaken_local_process::{LocalProcess, resolve_operator_launcher};
 use awaken_provisioning_contract::{ProcessHandle, Signal};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,48 +73,8 @@ impl HostAcpCapabilityNegotiator {
     }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the ACP launcher resolves the CLI on the host PATH and passes host variables through to the child process"
-)]
-pub(super) fn executable_on_path(program: &str, path: Option<&std::ffi::OsStr>) -> PathBuf {
-    let requested = Path::new(program);
-    if requested.components().count() > 1 {
-        return requested.to_path_buf();
-    }
-    let extensions: Vec<String> = if cfg!(windows) {
-        let mut extensions = vec![String::new()];
-        extensions.extend(
-            std::env::var("PATHEXT")
-                .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string())
-                .split(';')
-                .map(str::to_string),
-        );
-        extensions
-    } else {
-        vec![String::new()]
-    };
-    path.into_iter()
-        .flat_map(|path| std::env::split_paths(path).collect::<Vec<_>>())
-        .flat_map(|directory| {
-            extensions.iter().map(move |extension| {
-                directory.join(if extension.is_empty() {
-                    program.to_string()
-                } else {
-                    format!("{program}{extension}")
-                })
-            })
-        })
-        .find(|candidate| candidate.is_file())
-        .unwrap_or_else(|| requested.to_path_buf())
-}
-
 #[async_trait]
 impl AcpCapabilityNegotiator for HostAcpCapabilityNegotiator {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the ACP launcher resolves the CLI on the host PATH and passes host variables through to the child process"
-    )]
     async fn negotiate_command(
         &self,
         launch: &AcpCommand,
@@ -131,7 +91,8 @@ impl AcpCapabilityNegotiator for HostAcpCapabilityNegotiator {
         let (program, args) = argv
             .split_first()
             .ok_or_else(|| "ACP capability probe requires a non-empty argv".to_string())?;
-        let executable = executable_on_path(program, std::env::var_os("PATH").as_deref());
+        let executable = resolve_operator_launcher(program)
+            .map_err(|error| format!("resolve ACP capability probe `{program}`: {error}"))?;
         let mut command = tokio::process::Command::new(&executable);
         command
             .args(args)
@@ -198,6 +159,48 @@ mod tests {
     };
 
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capability_probe_refuses_paths_the_operator_launcher_cannot_execute() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        // C1 prepared argv points to a non-executable absolute file;
+        // C2 relative argv names an executable in the probe cwd. Both cases
+        // must fail resolution before spawning or negotiating. The local ACP
+        // runtime E2E owns successful negotiation with valid prepared argv.
+        struct UnexpectedHandshake;
+        #[async_trait]
+        impl AcpCapabilityHandshake for UnexpectedHandshake {
+            async fn negotiate(
+                &self,
+                _channel: &mut dyn AgentChannel,
+                _config: &AcpCapabilityProbeConfig,
+            ) -> Result<NegotiatedAcpCapabilities, String> {
+                panic!("an unresolved command must never negotiate")
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let non_executable = directory.path().join("not-executable");
+        std::fs::write(&non_executable, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&non_executable, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let executable = directory.path().join("probe");
+        std::fs::copy(&non_executable, &executable).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let negotiator =
+            HostAcpCapabilityNegotiator::new(Duration::from_secs(5), Arc::new(UnexpectedHandshake));
+        for program in [non_executable.to_str().unwrap(), "./probe"] {
+            let error = negotiator
+                .negotiate(&[program.into()], directory.path(), None)
+                .await
+                .unwrap_err();
+            assert!(
+                error.starts_with("resolve ACP capability probe"),
+                "{program}: {error}"
+            );
+        }
+    }
 
     fn capabilities() -> NegotiatedAcpCapabilities {
         NegotiatedAcpCapabilities {

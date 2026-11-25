@@ -69,6 +69,7 @@ async fn commit_end(context: &RuntimeRunContext, cause: EndCause) -> crate::Resu
         RunDisposition::ended(RunId("acp-cause-run".into()), cause),
         Vec::new(),
         Vec::new(),
+        None,
     )
     .await
 }

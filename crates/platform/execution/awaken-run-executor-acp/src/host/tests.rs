@@ -89,7 +89,7 @@ fn wrapper_cache_requires_the_exact_pinned_package_manifest() {
 
 #[tokio::test]
 async fn direct_host_acquisition_pins_the_probe_executable_for_worker_launch() {
-    // Causes: C1 a direct catalog executable exists on the preparation PATH;
+    // Causes: C1 a direct catalog executable names a prepared absolute file;
     // C2 it is absent; C3 the catalog carries an ACP flag. Effects: E1 the
     // Worker argv starts with the canonical absolute executable and retains
     // C3, E2 missing executable refuses preparation. The existing wrapper
@@ -99,26 +99,6 @@ async fn direct_host_acquisition_pins_the_probe_executable_for_worker_launch() {
     // | D1 | yes | no | yes | E1 |
     // | D2 | no | yes | any | E2 |
     let directory = tempfile::tempdir().unwrap();
-    let fixture = directory.path().join("gemini");
-    std::fs::write(&fixture, b"fixture").unwrap();
-    let found = capability_probe::executable_on_path("gemini", Some(directory.path().as_os_str()));
-    assert_eq!(found, fixture, "D1 finds the acquisition PATH entry");
-    assert_eq!(
-        canonical_launch_argv(&found, &["--acp"]).unwrap(),
-        vec![
-            fixture
-                .canonicalize()
-                .unwrap()
-                .to_string_lossy()
-                .into_owned(),
-            "--acp".into()
-        ],
-        "D1 keeps the exact executable and flag",
-    );
-    let missing =
-        capability_probe::executable_on_path("missing", Some(directory.path().as_os_str()));
-    assert!(canonical_launch_argv(&missing, &[]).is_err(), "D2");
-
     let current = std::env::current_exe().unwrap().canonicalize().unwrap();
     let executable: &'static str =
         Box::leak(current.to_string_lossy().into_owned().into_boxed_str());
@@ -137,6 +117,24 @@ async fn direct_host_acquisition_pins_the_probe_executable_for_worker_launch() {
         vec![executable.to_string(), "--acp".into()],
         "D1 production adapter"
     );
+
+    let missing: &'static str = Box::leak(
+        directory
+            .path()
+            .join("missing")
+            .to_string_lossy()
+            .into_owned()
+            .into_boxed_str(),
+    );
+    cli.acquisition = crate::AcpAcquisition::Direct {
+        executable: missing,
+        args: &["--acp"],
+    };
+    let error = NpmWrapperInstaller
+        .resolved_argv(&cli, directory.path())
+        .await
+        .unwrap_err();
+    assert!(error.contains("host executable unavailable"), "D2: {error}");
 }
 
 struct AvailableDiscovery;

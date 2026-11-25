@@ -56,7 +56,17 @@ pub fn session_thread_reply_result(
     tool_use_id: &str,
     reply: &awaken_session_contract::SessionThreadToolReply,
 ) -> ResumeResult {
-    match reply {
+    lower_session_thread_reply(Some(ticket), tool_use_id, reply)
+        .expect("the original target is supplied by this producer")
+}
+
+fn lower_session_thread_reply(
+    ticket: Option<&ResumeTicket>,
+    tool_use_id: &str,
+    reply: &awaken_session_contract::SessionThreadToolReply,
+) -> Result<ResumeResult, RunError> {
+    Ok(match reply {
+        awaken_session_contract::SessionThreadToolReply::Continue => ResumeResult::Continue,
         awaken_session_contract::SessionThreadToolReply::Input(text) => {
             ResumeResult::Input(text.clone())
         }
@@ -65,9 +75,47 @@ pub fn session_thread_reply_result(
         }
         awaken_session_contract::SessionThreadToolReply::Custom { content, is_error }
         | awaken_session_contract::SessionThreadToolReply::Result { content, is_error } => {
-            client_result_for_ticket(ticket, tool_use_id, content.clone(), *is_error)
+            client_result_for_ticket(
+                ticket.ok_or_else(|| {
+                    RunError::unavailable(
+                        "original reply target is unavailable for staged client-result recovery",
+                    )
+                })?,
+                tool_use_id,
+                content.clone(),
+                *is_error,
+            )
         }
-    }
+    })
+}
+
+/// Reuse the original producer for a complete intake-payload comparison.
+/// Continue/input/confirmation do not depend on a historical target. Client results do:
+/// without the original canonical ticket they remain unknown, never inferred
+/// from the stored result's shape or another Run's current ticket.
+pub(crate) fn session_thread_reply_pending_input(
+    command: &awaken_session_contract::SessionThreadToolReplyCommand,
+    ticket: Option<&ResumeTicket>,
+) -> Result<awaken_dispatch_contract::PendingInput, RunError> {
+    let result = lower_session_thread_reply(ticket, &command.tool_use_id, &command.reply)?;
+    let context_messages = command
+        .accompanying_system
+        .as_ref()
+        .map(|system| session_system_message(command.session_id.as_str(), system))
+        .transpose()?
+        .into_iter()
+        .collect();
+    Ok(awaken_dispatch_contract::PendingInput {
+        message_id: command.delivery_operation_id(),
+        run_id: command.expected_run_id.clone(),
+        thread_id: command.target.thread_id(&command.session_id),
+        payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+            command.expected_correlation_id.clone(),
+            result,
+            context_messages,
+        ),
+        available_at_ms: None,
+    })
 }
 
 /// Lower one stable Session System input into its sole durable Message form.

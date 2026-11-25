@@ -18,6 +18,7 @@ use awaken_acp_catalog::{
 };
 
 mod acp_cli;
+mod boundary;
 #[cfg(test)]
 #[path = "tests/cancellation_cause.rs"]
 mod cancellation_cause_tests;

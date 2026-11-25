@@ -657,13 +657,39 @@ mod tests {
         ) -> Result<Option<RunRecoverySnapshot>, RunError> {
             Ok(self.0.lock().unwrap().get(thread).cloned())
         }
+        // R0 None preserves the original fixture behavior. R1 Some refuses
+        // before any recorded-prefix read; this fake owns no transaction resource.
         async fn session_thread_run_recovery_snapshot(
             &self,
             _session: &SessionId,
             thread: &str,
             _run: &RunId,
+            resource: Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
         ) -> Result<Option<RunRecoverySnapshot>, RunError> {
+            if resource.is_some() {
+                return Err(::awaken_runtime_contract::runs::RunError::unavailable(
+                    "this fixture does not support retained recovery resources",
+                ));
+            }
             Ok(self.0.lock().unwrap().get(thread).cloned())
+        }
+
+        async fn session_model_request_usage(
+            &self,
+            session_id: &::awaken_session_types::SessionId,
+            current: &::awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot,
+            resource: Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
+        ) -> Result<
+            Vec<::awaken_session_contract::SessionUsage>,
+            ::awaken_runtime_contract::runs::RunError,
+        > {
+            ::awaken_session_execution_contract::ThreadReads::session_model_request_usage(
+                &::awaken_session_execution_contract::NeutralRuntime,
+                session_id,
+                current,
+                resource,
+            )
+            .await
         }
         async fn session_thread_disposition(
             &self,

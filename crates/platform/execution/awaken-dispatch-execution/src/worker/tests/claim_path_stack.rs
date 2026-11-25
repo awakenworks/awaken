@@ -58,7 +58,9 @@ async fn claim_path_futures_stay_small_enough_for_a_default_thread_stack() {
         DispatchBinding::local(Arc::new(AnyCoordinatorDispatch::from_durable_dispatch(
             backend.clone(),
         ))),
-        Arc::new(MemoryCommitCoordinator::new(awaken_time::system_clock())),
+        Arc::new(awaken_dispatch_erasure::LocalCommitAdapter::projected(
+            MemoryCommitCoordinator::new(awaken_time::system_clock()),
+        )),
         "worker",
     );
     let clock = awaken_time::system_clock;
@@ -66,10 +68,12 @@ async fn claim_path_futures_stay_small_enough_for_a_default_thread_stack() {
         message_id: "stack-message".into(),
         run_id: RunId("stack-resume".into()),
         thread_id: ThreadId("stack-resume-thread".into()),
-        correlation_id: "stack-correlation".into(),
+        payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+            "stack-correlation".into(),
+            ResumeResult::Input("continue".into()),
+            Vec::new(),
+        ),
         available_at_ms: None,
-        context_messages: Vec::new(),
-        result: ResumeResult::Input("continue".into()),
     };
     let tick_run = RunId("stack-tick".into());
     let consumed: Vec<String> = Vec::new();
@@ -125,7 +129,6 @@ async fn claim_path_futures_stay_small_enough_for_a_default_thread_stack() {
                     store: worker.store.as_ref(),
                     execution_authority: &worker.ports,
                     settlement_observer: None,
-                    recovery_source: None,
                     reservation_ttl_ms: worker.lease_ms,
                 },
             )),

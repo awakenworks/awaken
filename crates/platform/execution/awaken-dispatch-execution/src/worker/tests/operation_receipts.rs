@@ -110,7 +110,11 @@ async fn combined_worker_constructors_keep_original_operation_authority_with_pro
             let worker = DispatchWorker::new_bound(
                 Arc::new(Runtime::new()),
                 awaken_dispatch_erasure::DispatchBinding::local(owner),
-                committed.clone(),
+                Arc::new(
+                    awaken_dispatch_erasure::LocalCommitAdapter::projected_shared(
+                        committed.clone(),
+                    ),
+                ),
                 "worker",
             );
             prove_original_operation(worker, committed.as_ref(), claim).await;

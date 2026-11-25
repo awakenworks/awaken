@@ -434,23 +434,52 @@ pub(super) fn restored_remote_operation(
     let Some(reader) = &context.reader else {
         return Ok(None);
     };
-    for command in reader
-        .committed_state(&activation.thread_id)
-        .into_iter()
-        .rev()
-    {
+    remote_operation_in(&reader.committed_state(&activation.thread_id), activation)
+}
+
+fn remote_operation_in(
+    commands: &[awaken_agent_contract::agent::state::Command],
+    activation: &RunActivation,
+) -> Result<Option<RemoteOperationState>> {
+    for command in commands.iter().rev() {
         if command.scope != Scope::Run
             || command.run_id.as_ref() != Some(&activation.run_id)
             || command.key.0 != A2A_TASK_STATE_KEY
         {
             continue;
         }
-        return match command.action {
-            StateAction::Set(value) => decode_remote_operation(&value).map(Some),
+        return match &command.action {
+            StateAction::Set(value) => decode_remote_operation(value).map(Some),
             StateAction::Remove => Ok(None),
         };
     }
     Ok(None)
+}
+
+/// Verify the exact committed task against the immutable outbound A2A endpoint.
+/// This is a read-only use of the same operation decoder and route as execution.
+#[must_use]
+pub fn has_accepted_remote_operation(
+    activation: &RunActivation,
+    snapshot: &awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot,
+) -> bool {
+    if snapshot.claimed_run_id != activation.run_id
+        || snapshot.thread_id != activation.thread_id
+        || !snapshot
+            .run_record(&activation.run_id)
+            .is_ok_and(|record| record.is_some())
+    {
+        return false;
+    }
+    matches!(
+        remote_candidate_of(activation)
+            .and_then(endpoint_of)
+            .and_then(|endpoint| remote_operation_route(
+                remote_operation_in(&snapshot.state, activation)?,
+                &endpoint
+            )),
+        Ok(RemoteOperationRoute::Reattach(_))
+    )
 }
 
 pub(super) fn restored_remote_operation_route(
@@ -458,7 +487,13 @@ pub(super) fn restored_remote_operation_route(
     activation: &RunActivation,
     endpoint: &str,
 ) -> Result<RemoteOperationRoute> {
-    let operation = restored_remote_operation(context, activation)?;
+    remote_operation_route(restored_remote_operation(context, activation)?, endpoint)
+}
+
+fn remote_operation_route(
+    operation: Option<RemoteOperationState>,
+    endpoint: &str,
+) -> Result<RemoteOperationRoute> {
     let (kind, persisted_endpoint) = match &operation {
         None => (StoredRemoteOperationKind::Absent, None),
         Some(RemoteOperationState::Prepared(intent)) => (

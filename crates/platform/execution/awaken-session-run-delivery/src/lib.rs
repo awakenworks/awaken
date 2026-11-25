@@ -60,8 +60,9 @@ mod test_support;
 mod thread_coordination;
 mod thread_resume;
 
-pub use authority_commits::{AuthorityCommits, runtime_authority_error};
+pub use authority_commits::AuthorityCommits;
 pub use auxiliary_snapshot::{memory_extractor_snapshot, resolve_auxiliary_snapshot};
+pub use awaken_dispatch_erasure::runtime_authority_error;
 pub use background::{BackgroundRuns, BackgroundWorkClass};
 pub use child_dispatch::{ChildDispatchRefusal, child_dispatch_request};
 pub use commit_boundary::{
@@ -97,7 +98,7 @@ pub use memory_extractions::MemoryExtractions;
 pub use memory_proposals::{
     MemoryProposalError, MemoryWriteProposals, committed_memory_writes, memory_extraction_input,
 };
-pub use memory_settlement::observe_dispatched_memory_terminal;
+pub use memory_settlement::{observe_dispatched_memory_terminal, require_memory_terminal_prefix};
 pub use outcome_projection::{
     committed_outcome_projection, outcome_controller_error, outcome_report,
 };

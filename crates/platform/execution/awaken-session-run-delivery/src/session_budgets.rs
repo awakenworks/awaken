@@ -199,10 +199,12 @@ impl SessionBudgets {
             ),
             run_id: delivery.run_id,
             thread_id: delivery.thread_id,
-            correlation_id: delivery.correlation_id,
+            payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+                delivery.correlation_id,
+                ResumeResult::Continue,
+                Vec::new(),
+            ),
             available_at_ms: None,
-            context_messages: Vec::new(),
-            result: ResumeResult::Continue,
         };
         store
             .stage_session_resume(

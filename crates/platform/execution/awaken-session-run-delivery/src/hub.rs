@@ -24,6 +24,7 @@ use awaken_sync::InvariantLock;
 use awaken_agent_contract::agent::message::Message;
 use tokio::sync::broadcast;
 
+mod preview_backlog;
 #[cfg(feature = "nats")]
 mod preview_relay;
 
@@ -60,8 +61,17 @@ pub enum ThreadEvent {
 #[derive(Default)]
 pub struct ThreadEventHub {
     channels: Arc<Channels>,
+    /// The current Step's preview per Thread, mutated only while `channels`
+    /// is held so a subscription captures it gaplessly (lock order: channels,
+    /// then backlogs).
+    backlogs: awaken_sync::LeafLock<preview_backlog::PreviewBacklogs>,
     #[cfg(feature = "nats")]
     relay: std::sync::OnceLock<preview_relay::Relay>,
+    /// Relayed-response ordering. It belongs to the hub, not to a Thread's
+    /// channel: a response relayed while nobody observes it here must keep
+    /// its admitted prefix when a reconnecting observer opens the channel.
+    #[cfg(feature = "nats")]
+    relay_order: awaken_sync::LeafLock<preview_relay::OrderedPreviews>,
 }
 
 type Channels = InvariantLock<HashMap<String, Channel>>;
@@ -70,8 +80,6 @@ type PreviewClaim = awaken_sync::LeafLock<Option<(String, u64)>>;
 struct Channel {
     sender: broadcast::Sender<ThreadEvent>,
     claim: Arc<PreviewClaim>,
-    #[cfg(feature = "nats")]
-    previews: awaken_sync::LeafLock<preview_relay::OrderedPreviews>,
 }
 
 impl Channel {
@@ -152,22 +160,28 @@ impl ThreadEventHub {
             .channels
             .lock()
             .map_err(|_| DeliveryLock::ThreadEventHub)?;
+        Ok(self.subscribe_locked(&mut channels, thread_key))
+    }
+
+    fn subscribe_locked(
+        &self,
+        channels: &mut HashMap<String, Channel>,
+        thread_key: &str,
+    ) -> ThreadSubscription {
         let channel = channels
             .entry(thread_key.to_owned())
             .or_insert_with(|| Channel {
                 sender: broadcast::channel(HUB_CAPACITY).0,
                 claim: Arc::default(),
-                #[cfg(feature = "nats")]
-                previews: Default::default(),
             });
         let receiver = channel.sender.subscribe();
         let claim = channel.claim.clone();
-        Ok(ThreadSubscription {
+        ThreadSubscription {
             channels: self.channels.clone(),
             key: thread_key.to_owned(),
             receiver: Some(receiver),
             claim,
-        })
+        }
     }
 
     /// Publish a live observation locally and, when configured, to peers.
@@ -194,6 +208,7 @@ impl ThreadEventHub {
     fn publish_local(&self, thread_key: &str, event: ThreadEvent) {
         match self.channels.lock() {
             Ok(channels) => {
+                self.backlogs.lock().record(thread_key, &event);
                 if let Some(channel) = channels.get(thread_key) {
                     channel.send(event);
                 }
@@ -215,18 +230,35 @@ impl ThreadEventHub {
         Box<dyn awaken_session_execution_contract::SessionThreadLiveSubscription>,
         DeliveryLock,
     > {
+        let mut channels = self
+            .channels
+            .lock()
+            .map_err(|_| DeliveryLock::ThreadEventHub)?;
+        // Capture the retained preview and open the receiver in one critical
+        // section with every publication, so backlog + live is gapless and
+        // never repeats a frame.
+        let backlog = self.backlogs.lock().snapshot(thread_key);
+        let receiver = self.subscribe_locked(&mut channels, thread_key);
         Ok(Box::new(HubLiveSubscription {
-            receiver: Some(self.subscribe(thread_key)?),
+            receiver: Some(receiver),
+            backlog,
         }))
     }
 }
 
 struct HubLiveSubscription {
     receiver: Option<ThreadSubscription>,
+    backlog: Vec<awaken_session_execution_contract::ThreadLiveObservation>,
 }
 
 #[async_trait::async_trait]
 impl awaken_session_execution_contract::SessionThreadLiveSubscription for HubLiveSubscription {
+    fn take_preview_backlog(
+        &mut self,
+    ) -> Vec<awaken_session_execution_contract::ThreadLiveObservation> {
+        std::mem::take(&mut self.backlog)
+    }
+
     async fn recv(
         &mut self,
     ) -> Result<
@@ -537,6 +569,67 @@ mod tests {
             hub.channels
                 .lock()
                 .is_ok_and(|channels| channels.len() == 1)
+        );
+    }
+
+    /// R1: a preview published before any observer subscribed is replayed by
+    /// the subscription that opens later, then the live tail continues without
+    /// repeating it. R2: the backlog is handed over once. R3: a committed Step
+    /// boundary empties it for the next subscriber.
+    #[tokio::test]
+    async fn a_late_subscription_replays_the_current_step_then_continues_live() {
+        use awaken_agent_contract::agent::run::Id as RunId;
+        use awaken_agent_contract::agent::thread::Id as ThreadId;
+        use awaken_agent_contract::event::{AgentEvent, Delta};
+        use awaken_agent_contract::stream::event::Observation;
+        let text = |chunk: &str| {
+            ThreadEvent::Live(Observation::assistant_delta(
+                RunId("run".into()),
+                ThreadId("t".into()),
+                0,
+                0,
+                AgentEvent::Delta(Delta::TextDelta {
+                    delta: chunk.into(),
+                }),
+            ))
+        };
+        let delta_text =
+            |live: &awaken_session_execution_contract::ThreadLiveObservation| match &live
+                .observation
+                .event
+                .kind
+            {
+                AgentEvent::Delta(Delta::TextDelta { delta }) => delta.clone(),
+                other => panic!("unexpected observation {other:?}"),
+            };
+        let hub = ThreadEventHub::new();
+        hub.publish("t", text("Hel"));
+        hub.publish("t", text("lo"));
+        let mut late = hub.live_subscription("t").unwrap();
+        hub.publish("t", text(" world"));
+        let backlog = late.take_preview_backlog();
+        assert_eq!(
+            backlog.iter().map(delta_text).collect::<Vec<_>>(),
+            vec!["Hello".to_string()],
+            "R1 the missed prefix is retained and merged"
+        );
+        let live = tokio::time::timeout(std::time::Duration::from_secs(30), late.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(delta_text(&live), " world", "R1 the live tail follows");
+        assert!(
+            late.take_preview_backlog().is_empty(),
+            "R2 handed over once"
+        );
+        hub.publish("t", ThreadEvent::StepEnded { awaiting: false });
+        assert!(
+            hub.live_subscription("t")
+                .unwrap()
+                .take_preview_backlog()
+                .is_empty(),
+            "R3 a Step boundary empties the backlog"
         );
     }
 }

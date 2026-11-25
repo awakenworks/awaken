@@ -114,10 +114,24 @@ pub async fn drain_session_dispatch(
 ) -> bool {
     let deadline = awaken_time::mono::MonoDeadline::after(timeout);
     let Some(_claimed_runs) = dispatch.drain_claimed_runs(&deadline).await else {
+        tracing::debug!(
+            phase = "claimed",
+            ?timeout,
+            "Session dispatch drain slice incomplete"
+        );
         return false;
     };
     let remaining = deadline.remaining();
-    !remaining.is_zero() && background.drain(remaining).await
+    let drained = !remaining.is_zero() && background.drain(remaining).await;
+    if !drained {
+        tracing::debug!(
+            phase = "background",
+            ?timeout,
+            ?remaining,
+            "Session dispatch drain slice incomplete"
+        );
+    }
+    drained
 }
 
 #[async_trait::async_trait]

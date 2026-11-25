@@ -16,6 +16,7 @@
 
 mod committed_links;
 mod committed_runs;
+mod model_usage;
 mod role;
 mod session_threads;
 mod task_callback;
@@ -97,6 +98,36 @@ pub trait SessionCommitSource: Send + Sync {
     /// The commit boundary of `session`'s physical partition.
     async fn open_for_read(&self, session: &str) -> Result<Arc<SessionCommit>, RunError>;
 
+    /// Select owned recovery inputs before any cold execution-view hydration.
+    /// Backend resources must be handled by their actual source owner.
+    fn claimed_recovery_source(
+        &self,
+        guard: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<Arc<dyn RunRecoverySource>, RunError>;
+
+    /// Select the same query owner before cold hydration. An ordinary call
+    /// retains this source's original parent-Session opener and type upcast.
+    async fn open_claimed_queries(
+        &self,
+        session: &str,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Arc<dyn awaken_dispatch_erasure::CommittedRunQueries>, RunError> {
+        if resource.is_some() {
+            return Err(RunError::classified(
+                "runtime_authority_misconfigured",
+                "claimed queries require the original backend resource source",
+            ));
+        }
+        match self.open_for_read(session).await?.as_ref() {
+            SessionCommit::Local(commit) => {
+                Ok(commit.clone() as Arc<dyn awaken_dispatch_erasure::CommittedRunQueries>)
+            }
+            SessionCommit::Remote(_) => Err(RunError::unavailable(
+                "a Worker projection is not original claimed query authority",
+            )),
+        }
+    }
+
     /// Whether the durable store already holds `thread`.
     async fn durable_thread_exists(&self, thread: &str) -> Result<bool, RunError>;
 
@@ -159,6 +190,14 @@ impl CommittedReads {
     /// The commit boundary of `session` from the selected source.
     pub async fn commit_for_read(&self, session: &str) -> Result<Arc<SessionCommit>, RunError> {
         self.source.open_for_read(session).await
+    }
+
+    /// Prepare one claim's exact original recovery source synchronously.
+    pub fn claimed_recovery_source(
+        &self,
+        guard: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<Arc<dyn RunRecoverySource>, RunError> {
+        self.source.claimed_recovery_source(guard)
     }
 
     /// The Session's existing commit owner for a Worker's claim-guarded
@@ -468,8 +507,22 @@ impl RunRecoverySource for CommittedReads {
         thread_id: &ThreadId,
         claimed_run_id: &awaken_agent_contract::agent::run::Id,
     ) -> Result<RunRecoverySnapshot, RecoveryError> {
-        self.session_thread_run_recovery_snapshot(&session_thread_id.0, thread_id, claimed_run_id)
-            .await
-            .map_err(|error| RecoveryError::Rejected(error.to_string()))
+        self.session_thread_run_recovery_snapshot(
+            &session_thread_id.0,
+            thread_id,
+            claimed_run_id,
+            None,
+        )
+        .await
+        .map_err(|error| RecoveryError::Rejected(error.to_string()))
+    }
+}
+
+impl awaken_dispatch_contract::ClaimedRunRecoverySource for CommittedReads {
+    fn prepare_claimed_recovery(
+        self: Arc<Self>,
+        guard: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<Arc<dyn RunRecoverySource>, RunError> {
+        self.claimed_recovery_source(guard)
     }
 }

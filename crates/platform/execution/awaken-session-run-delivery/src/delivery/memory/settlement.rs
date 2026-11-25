@@ -22,7 +22,7 @@ use super::super::WorkerPlacement;
 use super::DispatchedMemory;
 use crate::{
     CommittedReads, CompletionRegistry, MemoryBinding, MemoryBindingCompiler, MemoryExtractions,
-    SessionCommit, SessionProjections,
+    SessionProjections,
 };
 
 pub(super) struct DispatchedMemorySettlement {
@@ -50,7 +50,7 @@ impl DispatchedMemorySettlement {
         &self,
         dispatch: &RunDispatch,
         state: &RunState,
-        commit: Arc<SessionCommit>,
+        prefix: Option<Arc<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>>,
     ) -> Result<Option<Arc<dyn RunTerminalObserver>>, DispatchSettlementError> {
         // The existing descriptor namespace marks a proposal-producing Run,
         // which cannot recursively create another extraction for its output.
@@ -92,6 +92,7 @@ impl DispatchedMemorySettlement {
         if !binding.extraction_enabled {
             return Ok(None);
         }
+        let prefix = crate::require_memory_terminal_prefix(dispatch, state, prefix)?;
         let publications = crate::RUN_PUBLICATIONS
             .exact_source(
                 &dispatch.activation.snapshot,
@@ -106,29 +107,6 @@ impl DispatchedMemorySettlement {
             publications.as_ref(),
         )
         .map_err(DispatchSettlementError)?;
-        let authority = commit.committed_authority().ok_or_else(|| {
-            DispatchSettlementError(
-                "Worker Memory settlement requires committed Coordinator authority".into(),
-            )
-        })?;
-        let prefix = authority
-            .recovery_snapshot(dispatch.thread_id(), dispatch.run_id())
-            .await
-            .map_err(|error| DispatchSettlementError(error.to_string()))?;
-        if &prefix.thread_id != dispatch.thread_id() || &prefix.claimed_run_id != dispatch.run_id()
-        {
-            return Err(DispatchSettlementError(
-                "Memory terminal prefix does not match its original Run and Thread".into(),
-            ));
-        }
-        let record = prefix
-            .run_record(dispatch.run_id())
-            .map_err(|error| DispatchSettlementError(error.to_string()))?;
-        if record.is_none_or(|record| &record.state != state) {
-            return Err(DispatchSettlementError(
-                "Memory terminal prefix does not contain the guarded committed state".into(),
-            ));
-        }
         let driver: Arc<dyn MemoryExtractionDriver> = Arc::new(DispatchedMemory::new(
             binding.clone(),
             self.reads.clone(),
@@ -146,7 +124,7 @@ impl DispatchedMemorySettlement {
                 data_subject_id: dispatch.activation.data_subject_id.clone(),
             },
         });
-        let reader: Arc<dyn CommittedThreadView> = Arc::new(prefix);
+        let reader: Arc<dyn CommittedThreadView> = prefix;
         Ok(Some(Arc::new(MemoryTerminalObserver::new(
             reader, extraction,
         ))))
@@ -161,14 +139,11 @@ impl DispatchSettlementObserver for DispatchedMemorySettlement {
         claim: &RunClaim,
         committed_state: &RunState,
         _cancellation_requested: bool,
+        prefix: Option<Arc<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>>,
     ) -> Result<(), DispatchSettlementError> {
-        crate::observe_dispatched_memory_terminal(
-            &self.reads,
-            dispatch,
-            claim,
-            committed_state,
-            |commit| self.observer(dispatch, committed_state, commit),
-        )
+        crate::observe_dispatched_memory_terminal(dispatch, claim, committed_state, || {
+            self.observer(dispatch, committed_state, prefix)
+        })
         .await
     }
 }

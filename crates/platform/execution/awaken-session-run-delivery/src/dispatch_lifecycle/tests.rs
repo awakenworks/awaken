@@ -247,6 +247,9 @@ async fn shared_lifecycle_drains_claimed_work_before_its_last_auxiliary_registra
     // D0=C1+C2+C5(expired) => false, original task remains owned.
     // D1=C1+C2+C5(open) => close admission and await the original task.
     // D2=C3+C4(live) => keep waiting; D3=C4(done) => true.
+    // The diagnostic phase follows these same results: D0 is claimed/control,
+    // D2 is background. Events add no drain call, state or deadline; these
+    // existing independent ownership assertions remain the behavior oracle.
     // Constraint: both C1 cases have zero physical execution capacity; that
     // heartbeat observation never proves dispatch-task completion. Resolution
     // returns its original failure through normal retry, with no fake terminal.

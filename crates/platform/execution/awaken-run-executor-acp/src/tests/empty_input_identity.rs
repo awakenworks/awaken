@@ -74,6 +74,7 @@ async fn acp_result_ids_survive_repeated_empty_input_activations() {
                 RunDisposition::running(active.run_id.clone()),
                 messages,
                 vec![],
+                None,
             )
             .await
             .unwrap();

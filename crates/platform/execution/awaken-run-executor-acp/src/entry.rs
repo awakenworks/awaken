@@ -10,6 +10,7 @@ pub(super) struct PermissionResume {
     pub(super) tool_id: String,
     pub(super) arguments: serde_json::Value,
     pub(super) allow: bool,
+    pub(super) frozen_review: Option<awaken_agent_contract::agent::awaiting::ToolApprovalReview>,
 }
 
 impl AcpRunExecutor {
@@ -51,13 +52,25 @@ impl AcpRunExecutor {
                 permission_resume.as_ref(),
                 &activation.thread_id,
                 disposition,
-                activation.input,
+                context
+                    .committed_history_and_fresh_input(
+                        &activation.thread_id,
+                        activation.input.clone(),
+                    )
+                    .1,
                 Vec::new(),
+                None,
             )
             .await?;
             return Ok(state);
         }
         commit::begin_running(&context, &activation, accepted_resume.as_ref()).await?;
+        let paused = self
+            .prepare_operator_entry(&activation, &context, permission_resume.as_ref())
+            .await?;
+        if let Some(paused) = paused {
+            return Ok(paused);
+        }
         // Restore the CLI's portable session-home before launch and harvest it after,
         // so a local-dir CLI's session recovers across directories/machines. A
         // Gateway (server-side) or stateless adapter has no local session-home → the

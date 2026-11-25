@@ -94,6 +94,7 @@ impl ChildRunCoordination for WorkerPlacedSessions {
                 publication: &self.ports.publication,
                 completion: &self.ports.completion,
                 commit,
+                persistence: self.ports.persistence.clone(),
                 clock: self.ports.clock.as_ref(),
             },
             activity,

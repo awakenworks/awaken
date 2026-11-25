@@ -169,6 +169,11 @@ pub trait ClaimedRunWorkers: Send + Sync {
         &self,
         claimed: &Claimed,
     ) -> Result<Arc<DispatchWorker<AnyDispatchStore>>, Error>;
+    /// Select only the already-committed outbound operation on this claim.
+    async fn remote_reattachment_worker(
+        &self,
+        claimed: &Claimed,
+    ) -> Result<Arc<DispatchWorker<AnyDispatchStore>>, Error>;
     async fn root_worker(
         &self,
         thread: &ThreadId,

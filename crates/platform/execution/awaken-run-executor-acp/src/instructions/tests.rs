@@ -307,7 +307,7 @@ fn system_delivery_omits_the_fallback_envelope_without_losing_request_context() 
         )
         .unwrap();
     for (instructions, count) in [(&launch.instructions, 0), (&AcpInstructions::default(), 1)] {
-        let prompt = crate::initial_prompt(&activation, &context, instructions);
+        let prompt = crate::initial_prompt(&activation, &context, instructions, &activation.input);
         assert_eq!(prompt.matches("FROZEN_MARKER").count(), count, "P1/P2");
         assert!(prompt.contains("ENV_MARKER") && prompt.contains("TASK"));
         assert_eq!(activation.input, durable);

@@ -17,11 +17,31 @@ use awaken_session_execution_contract::{
     SessionRunActivityAdmission, SessionRunActivityAdmissionMode,
 };
 use awaken_worker_contract::RunClaim;
+use std::sync::Arc;
 
 /// Exact Session activity admission used only while repairing a claimed
 /// reservation. Non-Session terminal observers do not implement this role.
 #[async_trait]
 pub trait SessionRunAdmissionObserver: Send + Sync {
+    /// Prepare the existing owned read source synchronously before await.
+    fn prepare_claimed_recovery(
+        &self,
+        guard: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<
+        Arc<dyn awaken_agent_contract::thread::read::recovery::RunRecoverySource>,
+        DispatchSettlementError,
+    >;
+
+    /// Select the original Session participant pair. The single opaque value
+    /// is only a technical resource; this role never interprets storage or SQL.
+    fn prepare_session_persistence(
+        &self,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<
+        awaken_session_application_contract::ClaimedSessionPersistence,
+        DispatchSettlementError,
+    >;
+
     /// Physical/projection preparation must run before acquiring reservation
     /// authority. Ordinary reservations retain their existing callback.
     async fn prepare_session_run_activity(
@@ -46,6 +66,9 @@ pub trait SessionRunAdmissionObserver: Send + Sync {
         dispatch: &RunDispatch,
         claim: &RunClaim,
         mode: SessionRunActivityAdmissionMode,
-        preparation: Option<awaken_session_execution_contract::PreparedSessionRunActivity>,
+        preparation: Option<(
+            awaken_session_execution_contract::PreparedSessionRunActivity,
+            awaken_session_application_contract::PreparedSessionPersistence,
+        )>,
     ) -> Result<SessionRunActivityAdmission, DispatchSettlementError>;
 }

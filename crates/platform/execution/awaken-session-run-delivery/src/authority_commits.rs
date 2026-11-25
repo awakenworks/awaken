@@ -1,29 +1,23 @@
-// @formal surface requirement=store.backends.schema_and_adapter_conformance
-// @formal reason: Forwards committed-history reads through the selected Runtime authority.
+// @formal surface exclude=application_adapter
+// @formal owner crates/platform/execution/awaken-dispatch-erasure/src/runtime_authority.rs
+// @formal owner crates/apps/awaken-coordinator/src/runtime_authority.rs
+// @formal reason: Forwards the original Session read coordinates and retained resource to the injected
+// @formal reason: RuntimeAuthority with its existing typed-error mapping. Backend, claim and commit
+// @formal reason: policy remain with those owners; this forwarding classification supplies no proof.
 //! [`AuthorityCommits`]: committed Session reads straight from the process's
 //! Runtime authority, for a process that holds no resident execution context.
 
 use std::sync::Arc;
 
 use awaken_agent_contract::thread::read::transcript::{TranscriptPage, TranscriptPageRequest};
-use awaken_dispatch_erasure::{RuntimeAuthority, RuntimeAuthorityError};
+use awaken_dispatch_erasure::RuntimeAuthority;
+#[cfg(test)]
+use awaken_dispatch_erasure::RuntimeAuthorityError;
 use awaken_runtime_contract::runs::RunError;
 
 use crate::{SessionCommit, SessionCommitSource};
 
-/// A Runtime authority failure as the neutral Run error.
-#[must_use]
-pub fn runtime_authority_error(error: RuntimeAuthorityError) -> RunError {
-    match error {
-        RuntimeAuthorityError::Unavailable(message) => RunError::unavailable(message),
-        RuntimeAuthorityError::Corrupt(message) => {
-            RunError::classified("runtime_authority_corrupt", message)
-        }
-        RuntimeAuthorityError::Misconfigured(message) => {
-            RunError::classified("runtime_authority_misconfigured", message)
-        }
-    }
-}
+use awaken_dispatch_erasure::runtime_authority_error;
 
 /// Every Session's committed truth, opened from the Runtime authority. The
 /// Coordinator's committed reads: it executes no Run, so no resident context
@@ -70,6 +64,28 @@ impl SessionCommitSource for AuthorityCommits {
                 .await
                 .map_err(runtime_authority_error)?,
         )))
+    }
+
+    fn claimed_recovery_source(
+        &self,
+        guard: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<Arc<dyn awaken_agent_contract::thread::read::recovery::RunRecoverySource>, RunError>
+    {
+        self.0
+            .clone()
+            .claimed_recovery_source(guard)
+            .map_err(runtime_authority_error)
+    }
+
+    async fn open_claimed_queries(
+        &self,
+        session: &str,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Arc<dyn awaken_dispatch_erasure::CommittedRunQueries>, RunError> {
+        self.0
+            .open_claimed_queries(session, resource)
+            .await
+            .map_err(runtime_authority_error)
     }
 
     async fn durable_thread_exists(&self, thread: &str) -> Result<bool, RunError> {

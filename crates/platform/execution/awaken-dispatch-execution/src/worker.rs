@@ -27,7 +27,7 @@
 
 use crate::control_dispatch::LocalWorkerDispatch;
 use awaken_dispatch_contract::{
-    ClaimedCheckpointTransport, DispatchClaimOwnership, DispatchCommitAuthority, DispatchExecution,
+    ClaimedCheckpointTransport, DispatchClaimOwnership, DispatchExecution,
     WorkerCredentialGrantTransport,
 };
 use awaken_dispatch_erasure::{AnyDispatchStore, Dispatch, DispatchBinding, DispatchTopology};
@@ -44,7 +44,7 @@ use awaken_agent_contract::thread::commit::coordinator::{
     Coordinator as CommitCoordinator, OperationCoordinator,
 };
 use awaken_agent_contract::thread::read::committed_thread_view::CommittedThreadView;
-use awaken_agent_contract::thread::read::recovery::RunRecoverySource;
+use awaken_agent_contract::thread::read::recovery::{RunRecoverySnapshot, RunRecoverySource};
 use awaken_credential_contract::{
     AttemptCredentialBinding, AttemptCredentialDelivery, AttemptCredentialRealization,
     CredentialRealizationReceipt, CredentialRealizationRecordError, CredentialRealizationRecorder,
@@ -71,6 +71,8 @@ use awaken_time::WallClock;
 use awaken_worker_contract::RunClaim;
 
 mod claim_renewal;
+mod local_authority;
+mod operator_input;
 mod physical_attempt;
 mod reservation_recovery;
 mod terminal_recovery;
@@ -104,6 +106,32 @@ enum WorkerCommit {
     Embedded(Arc<GuardedRunCommit<dyn CommitCoordinator>>),
 }
 
+/// One selected original recovery authority, retained before source erasure.
+/// SDK direct constructors are explicitly unshared; the platform bound
+/// constructor keeps its required preparation role. Neither variant implements
+/// or caches another SDK reader, and an unshared source cannot borrow PG.
+enum WorkerRecoverySource {
+    Unshared(Arc<dyn RunRecoverySource>),
+    Bound(Arc<dyn awaken_dispatch_contract::ClaimedRunRecoverySource>),
+}
+impl WorkerRecoverySource {
+    fn read_source(&self) -> Arc<dyn RunRecoverySource> {
+        match self {
+            Self::Unshared(source) => source.clone(),
+            Self::Bound(source) => source.clone(),
+        }
+    }
+    fn prepare(
+        &self,
+        guard: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<Arc<dyn RunRecoverySource>, awaken_runtime_contract::runs::RunError> {
+        match self {
+            Self::Unshared(source) => guard.prepare_unshared_recovery(source.clone()),
+            Self::Bound(source) => source.clone().prepare_claimed_recovery(guard),
+        }
+    }
+}
+
 /// Runs durable dispatches against a runtime. Generic over the store so the same
 /// engine drives the in-memory reference and the Postgres backend unchanged.
 pub struct DispatchWorker<S> {
@@ -115,7 +143,7 @@ pub struct DispatchWorker<S> {
     reader: Arc<dyn CommittedThreadView>,
     claimed_commit: WorkerCommit,
     recovery_projection: Option<Arc<crate::RecoveryProjection>>,
-    recovery_source: Option<Arc<dyn RunRecoverySource>>,
+    recovery_source: Option<WorkerRecoverySource>,
     recovery_history: Option<Arc<crate::RecoveryHistoryCache>>,
     persistence: Option<Arc<dyn awaken_dispatch_erasure::RuntimeAuthority>>,
     terminal_scan: crate::TerminalReconciliationScan,
@@ -163,13 +191,15 @@ fn provider_redelivery_is_available(binding_count: usize, delivery_count: usize)
 }
 
 /// Process-local proof that this drive selected its committed read authority
-/// for the exact claim before any physical executor can be entered. It carries
-/// no second lifecycle state: the durable claim and recovery source remain the
-/// authorities, while this value makes their required call ordering structural.
+/// for the exact claim before any physical executor can be entered. The one
+/// just-loaded immutable prefix is retained for ticket/audit decisions together;
+/// this is no second cache or lifecycle authority. Bare terminal-only readers
+/// carry None and cannot mint physical execution merely from identity names.
 struct ClaimedSnapshotAuthority {
     run_id: RunId,
     thread_id: ThreadId,
     epoch: u64,
+    prefix: Option<RunRecoverySnapshot>,
 }
 
 #[must_use]
@@ -177,17 +207,31 @@ const fn claimed_snapshot_execution_admission(
     run_matches: bool,
     thread_matches: bool,
     epoch_matches: bool,
+    prefix_installed: bool,
 ) -> bool {
-    run_matches && thread_matches && epoch_matches
+    run_matches && thread_matches && epoch_matches && prefix_installed
 }
 
 impl ClaimedSnapshotAuthority {
-    fn installed(claim: &RunClaim, thread_id: &ThreadId) -> Self {
+    fn installed(
+        claim: &RunClaim,
+        thread_id: &ThreadId,
+        prefix: Option<RunRecoverySnapshot>,
+    ) -> Self {
         Self {
             run_id: claim.run_id.clone(),
             thread_id: thread_id.clone(),
             epoch: claim.epoch,
+            prefix,
         }
+    }
+
+    fn prefix(&self) -> Result<&RunRecoverySnapshot, Error> {
+        self.prefix.as_ref().ok_or_else(|| {
+            Error::Dispatch(crate::DispatchError::Rejected(
+                "physical execution requires its installed committed recovery prefix".into(),
+            ))
+        })
     }
 
     fn admits(&self, claim: &RunClaim, thread_id: &ThreadId) -> bool {
@@ -195,24 +239,46 @@ impl ClaimedSnapshotAuthority {
             self.run_id == claim.run_id,
             self.thread_id == *thread_id,
             self.epoch == claim.epoch,
+            self.prefix.is_some(),
         )
     }
 }
 
-/// Select whether the executor may prove that this claim can continue one
-/// already-committed remote operation. A recovered execution claim and a fresh
-/// durable-cancellation claim both inherit an earlier physical responsibility;
-/// ordinary fresh execution must not inspect continuation state.
+/// Only recovered execution can reattach to a committed remote operation.
+/// A cancellation can send a new remote mutation, so it must wait for the
+/// ordinary predecessor fence even when it has the exact task reference.
 fn select_physical_attempt_recovery(
     recovered: bool,
     cancellation_requested: bool,
     continuation: impl FnOnce() -> AttemptRecoveryMode,
 ) -> AttemptRecoveryMode {
-    if recovered || cancellation_requested {
+    if recovered && !cancellation_requested {
         continuation()
     } else {
         AttemptRecoveryMode::RequirePredecessorQuiescence
     }
+}
+
+fn require_remote_reattachment(
+    reader: &Arc<dyn CommittedThreadView>,
+    claimed: &Claimed,
+    activation: &awaken_runtime_contract::RunActivation,
+    executor: &dyn RunAttemptExecutor,
+) -> Result<(), Error> {
+    let recovered = RuntimeRunContext::new().with_reader(reader.clone());
+    let run_id = claimed.request.run_id();
+    if !claimed.recovered
+        || !claimed.pending.is_empty()
+        || reader.run_state(run_id) != Some(RunState::Running)
+        || reader.resume_ticket(run_id).is_some()
+        || executor.physical_attempt_recovery(activation, &recovered)
+            != AttemptRecoveryMode::ContinueDurableRemoteOperation
+    {
+        return Err(Error::ResolutionNotReady(
+            "remote reattachment requires one exact accepted operation".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[async_trait::async_trait]
@@ -314,7 +380,7 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
         use awaken_agent_contract::thread::read::recovery::LoadedRunRecovery;
 
         let claim = RunClaim::from(&claimed.lease);
-        if let Some(projection) = &self.recovery_projection {
+        let prefix = if let Some(projection) = &self.recovery_projection {
             let cached = self
                 .recovery_history
                 .as_ref()
@@ -323,13 +389,14 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
             let session = claimed.request.session_thread_id();
             let loaded = match &self.recovery_source {
                 Some(source) => source
+                    .read_source()
                     .load_recovery(session, thread_id, &claim.run_id, cached_prefix)
                     .await
                     .map_err(|error| crate::DispatchError::Rejected(error.to_string()))?,
                 None => {
                     match &self.ports {
                         ExecutionAuthority::Remote { checkpoints, .. } => checkpoints,
-                        ExecutionAuthority::Local(_) => {
+                        ExecutionAuthority::Local { .. } => {
                             return Err(crate::Error::Dispatch(crate::DispatchError::Rejected(
                                 "local recovery projection requires its committed recovery source"
                                     .into(),
@@ -369,10 +436,15 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
                 }
             };
             projection
-                .install_cached(&claim, thread_id, snapshot, prefix)
+                .install_cached(&claim, thread_id, snapshot.clone(), prefix)
                 .map_err(|error| crate::DispatchError::Rejected(error.to_string()))?;
-        }
-        Ok(ClaimedSnapshotAuthority::installed(&claim, thread_id))
+            Some(snapshot)
+        } else {
+            None
+        };
+        Ok(ClaimedSnapshotAuthority::installed(
+            &claim, thread_id, prefix,
+        ))
     }
 
     async fn refresh_local_recovery_projection(
@@ -385,6 +457,7 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
             return Ok(());
         };
         let snapshot = source
+            .read_source()
             .recovery_snapshot(thread_id, run_id)
             .await
             .map_err(|error| {
@@ -404,15 +477,13 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
     /// its `Claimed.recovered` receipt through the same claim-fenced Thread
     /// commit used by the Run, so a failed marker commit prevents unobservable
     /// re-execution and is retried by the existing lease recovery path.
-    async fn commit_recovered_attempt(&self, claimed: &Claimed) -> Result<(), Error> {
-        let run_id = claimed.request.run_id();
-        let disposition = recovered_attempt_disposition(
-            claimed.recovered,
-            run_id,
-            self.reader.run_state(run_id).as_ref(),
-            self.reader.resume_ticket(run_id),
-            &claimed.pending,
-        )?;
+    async fn commit_recovered_attempt(
+        &self,
+        claimed: &Claimed,
+        prefix: &RunRecoverySnapshot,
+    ) -> Result<(), Error> {
+        let disposition =
+            recovered_attempt_disposition(claimed.recovered, prefix, &claimed.pending)?;
         let Some(disposition) = disposition else {
             return Ok(());
         };
@@ -445,71 +516,6 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
         Ok(())
     }
 
-    /// Wire a worker to its runtime, dispatch store, and durable commit boundary.
-    /// The `commit` handle is the single source of durable truth: it is the
-    /// commit coordinator the runtime writes through *and* the read port the
-    /// worker consults for the ticket and run record (G6 same-source wiring).
-    pub fn new<C>(
-        runtime: Arc<Runtime>,
-        store: Arc<S>,
-        commit: Arc<C>,
-        owner: impl Into<String>,
-    ) -> Self
-    where
-        C: OperationCoordinator + CommittedThreadView + RunRecoverySource + Send + Sync + 'static,
-        S: LocalWorkerDispatch,
-    {
-        // Both erased write ports retain this same actual authority. In
-        // particular, installing a projection cannot fabricate operation CAS.
-        let base_commit: Arc<dyn CommitCoordinator> = commit.clone();
-        let guard: Arc<dyn DispatchCommitAuthority> = store.clone();
-        let claimed_commit = Arc::new(GuardedRunCommit::new(commit.clone(), guard));
-        let recovery_source: Arc<dyn RunRecoverySource> = commit;
-        let projection = Arc::new(crate::RecoveryProjection::new());
-        let reader: Arc<dyn CommittedThreadView> = projection.clone();
-        let ports = ExecutionAuthority::Local(store.clone());
-        let mut worker = construct_dispatch_worker(
-            runtime,
-            store,
-            base_commit,
-            reader,
-            owner,
-            ports,
-            WorkerCommit::Versioned(claimed_commit),
-        );
-        worker.recovery_projection = Some(projection);
-        worker.recovery_source = Some(recovery_source);
-        worker
-    }
-
-    /// Build a worker when the write and read sides are already erased behind
-    /// their domain interfaces. This is the normal composition for a child Run:
-    /// it inherits the parent's durable commit/history authority but owns a
-    /// distinct dispatch row, claim, lease, and recovery lifecycle.
-    pub fn from_parts(
-        runtime: Arc<Runtime>,
-        store: Arc<S>,
-        commit: Arc<dyn CommitCoordinator>,
-        reader: Arc<dyn CommittedThreadView>,
-        owner: impl Into<String>,
-    ) -> Self
-    where
-        S: LocalWorkerDispatch,
-    {
-        let guard: Arc<dyn DispatchCommitAuthority> = store.clone();
-        let claimed_commit = Arc::new(GuardedRunCommit::from_plain(commit.clone(), guard));
-        let ports = ExecutionAuthority::Local(store.clone());
-        construct_dispatch_worker(
-            runtime,
-            store,
-            commit,
-            reader,
-            owner,
-            ports,
-            WorkerCommit::Embedded(claimed_commit),
-        )
-    }
-
     /// Inherit the same attempt capabilities as direct execution. The worker
     /// still replaces commit authority with the exact claim fence; a supplied
     /// cancellation token is preserved so parent cancellation reaches a live
@@ -533,11 +539,11 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
     /// dispatch queue. Parent and child Runs may share a Session slot, while
     /// each claimed execution retains its own fenced model admission.
     #[must_use]
-    pub fn with_claimed_model_request_gate_factory(
+    pub fn with_claimed_run_context_factory(
         mut self,
-        factory: crate::ClaimedModelRequestGateFactory,
+        factory: crate::ClaimedRunContextFactory,
     ) -> Self {
-        self.exec = self.exec.with_claimed_model_request_gate(factory);
+        self.exec = self.exec.with_claimed_run_context(factory);
         self
     }
 
@@ -571,7 +577,8 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
         mut self,
         projection: Arc<crate::RecoveryProjection>,
     ) -> Result<Self, Error> {
-        if matches!(self.ports, ExecutionAuthority::Local(_)) && self.recovery_source.is_none() {
+        if matches!(self.ports, ExecutionAuthority::Local { .. }) && self.recovery_source.is_none()
+        {
             return Err(Error::Dispatch(crate::DispatchError::Rejected(
                 "local recovery projection requires its committed recovery source at construction"
                     .into(),
@@ -679,7 +686,8 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
         &self.runtime
     }
 
-    #[cfg(feature = "test-support")]
+    /// The exact configured execution reader, also used by canonical child
+    /// assembly. This is the existing view, never another recovery source.
     pub fn committed_reader(&self) -> Arc<dyn CommittedThreadView> {
         Arc::clone(&self.reader)
     }
@@ -752,7 +760,7 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
         }
         let grants = match &self.ports {
             ExecutionAuthority::Remote { credentials, .. } => Some(credentials.clone()),
-            ExecutionAuthority::Local(_) => None,
+            ExecutionAuthority::Local { .. } => None,
         };
         // A registered Worker's attempt always carries its claim-bound grant
         // port: brokered candidates hold no binding but obtain their grants
@@ -797,11 +805,21 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
         } else {
             let inner_checkpoint = ctx.stream_checkpoint.clone();
             let checkpoint = match &self.ports {
-                ExecutionAuthority::Local(guard) => crate::FencedStreamCheckpointStore::new(
-                    inner_checkpoint,
-                    guard.clone(),
-                    claim.clone(),
-                ),
+                ExecutionAuthority::Local {
+                    dispatch,
+                    checkpoint,
+                } => {
+                    let source = inner_checkpoint.map(|store| {
+                        checkpoint
+                            .as_ref()
+                            .filter(|source| source.matches(&store))
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                awaken_dispatch_erasure::CheckpointSource::unshared(store)
+                            })
+                    });
+                    crate::FencedStreamCheckpointStore::new(source, dispatch.clone(), claim.clone())
+                }
                 ExecutionAuthority::Remote { checkpoints, .. } => {
                     crate::FencedStreamCheckpointStore::remote(checkpoints.clone(), claim.clone())
                 }
@@ -1040,7 +1058,6 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
                         store: self.store.as_ref(),
                         execution_authority: &self.ports,
                         settlement_observer: self.settlement_observer.as_deref(),
-                        recovery_source: self.recovery_source.as_deref(),
                         reservation_ttl_ms: self.lease_ms,
                     },
                 )
@@ -1079,6 +1096,7 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
         let mut all_pending: Vec<String> = claimed
             .pending
             .iter()
+            .filter(|p| p.is_delivery())
             .map(|p| p.message_id.clone())
             .collect();
 
@@ -1235,13 +1253,23 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
             ))
         })?;
 
+        let attempt_executor = self.attempt_executor();
+        let remote_reattachment_only = self.exec.remote_reattachment_only();
+        if remote_reattachment_only {
+            require_remote_reattachment(
+                &self.reader,
+                &claimed,
+                &activation,
+                attempt_executor.as_ref(),
+            )?;
+        }
         // A native replacement attempt may execute only after its durable
         // reschedule receipt crossed the exact claim epoch. Committed terminal
         // recovery and opaque ACP terminalization returned above and therefore
         // never fabricate a retry edge.
-        self.commit_recovered_attempt(&claimed).await?;
+        self.commit_recovered_attempt(&claimed, claimed_snapshot.prefix()?)
+            .await?;
 
-        let attempt_executor = self.attempt_executor();
         if !claimed.request.placement.required_credentials.is_empty() {
             let resolver = self.worker_credential_resolver.as_ref().ok_or_else(|| {
                 Error::Execution(awaken_runtime_contract::execution::Error::Execution(
@@ -1311,7 +1339,12 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
         if let Some(executor) = &model_executor {
             execution_context = execution_context.with_model_executor(executor.clone());
         }
-        let state = match self.reader.resume_ticket(&run_id) {
+        let prefix = claimed_snapshot.prefix()?;
+        let state = match prefix
+            .answerable_ticket(&run_id)
+            .map_err(|error| Error::Dispatch(crate::DispatchError::Rejected(error.to_string())))?
+            .cloned()
+        {
             // A committed ScheduledAction (ADR-0020): the system performs the
             // deferred action, not waits for external input. This also covers a
             // crash recovery of a scheduled await (no pending input is expected).
@@ -1347,25 +1380,26 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
                     }
                 }
             }
-            // The run is awaiting. Deliver only input whose correlation matches the
-            // committed ticket; input for a superseded ticket (stale) is dropped
-            // without delivery. Input that already drove a committed resume left a
-            // ticket with a different correlation (or none), so it is never
-            // re-applied (ADR-0010).
+            // The same installed prefix owns both this ticket and exact
+            // ResumeApplied evidence. A later Await may reuse correlation/call
+            // bytes: already-applied operation ids are cleanup-only, never an
+            // answer to that later ticket (ADR-0010).
             Some(ticket) => {
-                let matched = claimed
-                    .pending
-                    .iter()
-                    .find(|input| {
-                        pending_input_admission(false, Some(&ticket), input)
-                            == PendingInputAdmission::Deliver
-                    })
-                    .cloned();
+                let mut matched = None;
+                for input in &claimed.pending {
+                    if awaiting_input_admission(prefix, &ticket, input)?
+                        == PendingInputAdmission::Deliver
+                        && matched.is_none()
+                    {
+                        matched = Some(input.clone());
+                    }
+                }
                 match matched {
                     Some(input) => {
-                        let command = ResumeCommand::from_ticket(&ticket, input.result, now_ms)
+                        let delivery = input.delivery()?.clone();
+                        let command = ResumeCommand::from_ticket(&ticket, delivery.result, now_ms)
                             .with_operation_id(input.message_id.clone())
-                            .with_context_messages(input.context_messages);
+                            .with_context_messages(delivery.context_messages);
                         let resume_executor = attempt_executor.clone();
                         let resume_activation = activation.clone();
                         match self
@@ -1374,7 +1408,9 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
                                     claimed: &claimed,
                                     claimed_snapshot: &claimed_snapshot,
                                     context: &execution_context,
-                                    live_input: attempt_executor.capabilities().live_input,
+                                    live_input: attempt_executor
+                                        .capabilities_for_activation(&claimed.request.activation)?
+                                        .live_input,
                                     recovery_mode:
                                         AttemptRecoveryMode::RequirePredecessorQuiescence,
                                     clock: clock.clone(),
@@ -1433,18 +1469,21 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
                     // another Run's bound input from the Thread inbox: two queued
                     // continuations on one Thread must remain one-to-one.
                     let thread = claimed.request.thread_id().clone();
-                    let unbound: Vec<PendingInput> = self
-                        .store
-                        .list(&thread)
-                        .await?
-                        .into_iter()
-                        .map(|r| r.input)
-                        .filter(|input| {
-                            input.run_id.0.is_empty()
-                                && pending_input_admission(false, None, input)
-                                    == PendingInputAdmission::Deliver
-                        })
-                        .collect();
+                    let unbound: Vec<PendingInput> = if remote_reattachment_only {
+                        Vec::new()
+                    } else {
+                        self.store
+                            .list(&thread)
+                            .await?
+                            .into_iter()
+                            .map(|r| r.input)
+                            .filter(|input| {
+                                input.run_id.0.is_empty()
+                                    && pending_input_admission(false, None, input, false)
+                                        == PendingInputAdmission::Deliver
+                            })
+                            .collect()
+                    };
                     let mut activation = activation;
                     // Prepend each immediate fresh *input*. Claimed input with a
                     // correlation belongs to an awaiting ticket and is deliberately
@@ -1456,12 +1495,12 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
                         .pending
                         .iter()
                         .filter(|input| {
-                            pending_input_admission(false, None, input)
+                            pending_input_admission(false, None, input, false)
                                 == PendingInputAdmission::Deliver
                         })
                         .chain(unbound.iter())
                     {
-                        if let ResumeResult::Input(text) = &input.result {
+                        if let ResumeResult::Input(text) = &input.delivery()?.result {
                             activation.input.insert(
                                 at,
                                 Message {
@@ -1483,6 +1522,13 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
                                 .physical_attempt_recovery(&activation, &execution_context)
                         },
                     );
+                    if remote_reattachment_only
+                        && recovery_mode != AttemptRecoveryMode::ContinueDurableRemoteOperation
+                    {
+                        return Err(Error::ResolutionNotReady(
+                            "remote reattachment lost its committed task".into(),
+                        ));
+                    }
                     let execute_executor = attempt_executor.clone();
                     match self
                         .run_physical_attempt(
@@ -1490,7 +1536,9 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
                                 claimed: &claimed,
                                 claimed_snapshot: &claimed_snapshot,
                                 context: &execution_context,
-                                live_input: attempt_executor.capabilities().live_input,
+                                live_input: attempt_executor
+                                    .capabilities_for_activation(&claimed.request.activation)?
+                                    .live_input,
                                 recovery_mode,
                                 clock: clock.clone(),
                                 execution_capacity: execution_capacity.as_ref(),
@@ -1598,22 +1646,28 @@ impl Drop for DriveTimer<'_> {
 /// execute; an unmatched ticket is simply returned to Awaiting.
 fn recovered_attempt_disposition(
     recovered: bool,
-    run_id: &RunId,
-    state: Option<&RunState>,
-    ticket: Option<awaken_agent_contract::agent::awaiting::ResumeTicket>,
+    prefix: &RunRecoverySnapshot,
     pending: &[PendingInput],
 ) -> Result<Option<RunDisposition>, Error> {
+    let run_id = &prefix.claimed_run_id;
+    let state = prefix
+        .run_record(run_id)
+        .map_err(|error| Error::Dispatch(crate::DispatchError::Rejected(error.to_string())))?
+        .map(|record| &record.state);
+    let ticket = prefix
+        .answerable_ticket(run_id)
+        .map_err(|error| Error::Dispatch(crate::DispatchError::Rejected(error.to_string())))?;
     if !recovered || matches!(state, Some(RunState::Ended(_))) {
         return Ok(None);
     }
     match (state, ticket) {
         (Some(RunState::Awaiting), Some(ticket)) => {
-            let will_execute = ticket.reason() == AwaitReason::ScheduledAction
-                || pending.iter().any(|input| {
-                    pending_input_admission(false, Some(&ticket), input)
-                        == PendingInputAdmission::Deliver
-                });
-            Ok(will_execute.then(|| RunDisposition::awaiting(ticket)))
+            let mut will_execute = ticket.reason() == AwaitReason::ScheduledAction;
+            for input in pending {
+                will_execute |= awaiting_input_admission(prefix, ticket, input)?
+                    == PendingInputAdmission::Deliver;
+            }
+            Ok(will_execute.then(|| RunDisposition::awaiting(ticket.clone())))
         }
         (Some(RunState::Awaiting), None) => {
             Err(Error::Dispatch(crate::DispatchError::Rejected(format!(
@@ -1636,6 +1690,9 @@ fn recovered_attempt_disposition(
 enum PendingInputAdmission {
     Deliver,
     ConsumedByCommittedTruth,
+    /// This slice has no installed durable boundary consumer. Never reinterpret
+    /// Operator as a resume or report it consumed; the original settle owns it.
+    RetainUnsupportedOperator,
 }
 
 #[must_use]
@@ -1644,8 +1701,9 @@ const fn classify_pending_input_admission(
     committed_ticket_exists: bool,
     correlation_matches_ticket: bool,
     input_is_unbound: bool,
+    exact_resume_applied: bool,
 ) -> PendingInputAdmission {
-    if committed_terminal {
+    if committed_terminal || exact_resume_applied {
         PendingInputAdmission::ConsumedByCommittedTruth
     } else if committed_ticket_exists {
         if correlation_matches_ticket {
@@ -1661,21 +1719,55 @@ const fn classify_pending_input_admission(
 }
 
 /// One committed-truth rule shared by fresh execution, awaiting resume and
-/// recovery. A bound signal remains deliverable only while the current ticket
-/// retains its exact correlation; a commit that ends the Run or advances the
-/// ticket makes the old signal a settlement-cleanup concern, never executable
-/// input. Unbound input is admitted only to a fresh Run.
+/// recovery. Terminal or exact applied-operation truth makes a signal an
+/// original settlement concern even if a later ticket reuses its correlation.
+/// Unbound input is admitted only to a fresh Run. The applied bool is derived
+/// only from the same complete prefix used to select the awaiting ticket.
 fn pending_input_admission(
     committed_terminal: bool,
     ticket: Option<&awaken_agent_contract::agent::awaiting::ResumeTicket>,
     input: &PendingInput,
+    exact_resume_applied: bool,
 ) -> PendingInputAdmission {
+    let Ok(delivery) = input.delivery() else {
+        return PendingInputAdmission::RetainUnsupportedOperator;
+    };
     classify_pending_input_admission(
         committed_terminal,
         ticket.is_some(),
-        ticket.is_some_and(|ticket| ticket.correlation_id == input.correlation_id),
-        input.correlation_id.is_empty(),
+        ticket.is_some_and(|ticket| ticket.correlation_id == delivery.correlation_id),
+        delivery.correlation_id.is_empty(),
+        exact_resume_applied,
     )
+}
+
+fn awaiting_input_admission(
+    prefix: &RunRecoverySnapshot,
+    ticket: &awaken_agent_contract::agent::awaiting::ResumeTicket,
+    input: &PendingInput,
+) -> Result<PendingInputAdmission, Error> {
+    let reject = |message: String| Error::Dispatch(crate::DispatchError::Rejected(message));
+    if input.run_id != prefix.claimed_run_id
+        || input.thread_id != prefix.thread_id
+        || ticket.run_id != prefix.claimed_run_id
+        || ticket.thread_id != prefix.thread_id
+    {
+        return Err(reject(
+            "pending input differs from its installed claimed recovery prefix".into(),
+        ));
+    }
+    let Ok(delivery) = input.delivery() else {
+        return Ok(PendingInputAdmission::RetainUnsupportedOperator);
+    };
+    let applied = if delivery.correlation_id.is_empty() {
+        false
+    } else {
+        prefix
+            .applied_resume_operation(&input.run_id, &delivery.correlation_id, &input.message_id)
+            .map_err(|error| reject(error.to_string()))?
+            .is_some()
+    };
+    Ok(pending_input_admission(false, Some(ticket), input, applied))
 }
 
 /// Map a settled executor state to the dispatch outcome the worker commits.
@@ -1699,13 +1791,19 @@ fn settle_outcome(state: &RunState) -> Result<DispatchOutcome, Error> {
 
 /// Every topology supplies its required authority before any claim is driven.
 enum ExecutionAuthority {
-    Local(Arc<dyn LocalWorkerDispatch>),
+    Local {
+        dispatch: Arc<dyn LocalWorkerDispatch>,
+        checkpoint: Option<awaken_dispatch_erasure::CheckpointSource>,
+    },
     Remote {
         checkpoints: Arc<dyn ClaimedCheckpointTransport>,
         credentials: Arc<dyn WorkerCredentialGrantTransport>,
     },
 }
 impl DispatchWorker<AnyDispatchStore> {
+    /// Remote bindings load their required signed claim-scoped prefix. An
+    /// erased Local binding remains terminal-only without a recovery source;
+    /// identity labels alone cannot authorize physical execution.
     pub fn from_binding(
         runtime: Arc<Runtime>,
         binding: DispatchBinding,
@@ -1741,7 +1839,12 @@ impl DispatchWorker<AnyDispatchStore> {
         owner: impl Into<String>,
     ) -> Self
     where
-        C: OperationCoordinator + CommittedThreadView + RunRecoverySource + Send + Sync + 'static,
+        C: OperationCoordinator
+            + CommittedThreadView
+            + awaken_dispatch_contract::ClaimedRunRecoverySource
+            + Send
+            + Sync
+            + 'static,
     {
         let projection = Arc::new(crate::RecoveryProjection::new());
         let local = binding.local_owner().is_some();
@@ -1764,7 +1867,7 @@ impl DispatchWorker<AnyDispatchStore> {
         );
         if local {
             worker.recovery_projection = Some(projection);
-            worker.recovery_source = Some(commit);
+            worker.recovery_source = Some(WorkerRecoverySource::Bound(commit));
         }
         worker
     }
@@ -1782,7 +1885,10 @@ fn construct_bound_dispatch_worker(
 ) -> DispatchWorker<AnyDispatchStore> {
     let ports = match binding.placement() {
         DispatchTopology::Local(local) | DispatchTopology::Coordinator { owner: local, .. } => {
-            ExecutionAuthority::Local(local.clone())
+            ExecutionAuthority::Local {
+                dispatch: local.clone(),
+                checkpoint: local.stream_checkpoint_source(),
+            }
         }
         DispatchTopology::Remote {
             checkpoints,
@@ -1824,12 +1930,23 @@ fn construct_dispatch_worker<S: Dispatch + 'static>(
     claimed_commit: WorkerCommit,
 ) -> DispatchWorker<S> {
     let attempt_executor: Arc<dyn RunAttemptExecutor> = runtime.clone();
+    let mut exec = WorkerContext::new(commit.clone()).with_reader(reader.clone());
+    if let ExecutionAuthority::Local {
+        checkpoint: Some(source),
+        ..
+    } = &ports
+    {
+        // Install this Worker's raw selected source before inherited Context
+        // erasure. with_context keeps this handle and discards a parent's
+        // already-fenced one; each attempt wraps only its own claim below.
+        exec = exec.with_stream_checkpoint(source.store());
+    }
     DispatchWorker {
         runtime,
         attempt_executor: awaken_sync::LeafRwLock::new(attempt_executor),
         store,
         ports,
-        exec: WorkerContext::new(commit.clone()).with_reader(reader.clone()),
+        exec,
         reader,
         claimed_commit,
         recovery_projection: None,
@@ -1859,10 +1976,56 @@ impl ExecutionAuthority {
             return Ok(None);
         }
         match self {
-            Self::Local(store) => Ok(store
+            Self::Local { dispatch, .. } => Ok(dispatch
                 .acquire_session_run_reservation_authority(claim)
                 .await?),
             Self::Remote { .. } => Ok(None),
+        }
+    }
+}
+
+#[cfg(test)]
+mod operator_retention_tests {
+    use super::*;
+    #[test]
+    fn operator_is_neither_resume_nor_consumed_without_its_boundary_owner() {
+        use awaken_agent_contract::agent::operator_input::{OperatorInput, OperatorInputPosition};
+        // R1 queued Operator has no installed boundary consumer in this slice.
+        // For every ticket/terminal/applied-resume boolean it stays explicit
+        // RetainUnsupported, never a fabricated Delivery/ResumeApplied receipt.
+        // Original Done settlement independently owns all same-Run deletion.
+        let input = PendingInput {
+            message_id: "operator".into(),
+            run_id: RunId("r".into()),
+            thread_id: ThreadId("t".into()),
+            available_at_ms: None,
+            payload: awaken_dispatch_contract::PendingInputPayload::Operator {
+                position: OperatorInputPosition {
+                    admitted_revision: 1,
+                    event_ordinal: 0,
+                },
+                input: OperatorInput::Pause {},
+            },
+        };
+        let ticket = awaken_agent_contract::agent::awaiting::ResumeTicket::new(
+            "c",
+            input.run_id.clone(),
+            input.thread_id.clone(),
+            "snapshot",
+            "catalog",
+            awaken_agent_contract::agent::awaiting::AwaitTarget::Pause(
+                awaken_agent_contract::agent::awaiting::PauseReason::Manual,
+            ),
+        );
+        for terminal in [false, true] {
+            for applied in [false, true] {
+                for ticket in [None, Some(&ticket)] {
+                    assert_eq!(
+                        pending_input_admission(terminal, ticket, &input, applied),
+                        PendingInputAdmission::RetainUnsupportedOperator
+                    );
+                }
+            }
         }
     }
 }
@@ -1878,62 +2041,54 @@ mod tests {
 mod exhaustive {
     use super::*;
 
-    /// @exhaustive bool(2) x bool(2) x bool(2) x bool(2) = 16
+    /// @exhaustive bool(2) x bool(2) x bool(2) x bool(2) x bool(2) = 32
     /// @obligation remote_worker.pending_signal_is_consumed_by_commit
     /// @obligation tool_result.terminal_run_rejects_late_result
     #[test]
     fn pending_signal_is_deliverable_only_without_consuming_commit() {
-        // Causes: C1 committed truth is terminal; C2 it retains an awaiting ticket;
-        // C3 the signal matches that exact ticket; C4 the input is unbound. Effects:
-        // E1 deliver only for a nonterminal exact ticket match or a nonterminal fresh
-        // unbound input; E2 every terminal, stale-correlation, and orphan-bound signal
-        // is consumed logically by committed truth and can only be deleted by the
-        // existing settlement transaction. Rules: R1=C1=>E2; R2=!C1+C2+C3=>E1;
-        // R3=!C1+C2+!C3=>E2; R4=!C1+!C2+C4=>E1;
-        // R5=!C1+!C2+!C4=>E2. C4 is irrelevant while C2 is true.
-        for terminal in [false, true] {
-            for ticket in [false, true] {
-                for correlation_matches in [false, true] {
-                    for unbound in [false, true] {
-                        let disposition = classify_pending_input_admission(
-                            terminal,
-                            ticket,
-                            correlation_matches,
-                            unbound,
-                        );
-                        assert_eq!(
-                            disposition == PendingInputAdmission::Deliver,
-                            !terminal && ((ticket && correlation_matches) || (!ticket && unbound))
-                        );
-                    }
-                }
-            }
+        // Terminal or exact applied-operation evidence dominates correlation
+        // reuse. Without either, the original ticket/unbound admission law stays
+        // unchanged. The exact-audit bool comes only from the same-prefix helper.
+        for mask in 0_u8..32 {
+            let terminal = mask & 1 != 0;
+            let ticket = mask & 2 != 0;
+            let correlation_matches = mask & 4 != 0;
+            let unbound = mask & 8 != 0;
+            let applied = mask & 16 != 0;
+            assert_eq!(
+                classify_pending_input_admission(
+                    terminal,
+                    ticket,
+                    correlation_matches,
+                    unbound,
+                    applied
+                ) == PendingInputAdmission::Deliver,
+                !terminal && !applied && ((ticket && correlation_matches) || (!ticket && unbound))
+            );
         }
     }
 
-    /// @exhaustive bool(2) x bool(2) x bool(2) = 8
+    /// @exhaustive bool(2) x bool(2) x bool(2) x bool(2) = 16
     /// @obligation remote_worker.execution_requires_claimed_snapshot
     #[test]
     fn claimed_snapshot_execution_requires_exact_identity() {
-        // Causes: C1 Run identity matches; C2 Thread identity matches; C3 claim
-        // epoch matches. Effect E1 permits the already claim-fenced physical
-        // executor boundary. Every other combination is E2 rejection. Decision
-        // rule R1=C1+C2+C3=>E1; the seven complementary Boolean combinations all
-        // imply E2. Token construction remains private to the successful recovery
-        // installation path, so no caller can bypass this production reducer.
-        for run_matches in [false, true] {
-            for thread_matches in [false, true] {
-                for epoch_matches in [false, true] {
-                    assert_eq!(
-                        claimed_snapshot_execution_admission(
-                            run_matches,
-                            thread_matches,
-                            epoch_matches
-                        ),
-                        run_matches && thread_matches && epoch_matches
-                    );
-                }
-            }
+        // E1 exact Run+Thread+epoch AND an actually installed prefix; every
+        // complementary row refuses physical execution. Bare terminal-only
+        // readers cannot mint this proof by supplying the three identity names.
+        for mask in 0_u8..16 {
+            let run_matches = mask & 1 != 0;
+            let thread_matches = mask & 2 != 0;
+            let epoch_matches = mask & 4 != 0;
+            let installed = mask & 8 != 0;
+            assert_eq!(
+                claimed_snapshot_execution_admission(
+                    run_matches,
+                    thread_matches,
+                    epoch_matches,
+                    installed
+                ),
+                run_matches && thread_matches && epoch_matches && installed
+            );
         }
     }
 }

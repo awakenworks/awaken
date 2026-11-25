@@ -23,14 +23,14 @@ pub use terminal_quiescence::{ResidentAttempt, RootAttempt};
 
 use std::sync::Arc;
 
-use awaken_agent_contract::agent::awaiting::{AwaitTarget, ResumeTicket};
+use awaken_agent_contract::agent::awaiting::{AwaitTarget, PauseReason, ResumeTicket};
 use awaken_agent_contract::agent::message::Role;
 use awaken_agent_contract::agent::run::{Id as RunId, RunState};
 use awaken_agent_contract::agent::thread::Id as ThreadId;
 use awaken_agent_contract::thread::read::committed_thread_view::CommittedThreadView as _;
 use awaken_agent_contract::thread::read::recovery::RunRecoverySource as _;
 use awaken_dispatch_contract::{
-    DispatchControlReads as _, DispatchEnqueue as _, DispatchReads as _, PendingInput,
+    DispatchControlReads as _, DispatchEnqueue as _, DispatchReads as _,
     SessionContinuationOutbox as _, SessionRunReservations as _,
 };
 use awaken_dispatch_erasure::AnyCoordinatorDispatch;
@@ -307,8 +307,18 @@ impl CoordinatedThreads {
             .clone();
         if matches!(
             command.reply,
-            awaken_session_contract::SessionThreadToolReply::Input(_)
+            awaken_session_contract::SessionThreadToolReply::Continue
+                | awaken_session_contract::SessionThreadToolReply::Input(_)
         ) {
+            if matches!(
+                command.reply,
+                awaken_session_contract::SessionThreadToolReply::Continue
+            ) && !matches!(ticket.target(), AwaitTarget::Pause(PauseReason::Manual))
+            {
+                return Err(RunError::bad_request(
+                    "Session Continue requires the exact manual-pause ticket",
+                ));
+            }
             if ticket.call_id().unwrap_or_default() != command.tool_use_id {
                 return Err(RunError::bad_request(
                     "Session input call identity differs from its ticket",
@@ -378,26 +388,31 @@ impl CoordinatedThreads {
     ) -> Result<awaken_session_contract::SessionThreadToolReplyFence, RunError> {
         // Resolve topology before SessionApplication opens a reply activity.
         self.owner()?;
-        let (thread_id, _ticket) = match self.validated_session_thread_tool_reply(command).await {
-            Ok(active) => active,
-            Err(active_error) => match self.session_thread_tool_reply_receipt(command).await? {
-                SessionReplyReceipt::Exact => {
-                    return Ok(awaken_session_contract::SessionThreadToolReplyFence {
-                        activity:
-                            awaken_session_contract::SessionThreadToolReplyActivity::Session {
-                                prior_epoch: None,
-                            },
-                        already_applied: true,
-                    });
-                }
-                SessionReplyReceipt::Conflict => {
-                    return Err(RunError::bad_request(
-                        "Session Thread awaiting correlation was answered by another reply operation",
-                    ));
-                }
-                SessionReplyReceipt::Absent => return Err(active_error),
-            },
+        use awaken_session_contract::{
+            SessionThreadToolReplyFence, SessionThreadToolReplyObservation as Observation,
         };
+        let receipt = self.session_thread_tool_reply_receipt(command).await?;
+        match receipt {
+            SessionReplyReceipt::Exact => {
+                return Ok(SessionThreadToolReplyFence {
+                    activity: awaken_session_contract::SessionThreadToolReplyActivity::Session {
+                        prior_epoch: None,
+                    },
+                    observation: Observation::Applied,
+                });
+            }
+            SessionReplyReceipt::Staged(activity) => {
+                return Ok(SessionThreadToolReplyFence {
+                    activity,
+                    observation: Observation::Staged,
+                });
+            }
+            SessionReplyReceipt::Absent | SessionReplyReceipt::Conflict => {}
+        }
+        // A later committed await may reuse provider correlation/call bytes.
+        // Its new version/operation may be fresh; old exact receipts above
+        // never deliver into it. Ordinary current-ticket checks still own this.
+        let (thread_id, _) = self.validated_session_thread_tool_reply(command).await?;
         let parent = ThreadId(command.session_id.to_string());
         let dispatch = self
             .owner()?
@@ -409,7 +424,7 @@ impl CoordinatedThreads {
         let activity = reply_dispatch_activity(dispatch.as_ref(), &thread_id, &parent)?;
         Ok(awaken_session_contract::SessionThreadToolReplyFence {
             activity,
-            already_applied: false,
+            observation: awaken_session_contract::SessionThreadToolReplyObservation::Fresh,
         })
     }
 
@@ -426,29 +441,18 @@ impl CoordinatedThreads {
             fence,
             session_activity_epoch,
         } = delivery;
-        let (thread_id, ticket) = match self.validated_session_thread_tool_reply(&command).await {
-            Ok(_) if fence.already_applied => {
-                return Err(RunError::internal(
-                    "Session Thread reply became active after an applied-receipt fence",
+        match self.session_thread_tool_reply_receipt(&command).await? {
+            SessionReplyReceipt::Exact | SessionReplyReceipt::Staged(_) => return Ok(()),
+            SessionReplyReceipt::Absent if !fence.is_fresh() => {
+                return Err(RunError::unavailable(
+                    "original reply intake evidence changed after its observed fence",
                 ));
             }
-            Ok(active) => active,
-            Err(active_error) => match self.session_thread_tool_reply_receipt(&command).await? {
-                SessionReplyReceipt::Exact => return Ok(()),
-                SessionReplyReceipt::Conflict => {
-                    return Err(RunError::bad_request(
-                        "Session Thread awaiting correlation was answered by another reply operation",
-                    ));
-                }
-                SessionReplyReceipt::Absent if fence.already_applied => {
-                    return Err(RunError::internal(
-                        "Session Thread reply receipt disappeared after fencing",
-                    ));
-                }
-                SessionReplyReceipt::Absent => return Err(active_error),
-            },
-        };
-        let result = session_thread_reply_result(&ticket, &command.tool_use_id, &command.reply);
+            SessionReplyReceipt::Absent | SessionReplyReceipt::Conflict => {}
+        }
+        let (thread_id, ticket) = self.validated_session_thread_tool_reply(&command).await?;
+        let input =
+            crate::session_inputs::session_thread_reply_pending_input(&command, Some(&ticket))?;
 
         let store = self.owner()?.clone();
         let parent = ThreadId(command.session_id.to_string());
@@ -475,24 +479,6 @@ impl CoordinatedThreads {
                 epoch,
             )
             .await?
-        };
-        let context_messages = command
-            .accompanying_system
-            .as_ref()
-            .map(|system| crate::session_system_message(command.session_id.as_str(), system))
-            .transpose()
-            .map_err(|error| RunError::bad_request(error.message))?
-            .into_iter()
-            .collect::<Vec<_>>();
-        let message_id = command.delivery_operation_id();
-        let input = PendingInput {
-            message_id,
-            run_id: command.expected_run_id,
-            thread_id,
-            correlation_id: command.expected_correlation_id,
-            available_at_ms: None,
-            result,
-            context_messages,
         };
         store
             .stage_session_resume(
@@ -856,6 +842,7 @@ impl CoordinatedThreads {
                 command.session_id.as_str(),
                 &command.source_thread_id,
                 &command.source_run_id,
+                None,
             )
             .await?;
         agent_message_source::validate(&snapshot, command)
@@ -1249,10 +1236,13 @@ impl awaken_session_execution_contract::SessionCoordinationReads for Coordinated
         &self,
         command: &awaken_session_contract::SessionThreadToolReplyCommand,
     ) -> Result<bool, RunError> {
-        Ok(
-            CoordinatedThreads::session_thread_tool_reply_receipt(self, command).await?
-                == SessionReplyReceipt::Exact,
-        )
+        // The read-only query observes committed ResumeApplied truth only. A
+        // staged intake or an unsettled earlier reply is admission evidence
+        // for the writer path, never a committed receipt or a read refusal.
+        let (receipt, _) = self
+            .committed_session_thread_tool_reply_receipt(command)
+            .await?;
+        Ok(receipt == SessionReplyReceipt::Exact)
     }
 
     async fn source_dispatch_observation(
@@ -1422,7 +1412,11 @@ impl awaken_session_execution_contract::SessionCoordinationReads for Coordinated
             .observe_session_run_admission(&run)
             .await
             .map_err(|error| RunError::unavailable(error.to_string()))?;
-        if let SessionRunAdmissionObservation::Completed { completion, .. } = &observed {
+        if let SessionRunAdmissionObservation::Completed {
+            completion,
+            retained_request,
+        } = &observed
+        {
             let session = command.session_id();
             let thread = command.thread_id();
             if completion.run_id == run
@@ -1431,25 +1425,37 @@ impl awaken_session_execution_contract::SessionCoordinationReads for Coordinated
                     .session_thread_id
                     .as_ref()
                     .is_some_and(|id| id.0 == session.as_str())
-                && let Some(archive) = self
-                    .reads
-                    .archived_run_activation(session.as_str(), &thread, &run)
-                    .await?
-                && archive.full_dispatch
-                && command.activity_epoch().is_some()
-                && archive.activity_epoch == command.activity_epoch()
-                && completion.request_fingerprint.as_deref()
-                    == Some(archive.admission_fingerprint.as_str())
-                && awaken_dispatch_execution::coordinated_activation_matches(
-                    &command,
-                    &archive.activation,
-                )
             {
-                return Ok(Some(
-                    awaken_session_execution_contract::SessionAgentMessageReceipt {
-                        thread_id: thread,
-                    },
-                ));
+                let archive = match retained_request {
+                    Ok(Some(request)) => Some(
+                        awaken_dispatch_contract::run_dispatch::ArchivedRunActivation::from(
+                            request.as_ref(),
+                        ),
+                    ),
+                    Ok(None) => {
+                        self.reads
+                            .archived_run_activation(session.as_str(), &thread, &run)
+                            .await?
+                    }
+                    Err(error) => return Err(RunError::unavailable(error.to_string())),
+                };
+                if archive.is_some_and(|archive| {
+                    archive.full_dispatch
+                        && command.activity_epoch().is_some()
+                        && archive.activity_epoch == command.activity_epoch()
+                        && completion.request_fingerprint.as_deref()
+                            == Some(archive.admission_fingerprint.as_str())
+                        && awaken_dispatch_execution::coordinated_activation_matches(
+                            &command,
+                            &archive.activation,
+                        )
+                }) {
+                    return Ok(Some(
+                        awaken_session_execution_contract::SessionAgentMessageReceipt {
+                            thread_id: thread,
+                        },
+                    ));
+                }
             }
         }
         match observed {

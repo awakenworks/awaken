@@ -113,7 +113,10 @@ pub(super) struct OrderedPreviews(HashMap<Response, (Uuid, Option<u64>)>);
 impl OrderedPreviews {
     fn accept(&mut self, response: Response, packet: &Packet) -> bool {
         if self.0.len() >= MAX_IDENTITIES && !self.0.contains_key(&response) {
-            return false;
+            // Hub-wide state must not fill up forever. Forgetting in-flight
+            // responses only degrades them to "gap" (committed truth finishes
+            // them); it never admits an out-of-order frame.
+            self.0.clear();
         }
         let (source, next) = self.0.entry(response).or_insert((packet.stream, Some(0)));
         let Some(expected) = *next else { return false };
@@ -198,17 +201,27 @@ impl ThreadEventHub {
         }
         // Keep order admission and channel publication in the same critical
         // section so a concurrent local or relayed frame cannot overtake it.
-        if let Ok(channels) = self.channels.lock()
-            && let Some(channel) = channels.get(&response.thread)
-            && channel.observe_preview_epoch(&response.run, epoch)
-            && channel.previews.lock().accept(response, &packet)
-        {
-            let _ = channel
-                .sender
-                .send(ThreadEvent::ClaimedLive(ThreadLiveObservation {
-                    observation: packet.observation,
-                    epoch: Some(epoch),
-                }));
+        let Ok(channels) = self.channels.lock() else {
+            return;
+        };
+        let event = ThreadEvent::ClaimedLive(ThreadLiveObservation {
+            observation: packet.observation.clone(),
+            epoch: Some(epoch),
+        });
+        let thread = response.thread.clone();
+        let channel = channels.get(&thread);
+        if channel.is_some_and(|channel| !channel.observe_preview_epoch(&response.run, epoch)) {
+            return;
+        }
+        // One ordering state per hub: a response relayed while nobody observes
+        // it here keeps its admitted prefix (and the backlog it fills) when a
+        // reconnecting observer opens the channel mid-response.
+        if !self.relay_order.lock().accept(response, &packet) {
+            return;
+        }
+        self.backlogs.lock().record(&thread, &event);
+        if let Some(channel) = channel {
+            let _ = channel.sender.send(event);
         }
     }
 }
@@ -344,6 +357,45 @@ mod tests {
         ));
     }
 
+    /// A response relayed while this hub has no observer keeps its admitted
+    /// prefix when a reconnecting observer opens the channel mid-response:
+    /// the prefix is in the backlog, the next frame is the live tail, and a
+    /// replayed or skipped frame is still refused.
+    #[tokio::test]
+    async fn a_mid_response_reconnect_continues_a_relayed_response() {
+        let hub = ThreadEventHub::new();
+        let source = Uuid::new_v4();
+        let stream = Uuid::new_v4();
+        let packet = |sequence, delta| Packet {
+            source,
+            stream,
+            epoch: Epoch::from_persisted(3).unwrap(),
+            sequence,
+            observation: text("thread", delta),
+        };
+        hub.receive_preview(packet(0, "one"));
+        hub.receive_preview(packet(1, "two"));
+        let mut reconnected = hub.live_subscription("thread").unwrap();
+        let backlog = reconnected.take_preview_backlog();
+        assert_eq!(backlog.len(), 1);
+        assert_eq!(backlog[0].observation, text("thread", "onetwo"));
+        hub.receive_preview(packet(1, "two again"));
+        hub.receive_preview(packet(2, "three"));
+        hub.receive_preview(packet(4, "after a gap"));
+        let live = reconnected.recv().await.unwrap().unwrap();
+        assert_eq!(
+            live.observation,
+            text("thread", "three"),
+            "the tail continues"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), reconnected.recv())
+                .await
+                .is_err(),
+            "duplicates and gaps stay refused"
+        );
+    }
+
     #[tokio::test]
     async fn a_broker_without_a_handshake_does_not_block_local_previews() {
         let broker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -420,6 +472,76 @@ mod tests {
             isolated.try_recv(),
             Err(tokio::sync::broadcast::error::TryRecvError::Empty)
         ));
+    }
+
+    /// Cross-Coordinator reconnect: previews a peer relays while this hub has
+    /// no observer are retained, so a client reconnecting here replays the
+    /// current step (merged) before the live tail, exactly once.
+    #[tokio::test]
+    #[ignore = "requires an isolated Core NATS broker and AWAKEN_TEST_PREVIEW_NATS_URL"]
+    async fn core_nats_relayed_previews_are_replayable_on_a_peer_without_observers() {
+        let broker = std::env::var("AWAKEN_TEST_PREVIEW_NATS_URL").expect("real Core NATS fixture");
+        let subject = format!("awaken.preview.tests.{}", Uuid::new_v4());
+        let a = Arc::new(ThreadEventHub::new());
+        let b = Arc::new(ThreadEventHub::new());
+        a.attach_nats_preview(&broker, &subject).unwrap();
+        b.attach_nats_preview(&broker, &subject).unwrap();
+        for hub in [&a, &b] {
+            tokio::time::timeout(CONNECT_TIMEOUT, hub.relay.get().unwrap().ready.notified())
+                .await
+                .expect("the isolated broker processed the subscription probe");
+        }
+        // A probe observer on A proves when the relay has carried every frame.
+        let mut origin = a.live_subscription("thread").unwrap();
+        let claim = awaken_worker_contract::RunClaim {
+            run_id: RunId("preview-run".into()),
+            owner: "worker".into(),
+            epoch: 7,
+        };
+        awaken_dispatch_contract::with_preview_claim_epoch(&claim, async {
+            for fragment in ["one", "two", "three"] {
+                a.publish("thread", ThreadEvent::Live(text("thread", fragment)));
+            }
+        })
+        .await;
+        for _ in 0..3 {
+            tokio::time::timeout(Duration::from_secs(5), origin.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+        let mut reconnected = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let mut subscription = b.live_subscription("thread").unwrap();
+                let backlog = subscription.take_preview_backlog();
+                if backlog
+                    .iter()
+                    .any(|live| live.observation == text("thread", "onetwothree"))
+                {
+                    break (subscription, backlog);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("B retained the relayed step");
+        assert_eq!(reconnected.1.len(), 1, "one merged frame, no duplicate");
+        assert_eq!(reconnected.1[0].epoch, Epoch::from_persisted(7));
+        awaken_dispatch_contract::with_preview_claim_epoch(&claim, async {
+            a.publish("thread", ThreadEvent::Live(text("thread", " four")));
+        })
+        .await;
+        let live = tokio::time::timeout(Duration::from_secs(5), reconnected.0.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            live.observation,
+            text("thread", " four"),
+            "the live tail follows"
+        );
     }
 
     #[tokio::test]

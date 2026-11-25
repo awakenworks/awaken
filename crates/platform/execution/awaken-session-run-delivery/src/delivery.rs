@@ -67,6 +67,7 @@ pub struct ResourceBindingVerifiers {
 
 /// Where [`WorkerPlacedSessions`] admits Runs, delivers them and observes them settle.
 pub struct WorkerPlacement {
+    pub persistence: Arc<dyn awaken_session_application_contract::SessionPersistenceSource>,
     /// The installed frozen projection of each Session.
     pub projections: Arc<SessionProjections>,
     /// The construction-selected publication, retaining no process service.
@@ -519,6 +520,18 @@ mod tests {
             Ok(Arc::new(crate::SessionCommit::Local(commit)))
         }
 
+        fn claimed_recovery_source(
+            &self,
+            _: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+        ) -> Result<
+            Arc<dyn awaken_agent_contract::thread::read::recovery::RunRecoverySource>,
+            RunError,
+        > {
+            Err(RunError::unavailable(
+                "this unclaimed delivery fixture has no selected claimed recovery source",
+            ))
+        }
+
         async fn durable_thread_exists(&self, thread: &str) -> Result<bool, RunError> {
             Ok(self
                 .commits
@@ -576,6 +589,7 @@ mod tests {
             )),
         ));
         let sessions = WorkerPlacedSessions::new(WorkerPlacement {
+            persistence: Arc::new(awaken_session_application_contract::OrdinarySessionPersistence),
             projections: projections.clone(),
             publication: process.publication(),
             owner,
