@@ -343,6 +343,112 @@ export function nativeCrashHistoryErrors(
   return errors;
 }
 
+const FIRST_READY_MARKER = 'ADR71-FIRST-MESSAGE-AFTER-PREPARATION';
+const FIRST_EARLY_MARKER = 'ADR71-FIRST-MESSAGE-BEFORE-WORKER';
+
+async function settleFirstMessage(client: Anthropic, sessionId: string, receiptId: string, marker: string) {
+  const { events } = await waitForRecentSessionEventReceipt(client, sessionId, receiptId, marker, 90_000);
+  assert.equal(events.filter((event: { type: string }) => event.type === 'user.message').length, 1,
+    'one durable user message for the first receipt');
+  assertProviderResponseCount(events, marker);
+}
+
+async function sendFirstMessageAfterPreparation(client: Anthropic, sessionId: string) {
+  // F2 no initial Event and an eligible Worker -> preparation reaches idle
+  // without an input or inference. A pending or terminal Session fails here.
+  // awaken-allow(wait): F2 reads the exact freshly created Session before any Event can own a receipt.
+  await waitForValue(
+    async () => {
+      const session = await client.beta.sessions.retrieve(sessionId, { betas: BETAS }, { timeout: 5_000 });
+      assert.equal(session.id, sessionId, 'F2 reads the exact create receipt identity');
+      assert.notEqual(session.status, 'terminated', 'F2 preparation terminated before the first Event');
+      return session.status;
+    },
+    (status: string) => status === 'idle',
+    'F2 fresh Session to reach idle before its first Event',
+    { timeoutMs: Number(process.env.ADR71_COLD_START_MAX_MS ?? 30_000), pollMs: 500 },
+  );
+  const before = await listManagedSessionEvents(client, sessionId, BETAS);
+  assert.ok(before.every((event: { type: string }) => !['user.message', 'agent.message'].includes(event.type)),
+    'F2 empty Session completed preparation without a turn');
+
+  // F3 F2 followed by a lost first POST response after commit -> the existing
+  // retry owner uses the same key, receives the same receipt, and the history
+  // contains one input and one Provider result. Only the test client drops
+  // the response, after the real Managed API has supplied the receipt.
+  let droppedReceipt: string | undefined;
+  const dropping = client.withOptions({
+    fetch: async (input, init) => {
+      const response = await fetch(input, init);
+      if (response.ok && !droppedReceipt) {
+        const body = await response.json() as { data?: Array<{ id: string }> };
+        assert.equal(body.data?.length, 1, 'F3 first POST committed one receipt');
+        droppedReceipt = body.data?.[0]?.id;
+        throw new TypeError('fixture drops the committed first-message response');
+      }
+      return response;
+    },
+  });
+  const recovered = await sendRollingEvent(dropping, sessionId, FIRST_READY_MARKER, randomUUID(), () => {});
+  assert.ok(droppedReceipt, 'F3 the first response was discarded');
+  assert.equal(recovered.data?.length, 1, 'F3 replay returns one receipt');
+  assert.equal(recovered.data?.[0]?.id, droppedReceipt, 'F3 replay retains the exact first receipt');
+  await settleFirstMessage(client, sessionId, droppedReceipt, FIRST_READY_MARKER);
+}
+
+export async function verifyFreshSessionFirstMessage(
+  client: Anthropic,
+  agentId: string,
+  environmentId: string,
+) {
+  const fresh = await client.beta.sessions.create({
+    agent: agentId, environment_id: environmentId, betas: BETAS,
+  });
+  try {
+    await sendFirstMessageAfterPreparation(client, fresh.id);
+  } finally {
+    await client.beta.sessions.delete(fresh.id, { betas: BETAS });
+  }
+}
+
+export async function prepareFirstMessageWorkerGap(client: Anthropic, agentId: string, environmentId: string) {
+  // F4 no Worker process + two fresh empty Sessions -> both remain pending
+  // without Events. F5 submit the first Event to exactly one of them while
+  // no Worker can act -> one durable receipt; the other retains empty demand.
+  const sessions = await createParallelSessions(client, [environmentId, environmentId], agentId);
+  const [empty, early] = sessions;
+  try {
+    for (const id of sessions) {
+      const session = await client.beta.sessions.retrieve(id, { betas: BETAS });
+      assert.equal(session.status, 'rescheduling', 'F4 Worker unavailable leaves preparation pending');
+      assert.equal((await listManagedSessionEvents(client, id, BETAS)).length, 0, 'F4 no fabricated events');
+    }
+    const receipt = await sendRollingEvent(client, early, FIRST_EARLY_MARKER, randomUUID(), () => {});
+    assert.equal(receipt.data?.length, 1, 'F5 first Event admitted before Worker startup');
+    const accepted = receipt.data?.[0]?.id;
+    assert.ok(accepted, 'F5 retained Event receipt');
+    return { empty, early, accepted };
+  } catch (error) {
+    await disposeFixtureSessions(sessions, (id) => client.beta.sessions.delete(id, { betas: BETAS }));
+    throw error;
+  }
+}
+
+export async function verifyFirstMessageWorkerGap(
+  client: Anthropic,
+  { empty, early, accepted }: { empty: string; early: string; accepted: string },
+) {
+  // F6 F4/F5 plus the new eligible Worker -> the original empty Session reaches
+  // idle before sending; the other settles its already accepted first Event.
+  // Each outcome belongs to the original Session and admits exactly one turn.
+  try {
+    await sendFirstMessageAfterPreparation(client, empty);
+    await settleFirstMessage(client, early, accepted, FIRST_EARLY_MARKER);
+  } finally {
+    await disposeFixtureSessions([empty, early], (id) => client.beta.sessions.delete(id, { betas: BETAS }));
+  }
+}
+
 async function bootstrap(base: string) {
   // Cause/effect decision table:
   // B1 private route through the public endpoint -> 404 and no mutation;
@@ -439,6 +545,9 @@ async function bootstrap(base: string) {
   const initialHistory = await waitForInitialAgentMarker(client, run.session_id, initialMarker);
   assertProviderResponseCount(initialHistory, initialMarker);
   assertProviderResponsesAreUnique(initialHistory);
+
+  await verifyFreshSessionFirstMessage(client, agentId, environment.id);
+
   const restoredMemory = await expectRawStatus(
     base, 'GET', `/v1/memory_stores/${memory.id}`, 200,
   );
@@ -756,10 +865,10 @@ async function verifyNativeCrash(
   console.log(`OK Native crash recovery ${marker}`);
 }
 
-export async function createParallelSessions(client: Anthropic, environmentIds: string[]) {
+export async function createParallelSessions(client: Anthropic, environmentIds: string[], agentId = AGENT) {
   const attempts = await Promise.allSettled(environmentIds.map(async (environmentId) => {
     const session = await client.beta.sessions.create({
-      agent: AGENT,
+      agent: agentId,
       environment_id: environmentId,
       betas: BETAS,
     });
@@ -1349,6 +1458,13 @@ async function main() {
   const [mode, base, ...args] = process.argv.slice(2);
   switch (mode) {
     case 'bootstrap': return bootstrap(base);
+    case 'prepare-first-message-worker-gap': {
+      const { empty, early, accepted } = await prepareFirstMessageWorkerGap(clientFor(base), AGENT, args[0]);
+      console.log(`OK ${empty} ${early} ${accepted}`);
+      return;
+    }
+    case 'verify-first-message-worker-gap':
+      return verifyFirstMessageWorkerGap(clientFor(base), { empty: args[0], early: args[1], accepted: args[2] });
     case 'unavailable-publication': return unavailablePublication(base);
     case 'retry-publication': return retryPublication(base);
     case 'verify-durable': return verifyDurable(base, args[0], args[1], args[2]);

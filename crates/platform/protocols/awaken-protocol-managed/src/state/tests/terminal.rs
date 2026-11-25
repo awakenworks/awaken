@@ -32,6 +32,28 @@ async fn await_session_tombstone(repo: &dyn awaken_session_application::SessionS
     .expect("detached terminal cleanup converges to a tombstone");
 }
 
+async fn create_cloud_environment(
+    authoring: &awaken_environment_application::EnvironmentApplication,
+    command_id: String,
+) -> String {
+    authoring
+        .create(awaken_environment_contract::CreateEnvironmentCommand {
+            command_id,
+            name: "cloud accept".into(),
+            description: None,
+            metadata: Default::default(),
+            scope: None,
+            config: awaken_environment_contract::EnvironmentConfig::Cloud {
+                networking: awaken_environment_contract::EnvironmentNetworking::Unrestricted {},
+                packages: Default::default(),
+            },
+            sandbox_policy: None,
+        })
+        .await
+        .expect("create exact cloud Environment")
+        .id
+}
+
 #[tokio::test]
 async fn cloud_create_returns_durable_root_before_sandbox_realization() {
     // Causes: C1 cloud Session has no initial events or one user message;
@@ -49,22 +71,11 @@ async fn cloud_create_returns_durable_root_before_sandbox_realization() {
             execution: environment_execution,
             ..
         } = awaken_protocol_managed_testkit::environment_fixture(awaken_time::system_clock());
-        let environment_id = environment_authoring
-            .create(awaken_environment_contract::CreateEnvironmentCommand {
-                command_id: format!("test:cloud-accept:{initial_message}"),
-                name: "cloud accept".into(),
-                description: None,
-                metadata: Default::default(),
-                scope: None,
-                config: awaken_environment_contract::EnvironmentConfig::Cloud {
-                    networking: awaken_environment_contract::EnvironmentNetworking::Unrestricted {},
-                    packages: Default::default(),
-                },
-                sandbox_policy: None,
-            })
-            .await
-            .expect("create exact cloud Environment")
-            .id;
+        let environment_id = create_cloud_environment(
+            &environment_authoring,
+            format!("test:cloud-accept:{initial_message}"),
+        )
+        .await;
         let runtime = EndSessionRecorder::default();
         let prepared = runtime.prepared.clone();
         let block_prepare = runtime.block_prepare.clone();
@@ -167,11 +178,19 @@ async fn coordinator_only_creation_reports_durable_preparing_without_fabricated_
     // Decision rule: evaluate every labeled cause partition in this test; each matching rule
     // selects only its stated effect and preserves the authority constraint.
     // Cause/effect graph: C1 placement is a registered Worker; C2 the durable
-    // creation intent and WorkQueue dispatch succeed; C3 that queue has no
-    // physical-realization acknowledgement protocol. Effects: E1 create returns
+    // create succeeds; C3 the Worker has not acknowledged physical realization;
+    // C4 ordinary Managed creation has no initial Event and uses a cloud Environment.
+    // Effects: E1 create returns
     // the truthful Preparing projection; E2 the durable aggregate records Worker
     // placement; E3 no initial-idle lifecycle fact is fabricated; E4 Control only
-    // prepares the Thread identity. Decision table: R1 C1+C2+C3 => E1+E2+E3+E4.
+    // prepares the Thread identity; E5 the durable Session already carries
+    // exactly one Worker preparation obligation before any message or Run.
+    // An exact create-key replay (C5) returns the same root without another
+    // preparation request (E6). A nonempty initial Event plan (C6) retains
+    // its batch and leaves demand to the Run path (E7). A self-hosted empty
+    // Session (C7) retains its WorkQueue placement and no Run-free demand (E8).
+    // Decision table: R1 C1+C2+C3+C4 => E1+E2+E3+E4+E5;
+    // R2 R1+C5 => E6; R3 C1+C2+C3+C6 => E7; R4 C1+C2+C3+C7 => E8.
     // FMECA: treating enqueue as readiness could admit a Run before realization
     // (severity 9, occurrence 5, detection 7), while waiting for an acknowledgement
     // that cannot arrive times out every healthy split-process create (severity 8,
@@ -183,12 +202,14 @@ async fn coordinator_only_creation_reports_durable_preparing_without_fabricated_
     let repo = Arc::new(ephemeral_session_repo().await);
     let admission_clock = awaken_time::system_clock();
     let environments =
-        awaken_protocol_managed_testkit::environment_fixture(admission_clock.clone()).execution;
+        awaken_protocol_managed_testkit::environment_fixture(admission_clock.clone());
+    let cloud =
+        create_cloud_environment(&environments.application, "test:worker-empty".into()).await;
     let application = awaken_session_application::SessionApplicationBuilder::fixture(
         runtime.clone(),
         Arc::new(awaken_session_execution_contract::NeutralRuntime),
         awaken_session_application::SessionPersistence::new(repo.clone(), admission_clock.clone()),
-        environments.clone(),
+        environments.execution,
         {
             let probe = std::sync::Arc::new(
                 awaken_session_application::ExecutionObservationProbe::default(),
@@ -216,20 +237,21 @@ async fn coordinator_only_creation_reports_durable_preparing_without_fabricated_
         Arc::new(application),
         awaken_data_governance_contract::CapturePolicy::default(),
     );
+    let request = || SessionCreateParams::new("assistant", cloud.as_str());
+    let workspace = awaken_tenancy::DEFAULT_WORKSPACE_ID;
+    let key = "empty-worker-create";
     let created = state
-        .create_session(
-            serde_json::from_value(serde_json::json!({
-                "agent": "assistant", "environment_id": "env_local"
-            }))
-            .unwrap(),
-            awaken_tenancy::DEFAULT_WORKSPACE_ID,
-        )
+        .create_session_idempotent(request(), workspace, key)
         .await
         .expect("R1/E1 durable demand is accepted");
     assert_eq!(created.status, SessionStatus::Rescheduling, "R1/E1");
     let scan = repo.reconciliation_scan(None).await.unwrap();
     assert_eq!(scan.sessions.len(), 1, "R1/E2");
     let persisted = &scan.sessions[0];
+    assert!(
+        persisted.session.needs_run_free_preparation_worker(),
+        "R1/E5 an empty accepted Worker Session must be discoverable before its first message"
+    );
 
     assert!(
         persisted
@@ -253,6 +275,57 @@ async fn coordinator_only_creation_reports_durable_preparing_without_fabricated_
         "R1/E4 only prepares the thread identity"
     );
     assert!(repo.pending_lifecycle().await.unwrap().is_empty(), "R1/E3");
+
+    let replayed = state
+        .create_session_idempotent(request(), workspace, key)
+        .await
+        .expect("R2 exact Managed create replay");
+    assert_eq!(replayed.id, created.id, "R2/E6 one Session identity");
+    let after_replay = repo.get(&persisted.session.session_id).await.unwrap();
+    assert_eq!(after_replay.revision, persisted.session.revision, "R2/E6");
+
+    let initial = state
+        .create_session(
+            serde_json::from_value(serde_json::json!({
+                "agent": "assistant",
+                "environment_id": cloud,
+                "initial_events": [{"type": "user.message", "content": [{"type": "text", "text": "first"}]}]
+            }))
+            .unwrap(),
+            workspace,
+        )
+        .await
+        .expect("R3 accepts a root with initial Events");
+    let initial_root = repo
+        .get(&SessionId::from(initial.id.as_str()))
+        .await
+        .unwrap();
+    assert!(
+        !initial_root
+            .realization_progress()
+            .run_free_initial_preparation(),
+        "R3/E7 the existing Event plan supplies the wake"
+    );
+    assert!(initial_root.has_incomplete_event_batches(), "R3/E7");
+
+    let self_hosted = state
+        .create_session(
+            SessionCreateParams::new("assistant", "env_local"),
+            workspace,
+        )
+        .await
+        .expect("R4 accepts an empty self-hosted Session");
+    let self_hosted_root = repo
+        .get(&SessionId::from(self_hosted.id.as_str()))
+        .await
+        .unwrap();
+    assert!(self_hosted_root.requires_work_projection(), "R4/E8");
+    assert!(
+        !self_hosted_root
+            .realization_progress()
+            .run_free_initial_preparation(),
+        "R4/E8 self-hosted preparation stays with the WorkQueue"
+    );
 }
 
 /// Cause/effect graph: C1 the child is a real coordinated Thread link; C2 its

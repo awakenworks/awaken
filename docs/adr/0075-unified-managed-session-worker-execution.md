@@ -1192,11 +1192,14 @@ second physical owner. The durable Session root already indexes the initial
 realization obligation; a separate job table or Flow-specific status is not
 needed.
 
-An explicit, idempotent Session-root command retains the typed
-`run_free_initial_preparation` request inside existing realization progress.
-Historical and ordinary Run-driven Sessions default to false; a caller may
-request preparation of an exact pre-upgrade `Preparing` Session without
-recreating it. The registered Worker may claim an
+The Session root retains the typed `run_free_initial_preparation` request
+inside existing realization progress. An ordinary public Managed create with
+an empty initial Event list installs this intent in the create transaction
+when the frozen placement is a non-self-hosted registered Worker. The API
+continues to report `rescheduling` until preparation commits. Creates with an
+initial Event plan use its existing Run-driven path. Historical roots retain
+their original intent, and profiled callers can explicitly request preparation
+with the idempotent Session command. The registered Worker may claim an
 initial-preparation directive only for such a root-owned obligation, under its
 authenticated Ready incarnation and an exact
 Session realization lease. The Coordinator checks the frozen Environment,

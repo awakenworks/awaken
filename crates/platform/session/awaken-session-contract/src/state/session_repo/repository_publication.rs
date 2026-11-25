@@ -8,7 +8,9 @@
 // @formal reason: formal-proof claim.
 //! Atomic archive transition with one frozen Repository publication intent.
 
-use super::{PersistedSession, SessionDisposition, SessionDispositionTransitionError};
+use super::{
+    PersistedSession, SessionDisposition, SessionDispositionTransitionError, SessionPlacementClass,
+};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SessionArchiveWithRepositoryPublicationError {
@@ -131,9 +133,13 @@ impl PersistedSession {
         let Some(baseline) = self.frozen_baseline() else {
             return false;
         };
+        let placement = SessionPlacementClass::new(
+            baseline.runtime_placement,
+            baseline.environment.self_hosted,
+        );
         let initial = self.realization_progress.run_free_initial_preparation
             && self.needs_initial_realization_recovery()
-            && !baseline.environment.self_hosted;
+            && placement.supports_run_free_initial_preparation();
         let mcp_update = self.execution == crate::state::SessionExecutionState::Idle
             && self.environment.admits_realization_effects()
             && !self.has_active_activities()
@@ -152,7 +158,7 @@ impl PersistedSession {
                     | crate::state::SessionEnvironmentState::Hibernated { .. }
             );
         !self.is_terminal()
-            && self.requires_external_environment_owner()
+            && placement.requires_external_environment_owner()
             && (initial || mcp_update || continuation)
     }
 

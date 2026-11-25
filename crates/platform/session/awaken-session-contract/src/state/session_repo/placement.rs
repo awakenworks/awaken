@@ -47,6 +47,13 @@ impl SessionPlacementClass {
         self.self_hosted_environment
     }
 
+    /// A registered Worker can prepare an empty Session before any Run when
+    /// the Environment does not require a self-hosted WorkQueue lease.
+    #[must_use]
+    pub const fn supports_run_free_initial_preparation(self) -> bool {
+        self.requires_external_environment_owner() && !self.requires_work_projection()
+    }
+
     /// The Coordinator itself realizes a cloud Environment, so the durable root
     /// is complete at acceptance and its activity epochs, not Sandbox
     /// readiness, decide the logical status while it prepares.
@@ -373,13 +380,13 @@ mod tests {
     fn placement_class_answers_every_consumer_from_the_same_frozen_pair() {
         // Causes: C1 runtime placement Local/Worker; C2 self-hosted Environment.
         // Effects: E1 external Environment owner; E2 WorkQueue projection;
-        // E3 Coordinator-realized (logical status while preparing).
-        // | Rule | C1 | C2 | E1 | E2 | E3 |
-        // |---|---|---|---|---|---|
-        // | P1 | Local | no | no | no | yes |
-        // | P2 | Local | yes | no | yes | no |
-        // | P3 | Worker | no | yes | no | no |
-        // | P4 | Worker | yes | yes | yes | no |
+        // E3 Coordinator-realized; E4 eligible for Run-free initial preparation.
+        // | Rule | C1 | C2 | E1 | E2 | E3 | E4 |
+        // |---|---|---|---|---|---|---|
+        // | P1 | Local | no | no | no | yes | no |
+        // | P2 | Local | yes | no | yes | no | no |
+        // | P3 | Worker | no | yes | no | no | yes |
+        // | P4 | Worker | yes | yes | yes | no | no |
         for (rule, runtime, self_hosted, external, work, coordinator) in [
             (
                 "P1",
@@ -422,6 +429,11 @@ mod tests {
             );
             assert_eq!(class.requires_work_projection(), work, "{rule}/E2");
             assert_eq!(class.realized_by_coordinator(), coordinator, "{rule}/E3");
+            assert_eq!(
+                class.supports_run_free_initial_preparation(),
+                rule == "P3",
+                "{rule}/E4"
+            );
         }
     }
 

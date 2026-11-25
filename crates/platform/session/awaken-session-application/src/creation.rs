@@ -799,7 +799,7 @@ impl SessionCreationCommands {
         command: CreateSessionCommand,
         completion: SessionCreationCompletion,
     ) -> Result<PersistedSession, SessionCreationError> {
-        self.create_session_with_binding(command, completion, None)
+        self.create_session_with_binding(command, completion, None, false)
             .await
     }
 
@@ -815,6 +815,7 @@ impl SessionCreationCommands {
             command,
             SessionCreationCompletion::AwaitRealization,
             Some(binding),
+            false,
         )
         .await
     }
@@ -830,6 +831,7 @@ impl SessionCreationCommands {
             command,
             SessionCreationCompletion::AcceptDurableRoot,
             Some(binding),
+            false,
         )
         .await
     }
@@ -843,6 +845,7 @@ impl SessionCreationCommands {
         command: CreateSessionCommand,
         completion: SessionCreationCompletion,
         private_binding: Option<awaken_session_contract::SessionPrivateBinding>,
+        prepare_before_first_event: bool,
     ) -> futures_util::future::BoxFuture<'a, Result<PersistedSession, SessionCreationError>> {
         Box::pin(async move {
             if private_binding
@@ -919,7 +922,9 @@ impl SessionCreationCommands {
             .await;
                 return Err(first);
             }
-            let compiled_root = match CompleteSessionRoot::compile(
+            let request_initial_preparation =
+                prepare_before_first_event && initial_events.is_none();
+            let compiled_root = CompleteSessionRoot::compile(
                 session_id.clone(),
                 title,
                 metadata,
@@ -931,8 +936,27 @@ impl SessionCreationCommands {
                     initial_agent_configuration,
                     private_binding.clone(),
                 ),
-            ) {
-                Ok(root) => root,
+            )
+            .and_then(|mut root| {
+                // Server-owned preparation demand has no effect on the create
+                // fingerprint. Persist it beside the root and original receipt.
+                let idempotency = idempotency.unwrap_or_else(|| {
+                    SessionMutationPayload::default_create_idempotency(root.as_session())
+                });
+                if request_initial_preparation
+                    && root.as_session().placement_class().is_some_and(
+                        awaken_session_contract::SessionPlacementClass::supports_run_free_initial_preparation,
+                    )
+                {
+                    root.0
+                        .assignment()
+                        .request_run_free_preparation()
+                        .map_err(|error| SessionCreationError::Internal(error.to_string()))?;
+                }
+                Ok((root, idempotency))
+            });
+            let (compiled_root, idempotency) = match compiled_root {
+                Ok(root_and_receipt) => root_and_receipt,
                 Err(first) => {
                     self.repository_participants
                     .compensate(
@@ -944,12 +968,6 @@ impl SessionCreationCommands {
                     return Err(first);
                 }
             };
-            // Request identity predates server-owned first-materialization facts,
-            // just as it predates observe_creation's timestamps. Keep the one
-            // canonical hasher; admission/replacement hashes retain the full fact.
-            let idempotency = idempotency.unwrap_or_else(|| {
-                SessionMutationPayload::default_create_idempotency(compiled_root.as_session())
-            });
             let create_result = match mutations
                 .create_session_root(&owner_scope, compiled_root, idempotency.clone(), Vec::new())
                 .await

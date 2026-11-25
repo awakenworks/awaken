@@ -787,8 +787,14 @@ impl SessionCreationCommands {
         } else {
             super::SessionCreationCompletion::AwaitRealization
         };
+        let prepare_before_first_event = private_binding.is_none();
         let session = self
-            .create_session_with_binding(command, completion, private_binding)
+            .create_session_with_binding(
+                command,
+                completion,
+                private_binding,
+                prepare_before_first_event,
+            )
             .await?;
         Ok(session)
     }

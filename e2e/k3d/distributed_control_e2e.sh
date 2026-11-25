@@ -1409,6 +1409,15 @@ AWAKEN_K8S_E2E=1 AWAKEN_K3D_CLUSTER="$CLUSTER" AWAKEN_K8S_FIXTURE_IMAGE="$IMAGE"
 kubectl -n "$NS" scale statefulset/worker --replicas=0 >/dev/null
 kubectl -n "$NS" wait --for=delete pod/worker-0 pod/worker-1 --timeout=180s
 
+# F4/F5 no Worker process: retain one empty Session and one whose first Event
+# is already admitted. F6 the next Pod-bound Worker must finish both exact
+# identities through their respective preparation and event paths.
+FIRST_MESSAGE_GAP=$(node "$DRIVER" prepare-first-message-worker-gap "$API_URL" "$ENVIRONMENT_ID" | tail -1)
+[ "${FIRST_MESSAGE_GAP%% *}" = "OK" ] || { err "first-message Worker gap setup failed: $FIRST_MESSAGE_GAP"; exit 1; }
+read -r _ FIRST_MESSAGE_EMPTY FIRST_MESSAGE_EARLY FIRST_MESSAGE_RECEIPT <<<"$FIRST_MESSAGE_GAP"
+[ -n "$FIRST_MESSAGE_EMPTY" ] && [ -n "$FIRST_MESSAGE_EARLY" ] && [ -n "$FIRST_MESSAGE_RECEIPT" ] \
+  || { err "first-message Worker gap returned incomplete identities"; exit 1; }
+
 COORDINATOR_CONFIG=$(kubectl -n "$NS" get secret adr71-role-config \
   -o jsonpath='{.data.coordinator\.toml}' | base64 -d)
 grep -q '^\[worker_kubernetes\]$' <<<"$COORDINATOR_CONFIG" \
@@ -1432,6 +1441,10 @@ kubectl -n "$NS" wait --for=condition=Ready "pod/$NATIVE_CRASH_OLD" --timeout=24
 NATIVE_OLD_UID=$(kubectl -n "$NS" get pod "$NATIVE_CRASH_OLD" -o jsonpath='{.metadata.uid}')
 [[ "$NATIVE_OLD_UID" =~ ^[0-9a-f-]+$ ]] \
   || { err "old Native Worker has no exact Pod UID"; exit 1; }
+
+node "$DRIVER" verify-first-message-worker-gap \
+  "$API_URL" "$FIRST_MESSAGE_EMPTY" "$FIRST_MESSAGE_EARLY" "$FIRST_MESSAGE_RECEIPT"
+ok "late Worker prepared the empty Session and completed the previously accepted first Event"
 
 NATIVE_PREPARE=$(node "$DRIVER" prepare-native-crash \
   "$API_URL" "$ENVIRONMENT_ID" "$NATIVE_CRASH_MARKER" | tail -1)

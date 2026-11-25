@@ -1377,15 +1377,19 @@ test("Deployments keeps successful and failed run history visible after the tran
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
 
-test("Agent composer supports multiline input and shows work immediately on the first message", async ({ page }) => {
-  // Cross-component rule: C1 a browser composer submits one Event command and
-  // C2 its response is still pending; E1 optimistic work remains visible and
-  // E2 the HTTP request carries a stable non-empty Idempotency-Key. Backend
-  // adapter and restart E2E own exact replay/conflict; this browser row proves
-  // the key is not dropped between UI mutation and Managed wire boundary.
+test("Agent composer sends the first message after confirming a rescheduling Session has empty history", async ({ page }) => {
+  // C1 fresh Session reports rescheduling; C2 authoritative history is pending
+  // or empty; C3 the user submits multiline text; C4 the POST remains pending.
+  // R1 C1+pending C2 => input stays unavailable, zero POSTs.
+  // R2 C1+empty C2+C3 => one Event POST with an Idempotency-Key.
+  // R3 R2+C4 => the exact draft and working indicator are visible immediately.
+  // The native distributed test owns the actual Worker readiness transition.
   const sid = `composer-e2e-${Date.now()}`;
   let postedText = "";
   let postedIdempotencyKey = "";
+  let posts = 0;
+  let releaseHistory!: () => void;
+  const history = new Promise<void>((resolve) => { releaseHistory = resolve; });
   let release!: () => void;
   const held = new Promise<void>((resolve) => { release = resolve; });
   const eventCommand = new RegExp(
@@ -1394,9 +1398,11 @@ test("Agent composer supports multiline input and shows work immediately on the 
   );
   await page.route(eventCommand, async (route) => {
     if (route.request().method() === "GET") {
+      await history;
       return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ data: [] }) });
     }
     if (route.request().method() !== "POST") return route.continue();
+    posts += 1;
     const body = route.request().postDataJSON() as { events: Array<{ content: Array<{ text: string }> }> };
     postedText = body.events[0].content[0].text;
     postedIdempotencyKey = route.request().headers()["idempotency-key"] ?? "";
@@ -1419,13 +1425,18 @@ test("Agent composer supports multiline input and shows work immediately on the 
         metadata: {},
         resources: [],
         outcome_evaluations: [],
-        status: "idle",
+        status: "rescheduling",
       }),
     });
   });
 
   await page.goto(`/w/default/sessions/${sid}`);
   const composer = page.getByLabel("Message to agent");
+  const blockedPlaceholder = "Session input is not available in the current state.";
+  await expect(composer).toHaveAttribute("placeholder", blockedPlaceholder);
+  expect(posts).toBe(0);
+  releaseHistory();
+  await expect(composer).not.toHaveAttribute("placeholder", blockedPlaceholder);
   await composer.fill("Summarize the issue");
   await composer.press("Shift+Enter");
   await composer.pressSequentially("  Keep only decisions");
@@ -1437,6 +1448,7 @@ test("Agent composer supports multiline input and shows work immediately on the 
   await expect(page.locator(".transcript-pending-message")).toContainText("Summarize the issue\n  Keep only decisions");
   await expect.poll(() => postedText).toBe("Summarize the issue\n  Keep only decisions\n");
   await expect.poll(() => postedIdempotencyKey).toMatch(/^session-events-/u);
+  expect(posts).toBe(1);
   await expect(page.locator(".transcript-composer")).toBeVisible();
   const composerBox = await page.locator(".transcript-composer").boundingBox();
   const viewport = page.viewportSize();
