@@ -262,10 +262,12 @@ async fn an_input_only_component_inherits_the_existing_session_owner() {
         message_id: "idle-input".into(),
         run_id: RunId(String::new()),
         thread_id: awaken_agent_contract::ThreadId("session".into()),
-        correlation_id: String::new(),
         available_at_ms: None,
-        result: awaken_runtime_contract::resume::ResumeResult::Input("hello".into()),
-        context_messages: Vec::new(),
+        payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+            String::new(),
+            awaken_runtime_contract::resume::ResumeResult::Input("hello".into()),
+            Vec::new(),
+        ),
     };
     assert!(store.append(input).await.unwrap());
     assert_eq!(

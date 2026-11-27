@@ -27,6 +27,7 @@ mod pool;
 mod settle;
 pub use clock_hold::held;
 pub use embedded_pool::{EmbeddedConnection, EmbeddedPool, EmbeddedTransaction};
+pub use identity::DatabaseRelation;
 pub use pool::{EmbeddedSqlite, SqlitePoolError};
 
 pub(crate) const WRITE_WAIT: Duration = Duration::from_secs(30);

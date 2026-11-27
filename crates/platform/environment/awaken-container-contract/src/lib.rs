@@ -44,7 +44,10 @@ mod package_recipe;
 mod policy;
 mod runtime_error;
 
-pub use create::{K8sCreateRequest, K8sCreateResponse};
+pub use create::{
+    K8S_CREATE_PATH, K8S_CREATE_SEAL_PATH, K8sCreateRequest, K8sCreateResponse, K8sCreateWire,
+    K8sSealWire,
+};
 pub use create_broker::{K8sCreateBrokerEffects, RawCreateFailurePhase};
 pub use host::{AllowlistCapability, normalize_allowlist_host};
 pub use k8s_capacity::{
@@ -63,8 +66,10 @@ pub use policy::{
 pub use runtime_error::RuntimeError;
 
 pub use create_metadata::{
-    ISOLATION_ID_ANNOTATION, ISOLATION_LABEL, ORIGINAL_GUARD_FINALIZER, REQUEST_DIGEST_ANNOTATION,
-    original_request_metadata_matches,
+    AdmittedCreateStampError, ISOLATION_ID_ANNOTATION, ISOLATION_LABEL, ORIGINAL_GUARD_FINALIZER,
+    REALIZATION_DIGEST_ANNOTATION, REQUEST_DIGEST_ANNOTATION, create_request_digest,
+    original_request_metadata_matches, original_request_stamped_identity_matches,
+    stamp_admitted_create,
 };
 pub use create_reply::{CreateReplyProfile, K8S_CREATE_CAPTURE_HEADER, K8S_CREATE_WIRE_VERSION};
 pub use create_ticket::{

@@ -28,6 +28,7 @@ use sqlx::sqlite::{
 use sqlx::{Describe, Either, Execute, Executor, SqlSafeStr, SqlStr, Transaction};
 
 use crate::clock_hold::{ClockHold, held};
+use crate::identity::{DatabaseIdentity, DatabaseRelation};
 use crate::settle::LiveFile;
 
 /// An embedded store's SQLite handle. Clones share the one connection.
@@ -39,7 +40,7 @@ pub struct EmbeddedPool {
 struct Inner {
     pool: SqlitePool,
     _live: Option<LiveFile>,
-    database: Option<crate::identity::DatabaseFile>,
+    database: DatabaseIdentity,
 }
 
 impl fmt::Debug for EmbeddedPool {
@@ -52,7 +53,7 @@ impl EmbeddedPool {
     pub(crate) fn new(
         pool: SqlitePool,
         live: Option<LiveFile>,
-        database: Option<crate::identity::DatabaseFile>,
+        database: DatabaseIdentity,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -63,17 +64,20 @@ impl EmbeddedPool {
         }
     }
 
-    /// Whether both handles observe the same opened main database.
-    ///
-    /// Separate private memory databases and independent files are distinct.
-    /// A removed or replaced file is an error, never evidence for transferring
-    /// an existing transaction. This observation grants no domain authority.
+    /// Compare the original opened sources and current native file identity.
+    /// File replacement/journal aliases are errors; ambiguous shared memory is
+    /// Unknown. This grants no domain authority and acquires no DB connection.
+    pub fn database_relation(&self, other: &Self) -> Result<DatabaseRelation, sqlx::Error> {
+        self.inner.database.relation(
+            &other.inner.database,
+            Arc::ptr_eq(&self.inner, &other.inner),
+        )
+    }
+
+    /// Whether both handles observe the same opened main database: only a
+    /// proven `Same` relation. Unknown shared memory is never shared here.
     pub fn shares_database(&self, other: &Self) -> Result<bool, sqlx::Error> {
-        match (&self.inner.database, &other.inner.database) {
-            (Some(left), Some(right)) => left.same_current_file(right),
-            (None, None) => Ok(Arc::ptr_eq(&self.inner, &other.inner)),
-            _ => Ok(false),
-        }
+        Ok(self.database_relation(other)? == DatabaseRelation::Same)
     }
 
     /// Start a deferred transaction.

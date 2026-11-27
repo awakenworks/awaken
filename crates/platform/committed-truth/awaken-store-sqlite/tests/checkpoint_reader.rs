@@ -21,7 +21,9 @@ use awaken_agent_contract::thread::read::committed_thread_view::CommittedThreadV
 use awaken_agent_contract::thread::read::lifecycle::{
     RunLifecycleCursor, RunLifecycleEventKind, RunLifecycleFeed,
 };
-use awaken_agent_contract::thread::read::recovery::RunRecoverySource;
+use awaken_agent_contract::thread::read::recovery::{
+    LoadedRunRecovery, RunRecoverySource, ThreadPrefixRef,
+};
 use awaken_store_sqlite::SqliteCommitCoordinator;
 
 /// A raw fixture connection with SQLite's plain defaults (file created when
@@ -421,6 +423,11 @@ async fn lifecycle_feed_observes_peer_commits_and_backfills_exclusively() {
 
 #[tokio::test]
 async fn recovery_snapshot_observes_peer_committed_transcript_and_state() {
+    // Decision rules: R1 an empty Thread with no cached prefix returns the
+    // exact zero prefix. R2 a peer commits on this Thread, so the cached zero
+    // prefix yields a fresh snapshot with that reply and its own commit head.
+    // R3 a peer commits only on a different Thread, so this Thread's prefix
+    // remains reusable while the database-wide cursor advances.
     let dir = std::env::temp_dir().join(format!(
         "awaken_store_sqlite_peer_recovery_{}",
         std::process::id()
@@ -437,6 +444,14 @@ async fn recovery_snapshot_observes_peer_committed_transcript_and_state() {
     let writer = SqliteCommitCoordinator::open(path)
         .await
         .expect("open peer writer");
+    let empty_prefix = ThreadPrefixRef {
+        last_commit: 0,
+        thread_version: 0,
+    };
+    assert!(matches!(
+        reader.load_recovery(&thread, &thread, &run, None).await.unwrap(),
+        LoadedRunRecovery::Full { prefix: Some(prefix), .. } if prefix == empty_prefix
+    ));
     writer
         .commit(ThreadCommit {
             thread_id: thread.clone(),
@@ -457,12 +472,18 @@ async fn recovery_snapshot_observes_peer_committed_transcript_and_state() {
         .await
         .expect("peer commit");
 
-    let snapshot = reader
-        .recovery_snapshot(&thread, &run)
+    let LoadedRunRecovery::Full {
+        snapshot,
+        prefix: Some(prefix),
+    } = reader
+        .load_recovery(&thread, &thread, &run, Some(empty_prefix))
         .await
-        .expect("authoritative peer snapshot");
+        .expect("authoritative peer snapshot")
+    else {
+        panic!("R2 peer commit must replace the old prefix");
+    };
 
-    assert_eq!(snapshot.latest_run_id, Some(run));
+    assert_eq!(snapshot.latest_run_id, Some(run.clone()));
     assert_eq!(snapshot.messages.len(), 1);
     assert_eq!(
         snapshot.messages[0].text_content(),
@@ -471,6 +492,31 @@ async fn recovery_snapshot_observes_peer_committed_transcript_and_state() {
     assert_eq!(snapshot.state.len(), 1);
     assert_eq!(snapshot.thread_version, 1);
     assert_eq!(snapshot.next_commit_ordinal, 1);
+    assert_eq!(prefix.thread_version, snapshot.thread_version);
+    assert_eq!(prefix.last_commit, snapshot.store_cursor);
+
+    writer
+        .commit(ThreadCommit {
+            thread_id: ThreadId("independent-thread".into()),
+            run: RunDisposition::ended(RunId("independent-run".into()), EndCause::NaturalEnd),
+            messages: Vec::new(),
+            state: Vec::new(),
+            events: Vec::new(),
+        })
+        .await
+        .expect("unrelated peer commit");
+    let LoadedRunRecovery::Reuse { reused } = reader
+        .load_recovery(&thread, &thread, &run, Some(prefix))
+        .await
+        .expect("authoritative cached-prefix check")
+    else {
+        panic!("R3 another Thread must not invalidate this prefix");
+    };
+    assert_eq!(reused.prefix, prefix);
+    assert_eq!(reused.thread_id, thread);
+    assert_eq!(reused.run_id, run);
+    assert_eq!(reused.next_commit_ordinal, snapshot.next_commit_ordinal);
+    assert!(reused.store_cursor > prefix.last_commit);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

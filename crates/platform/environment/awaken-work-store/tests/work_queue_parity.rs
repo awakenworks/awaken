@@ -294,6 +294,13 @@ impl SessionWorkStore for RebuildsMutationResult {
 
 #[async_trait]
 impl SessionWorkerLeaseStore for RebuildsMutationResult {
+    async fn observe_session_work(
+        &self,
+        env: &str,
+        session: &SessionId,
+    ) -> Result<awaken_session_types::SessionWorkRowState, WorkQueueError> {
+        self.inner.observe_session_work(env, session).await
+    }
     async fn renew_exact_session(
         &self,
         lease: &SessionWorkLease,

@@ -497,6 +497,45 @@ impl RunLifecycleFeed for SqliteCommitCoordinator {
 
 #[async_trait]
 impl RunRecoverySource for SqliteCommitCoordinator {
+    async fn load_recovery(
+        &self,
+        _session: &ThreadId,
+        thread_id: &ThreadId,
+        claimed_run_id: &RunId,
+        cached: Option<awaken_agent_contract::thread::read::recovery::ThreadPrefixRef>,
+    ) -> Result<awaken_agent_contract::thread::read::recovery::LoadedRunRecovery, RecoveryError>
+    {
+        use awaken_agent_contract::thread::read::recovery::{
+            LoadedRunRecovery, ReusedRunRecovery, ThreadPrefixRef,
+        };
+        let snapshot = self.recovery_snapshot(thread_id, claimed_run_id).await?;
+        // The timestamps are keyed by every commit of this Thread in the
+        // same SQLite snapshot. The global store cursor includes other Threads.
+        let prefix = ThreadPrefixRef {
+            last_commit: snapshot
+                .commit_timestamps
+                .last_key_value()
+                .map_or(0, |(sequence, _)| *sequence),
+            thread_version: snapshot.thread_version,
+        };
+        if cached == Some(prefix) {
+            return Ok(LoadedRunRecovery::Reuse {
+                reused: ReusedRunRecovery {
+                    prefix,
+                    thread_id: snapshot.thread_id,
+                    run_id: snapshot.claimed_run_id,
+                    store_cursor: snapshot.store_cursor,
+                    next_commit_ordinal: snapshot.next_commit_ordinal,
+                    resume_tickets: snapshot.resume_tickets,
+                },
+            });
+        }
+        Ok(LoadedRunRecovery::Full {
+            snapshot: Box::new(snapshot),
+            prefix: Some(prefix),
+        })
+    }
+
     async fn recovery_snapshot(
         &self,
         thread_id: &ThreadId,

@@ -16,6 +16,8 @@ pub use work_roles::{
     SessionAccessAuthenticator, SessionWorkLeaseControl, WorkConsumer, WorkMetadataPatch,
     WorkQueries,
 };
+mod session_worker_leases;
+pub use session_worker_leases::session_worker_leases;
 mod session_access;
 pub use session_access::SESSION_TOKEN_PREFIX;
 
@@ -384,11 +386,13 @@ impl awaken_session_application_contract::SessionWorkerLeases for EnvironmentExe
         Option<awaken_session_types::SessionWorkLease>,
         awaken_runtime_contract::runs::RunError,
     > {
-        self.work
-            .worker_leases
-            .renew_session(environment_id, session_id, worker_owner)
-            .await
-            .map_err(session_work_error(session_id.as_str()))
+        awaken_session_application_contract::SessionWorkerLeases::renew_session(
+            &session_worker_leases::SessionLeaseAdapter::new(self.work.worker_leases.clone()),
+            environment_id,
+            session_id,
+            worker_owner,
+        )
+        .await
     }
 
     async fn renew_exact_session(
@@ -409,13 +413,12 @@ impl awaken_session_application_contract::SessionWorkerLeases for EnvironmentExe
         &self,
         lease: &awaken_session_types::SessionWorkLease,
     ) -> Result<bool, awaken_runtime_contract::runs::RunError> {
-        self.work
-            .worker_leases
-            .release_session(lease)
-            .await
-            .map_err(session_work_error(lease.session_id().as_str()))
+        awaken_session_application_contract::SessionWorkerLeases::release_session(
+            &session_worker_leases::SessionLeaseAdapter::new(self.work.worker_leases.clone()),
+            lease,
+        )
+        .await
     }
-
     async fn acquire_session(
         &self,
         environment_id: &str,
@@ -425,22 +428,38 @@ impl awaken_session_application_contract::SessionWorkerLeases for EnvironmentExe
         Option<awaken_session_types::SessionWorkLease>,
         awaken_runtime_contract::runs::RunError,
     > {
-        self.work
-            .worker_leases
-            .acquire_session(environment_id, session_id, worker_owner)
-            .await
-            .map_err(session_work_error(session_id.as_str()))
+        awaken_session_application_contract::SessionWorkerLeases::acquire_session(
+            &session_worker_leases::SessionLeaseAdapter::new(self.work.worker_leases.clone()),
+            environment_id,
+            session_id,
+            worker_owner,
+        )
+        .await
+    }
+
+    async fn observe_session_work(
+        &self,
+        environment_id: &str,
+        session_id: &awaken_session_types::SessionId,
+    ) -> Result<awaken_session_types::SessionWorkRowState, awaken_runtime_contract::runs::RunError>
+    {
+        awaken_session_application_contract::SessionWorkerLeases::observe_session_work(
+            &session_worker_leases::SessionLeaseAdapter::new(self.work.worker_leases.clone()),
+            environment_id,
+            session_id,
+        )
+        .await
     }
 
     async fn release_owner(
         &self,
         worker_owner: &str,
     ) -> Result<usize, awaken_runtime_contract::runs::RunError> {
-        self.work
-            .worker_leases
-            .release_owner(worker_owner)
-            .await
-            .map_err(session_work_error(worker_owner))
+        awaken_session_application_contract::SessionWorkerLeases::release_owner(
+            &session_worker_leases::SessionLeaseAdapter::new(self.work.worker_leases.clone()),
+            worker_owner,
+        )
+        .await
     }
 
     async fn acquire_preparation_session(
@@ -1594,6 +1613,15 @@ mod tests {
 
     #[async_trait::async_trait]
     impl SessionWorkerLeaseStore for FailingConvergenceQueue {
+        async fn observe_session_work(
+            &self,
+            env: &str,
+            session: &awaken_session_types::SessionId,
+        ) -> Result<awaken_session_types::SessionWorkRowState, WorkQueueError> {
+            self.require_session_storage("observe")?;
+            self.inner.observe_session_work(env, session).await
+        }
+
         async fn renew_exact_session(
             &self,
             lease: &awaken_session_types::SessionWorkLease,

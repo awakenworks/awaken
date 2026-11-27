@@ -11,7 +11,7 @@ use super::{
 };
 use awaken_time::WallClockExt as _;
 
-enum Admission<'a> {
+pub(super) enum Admission<'a> {
     Claim(SessionWorkClaimant),
     Renew(Option<&'a SessionWorkLease>),
 }
@@ -66,42 +66,14 @@ pub(crate) async fn acquire_postgres_session_work_as(
     .await
 }
 
-/// Renew an existing live Session Work lease using the caller's transaction.
-pub async fn renew_postgres_session_work_on(
-    connection: &mut sqlx::PgConnection,
-    clock: &dyn WallClock,
-    env_id: &str,
-    session_id: &awaken_session_types::SessionId,
-    worker_owner: &str,
-) -> Result<Option<SessionWorkLease>, WorkQueueError> {
-    renew_existing_on(connection, clock, env_id, session_id, worker_owner, None).await
-}
-
-/// Renew the asserted generation inside the caller's transaction.
-pub async fn renew_exact_postgres_session_work_on(
-    connection: &mut sqlx::PgConnection,
-    clock: &dyn WallClock,
-    lease: &SessionWorkLease,
-) -> Result<Option<SessionWorkLease>, WorkQueueError> {
-    renew_existing_on(
-        connection,
-        clock,
-        lease.environment_id(),
-        lease.session_id(),
-        lease.owner(),
-        Some(lease),
-    )
-    .await
-}
-
-async fn renew_existing_on(
+pub(super) async fn renew_existing_on(
     connection: &mut sqlx::PgConnection,
     clock: &dyn WallClock,
     env_id: &str,
     session_id: &awaken_session_types::SessionId,
     worker_owner: &str,
     exact: Option<&SessionWorkLease>,
-) -> Result<Option<SessionWorkLease>, WorkQueueError> {
+) -> Result<(Option<SessionWorkLease>, bool), WorkQueueError> {
     super::backends::lock_postgres_environment(connection, env_id).await?;
     let work_id: Option<String> = sqlx::query_scalar(
         "SELECT work_id FROM work_queue_item WHERE environment_id = $1 AND data_type = 'session' \
@@ -113,9 +85,9 @@ async fn renew_existing_on(
     .await
     .map_err(storage)?;
     let Some(work_id) = work_id else {
-        return Ok(None);
+        return Ok((None, false));
     };
-    let (lease, _) = acquire_existing_on(
+    acquire_existing_on(
         connection,
         clock,
         work_id,
@@ -124,11 +96,10 @@ async fn renew_existing_on(
         worker_owner,
         Admission::Renew(exact),
     )
-    .await?;
-    Ok(lease)
+    .await
 }
 
-async fn acquire_existing_on(
+pub(super) async fn acquire_existing_on(
     connection: &mut sqlx::PgConnection,
     clock: &dyn WallClock,
     work_id: String,

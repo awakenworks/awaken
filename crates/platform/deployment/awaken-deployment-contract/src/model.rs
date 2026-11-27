@@ -325,6 +325,10 @@ pub enum MetadataUpdate {
 pub struct DeploymentLaunch {
     pub deployment_id: String,
     pub deployment_run_id: String,
+    /// Display-only projection of the admitted Deployment record, never an
+    /// authored launch field or part of historical launch fingerprints.
+    #[serde(skip)]
+    pub display_name: Option<String>,
     /// Projection of the committed Run, not another authored/fingerprinted
     /// launch input. A JSON replay must recover these facts from that Run.
     #[serde(skip)]

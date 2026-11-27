@@ -49,10 +49,14 @@
 //! its acknowledgement.
 
 mod postgres_session_leases;
+pub use postgres_participation::{
+    observe_postgres_session_work_on, renew_exact_postgres_session_work_on,
+    renew_postgres_session_work_on,
+};
 pub use postgres_session_leases::{
     acquire_postgres_session_work_on, release_postgres_session_work_on,
-    renew_exact_postgres_session_work_on, renew_postgres_session_work_on,
 };
+pub use schema::{PublishedWorkStream, selected_work_bundle, work_bundle};
 mod preparation_hold;
 use preparation_hold::SessionWorkClaimant;
 pub use preparation_hold::release_postgres_preparation_work_on;
@@ -124,6 +128,7 @@ mod work_postgres_fixture;
 use awaken_time::WallClockExt;
 #[cfg_attr(not(test), expect(clippy::wildcard_imports))]
 use schema::*;
+mod postgres_participation;
 mod session_access;
 
 /// Distinct well-formed Session-access digests for queue fixtures. The queue
@@ -682,6 +687,24 @@ impl SessionWorkerLeaseStore for SqliteWorkQueue {
             .await
     }
 
+    async fn observe_session_work(
+        &self,
+        env_id: &str,
+        session_id: &awaken_session_types::SessionId,
+    ) -> Result<awaken_session_types::SessionWorkRowState, WorkQueueError> {
+        let mut conn = self.connection().await?;
+        let state: Option<String> = sqlx::query_scalar(
+            "SELECT state FROM work_queue_item WHERE environment_id = ?1 \
+             AND data_type = 'session' AND data_id = ?2 ORDER BY seq ASC LIMIT 1",
+        )
+        .bind(env_id)
+        .bind(session_id.as_str())
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(storage)?;
+        Ok(postgres_participation::classify_session_work_row(state))
+    }
+
     async fn renew_session(
         &self,
         env_id: &str,
@@ -1080,6 +1103,20 @@ impl SessionWorkerLeaseStore for PostgresWorkQueue {
             renew_exact_postgres_session_work_on(&mut tx, self.clock.as_ref(), lease).await?;
         tx.commit().await.map_err(storage)?;
         Ok(result)
+    }
+
+    async fn observe_session_work(
+        &self,
+        env_id: &str,
+        session_id: &awaken_session_types::SessionId,
+    ) -> Result<awaken_session_types::SessionWorkRowState, WorkQueueError> {
+        let mut connection = self.pool.acquire().await.map_err(storage)?;
+        postgres_participation::observe_postgres_session_work_on(
+            &mut connection,
+            env_id,
+            session_id,
+        )
+        .await
     }
 
     async fn renew_session(

@@ -2,6 +2,8 @@ use std::time::{Duration, Instant};
 
 use sqlx::{Connection, Executor, PgPool};
 
+mod transaction_resource_tests;
+
 fn database_url() -> String {
     std::env::var("AWAKEN_TEST_DATABASE_URL")
         .expect("explicit live PostgreSQL URL; never silently skip this opt-in gate")

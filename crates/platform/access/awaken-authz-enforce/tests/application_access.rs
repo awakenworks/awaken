@@ -123,6 +123,7 @@ fn app(authenticator: Arc<dyn ApplicationAccessAuthenticator>) -> Router {
             post(echo_run).delete(echo_history),
         )
         .route("/v1/ai-sdk/threads/{thread}/messages", get(echo_history))
+        .route("/v1/ai-sdk/threads/{thread}/stream", get(echo_history))
         .route("/v1/ag-ui", post(echo_ag_ui))
         .route("/v1/ag-ui/threads/{thread}/runs", delete(echo_history))
         .route("/v1/ag-ui/threads/{thread}/messages", get(echo_history))
@@ -181,6 +182,67 @@ async fn application_protocols_use_current_purpose_of_the_verified_grant_workspa
         }
     }
     assert_eq!(observation.0.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn stream_reconnect_uses_the_run_grant_and_exact_thread_binding() {
+    // Causes: C1 exact protocol+thread with thread.run; C2 foreign Thread;
+    // C3 read-only grant; C4 wrong protocol path. Effects: E1 GET/HEAD resolve
+    // the existing managed Session; E2-E4 reject before reaching the observer.
+    // R1=C1->E1, R2=C2->E2, R3=C3->E3, R4=C4->E4.
+    let token = "reconnect-application-token"; // awaken-allow(secret): -- inert fixture
+    let router = app(authenticator(token, grant(&["ai-sdk"], &["thread.run"])));
+    for method in ["GET", "HEAD"] {
+        let exact = router
+            .clone()
+            .oneshot(request(
+                method,
+                "/v1/ai-sdk/threads/customer-thread/stream",
+                Some(token),
+                Value::Null,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(exact.status(), StatusCode::OK, "R1 {method}");
+        if method == "GET" {
+            assert_eq!(json_body(exact).await["resolved"], "sesn_existing", "R1");
+        }
+    }
+    let foreign = router
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/v1/ai-sdk/threads/foreign-thread/stream",
+            Some(token),
+            Value::Null,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(foreign.status(), StatusCode::FORBIDDEN, "R2");
+    let read_only = "read-only-reconnect-token"; // awaken-allow(secret): -- inert fixture
+    let denied = app(authenticator(
+        read_only,
+        grant(&["ai-sdk"], &["thread.messages.read"]),
+    ))
+    .oneshot(request(
+        "GET",
+        "/v1/ai-sdk/threads/customer-thread/stream",
+        Some(read_only),
+        Value::Null,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN, "R3");
+    let wrong_protocol = router
+        .oneshot(request(
+            "GET",
+            "/v1/ag-ui/threads/customer-thread/stream",
+            Some(token),
+            Value::Null,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(wrong_protocol.status(), StatusCode::FORBIDDEN, "R4");
 }
 
 #[tokio::test]

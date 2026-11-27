@@ -11,6 +11,14 @@ mod stored_u64;
 
 pub use stored_u64::{StoredU64, StoredU64Error};
 
+#[cfg(feature = "postgres")]
+mod transaction_resource;
+#[cfg(feature = "postgres")]
+pub use transaction_resource::{
+    PgConnectionBorrow, PgTransactionCompletion, PgTransactionOwner, PgTransactionResource,
+    PgTransactionResourceError, PostgresPoolRelation, postgres_pools_share_allocation,
+};
+
 /// Shared PostgreSQL checkout policy. Compositions select capacity; every
 /// adapter receives a clone of that pool rather than another transport owner.
 #[cfg(feature = "postgres")]

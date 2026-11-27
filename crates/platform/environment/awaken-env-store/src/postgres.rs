@@ -16,6 +16,8 @@
     )
 )]
 
+mod migration_profiles;
+
 #[cfg_attr(not(test), expect(clippy::wildcard_imports))]
 use super::*;
 use awaken_time::WallClockExt;

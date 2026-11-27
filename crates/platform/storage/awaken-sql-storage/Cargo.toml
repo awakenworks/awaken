@@ -11,12 +11,14 @@ bounded_context = "storage"
 layer = "infrastructure"
 authority = "store"
 separation = "isolation"
-isolates = ["sqlx"]
+isolates = ["sqlx", "sqlx-core"]
 
 [dependencies]
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"], optional = true }
 sqlx = { workspace = true, default-features = false, features = ["runtime-tokio", "postgres"], optional = true }
+# SQLx 0.9 exposes the existing driver transaction-depth trait only at core.
+sqlx-core = { workspace = true, default-features = false, optional = true }
 
 [dev-dependencies]
 proptest.workspace = true
@@ -24,7 +26,7 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [features]
 default = []
-postgres = ["dep:sqlx", "dep:tokio", "sqlx/runtime-tokio", "sqlx/tls-rustls-ring"]
+postgres = ["dep:sqlx", "dep:sqlx-core", "dep:tokio", "sqlx/runtime-tokio", "sqlx/tls-rustls-ring"]
 
 [lints]
 workspace = true

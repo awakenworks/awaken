@@ -251,6 +251,8 @@ impl pc::SandboxCheckpointStore for CountingCheckpointStore {
 // from the error class; R2 no checkpoint byte is read before that refusal;
 // R3 the refusal is the selection edge's own, not a provider default that a
 // warm pool or decorator could silently forward.
+// C2 the restore identity is otherwise valid: invalid effect framing would
+// fail admission before selection and could not establish R1-R3.
 #[tokio::test]
 async fn container_restore_is_refused_at_selection_when_the_provider_has_no_restorable_rung() {
     let provider = Arc::new(FakeContainerProvider::default());

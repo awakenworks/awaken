@@ -31,6 +31,10 @@
     )
 )]
 
+mod queries;
+mod recovery;
+pub use recovery::ClaimedPostgresReads;
+
 use std::collections::HashMap;
 
 use async_trait::async_trait;
@@ -126,6 +130,10 @@ fn dense_commit_sequence_is_exact_nonnegative_and_nonwrapping() {
 /// collides with the portable commit schema (`awaken.runtime_commit`) or the
 /// dispatch schema in a shared database.
 pub const COMMIT_PG_BUNDLE_ID: &str = "awaken.runtime_commit_pg";
+/// Operational target shared by the migration command and release composition.
+pub const COMMIT_PG_MIGRATION_TARGET: i64 = 5;
+/// Schema window enforced by the running PostgreSQL commit coordinator.
+pub const COMMIT_PG_COMPATIBLE_VERSIONS: std::ops::RangeInclusive<i64> = 5..=5;
 
 /// Postgres-only commit-order migrations, embedded from their SQL files so the
 /// compatibility history remains explicit and checksum guarded.
@@ -252,7 +260,7 @@ impl PostgresCommitCoordinator {
         // Its independent bundle id keeps this object off the SQLite path.
         let pg_bundle = commit_pg_bundle().map_err(|err| StoreError::Migrate(err.to_string()))?;
         runner
-            .run_bundle(&pg_bundle)
+            .run_bundle_through(&pg_bundle, COMMIT_PG_MIGRATION_TARGET)
             .await
             .map(|_| ())
             .map_err(|err| StoreError::Migrate(err.to_string()))
@@ -271,7 +279,7 @@ impl PostgresCommitCoordinator {
             .map_err(|err| StoreError::Migrate(err.to_string()))?;
         let pg_bundle = commit_pg_bundle().map_err(|err| StoreError::Migrate(err.to_string()))?;
         runner
-            .verify_bundle(&pg_bundle)
+            .verify_bundle_compatible(&pg_bundle, COMMIT_PG_COMPATIBLE_VERSIONS)
             .await
             .map_err(|err| StoreError::Migrate(err.to_string()))
     }
@@ -433,26 +441,7 @@ impl PostgresCommitCoordinator {
         &self,
         run_id: &RunId,
     ) -> Result<Option<RunRecord>, StoreError> {
-        let row = sqlx::query("SELECT thread_id, phase FROM runtime_run_record WHERE run_id = $1")
-            .bind(&run_id.0)
-            .fetch_optional(&self.read_pool)
-            .await
-            .map_err(|error| StoreError::Read(error.to_string()))?;
-        row.map(|row| {
-            let thread_id = ThreadId(
-                row.try_get("thread_id")
-                    .map_err(|error| StoreError::Read(error.to_string()))?,
-            );
-            let Json(state): Json<RunState> = row
-                .try_get("phase")
-                .map_err(|error| StoreError::Read(error.to_string()))?;
-            Ok(RunRecord {
-                id: run_id.clone(),
-                thread_id,
-                state,
-            })
-        })
-        .transpose()
+        queries::run_record(&self.read_pool, run_id).await
     }
 
     /// Read the latest Run for a Thread directly from committed PostgreSQL
@@ -463,33 +452,7 @@ impl PostgresCommitCoordinator {
         &self,
         thread_id: &ThreadId,
     ) -> Result<Option<RunRecord>, StoreError> {
-        let row = sqlx::query(
-            "SELECT latest.run_id, run.phase \
-             FROM (\
-                 SELECT run_id FROM runtime_commit \
-                 WHERE thread_id = $1 ORDER BY sequence DESC LIMIT 1\
-             ) AS latest \
-             JOIN runtime_run_record AS run ON run.run_id = latest.run_id",
-        )
-        .bind(&thread_id.0)
-        .fetch_optional(&self.read_pool)
-        .await
-        .map_err(|error| StoreError::Read(error.to_string()))?;
-        row.map(|row| {
-            let run_id = RunId(
-                row.try_get("run_id")
-                    .map_err(|error| StoreError::Read(error.to_string()))?,
-            );
-            let Json(state): Json<RunState> = row
-                .try_get("phase")
-                .map_err(|error| StoreError::Read(error.to_string()))?;
-            Ok(RunRecord {
-                id: run_id,
-                thread_id: thread_id.clone(),
-                state,
-            })
-        })
-        .transpose()
+        queries::latest_run_record(&self.read_pool, thread_id).await
     }
 
     /// Read the latest Run's awaiting ticket directly from committed PostgreSQL
@@ -500,41 +463,7 @@ impl PostgresCommitCoordinator {
         &self,
         thread_id: &ThreadId,
     ) -> Result<Option<(RunId, ResumeTicket)>, StoreError> {
-        let row = sqlx::query(
-            "SELECT latest.run_id, run.phase, waiting.ticket \
-             FROM (\
-                 SELECT run_id FROM runtime_commit \
-                 WHERE thread_id = $1 ORDER BY sequence DESC LIMIT 1\
-             ) AS latest \
-             JOIN runtime_run_record AS run ON run.run_id = latest.run_id \
-             JOIN runtime_waiting AS waiting ON waiting.run_id = latest.run_id",
-        )
-        .bind(&thread_id.0)
-        .fetch_optional(&self.read_pool)
-        .await
-        .map_err(|error| StoreError::Read(error.to_string()))?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let run_id = RunId(
-            row.try_get("run_id")
-                .map_err(|error| StoreError::Read(error.to_string()))?,
-        );
-        let Json(state): Json<RunState> = row
-            .try_get("phase")
-            .map_err(|error| StoreError::Read(error.to_string()))?;
-        if !matches!(state, RunState::Awaiting) {
-            tracing::error!(
-                awaken.run.id = %run_id.0,
-                awaken.thread.id = %thread_id.0,
-                "quarantining a stale waiting row whose Run is not Awaiting"
-            );
-            return Ok(None);
-        }
-        let Json(ticket): Json<serde_json::Value> = row
-            .try_get("ticket")
-            .map_err(|error| StoreError::Read(error.to_string()))?;
-        Ok(decode_resume_ticket(&run_id, thread_id, ticket).map(|ticket| (run_id, ticket)))
+        queries::open_wait_for_thread(&self.read_pool, thread_id).await
     }
 
     /// Read a thread's complete message history directly from committed
@@ -544,19 +473,7 @@ impl PostgresCommitCoordinator {
         &self,
         thread_id: &ThreadId,
     ) -> Result<Vec<Message>, StoreError> {
-        let rows = sqlx::query("SELECT data FROM runtime_message WHERE thread_id = $1 ORDER BY id")
-            .bind(&thread_id.0)
-            .fetch_all(&self.read_pool)
-            .await
-            .map_err(|error| StoreError::Read(error.to_string()))?;
-        rows.into_iter()
-            .map(|row| {
-                let Json(message): Json<Message> = row
-                    .try_get("data")
-                    .map_err(|error| StoreError::Read(error.to_string()))?;
-                Ok(message)
-            })
-            .collect()
+        queries::committed_messages(&self.read_pool, thread_id).await
     }
 
     /// Freeze and page one committed transcript without hydrating its message
@@ -565,41 +482,15 @@ impl PostgresCommitCoordinator {
         &self,
         request: &TranscriptPageRequest,
     ) -> Result<TranscriptPage, StoreError> {
-        fn read_error(error: impl std::fmt::Display) -> StoreError {
-            StoreError::Read(error.to_string())
-        }
-
+        use queries::read_error;
         let mut tx = self.read_pool.begin().await.map_err(read_error)?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
             .await
             .map_err(read_error)?;
-        let available: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM runtime_message WHERE thread_id = $1")
-                .bind(&request.thread_id.0)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(read_error)?;
-        let (snapshot, range) =
-            request.resolve_append_only(u64::try_from(available).map_err(read_error)?)?;
-        let offset = i64::try_from(range.start).map_err(read_error)?;
-        let limit = i64::try_from(range.end - range.start).map_err(read_error)?;
-        let rows: Vec<Json<Message>> = sqlx::query_scalar(
-            "SELECT data FROM runtime_message WHERE thread_id = $1 ORDER BY id OFFSET $2 LIMIT $3",
-        )
-        .bind(&request.thread_id.0)
-        .bind(offset)
-        .bind(limit)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(read_error)?;
+        let page = queries::transcript_page(&mut tx, request).await?;
         tx.commit().await.map_err(read_error)?;
-        let messages = rows.into_iter().map(|Json(message)| message).collect();
-        Ok(TranscriptPage {
-            snapshot,
-            range,
-            messages,
-        })
+        Ok(page)
     }
 
     /// Read visible messages backwards within one committed Thread prefix.
@@ -618,20 +509,7 @@ impl PostgresCommitCoordinator {
         &self,
         thread_id: &ThreadId,
     ) -> Result<Vec<StateCommand>, StoreError> {
-        let rows =
-            sqlx::query("SELECT data FROM runtime_state_command WHERE thread_id = $1 ORDER BY id")
-                .bind(&thread_id.0)
-                .fetch_all(&self.read_pool)
-                .await
-                .map_err(|error| StoreError::Read(error.to_string()))?;
-        rows.into_iter()
-            .map(|row| {
-                let Json(command): Json<StateCommand> = row
-                    .try_get("data")
-                    .map_err(|error| StoreError::Read(error.to_string()))?;
-                Ok(command)
-            })
-            .collect()
+        queries::committed_state(&self.read_pool, thread_id).await
     }
 
     /// Query durable PostgreSQL truth directly instead of consulting the
@@ -716,6 +594,13 @@ pub enum PostgresCommitFailure {
 }
 
 impl PostgresCommitCoordinator {
+    /// Whether this writer and the supplied pool share the same process pool.
+    /// This compares the original SQLx allocation, never URLs or settings.
+    #[must_use]
+    pub fn uses_pool(&self, pool: &PgPool) -> bool {
+        awaken_sql_storage::postgres_pools_share_allocation(&self.pool, pool)
+    }
+
     /// Publish to the authoritative store in the caller's transaction. The
     /// caller can lock the Dispatch claim first and must use this store's
     /// database. The shared writer reads durable truth and owns no Thread
@@ -1645,7 +1530,7 @@ fn reject(err: sqlx::Error) -> Error {
     Error::Rejected(err.to_string())
 }
 
-fn recovery_reject(err: sqlx::Error) -> RecoveryError {
+fn recovery_reject(err: impl std::fmt::Display) -> RecoveryError {
     RecoveryError::Rejected(err.to_string())
 }
 

@@ -21,6 +21,7 @@ use awaken_lease_contract::fence::Epoch;
 #[cfg(test)]
 use awaken_session_application_contract::SessionWorkOwnership;
 use awaken_session_types::SessionWorkLease;
+use awaken_session_types::SessionWorkRowState;
 use awaken_session_types::{SessionContractErrorDetail, SessionId};
 
 // The UTC calendar codec is owned by the wall-clock port, so a Work receipt and
@@ -608,6 +609,19 @@ pub trait SessionWorkLeaseControl: Send + Sync {
     ) -> Result<WorkMutationResult, WorkQueueError>;
 }
 
+/// The one classification of a Session's Work row for the terminal-control
+/// waiver: only a stopped or absent row is retired.
+#[must_use]
+pub const fn session_work_row_state(state: Option<WorkState>) -> SessionWorkRowState {
+    use SessionWorkRowState as Row;
+    match state {
+        None | Some(WorkState::Stopped) => Row::Retired,
+        Some(WorkState::Stopping) => Row::Stopping,
+        Some(WorkState::Queued) => Row::Queued,
+        Some(WorkState::Starting | WorkState::Active) => Row::Held,
+    }
+}
+
 /// Session lifecycle projection into its Environment queue: enqueue, explicitly wake, or retire.
 #[async_trait]
 pub trait SessionWorkStore: Send + Sync {
@@ -691,6 +705,15 @@ pub trait SessionWorkerLeaseStore: Send + Sync {
         &self,
         lease: &SessionWorkLease,
     ) -> Result<Option<SessionWorkLease>, WorkQueueError>;
+
+    /// Read the Session's Work row, classified by
+    /// [`session_work_row_state`]. Read-only: no lease is reclaimed, renewed or
+    /// cleared.
+    async fn observe_session_work(
+        &self,
+        env_id: &str,
+        session_id: &SessionId,
+    ) -> Result<SessionWorkRowState, WorkQueueError>;
 
     /// Renew a live lease for this owner, or report a live foreign lease.
     /// Missing, expired, queued and stopped Work grant no authority.

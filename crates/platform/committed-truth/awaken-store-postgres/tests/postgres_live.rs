@@ -1545,6 +1545,8 @@ async fn migration_phase_applies_schema_then_runtime_verifies_and_commits() {
     // startup succeeds, and commits remain writable without startup DDL.
     // R3 either bundle missing/drifted -> connect_existing fails closed (the
     // shared scoped-migration verify suite owns those ledger failure cases).
+    // R4 operational migration + public release policy -> the exported target
+    // and immutable receipts match the schema used by the actual writer.
     let schema = "t_connect";
     if schema_pool(schema).await.is_none() {
         return;
@@ -1554,6 +1556,29 @@ async fn migration_phase_applies_schema_then_runtime_verifies_and_commits() {
     PostgresCommitCoordinator::migrate(&url, 10)
         .await
         .expect("migrate schema only");
+    let pool = PgPool::connect(&url).await.unwrap();
+    let receipts = sqlx::query_as::<_, (i64, String)>(
+        "SELECT version, checksum FROM runtime_schema_migrations WHERE bundle_id = $1",
+    )
+    .bind(awaken_store_postgres::COMMIT_PG_BUNDLE_ID)
+    .fetch_all(&pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(
+        receipts.last_key_value().map(|(version, _)| *version),
+        Some(awaken_store_postgres::COMMIT_PG_MIGRATION_TARGET),
+        "R4 exported release target matches executed migrations"
+    );
+    awaken_scoped_migration::verify_compatible_receipts(
+        &awaken_store_postgres::commit_pg_bundle().unwrap(),
+        &receipts,
+        awaken_scoped_migration::Dialect::Postgres,
+        awaken_store_postgres::COMMIT_PG_COMPATIBLE_VERSIONS,
+    )
+    .expect("R4 exported policy accepts exact runtime receipts");
+    pool.close().await;
     let coordinator = PostgresCommitCoordinator::connect_existing(&url, 10)
         .await
         .expect("verify and connect existing");

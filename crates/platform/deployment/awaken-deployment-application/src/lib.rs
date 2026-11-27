@@ -1002,6 +1002,7 @@ fn launch_for(
     DeploymentLaunch {
         deployment_id: deployment_id.to_string(),
         deployment_run_id: run_id.to_string(),
+        display_name: Some(record.name.clone()),
         trigger: Some(trigger.clone()),
         timezone: record
             .schedule

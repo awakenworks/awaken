@@ -891,6 +891,23 @@ impl SessionWorkerLeaseStore for InMemoryWorkQueue {
         Ok(authority.current_session_lease(lease.environment_id(), lease.session_id(), now_ms))
     }
 
+    async fn observe_session_work(
+        &self,
+        env_id: &str,
+        session_id: &awaken_session_types::SessionId,
+    ) -> Result<awaken_session_types::SessionWorkRowState, WorkQueueError> {
+        let authority = self.authority.lock();
+        let state = authority
+            .works
+            .values()
+            .find(|work| {
+                work.environment_id == env_id
+                    && matches!(&work.data, WorkPayload::Session { id } if id == session_id)
+            })
+            .map(|work| work.state);
+        Ok(awaken_executable_environment_contract::session_work_row_state(state))
+    }
+
     async fn renew_session(
         &self,
         env_id: &str,

@@ -329,6 +329,11 @@ fn classify_application_route<'a>(method: &Method, path: &'a str) -> Option<Appl
         (&Method::DELETE, ["v1", "ai-sdk", "threads", thread, "runs"]) => {
             ApplicationRoute::run("ai-sdk", Some(thread), None)
         }
+        // Reattaching to the bound Thread's in-flight Run is part of running it
+        // (AI SDK `resumeStream`), not a history read.
+        (&Method::GET | &Method::HEAD, ["v1", "ai-sdk", "threads", thread, "stream"]) => {
+            ApplicationRoute::run("ai-sdk", Some(thread), None)
+        }
         (&Method::POST, ["v1", "ai-sdk", "agents", agent, "runs"]) => {
             ApplicationRoute::run("ai-sdk", None, Some(agent))
         }
@@ -659,9 +664,9 @@ impl EnforceEngine {
 fn collapse_session_decision(decision: AuthorizationDecision) -> SessionDecision {
     match decision {
         AuthorizationDecision::Allow => SessionDecision::Allow,
-        AuthorizationDecision::Deny | AuthorizationDecision::RequireApproval => {
-            SessionDecision::Deny
-        }
+        AuthorizationDecision::Deny
+        | AuthorizationDecision::RequireApproval
+        | AuthorizationDecision::ReauthenticationRequired => SessionDecision::Deny,
     }
 }
 
@@ -847,6 +852,11 @@ mod tests {
             collapse_session_decision(AuthorizationDecision::RequireApproval),
             SessionDecision::Deny,
             "an approval requirement must fail closed at the session axis, never allow"
+        );
+        assert_eq!(
+            collapse_session_decision(AuthorizationDecision::ReauthenticationRequired),
+            SessionDecision::Deny,
+            "step-up reauthentication requirement must fail closed at the session axis, never allow"
         );
     }
 
@@ -1331,12 +1341,14 @@ mod exhaustive {
             AuthorizationDecision::Allow => 0,
             AuthorizationDecision::Deny => 1,
             AuthorizationDecision::RequireApproval => 2,
+            AuthorizationDecision::ReauthenticationRequired => 3,
         }
     }
-    const EVERY_DECISION: [AuthorizationDecision; 3] = [
+    const EVERY_DECISION: [AuthorizationDecision; 4] = [
         AuthorizationDecision::Allow,
         AuthorizationDecision::Deny,
         AuthorizationDecision::RequireApproval,
+        AuthorizationDecision::ReauthenticationRequired,
     ];
 
     #[test]
@@ -1346,7 +1358,7 @@ mod exhaustive {
         }
     }
 
-    /// @exhaustive AuthorizationDecision(3) = 3
+    /// @exhaustive AuthorizationDecision(4) = 4
     /// @obligation authz.decision_collapse_fail_closed
     #[test]
     fn session_decision_collapse_allows_only_explicit_allow() {

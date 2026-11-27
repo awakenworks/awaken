@@ -1322,3 +1322,66 @@ mod exact_boundary;
 
 #[path = "lease_acceptance/preparation_hold.rs"]
 mod preparation_hold;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_work_row_observation_is_retired_only_for_stopped_or_absent_rows() {
+    // The terminal-control waiver reads this row after a refused acquisition.
+    // Every backend must classify the same row the same way, read-only:
+    // | Rule | Row                                        | Observation |
+    // | O1   | absent                                     | Retired     |
+    // | O2   | queued                                     | Queued      |
+    // | O3   | queued behind another Session's active Work | Queued      |
+    // | O4   | active                                     | Held        |
+    // | O5   | stopping (graceful stop, live lease)       | Stopping    |
+    // | O6   | stopped                                    | Retired     |
+    gap_backends("Session Work row observation", async |pair: &Pair| {
+        use awaken_session_types::SessionWorkRowState as Row;
+        let env = "observe-env";
+        let session = SessionId::from("observe-session");
+        let other = SessionId::from("observe-other");
+        let observe = async |session: &SessionId| {
+            pair.b
+                .observe_session_work(env, session)
+                .await
+                .expect("row observation")
+        };
+        pair.clock.set(0);
+        let mut correct = observe(&session).await == Row::Retired;
+        let work = pair.a.enqueue_session(env, &session).await.unwrap();
+        correct &= observe(&session).await == Row::Queued;
+        pair.a.enqueue_session(env, &other).await.unwrap();
+        let other_lease = pair
+            .a
+            .acquire_session(env, &other, "owner-other")
+            .await
+            .unwrap();
+        let blocked = pair
+            .a
+            .acquire_session(env, &session, "owner")
+            .await
+            .unwrap();
+        correct &= other_lease.is_some() && blocked.is_none();
+        correct &= observe(&session).await == Row::Queued;
+        let before = pair.a.get(env, &work).await.unwrap().map(|item| item.state);
+        correct &= observe(&session).await == Row::Queued;
+        correct &= pair.a.get(env, &work).await.unwrap().map(|item| item.state) == before;
+        correct &= pair
+            .a
+            .release_session(&other_lease.expect("other lease"))
+            .await
+            .unwrap();
+        correct &= pair
+            .a
+            .acquire_session(env, &session, "owner")
+            .await
+            .unwrap()
+            .is_some();
+        correct &= observe(&session).await == Row::Held;
+        pair.a.request_stop(env, &work, "owner").await.unwrap();
+        correct &= observe(&session).await == Row::Stopping;
+        pair.a.stop(env, &work, "owner").await.unwrap();
+        correct &= observe(&session).await == Row::Retired;
+        correct
+    })
+    .await;
+}

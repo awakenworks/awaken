@@ -27,6 +27,7 @@ use sqlx_core::transaction::TransactionManager as _;
 use crate::WRITE_WAIT;
 use crate::clock_hold::ClockHold;
 use crate::embedded_pool::EmbeddedPool;
+use crate::identity::DatabaseIdentity;
 use crate::settle::{COLLATION, ConnectedFile, LiveFile, file_key, settled};
 
 /// Admission queues a caller until the one connection is free, for a bounded
@@ -158,10 +159,14 @@ impl EmbeddedSqlite {
             .connect_with(options)
             .await
             .map_err(SqlitePoolError::Open)?;
+        let private_memory = matches!(self.location, Location::Memory)
+            || self
+                .file_path()
+                .is_some_and(|path| path.as_os_str().is_empty() || path == Path::new(":memory:"));
         if matches!(self.location, Location::File(_)) {
             ensure_wal(&pool).await?;
         }
-        let database = crate::identity::DatabaseFile::observe(&pool)
+        let database = DatabaseIdentity::observe(&pool, private_memory)
             .await
             .map_err(SqlitePoolError::Configure)?;
         Ok(EmbeddedPool::new(pool, file.map(LiveFile::new), database))

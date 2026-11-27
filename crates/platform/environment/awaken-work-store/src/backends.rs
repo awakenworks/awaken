@@ -11,6 +11,8 @@
 //! lifecycle, schema admission, idempotent row creation, owned-row reads and
 //! storage-atomic Environment registration watermarks for the two durable adapters.
 
+mod migration_profiles;
+
 #[cfg_attr(not(test), expect(clippy::wildcard_imports))]
 use super::*;
 use awaken_environment_contract::EnvironmentRevision;
@@ -221,6 +223,18 @@ pub(super) async fn insert_postgres_work_on(
     data_type: &str,
     session_id: Option<&str>,
 ) -> Result<String, WorkQueueError> {
+    insert_postgres_work_tracked_on(connection, clock, env_id, data_type, session_id)
+        .await
+        .map(|(work_id, _)| work_id)
+}
+
+pub(super) async fn insert_postgres_work_tracked_on(
+    connection: &mut sqlx::PgConnection,
+    clock: &dyn WallClock,
+    env_id: &str,
+    data_type: &str,
+    session_id: Option<&str>,
+) -> Result<(String, bool), WorkQueueError> {
     lock_postgres_environment(connection, env_id).await?;
     if data_type == "healthcheck" {
         postgres_require_healthcheck(&mut *connection, env_id).await?;
@@ -237,7 +251,7 @@ pub(super) async fn insert_postgres_work_on(
         .await
         .map_err(storage)?
     {
-        return Ok(existing);
+        return Ok((existing, false));
     }
     let (next, work_id) = identity::allocate_postgres(&mut *connection).await?;
     let data_id = session_id.unwrap_or(&work_id).to_string();
@@ -255,7 +269,7 @@ pub(super) async fn insert_postgres_work_on(
         .execute(&mut *connection)
         .await
         .map_err(storage)?;
-    Ok(work_id)
+    Ok((work_id, true))
 }
 
 impl PostgresWorkQueue {

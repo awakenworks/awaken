@@ -22,13 +22,15 @@ const CONVERGED_BUNDLE_ID: &str = "awaken.work_queue.converged";
 const LEGACY_V1_CHECKSUM: &str = "e3ce97e39ea1c9e5b34a851c47ce237c4168778f8665342a116bde35f364c2f0";
 const PUBLISHED_LEGACY_MIGRATION_COUNT: usize = 5;
 
+/// Published Work history selected by the stored first receipt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PublishedWorkStream {
+pub enum PublishedWorkStream {
     Current,
     Legacy,
 }
 
-pub(super) fn work_bundle() -> Result<MigrationBundle, MigrationError> {
+/// Current Work history used by fresh and current-lineage databases.
+pub fn work_bundle() -> Result<MigrationBundle, MigrationError> {
     MigrationBundle::new(
         BUNDLE_ID,
         vec![
@@ -203,7 +205,8 @@ fn legacy_work_bundle() -> Result<MigrationBundle, MigrationError> {
     MigrationBundle::new(BUNDLE_ID, migrations)
 }
 
-pub(super) fn selected_work_bundle(
+/// Return the same immutable history used by PostgreSQL startup and migration.
+pub fn selected_work_bundle(
     v1_checksum: Option<&str>,
 ) -> Result<(PublishedWorkStream, MigrationBundle), MigrationError> {
     if v1_checksum == Some(LEGACY_V1_CHECKSUM) {
@@ -295,11 +298,15 @@ async fn selected_postgres_bundles(
     } else {
         None
     };
+    postgres_bundles(v1_checksum.as_deref()).map_err(|error| error.to_string())
+}
+
+pub(super) fn postgres_bundles(
+    v1_checksum: Option<&str>,
+) -> Result<(MigrationBundle, MigrationBundle), MigrationError> {
     Ok((
-        selected_work_bundle(v1_checksum.as_deref())
-            .map_err(|error| error.to_string())?
-            .1,
-        converged_work_bundle().map_err(|error| error.to_string())?,
+        selected_work_bundle(v1_checksum)?.1,
+        converged_work_bundle()?,
     ))
 }
 
