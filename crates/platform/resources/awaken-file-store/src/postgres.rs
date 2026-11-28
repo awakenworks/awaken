@@ -13,8 +13,12 @@
     )
 )]
 
+mod claimed_resource;
+
 use async_trait::async_trait;
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use awaken_sql_storage::{PgConnectionBorrow, PgTransactionResource, PgTransactionResourceError};
+use sqlx::{Connection as _, PgPool, Postgres, Row, Transaction};
+use std::sync::Arc;
 
 use crate::schema::{NS, file_store_bundle};
 use crate::{
@@ -95,7 +99,7 @@ async fn persist_artifact_association(
     transaction: &mut Transaction<'_, Postgres>,
     records: &[FileRecord],
     candidate: &FileRecord,
-) -> Result<Option<CreateFileRecordOutcome>, FileCatalogError> {
+) -> Result<Option<(CreateFileRecordOutcome, bool)>, FileCatalogError> {
     let requested_scope = candidate
         .artifact_idempotency_scope
         .as_deref()
@@ -104,7 +108,7 @@ async fn persist_artifact_association(
         })?;
     match artifact_association_decision(records, candidate)? {
         Some(ArtifactAssociationDecision::Existing(existing)) => {
-            Ok(Some(CreateFileRecordOutcome::Existing(existing)))
+            Ok(Some((CreateFileRecordOutcome::Existing(existing), false)))
         }
         Some(ArtifactAssociationDecision::Associate(target)) => {
             let updated = sqlx::query(
@@ -123,9 +127,10 @@ async fn persist_artifact_association(
             .ok_or_else(|| FileCatalogError::AssociationConflict {
                 detail: "artifact File association raced another terminal operation".into(),
             })?;
-            Ok(Some(CreateFileRecordOutcome::Existing(row_record(
-                &updated,
-            )?)))
+            Ok(Some((
+                CreateFileRecordOutcome::Existing(row_record(&updated)?),
+                true,
+            )))
         }
         None => Ok(None),
     }
@@ -134,6 +139,8 @@ async fn persist_artifact_association(
 /// A Postgres-backed [`FileStore`] over a `file_store_blob(id, bytes, size, created_at)` table.
 pub struct PgFileStore {
     pool: PgPool,
+    // A view of this same backend, never another pool or File authority.
+    resource: Option<Arc<PgTransactionResource>>,
 }
 
 impl PgFileStore {
@@ -143,7 +150,10 @@ impl PgFileStore {
             .connect(url)
             .await
             .map_err(e)?;
-        let store = Self { pool };
+        let store = Self {
+            pool,
+            resource: None,
+        };
         store.ensure_schema().await?;
         Ok(store)
     }
@@ -165,12 +175,52 @@ impl PgFileStore {
             .verify_bundle(&bundle)
             .await
             .map_err(e)?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            resource: None,
+        })
     }
 
     /// Wrap an existing pool (schema assumed present, or call [`Self::ensure_schema`]).
     pub fn with_pool(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            resource: None,
+        }
+    }
+
+    fn prepared(
+        self: Arc<Self>,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Arc<Self>, PgTransactionResourceError> {
+        if resource.is_none() && self.resource.is_none() {
+            return Ok(self);
+        }
+        claimed_resource::prepare_claimed_store(self, resource)
+    }
+
+    async fn connection(
+        &self,
+    ) -> Result<
+        sqlx::Either<sqlx::pool::PoolConnection<Postgres>, PgConnectionBorrow<'_>>,
+        sqlx::Error,
+    > {
+        if let Some(resource) = &self.resource {
+            return claimed_resource::borrow_claimed_connection(self, resource).await;
+        }
+        self.pool.acquire().await.map(sqlx::Either::Left)
+    }
+
+    fn completed_write(
+        connection: &mut sqlx::Either<sqlx::pool::PoolConnection<Postgres>, PgConnectionBorrow<'_>>,
+        changed: bool,
+    ) -> Result<(), sqlx::Error> {
+        if changed && let sqlx::Either::Right(connection) = connection {
+            connection
+                .record_completed_write()
+                .map_err(claimed_resource::scope_error)?;
+        }
+        Ok(())
     }
 
     /// Apply the versioned `awaken.file_store` migration bundle (idempotent; the
@@ -192,22 +242,36 @@ impl PgFileStore {
 
 #[async_trait]
 impl FileStore for PgFileStore {
+    fn prepare_file_store(
+        self: Arc<Self>,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Arc<dyn FileStore>, FileStoreError> {
+        self.prepared(resource)
+            .map(|source| source as Arc<dyn FileStore>)
+            .map_err(|error| FileStoreError::AuthorityUnavailable {
+                detail: error.to_string(),
+            })
+    }
+
     #[expect(
         clippy::cast_possible_wrap,
         reason = "a size or count conversion that predates the SQL-adapter cast rule (guard-consolidation R14)"
     )]
     async fn put(&self, bytes: &[u8]) -> Result<String, FileStoreError> {
         let id = content_id(bytes);
-        sqlx::query(
+        let mut connection = self.connection().await.map_err(e)?;
+        let written = sqlx::query(
             "INSERT INTO file_store_blob (id, bytes, size) VALUES ($1, $2, $3) \
              ON CONFLICT (id) DO NOTHING",
         )
         .bind(&id)
         .bind(bytes)
         .bind(bytes.len() as i64)
-        .execute(&self.pool)
+        .execute(&mut *connection)
         .await
         .map_err(e)?;
+        Self::completed_write(&mut connection, written.rows_affected() != 0).map_err(e)?;
+        drop(connection);
         self.get(&id)
             .await?
             .ok_or_else(|| FileStoreError::Indeterminate {
@@ -217,11 +281,13 @@ impl FileStore for PgFileStore {
     }
 
     async fn get(&self, id: &str) -> Result<Option<Vec<u8>>, FileStoreError> {
+        let mut connection = self.connection().await.map_err(e)?;
         let row = sqlx::query("SELECT bytes FROM file_store_blob WHERE id = $1")
             .bind(id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *connection)
             .await
             .map_err(e)?;
+        drop(connection);
         let bytes = row.map(|r| r.get::<Vec<u8>, _>("bytes"));
         if let Some(bytes) = &bytes {
             crate::verify_blob(id, bytes)?;
@@ -230,34 +296,50 @@ impl FileStore for PgFileStore {
     }
 
     async fn list(&self) -> Result<Vec<String>, FileStoreError> {
+        let mut connection = self.connection().await.map_err(e)?;
         // COLLATE "C" = raw byte order, matching fs/in-mem/sqlite (the FileStore
         // contract requires every backend's `list` to be byte-for-byte comparable).
         let rows = sqlx::query("SELECT id FROM file_store_blob ORDER BY id COLLATE \"C\"")
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *connection)
             .await
             .map_err(e)?;
+        drop(connection);
         Ok(rows.iter().map(|r| r.get::<String, _>("id")).collect())
     }
 
     async fn delete(&self, id: &str) -> Result<bool, FileStoreError> {
+        let mut connection = self.connection().await.map_err(e)?;
         let res = sqlx::query("DELETE FROM file_store_blob WHERE id = $1")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *connection)
             .await
             .map_err(e)?;
+        Self::completed_write(&mut connection, res.rows_affected() != 0).map_err(e)?;
         Ok(res.rows_affected() > 0)
     }
 }
 
 #[async_trait]
 impl FileCatalog for PgFileStore {
+    fn prepare_file_catalog(
+        self: Arc<Self>,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Arc<dyn FileCatalog>, FileCatalogError> {
+        self.prepared(resource)
+            .map(|source| source as Arc<dyn FileCatalog>)
+            .map_err(|error| FileCatalogError::AuthorityUnavailable {
+                detail: error.to_string(),
+            })
+    }
     async fn artifact_capture(
         &self,
         workspace_id: &str,
         session_id: &str,
     ) -> Result<Option<ArtifactCapture>, FileCatalogError> {
+        let mut connection = self.connection().await.map_err(ce)?;
         let row = sqlx::query("SELECT revision,file_ids_json,origin_json FROM file_store_artifact_capture WHERE workspace_id=$1 AND session_id=$2")
-            .bind(workspace_id).bind(session_id).fetch_optional(&self.pool).await.map_err(ce)?;
+            .bind(workspace_id).bind(session_id).fetch_optional(&mut *connection).await.map_err(ce)?;
+        drop(connection);
         row.map(|row| {
             decode_artifact_capture(
                 workspace_id.into(),
@@ -277,7 +359,8 @@ impl FileCatalog for PgFileStore {
         // One row lock serializes first creation as well as later replacement.
         // The revision-zero seed is transaction-local and never a public capture.
         request.decide(None)?;
-        let mut transaction = self.pool.begin().await.map_err(ce)?;
+        let mut connection = self.connection().await.map_err(ce)?;
+        let mut transaction = connection.begin().await.map_err(ce)?;
         let inserted = sqlx::query("INSERT INTO file_store_artifact_capture (workspace_id,session_id,revision,file_ids_json) VALUES ($1,$2,0,'[]') ON CONFLICT DO NOTHING")
             .bind(&request.workspace_id).bind(&request.session_id).execute(&mut *transaction).await.map_err(ce)?.rows_affected() == 1;
         let row = sqlx::query("SELECT revision,file_ids_json,origin_json FROM file_store_artifact_capture WHERE workspace_id=$1 AND session_id=$2 FOR UPDATE")
@@ -324,6 +407,11 @@ impl FileCatalog for PgFileStore {
             return Ok(outcome);
         }
         transaction.commit().await.map_err(ce)?;
+        Self::completed_write(
+            &mut connection,
+            inserted || matches!(&outcome, ReplaceArtifactCaptureOutcome::Applied(_)),
+        )
+        .map_err(ce)?;
         Ok(outcome)
     }
 
@@ -336,7 +424,8 @@ impl FileCatalog for PgFileStore {
         record: FileRecord,
     ) -> Result<CreateFileRecordOutcome, FileCatalogError> {
         crate::validate_record(&record)?;
-        let mut transaction = self.pool.begin().await.map_err(ce)?;
+        let mut connection = self.connection().await.map_err(ce)?;
+        let mut transaction = connection.begin().await.map_err(ce)?;
         if let Some(key) = record.harvest_key.as_deref() {
             let lock_key = format!(
                 "file-store:{}:{}:{key}",
@@ -355,10 +444,11 @@ impl FileCatalog for PgFileStore {
                 return Ok(CreateFileRecordOutcome::Existing(existing));
             }
             if record.artifact_idempotency_scope.is_some() {
-                if let Some(outcome) =
+                if let Some((outcome, changed)) =
                     persist_artifact_association(&mut transaction, &matching, &record).await?
                 {
                     transaction.commit().await.map_err(ce)?;
+                    Self::completed_write(&mut connection, changed).map_err(ce)?;
                     return Ok(outcome);
                 }
                 if record.deleted {
@@ -404,16 +494,18 @@ sqlx::AssertSqlSafe(format!(
         if let Some(row) = inserted {
             let inserted = row_record(&row)?;
             transaction.commit().await.map_err(ce)?;
+            Self::completed_write(&mut connection, true).map_err(ce)?;
             return Ok(CreateFileRecordOutcome::Inserted(inserted));
         }
         let existing = if let Some(key) = record.harvest_key.as_deref() {
             let matching =
                 harvest_records_for_update(&mut transaction, &record.workspace_id, key).await?;
             if record.artifact_idempotency_scope.is_some()
-                && let Some(outcome) =
+                && let Some((outcome, changed)) =
                     persist_artifact_association(&mut transaction, &matching, &record).await?
             {
                 transaction.commit().await.map_err(ce)?;
+                Self::completed_write(&mut connection, changed).map_err(ce)?;
                 return Ok(outcome);
             }
             let existing = matching
@@ -443,6 +535,7 @@ sqlx::AssertSqlSafe(format!(
         file_id: &str,
         include_deleted: bool,
     ) -> Result<Option<FileRecord>, FileCatalogError> {
+        let mut connection = self.connection().await.map_err(ce)?;
         sqlx::query(
             // Only the fixed row-codec column list and schema namespace form SQL; values are bound.
             sqlx::AssertSqlSafe(format!(
@@ -453,7 +546,7 @@ sqlx::AssertSqlSafe(format!(
         .bind(file_id)
         .bind(workspace_id)
         .bind(include_deleted)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *connection)
         .await
         .map_err(ce)?
         .as_ref()
@@ -466,6 +559,7 @@ sqlx::AssertSqlSafe(format!(
         workspace_id: &str,
         scope_id: Option<&str>,
     ) -> Result<Vec<FileRecord>, FileCatalogError> {
+        let mut connection = self.connection().await.map_err(ce)?;
         let rows = sqlx::query(
             // Only the fixed row-codec column list and schema namespace form SQL; values are bound.
             sqlx::AssertSqlSafe(format!(
@@ -476,7 +570,7 @@ sqlx::AssertSqlSafe(format!(
         )
         .bind(workspace_id)
         .bind(scope_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *connection)
         .await
         .map_err(ce)?;
         rows.iter().map(row_record).collect()
@@ -487,6 +581,7 @@ sqlx::AssertSqlSafe(format!(
         workspace_id: &str,
         scope_id: Option<&str>,
     ) -> Result<Vec<FileRecord>, FileCatalogError> {
+        let mut connection = self.connection().await.map_err(ce)?;
         let rows = sqlx::query(
             // Only the fixed row-codec column list and schema namespace form SQL; values are bound.
             sqlx::AssertSqlSafe(format!(
@@ -497,7 +592,7 @@ sqlx::AssertSqlSafe(format!(
         )
         .bind(workspace_id)
         .bind(scope_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *connection)
         .await
         .map_err(ce)?;
         rows.iter().map(row_record).collect()
@@ -508,7 +603,8 @@ sqlx::AssertSqlSafe(format!(
         workspace_id: &str,
         file_id: &str,
     ) -> Result<Option<FileRecord>, FileCatalogError> {
-        sqlx::query(
+        let mut connection = self.connection().await.map_err(ce)?;
+        let row = sqlx::query(
             // Only the fixed row-codec column list and schema namespace form SQL; values are bound.
             sqlx::AssertSqlSafe(format!(
                 "UPDATE file_store_file SET deleted=1 WHERE id=$1 AND workspace_id=$2 \
@@ -517,12 +613,12 @@ sqlx::AssertSqlSafe(format!(
         )
         .bind(file_id)
         .bind(workspace_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *connection)
         .await
-        .map_err(ce)?
-        .as_ref()
-        .map(row_record)
-        .transpose()
+        .map_err(ce)?;
+        Self::completed_write(&mut connection, row.is_some()).map_err(ce)?;
+        drop(connection);
+        row.as_ref().map(row_record).transpose()
     }
 
     #[expect(
@@ -530,12 +626,13 @@ sqlx::AssertSqlSafe(format!(
         reason = "a size or count conversion that predates the SQL-adapter cast rule (guard-consolidation R14)"
     )]
     async fn active_size_bytes(&self, workspace_id: &str) -> Result<u64, FileCatalogError> {
+        let mut connection = self.connection().await.map_err(ce)?;
         sqlx::query(
             "SELECT COALESCE(SUM(size_bytes),0)::BIGINT AS total FROM file_store_file \
              WHERE workspace_id=$1 AND deleted=0",
         )
         .bind(workspace_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *connection)
         .await
         .map(|row| row.get::<i64, _>("total") as u64)
         .map_err(ce)

@@ -342,6 +342,12 @@ pub enum FileCatalogError {
 /// [`FileStore`]. Lists are newest-first with `id` as the deterministic tie-break.
 #[async_trait]
 pub trait FileCatalog: Send + Sync {
+    /// Select this original catalog for a caller's retained technical resource.
+    /// Unknown/closed resources must refuse before I/O, without pool fallback.
+    fn prepare_file_catalog(
+        self: Arc<Self>,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Arc<dyn FileCatalog>, FileCatalogError>;
     /// Latest complete output observation. None means no capture was committed;
     /// Some with no ids is a positively observed empty output directory.
     async fn artifact_capture(
@@ -392,6 +398,10 @@ pub trait FileCatalog: Send + Sync {
 /// across every implementation.
 #[async_trait]
 pub trait FileStore: Send + Sync {
+    fn prepare_file_store(
+        self: Arc<Self>,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Arc<dyn FileStore>, FileStoreError>;
     /// Store `bytes`, returning the content id.
     async fn put(&self, bytes: &[u8]) -> Result<String, FileStoreError>;
     /// Fetch by id, `None` if absent.
@@ -403,11 +413,10 @@ pub trait FileStore: Send + Sync {
     async fn delete(&self, id: &str) -> Result<bool, FileStoreError>;
 }
 
-/// Resources application port shared by public HTTP adapters and Runtime
-/// artifact workflows. Implementations own command ordering across FileStore,
-/// FileCatalog, and lifecycle persistence; consumers cannot reproduce it.
+/// The existing guarded File effects, without upload/delete/GC authority.
+/// Normal and retained-source calls share the original application kernel.
 #[async_trait]
-pub trait FileApplicationService: Send + Sync {
+pub trait FileArtifactEffects: Send + Sync {
     async fn artifact_capture(
         &self,
         workspace_id: &str,
@@ -417,6 +426,26 @@ pub trait FileApplicationService: Send + Sync {
         &self,
         request: ReplaceArtifactCapture,
     ) -> Result<ReplaceArtifactCaptureOutcome, ResourcePurgeError>;
+
+    /// Create or atomically associate a terminal operation with the same
+    /// canonical artifact File. The original publication is the sole command;
+    /// execution adapters remove its opaque fence before entering Resources.
+    async fn create_artifact(
+        &self,
+        publication: &ArtifactPublication<()>,
+    ) -> Result<FileRecord, ResourcePurgeError>;
+}
+
+/// Resources application port shared by public HTTP adapters and Runtime
+/// artifact workflows. Implementations own command ordering across FileStore,
+/// FileCatalog, and lifecycle persistence; consumers cannot reproduce it.
+#[async_trait]
+pub trait FileApplicationService: FileArtifactEffects {
+    fn prepare_file_artifact_effects(
+        self: Arc<Self>,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Arc<dyn FileArtifactEffects>, ResourcePurgeError>;
+
     async fn get(
         &self,
         workspace_id: &str,
@@ -477,17 +506,6 @@ pub trait FileApplicationService: Send + Sync {
         self.create_uploaded_file_with_expiry(workspace_id, filename, mime_type, bytes, None)
             .await
     }
-
-    /// Create or atomically associate a terminal operation with the same
-    /// canonical artifact File. The existing [`ArtifactPublication`] is the
-    /// sole command value for ordinary and terminal artifacts; execution
-    /// adapters remove their opaque fence through
-    /// [`ArtifactPublication::into_file_application`] before invoking this
-    /// Resources-owned port.
-    async fn create_artifact(
-        &self,
-        publication: &ArtifactPublication<()>,
-    ) -> Result<FileRecord, ResourcePurgeError>;
 
     async fn bytes(
         &self,
@@ -580,6 +598,14 @@ pub struct SkillBundleFile {
     /// owner/group/mode metadata from an untrusted archive.
     #[serde(default)]
     pub executable: bool,
+}
+
+/// Read-only preparation of a complete candidate through the Resources-owned
+/// ingestion boundary. It canonicalizes relative paths, bytes and executable
+/// bits; it cannot create a definition, append a version or grant execution.
+/// Metadata parsing and explicit publication keep their existing owners.
+pub trait SkillBundlePreparer: Send + Sync {
+    fn prepare(&self, files: Vec<SkillBundleFile>) -> Result<Vec<SkillBundleFile>, String>;
 }
 
 /// Reduce a Skill name/id to the single canonical filesystem-safe stem used by

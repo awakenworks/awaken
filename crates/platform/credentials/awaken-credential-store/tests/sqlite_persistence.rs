@@ -11,6 +11,7 @@
 
 use awaken_credential_contract::CredentialSourceId;
 use awaken_credential_store::sqlite::SqliteCredentialRepo;
+use awaken_credential_vault::CredentialSourceRead as _;
 use awaken_credential_vault::repo::CredentialRepo;
 use awaken_credential_vault::{
     CredentialKind, CredentialPool, CredentialPoolId, CredentialPoolMember, CredentialSource,
@@ -86,7 +87,7 @@ mod sealed_secrets {
     use awaken_agent_contract::RedactedString;
     use awaken_credential_store::{SealedAeadSecretStore, SqliteSealedBlobStore};
     use awaken_credential_vault::{
-        CredentialCreateParams, CredentialError, SecretStore, create_source, materialize,
+        CredentialCreateParams, CredentialError, SecretRead, create_source, materialize,
     };
 
     use super::*;

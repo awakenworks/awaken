@@ -27,7 +27,11 @@ mod credential_access;
 mod local_material;
 #[cfg(feature = "oauth-command")]
 pub mod oauth;
+mod reads;
 pub mod repo;
+#[cfg(any(test, feature = "test-support"))]
+pub use reads::prepare_fixture_read;
+pub use reads::{CredentialSourceRead, SealedBlobRead, SecretRead};
 #[cfg(feature = "token-acquisition")]
 pub mod token_acquisition;
 mod vault_application;
@@ -49,13 +53,9 @@ pub use vault_application::{
 };
 
 use std::collections::BTreeMap;
-#[cfg(any(test, feature = "test-support"))]
-use std::collections::HashMap;
 
 use awaken_agent_contract::RedactedString;
 pub use awaken_agent_contract::StructuredCredentialMaterial;
-#[cfg(any(test, feature = "test-support"))]
-use awaken_sync::LeafLock;
 
 /// Opaque handle into a [`SecretStore`]. Never the secret itself.
 /// Byte-lexical identity order is also the deterministic material cleanup order.
@@ -739,9 +739,12 @@ pub struct CredentialCreateParams {
 /// an adapter concern (ADR-0043): `inmem` here, `plaintext-file`/`sealed-aead`
 /// later. The domain and runtime never see ciphertext.
 #[async_trait::async_trait]
-pub trait SecretStore: Send + Sync {
+pub trait SecretStore: SecretRead {
+    fn prepare_secret_read(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn SecretRead>, CredentialError>;
     async fn put(&self, r: &SecretRef, secret: RedactedString) -> Result<(), CredentialError>;
-    async fn get(&self, r: &SecretRef) -> Result<RedactedString, CredentialError>;
     /// Idempotently close this reference and remove material. Every subsequent
     /// put to the same reference must fail, including when close precedes the
     /// first put. Close and put arbitrate atomically in the material backend.
@@ -828,9 +831,12 @@ impl From<awaken_sync::LockPoisoned> for CredentialError {
 /// `sqlite::SqliteSealedBlobStore` persists the same blobs durably. A blob is
 /// ciphertext to everyone but the AEAD layer holding the key.
 #[async_trait::async_trait]
-pub trait SealedBlobStore: Send + Sync {
+pub trait SealedBlobStore: SealedBlobRead {
+    fn prepare_blob_read(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn SealedBlobRead>, CredentialError>;
     async fn put_blob(&self, r: &SecretRef, blob: Vec<u8>) -> Result<(), CredentialError>;
-    async fn get_blob(&self, r: &SecretRef) -> Result<Vec<u8>, CredentialError>;
     /// Atomically remove the blob and permanently close this exact key to puts.
     /// An absent key still receives a retained, material-free close marker.
     async fn delete_blob(&self, r: &SecretRef) -> Result<(), CredentialError>;
@@ -841,57 +847,14 @@ pub trait SealedBlobStore: Send + Sync {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+mod test_support;
+
 /// In-memory [`SealedBlobStore`] for tests and scenario fixtures.
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 pub struct InMemorySealedBlobStore {
-    blobs: LeafLock<HashMap<String, Option<Vec<u8>>>>,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl InMemorySealedBlobStore {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-#[async_trait::async_trait]
-impl SealedBlobStore for InMemorySealedBlobStore {
-    async fn put_blob(&self, r: &SecretRef, blob: Vec<u8>) -> Result<(), CredentialError> {
-        let mut blobs = self.blobs.lock();
-        if blobs.get(&r.0).is_some_and(Option::is_none) {
-            return Err(CredentialError::MutationConflict(
-                "material reference is closed".into(),
-            ));
-        }
-        blobs.insert(r.0.clone(), Some(blob));
-        Ok(())
-    }
-
-    async fn get_blob(&self, r: &SecretRef) -> Result<Vec<u8>, CredentialError> {
-        self.blobs
-            .lock()
-            .get(&r.0)
-            .and_then(Clone::clone)
-            .ok_or_else(|| CredentialError::SecretNotFound(r.0.clone()))
-    }
-
-    async fn delete_blob(&self, r: &SecretRef) -> Result<(), CredentialError> {
-        self.blobs.lock().insert(r.0.clone(), None);
-        Ok(())
-    }
-
-    async fn inventory_blobs(&self) -> Result<Vec<SecretRef>, CredentialError> {
-        Ok(self
-            .blobs
-            .lock()
-            .iter()
-            .filter_map(|(key, value)| value.as_ref().map(|_| key.clone()))
-            .map(SecretRef)
-            .collect())
-    }
+    blobs: awaken_sync::LeafLock<std::collections::HashMap<String, Option<Vec<u8>>>>,
 }
 
 /// In-memory [`SecretStore`] (dev / tests). Real backends encrypt at rest.
@@ -899,38 +862,6 @@ impl SealedBlobStore for InMemorySealedBlobStore {
 #[derive(Default)]
 pub struct InMemorySecretStore {
     blobs: InMemorySealedBlobStore,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl InMemorySecretStore {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-#[async_trait::async_trait]
-impl SecretStore for InMemorySecretStore {
-    async fn put(&self, r: &SecretRef, secret: RedactedString) -> Result<(), CredentialError> {
-        self.blobs
-            .put_blob(r, secret.expose_secret().as_bytes().to_vec())
-            .await
-    }
-
-    async fn get(&self, r: &SecretRef) -> Result<RedactedString, CredentialError> {
-        String::from_utf8(self.blobs.get_blob(r).await?)
-            .map(RedactedString::new)
-            .map_err(|_| CredentialError::Storage("in-memory material is not UTF-8".into()))
-    }
-
-    async fn delete(&self, r: &SecretRef) -> Result<(), CredentialError> {
-        self.blobs.delete_blob(r).await
-    }
-
-    async fn inventory(&self) -> Result<Vec<SecretRef>, CredentialError> {
-        self.blobs.inventory_blobs().await
-    }
 }
 
 /// Create a credential **secret-in / secret-free-out**: the secret is sealed into
@@ -1054,7 +985,7 @@ pub(crate) fn prepare_source_with_id(
 /// allowlisted helper. Legacy `Env` rows fail closed and never read process state.
 pub async fn materialize(
     source: &CredentialSource,
-    store: &dyn SecretStore,
+    store: &dyn SecretRead,
 ) -> Result<RedactedString, CredentialError> {
     source.validate_authority()?;
     if source.status != CredentialStatus::Active {
@@ -1821,13 +1752,25 @@ mod tests {
     /// seal/storage error rather than persisting a row that points at nothing.
     struct FailingPutStore;
     #[async_trait::async_trait]
-    impl SecretStore for FailingPutStore {
-        async fn put(&self, _r: &SecretRef, _s: RedactedString) -> Result<(), CredentialError> {
-            Err(CredentialError::Storage("put boom".into()))
-        }
+    impl crate::SecretRead for FailingPutStore {
         async fn get(&self, r: &SecretRef) -> Result<RedactedString, CredentialError> {
             Err(CredentialError::SecretNotFound(r.0.clone()))
         }
+    }
+
+    #[async_trait::async_trait]
+    impl SecretStore for FailingPutStore {
+        fn prepare_secret_read(
+            self: std::sync::Arc<Self>,
+            resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+        ) -> Result<std::sync::Arc<dyn crate::SecretRead>, crate::CredentialError> {
+            Ok(crate::prepare_fixture_read(self, resource)?)
+        }
+
+        async fn put(&self, _r: &SecretRef, _s: RedactedString) -> Result<(), CredentialError> {
+            Err(CredentialError::Storage("put boom".into()))
+        }
+
         async fn delete(&self, _r: &SecretRef) -> Result<(), CredentialError> {
             Ok(())
         }

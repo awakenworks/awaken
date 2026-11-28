@@ -5,6 +5,10 @@
 //! Runtime, and protocol crates consume the returned application and never
 //! select or reopen a Resources database.
 
+mod migration_profiles;
+
+pub use migration_profiles::postgres_migration_profiles;
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -269,6 +273,8 @@ pub async fn ephemeral(
 
 #[cfg(test)]
 mod tests {
+    mod claimed_file_effects;
+
     #[derive(Default)]
     struct MemoryEvents(std::sync::Mutex<Vec<(String, String)>>);
     #[cfg(test)]
@@ -550,6 +556,33 @@ mod tests {
         )
         .await?;
         assert_all_resource_authorities(&reopened, &fixture).await
+    }
+
+    #[test]
+    fn postgres_profile_includes_the_file_catalog_for_hybrid_backing() {
+        // C1 PostgreSQL Resources composition; C2 blob bytes may use an
+        // injected object port. R1 C1 with or without C2 -> the same seven
+        // database contexts. The hybrid live test below checks that the
+        // catalog survives injection; metadata needs no pool or object port.
+        let profiles = postgres_migration_profiles(None).unwrap();
+        let mut contexts = profiles
+            .iter()
+            .map(|profile| profile.context())
+            .collect::<Vec<_>>();
+        contexts.sort_unstable();
+        assert_eq!(
+            contexts,
+            [
+                "awaken.file_store",
+                "awaken.memory_store",
+                "awaken.memory_store.converged",
+                "awaken.resource_catalog",
+                "awaken.resource_lifecycle",
+                "awaken.skill_store",
+                "awaken.skill_store.converged",
+            ],
+            "R1"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

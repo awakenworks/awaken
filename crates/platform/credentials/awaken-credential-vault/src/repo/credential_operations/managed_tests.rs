@@ -3,6 +3,7 @@
 // @formal evidence credential.managed_creation_expired_owner_takeover_fences_abstract_transitions_and_conditionally_converges
 // @formal evidence credential.managed_rollout_failure_or_busy_session_remains_pending
 // @formal evidence credential.restart_recovery_compensates_unpublished_material
+use crate::{CredentialSourceRead as _, SecretRead as _};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -59,21 +60,31 @@ struct UnopenableManagedWriteStore {
 }
 
 #[async_trait::async_trait]
-impl SecretStore for PoisonGetStore {
-    async fn put(
-        &self,
-        r: &crate::SecretRef,
-        secret: RedactedString,
-    ) -> Result<(), CredentialError> {
-        self.inner.put(r, secret).await
-    }
-
+impl crate::SecretRead for PoisonGetStore {
     async fn get(&self, r: &crate::SecretRef) -> Result<RedactedString, CredentialError> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         if self.poison.lock().unwrap().as_ref() == Some(r) {
             return Err(CredentialError::Storage("poison material read".into()));
         }
         self.inner.get(r).await
+    }
+}
+
+#[async_trait::async_trait]
+impl SecretStore for PoisonGetStore {
+    fn prepare_secret_read(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn crate::SecretRead>, crate::CredentialError> {
+        Ok(crate::prepare_fixture_read(self, resource)?)
+    }
+
+    async fn put(
+        &self,
+        r: &crate::SecretRef,
+        secret: RedactedString,
+    ) -> Result<(), CredentialError> {
+        self.inner.put(r, secret).await
     }
 
     async fn delete(&self, r: &crate::SecretRef) -> Result<(), CredentialError> {
@@ -83,7 +94,21 @@ impl SecretStore for PoisonGetStore {
 }
 
 #[async_trait::async_trait]
+impl crate::SecretRead for AmbiguousManagedPutStore {
+    async fn get(&self, r: &crate::SecretRef) -> Result<RedactedString, CredentialError> {
+        self.inner.get(r).await
+    }
+}
+
+#[async_trait::async_trait]
 impl SecretStore for AmbiguousManagedPutStore {
+    fn prepare_secret_read(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn crate::SecretRead>, crate::CredentialError> {
+        Ok(crate::prepare_fixture_read(self, resource)?)
+    }
+
     async fn put(
         &self,
         r: &crate::SecretRef,
@@ -105,17 +130,27 @@ impl SecretStore for AmbiguousManagedPutStore {
         ))
     }
 
-    async fn get(&self, r: &crate::SecretRef) -> Result<RedactedString, CredentialError> {
-        self.inner.get(r).await
-    }
-
     async fn delete(&self, r: &crate::SecretRef) -> Result<(), CredentialError> {
         self.inner.delete(r).await
     }
 }
 
 #[async_trait::async_trait]
+impl crate::SecretRead for FailedPutAndCleanupStore {
+    async fn get(&self, r: &crate::SecretRef) -> Result<RedactedString, CredentialError> {
+        self.inner.get(r).await
+    }
+}
+
+#[async_trait::async_trait]
 impl SecretStore for FailedPutAndCleanupStore {
+    fn prepare_secret_read(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn crate::SecretRead>, crate::CredentialError> {
+        Ok(crate::prepare_fixture_read(self, resource)?)
+    }
+
     async fn put(
         &self,
         r: &crate::SecretRef,
@@ -123,10 +158,6 @@ impl SecretStore for FailedPutAndCleanupStore {
     ) -> Result<(), CredentialError> {
         self.inner.put(r, secret).await?;
         Err(CredentialError::Storage("primary put response lost".into()))
-    }
-
-    async fn get(&self, r: &crate::SecretRef) -> Result<RedactedString, CredentialError> {
-        self.inner.get(r).await
     }
 
     async fn delete(&self, _r: &crate::SecretRef) -> Result<(), CredentialError> {
@@ -137,17 +168,27 @@ impl SecretStore for FailedPutAndCleanupStore {
 }
 
 #[async_trait::async_trait]
+impl crate::SecretRead for UnopenableManagedWriteStore {
+    async fn get(&self, _r: &crate::SecretRef) -> Result<RedactedString, CredentialError> {
+        Err(CredentialError::Seal)
+    }
+}
+
+#[async_trait::async_trait]
 impl SecretStore for UnopenableManagedWriteStore {
+    fn prepare_secret_read(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn crate::SecretRead>, crate::CredentialError> {
+        Ok(crate::prepare_fixture_read(self, resource)?)
+    }
+
     async fn put(
         &self,
         r: &crate::SecretRef,
         secret: RedactedString,
     ) -> Result<(), CredentialError> {
         self.inner.put(r, secret).await
-    }
-
-    async fn get(&self, _r: &crate::SecretRef) -> Result<RedactedString, CredentialError> {
-        Err(CredentialError::Seal)
     }
 
     async fn delete(&self, r: &crate::SecretRef) -> Result<(), CredentialError> {

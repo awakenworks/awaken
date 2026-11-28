@@ -10,13 +10,22 @@ use super::{
     backend, continuation, continuation_claim_for_pod, lifecycle, observed_pod_incarnation,
     participants,
 };
-use awaken_container_contract::RuntimeError;
+use awaken_container_contract::{
+    ISOLATION_ID_ANNOTATION, ORIGINAL_GUARD_FINALIZER, REQUEST_DIGEST_ANNOTATION, RequestJoin,
+    RuntimeError, original_request_stamped_identity_matches,
+};
 use awaken_provisioning_contract as pc;
 use awaken_provisioning_contract::SandboxObservationPurpose;
+use awaken_sandbox_container::ContainerRealizationContext;
 use awaken_sandbox_container::engine::ExistingRealization;
+use awaken_worker_fleet_kubernetes::pod_metadata::{
+    ExactFinalizerAdmission, update_exact_pod_finalizer,
+};
+use k8s_openapi::api::core::v1::Pod;
 
 pub(super) async fn replace_exact_realization(
     runtime: &K8sRuntime,
+    context: &ContainerRealizationContext<'_>,
     observed: &ExistingRealization,
 ) -> Result<(), RuntimeError> {
     let pod = match runtime.pods().get(&observed.locator).await {
@@ -24,14 +33,8 @@ pub(super) async fn replace_exact_realization(
         Err(error) if api_not_found(&error) => return Ok(()),
         Err(error) => return Err(backend(error)),
     };
-    if pod.metadata.finalizers.as_ref().is_some_and(|values| {
-        values
-            .iter()
-            .any(|value| value == awaken_container_contract::ORIGINAL_GUARD_FINALIZER)
-    }) {
-        return Err(backend(
-            "brokered Pod replacement requires the original terminal cleanup owner",
-        ));
+    if awaken_worker_fleet_kubernetes::original_guard_release_required(Some(&pod), true)? {
+        return release_guarded_rebuild_source(runtime, context, observed, &pod).await;
     }
     let resource_version = observed
         .incarnation
@@ -46,6 +49,129 @@ pub(super) async fn replace_exact_realization(
         observed.attempt_id.as_deref(),
     )
     .await
+}
+
+async fn release_guarded_rebuild_source(
+    runtime: &K8sRuntime,
+    context: &ContainerRealizationContext<'_>,
+    observed: &ExistingRealization,
+    pod: &Pod,
+) -> Result<(), RuntimeError> {
+    let admit = || {
+        context
+            .admit_current_effect()
+            .map_err(|_| RuntimeError::EffectFenceExpired)
+    };
+    admit()?;
+    let claim_uid = super::existing_realization::guarded_rebuild_claim(runtime, context, pod)?
+        .ok_or_else(|| backend("brokered Pod replacement has no exact retained Rebuild source"))?;
+    let predecessor = observed
+        .fence
+        .as_ref()
+        .ok_or_else(|| backend("retained Rebuild source has no original effect"))?;
+    let pod_name = &observed.locator;
+    let pod_uid = observed.incarnation.identity.as_str();
+    if pod.metadata.uid.as_deref() != Some(pod_uid)
+        || !super::pod_effect_fence(pod.metadata.annotations.as_ref())?
+            .is_some_and(|fence| fence.same_effect_identity(predecessor))
+    {
+        return Err(backend(
+            "retained Rebuild source changed before sealing its Create",
+        ));
+    }
+    let claim_name = continuation_claim_for_pod(pod_name)?;
+    let transport = runtime
+        .create_transport
+        .as_ref()
+        .ok_or_else(|| backend("retained Rebuild cannot seal the original Create ledger"))?;
+    let joined = transport
+        .seal_predecessor(context.scope, predecessor, pod_name)
+        .await?;
+    admit()?;
+    let RequestJoin::Complete(tickets) = joined else {
+        return Err(backend(
+            "retained Rebuild original Create requests remain unjoined",
+        ));
+    };
+    let joined = super::terminal_evidence::joined_original_tickets(
+        tickets,
+        &runtime.namespace,
+        pod_name,
+        &claim_name,
+        true,
+    )
+    .ok_or_else(|| backend("retained Rebuild original Create evidence is incomplete"))?;
+    let ticket = joined
+        .exact_retained_pair(pod_uid, claim_uid)
+        .ok_or_else(|| {
+            backend("retained Rebuild source is not the sealed original Pod/PVC pair")
+        })?;
+    let claim = runtime
+        .persistent_volume_claims()
+        .get(&claim_name)
+        .await
+        .map_err(backend)?;
+    super::rebuild_claim_admission(&claim, claim_uid)?;
+    if claim
+        .metadata
+        .owner_references
+        .as_ref()
+        .is_some_and(|owners| !owners.is_empty())
+        || claim
+            .status
+            .as_ref()
+            .and_then(|status| status.phase.as_deref())
+            != Some("Bound")
+    {
+        return Err(backend("retained Rebuild PVC is not independently Bound"));
+    }
+    update_exact_pod_finalizer(
+        &runtime.pods(),
+        pod_name,
+        ORIGINAL_GUARD_FINALIZER,
+        false,
+        &admit,
+        &|pod| {
+            let annotations = pod.metadata.annotations.as_ref();
+            let stamp = |key| {
+                annotations
+                    .and_then(|values| values.get(key))
+                    .map(String::as_str)
+            };
+            if pod.metadata.uid.as_deref() != Some(pod_uid)
+                || !original_request_stamped_identity_matches(
+                    &ticket.request,
+                    &ticket.isolation_id,
+                    pod.metadata.name.as_deref(),
+                    pod.metadata.namespace.as_deref(),
+                    stamp(ISOLATION_ID_ANNOTATION),
+                    stamp(REQUEST_DIGEST_ANNOTATION),
+                )
+                || !super::pod_effect_fence(annotations)?
+                    .is_some_and(|fence| fence.same_effect_identity(predecessor))
+            {
+                return Err(backend(
+                    "retained Rebuild Pod no longer matches its sealed Create",
+                ));
+            }
+            if !awaken_worker_fleet_kubernetes::original_guard_release_required(Some(pod), true)? {
+                return Ok(ExactFinalizerAdmission::Complete);
+            }
+            if super::existing_realization::guarded_rebuild_claim(runtime, context, pod)?
+                != Some(claim_uid)
+            {
+                // A terminal disposal can acquire the same guard by CAS.
+                // If it won, never remove its guard or touch the PVC.
+                return Err(backend(
+                    "retained Rebuild source changed before guard release",
+                ));
+            }
+            Ok(ExactFinalizerAdmission::Remove)
+        },
+        &|_| {},
+    )
+    .await?;
+    lifecycle::await_exact_pod_deleted(runtime, pod_name, pod_uid, &admit).await
 }
 
 pub(super) async fn remove_bound(

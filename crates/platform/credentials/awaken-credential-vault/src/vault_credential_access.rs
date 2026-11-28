@@ -196,17 +196,17 @@ impl VaultCredentialAccess {
         source_id: &CredentialSourceId,
         request: impl FnOnce(u64) -> ExactCredentialAccessRequest<'r>,
     ) -> Result<(CredentialSource, CredentialAccess), CredentialError> {
-        let now_unix_ms = crate::repo::credential_material_now_unix_ms(self.clock.as_ref())?;
-        let source = self.repository.get(source_id).await?;
-        let access = crate::publish_exact_credential_access(
-            &source,
-            request(now_unix_ms),
+        pin_read::exact_access(
+            self.repository.as_ref(),
             self.material_delivery
                 .as_ref()
-                .map(|delivery| (self.secrets.as_ref(), delivery)),
+                .map(|_| self.secrets.as_ref() as &dyn crate::SecretRead),
+            self.clock.as_ref(),
+            self.material_delivery.as_ref(),
+            source_id,
+            request,
         )
-        .await?;
-        Ok((source, access))
+        .await
     }
 
     /// The exact MCP execution pin for `audience`, with the OAuth refresh
@@ -439,24 +439,18 @@ impl VaultCredentialAccess {
         workspace_id: &str,
         request: SessionCredentialAccessRequest,
     ) -> Result<awaken_agent_contract::credential::CredentialAccess, CredentialError> {
-        let SessionCredentialAccessRequest {
-            target,
-            usage,
-            policy,
-            selected_holder,
-            binding,
-        } = request;
-        self.exact_access(source_id, |now_unix_ms| ExactCredentialAccessRequest {
-            workspace_id: Some(workspace_id),
-            target: Some(target),
-            usage,
-            policy,
-            selected_holder: &selected_holder,
-            binding: &binding,
-            now_unix_ms,
-        })
+        pin_read::pin_access(
+            self.repository.as_ref(),
+            self.material_delivery
+                .as_ref()
+                .map(|_| self.secrets.as_ref() as &dyn crate::SecretRead),
+            self.clock.as_ref(),
+            self.material_delivery.as_ref(),
+            source_id,
+            workspace_id,
+            request,
+        )
         .await
-        .map(|(_, access)| access)
     }
 
     /// Compile one exact, secret-free execution pin for a previously selected
@@ -531,7 +525,29 @@ impl VaultCredentialAccess {
 }
 
 #[async_trait::async_trait]
+impl awaken_credential_contract::SessionCredentialPinSource for VaultCredentialAccess {
+    async fn credential_access_for_source(
+        &self,
+        source_id: &CredentialSourceId,
+        workspace_id: &str,
+        request: SessionCredentialAccessRequest,
+    ) -> Result<awaken_agent_contract::credential::CredentialAccess, String> {
+        VaultCredentialAccess::credential_access_for_source(self, source_id, workspace_id, request)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
+#[async_trait::async_trait]
 impl SessionCredentialSource for VaultCredentialAccess {
+    fn prepare_pin_source(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn awaken_credential_contract::SessionCredentialPinSource>, String>
+    {
+        pin_read::prepare(self, resource)
+    }
+
     async fn has_vault(&self, workspace_id: &str, id: &str) -> Result<bool, String> {
         self.has_vault(workspace_id, id)
             .await
@@ -566,17 +582,6 @@ impl SessionCredentialSource for VaultCredentialAccess {
         )
         .await
         .map_err(|error| error.to_string())
-    }
-
-    async fn credential_access_for_source(
-        &self,
-        source_id: &CredentialSourceId,
-        workspace_id: &str,
-        request: SessionCredentialAccessRequest,
-    ) -> Result<awaken_agent_contract::credential::CredentialAccess, String> {
-        VaultCredentialAccess::credential_access_for_source(self, source_id, workspace_id, request)
-            .await
-            .map_err(|error| error.to_string())
     }
 
     async fn refresh_successor(
@@ -747,6 +752,51 @@ mod tests {
     use crate::credential_access::tests::PublicationProbe;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[tokio::test]
+    async fn pin_read_without_delivery_does_not_prepare_or_read_material() {
+        // P1 no installed delivery + valid exact metadata => selected pin equals
+        // ordinary pin and no material preparation/read/delivery. P2 a foreign
+        // Workspace => same original admission error, still no material I/O.
+        // PublicationProbe rejects *any* prepare_secret_read, including None;
+        // success thus proves we did not add an unused material dependency.
+        use crate::repo::CredentialRepo as _;
+        let (source, target, policy, holder, binding) = crate::credential_access::tests::fixture();
+        let repository = Arc::new(crate::repo::InMemoryCredentialRepo::new());
+        repository.put(source.clone()).await.unwrap();
+        let probe = Arc::new(PublicationProbe {
+            reads: AtomicUsize::new(0),
+            deliveries: AtomicUsize::new(0),
+            handles: true,
+            fail: true,
+        });
+        let access = Arc::new(VaultCredentialAccess::new(
+            probe.clone(),
+            repository,
+            Arc::new(awaken_lease_testkit::ManualClock::new(1_999)),
+            None,
+        ));
+        let selected = access.clone().prepare_pin_source(None).unwrap();
+        for workspace in ["workspace-a", "foreign"] {
+            let request = || SessionCredentialAccessRequest {
+                target: target.clone(),
+                usage: awaken_agent_contract::credential::CredentialUsage::HttpBasicAuth,
+                policy: policy.clone(),
+                selected_holder: holder.clone(),
+                binding: binding.clone(),
+            };
+            let ordinary = access
+                .credential_access_for_source(&source.id, workspace, request())
+                .await;
+            let scoped = selected
+                .credential_access_for_source(&source.id, workspace, request())
+                .await;
+            assert_eq!(scoped, ordinary.map_err(|error| error.to_string()));
+            assert_eq!(scoped.is_ok(), workspace == "workspace-a");
+        }
+        assert_eq!(probe.reads.load(Ordering::SeqCst), 0);
+        assert_eq!(probe.deliveries.load(Ordering::SeqCst), 0);
+    }
+
     #[test]
     fn access_construction_freezes_the_original_backend_and_delivery_arcs() {
         // I1 cause/effect table: C1 selected delivery is absent, Envelope, or
@@ -801,3 +851,5 @@ mod tests {
         }
     }
 }
+
+mod pin_read;

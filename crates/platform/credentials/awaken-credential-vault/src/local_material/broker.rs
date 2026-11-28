@@ -242,12 +242,12 @@ fn credential_vault_error(operation: &'static str, error: CredentialError) -> Sa
 
 #[cfg(test)]
 mod tests {
+    use crate::CredentialSourceRead as _;
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
 
     use crate::repo::{
-        CredentialRepo, InMemoryCredentialRepo, enter_credential,
-        enter_credential_idempotent_described,
+        InMemoryCredentialRepo, enter_credential, enter_credential_idempotent_described,
     };
     use crate::{CredentialCreateParams, CredentialKind, InMemorySecretStore, SecretStore};
     use awaken_agent_contract::RedactedString;

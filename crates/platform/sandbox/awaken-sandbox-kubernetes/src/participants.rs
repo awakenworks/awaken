@@ -32,7 +32,7 @@ use kube::{Api, Resource};
 pub(super) const DECLARATION: &str = "awaken.dev/projected-object-declaration";
 pub(super) mod metadata;
 
-const RESULTS: &str = "awaken.dev/projected-object-results";
+pub(super) const RESULTS: &str = "awaken.dev/projected-object-results";
 
 enum DesiredObject {
     ConfigMap(ConfigMap),

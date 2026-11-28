@@ -326,6 +326,13 @@ fn oss_endpoint_with_bucket(endpoint: &str, bucket: &str) -> Option<String> {
 
 #[async_trait]
 impl FileStore for ObjectFileStore {
+    fn prepare_file_store(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn FileStore>, FileStoreError> {
+        crate::prepare_independent_store(self, resource)
+    }
+
     async fn put(&self, bytes: &[u8]) -> Result<String, FileStoreError> {
         let id = content_id(bytes);
         let key = self.key(&id);

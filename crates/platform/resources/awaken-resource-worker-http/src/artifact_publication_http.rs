@@ -212,6 +212,18 @@ impl HttpArtifactPublisher {
 
 #[async_trait::async_trait]
 impl ArtifactPublisher<ResourceOperationFence> for HttpArtifactPublisher {
+    fn prepare_artifact_effects(
+        self: Arc<Self>,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Arc<dyn ArtifactPublisher<ResourceOperationFence>>, ArtifactPublicationError> {
+        if resource.is_some() {
+            return Err(ArtifactPublicationError::AuthorityUnavailable {
+                detail: "remote artifact transport cannot borrow a local database resource".into(),
+            });
+        }
+        Ok(self)
+    }
+
     async fn capture(
         &self,
         workspace_id: &str,
@@ -712,7 +724,7 @@ async fn publish_artifact(
     // CheckpointRelease/Terminal+C1..C4 linearize at their exact Session-root
     // authorization reads; R4 authority unavailable => retryable 503, never an
     // unfenced fallback. Only Terminal may carry File association scope.
-    let _run_guard = match authorize_artifact_effect(
+    let run_guard = match authorize_artifact_effect(
         service.as_ref(),
         &worker,
         identity.as_ref(),
@@ -727,8 +739,16 @@ async fn publish_artifact(
         Err(status) => return admission_error_response(status),
     };
     let file_publication = publication.into_file_application();
-    match service.application.create_artifact(&file_publication).await {
-        Ok(record) => {
+    let resource = run_guard
+        .as_ref()
+        .and_then(|guard| guard.resource_handle().clone());
+    let source = service
+        .application
+        .clone()
+        .prepare_file_artifact_effects(resource);
+    let result = async {
+        let record = source?.create_artifact(&file_publication).await?;
+        Ok(
             match ArtifactPublicationReceipt::from_publication_record(&file_publication, record) {
                 Ok(receipt) => (StatusCode::OK, Json(receipt)).into_response(),
                 Err(_) => (
@@ -736,10 +756,11 @@ async fn publish_artifact(
                     Json(ArtifactFailure::ReceiptMismatch {}),
                 )
                     .into_response(),
-            }
-        }
-        Err(error) => application_error_response(&error),
+            },
+        )
     }
+    .await;
+    complete_artifact_response(run_guard, result).await
 }
 
 async fn capture_artifacts(
@@ -766,7 +787,7 @@ async fn capture_artifacts(
     // The exact same guard as per-File publication stays alive through CAS.
     // A capture read is fenced too: an obsolete Worker cannot scan a successor's
     // revision and then attempt to attach its own stale output bytes to it.
-    let _guard = match authorize_artifact_effect(
+    let guard = match authorize_artifact_effect(
         service.as_ref(),
         &worker,
         request.identity.as_ref(),
@@ -781,51 +802,76 @@ async fn capture_artifacts(
         Err(status) => return admission_error_response(status),
     };
     let request_fence = request.operation_fence.clone();
-    match request.operation {
-        ArtifactCaptureOperation::Read {
-            workspace_id,
-            session_id,
-        } => {
-            match service
-                .application
-                .artifact_capture(&workspace_id, &session_id)
-                .await
-            {
+    let resource = guard
+        .as_ref()
+        .and_then(|guard| guard.resource_handle().clone());
+    let source = service
+        .application
+        .clone()
+        .prepare_file_artifact_effects(resource);
+    let result = async {
+        let source = source?;
+        match request.operation {
+            ArtifactCaptureOperation::Read {
+                workspace_id,
+                session_id,
+            } => match source.artifact_capture(&workspace_id, &session_id).await {
                 Ok(capture) => {
                     if capture.as_ref().is_some_and(|capture| {
                         capture.verify_scope(&workspace_id, &session_id).is_err()
                     }) {
-                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
                     }
-                    Json(ArtifactCaptureResponse::Current(capture)).into_response()
+                    Ok(Json(ArtifactCaptureResponse::Current(capture)).into_response())
                 }
-                Err(error) => application_error_response(&error),
+                Err(error) => Err(error),
+            },
+            ArtifactCaptureOperation::Replace { mut request } => {
+                if let Err(error) = request.bind_run_origin(request_fence.run_claim_identity()) {
+                    return Ok(admission_error_response(match error {
+                        ArtifactPublicationError::Denied { .. } => StatusCode::FORBIDDEN,
+                        ArtifactPublicationError::InvalidRequest { .. } => StatusCode::BAD_REQUEST,
+                        _ => StatusCode::SERVICE_UNAVAILABLE,
+                    }));
+                }
+                match source.replace_artifact_capture(request.clone()).await {
+                    Ok(outcome) if request.verify_outcome(&outcome).is_ok() => {
+                        Ok(Json(ArtifactCaptureResponse::Replaced(outcome)).into_response())
+                    }
+                    Ok(_) => Ok((
+                        ArtifactFailure::ReceiptMismatch {}.status(),
+                        Json(ArtifactFailure::ReceiptMismatch {}),
+                    )
+                        .into_response()),
+                    Err(error) => Err(error),
+                }
             }
         }
-        ArtifactCaptureOperation::Replace { mut request } => {
-            if let Err(error) = request.bind_run_origin(request_fence.run_claim_identity()) {
-                return admission_error_response(match error {
-                    ArtifactPublicationError::Denied { .. } => StatusCode::FORBIDDEN,
-                    ArtifactPublicationError::InvalidRequest { .. } => StatusCode::BAD_REQUEST,
-                    _ => StatusCode::SERVICE_UNAVAILABLE,
-                });
-            }
-            match service
-                .application
-                .replace_artifact_capture(request.clone())
-                .await
-            {
-                Ok(outcome) if request.verify_outcome(&outcome).is_ok() => {
-                    Json(ArtifactCaptureResponse::Replaced(outcome)).into_response()
-                }
-                Ok(_) => (
-                    ArtifactFailure::ReceiptMismatch {}.status(),
-                    Json(ArtifactFailure::ReceiptMismatch {}),
+    }
+    .await;
+    complete_artifact_response(guard, result).await
+}
+
+async fn complete_artifact_response(
+    guard: Option<awaken_dispatch_contract::CommitEpochGuard>,
+    result: Result<Response, ResourcePurgeError>,
+) -> Response {
+    let result = match guard {
+        Some(guard) => match guard.release_after(result).await {
+            Ok(result) => result,
+            Err(_) => {
+                return (
+                    ArtifactFailure::Indeterminate {}.status(),
+                    Json(ArtifactFailure::Indeterminate {}),
                 )
-                    .into_response(),
-                Err(error) => application_error_response(&error),
+                    .into_response();
             }
-        }
+        },
+        None => result,
+    };
+    match result {
+        Ok(response) => response,
+        Err(error) => application_error_response(&error),
     }
 }
 

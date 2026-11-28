@@ -78,7 +78,7 @@ mod token_profile;
 pub use access::{
     CredentialMaterialIngress, CredentialMaterialIngressCommand, CredentialMaterialInput,
     CredentialMaterialRetirementCommand, CredentialMaterialRotationCommand, CredentialPlaintext,
-    SessionCredentialAccessRequest, SessionCredentialSource,
+    SessionCredentialAccessRequest, SessionCredentialPinSource, SessionCredentialSource,
 };
 pub use http_authentication::{CredentialHttpAuthentication, TokenDestination};
 pub use token_acquisition::{

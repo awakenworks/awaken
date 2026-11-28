@@ -44,6 +44,7 @@ use awaken_tool_contract::tool::{
     ToolError, ToolExecutor, ToolOperationContext, with_tool_operation_context,
 };
 use common::memory_mount;
+use k8s_common::joined_create::{JoinedCreateBroker, assert_original_guard, dispose_original};
 use k8s_common::{
     container_environment, container_id, control_image, disposal_authorization, effect_fence,
     fixture_image, spec_with_command,
@@ -212,16 +213,31 @@ async fn projected_official_hand_reaps_adopted_exec_descendants() {
      * running Hand has tini as PID 1; P1+P2+P3 => all adopted children are
      * reaped before a Session can accumulate zombies. The pure gate test owns
      * fixture commands and changed-fence refusal; this live rule proves the
-     * actual image, Pod command override, and kernel child-reaping boundary. */
+     * actual image, Pod command override, and kernel child-reaping boundary.
+     * P4 the brokered original retains its UID and held-name guard. With a
+     * current terminal fence, provider quiescence and exact removal succeed. */
     if !require_live_cluster() {
         return;
     }
 
     let scope = format!("k8s-pid1-reap-{}", std::process::id());
     let image = session_image();
-    let runtime = k8s_common::connect_with_clock("default", "127.0.0.1:1".parse().unwrap())
+    let namespace = "default";
+    let create_fence = effect_fence(&scope, "create", "reaper-owner", 1);
+    let client = awaken_worker_fleet_kubernetes::connect_control_client()
         .await
-        .expect("connect to the cluster");
+        .expect("connect the guarded Create fixture");
+    let broker = Arc::new(JoinedCreateBroker::new(
+        client.clone(),
+        namespace,
+        &scope,
+        &create_fence,
+    ));
+    let runtime = k8s_common::connect_with_clock(namespace, "127.0.0.1:1".parse().unwrap())
+        .await
+        .expect("connect to the cluster")
+        .with_create_transport(broker)
+        .expect("install guarded Create");
     let provider = ContainerProvider::new(Arc::new(runtime), image.clone())
         .with_clock(awaken_time::system_clock())
         .with_resident_hand(
@@ -229,7 +245,6 @@ async fn projected_official_hand_reaps_adopted_exec_descendants() {
         );
     let mut sandbox_spec = managed_input_spec(&scope, "/mnt/session/inputs/reaper-proof", "ready");
     sandbox_spec.environment = Some(container_environment(image));
-    let create_fence = effect_fence(&scope, "create", "reaper-owner", 1);
     let sandbox = SandboxProvider::claim_for_effect(
         &provider,
         &sandbox_spec,
@@ -241,7 +256,9 @@ async fn projected_official_hand_reaps_adopted_exec_descendants() {
     )
     .await
     .expect("create the projected Hand Pod");
-    let pod = container_id(&sandbox.handle());
+    let handle = sandbox.handle();
+    let pod = container_id(&handle);
+    assert_original_guard(client, namespace, &handle, true).await;
     let init = kubectl(&["exec", &pod, "-c", "agent", "--", "cat", "/proc/1/comm"]);
     assert!(init.status.success(), "P1+P2 PID 1 is readable");
     assert_eq!(
@@ -284,17 +301,9 @@ async fn projected_official_hand_reaps_adopted_exec_descendants() {
     assert!(zombies.stdout.is_empty(), "P1+P2+P3 no zombies remain");
 
     let terminal_fence = effect_fence(&scope, "terminal", "reaper-owner", 2);
-    sandbox
-        .prepare_disposal_for_effect(&terminal_fence, &EffectAuthority::new(&terminal_fence))
+    dispose_original(sandbox.as_ref(), &terminal_fence)
         .await
-        .expect("prepare exact physical cleanup");
-    sandbox
-        .dispose_for_effect(
-            &disposal_authorization(&terminal_fence),
-            &EffectAuthority::new(disposal_authorization(&terminal_fence).effect_fence()),
-        )
-        .await
-        .expect("dispose the probe Pod");
+        .expect("P4 prepare and dispose the exact guarded probe Pod");
 }
 
 /// The e2e spec with one `File` mount whose bytes the provider resolves by id through the
@@ -1668,12 +1677,13 @@ async fn resident_hand_joins_and_caches_across_two_provider_owners_of_one_pod() 
     /*
      * Real Kubernetes resident-takeover rules H1/H2/H3/H5 and Cloud RH1/RH5.
      * Causes: C0 the exact declared Session image contains the resident Hand
-     * executable; C1 provider/Worker A creates a Session Pod whose PID1 is the
+     * executable; C1 provider/Worker A creates a guarded Session Pod with the
      * real `awaken-sandbox hand --listen`; C2 operation O performs one filesystem
      * side effect and remains in flight; C3 A's port-forward disappears before
      * the reply; C4 independent provider/Worker B adopts the durable handle and
      * opens a new authenticated Pod subresource; C5 B re-drives O, then a third
-     * channel re-drives completed O; C6 the Pod is deleted before another open.
+     * channel re-drives completed O; C6 a current terminal fence authorizes
+     * preparation and exact guarded Pod deletion before another open.
      * Effects: E1 B joins the original result; E2 the third channel reads the
      * cache; E3 the side-effect count is one; E4 Pod identity never changes;
      * E5 the unavailable Pod channel fails within its bound. Constraints: the
@@ -1681,7 +1691,10 @@ async fn resident_hand_joins_and_caches_across_two_provider_owners_of_one_pod() 
      * or Service is created. Rules: RH0=C0+C1=>resident channel ready;
      * RH1=RH0+C2+C3+C4=>E1+E3+E4; RH2=RH1+C5=>E2+E3; RH3=RH2+C6=>E5.
      * This is the executable control for duplicate effect, decorator/channel
-     * drift, and API-unavailable FMECA paths.
+     * drift, and API-unavailable FMECA paths. RH0 requires a correlated Hand
+     * reply to a read-only probe. A port-forward alone can open while the
+     * fenced Pod is still starting its listener. Only readiness is retried;
+     * A dispatches O once after RH0, using the proven channel.
      */
     if !require_live_cluster() {
         return;
@@ -1690,34 +1703,76 @@ async fn resident_hand_joins_and_caches_across_two_provider_owners_of_one_pod() 
     let namespace = std::env::var("AWAKEN_K8S_NAMESPACE").unwrap_or_else(|_| "default".into());
     let image = session_image();
     let scope = format!("k8s-resident-takeover-{}", std::process::id());
+    let create_fence = effect_fence(&scope, "create", "resident-a", 1);
+    let client = awaken_worker_fleet_kubernetes::connect_control_client()
+        .await
+        .expect("connect the guarded Create fixture");
+    let broker = Arc::new(JoinedCreateBroker::new(
+        client.clone(),
+        &namespace,
+        &scope,
+        &create_fence,
+    ));
     let runtime_a = k8s_common::connect_with_clock(&namespace, "127.0.0.1:1".parse().unwrap())
         .await
         .expect("connect Worker A provider")
-        .with_pod_channel_port(7777);
+        .with_pod_channel_port(7777)
+        .with_create_transport(broker.clone())
+        .expect("install Worker A guarded Create");
     let provider_a = ContainerProvider::new(Arc::new(runtime_a), image.clone())
         .with_clock(awaken_time::system_clock())
         .with_resident_hand(
             ResidentHandConfig::new("/usr/local/bin/awaken-sandbox", 7777).unwrap(),
         );
     let sandbox_spec = spec(&scope, image);
-    let sandbox = provider_a
-        .create_container(&sandbox_spec)
-        .await
-        .expect("Worker A creates resident Session Pod");
-    let pod = pod_of(&sandbox);
-    let handle = pc::Sandbox::handle(&sandbox);
+    let sandbox = SandboxProvider::claim_for_effect(
+        &provider_a,
+        &sandbox_spec,
+        pc::SandboxEffect::Fenced {
+            fence: &create_fence,
+            authority: &EffectAuthority::new(&create_fence),
+        },
+        pc::SandboxRealizationIntent::Create,
+    )
+    .await
+    .expect("Worker A creates a guarded resident Session Pod");
+    let handle = sandbox.handle();
+    let pod = container_id(&handle);
+    assert_original_guard(client, &namespace, &handle, true).await;
 
-    let mut channel_a = None;
-    for _ in 0..120 {
-        match sandbox.open_agent_channel().await {
-            Ok(channel) => {
-                channel_a = Some(channel);
-                break;
+    let resident_executor = |channel| {
+        awaken_tool_relay::RemoteToolExecutor::new(channel)
+            .with_operation_scope(scope.clone())
+            .with_durable_request_recovery()
+    };
+    let readiness = ToolCall {
+        call_id: "resident-readiness".into(),
+        tool_id: "bash".into(),
+        arguments: serde_json::json!({"command": "printf '%s' resident-ready"}),
+    };
+    let mut readiness_failure = String::from("no correlated Hand reply");
+    let executor_a = tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            match sandbox.open_agent_channel().await {
+                Ok(channel) => {
+                    let executor = resident_executor(channel);
+                    let response = with_tool_operation_context(
+                        ToolOperationContext::for_run("resident-run", "resident-readiness"),
+                        executor.invoke(&readiness),
+                    )
+                    .await;
+                    match response {
+                        Ok(result) if result.text() == "resident-ready" => return executor,
+                        other => readiness_failure = format!("{other:?}"),
+                    }
+                }
+                Err(error) => readiness_failure = error.to_string(),
             }
-            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-    }
-    let channel_a = channel_a.expect("resident Hand accepts the bounded initial channel probe");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("RH0 exact resident Hand readiness: {readiness_failure}"));
     const HA_STARTED_MARKER: &str = "/tmp/awaken-ha-started";
     let operation = ToolCall {
         call_id: "resident-one-effect".into(),
@@ -1726,34 +1781,35 @@ async fn resident_hand_joins_and_caches_across_two_provider_owners_of_one_pod() 
             "command": format!("count=$(cat /tmp/awaken-ha-count 2>/dev/null || echo 0); count=$((count+1)); printf '%s' \"$count\" > /tmp/awaken-ha-count; touch {HA_STARTED_MARKER}; sleep 2; printf 'resident-result-%s' \"$count\"")
         }),
     };
-    let worker_a = tokio::spawn({
+    let mut worker_a = tokio::spawn({
         let operation = operation.clone();
-        let scope = scope.clone();
         async move {
-            let executor = awaken_tool_relay::RemoteToolExecutor::new(channel_a)
-                .with_operation_scope(scope)
-                .with_durable_request_recovery();
             with_tool_operation_context(
                 ToolOperationContext::for_run("resident-run", "resident-one-effect"),
-                executor.invoke(&operation),
+                executor_a.invoke(&operation),
             )
             .await
         }
     });
     // H2/C2 waits on the agent's own file, not a local poll count or channel
-    // signal. One exact kubectl exec settles only after that fact exists; the
-    // deadline kills the observer and fails loudly if it never appears.
+    // signal. The original call must still be in flight at that boundary.
+    // Race its real result against the exact Pod-side probe so a rejection or
+    // premature completion cannot masquerade as slow marker observation.
     let marker_probe = format!("while ! test -f '{HA_STARTED_MARKER}'; do sleep 0.1; done");
-    let observed = tokio::time::timeout(
+    let marker_observation = tokio::time::timeout(
         Duration::from_secs(8),
         tokio::process::Command::new(KUBECTL_BIN)
             .args(["exec", &pod, "-c", "agent", "--", "sh", "-c", &marker_probe])
             .kill_on_drop(true)
             .output(),
-    )
-    .await
-    .expect("H2/C2 exact marker deadline")
-    .expect("H2/C2 kubectl observer");
+    );
+    let observed = tokio::select! {
+        biased;
+        observed = marker_observation => observed
+            .expect("H2/C2 exact marker deadline with the original call still pending")
+            .expect("H2/C2 kubectl observer"),
+        returned = &mut worker_a => panic!("H2/C2 original call completed before the marker: {returned:?}"),
+    };
     assert!(
         observed.status.success(),
         "H2/C2 real side effect entered before disconnect: {}",
@@ -1767,24 +1823,28 @@ async fn resident_hand_joins_and_caches_across_two_provider_owners_of_one_pod() 
     let runtime_b = k8s_common::connect_with_clock(&namespace, "127.0.0.1:1".parse().unwrap())
         .await
         .expect("connect Worker B provider")
-        .with_pod_channel_port(7777);
+        .with_pod_channel_port(7777)
+        .with_create_transport(broker)
+        .expect("install Worker B guarded Create");
     let provider_b = ContainerProvider::new(Arc::new(runtime_b), "unused-on-adopt")
         .with_clock(awaken_time::system_clock())
         .with_resident_hand(
             ResidentHandConfig::new("/usr/local/bin/awaken-sandbox", 7777).unwrap(),
         );
+    let recovery_fence = effect_fence(&scope, "recovery", "resident-b", 2);
     let adopted = provider_b
         .adopt_for_effect(
-            awaken_provisioning_contract::SandboxAdoption::new(&sandbox_spec, &handle),
-            awaken_provisioning_contract::SandboxEffect::Unattached,
+            SandboxAdoption::new(&sandbox_spec, &handle),
+            pc::SandboxEffect::Fenced {
+                fence: &recovery_fence,
+                authority: &EffectAuthority::new(&recovery_fence),
+            },
         )
         .await
         .expect("Worker B adopts the same Pod");
     assert_eq!(adopted.handle(), handle, "H2/E4");
     let channel_b = adopted.open_agent_channel().await.expect("RH1/C4");
-    let joined_executor = awaken_tool_relay::RemoteToolExecutor::new(channel_b)
-        .with_operation_scope(scope.clone())
-        .with_durable_request_recovery();
+    let joined_executor = resident_executor(channel_b);
     let joined = with_tool_operation_context(
         ToolOperationContext::for_run("resident-run", "resident-one-effect"),
         joined_executor.invoke(&operation),
@@ -1794,9 +1854,7 @@ async fn resident_hand_joins_and_caches_across_two_provider_owners_of_one_pod() 
     assert!(joined.text().contains("resident-result-1"), "H2/E1");
 
     let channel_c = adopted.open_agent_channel().await.expect("H3/C5");
-    let cached_executor = awaken_tool_relay::RemoteToolExecutor::new(channel_c)
-        .with_operation_scope(scope.clone())
-        .with_durable_request_recovery();
+    let cached_executor = resident_executor(channel_c);
     let cached = with_tool_operation_context(
         ToolOperationContext::for_run("resident-run", "resident-one-effect"),
         cached_executor.invoke(&operation),
@@ -1818,10 +1876,10 @@ async fn resident_hand_joins_and_caches_across_two_provider_owners_of_one_pod() 
     assert_eq!(count.text().trim(), "1", "H2/H3 E3");
     drop(cached_executor);
 
-    adopted
-        .dispose_unattached()
+    let terminal_fence = effect_fence(&scope, "terminal", "resident-b", 3);
+    dispose_original(adopted.as_ref(), &terminal_fence)
         .await
-        .expect("delete Session Pod");
+        .expect("RH3 prepare and delete the exact guarded Session Pod");
     let unavailable = tokio::time::timeout(Duration::from_secs(20), adopted.open_agent_channel())
         .await
         .expect("H5/E5 channel establishment owns a finite bound");

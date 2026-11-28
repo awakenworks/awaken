@@ -57,7 +57,8 @@ use awaken_credential_vault::repo::{
     managed_retirement_parent_admitted,
 };
 use awaken_credential_vault::{
-    CredentialError, CredentialPool, CredentialPoolId, CredentialSource, SealedBlobStore, SecretRef,
+    CredentialError, CredentialPool, CredentialPoolId, CredentialSource, CredentialSourceRead as _,
+    SealedBlobStore, SecretRef,
 };
 
 /// The credential component's table namespace (its bundle prefix).
@@ -1068,6 +1069,14 @@ impl ManagedCredentialRepository for PostgresCredentialRepo {
 
 #[async_trait::async_trait]
 impl CredentialRepo for PostgresCredentialRepo {
+    fn prepare_source_read(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn awaken_credential_vault::CredentialSourceRead>, CredentialError>
+    {
+        claimed_resource::prepare_source_read(self, resource)
+    }
+
     async fn put(&self, source: CredentialSource) -> Result<(), CredentialError> {
         sqlx::query(
             "INSERT INTO credential_source (id, workspace_id, data) VALUES ($1, $2, $3) \
@@ -1098,17 +1107,6 @@ impl CredentialRepo for PostgresCredentialRepo {
         .await
         .map_err(storage)?;
         self.get(&source.id).await
-    }
-
-    async fn get(&self, id: &CredentialSourceId) -> Result<CredentialSource, CredentialError> {
-        let row = sqlx::query("SELECT data FROM credential_source WHERE id = $1")
-            .bind(&id.0)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(storage)?;
-        let row = row.ok_or_else(|| CredentialError::SourceNotFound(id.0.clone()))?;
-        let Json(source): Json<CredentialSource> = row.try_get("data").map_err(storage)?;
-        Ok(source)
     }
 
     async fn list(&self, workspace_id: &str) -> Result<Vec<CredentialSource>, CredentialError> {
@@ -1646,6 +1644,13 @@ impl PostgresSealedBlobStore {
 
 #[async_trait::async_trait]
 impl SealedBlobStore for PostgresSealedBlobStore {
+    fn prepare_blob_read(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn awaken_credential_vault::SealedBlobRead>, CredentialError> {
+        claimed_resource::prepare_blob_read(self, resource)
+    }
+
     async fn put_blob(&self, r: &SecretRef, blob: Vec<u8>) -> Result<(), CredentialError> {
         let affected = sqlx::query(
             "INSERT INTO credential_secret (secret_ref, sealed) VALUES ($1, $2) \
@@ -1664,19 +1669,6 @@ impl SealedBlobStore for PostgresSealedBlobStore {
             ));
         }
         Ok(())
-    }
-
-    async fn get_blob(&self, r: &SecretRef) -> Result<Vec<u8>, CredentialError> {
-        let row = sqlx::query(
-            "SELECT sealed FROM credential_secret WHERE secret_ref = $1 AND closed = 0",
-        )
-        .bind(&r.0)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(storage)?;
-        let row = row.ok_or_else(|| CredentialError::SecretNotFound(r.0.clone()))?;
-        let blob: Vec<u8> = row.try_get("sealed").map_err(storage)?;
-        Ok(blob)
     }
 
     async fn delete_blob(&self, r: &SecretRef) -> Result<(), CredentialError> {
@@ -1753,3 +1745,6 @@ impl PostgresCredentialRepo {
         Ok(next)
     }
 }
+
+mod claimed_resource;
+mod reads;

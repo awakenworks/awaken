@@ -48,6 +48,10 @@ async fn published_legacy_empty_plan_preserves_metadata_and_exact_disposal_repla
     // H3 UID, namespace, immutable spec or actual image drift -> zero writes.
     // H4 exact total absence -> no owner/no repeated delete; H5 absent Pod +
     // live claim remains refused. H6 403/503 remains an error, never absence.
+    // H7 exact V3 retained source created without PVC support + replacement
+    // enables it -> match the original no-PVC policy and image, zero writes.
+    // H8 exact V3 ephemeral source with PVC support already enabled -> no
+    // bound claim by design; recover the image while keeping the PVC policy.
     for row in [
         "empty",
         "control",
@@ -59,6 +63,8 @@ async fn published_legacy_empty_plan_preserves_metadata_and_exact_disposal_repla
         "configuration",
         "captured-image-upgrade",
         "historical-image",
+        "historical-storage-enabled",
+        "historical-ephemeral-image",
         "historical-running-image",
         "historical-provisioning-image",
         "historical-foreign-pod",
@@ -104,10 +110,22 @@ async fn published_legacy_empty_plan_preserves_metadata_and_exact_disposal_repla
     ] {
         let (mut runtime, state, _, _, server) = fixture(0, false).await;
         let control = row != "empty";
+        let no_claim = matches!(
+            row,
+            "historical-storage-enabled" | "historical-ephemeral-image"
+        );
+        let replacement_volume = if row == "historical-storage-enabled" {
+            runtime.continuation_volume.take()
+        } else {
+            None
+        };
         let mut spec = awaken_sandbox_container::test_support::spec("published-legacy-empty");
         spec.mounts.clear();
         spec.env.clear();
         spec.limits.pids = None;
+        if row == "historical-ephemeral-image" {
+            spec.filesystem_continuity = pc::FilesystemContinuity::Ephemeral;
+        }
         if control {
             spec.control_services
                 .insert(SandboxControlServiceKind::RepositoryGitCredential);
@@ -172,7 +190,9 @@ async fn published_legacy_empty_plan_preserves_metadata_and_exact_disposal_repla
         let id = runtime.realization_runtime_id(&spec.scope).unwrap();
         let mut pod = runtime.pod_for_effect(&id, &plan, Some(&create));
         runtime.stamp_effect_evidence(&mut pod, &context, &realization);
-        continuation::bind_claim_uid(&mut pod, "claim-uid");
+        if !no_claim {
+            continuation::bind_claim_uid(&mut pod, "claim-uid");
+        }
         pod.metadata.uid = Some("pod-uid".into());
         pod.metadata.resource_version = Some("1".into());
         pod.metadata.namespace = Some(runtime.namespace.clone());
@@ -189,7 +209,7 @@ async fn published_legacy_empty_plan_preserves_metadata_and_exact_disposal_repla
             runtime_handle: Some(
                 awaken_sandbox_container::ContainerContinuationHandle::KubernetesContinuationV2 {
                     pod_uid: "pod-uid".into(),
-                    claim_uid: Some("claim-uid".into()),
+                    claim_uid: (!no_claim).then(|| "claim-uid".into()),
                 },
             ),
             sandbox_control_incarnation: control.then(|| {
@@ -202,7 +222,7 @@ async fn published_legacy_empty_plan_preserves_metadata_and_exact_disposal_repla
             original.runtime_handle = Some(
                 awaken_sandbox_container::ContainerContinuationHandle::KubernetesContinuationV3 {
                     pod_uid: "pod-uid".into(),
-                    claim_uid: Some("claim-uid".into()),
+                    claim_uid: (!no_claim).then(|| "claim-uid".into()),
                     participants: Box::new(
                         awaken_sandbox_container::KubernetesProjectedParticipants::new(
                             if row == "historical-namespace" {
@@ -236,8 +256,12 @@ async fn published_legacy_empty_plan_preserves_metadata_and_exact_disposal_repla
         };
         {
             let mut state = state.lock().unwrap();
-            state.claim.as_mut().unwrap().metadata.name =
-                Some(continuation_claim_for_pod(&original.container_id).unwrap());
+            if no_claim {
+                state.claim = None;
+            } else {
+                state.claim.as_mut().unwrap().metadata.name =
+                    Some(continuation_claim_for_pod(&original.container_id).unwrap());
+            }
             state.pod = Some(pod);
             state.projected.clear();
             match row {
@@ -420,6 +444,9 @@ async fn published_legacy_empty_plan_preserves_metadata_and_exact_disposal_repla
         } else {
             image
         };
+        if let Some(volume) = replacement_volume {
+            runtime = runtime.with_continuation_volume(volume);
+        }
         let provider =
             awaken_sandbox_container::ContainerProvider::new(Arc::new(runtime), replacement_image)
                 .with_clock(clock);
@@ -547,6 +574,13 @@ async fn published_legacy_empty_plan_preserves_metadata_and_exact_disposal_repla
             assert!(server.await.unwrap_err().is_cancelled());
             continue;
         }
+        let rebuilds_historical_source = matches!(
+            row,
+            "historical-image"
+                | "historical-running-image"
+                | "historical-storage-enabled"
+                | "historical-ephemeral-image"
+        );
         let prepared = provider
             .prepare_terminal_for_effect(&spec, Some(&handle), None, &terminal, &authority)
             .await;
@@ -556,15 +590,12 @@ async fn published_legacy_empty_plan_preserves_metadata_and_exact_disposal_repla
         );
         if matches!(row, "already-absent" | "historical-absent") {
             assert!(prepared.unwrap().is_none(), "R3");
-        } else if matches!(
-            row,
-            "empty"
-                | "control"
-                | "deleting-pod"
-                | "captured-image-upgrade"
-                | "historical-image"
-                | "historical-running-image"
-        ) {
+        } else if rebuilds_historical_source
+            || matches!(
+                row,
+                "empty" | "control" | "deleting-pod" | "captured-image-upgrade"
+            )
+        {
             let environment = prepared
                 .unwrap_or_else(|e| panic!("R1 {row}: {e}"))
                 .unwrap();
@@ -590,8 +621,8 @@ async fn published_legacy_empty_plan_preserves_metadata_and_exact_disposal_repla
                     .is_err()
             );
             assert!(environment.spawn(pc::Command::new(["true"])).await.is_err());
-            if matches!(row, "historical-image" | "historical-running-image") {
-                // H2 proves exact original source reconstruction without live
+            if rebuilds_historical_source {
+                // H2/H7/H8 prove exact original source reconstruction without live
                 // Control or writes. Unlike FrozenPlanEmpty's physical-only
                 // target, this source needs real process quiescence before
                 // preparation can be durable. This HTTP fixture has no exec

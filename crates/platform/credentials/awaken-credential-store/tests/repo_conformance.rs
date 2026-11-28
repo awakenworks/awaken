@@ -33,6 +33,7 @@ mod material_closure;
 #[path = "repo_conformance/token_acquisition.rs"]
 mod token_acquisition;
 
+use awaken_credential_vault::{CredentialSourceRead as _, SecretRead as _};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use awaken_agent_contract::RedactedString;
@@ -64,18 +65,33 @@ struct DeleteCountingStore {
 }
 
 #[async_trait::async_trait]
+impl awaken_credential_vault::SecretRead for DeleteCountingStore {
+    async fn get(&self, reference: &SecretRef) -> Result<RedactedString, CredentialError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.get(reference).await
+    }
+}
+
+#[async_trait::async_trait]
 impl SecretStore for DeleteCountingStore {
+    fn prepare_secret_read(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<
+        std::sync::Arc<dyn awaken_credential_vault::SecretRead>,
+        awaken_credential_vault::CredentialError,
+    > {
+        Ok(awaken_credential_vault::prepare_fixture_read(
+            self, resource,
+        )?)
+    }
+
     async fn put(
         &self,
         reference: &SecretRef,
         secret: RedactedString,
     ) -> Result<(), CredentialError> {
         self.inner.put(reference, secret).await
-    }
-
-    async fn get(&self, reference: &SecretRef) -> Result<RedactedString, CredentialError> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        self.inner.get(reference).await
     }
 
     async fn delete(&self, reference: &SecretRef) -> Result<(), CredentialError> {
@@ -2671,9 +2687,7 @@ mod postgres {
 
         use awaken_agent_contract::RedactedString;
         use awaken_credential_store::{PostgresSealedBlobStore, SealedAeadSecretStore};
-        use awaken_credential_vault::{
-            CredentialCreateParams, SecretStore, create_source, materialize,
-        };
+        use awaken_credential_vault::{CredentialCreateParams, create_source, materialize};
 
         let Some(pool) = schema_pool("t_cred_sealed").await else {
             return;

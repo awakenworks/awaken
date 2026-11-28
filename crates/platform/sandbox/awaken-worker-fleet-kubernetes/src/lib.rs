@@ -43,6 +43,7 @@ pub use process_termination::{
     ObservedPodProcessExit, PodProcessBinding, PodProcessObserver, PodProcessStopper,
     PodProcessTermination, ProcessEvidence, SupersededContainer, SupersededPodProcess,
     WORKER_PROCESS_EVIDENCE_FINALIZER, has_forbidden_sandbox_namespace_shape,
+    nonrestarting_pod_processes_exited,
 };
 
 #[cfg(any(test, feature = "test-support"))]

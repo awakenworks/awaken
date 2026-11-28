@@ -25,6 +25,7 @@
 #![forbid(unsafe_code)]
 
 mod console_help;
+mod skill_authoring;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -46,7 +47,7 @@ use awaken_tool_contract::tool::{
 };
 use serde::{Deserialize, Serialize};
 
-/// The six management tool ids. They are namespaced `admin_*` and are only ever
+/// The management tool ids. They are namespaced `admin_*` and are only ever
 /// nameable in the reserved scope (the fence is the scope-keyed catalog projection,
 /// ADR-0052 D3 — enforced in the host, not here).
 pub const CAPABILITIES_TOOL: &str = "admin_get_platform_capabilities";
@@ -63,6 +64,8 @@ pub const EXPLAIN_TOOL: &str = "admin_explain_console";
 /// `acp:<cli>`) + an isolated sandbox (isolation/network/limits). The "where/how it
 /// runs" axis, distinct from an agent (the "what it is"); a session binds the two.
 pub const CREATE_ENV_TOOL: &str = "admin_draft_environment";
+/// Return a canonically prepared Skill candidate without publishing it.
+pub const DRAFT_SKILL_TOOL: &str = "admin_draft_skill";
 
 /// The reserved agent id the management assistant is published under. It is a
 /// deliberately un-tenant-like id, seeded once into the reserved scope (ADR-0052 D2).
@@ -78,11 +81,12 @@ pub fn admin_tool_ids() -> Vec<String> {
         VALIDATE_TOOL.to_string(),
         EXPLAIN_TOOL.to_string(),
         CREATE_ENV_TOOL.to_string(),
+        DRAFT_SKILL_TOOL.to_string(),
     ]
 }
 
 /// The seed [`AgentConfig`] for the management assistant (ADR-0052 D1/D3/D4): an
-/// **ordinary** config — instructions + the six admin tool ids + an `Auto` model
+/// **ordinary** config — instructions + the admin tool ids + an `Auto` model
 /// binding — with the native backend (no sandbox). The host publishes it into the
 /// reserved scope through the ordinary publish path, so it becomes a compiled,
 /// content-addressed `ExecutableAgentSnapshot` like any agent (no builder bypass).
@@ -113,7 +117,7 @@ pub const ADMIN_ASSISTANT_INSTRUCTIONS: &str = "\
 You are the platform's page-aware management assistant. Be the operator's single \
 conversational entry for Console questions and supported configuration work. Classify each \
 request before acting: (1) explain or diagnose a Console concept/workflow, (2) draft or \
-refine an Agent, (3) create an Environment, or (4) guide an operation you cannot execute. \
+refine an Agent, (3) create an Environment, (4) propose a Skill, or (5) guide an operation you cannot execute. \
 Do not force a question into an Agent-authoring flow.
 
 For a how-to or concept question, call `admin_explain_console` (with a `topic`, or with no \
@@ -150,6 +154,13 @@ cloud may include official `networking` and `packages`. Runtime and Awaken sandb
 are separate resources and must never be embedded in Environment config. After creation, \
 report the Environment id, summarize placement/packages/networking, and direct the operator \
 to Run ▸ Environments to review or edit it.
+
+To AUTHOR a SKILL, use `admin_draft_skill` with the COMPLETE UTF-8 file set, including \
+root SKILL.md. State when to use it and provide concise instructions; add supporting files \
+only when needed. Refine the candidate through the same tool in this conversation. Its \
+result is a PROPOSAL, not a saved or executed Skill. Ask the operator to review the files \
+in Skills and explicitly save an immutable version, then bind that exact version to an \
+Agent test. Never claim the Skill was published, tested or used merely because preparation passed.
 
 AUTHORING RULES:
 - Plugin sections (e.g. `state_machine`, `compact`, `memory`) MUST conform \
@@ -610,10 +621,11 @@ pub fn admin_tool_descriptors() -> Vec<ToolDescriptor> {
                 "required": ["name"]
             }),
         ),
+        skill_authoring::descriptor(),
     ]
 }
 
-/// The six executable management tools, erased for runtime registration (D3). The
+/// The executable management tools, erased for runtime registration (D3). The
 /// host registers these globally (the runtime tool registry stays global); the
 /// compile-time scope projection is what fences them to the reserved scope.
 #[must_use]
@@ -623,6 +635,7 @@ pub fn admin_tools(
     store: Arc<dyn DraftStore>,
     env_author: Arc<dyn EnvironmentAuthor>,
     audit: Arc<dyn AuditSink>,
+    skill_preparer: Arc<dyn awaken_resource_contract::SkillBundlePreparer>,
 ) -> Vec<Arc<dyn RawTool>> {
     vec![
         Arc::new(GetPlatformCapabilities { reader }),
@@ -645,6 +658,9 @@ pub fn admin_tools(
             author: env_author,
             store,
             audit,
+        }),
+        Arc::new(skill_authoring::DraftSkill {
+            preparer: skill_preparer,
         }),
     ]
 }

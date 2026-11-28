@@ -14,6 +14,9 @@
     )
 )]
 
+mod claimed_resource;
+mod migration_profiles;
+
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
@@ -22,8 +25,10 @@ use awaken_resource_contract::{
     ResourcePurgeIntent, ResourcePurgeRepository, ResourceReclamationFence, ResourceReference,
     ResourceReferenceIndex, ResourceReferenceKind, ResourceReferenceRecord, ResourceTarget,
 };
+use awaken_sql_storage::{PgConnectionBorrow, PgTransactionResource};
 use sqlx::postgres::PgPool;
-use sqlx::{Postgres, Row, Transaction};
+use sqlx::{Connection as _, Postgres, Row, Transaction};
+use std::sync::Arc;
 
 use crate::schema::{NS, REGISTRY_NS, resource_reclamation_bundle, resource_registry_bundle};
 use crate::{
@@ -36,6 +41,8 @@ use crate::{
 /// Multi-node durable resource lifecycle state.
 pub struct PostgresResourceStore {
     pub(crate) pool: PgPool,
+    // This private selected view is exposed only as ResourceReferenceIndex.
+    claimed_resource: Option<Arc<PgTransactionResource>>,
 }
 
 impl PostgresResourceStore {
@@ -83,7 +90,36 @@ impl PostgresResourceStore {
     /// Wrap a shared pool without running migrations.
     #[must_use]
     pub fn with_pool(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            claimed_resource: None,
+        }
+    }
+
+    async fn reference_connection(
+        &self,
+    ) -> Result<
+        sqlx::Either<sqlx::pool::PoolConnection<Postgres>, PgConnectionBorrow<'_>>,
+        ResourcePurgeError,
+    > {
+        if let Some(resource) = &self.claimed_resource {
+            return claimed_resource::borrow_claimed_reference_connection(self, resource).await;
+        }
+        self.pool
+            .acquire()
+            .await
+            .map(sqlx::Either::Left)
+            .map_err(storage)
+    }
+
+    fn reference_write_completed(
+        connection: &mut sqlx::Either<sqlx::pool::PoolConnection<Postgres>, PgConnectionBorrow<'_>>,
+        changed: bool,
+    ) -> Result<(), ResourcePurgeError> {
+        if changed && let sqlx::Either::Right(connection) = connection {
+            connection.record_completed_write().map_err(storage)?;
+        }
+        Ok(())
     }
 
     /// Apply the namespaced migration bundle idempotently.
@@ -424,13 +460,23 @@ impl ResourcePurgeRepository for PostgresResourceStore {
 
 #[async_trait]
 impl ResourceReferenceIndex for PostgresResourceStore {
+    fn prepare_reference_index(
+        self: Arc<Self>,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Arc<dyn ResourceReferenceIndex>, ResourcePurgeError> {
+        if resource.is_none() && self.claimed_resource.is_none() {
+            return Ok(self);
+        }
+        claimed_resource::prepare_claimed_reference_index(self, resource)
+    }
+
     async fn add_reference(
         &self,
         record: ResourceReferenceRecord,
     ) -> Result<bool, ResourcePurgeError> {
         validate_reference(&record)?;
-        let mut transaction = self
-            .pool
+        let mut connection = self.reference_connection().await?;
+        let mut transaction = connection
             .begin()
             .await
             .map_err(|error| storage(error.to_string()))?;
@@ -460,6 +506,7 @@ impl ResourceReferenceIndex for PostgresResourceStore {
             .commit()
             .await
             .map_err(|error| storage(error.to_string()))?;
+        Self::reference_write_completed(&mut connection, changed)?;
         Ok(changed)
     }
 
@@ -468,7 +515,8 @@ impl ResourceReferenceIndex for PostgresResourceStore {
         record: &ResourceReferenceRecord,
     ) -> Result<bool, ResourcePurgeError> {
         validate_reference(record)?;
-        Ok(sqlx::query(
+        let mut connection = self.reference_connection().await?;
+        let changed = sqlx::query(
             "DELETE FROM resource_lifecycle_references
              WHERE workspace_id = $1 AND resource_kind = $2 AND resource_id = $3
                AND reference_kind = $4 AND reference_id = $5",
@@ -478,11 +526,13 @@ impl ResourceReferenceIndex for PostgresResourceStore {
         .bind(&record.target.resource_id)
         .bind(reference_kind_name(record.reference.kind))
         .bind(&record.reference.reference_id)
-        .execute(&self.pool)
+        .execute(&mut *connection)
         .await
         .map_err(|error| storage(error.to_string()))?
         .rows_affected()
-            == 1)
+            == 1;
+        Self::reference_write_completed(&mut connection, changed)?;
+        Ok(changed)
     }
 
     async fn replace_references(
@@ -492,8 +542,8 @@ impl ResourceReferenceIndex for PostgresResourceStore {
         records: Vec<ResourceReferenceRecord>,
     ) -> Result<(), ResourcePurgeError> {
         let records = prepare_replacement(kind, reference_id, records)?;
-        let mut transaction = self
-            .pool
+        let mut connection = self.reference_connection().await?;
+        let mut transaction = connection
             .begin()
             .await
             .map_err(|error| storage(error.to_string()))?;
@@ -562,13 +612,15 @@ impl ResourceReferenceIndex for PostgresResourceStore {
         transaction
             .commit()
             .await
-            .map_err(|error| storage(error.to_string()))
+            .map_err(|error| storage(error.to_string()))?;
+        Self::reference_write_completed(&mut connection, true)
     }
 
     async fn references(
         &self,
         target: &ResourceTarget,
     ) -> Result<Vec<ResourceReference>, ResourcePurgeError> {
+        let mut connection = self.reference_connection().await?;
         let rows = sqlx::query(
             "SELECT reference_kind, reference_id FROM resource_lifecycle_references
              WHERE workspace_id = $1 AND resource_kind = $2 AND resource_id = $3
@@ -577,7 +629,7 @@ impl ResourceReferenceIndex for PostgresResourceStore {
         .bind(&target.workspace_id)
         .bind(kind_name(target.kind))
         .bind(&target.resource_id)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *connection)
         .await
         .map_err(|error| storage(error.to_string()))?;
         rows.into_iter()
@@ -596,8 +648,8 @@ impl ResourceReferenceIndex for PostgresResourceStore {
         kind: ResourceKind,
         resource_id: &str,
     ) -> Result<Vec<ResourceReferenceRecord>, ResourcePurgeError> {
-        let mut transaction = self
-            .pool
+        let mut connection = self.reference_connection().await?;
+        let mut transaction = connection
             .begin()
             .await
             .map_err(|error| storage(error.to_string()))?;

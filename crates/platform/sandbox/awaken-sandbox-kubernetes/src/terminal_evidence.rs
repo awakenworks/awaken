@@ -42,6 +42,26 @@ pub(super) struct JoinedOriginalTickets {
     isolated_pod: Option<(CreateTicket, String)>,
 }
 
+impl JoinedOriginalTickets {
+    /// Select only the closed, complete original Pod/PVC pair. A complex or
+    /// isolated original must keep its independent participant owner.
+    pub(super) fn exact_retained_pair(
+        &self,
+        pod_uid: &str,
+        claim_uid: &str,
+    ) -> Option<&CreateTicket> {
+        let (ticket, observed_pod_uid) = self.created_pod.as_ref()?;
+        (observed_pod_uid == pod_uid
+            && self.created_claim_uid.as_deref() == Some(claim_uid)
+            && self.isolated_pod.is_none()
+            && self.other_tickets.is_empty()
+            && ticket.origin == awaken_container_contract::TicketOrigin::Worker
+            && !ticket.isolation_id.is_empty()
+            && ticket.request.validate().is_ok())
+        .then_some(ticket)
+    }
+}
+
 pub(super) fn joined_original_tickets(
     tickets: Vec<CreateTicket>,
     namespace: &str,

@@ -8,6 +8,8 @@ mod expanded_schema;
 #[cfg(any(test, feature = "test-support"))]
 use std::collections::BTreeMap;
 
+mod migration_profiles;
+
 use async_trait::async_trait;
 use awaken_provisioning_contract::{
     SandboxExecutionPolicy, SandboxExecutionPolicyError, SandboxExecutionPolicyRef,
@@ -242,10 +244,15 @@ async fn selected_bundles(pool: &PgPool) -> Result<(MigrationBundle, MigrationBu
     } else {
         None
     };
+    postgres_bundles(v1_checksum.as_deref()).map_err(|error| error.to_string())
+}
+
+fn postgres_bundles(
+    v1_checksum: Option<&str>,
+) -> Result<(MigrationBundle, MigrationBundle), MigrationError> {
     Ok((
-        selected_sandbox_policy_bundle(v1_checksum.as_deref())
-            .map_err(|error| error.to_string())?,
-        converged_sandbox_policy_bundle().map_err(|error| error.to_string())?,
+        selected_sandbox_policy_bundle(v1_checksum)?,
+        converged_sandbox_policy_bundle()?,
     ))
 }
 

@@ -2,6 +2,7 @@
 // @formal evidence credential.restart_recovery_compensates_unpublished_material
 // @formal evidence credential.rotation_revision_cas
 // @formal evidence credential.visible_row_always_has_material
+use awaken_credential_vault::{CredentialSourceRead as _, SecretRead as _};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -38,7 +39,26 @@ impl FailNthPutStore {
 }
 
 #[async_trait::async_trait]
+impl awaken_credential_vault::SecretRead for FailNthPutStore {
+    async fn get(&self, reference: &SecretRef) -> Result<RedactedString, CredentialError> {
+        self.inner.get(reference).await
+    }
+}
+
+#[async_trait::async_trait]
 impl SecretStore for FailNthPutStore {
+    fn prepare_secret_read(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<
+        std::sync::Arc<dyn awaken_credential_vault::SecretRead>,
+        awaken_credential_vault::CredentialError,
+    > {
+        Ok(awaken_credential_vault::prepare_fixture_read(
+            self, resource,
+        )?)
+    }
+
     async fn put(
         &self,
         reference: &SecretRef,
@@ -51,10 +71,6 @@ impl SecretStore for FailNthPutStore {
             ));
         }
         self.inner.put(reference, secret).await
-    }
-
-    async fn get(&self, reference: &SecretRef) -> Result<RedactedString, CredentialError> {
-        self.inner.get(reference).await
     }
 
     async fn delete(&self, reference: &SecretRef) -> Result<(), CredentialError> {

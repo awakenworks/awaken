@@ -321,7 +321,7 @@ pub(super) fn claim_required(plan: &ContainerPlan, configured: bool) -> bool {
     claim_required_for(plan.filesystem_continuity, configured)
 }
 
-fn claim_required_for(
+pub(super) fn claim_required_for(
     continuity: awaken_provisioning_contract::FilesystemContinuity,
     configured: bool,
 ) -> bool {

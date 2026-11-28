@@ -132,7 +132,7 @@ pub async fn publish_exact_credential_access(
     source: &CredentialSource,
     request: ExactCredentialAccessRequest<'_>,
     delivery: Option<(
-        &dyn crate::SecretStore,
+        &dyn crate::SecretRead,
         &awaken_credential_contract::CredentialMaterialDelivery,
     )>,
 ) -> Result<CredentialAccess, CredentialError> {
@@ -241,7 +241,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::{CredentialKind, SecretRef};
 
-    fn fixture() -> (
+    pub(crate) fn fixture() -> (
         CredentialSource,
         CredentialTarget,
         CredentialExecutionPolicy,
@@ -723,7 +723,25 @@ pub(crate) mod tests {
     }
 
     #[async_trait::async_trait]
+    impl crate::SecretRead for PublicationProbe {
+        async fn get(&self, _: &SecretRef) -> Result<crate::RedactedString, CredentialError> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::RedactedString::new("publication-test-secret"))
+        }
+    }
+
+    #[async_trait::async_trait]
     impl crate::SecretStore for PublicationProbe {
+        fn prepare_secret_read(
+            self: std::sync::Arc<Self>,
+            resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+        ) -> Result<std::sync::Arc<dyn crate::SecretRead>, crate::CredentialError> {
+            let _ = resource;
+            Err(CredentialError::Storage(
+                "publication probe cannot prepare material reads".into(),
+            ))
+        }
+
         async fn put(
             &self,
             _: &SecretRef,
@@ -733,10 +751,6 @@ pub(crate) mod tests {
         }
         async fn delete(&self, _: &SecretRef) -> Result<(), CredentialError> {
             unreachable!()
-        }
-        async fn get(&self, _: &SecretRef) -> Result<crate::RedactedString, CredentialError> {
-            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(crate::RedactedString::new("publication-test-secret"))
         }
     }
 
@@ -820,7 +834,7 @@ pub(crate) mod tests {
                     binding: &binding,
                     now_unix_ms: 1_999,
                 },
-                installed.then_some((probe.as_ref() as &dyn crate::SecretStore, &delivery)),
+                installed.then_some((probe.as_ref() as &dyn crate::SecretRead, &delivery)),
             )
             .await;
             assert_eq!(result.is_ok(), success, "{rule}");

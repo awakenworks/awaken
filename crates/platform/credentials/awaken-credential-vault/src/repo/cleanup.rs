@@ -271,6 +271,7 @@ impl PendingManagedCredentialMutation {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use crate::SecretRead as _;
 
     use crate::{InMemorySecretStore, SecretStore};
     use awaken_agent_contract::RedactedString;
@@ -287,15 +288,7 @@ pub(super) mod tests {
         pub(crate) wrong_missing_identity: AtomicBool,
     }
     #[async_trait::async_trait]
-    impl SecretStore for FaultyDeleteStore {
-        async fn put(
-            &self,
-            r: &crate::SecretRef,
-            secret: RedactedString,
-        ) -> Result<(), CredentialError> {
-            self.inner.put(r, secret).await
-        }
-
+    impl crate::SecretRead for FaultyDeleteStore {
         async fn get(&self, r: &crate::SecretRef) -> Result<RedactedString, CredentialError> {
             if self.wrong_missing_identity.load(Ordering::SeqCst) {
                 return Err(CredentialError::SecretNotFound("foreign-reference".into()));
@@ -306,6 +299,24 @@ pub(super) mod tests {
                 ));
             }
             self.inner.get(r).await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SecretStore for FaultyDeleteStore {
+        fn prepare_secret_read(
+            self: std::sync::Arc<Self>,
+            resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+        ) -> Result<std::sync::Arc<dyn crate::SecretRead>, crate::CredentialError> {
+            Ok(crate::prepare_fixture_read(self, resource)?)
+        }
+
+        async fn put(
+            &self,
+            r: &crate::SecretRef,
+            secret: RedactedString,
+        ) -> Result<(), CredentialError> {
+            self.inner.put(r, secret).await
         }
 
         async fn delete(&self, r: &crate::SecretRef) -> Result<(), CredentialError> {

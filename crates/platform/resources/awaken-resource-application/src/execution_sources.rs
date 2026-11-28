@@ -8,9 +8,10 @@ use std::sync::Arc;
 use awaken_agent_contract::AgentSkillKind;
 use awaken_resource_contract::{
     ArtifactPublication, ArtifactPublicationError, ArtifactPublicationReceipt, ArtifactPublisher,
-    ArtifactRecovery, FileApplicationService, FileContentSource, FileContentSourceError,
-    FileReadPurpose, LiveResourceBindingVerifier, RepositoryBindingVerifier,
-    RepositoryBindingVerifierError, ResolvedFileContent, SkillStore, SkillVersion, content_id,
+    ArtifactRecovery, FileApplicationService, FileArtifactEffects, FileContentSource,
+    FileContentSourceError, FileReadPurpose, LiveResourceBindingVerifier,
+    RepositoryBindingVerifier, RepositoryBindingVerifierError, ResolvedFileContent, SkillStore,
+    SkillVersion, content_id,
 };
 use awaken_session_configuration_contract::resource::ResolvedSkillBinding;
 use awaken_session_configuration_contract::{
@@ -82,18 +83,41 @@ impl<C: Sync> FileContentSource<C> for ApplicationFileContentSource {
 }
 
 pub struct ApplicationArtifactPublisher {
-    application: Arc<dyn FileApplicationService>,
+    source: ArtifactApplicationSource,
+}
+
+enum ArtifactApplicationSource {
+    Ordinary(Arc<dyn FileApplicationService>),
+    Prepared(Arc<dyn FileArtifactEffects>),
 }
 
 impl ApplicationArtifactPublisher {
     #[must_use]
     pub fn new(application: Arc<dyn FileApplicationService>) -> Self {
-        Self { application }
+        Self {
+            source: ArtifactApplicationSource::Ordinary(application),
+        }
+    }
+
+    fn effects(&self) -> &dyn FileArtifactEffects {
+        match &self.source {
+            ArtifactApplicationSource::Ordinary(application) => application.as_ref(),
+            ArtifactApplicationSource::Prepared(effects) => effects.as_ref(),
+        }
     }
 }
 
+mod claimed_effects;
+
 #[async_trait::async_trait]
 impl<C: Send + Sync + 'static> ArtifactPublisher<C> for ApplicationArtifactPublisher {
+    fn prepare_artifact_effects(
+        self: Arc<Self>,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Arc<dyn ArtifactPublisher<C>>, ArtifactPublicationError> {
+        claimed_effects::prepare_artifact_effects(self, resource)
+    }
+
     async fn capture(
         &self,
         workspace_id: &str,
@@ -101,7 +125,7 @@ impl<C: Send + Sync + 'static> ArtifactPublisher<C> for ApplicationArtifactPubli
         _fence: Option<&C>,
     ) -> Result<Option<awaken_resource_contract::ArtifactCapture>, ArtifactPublicationError> {
         let capture = self
-            .application
+            .effects()
             .artifact_capture(workspace_id, session_id)
             .await
             .map_err(ArtifactPublicationError::from)?;
@@ -120,7 +144,7 @@ impl<C: Send + Sync + 'static> ArtifactPublisher<C> for ApplicationArtifactPubli
     ) -> Result<awaken_resource_contract::ReplaceArtifactCaptureOutcome, ArtifactPublicationError>
     {
         let outcome = self
-            .application
+            .effects()
             .replace_artifact_capture(request.clone())
             .await
             .map_err(ArtifactPublicationError::from)?;
@@ -137,7 +161,7 @@ impl<C: Send + Sync + 'static> ArtifactPublisher<C> for ApplicationArtifactPubli
         publication.verify()?;
         let file_publication = publication.into_file_application();
         let record = self
-            .application
+            .effects()
             .create_artifact(&file_publication)
             .await
             .map_err(ArtifactPublicationError::from)?;
@@ -149,8 +173,12 @@ impl<C: Send + Sync + 'static> ArtifactPublisher<C> for ApplicationArtifactPubli
         recovery: ArtifactRecovery<C>,
     ) -> Result<Vec<ArtifactPublicationReceipt>, ArtifactPublicationError> {
         recovery.verify()?;
-        let records = self
-            .application
+        let ArtifactApplicationSource::Ordinary(application) = &self.source else {
+            return Err(ArtifactPublicationError::AuthorityUnavailable {
+                detail: "Run-scoped artifact effects cannot perform terminal recovery".into(),
+            });
+        };
+        let records = application
             .list_including_deleted(&recovery.workspace_id, Some(&recovery.session_id))
             .await
             .map_err(ArtifactPublicationError::from)?;

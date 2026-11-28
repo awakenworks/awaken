@@ -18,15 +18,11 @@
 //! the content ids described above: equal bytes deduplicate without merging two
 //! logical Files or their lifecycles.
 
-#[cfg(any(test, feature = "test-support"))]
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use tokio::io::AsyncWriteExt;
-#[cfg(any(test, feature = "test-support"))]
-use tokio::sync::Mutex;
 
 // The `FileStore` port + its error live in the port-only contract crate; this crate
 // implements them and re-exports so `awaken_file_store::FileStore` keeps resolving.
@@ -39,6 +35,50 @@ pub use awaken_resource_contract::{
 
 fn e(x: std::io::Error) -> FileStoreError {
     x.into()
+}
+
+#[cfg(feature = "postgres")]
+mod independent_scope;
+
+fn prepare_independent_store<R: FileStore + 'static>(
+    source: std::sync::Arc<R>,
+    resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+) -> Result<std::sync::Arc<dyn FileStore>, FileStoreError> {
+    if resource.is_none() {
+        return Ok(source);
+    }
+    #[cfg(feature = "postgres")]
+    {
+        independent_scope::store(source, resource)
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        let _ = resource;
+        Err(FileStoreError::AuthorityUnavailable {
+            detail: "this File backend cannot validate a retained resource".into(),
+        })
+    }
+}
+
+#[cfg(any(test, feature = "sqlite", feature = "test-support"))]
+fn prepare_independent_catalog<R: FileCatalog + 'static>(
+    source: std::sync::Arc<R>,
+    resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+) -> Result<std::sync::Arc<dyn FileCatalog>, FileCatalogError> {
+    if resource.is_none() {
+        return Ok(source);
+    }
+    #[cfg(feature = "postgres")]
+    {
+        independent_scope::catalog(source, resource)
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        let _ = resource;
+        Err(FileCatalogError::AuthorityUnavailable {
+            detail: "this File catalog cannot validate a retained resource".into(),
+        })
+    }
 }
 
 /// One integrity decision for every content-addressed adapter.
@@ -121,6 +161,13 @@ impl FsFileStore {
 
 #[async_trait]
 impl FileStore for FsFileStore {
+    fn prepare_file_store(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn FileStore>, FileStoreError> {
+        prepare_independent_store(self, resource)
+    }
+
     async fn put(&self, bytes: &[u8]) -> Result<String, FileStoreError> {
         let id = content_id(bytes);
         let path = self.path(&id);
@@ -216,19 +263,22 @@ async fn sync_directory(path: &Path) -> Result<(), FileStoreError> {
         .map_err(e)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+mod test_support;
+
 /// In-memory store for unit, integration, and scenario fixtures.
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 pub struct InMemoryFileStore {
-    blobs: Mutex<HashMap<String, Vec<u8>>>,
-    catalog: Mutex<MemoryFileCatalog>,
+    blobs: tokio::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    catalog: tokio::sync::Mutex<MemoryFileCatalog>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 struct MemoryFileCatalog {
-    files: HashMap<String, FileRecord>,
-    captures: HashMap<(String, String), ArtifactCapture>,
+    files: std::collections::HashMap<String, FileRecord>,
+    captures: std::collections::HashMap<(String, String), ArtifactCapture>,
 }
 
 #[cfg(any(
@@ -449,234 +499,6 @@ fn same_harvest_identity(left: &FileRecord, right: &FileRecord) -> bool {
         && left.scope_id == right.scope_id
         && left.logical_path == right.logical_path
         && left.harvest_key == right.harvest_key
-}
-
-#[async_trait]
-#[cfg(any(test, feature = "test-support"))]
-impl FileCatalog for InMemoryFileStore {
-    async fn artifact_capture(
-        &self,
-        workspace_id: &str,
-        session_id: &str,
-    ) -> Result<Option<ArtifactCapture>, FileCatalogError> {
-        Ok(self
-            .catalog
-            .lock()
-            .await
-            .captures
-            .get(&(workspace_id.into(), session_id.into()))
-            .cloned())
-    }
-
-    async fn replace_artifact_capture(
-        &self,
-        request: ReplaceArtifactCapture,
-    ) -> Result<ReplaceArtifactCaptureOutcome, FileCatalogError> {
-        let mut catalog = self.catalog.lock().await;
-        let key = (request.workspace_id.clone(), request.session_id.clone());
-        let outcome = request.decide(catalog.captures.get(&key))?;
-        if let ReplaceArtifactCaptureOutcome::Applied(capture) = &outcome {
-            let records = capture
-                .file_ids
-                .iter()
-                .filter_map(|id| catalog.files.get(id).cloned())
-                .collect::<Vec<_>>();
-            capture.verify_files(&records)?;
-            catalog.captures.insert(key, capture.clone());
-        }
-        Ok(outcome)
-    }
-
-    async fn create_file(
-        &self,
-        record: FileRecord,
-    ) -> Result<CreateFileRecordOutcome, FileCatalogError> {
-        validate_record(&record)?;
-        let mut catalog = self.catalog.lock().await;
-        let files = &mut catalog.files;
-        if let Some(key) = record.harvest_key.as_deref() {
-            let matching = files
-                .values()
-                .filter(|candidate| {
-                    candidate.workspace_id == record.workspace_id
-                        && candidate.harvest_key.as_deref() == Some(key)
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            if let Some(existing) = verify_private_file_history(&matching, &record)? {
-                return Ok(CreateFileRecordOutcome::Existing(existing));
-            }
-            if let Some(requested) = record.artifact_idempotency_scope.as_deref() {
-                match artifact_association_decision(&matching, &record)? {
-                    Some(ArtifactAssociationDecision::Existing(existing)) => {
-                        return Ok(CreateFileRecordOutcome::Existing(existing));
-                    }
-                    Some(ArtifactAssociationDecision::Associate(target)) => {
-                        let existing = files.get_mut(&target.id).ok_or_else(|| {
-                            FileCatalogError::CorruptData {
-                                detail: "artifact File disappeared during association".into(),
-                            }
-                        })?;
-                        existing.artifact_idempotency_scope = Some(requested.to_string());
-                        return Ok(CreateFileRecordOutcome::Existing(existing.clone()));
-                    }
-                    None if record.deleted => {
-                        return Err(FileCatalogError::AssociationConflict {
-                            detail: "terminal association cannot recreate a missing tombstone"
-                                .into(),
-                        });
-                    }
-                    None => {}
-                }
-            } else if let Some(existing) = matching.into_iter().find(|record| !record.deleted) {
-                if !same_harvest_identity(&existing, &record) {
-                    return Err(FileCatalogError::IdentityConflict {
-                        detail: "artifact harvest key is bound to different File identity".into(),
-                    });
-                }
-                return Ok(CreateFileRecordOutcome::Existing(existing));
-            }
-        }
-        if files.contains_key(&record.id) {
-            return Err(FileCatalogError::IdentityConflict {
-                detail: format!("file id `{}` already exists", record.id),
-            });
-        }
-        files.insert(record.id.clone(), record.clone());
-        Ok(CreateFileRecordOutcome::Inserted(record))
-    }
-
-    async fn get_file(
-        &self,
-        workspace_id: &str,
-        file_id: &str,
-        include_deleted: bool,
-    ) -> Result<Option<FileRecord>, FileCatalogError> {
-        Ok(self
-            .catalog
-            .lock()
-            .await
-            .files
-            .get(file_id)
-            .filter(|record| {
-                record.workspace_id == workspace_id && (include_deleted || !record.deleted)
-            })
-            .cloned())
-    }
-
-    async fn list_files(
-        &self,
-        workspace_id: &str,
-        scope_id: Option<&str>,
-    ) -> Result<Vec<FileRecord>, FileCatalogError> {
-        let mut records = self
-            .catalog
-            .lock()
-            .await
-            .files
-            .values()
-            .filter(|record| {
-                !record.deleted
-                    && record.workspace_id == workspace_id
-                    && scope_id.is_none_or(|scope| record.scope_id.as_deref() == Some(scope))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        records.sort_by(|left, right| {
-            right
-                .created_at
-                .cmp(&left.created_at)
-                .then_with(|| right.id.cmp(&left.id))
-        });
-        Ok(records)
-    }
-
-    async fn list_files_including_deleted(
-        &self,
-        workspace_id: &str,
-        scope_id: Option<&str>,
-    ) -> Result<Vec<FileRecord>, FileCatalogError> {
-        let mut records = self
-            .catalog
-            .lock()
-            .await
-            .files
-            .values()
-            .filter(|record| {
-                record.workspace_id == workspace_id
-                    && scope_id.is_none_or(|scope| record.scope_id.as_deref() == Some(scope))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        records.sort_by(|left, right| {
-            right
-                .created_at
-                .cmp(&left.created_at)
-                .then_with(|| right.id.cmp(&left.id))
-        });
-        Ok(records)
-    }
-
-    async fn mark_file_deleted(
-        &self,
-        workspace_id: &str,
-        file_id: &str,
-    ) -> Result<Option<FileRecord>, FileCatalogError> {
-        let mut catalog = self.catalog.lock().await;
-        let files = &mut catalog.files;
-        let Some(record) = files
-            .get_mut(file_id)
-            .filter(|record| record.workspace_id == workspace_id)
-        else {
-            return Ok(None);
-        };
-        record.deleted = true;
-        Ok(Some(record.clone()))
-    }
-
-    async fn active_size_bytes(&self, workspace_id: &str) -> Result<u64, FileCatalogError> {
-        Ok(self
-            .catalog
-            .lock()
-            .await
-            .files
-            .values()
-            .filter(|record| !record.deleted && record.workspace_id == workspace_id)
-            .map(|record| record.size_bytes)
-            .sum())
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl InMemoryFileStore {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-#[async_trait]
-#[cfg(any(test, feature = "test-support"))]
-impl FileStore for InMemoryFileStore {
-    async fn put(&self, bytes: &[u8]) -> Result<String, FileStoreError> {
-        let id = content_id(bytes);
-        self.blobs.lock().await.insert(id.clone(), bytes.to_vec());
-        Ok(id)
-    }
-
-    async fn get(&self, id: &str) -> Result<Option<Vec<u8>>, FileStoreError> {
-        Ok(self.blobs.lock().await.get(id).cloned())
-    }
-
-    async fn list(&self) -> Result<Vec<String>, FileStoreError> {
-        let mut ids: Vec<String> = self.blobs.lock().await.keys().cloned().collect();
-        ids.sort();
-        Ok(ids)
-    }
-
-    async fn delete(&self, id: &str) -> Result<bool, FileStoreError> {
-        Ok(self.blobs.lock().await.remove(id).is_some())
-    }
 }
 
 /// A path helper for backends that stage into a directory (not part of the trait).

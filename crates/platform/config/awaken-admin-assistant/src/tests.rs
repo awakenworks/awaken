@@ -15,6 +15,16 @@ fn call(id: &str, args: serde_json::Value) -> ToolCall {
     }
 }
 
+struct FakeSkillPreparer;
+impl awaken_resource_contract::SkillBundlePreparer for FakeSkillPreparer {
+    fn prepare(
+        &self,
+        files: Vec<awaken_resource_contract::SkillBundleFile>,
+    ) -> Result<Vec<awaken_resource_contract::SkillBundleFile>, String> {
+        Ok(files)
+    }
+}
+
 struct FakeCaps;
 #[async_trait]
 impl CapabilityReader for FakeCaps {
@@ -319,6 +329,7 @@ impl Harness {
             store.clone(),
             Arc::new(FakeEnvAuthor::default()),
             audit.clone(),
+            Arc::new(FakeSkillPreparer),
         );
         Self {
             tools,
@@ -349,7 +360,8 @@ fn descriptors_are_the_admin_tools_and_carry_no_publish_tool() {
             PATCH_TOOL,
             VALIDATE_TOOL,
             EXPLAIN_TOOL,
-            CREATE_ENV_TOOL
+            CREATE_ENV_TOOL,
+            DRAFT_SKILL_TOOL
         ]
     );
     // There is deliberately no publish tool (D4): publication is a console action.
@@ -2027,7 +2039,8 @@ fn seed_config_is_an_ordinary_auto_bound_config_naming_the_admin_tools() {
             PATCH_TOOL,
             VALIDATE_TOOL,
             EXPLAIN_TOOL,
-            CREATE_ENV_TOOL
+            CREATE_ENV_TOOL,
+            DRAFT_SKILL_TOOL
         ]
     );
     assert!(cfg.instructions.contains("management assistant"));
@@ -2248,6 +2261,7 @@ fn tools_over_store(store: Arc<dyn DraftStore>) -> (Vec<Arc<dyn RawTool>>, Arc<C
         store,
         Arc::new(FakeEnvAuthor::default()),
         audit.clone(),
+        Arc::new(FakeSkillPreparer),
     );
     (tools, audit)
 }

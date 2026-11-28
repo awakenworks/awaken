@@ -1570,7 +1570,11 @@ pub struct CredentialMaterialPatch {
 /// The credential-source store port. Secret-free rows only. Pools are stored here
 /// too (they are secret-free groupings of sources the resolver fails over across).
 #[async_trait::async_trait]
-pub trait CredentialRepo: Send + Sync {
+pub trait CredentialRepo: crate::CredentialSourceRead {
+    fn prepare_source_read(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn crate::CredentialSourceRead>, CredentialError>;
     async fn put(&self, source: CredentialSource) -> Result<(), CredentialError>;
     /// Atomically retain an existing source with the same id or insert `source`.
     /// The returned row is the durable winner.
@@ -1578,7 +1582,6 @@ pub trait CredentialRepo: Send + Sync {
         &self,
         source: CredentialSource,
     ) -> Result<CredentialSource, CredentialError>;
-    async fn get(&self, id: &CredentialSourceId) -> Result<CredentialSource, CredentialError>;
     async fn list(&self, workspace_id: &str) -> Result<Vec<CredentialSource>, CredentialError>;
 
     /// Durably claim this exact source-only publication envelope. New commands

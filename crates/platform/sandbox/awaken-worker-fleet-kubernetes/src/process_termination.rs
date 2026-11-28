@@ -750,6 +750,40 @@ fn exact_exit(
     })
 }
 
+/// Complete terminal status for one Kubernetes Pod that never restarted a
+/// container. The caller supplies the exact immutable Pod UID; this check
+/// only proves the current provider status and rejects synthetic node loss.
+pub fn nonrestarting_pod_processes_exited(pod: &Pod) -> bool {
+    pod.spec
+        .as_ref()
+        .and_then(|spec| spec.restart_policy.as_deref())
+        == Some("Never")
+        && matches!(
+            pod.status
+                .as_ref()
+                .and_then(|status| status.phase.as_deref()),
+            Some("Failed" | "Succeeded")
+        )
+        && process_statuses(pod).is_some_and(|statuses| {
+            statuses.into_iter().all(|status| {
+                let exact = (|| {
+                    let state = status.state.as_ref()?;
+                    if state.running.is_some() || state.waiting.is_some() {
+                        return None;
+                    }
+                    let ended = state.terminated.as_ref()?;
+                    let observed = ContainerProcessBinding {
+                        name: status.name.clone(),
+                        container_id: coordinate(status.container_id.as_deref())?,
+                        started_at: ended.started_at.clone()?,
+                    };
+                    exact_exit(&observed, ended)
+                })();
+                exact.is_some()
+            })
+        })
+}
+
 /// The Pod-UID fence plus the per-container fate of a restartable binding.
 /// `None` means the Pod is not this binding's Pod (UID, node, policy, init
 /// set, private shape or container names differ): nothing can be observed.

@@ -42,6 +42,7 @@ pub(super) async fn prepare_publication(
     if versioned.config.lifecycle() != awaken_agent_config::AgentLifecycle::Published {
         return Err(PublishError::Unavailable(id.to_string()));
     }
+    crate::publication::resolve_unpinned_roster(registry, workspace, &mut versioned.config).await?;
     versioned.config = crate::tool_compilation::compile_tool_settings(
         service.tool_configuration_compiler.as_ref(),
         &versioned.config,

@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 use crate::repo::{InMemoryCredentialRepo, ManagedCredentialRepository};
+use crate::{CredentialSourceRead, SecretRead};
 
 fn entry(generation: u64, expiry: Option<u64>) -> crate::ApplicationMcpBearerEntry {
     crate::ApplicationMcpBearerEntry {
@@ -240,7 +241,21 @@ struct FailNextPut {
 }
 
 #[async_trait::async_trait]
+impl SecretRead for FailNextPut {
+    async fn get(&self, reference: &crate::SecretRef) -> Result<RedactedString, CredentialError> {
+        self.inner.get(reference).await
+    }
+}
+
+#[async_trait::async_trait]
 impl SecretStore for FailNextPut {
+    fn prepare_secret_read(
+        self: Arc<Self>,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Arc<dyn SecretRead>, CredentialError> {
+        Ok(crate::prepare_fixture_read(self, resource)?)
+    }
+
     async fn put(
         &self,
         reference: &crate::SecretRef,
@@ -252,10 +267,6 @@ impl SecretStore for FailNextPut {
         self.inner.put(reference, secret).await
     }
 
-    async fn get(&self, reference: &crate::SecretRef) -> Result<RedactedString, CredentialError> {
-        self.inner.get(reference).await
-    }
-
     async fn delete(&self, reference: &crate::SecretRef) -> Result<(), CredentialError> {
         self.inner.delete(reference).await
     }
@@ -265,6 +276,12 @@ impl SecretStore for FailNextPut {
     }
 }
 
+// F1 fail the original put after an existing published generation: source,
+// material inventory and pending mutation/rollout effects stay unchanged. F2
+// retry that same generation after the one-shot fault publishes revision 2 with
+// the original expected expiry. Moving get to SecretRead must not bypass the
+// original full-store put failure; fixture read selection retains this wrapper
+// and follows reads::tests (None identity, Some refusal), with no I/O fallback.
 #[tokio::test]
 async fn failed_material_rotation_cannot_extend_the_published_expiry() {
     let repo = Arc::new(InMemoryCredentialRepo::new());

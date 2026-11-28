@@ -577,6 +577,7 @@ async fn verify_material(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CredentialSourceRead as _;
 
     #[tokio::test]
     async fn missing_legacy_adoption_receipt_republishes_once_without_reopening_old_generations() {

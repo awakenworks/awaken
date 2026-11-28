@@ -28,9 +28,9 @@ const TOPICS: &[Topic] = &[
     Topic {
         key: "overview",
         title: "How the console is organized",
-        what: "The rail follows the operator journey: Control plane, Build, Resources, Run, Connect, and Govern.",
+        what: "The Workspace rail groups common work, Resources, Integrations, and Governance. Task pages retain their own editing and execution context.",
         why: "Each configuration has one clear owner, while the Agent remains the publishable unit that composes capabilities and resources.",
-        location: "The left navigation rail; Overview shows the Connect → Build → Run → Observe journey.",
+        location: "The Workspace navigation rail and Overview; Quickstart hands creation to the existing Agent editor.",
         how: "Connect a runnable model → create and publish an Agent → run a Session in an Environment → inspect its Trace and Artifacts.",
         gotcha: "Environment is selected per run. MCP is configured inside an Agent. Files and Artifacts are different projections of one file catalog.",
     },
@@ -147,8 +147,8 @@ const TOPICS: &[Topic] = &[
         title: "Creating and using Skills",
         what: "A Skill is a versioned bundle of reusable instructions and optional supporting files that an Agent loads for a task.",
         why: "Skills keep specialized procedures reusable without copying them into every Agent prompt.",
-        location: "Build ▸ Skills to create or import; Agent ▸ Build ▸ Skills & MCP to attach.",
-        how: "Create instruction content online or import a Skill folder → declare whether execution needs a Sandbox → publish a version → select it in the Agent.",
+        location: "Resources → Skills to author or import; the Agent context panel opens Skills & MCP to attach.",
+        how: "Ask the Assistant to prepare a complete Skill candidate → review Skill files → explicitly Save Skill version → Try this version with an Agent. Manual editing and folder import use the same version API. Proposal preparation alone neither saves nor executes a Skill.",
         gotcha: "Instruction-only Skills do not need a Sandbox. A Skill that runs commands or reads a filesystem needs a compatible Environment and permissions.",
     },
     Topic {
@@ -226,7 +226,7 @@ const TOPICS: &[Topic] = &[
     Topic {
         key: "assistant",
         title: "The AI assistant (this copilot)",
-        what: "A page-aware Console copilot that answers workflow questions, diagnoses prerequisites, drafts or refines Agents, and creates Environments from plain language.",
+        what: "A page-aware Console copilot that answers questions, diagnoses prerequisites, drafts or refines Agents, creates Environments and prepares read-only Skill candidates from plain language.",
         why: "It gives every page one conversational entry while keeping configuration ownership, validation, and activation explicit.",
         location: "The ✦ button on every Workspace page or Build ▸ Agents ▸ Ask Assistant. On an Agent editor it targets that exact draft.",
         how: "Ask a question or state an outcome → the Assistant uses current page context → it explains or performs a supported draft action → open the result → review, test, and publish when appropriate.",

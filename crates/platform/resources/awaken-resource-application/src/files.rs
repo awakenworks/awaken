@@ -10,7 +10,9 @@
 
 use std::sync::Arc;
 
+mod claimed_effects;
 mod deletion;
+use claimed_effects::FileEffectSources;
 mod private_view;
 pub use private_view::{PrivateFileViewFactory, admitted_private_file_view};
 #[cfg(test)]
@@ -18,10 +20,11 @@ mod private_inputs;
 
 use awaken_resource_contract::{
     ArtifactCapture, ArtifactPublication, CreateFileRecordOutcome, FileApplicationService,
-    FileCatalog, FileCatalogError, FileRecord, FileStore, MAX_MANAGED_FILE_SIZE_BYTES,
-    MAX_WORKSPACE_FILE_BYTES, PrivateContentBinding, ReplaceArtifactCapture,
-    ReplaceArtifactCaptureOutcome, ResourceKind, ResourcePurgeError, ResourceReclamationRepository,
-    ResourceReference, ResourceReferenceKind, ResourceReferenceRecord, ResourceTarget, content_id,
+    FileArtifactEffects, FileCatalog, FileCatalogError, FileRecord, FileStore,
+    MAX_MANAGED_FILE_SIZE_BYTES, MAX_WORKSPACE_FILE_BYTES, PrivateContentBinding,
+    ReplaceArtifactCapture, ReplaceArtifactCaptureOutcome, ResourceKind, ResourcePurgeError,
+    ResourceReclamationRepository, ResourceReference, ResourceReferenceIndex,
+    ResourceReferenceKind, ResourceReferenceRecord, ResourceTarget, content_id,
 };
 
 /// Complete logical-File creation command. Public uploads, generated outputs,
@@ -121,6 +124,20 @@ impl FileApplication {
 
     async fn create_with_artifact_scope(
         &self,
+        command: CreateFileCommand<'_>,
+        artifact_idempotency_scope: Option<String>,
+    ) -> Result<FileRecord, ResourcePurgeError> {
+        self.create_with_artifact_sources(
+            self.file_effect_sources(),
+            command,
+            artifact_idempotency_scope,
+        )
+        .await
+    }
+
+    async fn create_with_artifact_sources(
+        &self,
+        sources: FileEffectSources<'_>,
         mut command: CreateFileCommand<'_>,
         artifact_idempotency_scope: Option<String>,
     ) -> Result<FileRecord, ResourcePurgeError> {
@@ -139,11 +156,13 @@ impl FileApplication {
         if let Some(key) = command.idempotency_key.as_deref() {
             let records = if artifact_idempotency_scope.is_some() || self.private_binding.is_some()
             {
-                self.catalog
+                sources
+                    .catalog
                     .list_files_including_deleted(command.workspace_id, command.scope_id.as_deref())
                     .await
             } else {
-                self.catalog
+                sources
+                    .catalog
                     .list_files(command.workspace_id, command.scope_id.as_deref())
                     .await
             }
@@ -170,7 +189,7 @@ impl FileApplication {
                     // decision ahead of quota/blob/reference effects, including
                     // when the only durable evidence is a tombstone.
                     existing.artifact_idempotency_scope = Some(scope.to_string());
-                    return self
+                    return sources
                         .catalog
                         .create_file(existing)
                         .await
@@ -185,13 +204,13 @@ impl FileApplication {
             }
         }
 
-        let active = self
+        let active = sources
             .catalog
             .active_size_bytes(command.workspace_id)
             .await
             .map_err(file_catalog_error)?;
         validate_file_capacity(command.bytes.len() as u64, active)?;
-        let blob_id = self
+        let blob_id = sources
             .store
             .put(command.bytes)
             .await
@@ -214,14 +233,15 @@ impl FileApplication {
             deleted: false,
         };
         let candidate_reference = logical_file_reference(&candidate);
-        self.reclamation
+        sources
+            .references
             .add_reference(candidate_reference.clone())
             .await?;
-        let outcome = match self.catalog.create_file(candidate.clone()).await {
+        let outcome = match sources.catalog.create_file(candidate.clone()).await {
             Ok(outcome) => outcome,
             Err(error) => {
-                let _ = self
-                    .reclamation
+                let _ = sources
+                    .references
                     .remove_reference(&candidate_reference)
                     .await;
                 return Err(file_catalog_error(error));
@@ -230,7 +250,8 @@ impl FileApplication {
         match outcome {
             CreateFileRecordOutcome::Inserted(record) => Ok(record),
             CreateFileRecordOutcome::Existing(record) => {
-                self.reclamation
+                sources
+                    .references
                     .remove_reference(&candidate_reference)
                     .await?;
                 let same_effect = if candidate.artifact_idempotency_scope.is_some() {
@@ -244,7 +265,8 @@ impl FileApplication {
                     ));
                 }
                 if !record.deleted {
-                    self.reclamation
+                    sources
+                        .references
                         .add_reference(logical_file_reference(&record))
                         .await?;
                 }
@@ -310,12 +332,22 @@ impl FileApplication {
         &self,
         publication: &ArtifactPublication<()>,
     ) -> Result<FileRecord, ResourcePurgeError> {
+        self.create_artifact_with_sources(self.file_effect_sources(), publication)
+            .await
+    }
+
+    async fn create_artifact_with_sources(
+        &self,
+        sources: FileEffectSources<'_>,
+        publication: &ArtifactPublication<()>,
+    ) -> Result<FileRecord, ResourcePurgeError> {
         publication
             .verify()
             .map_err(|error| ResourcePurgeError::InvalidIntent {
                 detail: error.to_string(),
             })?;
-        self.create_with_artifact_scope(
+        self.create_with_artifact_sources(
+            sources,
             CreateFileCommand {
                 workspace_id: &publication.workspace_id,
                 filename: publication.logical_path.clone(),
@@ -368,6 +400,13 @@ impl FileApplication {
 
 #[async_trait::async_trait]
 impl FileApplicationService for FileApplication {
+    fn prepare_file_artifact_effects(
+        self: Arc<Self>,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Arc<dyn FileArtifactEffects>, ResourcePurgeError> {
+        claimed_effects::prepare(self, resource)
+    }
+
     async fn bytes_for_reader(
         &self,
         workspace_id: &str,
@@ -413,26 +452,6 @@ impl FileApplicationService for FileApplication {
             .map(Some)
             .map_err(Into::into)
     }
-    async fn artifact_capture(
-        &self,
-        workspace_id: &str,
-        session_id: &str,
-    ) -> Result<Option<ArtifactCapture>, ResourcePurgeError> {
-        self.catalog
-            .artifact_capture(workspace_id, session_id)
-            .await
-            .map_err(file_catalog_error)
-    }
-
-    async fn replace_artifact_capture(
-        &self,
-        request: ReplaceArtifactCapture,
-    ) -> Result<ReplaceArtifactCaptureOutcome, ResourcePurgeError> {
-        self.catalog
-            .replace_artifact_capture(request)
-            .await
-            .map_err(file_catalog_error)
-    }
 
     async fn get(
         &self,
@@ -477,13 +496,6 @@ impl FileApplicationService for FileApplication {
             idempotency_key,
         )
         .await
-    }
-
-    async fn create_artifact(
-        &self,
-        publication: &ArtifactPublication<()>,
-    ) -> Result<FileRecord, ResourcePurgeError> {
-        FileApplication::create_artifact(self, publication).await
     }
 
     async fn bytes(

@@ -345,18 +345,28 @@ mod tests {
     }
 
     #[async_trait::async_trait]
+    impl crate::SecretRead for CountingSecrets {
+        async fn get(&self, reference: &SecretRef) -> Result<RedactedString, CredentialError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.get(reference).await
+        }
+    }
+
+    #[async_trait::async_trait]
     impl SecretStore for CountingSecrets {
+        fn prepare_secret_read(
+            self: std::sync::Arc<Self>,
+            resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+        ) -> Result<std::sync::Arc<dyn crate::SecretRead>, crate::CredentialError> {
+            Ok(crate::prepare_fixture_read(self, resource)?)
+        }
+
         async fn put(
             &self,
             reference: &SecretRef,
             secret: RedactedString,
         ) -> Result<(), CredentialError> {
             self.inner.put(reference, secret).await
-        }
-
-        async fn get(&self, reference: &SecretRef) -> Result<RedactedString, CredentialError> {
-            self.reads.fetch_add(1, Ordering::SeqCst);
-            self.inner.get(reference).await
         }
 
         async fn delete(&self, reference: &SecretRef) -> Result<(), CredentialError> {
@@ -652,17 +662,27 @@ mod tests {
     struct SealErrorSecretStore;
 
     #[async_trait::async_trait]
+    impl crate::SecretRead for SealErrorSecretStore {
+        async fn get(&self, _reference: &SecretRef) -> Result<RedactedString, CredentialError> {
+            Err(CredentialError::Seal)
+        }
+    }
+
+    #[async_trait::async_trait]
     impl SecretStore for SealErrorSecretStore {
+        fn prepare_secret_read(
+            self: std::sync::Arc<Self>,
+            resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+        ) -> Result<std::sync::Arc<dyn crate::SecretRead>, crate::CredentialError> {
+            Ok(crate::prepare_fixture_read(self, resource)?)
+        }
+
         async fn put(
             &self,
             _reference: &SecretRef,
             _secret: RedactedString,
         ) -> Result<(), CredentialError> {
             unreachable!("the materializer never writes credential material")
-        }
-
-        async fn get(&self, _reference: &SecretRef) -> Result<RedactedString, CredentialError> {
-            Err(CredentialError::Seal)
         }
 
         async fn delete(&self, _reference: &SecretRef) -> Result<(), CredentialError> {

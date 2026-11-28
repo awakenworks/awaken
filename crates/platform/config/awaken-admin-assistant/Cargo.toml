@@ -22,6 +22,7 @@ awaken-agent-config.workspace = true
 awaken-session-configuration-contract.workspace = true
 awaken-agent-contract.workspace = true
 awaken-environment-contract.workspace = true
+awaken-resource-contract.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true }

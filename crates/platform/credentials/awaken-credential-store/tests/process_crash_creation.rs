@@ -2,6 +2,7 @@
 
 use awaken_agent_contract::RedactedString;
 use awaken_credential_contract::CredentialSourceId;
+use awaken_credential_vault::SecretRead as _;
 
 use awaken_credential_vault::repo::{CredentialMutationIntent, recover_credential_mutations};
 use awaken_credential_vault::{

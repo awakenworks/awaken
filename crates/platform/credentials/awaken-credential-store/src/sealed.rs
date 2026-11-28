@@ -27,6 +27,8 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use awaken_credential_vault::InMemorySealedBlobStore;
 use awaken_credential_vault::{CredentialError, SealedBlobStore, SecretRef, SecretStore};
 
+mod claimed_read;
+
 /// The 96-bit ChaCha20-Poly1305 nonce width, in bytes.
 const NONCE_LEN: usize = 12;
 
@@ -34,7 +36,7 @@ const NONCE_LEN: usize = 12;
 /// `nonce ‖ ciphertext` blobs through a [`SealedBlobStore`]. The key never leaves
 /// this struct; the blob store never learns it.
 pub struct SealedAeadSecretStore {
-    cipher: ChaCha20Poly1305,
+    cipher: Arc<ChaCha20Poly1305>,
     blobs: Arc<dyn SealedBlobStore>,
 }
 
@@ -52,14 +54,32 @@ impl SealedAeadSecretStore {
     #[must_use]
     pub fn over(key: &[u8; 32], blobs: Arc<dyn SealedBlobStore>) -> Self {
         Self {
-            cipher: ChaCha20Poly1305::new(Key::from_slice(key)),
+            cipher: Arc::new(ChaCha20Poly1305::new(Key::from_slice(key))),
             blobs,
         }
     }
 }
 
 #[async_trait::async_trait]
+impl awaken_credential_vault::SecretRead for SealedAeadSecretStore {
+    async fn get(&self, r: &SecretRef) -> Result<RedactedString, CredentialError> {
+        let blob = self.blobs.get_blob(r).await?;
+        open_material(&self.cipher, &blob)
+    }
+}
+
+#[async_trait::async_trait]
 impl SecretStore for SealedAeadSecretStore {
+    fn prepare_secret_read(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<
+        std::sync::Arc<dyn awaken_credential_vault::SecretRead>,
+        awaken_credential_vault::CredentialError,
+    > {
+        claimed_read::prepare_sealed_secret_read(self.cipher.clone(), self.blobs.clone(), resource)
+    }
+
     async fn put(&self, r: &SecretRef, secret: RedactedString) -> Result<(), CredentialError> {
         let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
         let ciphertext = self
@@ -72,20 +92,6 @@ impl SecretStore for SealedAeadSecretStore {
         self.blobs.put_blob(r, blob).await
     }
 
-    async fn get(&self, r: &SecretRef) -> Result<RedactedString, CredentialError> {
-        let blob = self.blobs.get_blob(r).await?;
-        if blob.len() < NONCE_LEN {
-            return Err(CredentialError::Seal);
-        }
-        let (nonce, ciphertext) = blob.split_at(NONCE_LEN);
-        let plaintext = self
-            .cipher
-            .decrypt(Nonce::from_slice(nonce), ciphertext)
-            .map_err(|_| CredentialError::Seal)?;
-        let text = String::from_utf8(plaintext).map_err(|_| CredentialError::Seal)?;
-        Ok(RedactedString::new(text))
-    }
-
     async fn delete(&self, r: &SecretRef) -> Result<(), CredentialError> {
         self.blobs.delete_blob(r).await
     }
@@ -93,6 +99,22 @@ impl SecretStore for SealedAeadSecretStore {
     async fn inventory(&self) -> Result<Vec<SecretRef>, CredentialError> {
         self.blobs.inventory_blobs().await
     }
+}
+
+// Both ordinary and selected reads use the same original AEAD opening kernel.
+fn open_material(
+    cipher: &ChaCha20Poly1305,
+    blob: &[u8],
+) -> Result<RedactedString, CredentialError> {
+    if blob.len() < NONCE_LEN {
+        return Err(CredentialError::Seal);
+    }
+    let (nonce, ciphertext) = blob.split_at(NONCE_LEN);
+    let plaintext = cipher
+        .decrypt(Nonce::from_slice(nonce), ciphertext)
+        .map_err(|_| CredentialError::Seal)?;
+    let text = String::from_utf8(plaintext).map_err(|_| CredentialError::Seal)?;
+    Ok(RedactedString::new(text))
 }
 
 /// Generate a fresh 256-bit seal key with the same OS-backed CSPRNG used for
@@ -164,6 +186,7 @@ mod seal_key_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use awaken_credential_vault::{SealedBlobRead as _, SecretRead as _};
 
     /// A store plus a handle on its blob backend, so tests can inspect and
     /// tamper with exactly what is at rest.

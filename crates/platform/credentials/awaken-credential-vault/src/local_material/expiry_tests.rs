@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::*;
 use crate::repo::InMemoryCredentialRepo;
-use crate::{InMemorySecretStore, SecretStore};
+use crate::{InMemorySecretStore, SecretRead, SecretStore};
 
 struct CountReads {
     inner: InMemorySecretStore,
@@ -25,14 +25,7 @@ impl CountReads {
 }
 
 #[async_trait::async_trait]
-impl SecretStore for CountReads {
-    async fn put(
-        &self,
-        reference: &SecretRef,
-        secret: RedactedString,
-    ) -> Result<(), CredentialError> {
-        self.inner.put(reference, secret).await
-    }
+impl SecretRead for CountReads {
     async fn get(&self, reference: &SecretRef) -> Result<RedactedString, CredentialError> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         let material = self.inner.get(reference).await;
@@ -40,6 +33,24 @@ impl SecretStore for CountReads {
             self.clock.set(5_000);
         }
         material
+    }
+}
+
+#[async_trait::async_trait]
+impl SecretStore for CountReads {
+    fn prepare_secret_read(
+        self: Arc<Self>,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Arc<dyn SecretRead>, CredentialError> {
+        Ok(crate::prepare_fixture_read(self, resource)?)
+    }
+
+    async fn put(
+        &self,
+        reference: &SecretRef,
+        secret: RedactedString,
+    ) -> Result<(), CredentialError> {
+        self.inner.put(reference, secret).await
     }
     async fn delete(&self, reference: &SecretRef) -> Result<(), CredentialError> {
         self.inner.delete(reference).await
@@ -49,6 +60,12 @@ impl SecretStore for CountReads {
     }
 }
 
+// Read-role adaptation preserves the original causes/effects: forged expiry or
+// issuer generation fails before get (R1 zero added reads); an exact pin reads
+// once (R2); expiry after that same get advances the clock and releases no
+// material (R3); expired current/legacy pins perform no further reads (R4).
+// prepare_fixture_read keeps THIS wrapper Arc for None and rejects Some before
+// I/O; its selection law is owned by reads::tests, not a second fixture selector.
 #[tokio::test]
 async fn forged_pin_expiry_and_expired_legacy_pin_are_rejected_before_material_reads() {
     let repo = Arc::new(InMemoryCredentialRepo::new());

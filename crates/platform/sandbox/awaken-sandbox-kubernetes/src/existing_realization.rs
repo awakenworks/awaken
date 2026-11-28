@@ -20,7 +20,10 @@ use awaken_sandbox_container::engine::{
     ExistingRealization, ExistingRealizationDecision, ExistingRealizationPhase,
     ExistingRealizationRecovery, RebuildContinuityEvidence, existing_realization_decision,
 };
-use awaken_sandbox_container::{ContainerPlan, ContainerRealizationContext, ContainerRuntime as _};
+use awaken_sandbox_container::{
+    ContainerContinuationHandle, ContainerPlan, ContainerRealizationContext,
+    ContainerRealizationIntent, ContainerRuntime as _, KubernetesProjectedOrigin,
+};
 use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
 
 pub(super) fn create_claim_admission(
@@ -87,12 +90,59 @@ pub(super) async fn create_or_recover_claim(
     }
 }
 
-pub(super) async fn existing_realizations(
+/// The narrow original guarded source handed to the Rebuild's provider.
+/// The same read-only predicate is checked again at the original guard CAS.
+pub(super) fn guarded_rebuild_claim<'a>(
     runtime: &K8sRuntime,
-    scope: &str,
+    context: &ContainerRealizationContext<'a>,
+    pod: &Pod,
+) -> Result<Option<&'a str>, RuntimeError> {
+    let ContainerRealizationIntent::Rebuild {
+        source_incarnation,
+        source_runtime_handle:
+            Some(ContainerContinuationHandle::KubernetesContinuationV3 {
+                pod_uid,
+                claim_uid: Some(claim_uid),
+                participants: projected,
+            }),
+    } = context.intent
+    else {
+        return Ok(None);
+    };
+    let expected_pod = pod_name(&runtime.realization_runtime_id(context.scope)?);
+    if context.effect_fence.is_none()
+        || source_incarnation != pod_uid
+        || pod.metadata.uid.as_deref() != Some(pod_uid)
+        || pod.metadata.name.as_deref() != Some(expected_pod.as_str())
+        || pod.metadata.namespace.as_deref() != Some(runtime.namespace.as_str())
+        || pod.metadata.deletion_timestamp.is_none()
+        || pod
+            .metadata
+            .owner_references
+            .as_ref()
+            .is_some_and(|owners| !owners.is_empty())
+        || !continuation::original_guard_retained(pod, SandboxObservationPurpose::Recovery)
+        || !awaken_worker_fleet_kubernetes::nonrestarting_pod_processes_exited(pod)
+        || !projected.objects().is_empty()
+        || !matches!(
+            projected.origin(),
+            KubernetesProjectedOrigin::Created { .. }
+        )
+        || continuation::observed_pod_cleanup_authorization(pod)?.is_some()
+        || continuation::bound_claim_uid(pod) != Some(claim_uid)
+    {
+        return Ok(None);
+    }
+    super::participants::validate_bound(runtime, Some(projected), Some(pod_uid), Some(pod), true)?;
+    Ok(Some(claim_uid))
+}
+
+async fn existing_realizations(
+    runtime: &K8sRuntime,
+    context: &ContainerRealizationContext<'_>,
     plan: &ContainerPlan,
 ) -> Result<Vec<ExistingRealization>, RuntimeError> {
-    let runtime_id = runtime.realization_runtime_id(scope)?;
+    let runtime_id = runtime.realization_runtime_id(context.scope)?;
     let name = pod_name(&runtime_id);
     let Some(pod) = crate::get_optional(&runtime.pods(), &name).await? else {
         return Ok(Vec::new());
@@ -138,6 +188,24 @@ pub(super) async fn existing_realizations(
         }
         _ => phase = ExistingRealizationPhase::Indeterminate,
     }
+    if phase == ExistingRealizationPhase::Indeterminate
+        && let Some(claim_uid) = guarded_rebuild_claim(runtime, context, &pod)?
+        && observed_continuation_disposition_for_claim(
+            runtime,
+            &name,
+            Some(&pod),
+            Some(claim_uid),
+            SandboxObservationPurpose::Recovery,
+            true,
+            false,
+        )
+        .await?
+            == ContinuationObservationDisposition::RetainedOriginal
+    {
+        // Recovery already recognizes this exact terminal source. An
+        // ordinary deleting Pod and an acquired cleanup gate stay unknown.
+        phase = ExistingRealizationPhase::Terminal;
+    }
 
     let incarnation = observed_pod_incarnation(&pod)?;
     let recovery = if plan.egress_identity.ephemeral_capability || attempt_id.is_none() {
@@ -171,7 +239,7 @@ pub(super) async fn create_decision(
         context,
         realization_fingerprint,
         rebuild_continuity,
-        &existing_realizations(runtime, context.scope, plan).await?,
+        &existing_realizations(runtime, context, plan).await?,
     )
 }
 

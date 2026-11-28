@@ -7,9 +7,8 @@ use awaken_provisioning_contract as pc;
 use k8s_openapi::api::core::v1::Pod;
 use kube::{Api, Resource, ResourceExt};
 
-use awaken_container_contract::RuntimeError;
+use awaken_container_contract::{REALIZATION_DIGEST_ANNOTATION, RuntimeError};
 use awaken_worker_fleet_kubernetes::backend;
-use awaken_worker_fleet_kubernetes::object_realization::REALIZATION_DIGEST_ANNOTATION;
 pub(crate) use awaken_worker_fleet_kubernetes::object_realization::{
     create_or_verify, create_or_verify_exact, create_or_verify_with_status,
     create_or_verify_with_status_exact, realization_digest_matches, stamp_realization,

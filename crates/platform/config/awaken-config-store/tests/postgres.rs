@@ -881,7 +881,7 @@ async fn postgres_list_published_reloads_published_rows_of_the_scope() {
     let Some(pool) = schema_pool("t_config_listpub").await else {
         return;
     };
-    let store = PostgresConfigStore::with_pool(pool).await.expect("store");
+    let store = Arc::new(PostgresConfigStore::with_pool(pool).await.expect("store"));
     let a = ScopeId::from("ws_a");
     let b = ScopeId::from("ws_b");
 
@@ -960,6 +960,50 @@ async fn postgres_list_published_reloads_published_rows_of_the_scope() {
             .iter()
             .any(|entry| entry.fingerprint == p1.fingerprint)
     );
+    // Read-adapter decision rules: A/B bound registries project only that
+    // owner's original collection; an untouched owner and the installation
+    // default do not inherit either collection. Same production query and state
+    // filter as above, no second publication directory or mocked read.
+    for owner in [&a, &b] {
+        let bound = awaken_agent_config::ScopedConfig::new(store.clone(), owner.clone());
+        let expected = store.list_published_scoped(owner).await.unwrap();
+        let actual = bound.list_publications().await.unwrap();
+        assert_eq!(
+            serde_json::to_value(actual).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+    }
+    assert!(
+        awaken_agent_config::ScopedConfig::new(
+            store.clone(),
+            ScopeId::from("untouched-publication-reader")
+        )
+        .list_publications()
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        ConfigRegistry::list_publications(store.as_ref())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let installation = ScopeId::from(awaken_agent_config::DEFAULT_SCOPE);
+    let default_publication = publication_for("default-agent", awaken_agent_config::DEFAULT_SCOPE);
+    store
+        .seed_publication_history_for_test(&installation, &default_publication)
+        .await
+        .unwrap();
+    let default_rows = ConfigRegistry::list_publications(store.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(
+        default_rows.len(),
+        1,
+        "default reader is neither always-empty nor an all-scope query"
+    );
+    assert_eq!(default_rows[0].fingerprint, default_publication.fingerprint);
 }
 
 /// SQLite `rowid` and PostgreSQL `seq` both order immutable publication rows by

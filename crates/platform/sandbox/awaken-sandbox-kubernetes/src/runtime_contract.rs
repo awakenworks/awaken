@@ -130,6 +130,69 @@ impl K8sRuntime {
         gate.closed.store(true, Ordering::Release);
         Some(guard)
     }
+
+    fn realization_configuration_for_volume(
+        &self,
+        volume: Option<&awaken_container_contract::K8sContinuationVolume>,
+    ) -> Result<std::collections::BTreeMap<String, String>, RuntimeError> {
+        let owner = self
+            .owner
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(backend)?;
+        let image_pull_secrets =
+            serde_json::to_string(&self.image_pull_secrets).map_err(backend)?;
+        let continuation = volume.map_or_else(
+            || "none".to_owned(),
+            |volume| {
+                format!(
+                    "storage_class={};size={}",
+                    volume.storage_class_name.as_deref().unwrap_or(""),
+                    volume.size
+                )
+            },
+        );
+        let agent_transport = self.pod_channel_port.map_or_else(
+            || {
+                self.rendezvous.map_or_else(
+                    || format!("direct:{}", self.agent_addr),
+                    |address| format!("rendezvous:{address}"),
+                )
+            },
+            |port| format!("pod_channel:{port}"),
+        );
+        let mut configuration = std::collections::BTreeMap::from([
+            ("backend".into(), "kubernetes".into()),
+            (
+                "execution_uid".into(),
+                awaken_sandbox_container::engine::SANDBOX_EXECUTION_ID.to_string(),
+            ),
+            (
+                "hardening_revision".into(),
+                awaken_sandbox_container::engine::CONTAINER_HARDENING_REVISION.into(),
+            ),
+            ("namespace".into(), self.namespace.clone()),
+            (
+                "realization_namespace".into(),
+                self.realization_namespace.as_str().to_owned(),
+            ),
+            ("agent_transport".into(), agent_transport),
+            ("image_pull_secrets".into(), image_pull_secrets),
+            ("continuation_volume".into(), continuation),
+            ("owner_reference".into(), owner.unwrap_or_default()),
+            // Live attestation proves this contract before admission. The
+            // version binds the immutable Pod to policy semantics, not to one
+            // mutable apiserver observation.
+            ("network_policy_contract".into(), "v1".into()),
+        ]);
+        if self.create_transport.is_some() {
+            // Existing direct-created Pods retain their exact old fingerprint;
+            // brokered Pods name the stricter Create authority explicitly.
+            configuration.insert("create_request_transport".into(), "brokered-v1".into());
+        }
+        Ok(configuration)
+    }
 }
 
 pub(super) fn deletion_incarnation(
@@ -292,6 +355,7 @@ impl ContainerRuntime for K8sRuntime {
     async fn historical_terminal_projection(
         &self,
         expectation: ContainerObservationExpectation<'_>,
+        filesystem_continuity: pc::FilesystemContinuity,
     ) -> Result<Option<awaken_sandbox_container::ContainerTerminalHistory>, RuntimeError> {
         use awaken_sandbox_container::{
             ContainerContinuationHandle, ContainerTerminalHistory, RootfsPlan,
@@ -305,18 +369,16 @@ impl ContainerRuntime for K8sRuntime {
                 Some(ContainerContinuationHandle::KubernetesContinuationV3 { .. })
             )
         {
-            let mut configuration = self.realization_configuration()?;
-            configuration.insert("continuation_volume".into(), "none".into());
             return Ok(Some(ContainerTerminalHistory::Candidate {
-                configuration,
+                configuration: self.realization_configuration_for_volume(None)?,
                 rootfs: None,
                 resolved_image: None,
             }));
         }
         let Some(ContainerContinuationHandle::KubernetesContinuationV3 {
             pod_uid,
+            claim_uid,
             participants,
-            ..
         }) = handle
         else {
             return Ok(None);
@@ -370,8 +432,19 @@ impl ContainerRuntime for K8sRuntime {
         // The provider recomputes BOTH fingerprints. The final image is only
         // a base-rootfs candidate: a derived package image cannot be guessed
         // into the old base when those immutable projections disagree.
+        let volume = self.continuation_volume.as_ref();
+        // Under the frozen retained plan, a configured policy would have bound
+        // a claim. A verified claimless Pod therefore used no volume policy.
+        // An ephemeral plan is claimless even when that policy is configured.
+        let original_volume = if claim_uid.is_none()
+            && continuation::claim_required_for(filesystem_continuity, volume.is_some())
+        {
+            None
+        } else {
+            volume
+        };
         Ok(Some(ContainerTerminalHistory::Candidate {
-            configuration: self.realization_configuration()?,
+            configuration: self.realization_configuration_for_volume(original_volume)?,
             rootfs: Some(RootfsPlan::Image(image.clone())),
             resolved_image: Some(image),
         }))
@@ -380,63 +453,7 @@ impl ContainerRuntime for K8sRuntime {
     fn realization_configuration(
         &self,
     ) -> Result<std::collections::BTreeMap<String, String>, RuntimeError> {
-        let owner = self
-            .owner
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(backend)?;
-        let image_pull_secrets =
-            serde_json::to_string(&self.image_pull_secrets).map_err(backend)?;
-        let continuation = self.continuation_volume.as_ref().map_or_else(
-            || "none".to_owned(),
-            |volume| {
-                format!(
-                    "storage_class={};size={}",
-                    volume.storage_class_name.as_deref().unwrap_or(""),
-                    volume.size
-                )
-            },
-        );
-        let agent_transport = self.pod_channel_port.map_or_else(
-            || {
-                self.rendezvous.map_or_else(
-                    || format!("direct:{}", self.agent_addr),
-                    |address| format!("rendezvous:{address}"),
-                )
-            },
-            |port| format!("pod_channel:{port}"),
-        );
-        let mut configuration = std::collections::BTreeMap::from([
-            ("backend".into(), "kubernetes".into()),
-            (
-                "execution_uid".into(),
-                awaken_sandbox_container::engine::SANDBOX_EXECUTION_ID.to_string(),
-            ),
-            (
-                "hardening_revision".into(),
-                awaken_sandbox_container::engine::CONTAINER_HARDENING_REVISION.into(),
-            ),
-            ("namespace".into(), self.namespace.clone()),
-            (
-                "realization_namespace".into(),
-                self.realization_namespace.as_str().to_owned(),
-            ),
-            ("agent_transport".into(), agent_transport),
-            ("image_pull_secrets".into(), image_pull_secrets),
-            ("continuation_volume".into(), continuation),
-            ("owner_reference".into(), owner.unwrap_or_default()),
-            // Live attestation proves this contract before admission. The
-            // version binds the immutable Pod to policy semantics, not to one
-            // mutable apiserver observation.
-            ("network_policy_contract".into(), "v1".into()),
-        ]);
-        if self.create_transport.is_some() {
-            // Existing direct-created Pods retain their exact old fingerprint;
-            // brokered Pods name the stricter Create authority explicitly.
-            configuration.insert("create_request_transport".into(), "brokered-v1".into());
-        }
-        Ok(configuration)
+        self.realization_configuration_for_volume(self.continuation_volume.as_ref())
     }
 
     fn enforces_network_none(&self) -> bool {
@@ -606,7 +623,7 @@ impl ContainerRuntime for K8sRuntime {
                     ))
                 }
                 ExistingRealizationDecision::ReplaceExact(observed) => {
-                    super::pod_removal::replace_exact_realization(self, &observed)
+                    super::pod_removal::replace_exact_realization(self, context, &observed)
                         .await
                         .map(|()| {
                             PreparedContainer::fresh(

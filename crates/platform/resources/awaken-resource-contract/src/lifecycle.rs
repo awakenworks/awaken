@@ -577,6 +577,11 @@ pub trait ResourcePurgeRepository: ResourceReclamationFence + Send + Sync {
 /// the referencing aggregate.
 #[async_trait]
 pub trait ResourceReferenceIndex: Send + Sync {
+    /// Select only the original reference role, never purge/registry authority.
+    fn prepare_reference_index(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn ResourceReferenceIndex>, ResourcePurgeError>;
     async fn add_reference(
         &self,
         record: ResourceReferenceRecord,

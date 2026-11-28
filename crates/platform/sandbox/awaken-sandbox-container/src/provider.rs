@@ -511,13 +511,16 @@ impl<R: ContainerRuntime + 'static> ContainerProvider<R> {
         let mounter = self.memory_mounter.read().clone();
         let prepared = loop {
             admit()?;
+            // Preparation can retire an exact Rebuild source and needs the
+            // same captured authority as activation at each provider write.
             let realization_context = ContainerRealizationContext::new(
                 &spec.scope,
                 &adoption_fingerprint,
                 current_effect_fence.as_ref(),
                 &intent,
                 &create_attempt,
-            );
+            )
+            .with_effect(effect);
             let preparation = self
                 .runtime
                 .prepare_for_effect(&realization_context, &plan, &realization_fingerprint)
@@ -1111,7 +1114,7 @@ impl<R: ContainerRuntime + 'static> ContainerProvider<R> {
                 historical.retained_attempt = adoption.retained_attempt;
                 match self
                     .runtime
-                    .historical_terminal_projection(historical)
+                    .historical_terminal_projection(historical, plan.filesystem_continuity)
                     .await
                     .map_err(pc::SandboxError::from)?
                 {

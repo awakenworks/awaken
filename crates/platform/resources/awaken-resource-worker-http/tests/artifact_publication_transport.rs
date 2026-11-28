@@ -17,7 +17,8 @@ use awaken_dispatch::{
 use awaken_dispatch_testkit::worker_http as support;
 use awaken_resource_contract::{
     ArtifactPublication, ArtifactPublicationError, ArtifactPublisher as _, ArtifactRecovery,
-    FileApplicationService, FileRecord, FileStore, FileStoreError, ResourcePurgeError, content_id,
+    FileApplicationService, FileArtifactEffects as _, FileRecord, FileStore, FileStoreError,
+    ResourcePurgeError, content_id,
 };
 use awaken_resource_worker_http::{
     ARTIFACT_METADATA_HEADER, ARTIFACT_PUBLICATION_PATH, ArtifactPublicationRequest,
@@ -164,20 +165,17 @@ impl CountingFileApplication {
 
 #[async_trait::async_trait]
 impl FileApplicationService for CountingFileApplication {
-    async fn artifact_capture(
-        &self,
-        workspace: &str,
-        session: &str,
-    ) -> Result<Option<awaken_resource_contract::ArtifactCapture>, ResourcePurgeError> {
-        self.capture_reads.fetch_add(1, Ordering::SeqCst);
-        self.inner.artifact_capture(workspace, session).await
-    }
-    async fn replace_artifact_capture(
-        &self,
-        request: awaken_resource_contract::ReplaceArtifactCapture,
-    ) -> Result<awaken_resource_contract::ReplaceArtifactCaptureOutcome, ResourcePurgeError> {
-        self.capture_replaces.fetch_add(1, Ordering::SeqCst);
-        self.inner.replace_artifact_capture(request).await
+    fn prepare_file_artifact_effects(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn awaken_resource_contract::FileArtifactEffects>, ResourcePurgeError>
+    {
+        if resource.is_some() {
+            return Err(ResourcePurgeError::Indeterminate {
+                detail: "counting fixture has no retained source".into(),
+            });
+        }
+        Ok(self)
     }
 
     async fn get(
@@ -226,14 +224,6 @@ impl FileApplicationService for CountingFileApplication {
                 idempotency_key,
             )
             .await
-    }
-
-    async fn create_artifact(
-        &self,
-        publication: &ArtifactPublication<()>,
-    ) -> Result<FileRecord, ResourcePurgeError> {
-        self.artifact_creates.fetch_add(1, Ordering::SeqCst);
-        self.inner.create_artifact(publication).await
     }
 
     async fn bytes(
@@ -326,6 +316,23 @@ impl awaken_session_execution_contract::SessionCheckpointArtifactControl for Exa
 
 #[async_trait::async_trait]
 impl FileStore for FailingFileStore {
+    fn prepare_file_store(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<
+        std::sync::Arc<dyn awaken_resource_contract::FileStore>,
+        awaken_resource_contract::FileStoreError,
+    > {
+        if resource.is_some() {
+            return Err(
+                awaken_resource_contract::FileStoreError::AuthorityUnavailable {
+                    detail: "this fixture does not support retained File effects".into(),
+                },
+            );
+        }
+        Ok(self)
+    }
+
     async fn put(&self, _bytes: &[u8]) -> Result<String, FileStoreError> {
         Err(FileStoreError::Indeterminate {
             detail: "injected storage outage".into(),
@@ -2112,5 +2119,33 @@ async fn capture_client_rejects_wrong_operation_scope_revision_and_file_set() {
                 );
             }
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl awaken_resource_contract::FileArtifactEffects for CountingFileApplication {
+    async fn artifact_capture(
+        &self,
+        workspace: &str,
+        session: &str,
+    ) -> Result<Option<awaken_resource_contract::ArtifactCapture>, ResourcePurgeError> {
+        self.capture_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.artifact_capture(workspace, session).await
+    }
+
+    async fn replace_artifact_capture(
+        &self,
+        request: awaken_resource_contract::ReplaceArtifactCapture,
+    ) -> Result<awaken_resource_contract::ReplaceArtifactCaptureOutcome, ResourcePurgeError> {
+        self.capture_replaces.fetch_add(1, Ordering::SeqCst);
+        self.inner.replace_artifact_capture(request).await
+    }
+
+    async fn create_artifact(
+        &self,
+        publication: &ArtifactPublication<()>,
+    ) -> Result<FileRecord, ResourcePurgeError> {
+        self.artifact_creates.fetch_add(1, Ordering::SeqCst);
+        self.inner.create_artifact(publication).await
     }
 }

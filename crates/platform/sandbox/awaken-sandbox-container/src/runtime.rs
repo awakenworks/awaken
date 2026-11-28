@@ -1476,11 +1476,13 @@ pub trait ContainerRuntime: Send + Sync {
     }
 
     /// Recover only configuration facts unambiguously encoded by a historical
-    /// physical handle. This is a candidate for exact fingerprint comparison,
-    /// never a stop receipt or deletion grant. Unsupported histories stay closed.
+    /// physical handle and the frozen filesystem plan. This is a candidate for
+    /// exact fingerprint comparison, never a stop receipt or deletion grant.
+    /// Unsupported histories stay closed.
     async fn historical_terminal_projection(
         &self,
         _expectation: crate::ContainerObservationExpectation<'_>,
+        _filesystem_continuity: pc::FilesystemContinuity,
     ) -> Result<Option<ContainerTerminalHistory>, RuntimeError> {
         Ok(None)
     }

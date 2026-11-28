@@ -4,6 +4,7 @@ use awaken_credential_store::{
     SealedAeadSecretStore,
     sqlite::{SqliteCredentialRepo, SqliteSealedBlobStore},
 };
+use awaken_credential_vault::SecretRead as _;
 use awaken_credential_vault::{CredentialError, SecretRef, SecretStore};
 use std::{path::Path, sync::Arc, time::Duration};
 
@@ -73,14 +74,7 @@ pub struct CrashSecrets<'a> {
 }
 
 #[async_trait::async_trait]
-impl SecretStore for CrashSecrets<'_> {
-    async fn put(
-        &self,
-        reference: &SecretRef,
-        value: RedactedString,
-    ) -> Result<(), CredentialError> {
-        self.inner.put(reference, value).await
-    }
+impl awaken_credential_vault::SecretRead for CrashSecrets<'_> {
     async fn get(&self, reference: &SecretRef) -> Result<RedactedString, CredentialError> {
         let result = self.inner.get(reference).await;
         if self.phase == "after-readback" {
@@ -91,6 +85,31 @@ impl SecretStore for CrashSecrets<'_> {
         }
         result
     }
+}
+
+#[async_trait::async_trait]
+impl SecretStore for CrashSecrets<'_> {
+    fn prepare_secret_read(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<
+        std::sync::Arc<dyn awaken_credential_vault::SecretRead>,
+        awaken_credential_vault::CredentialError,
+    > {
+        let _ = resource;
+        Err(awaken_credential_vault::CredentialError::Storage(
+            "borrowed crash fixture cannot prepare an owned read view".into(),
+        ))
+    }
+
+    async fn put(
+        &self,
+        reference: &SecretRef,
+        value: RedactedString,
+    ) -> Result<(), CredentialError> {
+        self.inner.put(reference, value).await
+    }
+
     async fn delete(&self, reference: &SecretRef) -> Result<(), CredentialError> {
         if self.phase == "before-delete" {
             checkpoint(self.marker).await;

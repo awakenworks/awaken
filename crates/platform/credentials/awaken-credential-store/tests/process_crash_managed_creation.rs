@@ -5,6 +5,7 @@
 // @formal evidence credential.restart_recovery_compensates_unpublished_material
 #![cfg(all(feature = "sqlite", feature = "sealed-aead"))]
 
+use awaken_credential_vault::SecretRead as _;
 use std::collections::BTreeMap;
 
 use awaken_agent_contract::RedactedString;

@@ -859,3 +859,6 @@ mod exhaustive {
         }
     }
 }
+
+#[cfg(feature = "sqlite")]
+mod reference_scope;

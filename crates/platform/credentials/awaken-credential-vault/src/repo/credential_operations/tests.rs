@@ -1,6 +1,7 @@
 // @formal evidence credential_inventory.committed_material_is_preserved
 // @formal evidence credential_inventory.orphans_are_reported_and_retained_without_an_atomic_claim
 // @formal evidence credential_inventory.pending_intent_material_is_preserved
+use crate::{CredentialSourceRead as _, SecretRead as _};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -22,15 +23,7 @@ struct RejectedRotationReadbackStore {
 }
 
 #[async_trait::async_trait]
-impl SecretStore for RejectedRotationReadbackStore {
-    async fn put(
-        &self,
-        r: &crate::SecretRef,
-        secret: RedactedString,
-    ) -> Result<(), CredentialError> {
-        self.inner.put(r, secret).await
-    }
-
+impl crate::SecretRead for RejectedRotationReadbackStore {
     async fn get(&self, r: &crate::SecretRef) -> Result<RedactedString, CredentialError> {
         if r.0.contains(":r2:primary:attempt:") {
             return match self.fault {
@@ -39,6 +32,24 @@ impl SecretStore for RejectedRotationReadbackStore {
             };
         }
         self.inner.get(r).await
+    }
+}
+
+#[async_trait::async_trait]
+impl SecretStore for RejectedRotationReadbackStore {
+    fn prepare_secret_read(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn crate::SecretRead>, crate::CredentialError> {
+        Ok(crate::prepare_fixture_read(self, resource)?)
+    }
+
+    async fn put(
+        &self,
+        r: &crate::SecretRef,
+        secret: RedactedString,
+    ) -> Result<(), CredentialError> {
+        self.inner.put(r, secret).await
     }
 
     async fn delete(&self, r: &crate::SecretRef) -> Result<(), CredentialError> {
@@ -71,18 +82,7 @@ impl GatedCredentialRepo {
 }
 
 #[async_trait::async_trait]
-impl CredentialRepo for GatedCredentialRepo {
-    async fn put(&self, source: CredentialSource) -> Result<(), CredentialError> {
-        self.inner.put(source).await
-    }
-
-    async fn put_if_absent(
-        &self,
-        source: CredentialSource,
-    ) -> Result<CredentialSource, CredentialError> {
-        self.inner.put_if_absent(source).await
-    }
-
+impl crate::CredentialSourceRead for GatedCredentialRepo {
     async fn get(&self, id: &CredentialSourceId) -> Result<CredentialSource, CredentialError> {
         let result = self.inner.get(id).await;
         if self
@@ -95,6 +95,27 @@ impl CredentialRepo for GatedCredentialRepo {
             self.gate.wait().await;
         }
         result
+    }
+}
+
+#[async_trait::async_trait]
+impl CredentialRepo for GatedCredentialRepo {
+    fn prepare_source_read(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn crate::CredentialSourceRead>, crate::CredentialError> {
+        Ok(crate::prepare_fixture_read(self, resource)?)
+    }
+
+    async fn put(&self, source: CredentialSource) -> Result<(), CredentialError> {
+        self.inner.put(source).await
+    }
+
+    async fn put_if_absent(
+        &self,
+        source: CredentialSource,
+    ) -> Result<CredentialSource, CredentialError> {
+        self.inner.put_if_absent(source).await
     }
 
     async fn list(&self, workspace_id: &str) -> Result<Vec<CredentialSource>, CredentialError> {
@@ -178,7 +199,22 @@ struct ObservedSecretStore {
 }
 
 #[async_trait::async_trait]
+impl crate::SecretRead for ObservedSecretStore {
+    async fn get(&self, r: &crate::SecretRef) -> Result<RedactedString, CredentialError> {
+        self.gets.fetch_add(1, Ordering::SeqCst);
+        self.inner.get(r).await
+    }
+}
+
+#[async_trait::async_trait]
 impl SecretStore for ObservedSecretStore {
+    fn prepare_secret_read(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn crate::SecretRead>, crate::CredentialError> {
+        Ok(crate::prepare_fixture_read(self, resource)?)
+    }
+
     async fn put(
         &self,
         r: &crate::SecretRef,
@@ -186,11 +222,6 @@ impl SecretStore for ObservedSecretStore {
     ) -> Result<(), CredentialError> {
         self.puts.fetch_add(1, Ordering::SeqCst);
         self.inner.put(r, secret).await
-    }
-
-    async fn get(&self, r: &crate::SecretRef) -> Result<RedactedString, CredentialError> {
-        self.gets.fetch_add(1, Ordering::SeqCst);
-        self.inner.get(r).await
     }
 
     async fn delete(&self, r: &crate::SecretRef) -> Result<(), CredentialError> {
@@ -218,7 +249,21 @@ impl Default for RejectingRepo {
 }
 
 #[async_trait::async_trait]
+impl crate::CredentialSourceRead for RejectingRepo {
+    async fn get(&self, id: &CredentialSourceId) -> Result<CredentialSource, CredentialError> {
+        self.inner.get(id).await
+    }
+}
+
+#[async_trait::async_trait]
 impl CredentialRepo for RejectingRepo {
+    fn prepare_source_read(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn crate::CredentialSourceRead>, crate::CredentialError> {
+        Ok(crate::prepare_fixture_read(self, resource)?)
+    }
+
     async fn put(&self, _source: CredentialSource) -> Result<(), CredentialError> {
         Err(CredentialError::Storage("injected row failure".into()))
     }
@@ -228,10 +273,6 @@ impl CredentialRepo for RejectingRepo {
         _source: CredentialSource,
     ) -> Result<CredentialSource, CredentialError> {
         Err(CredentialError::Storage("injected row failure".into()))
-    }
-
-    async fn get(&self, id: &CredentialSourceId) -> Result<CredentialSource, CredentialError> {
-        self.inner.get(id).await
     }
 
     async fn list(&self, workspace_id: &str) -> Result<Vec<CredentialSource>, CredentialError> {

@@ -1,7 +1,11 @@
 // @formal entrypoint config.inference_access_resolved_once_at_publication
 //! Configuration publication preparation and values shared by the service and HTTP edge.
 
-use awaken_agent_config::{AgentConfig, AgentConfigRevision, ModelSelection, StoredPublication};
+use awaken_agent_config::{
+    AgentConfig, AgentConfigRevision, AgentLifecycle, ConfigRegistry, ModelSelection,
+    MultiagentTarget, PublicationState, StoredPublication,
+};
+use awaken_agent_contract::ScopeId;
 use awaken_executable_agent_contract::{
     ExecutableAgentRegistration, ExecutableAgentRegistrationError,
 };
@@ -157,6 +161,66 @@ fn validate_candidate_scope_and_proof(
         return Err(PublishError::Unresolvable(
             "remote publication requires an exact Agent Card security fingerprint".into(),
         ));
+    }
+    Ok(())
+}
+
+/// Freeze only native unversioned delegate policy at this existing publication
+/// owner. Explicit Managed save-time pins and built-in targets remain unchanged.
+pub(crate) async fn resolve_unpinned_roster(
+    registry: &dyn ConfigRegistry,
+    workspace: &ScopeId,
+    config: &mut AgentConfig,
+) -> Result<(), PublishError> {
+    let Some(roster) = config.multiagent.as_mut() else {
+        return Ok(());
+    };
+    let issue = |message: String| PublishError::Unresolvable(format!("multiagent: {message}"));
+    roster.validate(&config.id).map_err(issue)?;
+    if !roster
+        .agents
+        .iter()
+        .any(|target| matches!(target, MultiagentTarget::Agent { version: None, .. }))
+    {
+        return Ok(());
+    }
+    let publications = registry.list_publications().await.map_err(|error| {
+        PublishError::Store(format!(
+            "Agent publication directory is unavailable: {error}"
+        ))
+    })?;
+    for target in &mut roster.agents {
+        let MultiagentTarget::Agent { id, version: None } = target else {
+            continue;
+        };
+        let current = registry
+            .get_config_revision(id)
+            .await
+            .map_err(|error| PublishError::Store(error.to_string()))?
+            .ok_or_else(|| issue(format!("multiagent references unknown Agent `{id}`")))?;
+        if current.config.lifecycle() != AgentLifecycle::Published {
+            return Err(issue(format!(
+                "multiagent Agent `{id}` is disabled or archived"
+            )));
+        }
+        let selected = publications
+            .iter()
+            .filter(|publication| {
+                publication.agent_id == *id
+                    && publication.state == PublicationState::Published
+                    && publication.targets_execution_workspace(workspace.as_str())
+            })
+            .max_by_key(|publication| publication.source_revision)
+            .ok_or_else(|| {
+                issue(format!(
+                    "multiagent Agent `{id}` has no published revision in this Workspace"
+                ))
+            })?;
+        let revision = selected.source_revision;
+        *target = MultiagentTarget::Agent {
+            id: id.clone(),
+            version: Some(revision),
+        };
     }
     Ok(())
 }

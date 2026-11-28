@@ -529,6 +529,15 @@ pub trait ConfigRegistry: Send + Sync {
         &self,
         fingerprint: &str,
     ) -> Result<Option<StoredPublication>, ConfigStoreError>;
+
+    /// Existing durable publications visible through this bound authoring
+    /// registry. Used to freeze unversioned native delegate references; an
+    /// unwired source must fail rather than look like an empty catalog.
+    async fn list_publications(&self) -> Result<Vec<StoredPublication>, ConfigStoreError> {
+        Err(ConfigStoreError(
+            "config registry does not support publication collection reads".into(),
+        ))
+    }
 }
 
 // --- Tenant isolation: the ScopedConfig decorator (ADR-0051 D2/D4) ----------
@@ -1113,6 +1122,10 @@ impl<S: ScopedConfigRegistry + ?Sized> ScopedConfig<S> {
 
 #[async_trait::async_trait]
 impl<S: ScopedConfigRegistry + ?Sized> ConfigRegistry for ScopedConfig<S> {
+    async fn list_publications(&self) -> Result<Vec<StoredPublication>, ConfigStoreError> {
+        self.inner.list_published_scoped(&self.scope).await
+    }
+
     async fn put_config(&self, config: &AgentConfig) -> Result<(), ConfigStoreError> {
         self.inner.put_config_scoped(&self.scope, config).await
     }

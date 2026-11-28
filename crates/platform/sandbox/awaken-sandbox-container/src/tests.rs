@@ -3301,6 +3301,7 @@ impl ContainerRuntime for FakeRuntime {
     async fn historical_terminal_projection(
         &self,
         _: ContainerObservationExpectation<'_>,
+        _: pc::FilesystemContinuity,
     ) -> Result<Option<crate::ContainerTerminalHistory>, RuntimeError> {
         Ok(self
             .st
@@ -3539,6 +3540,11 @@ impl ContainerRuntime for FakeRuntime {
         plan: &ContainerPlan,
         _realization_fingerprint: &pc::SandboxRealizationFingerprint,
     ) -> Result<PreparedContainer, RuntimeError> {
+        let recovered_attempt = pc::SandboxCreateAttempt::new("fixture-prepare-recovery");
+        context
+            .with_attempt(&recovered_attempt)
+            .admit_current_effect()
+            .map_err(|_| RuntimeError::EffectFenceExpired)?;
         if let Some(fence) = context.effect_fence {
             self.st.lock().unwrap().effect_fences.push(fence.clone());
         }
@@ -4259,9 +4265,9 @@ async fn expired_effect_fence_rejects_before_runtime_or_mount_materialization() 
 #[tokio::test]
 async fn create_uses_live_same_effect_renewal_when_carried_fence_has_expired() {
     // C1 copied expiry elapsed × C2 Session authority renewed the same
-    // operation and generation. R1: one create with the current fence.
-    let runtime = Arc::new(FakeRuntime::default());
-    let provider = ContainerProvider::for_test(runtime.clone(), "agent:test");
+    // operation and generation × C3 Create or Rebuild. R1: the real
+    // Provider's preparation port retains the captured authority through
+    // the new fence and an attempt reborrow. Each row creates once.
     let (live, authority) = pc::test_support::fixture_effect("create-after-lease-renewal");
     let expired = live
         .with_persisted(|wire| wire.expires_at_unix_ms = 0)
@@ -4269,25 +4275,39 @@ async fn create_uses_live_same_effect_renewal_when_carried_fence_has_expired() {
     let mut spec = spec("create-after-lease-renewal");
     spec.mounts.clear();
     spec.env.clear();
-    provider
-        .create_container_for_effect(
-            &spec,
-            awaken_provisioning_contract::SandboxEffect::Fenced {
-                fence: &expired,
-                authority: &authority,
-            },
-            ContainerRealizationIntent::Create,
-        )
-        .await
-        .expect("R1 current authority still permits this exact effect");
-    let state = runtime.st.lock().unwrap();
-    assert_eq!(
-        state.preflight_effect_fences,
-        vec![live.clone(); 2],
-        "R1 both preflights use current proof"
-    );
-    assert_eq!(state.effect_fences, vec![live], "R1 no stale provider call");
-    assert_eq!(state.alive.len(), 1, "R1 one Sandbox");
+    for intent in [
+        ContainerRealizationIntent::Create,
+        ContainerRealizationIntent::Rebuild {
+            source_incarnation: "original-runtime".into(),
+            source_runtime_handle: None,
+        },
+    ] {
+        let runtime = Arc::new(FakeRuntime::default());
+        let provider = ContainerProvider::for_test(runtime.clone(), "agent:test");
+        provider
+            .create_container_for_effect(
+                &spec,
+                awaken_provisioning_contract::SandboxEffect::Fenced {
+                    fence: &expired,
+                    authority: &authority,
+                },
+                intent,
+            )
+            .await
+            .expect("R1 the preparation port receives the current captured authority");
+        let state = runtime.st.lock().unwrap();
+        assert_eq!(
+            state.preflight_effect_fences,
+            vec![live.clone(); 2],
+            "R1 both preflights use current proof"
+        );
+        assert_eq!(
+            state.effect_fences,
+            vec![live.clone()],
+            "R1 no stale provider call"
+        );
+        assert_eq!(state.alive.len(), 1, "R1 one Sandbox");
+    }
 }
 
 // Inject response loss of authority at an existing dependency, without

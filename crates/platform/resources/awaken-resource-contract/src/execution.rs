@@ -560,6 +560,12 @@ impl ArtifactPublicationError {
 
 #[async_trait]
 pub trait ArtifactPublisher<C: Send + Sync + 'static = ()>: Send + Sync {
+    /// Select the original artifact source before holding it across I/O. This
+    /// carries no Run policy or SQL value into a transport request.
+    fn prepare_artifact_effects(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn ArtifactPublisher<C>>, ArtifactPublicationError>;
     /// Read before scanning outputs. The same execution fence protects reads,
     /// per-File publication, and complete-set replacement across all topologies.
     async fn capture(
@@ -590,6 +596,15 @@ pub struct UnavailableArtifactPublisher;
 
 #[async_trait]
 impl<C: Send + Sync + 'static> ArtifactPublisher<C> for UnavailableArtifactPublisher {
+    fn prepare_artifact_effects(
+        self: std::sync::Arc<Self>,
+        _resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn ArtifactPublisher<C>>, ArtifactPublicationError> {
+        Err(ArtifactPublicationError::AuthorityUnavailable {
+            detail: "artifact source is not configured by the composition root".into(),
+        })
+    }
+
     async fn capture(
         &self,
         _workspace_id: &str,

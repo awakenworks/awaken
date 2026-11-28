@@ -89,7 +89,26 @@ impl RepoState {
 
 #[cfg(any(test, feature = "test-support"))]
 #[async_trait::async_trait]
+impl crate::CredentialSourceRead for InMemoryCredentialRepo {
+    async fn get(&self, id: &CredentialSourceId) -> Result<CredentialSource, CredentialError> {
+        self.state()?
+            .rows
+            .get(&id.0)
+            .cloned()
+            .ok_or_else(|| CredentialError::SourceNotFound(id.0.clone()))
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[async_trait::async_trait]
 impl CredentialRepo for InMemoryCredentialRepo {
+    fn prepare_source_read(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn crate::CredentialSourceRead>, crate::CredentialError> {
+        Ok(crate::prepare_fixture_read(self, resource)?)
+    }
+
     async fn put(&self, source: CredentialSource) -> Result<(), CredentialError> {
         self.state()?.rows.insert(source.id.0.clone(), source);
         Ok(())
@@ -105,14 +124,6 @@ impl CredentialRepo for InMemoryCredentialRepo {
             .entry(source.id.0.clone())
             .or_insert(source)
             .clone())
-    }
-
-    async fn get(&self, id: &CredentialSourceId) -> Result<CredentialSource, CredentialError> {
-        self.state()?
-            .rows
-            .get(&id.0)
-            .cloned()
-            .ok_or_else(|| CredentialError::SourceNotFound(id.0.clone()))
     }
 
     async fn list(&self, workspace_id: &str) -> Result<Vec<CredentialSource>, CredentialError> {

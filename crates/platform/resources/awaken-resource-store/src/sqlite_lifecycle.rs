@@ -274,6 +274,13 @@ impl ResourcePurgeRepository for SqliteResourceStore {
 #[async_trait]
 #[cfg(feature = "sqlite")]
 impl ResourceReferenceIndex for SqliteResourceStore {
+    fn prepare_reference_index(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn ResourceReferenceIndex>, ResourcePurgeError> {
+        crate::reference_scope::prepare(self, resource)
+    }
+
     async fn add_reference(
         &self,
         record: ResourceReferenceRecord,

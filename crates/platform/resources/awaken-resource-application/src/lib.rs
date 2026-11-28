@@ -39,8 +39,9 @@ pub use files::{
 pub use reclamation::{ResourceLifecycleGuard, ResourcePhysicalCleanup};
 pub use registry::RegistryApplication;
 pub use skill_ingest::{
-    CanonicalSkillBundle, MAX_SKILL_ARCHIVE_BYTES, MAX_SKILL_BUNDLE_BYTES, MAX_SKILL_FILE_BYTES,
-    MAX_SKILL_FILES, UploadedSkillBundleFile, canonicalize_skill_bundle, normalize_bundle_path,
+    CanonicalSkillBundle, CanonicalSkillBundlePreparer, MAX_SKILL_ARCHIVE_BYTES,
+    MAX_SKILL_BUNDLE_BYTES, MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, UploadedSkillBundleFile,
+    canonicalize_skill_bundle, normalize_bundle_path,
 };
 
 #[derive(Clone)]

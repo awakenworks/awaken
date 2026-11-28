@@ -24,9 +24,27 @@ pub struct SessionCredentialAccessRequest {
     pub binding: CredentialMaterialBinding,
 }
 
+/// Compile the existing exact credential pin without Vault selection or writes.
+#[async_trait::async_trait]
+pub trait SessionCredentialPinSource: Send + Sync {
+    async fn credential_access_for_source(
+        &self,
+        source_id: &CredentialSourceId,
+        workspace_id: &str,
+        request: SessionCredentialAccessRequest,
+    ) -> Result<CredentialAccess, String>;
+}
+
 /// Secret-free credential selection used while compiling a Session.
 #[async_trait::async_trait]
-pub trait SessionCredentialSource: Send + Sync {
+pub trait SessionCredentialSource: SessionCredentialPinSource {
+    /// Select an owned pin-only source before retaining any asynchronous read.
+    /// No default may silently perform ordinary I/O under a retained resource.
+    fn prepare_pin_source(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn SessionCredentialPinSource>, String>;
+
     async fn has_vault(&self, workspace_id: &str, id: &str) -> Result<bool, String>;
 
     async fn mcp_credential_source_for_url(
@@ -44,14 +62,6 @@ pub trait SessionCredentialSource: Send + Sync {
         selected_holder: &PlaintextHolder,
         binding: &CredentialMaterialBinding,
     ) -> Result<CredentialAccess, String>;
-
-    async fn credential_access_for_source(
-        &self,
-        source_id: &CredentialSourceId,
-        workspace_id: &str,
-        request: SessionCredentialAccessRequest,
-    ) -> Result<CredentialAccess, String>;
-
     /// The revision an OAuth refresh published as the exact successor of
     /// `pinned`, proven by its sealed publication receipt; `None` when the pin
     /// is current or no receipt names it as predecessor. A source that holds

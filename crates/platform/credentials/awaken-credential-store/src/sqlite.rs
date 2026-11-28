@@ -23,6 +23,8 @@
 //! offer. The one durable secret path is the AEAD decorator over the blob port:
 //! `SealedAeadSecretStore::over(&key, Arc::new(SqliteSealedBlobStore::open(..).await?))`
 //! (features `sealed-aead` + `sqlite`), which stores only `nonce ‖ ciphertext`.
+// SQL source: only the existing fixed namespace/column lists or closed test identifiers
+// enter format expressions; business values remain SQL bind parameters (main SQLx 0.9).
 #![cfg_attr(
     not(test),
     deny(
@@ -388,7 +390,32 @@ impl SqliteCredentialRepo {
 mod managed;
 
 #[async_trait::async_trait]
+impl awaken_credential_vault::CredentialSourceRead for SqliteCredentialRepo {
+    async fn get(&self, id: &CredentialSourceId) -> Result<CredentialSource, CredentialError> {
+        let mut conn = self.pool.acquire().await.map_err(storage)?;
+        get_row(
+            &mut conn,
+            "SELECT data FROM credential_source WHERE id = ?1",
+            &id.0,
+            CredentialError::SourceNotFound,
+        )
+        .await
+    }
+}
+
+#[async_trait::async_trait]
 impl CredentialRepo for SqliteCredentialRepo {
+    fn prepare_source_read(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<
+        std::sync::Arc<dyn awaken_credential_vault::CredentialSourceRead>,
+        awaken_credential_vault::CredentialError,
+    > {
+        crate::validate_independent_read(resource)?;
+        Ok(self)
+    }
+
     async fn put(&self, source: CredentialSource) -> Result<(), CredentialError> {
         let data = serde_json::to_string(&source).map_err(storage)?;
         sqlx::query(
@@ -424,17 +451,6 @@ impl CredentialRepo for SqliteCredentialRepo {
             &mut conn,
             "SELECT data FROM credential_source WHERE id = ?1",
             &source.id.0,
-            CredentialError::SourceNotFound,
-        )
-        .await
-    }
-
-    async fn get(&self, id: &CredentialSourceId) -> Result<CredentialSource, CredentialError> {
-        let mut conn = self.pool.acquire().await.map_err(storage)?;
-        get_row(
-            &mut conn,
-            "SELECT data FROM credential_source WHERE id = ?1",
-            &id.0,
             CredentialError::SourceNotFound,
         )
         .await
@@ -965,7 +981,33 @@ impl SqliteSealedBlobStore {
 }
 
 #[async_trait::async_trait]
+impl awaken_credential_vault::SealedBlobRead for SqliteSealedBlobStore {
+    async fn get_blob(&self, r: &SecretRef) -> Result<Vec<u8>, CredentialError> {
+        let p = NS;
+        let blob: Option<Vec<u8>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT sealed FROM {p}_secret WHERE secret_ref = ?1 AND closed = 0"
+        )))
+        .bind(&r.0)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage)?;
+        blob.ok_or_else(|| CredentialError::SecretNotFound(r.0.clone()))
+    }
+}
+
+#[async_trait::async_trait]
 impl SealedBlobStore for SqliteSealedBlobStore {
+    fn prepare_blob_read(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<
+        std::sync::Arc<dyn awaken_credential_vault::SealedBlobRead>,
+        awaken_credential_vault::CredentialError,
+    > {
+        crate::validate_independent_read(resource)?;
+        Ok(self)
+    }
+
     async fn put_blob(&self, r: &SecretRef, blob: Vec<u8>) -> Result<(), CredentialError> {
         let affected = sqlx::query(
             "INSERT INTO credential_secret (secret_ref, sealed) VALUES (?1, ?2) \
@@ -984,17 +1026,6 @@ impl SealedBlobStore for SqliteSealedBlobStore {
             ));
         }
         Ok(())
-    }
-
-    async fn get_blob(&self, r: &SecretRef) -> Result<Vec<u8>, CredentialError> {
-        let blob: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT sealed FROM credential_secret WHERE secret_ref = ?1 AND closed = 0",
-        )
-        .bind(&r.0)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(storage)?;
-        blob.ok_or_else(|| CredentialError::SecretNotFound(r.0.clone()))
     }
 
     async fn delete_blob(&self, r: &SecretRef) -> Result<(), CredentialError> {
@@ -1082,6 +1113,7 @@ impl SqliteCredentialRepo {
 mod tests {
     use super::*;
     use awaken_credential_vault::{CredentialKind, CredentialStatus};
+    use awaken_credential_vault::{CredentialSourceRead as _, SealedBlobRead as _};
     use std::time::Duration;
 
     fn source(id: &str) -> CredentialSource {

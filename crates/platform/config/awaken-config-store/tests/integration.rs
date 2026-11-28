@@ -1371,7 +1371,7 @@ async fn list_published_returns_only_published_rows_of_the_scope_in_insertion_or
     // list_published_scoped: WHERE scope_id AND state='published' ORDER BY insertion.
     // Covers the state filter (compiled excluded), scope isolation, ordering, and the
     // empty-scope case — the warm-install reload contract.
-    let store = SqliteConfigStore::open_in_memory().await.expect("store");
+    let store = Arc::new(SqliteConfigStore::open_in_memory().await.expect("store"));
     let a = ScopeId::from("ws_a");
     let b = ScopeId::from("ws_b");
 
@@ -1421,6 +1421,53 @@ async fn list_published_returns_only_published_rows_of_the_scope_in_insertion_or
             .expect("list empty")
             .is_empty()
     );
+    // Read-adapter decision rules: A/B bound registries project only that
+    // owner's original collection; an untouched owner and the installation
+    // default do not inherit either collection. Same production query and state
+    // filter as above, no second publication directory or mocked read.
+    for owner in [&a, &b] {
+        let bound = awaken_agent_config::ScopedConfig::new(store.clone(), owner.clone());
+        let expected = store.list_published_scoped(owner).await.unwrap();
+        let actual = bound.list_publications().await.unwrap();
+        assert_eq!(
+            serde_json::to_value(actual).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+    }
+    assert!(
+        awaken_agent_config::ScopedConfig::new(
+            store.clone(),
+            ScopeId::from("untouched-publication-reader")
+        )
+        .list_publications()
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        ConfigRegistry::list_publications(store.as_ref())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let installation = ScopeId::from(awaken_agent_config::DEFAULT_SCOPE);
+    let default_publication = publication_for(
+        &agent_with("default-agent", "installation default"),
+        awaken_agent_config::DEFAULT_SCOPE,
+    );
+    store
+        .seed_publication_history_for_test(&installation, &default_publication)
+        .await
+        .unwrap();
+    let default_rows = ConfigRegistry::list_publications(store.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(
+        default_rows.len(),
+        1,
+        "default reader is neither always-empty nor an all-scope query"
+    );
+    assert_eq!(default_rows[0].fingerprint, default_publication.fingerprint);
 }
 
 #[tokio::test]

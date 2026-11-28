@@ -19,8 +19,7 @@ use serde::de::DeserializeOwned;
 
 use crate::{api_conflict, backend};
 
-/// The annotation that carries an object's immutable realization digest.
-pub const REALIZATION_DIGEST_ANNOTATION: &str = "awaken.dev/realization-digest";
+pub use awaken_container_contract::REALIZATION_DIGEST_ANNOTATION;
 
 /// Stamp the exact desired Kubernetes object before its first API write. A retry
 /// may reuse an existing object only when this immutable realization fingerprint

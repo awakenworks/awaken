@@ -10,6 +10,9 @@
     )
 )]
 
+mod migration_profiles;
+
+use awaken_scoped_migration::{MigrationBundle, MigrationError};
 use sqlx::Row;
 use sqlx::postgres::PgPool;
 
@@ -66,13 +69,7 @@ async fn verify_migrations(pool: &PgPool) -> Result<(), PgStoreError> {
 
 async fn selected_bundles(
     pool: &PgPool,
-) -> Result<
-    (
-        awaken_scoped_migration::MigrationBundle,
-        awaken_scoped_migration::MigrationBundle,
-    ),
-    PgStoreError,
-> {
+) -> Result<(MigrationBundle, MigrationBundle), PgStoreError> {
     let ledger: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
         .bind(format!("{NS}_schema_migrations"))
         .fetch_one(pool)
@@ -87,10 +84,16 @@ async fn selected_bundles(
     } else {
         None
     };
+    postgres_bundles(v1_checksum.as_deref())
+        .map_err(|error| PgStoreError::Migrate(error.to_string()))
+}
+
+fn postgres_bundles(
+    v1_checksum: Option<&str>,
+) -> Result<(MigrationBundle, MigrationBundle), MigrationError> {
     Ok((
-        selected_skill_store_bundle(v1_checksum.as_deref())
-            .map_err(|error| PgStoreError::Migrate(error.to_string()))?,
-        converged_skill_store_bundle().map_err(|error| PgStoreError::Migrate(error.to_string()))?,
+        selected_skill_store_bundle(v1_checksum)?,
+        converged_skill_store_bundle()?,
     ))
 }
 

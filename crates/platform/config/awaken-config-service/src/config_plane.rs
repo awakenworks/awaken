@@ -123,10 +123,29 @@ impl ConfigPlane {
         execution_workspace: &str,
         config: &AgentConfig,
     ) -> Result<(), ValidationIssue> {
+        let mut config = config.clone();
+        crate::publication::resolve_unpinned_roster(
+            &self.registry_for(scope),
+            &ScopeId::from(execution_workspace),
+            &mut config,
+        )
+        .await
+        .map_err(|error| ValidationIssue {
+            path: "multiagent".into(),
+            code: Some(
+                if matches!(error, PublishError::Store(_)) {
+                    "agent_publication_unavailable"
+                } else {
+                    "multiagent_unavailable"
+                }
+                .into(),
+            ),
+            message: error.to_string(),
+        })?;
         self.service
             .validate(
                 &ScopeId::from(execution_workspace),
-                config,
+                &config,
                 &self.catalog_for(scope),
             )
             .await
@@ -140,11 +159,18 @@ impl ConfigPlane {
         config: &AgentConfig,
         inputs: AgentInputConfig,
     ) -> Result<awaken_runtime_contract::ExecutableAgentSnapshot, PublishError> {
+        let mut config = config.clone();
+        crate::publication::resolve_unpinned_roster(
+            &self.registry_for(configuration_scope),
+            &ScopeId::from(execution_workspace),
+            &mut config,
+        )
+        .await?;
         self.service
             .preview(
                 &ScopeId::from(execution_workspace),
                 preview_id,
-                config,
+                &config,
                 inputs,
                 &self.catalog_for(configuration_scope),
             )

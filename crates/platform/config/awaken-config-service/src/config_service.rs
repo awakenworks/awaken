@@ -88,3 +88,7 @@ impl awaken_executable_agent_contract::PublishedModelReferenceProjector for Conf
 
 #[cfg(test)]
 include!("config_service/test_support.rs");
+
+#[cfg(test)]
+#[path = "config_service/publication_roster_tests.rs"]
+mod publication_roster_tests;

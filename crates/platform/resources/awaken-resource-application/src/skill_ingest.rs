@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read};
 
-use awaken_resource_contract::SkillBundleFile;
+use awaken_resource_contract::{SkillBundleFile, SkillBundlePreparer};
 
 /// Maximum number of regular files in one immutable Skill bundle.
 pub const MAX_SKILL_FILES: usize = 128;
@@ -27,6 +27,27 @@ pub struct UploadedSkillBundleFile {
 pub struct CanonicalSkillBundle {
     pub source_directory: Option<String>,
     pub files: Vec<SkillBundleFile>,
+}
+
+/// Adapter over the sole ingestion operation for read-only proposal callers.
+/// No repository, Workspace default, file IO or publication policy lives here.
+#[derive(Debug, Default)]
+pub struct CanonicalSkillBundlePreparer;
+
+impl SkillBundlePreparer for CanonicalSkillBundlePreparer {
+    fn prepare(&self, files: Vec<SkillBundleFile>) -> Result<Vec<SkillBundleFile>, String> {
+        canonicalize_skill_bundle(
+            files
+                .into_iter()
+                .map(|file| UploadedSkillBundleFile {
+                    path: file.path,
+                    content: file.content,
+                    executable: file.executable,
+                })
+                .collect(),
+        )
+        .map(|bundle| bundle.files)
+    }
 }
 
 /// Normalize and validate one path at the Skill bundle trust boundary.
@@ -194,6 +215,40 @@ pub fn canonicalize_skill_bundle(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn read_only_preparer_uses_the_canonical_ingestion_boundary() {
+        // P1 complete text bundle + common root -> canonical files/executable
+        // bit from the existing ingestor. P2 unsafe path -> same concrete
+        // refusal. The port has no persistence capability or alternate parser.
+        let files = CanonicalSkillBundlePreparer
+            .prepare(vec![
+                SkillBundleFile {
+                    path: "candidate/SKILL.md".into(),
+                    content: b"Instructions".to_vec(),
+                    executable: false,
+                },
+                SkillBundleFile {
+                    path: "candidate/scripts/check.sh".into(),
+                    content: b"#!/bin/sh\nexit 0".to_vec(),
+                    executable: false,
+                },
+            ])
+            .expect("P1 canonical proposal");
+        assert_eq!(files[0].path, "SKILL.md");
+        assert!(files[1].executable);
+        assert!(
+            CanonicalSkillBundlePreparer
+                .prepare(vec![SkillBundleFile {
+                    path: "../SKILL.md".into(),
+                    content: b"bad".to_vec(),
+                    executable: false,
+                }])
+                .unwrap_err()
+                .contains("invalid skill bundle path"),
+            "P2"
+        );
+    }
 
     fn uploaded(path: &str, content: impl Into<Vec<u8>>) -> UploadedSkillBundleFile {
         UploadedSkillBundleFile {

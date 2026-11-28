@@ -13,7 +13,30 @@ struct RejectRepository;
 // Reject synchronously at the port call, before any boxed Future exists.
 // async-trait 0.1.91 uses these lifetimes/return types; no mock repository
 // operation or owned-argument coroutine is created.
+impl crate::CredentialSourceRead for RejectRepository {
+    fn get<'call0, 'call1, 'async_trait>(
+        &'call0 self,
+        id: &'call1 CredentialSourceId,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<CredentialSource, CredentialError>> + Send + 'async_trait>,
+    >
+    where
+        'call0: 'async_trait,
+        'call1: 'async_trait,
+        Self: 'async_trait,
+    {
+        panic!("repository accessed without convergence");
+    }
+}
+
 impl CredentialRepo for RejectRepository {
+    fn prepare_source_read(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn crate::CredentialSourceRead>, crate::CredentialError> {
+        Ok(crate::prepare_fixture_read(self, resource)?)
+    }
+
     fn put<'call0, 'async_trait>(
         &'call0 self,
         source: CredentialSource,
@@ -36,19 +59,7 @@ impl CredentialRepo for RejectRepository {
     {
         panic!("repository accessed without convergence");
     }
-    fn get<'call0, 'call1, 'async_trait>(
-        &'call0 self,
-        id: &'call1 CredentialSourceId,
-    ) -> std::pin::Pin<
-        Box<dyn Future<Output = Result<CredentialSource, CredentialError>> + Send + 'async_trait>,
-    >
-    where
-        'call0: 'async_trait,
-        'call1: 'async_trait,
-        Self: 'async_trait,
-    {
-        panic!("repository accessed without convergence");
-    }
+
     fn list<'call0, 'call1, 'async_trait>(
         &'call0 self,
         workspace_id: &'call1 str,

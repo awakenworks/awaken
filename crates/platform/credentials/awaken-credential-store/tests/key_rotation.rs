@@ -14,6 +14,7 @@
 //! R3 C3 -> E3.
 #![cfg(feature = "sealed-aead")]
 
+use awaken_credential_vault::SecretRead as _;
 use std::sync::Arc;
 
 use awaken_agent_contract::RedactedString;

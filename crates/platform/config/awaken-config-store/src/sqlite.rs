@@ -779,6 +779,11 @@ impl ScopedConfigRegistry for SqliteConfigStore {
 /// [`crate::ScopedConfig`] bound to the request's scope.
 #[async_trait]
 impl ConfigRegistry for SqliteConfigStore {
+    async fn list_publications(&self) -> Result<Vec<StoredPublication>, ConfigStoreError> {
+        self.list_published_scoped(&ScopeId::from(DEFAULT_SCOPE))
+            .await
+    }
+
     async fn put_config(&self, config: &AgentConfig) -> Result<(), ConfigStoreError> {
         self.put_config_scoped(&ScopeId::from(DEFAULT_SCOPE), config)
             .await

@@ -22,13 +22,14 @@ awaken-memory-store = { workspace = true, features = ["sqlite", "postgres"] }
 awaken-skill-store = { workspace = true, features = ["postgres"] }
 thiserror.workspace = true
 sqlx = { workspace = true, default-features = false, features = ["runtime-tokio", "postgres"] }
+awaken-scoped-migration.workspace = true
 awaken-sql-storage = { workspace = true, features = ["postgres"] }
 
 [dev-dependencies]
 awaken-reliability-testkit = { workspace = true, features = ["postgres"] }
 awaken-lease-testkit.workspace = true
 tempfile = "3"
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 object_store = { version = "0.14" }
 
 [features]

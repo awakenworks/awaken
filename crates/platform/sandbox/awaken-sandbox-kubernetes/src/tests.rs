@@ -485,7 +485,10 @@ async fn historical_terminal_configuration_requires_explicit_no_claim_evidence()
     expected.insert("continuation_volume".into(), "none".into());
     assert_eq!(
         runtime
-            .historical_terminal_projection(history_expectation(Some(&handle)))
+            .historical_terminal_projection(
+                history_expectation(Some(&handle)),
+                pc::FilesystemContinuity::Retained,
+            )
             .await
             .unwrap(),
         Some(
@@ -518,7 +521,10 @@ async fn historical_terminal_configuration_requires_explicit_no_claim_evidence()
     ] {
         assert!(
             runtime
-                .historical_terminal_projection(history_expectation(invalid.as_ref()))
+                .historical_terminal_projection(
+                    history_expectation(invalid.as_ref()),
+                    pc::FilesystemContinuity::Retained,
+                )
                 .await
                 .unwrap()
                 .is_none()

@@ -19,7 +19,7 @@ use k8s_openapi::api::core::v1::{ConfigMap, Pod, PodSpec};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
 use serde::{Deserialize, Serialize};
 
-use awaken_container_contract::RuntimeError;
+use awaken_container_contract::{REALIZATION_DIGEST_ANNOTATION, RuntimeError};
 use awaken_worker_fleet_kubernetes::api_defaults::normalize_pod_spec;
 use awaken_worker_fleet_kubernetes::managed_names::{k8s_runtime_id, pod_name};
 
@@ -38,7 +38,6 @@ pub const RESOLVED_IMAGE_ANNOTATION: &str = "awaken.dev/resolved-image";
 
 pub(crate) const PACKAGE_BUILD_JOB_KIND: &str = "build";
 pub(crate) const PACKAGE_IMAGE_CHECK_JOB_KIND: &str = "image-check";
-const REALIZATION_DIGEST_ANNOTATION: &str = "awaken.dev/realization-digest";
 const PACKAGE_BUILD_NAME_PREFIX: &str = "awaken-package-";
 const PACKAGE_IMAGE_CHECK_NAME_PREFIX: &str = "awaken-image-check-";
 const RELEASE_ANNOTATION_VALUE_BUDGET: usize = 4 * 1024;

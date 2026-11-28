@@ -5,10 +5,7 @@
 //! Run with: `cargo test -p awaken-sandbox-kubernetes --test k8s_it`
 
 // The container provider owns the exact restore fixture every engine uses.
-use awaken_container_contract::{
-    CreateTicket, CreateTicketRequest, RequestJoin, TicketAdmission, TicketResult,
-};
-use awaken_container_contract::{K8sCreateRequest, K8sCreateResponse};
+use awaken_container_contract::RequestJoin;
 #[path = "../../awaken-sandbox-container/tests/common/restore.rs"]
 mod common;
 mod k8s_common;
@@ -27,6 +24,7 @@ use awaken_sandbox_container::{
     ContainerPlan, ContainerProvider, ContainerRuntime, ContainerState, NetworkMode, RootfsPlan,
 };
 use awaken_sandbox_kubernetes::K8sRuntime;
+use k8s_common::joined_create::JoinedCreateBroker;
 use k8s_common::{
     container_id, control_image, disposal_authorization, effect_fence, fixture_image,
     spec_with_command,
@@ -138,6 +136,15 @@ async fn k8s_pod_lifecycle_against_a_real_cluster() {
     .expect("create a real Pod via the apiserver");
     let first_handle = first.handle();
     let id = container_id(&first_handle);
+    // A fence on direct Create supplies Session authority without the
+    // broker's name-holding finalizer. The resident live rows exercise the
+    // guarded configuration using the same exact API metadata assertion.
+    let namespace = std::env::var("AWAKEN_K8S_NAMESPACE").unwrap_or_else(|_| "default".into());
+    let client = awaken_worker_fleet_kubernetes::connect_control_client()
+        .await
+        .unwrap();
+    k8s_common::joined_create::assert_original_guard(client, &namespace, &first_handle, false)
+        .await;
     assert!(id.starts_with("awaken-h-"), "K1a bounded opaque name: {id}");
     assert!(id.len() <= 63, "K1a DNS label length: {id}");
 
@@ -272,15 +279,16 @@ async fn k8s_pod_lifecycle_against_a_real_cluster() {
         ContainerState::Running,
         "K1e no destructive observation"
     );
+    let observed = replacement
+        .observe(observation, observation.effect_basis(&terminal_fence))
+        .await
+        .unwrap();
     assert!(
         matches!(
-            replacement
-                .observe(observation, observation.effect_basis(&terminal_fence))
-                .await
-                .unwrap(),
+            observed,
             pc::SandboxObservation::Ready | pc::SandboxObservation::Terminal { .. }
         ),
-        "K1d terminal observation retains exact instance"
+        "K1d terminal observation retains exact instance: {observed:?}"
     );
     let retried = replacement
         .prepare_terminal_for_effect(
@@ -1388,147 +1396,6 @@ async fn missing_handle_reconstructs_a_live_original_pod_and_claim_for_terminal_
      * incomplete/foreign decision row; the independent ledger live test owns
      * durable CAS. This row qualifies real API defaulting and cleanup but its
      * in-memory join is not a product Worker-exit receipt. */
-    use awaken_container_contract::RuntimeError;
-    use awaken_worker_fleet_kubernetes::K8sCreateTransport;
-    use awaken_worker_fleet_kubernetes::WorkerCreateLedgerState;
-
-    const GROUP: &str = "live-joined-pair";
-
-    struct JoinedPair {
-        client: kube::Client,
-        namespace: String,
-        scope: String,
-        predecessor: pc::SandboxEffectFence,
-        state: std::sync::Mutex<WorkerCreateLedgerState>,
-        completed_api_creates: std::sync::atomic::AtomicUsize,
-    }
-
-    #[async_trait::async_trait]
-    impl K8sCreateTransport for JoinedPair {
-        async fn create(
-            &self,
-            request: K8sCreateRequest,
-        ) -> Result<K8sCreateResponse, RuntimeError> {
-            let pod_path = format!("/api/v1/namespaces/{}/pods", self.namespace);
-            let claim_path = format!(
-                "/api/v1/namespaces/{}/persistentvolumeclaims",
-                self.namespace
-            );
-            let resource = if request.path == pod_path {
-                "pods"
-            } else if request.path == claim_path {
-                "persistentvolumeclaims"
-            } else {
-                return Err(RuntimeError::Backend(
-                    "test broker rejects another Kubernetes collection".into(),
-                ));
-            };
-            let name = request.object["metadata"]["name"]
-                .as_str()
-                .ok_or_else(|| RuntimeError::Backend("test Create omitted its exact name".into()))?
-                .to_owned();
-            let original_body = serde_json::to_vec(&request.object)
-                .map_err(|error| RuntimeError::Backend(error.to_string()))?;
-            let fingerprint = awaken_agent_contract::collision_resistant_fingerprint(
-                "k8s-create-request-v1",
-                &[request.path.as_bytes(), &original_body],
-            );
-            let digest =
-                awaken_agent_contract::collision_resistant_fingerprint_digest(&fingerprint)
-                    .expect("canonical request fingerprint has a digest");
-            let ticket = CreateTicketRequest::new(GROUP, resource, &self.namespace, &name, digest)?;
-            // KPV4 admission uses the SAME pure production transitions. Retain
-            // one nonce before the API call; an in-flight request cannot become
-            // Complete merely because sealing raced its response. The counter
-            // below observes effects only and never grants admission or join.
-            let admitted: CreateTicket = {
-                let mut state = self.state.lock().unwrap();
-                let nonce = uuid::Uuid::new_v4().simple().to_string();
-                if state.admit(&ticket, &nonce)? != TicketAdmission::Forward {
-                    return Err(RuntimeError::Backend(
-                        "test Create did not win its original admission".into(),
-                    ));
-                }
-                state
-                    .ticket(&ticket)
-                    .expect("admitted ticket retained")
-                    .clone()
-            };
-            // Valid fixture input for the original-request verifier: the API
-            // stores the same admitted nonce/digest, and the original Pod guard
-            // remains until its existing authorized disposal owner releases it.
-            let mut requested = request.object;
-            requested["metadata"]["annotations"]
-                [awaken_container_contract::ISOLATION_ID_ANNOTATION] =
-                admitted.isolation_id.clone().into();
-            requested["metadata"]["annotations"]
-                [awaken_container_contract::REQUEST_DIGEST_ANNOTATION] =
-                admitted.request.digest.clone().into();
-            if resource == "pods" {
-                let metadata = requested["metadata"].as_object_mut().unwrap();
-                let finalizers = metadata
-                    .entry("finalizers")
-                    .or_insert_with(|| serde_json::json!([]))
-                    .as_array_mut()
-                    .expect("typed Pod finalizers are an array");
-                finalizers.push(awaken_container_contract::ORIGINAL_GUARD_FINALIZER.into());
-            }
-            let (uid, object) = if resource == "pods" {
-                let desired: k8s_openapi::api::core::v1::Pod = serde_json::from_value(requested)
-                    .map_err(|error| RuntimeError::Backend(error.to_string()))?;
-                let created = kube::Api::namespaced(self.client.clone(), &self.namespace)
-                    .create(&kube::api::PostParams::default(), &desired)
-                    .await
-                    .map_err(|error| RuntimeError::Backend(error.to_string()))?;
-                (
-                    created.metadata.uid.clone(),
-                    serde_json::to_value(created)
-                        .map_err(|error| RuntimeError::Backend(error.to_string()))?,
-                )
-            } else {
-                let desired: k8s_openapi::api::core::v1::PersistentVolumeClaim =
-                    serde_json::from_value(requested)
-                        .map_err(|error| RuntimeError::Backend(error.to_string()))?;
-                let created = kube::Api::namespaced(self.client.clone(), &self.namespace)
-                    .create(&kube::api::PostParams::default(), &desired)
-                    .await
-                    .map_err(|error| RuntimeError::Backend(error.to_string()))?;
-                (
-                    created.metadata.uid.clone(),
-                    serde_json::to_value(created)
-                        .map_err(|error| RuntimeError::Backend(error.to_string()))?,
-                )
-            };
-            let uid =
-                uid.ok_or_else(|| RuntimeError::Backend("Kubernetes Create has no UID".into()))?;
-            self.state
-                .lock()
-                .unwrap()
-                .finish(&ticket, TicketResult::Created { uid })?;
-            self.completed_api_creates
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(K8sCreateResponse {
-                status: 201,
-                object,
-            })
-        }
-
-        async fn seal_predecessor(
-            &self,
-            scope: &str,
-            predecessor: &awaken_provisioning_contract::SandboxEffectFence,
-            _: &str,
-        ) -> Result<RequestJoin, RuntimeError> {
-            if scope != self.scope || !predecessor.same_effect_identity(&self.predecessor) {
-                return Ok(RequestJoin::Unknown);
-            }
-            let mut state = self.state.lock().unwrap();
-            state.seal_worker();
-            state.seal_group(GROUP)?;
-            Ok(state.join_sealed_worker_group(GROUP))
-        }
-    }
-
     let Some(first_runtime) = live_runtime().await else {
         return;
     };
@@ -1543,14 +1410,12 @@ async fn missing_handle_reconstructs_a_live_original_pod_and_claim_for_terminal_
     let scope = format!("joined-pvc-{}", uuid::Uuid::new_v4());
     let frozen = spec_with_command(&scope, fixture_image(), command(&["sleep", "30"]));
     let create_fence = effect_fence(&scope, "create", "joined-owner", 1);
-    let joined = Arc::new(JoinedPair {
-        client: client.clone(),
-        namespace: namespace.clone(),
-        scope: scope.clone(),
-        predecessor: create_fence.clone(),
-        state: std::sync::Mutex::new(WorkerCreateLedgerState::default()),
-        completed_api_creates: std::sync::atomic::AtomicUsize::new(0),
-    });
+    let joined = Arc::new(JoinedCreateBroker::new(
+        client.clone(),
+        &namespace,
+        &scope,
+        &create_fence,
+    ));
     let first_provider = ContainerProvider::new(
         Arc::new(
             first_runtime
@@ -1606,9 +1471,7 @@ async fn missing_handle_reconstructs_a_live_original_pod_and_claim_for_terminal_
     drop(first);
 
     assert_eq!(
-        joined
-            .completed_api_creates
-            .load(std::sync::atomic::Ordering::SeqCst),
+        joined.completed_api_creates(),
         2,
         "KPV4 C2 two API UID results"
     );
@@ -1632,9 +1495,7 @@ async fn missing_handle_reconstructs_a_live_original_pod_and_claim_for_terminal_
     .await
     .expect("KPV4a complete joined pair prepares terminal cleanup")
     .expect("KPV4a original pair has a typed terminal owner");
-    let RequestJoin::Complete(tickets) =
-        joined.state.lock().unwrap().join_sealed_worker_group(GROUP)
-    else {
+    let RequestJoin::Complete(tickets) = joined.joined_tickets() else {
         panic!("KPV4a the original Worker group must actually be sealed and complete");
     };
     assert_eq!(tickets.len(), 2, "KPV4a original closed pair");
@@ -1643,18 +1504,9 @@ async fn missing_handle_reconstructs_a_live_original_pod_and_claim_for_terminal_
         pod_uid,
         "KPV4a exact original Pod UID"
     );
-    terminal
-        .prepare_disposal_for_effect(&terminal_fence, &EffectAuthority::new(&terminal_fence))
+    k8s_common::joined_create::dispose_original(terminal.as_ref(), &terminal_fence)
         .await
-        .expect("KPV4a original terminal preparation");
-    let authorization = disposal_authorization(&terminal_fence);
-    terminal
-        .dispose_for_effect(
-            &authorization,
-            &EffectAuthority::new(authorization.effect_fence()),
-        )
-        .await
-        .expect("KPV4a existing UID-fenced disposal");
+        .expect("KPV4a preparation and exact UID-fenced disposal");
     assert!(pods.get_opt(&pod_name).await.unwrap().is_none(), "KPV4 E2");
     assert!(
         claims.get_opt(&claim_name).await.unwrap().is_none(),

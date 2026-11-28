@@ -18,7 +18,8 @@ fn profile_candidate(model_id: &str, credential_binding: CredentialBinding) -> P
     }
 }
 use awaken_credential_contract::CredentialSourceId;
-use awaken_credential_vault::repo::{CredentialRepo, InMemoryCredentialRepo, enter_credential};
+use awaken_credential_vault::CredentialSourceRead;
+use awaken_credential_vault::repo::{InMemoryCredentialRepo, enter_credential};
 use awaken_credential_vault::{
     CredentialBinding, CredentialCreateParams, CredentialKind, CredentialPool, CredentialPoolId,
     CredentialPoolMember, CredentialSource, CredentialStatus, InMemorySecretStore, SelectionPolicy,

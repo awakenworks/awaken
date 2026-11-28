@@ -19,6 +19,8 @@
     )
 )]
 
+mod migration_profiles;
+
 use sqlx::Row;
 use sqlx::postgres::PgPool;
 use sqlx::types::Json;

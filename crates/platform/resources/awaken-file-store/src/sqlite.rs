@@ -373,6 +373,13 @@ sqlx::AssertSqlSafe(format!(
 
 #[async_trait]
 impl FileStore for SqliteFileStore {
+    fn prepare_file_store(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn FileStore>, FileStoreError> {
+        crate::prepare_independent_store(self, resource)
+    }
+
     #[expect(
         clippy::cast_possible_wrap,
         reason = "a size or count conversion that predates the SQL-adapter cast rule (guard-consolidation R14)"
@@ -433,6 +440,13 @@ impl FileStore for SqliteFileStore {
 
 #[async_trait]
 impl FileCatalog for SqliteFileStore {
+    fn prepare_file_catalog(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn FileCatalog>, FileCatalogError> {
+        crate::prepare_independent_catalog(self, resource)
+    }
+
     async fn artifact_capture(
         &self,
         workspace_id: &str,

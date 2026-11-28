@@ -848,16 +848,46 @@ async fn brokered_create_isolation_joins_six_real_api_uids_after_reservation() {
                 "provider-isolation")?,
             ..(*broker).clone()
         });
-        // GC4 cause: the requested Pod coordinate does not map to the one
-        // retained PVC ticket. Effect: sealing may join that PVC, but it
-        // cannot mint a foreign Pod guard or a terminal cleanup target.
+        // GC4: a sealed Worker has one completed canonical PVC ticket, but
+        // the queried Pod belongs to a different coordinate in the same
+        // namespace. The scoped join is complete and empty. The whole ledger
+        // still records only the original PVC UID; the API retains that claim
+        // and has no Pod at the foreign coordinate.
+        let foreign_pod_name = "awaken-foreign";
         let wrong_coordinate = reopened
-            .seal_predecessor(&claim_scope, &claim_fence, "awaken-foreign")
+            .seal_predecessor(&claim_scope, &claim_fence, foreign_pod_name)
             .await?;
-        if !matches!(wrong_coordinate, RequestJoin::Complete(tickets)
-            if tickets.len() == 1 && tickets[0].request.resource == "persistentvolumeclaims")
+        if wrong_coordinate != RequestJoin::Complete(Vec::new()) {
+            return Err(io::Error::other(format!(
+                "GC4 foreign coordinate must have an empty scoped join: {wrong_coordinate:?}"
+            ))
+            .into());
+        }
+        let worker_join = reopened
+            .ledger
+            .seal_group_and_join(reopened.binding(), GUARDED_CLAIM_GROUP)
+            .await?;
+        if !matches!(&worker_join, RequestJoin::Complete(tickets)
+            if tickets.len() == 1
+                && tickets[0].request.resource == "persistentvolumeclaims"
+                && tickets[0].request.namespace == sandbox_name
+                && tickets[0].request.name == claim_name
+                && matches!(&tickets[0].status,
+                    awaken_container_contract::TicketStatus::Finished(TicketResult::Created { uid })
+                        if uid == &claim_uid))
         {
-            return Err(io::Error::other("GC4 foreign Pod coordinate minted a guard").into());
+            return Err(io::Error::other(format!(
+                "GC4 Worker ledger must retain only the original PVC: {worker_join:?}"
+            ))
+            .into());
+        }
+        let pods: Api<Pod> = Api::namespaced(client.clone(), &sandbox_name);
+        let original_claim = claims.get(&claim_name).await?;
+        if pods.get_opt(foreign_pod_name).await?.is_some()
+            || original_claim.metadata.uid.as_deref() != Some(&claim_uid)
+            || original_claim.metadata.deletion_timestamp.is_some()
+        {
+            return Err(io::Error::other("GC4 foreign query changed the Pod or PVC").into());
         }
         let replacement_runtime = k8s_common::connect_with_clock(
             &sandbox_name,
@@ -923,7 +953,6 @@ async fn brokered_create_isolation_joins_six_real_api_uids_after_reservation() {
         if claims.get_opt(&claim_name).await?.is_some() {
             return Err(io::Error::other("GC1 original PVC survived exact disposal").into());
         }
-        let pods: Api<Pod> = Api::namespaced(client.clone(), &sandbox_name);
         let guard = pods.get(&guard_name).await?;
         if guard.metadata.uid.as_deref() != Some(&guard_uid)
             || guard.spec.as_ref().and_then(|spec| spec.node_name.as_ref()).is_some()

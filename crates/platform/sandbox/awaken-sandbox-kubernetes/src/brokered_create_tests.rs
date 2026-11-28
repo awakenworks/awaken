@@ -133,6 +133,327 @@ impl K8sCreateTransport for RecordingBroker {
 }
 
 #[tokio::test]
+async fn guarded_rebuild_releases_only_the_sealed_terminal_pod() {
+    use awaken_container_contract::{
+        CreateTicket, CreateTicketRequest, ISOLATION_ID_ANNOTATION, ORIGINAL_GUARD_FINALIZER,
+        REQUEST_DIGEST_ANNOTATION, TicketResult, TicketStatus,
+    };
+    use awaken_provisioning_contract::{
+        FilesystemContinuity, SandboxEffect, test_support::EffectAuthority,
+    };
+    use awaken_sandbox_container::{
+        ContainerContinuationHandle, ContainerRealizationContext, ContainerRealizationIntent,
+        KubernetesProjectedParticipants, engine::ExistingRealizationDecision,
+    };
+    use k8s_openapi::api::core::v1::Pod;
+
+    // G1 exact terminal original + complete sealed Pod/PVC + live successor
+    // => one original-guard CAS, no claim write. G2 an unknown join (including
+    // an outstanding old POST), drifted ticket/PVC or synthetic terminal
+    // grants zero writes. G3 a competing disposal or replacement UID wins the
+    // resourceVersion race => no successful guard change. G4 a lost guard
+    // response recovers from exact Pod absence and reuses the original PVC.
+    let scope = "guarded-rebuild";
+    let predecessor =
+        SandboxEffectFence::new("create", "worker-a", "worker-a-1", 1, u64::MAX).unwrap();
+    let successor =
+        SandboxEffectFence::new("rebuild", "worker-b", "worker-b-1", 2, u64::MAX).unwrap();
+    let authority = EffectAuthority::new(&successor);
+    let fingerprint = serde_json::from_value(json!("retained")).unwrap();
+    let mut plan = crate::ephemeral_plan();
+    plan.filesystem_continuity = FilesystemContinuity::Retained;
+
+    for rule in [
+        "exact",
+        "unjoined",
+        "wrong-ticket",
+        "claim-drift",
+        "unknown-exit",
+        "disposal-won",
+        "replacement",
+        "response-lost",
+    ] {
+        let mut runtime = K8sRuntime::for_test("127.0.0.1:1".parse().unwrap())
+            .with_continuation_volume(awaken_container_contract::K8sContinuationVolume {
+                storage_class_name: None,
+                size: "1Gi".into(),
+            });
+        let id = runtime.realization_runtime_id(scope).unwrap();
+        let mut original = runtime.pod_for_effect(&id, &plan, Some(&predecessor));
+        let name = original.metadata.name.clone().unwrap();
+        let claim_name = crate::continuation_claim_for_pod(&name).unwrap();
+        let attempt = awaken_sandbox_container::engine::fresh_create_attempt();
+        let create = ContainerRealizationContext::new(
+            scope,
+            &fingerprint,
+            Some(&predecessor),
+            &ContainerRealizationIntent::Create,
+            &attempt,
+        );
+        runtime.stamp_effect_evidence(&mut original, &create, &fingerprint);
+        original.metadata.namespace = Some("default".into());
+        original.metadata.uid = Some("original-uid".into());
+        original.metadata.resource_version = Some("1".into());
+        original.metadata.deletion_timestamp =
+            Some(serde_json::from_value(json!("2026-11-29T09:22:00Z")).unwrap());
+        original.metadata.finalizers = Some(vec![ORIGINAL_GUARD_FINALIZER.into()]);
+        crate::continuation::bind_claim_uid(&mut original, "original-claim");
+        crate::participants::declare(&mut original, &id, &plan).unwrap();
+        let projected = KubernetesProjectedParticipants::new(
+            "default".into(),
+            "original-uid".into(),
+            Vec::new(),
+            Some(attempt.as_str().to_owned()),
+            None,
+        )
+        .unwrap();
+        let annotations = original.metadata.annotations.as_mut().unwrap();
+        annotations.insert(
+            crate::participants::RESULTS.into(),
+            serde_json::to_string(&projected).unwrap(),
+        );
+        annotations.insert(ISOLATION_ID_ANNOTATION.into(), "original-nonce".into());
+        annotations.insert(REQUEST_DIGEST_ANNOTATION.into(), "a".repeat(64));
+        let statuses: Vec<_> = original
+            .spec
+            .as_ref()
+            .unwrap()
+            .containers
+            .iter()
+            .enumerate()
+            .map(|(index, container)| {
+                let id = format!("containerd://{:064x}", index + 1);
+                json!({"name":container.name,"image":plan.image,"imageID":"image","ready":false,
+                "restartCount":0,"containerID":id,"state":{"terminated":{
+                    "containerID":id,"exitCode":137,
+                    "reason":if rule=="unknown-exit" { "ContainerStatusUnknown" } else { "Error" },
+                    "startedAt":"2026-11-29T09:21:00Z","finishedAt":"2026-11-29T09:22:00Z"
+                }}})
+            })
+            .collect();
+        original.status = Some(
+            serde_json::from_value(json!({"phase":"Failed","containerStatuses":statuses})).unwrap(),
+        );
+        let intent = ContainerRealizationIntent::Rebuild {
+            source_incarnation: "original-uid".into(),
+            source_runtime_handle: Some(ContainerContinuationHandle::KubernetesContinuationV3 {
+                pod_uid: "original-uid".into(),
+                claim_uid: Some("original-claim".into()),
+                participants: Box::new(projected),
+            }),
+        };
+        let context = ContainerRealizationContext::new(
+            scope,
+            &fingerprint,
+            Some(&successor),
+            &intent,
+            &attempt,
+        )
+        .with_effect(SandboxEffect::Fenced {
+            fence: &successor,
+            authority: &authority,
+        });
+        let ticket = |kind, name, uid: &str, digest| CreateTicket {
+            request: CreateTicketRequest::new(
+                "original-worker-group",
+                kind,
+                "default",
+                name,
+                digest,
+            )
+            .unwrap(),
+            status: TicketStatus::Finished(TicketResult::Created {
+                uid: uid.to_owned(),
+            }),
+            origin: Default::default(),
+            isolation_id: "original-nonce".into(),
+            isolation_pending: false,
+        };
+        let broker = Arc::new(RecordingBroker {
+            requests: Mutex::new(Vec::new()),
+            join: if rule == "unjoined" {
+                RequestJoin::Unknown
+            } else {
+                RequestJoin::Complete(vec![
+                    ticket(
+                        "pods",
+                        &name,
+                        "original-uid",
+                        if rule == "wrong-ticket" {
+                            "c".repeat(64)
+                        } else {
+                            "a".repeat(64)
+                        },
+                    ),
+                    ticket(
+                        "persistentvolumeclaims",
+                        &claim_name,
+                        "original-claim",
+                        "b".repeat(64),
+                    ),
+                ])
+            },
+            seal_calls: Arc::new(AtomicUsize::new(0)),
+        });
+        runtime = runtime.with_create_transport(broker.clone()).unwrap();
+        let pod = Arc::new(Mutex::new(Some(original)));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let claim = json!({
+            "apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{
+                "namespace":"default","name":claim_name,"uid":if rule=="claim-drift" { "other-claim" } else { "original-claim" }
+            },"status":{"phase":"Bound"}
+        });
+        let sealed = broker.seal_calls.clone();
+        let api = {
+            let pod = pod.clone();
+            let writes = writes.clone();
+            tower::service_fn(move |request: Request<Body>| {
+                let (pod, writes, claim, sealed) =
+                    (pod.clone(), writes.clone(), claim.clone(), sealed.clone());
+                async move {
+                    let failure = |code: u16| {
+                        let reason = match code {
+                            404 => "NotFound",
+                            409 => "Conflict",
+                            503 => "ServiceUnavailable",
+                            _ => unreachable!("fixture API status"),
+                        };
+                        json!({
+                            "apiVersion":"v1","kind":"Status",
+                            "status":"Failure","code":code,"reason":reason
+                        })
+                    };
+                    let (code, response) = if request
+                        .uri()
+                        .path()
+                        .contains("/persistentvolumeclaims/")
+                    {
+                        assert_eq!(request.method(), Method::GET, "{rule} zero claim writes");
+                        (200, claim)
+                    } else if request.method() == Method::PUT {
+                        assert_eq!(sealed.load(Ordering::SeqCst), 1, "{rule} seal precedes CAS");
+                        assert_eq!(writes.fetch_add(1, Ordering::SeqCst), 0, "{rule} one CAS");
+                        let request: Pod = serde_json::from_slice(
+                            &request.into_body().collect_bytes().await.unwrap(),
+                        )
+                        .unwrap();
+                        assert_eq!(request.metadata.uid.as_deref(), Some("original-uid"));
+                        assert_eq!(request.metadata.resource_version.as_deref(), Some("1"));
+                        assert_eq!(request.metadata.finalizers.as_deref(), Some(&[][..]));
+                        let mut current = pod.lock().unwrap();
+                        match rule {
+                            "disposal-won" => {
+                                let current = current.as_mut().unwrap();
+                                current.metadata.resource_version = Some("2".into());
+                                let prepared = SandboxEffectFence::new(
+                                    "prepare",
+                                    "worker-a",
+                                    "worker-a-1",
+                                    1,
+                                    u64::MAX,
+                                )
+                                .unwrap();
+                                let preparation =
+                                    awaken_provisioning_contract::SandboxDisposalPreparation::new(
+                                        prepared, "prepared",
+                                    )
+                                    .unwrap();
+                                let disposal = SandboxEffectFence::new(
+                                    preparation.operation_id().unwrap(),
+                                    "worker-b",
+                                    "worker-b-1",
+                                    3,
+                                    u64::MAX,
+                                )
+                                .unwrap();
+                                let authorized = preparation.authorize(disposal).unwrap();
+                                let original = serde_json::from_value(
+                                    json!({"original_create_guard":authorized}),
+                                )
+                                .unwrap();
+                                crate::continuation::stamp_pod_cleanup_authorization(
+                                    current, &original,
+                                )
+                                .unwrap();
+                                (409, failure(409))
+                            }
+                            "replacement" => {
+                                current.as_mut().unwrap().metadata.uid = Some("other-pod".into());
+                                (409, failure(409))
+                            }
+                            "response-lost" => {
+                                *current = None;
+                                (503, failure(503))
+                            }
+                            "exact" => {
+                                *current = None;
+                                (200, serde_json::to_value(request).unwrap())
+                            }
+                            _ => panic!("{rule} unexpected mutation"),
+                        }
+                    } else {
+                        assert_eq!(request.method(), Method::GET, "{rule} zero Pod DELETE");
+                        match pod.lock().unwrap().as_ref() {
+                            Some(pod) => (200, serde_json::to_value(pod).unwrap()),
+                            None => (404, failure(404)),
+                        }
+                    };
+                    Ok::<_, std::io::Error>(
+                        Response::builder()
+                            .status(code)
+                            .body(Body::from(serde_json::to_vec(&response).unwrap()))
+                            .unwrap(),
+                    )
+                }
+            })
+        };
+        runtime.clients.control = Client::new(api, "default");
+        let decision = crate::existing_realization::create_decision(
+            &runtime,
+            &context,
+            &plan,
+            Some(&fingerprint),
+        )
+        .await;
+        if matches!(rule, "claim-drift" | "unknown-exit") {
+            assert!(decision.is_err(), "{rule} refuses before any mutation");
+            assert_eq!(broker.seal_calls.load(Ordering::SeqCst), 0, "{rule}");
+            assert_eq!(writes.load(Ordering::SeqCst), 0, "{rule}");
+            continue;
+        }
+        let ExistingRealizationDecision::ReplaceExact(observed) = decision.unwrap() else {
+            panic!("{rule} original terminal source was not selected");
+        };
+        let result =
+            crate::pod_removal::replace_exact_realization(&runtime, &context, &observed).await;
+        assert_eq!(result.is_ok(), rule == "exact", "{rule}: {result:?}");
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            usize::from(!matches!(rule, "unjoined" | "wrong-ticket")),
+            "{rule}"
+        );
+        if matches!(rule, "exact" | "response-lost") {
+            assert_eq!(
+                crate::existing_realization::create_decision(
+                    &runtime,
+                    &context,
+                    &plan,
+                    Some(&fingerprint)
+                )
+                .await
+                .unwrap(),
+                ExistingRealizationDecision::Create,
+                "{rule} exact old Pod absence retains the original continuation",
+            );
+        }
+        assert!(
+            broker.requests.lock().unwrap().is_empty(),
+            "{rule} zero Create replay"
+        );
+    }
+}
+
+#[tokio::test]
 async fn rich_brokered_terminal_seals_requests_without_granting_absence() {
     // Causes: C1 a plan has a projected participant and uses the broker;
     // C2 the old effect fence is exact/missing; C3 the broker joins all
