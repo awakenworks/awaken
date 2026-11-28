@@ -100,7 +100,6 @@ pub(super) async fn prepare(
     let mut acp_attached_tools = None;
     let mut acp_provider_server_tools = Vec::new();
     let mut acp_tool_grants = None;
-    let mut acp_client_tool_ids = std::collections::HashSet::new();
     let mut acp_client_tool_requests = None;
     // A coordination envelope owns no physical Environment and must
     // not publish an executable ACP MCP server. The claim-owning
@@ -186,7 +185,6 @@ pub(super) async fn prepare(
             crate::acp_tool_export::client_executed_tools(&config.resolved_spec.tool_descriptors);
         descriptors.extend(client_tools.descriptors);
         executors.extend(client_tools.executors);
-        acp_client_tool_ids = client_tools.ids;
         acp_client_tool_requests = client_tools.requests;
         if !descriptors.is_empty() {
             let grants = Arc::new(crate::acp_tool_export::AcpToolExecutionGrants::for_exports(
@@ -256,7 +254,6 @@ pub(super) async fn prepare(
                     Arc::new(crate::acp_tool_export::AcpToolContinuation {
                         runtime: runtime.clone(),
                         host_exports: Some(exports),
-                        client_tools: acp_client_tool_ids.clone(),
                         client_requests: acp_client_tool_requests.clone(),
                     });
                 port

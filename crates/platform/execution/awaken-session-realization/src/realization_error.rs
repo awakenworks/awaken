@@ -126,6 +126,8 @@ closed_codes! {
         WorkerDenied => "worker_execution_authority_denied",
         /// No Session is installed for the effect in this process.
         SessionAbsent => "session_realization_absent",
+        /// The held phase belongs to an absent or replaced installed Session.
+        PermitStale => "session_realization_permit_stale",
         /// The dispatch claim the effect was fenced by is stale.
         ClaimStale => "dispatch_claim_stale",
         /// The frozen Session root projection is older than the installed one.

@@ -6,12 +6,31 @@ use awaken_agent_contract::{ThreadId, agent::run::Id as RunId};
 use awaken_dispatch_contract::DispatchExecutionReads;
 use awaken_dispatch_contract::dispatch::PhysicalAttempt;
 use awaken_dispatch_contract::{DispatchClaimOwnership, DispatchControlReads, DispatchError};
+use awaken_dispatch_contract::{SessionRunAdmissionObservation, SessionRunAdmissionReads};
 use awaken_session_application_contract::SessionRunExecutionPhase as Phase;
 #[cfg(test)]
 use awaken_worker_contract::RunClaim;
 
 #[async_trait]
 impl DispatchExecutionReads for AnyCoordinatorDispatch {
+    async fn frozen_placement(
+        &self,
+        run: &RunId,
+        thread: &ThreadId,
+    ) -> Result<Option<awaken_worker_contract::PlacementRequirements>, DispatchError> {
+        let SessionRunAdmissionObservation::Live(request) =
+            self.observe_session_run_admission(run).await?
+        else {
+            return Ok(None);
+        };
+        if request.run_id() != run || request.thread_id() != thread {
+            return Err(DispatchError::Rejected(
+                "placement observation belongs to another Run or Thread".into(),
+            ));
+        }
+        Ok((!request.placement.is_legacy_default()).then_some(request.placement))
+    }
+
     async fn observe_execution(
         &self,
         run: &RunId,

@@ -61,15 +61,7 @@ impl GatedSecrets {
 }
 
 #[async_trait::async_trait]
-impl SecretStore for GatedSecrets {
-    async fn put(
-        &self,
-        reference: &SecretRef,
-        secret: RedactedString,
-    ) -> Result<(), CredentialError> {
-        self.inner.put(reference, secret).await
-    }
-
+impl awaken_credential_vault::SecretRead for GatedSecrets {
     async fn get(&self, reference: &SecretRef) -> Result<RedactedString, CredentialError> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         if self.armed.load(Ordering::SeqCst) {
@@ -79,6 +71,29 @@ impl SecretStore for GatedSecrets {
         let value = self.inner.get(reference).await;
         self.completed_reads.fetch_add(1, Ordering::SeqCst);
         value
+    }
+}
+
+#[async_trait::async_trait]
+impl SecretStore for GatedSecrets {
+    fn prepare_secret_read(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<
+        std::sync::Arc<dyn awaken_credential_vault::SecretRead>,
+        awaken_credential_vault::CredentialError,
+    > {
+        Ok(awaken_credential_vault::prepare_fixture_read(
+            self, resource,
+        )?)
+    }
+
+    async fn put(
+        &self,
+        reference: &SecretRef,
+        secret: RedactedString,
+    ) -> Result<(), CredentialError> {
+        self.inner.put(reference, secret).await
     }
 
     async fn delete(&self, reference: &SecretRef) -> Result<(), CredentialError> {

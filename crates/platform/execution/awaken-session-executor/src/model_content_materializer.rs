@@ -45,6 +45,16 @@ impl ResourceModelContentMaterializer {
         self.reader_session_id = session_id;
         self
     }
+
+    pub(crate) fn for_claim(&self, claim: &RunClaim) -> Self {
+        Self::new(
+            self.source.clone(),
+            self.workspace_id.clone(),
+            self.thread_id.clone(),
+            Some(claim.clone()),
+        )
+        .with_reader_session(self.reader_session_id.clone())
+    }
 }
 
 #[async_trait::async_trait]
@@ -267,11 +277,10 @@ mod tests {
         ResourceModelContentMaterializer::new(source, "workspace-a", "thread-a", None)
     }
 
-    /// Causes: C1=the Run carries an exact claim (Run ID, owner, epoch);
-    /// C2=no claim. Constraint: C1 and C2 are exclusive. Effects: E1=the
-    /// existing Resource fence wraps the unchanged C1 claim; E2=C2 has no
-    /// authority. Decision table: R1=C1 -> E1, R2=C2 -> E2. This also keeps
-    /// the Host's Resource port bound to the contract-owned fence type.
+    /// Decision rules: R1 with no claim the direct materializer has no Run
+    /// fence; R2 a claimed attempt gives the File port its exact Run claim;
+    /// R3 a resumed attempt supplies its new epoch for the same Run and owner,
+    /// preserving workspace, thread and reader without mutating R2's fence.
     #[test]
     fn model_content_authority_uses_the_exact_contract_run_claim() {
         let source = Arc::new(Source {
@@ -285,18 +294,27 @@ mod tests {
             owner: "worker-a".into(),
             epoch: 7,
         };
-        let claimed = ResourceModelContentMaterializer::new(
-            source.clone(),
-            "workspace-a",
-            "thread-a",
-            Some(claim.clone()),
-        );
+        let direct = materializer(source).with_reader_session(Some("reader".into()));
+        assert_eq!(direct.authority, None, "R1 unclaimed context");
+        let claimed = direct.for_claim(&claim);
+        let resumed_claim = RunClaim {
+            epoch: 8,
+            ..claim.clone()
+        };
+        let resumed = claimed.for_claim(&resumed_claim);
         assert_eq!(
             claimed.authority,
             Some(ResourceOperationFence::Run(claim)),
-            "R1/E1"
+            "R2 original attempt keeps its fence"
         );
-        assert_eq!(materializer(source).authority, None, "R2/E2");
+        assert_eq!(
+            resumed.authority,
+            Some(ResourceOperationFence::Run(resumed_claim)),
+            "R3 new epoch"
+        );
+        assert_eq!(resumed.workspace_id, direct.workspace_id);
+        assert_eq!(resumed.thread_id, direct.thread_id);
+        assert_eq!(resumed.reader_session_id, direct.reader_session_id);
     }
 
     /// Cause-effect graph and FMECA (model File materialization):

@@ -312,6 +312,7 @@ where
             );
         }
         let adopted_ready = adoption == SessionEnvironmentAdoptionDisposition::Ready;
+
         // Synchronization is the single ordering boundary between Control's
         // frozen projection and MCP effects. A first-use Environment has no
         // durable binding to adopt yet, but its stage still needs the exact Run

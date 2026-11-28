@@ -6,6 +6,7 @@ use awaken_time::WallClockExt as _;
 use std::sync::Arc;
 
 mod environment_ports;
+mod reply_stage;
 
 /// One explicit test composition over the existing SQLite Session authority.
 /// Select it before the Host is built; no Host-id registry or read-side seeding
@@ -380,13 +381,25 @@ impl ManagedSessionRootFixture {
             .await?;
         let id = awaken_session_types::SessionId::from(thread);
         let fingerprint = awaken_agent_contract::stable_fingerprint(&desired);
+        let expected_version = self
+            .repository
+            .get(&id)
+            .await
+            .map_err(|error| {
+                awaken_runtime_contract::runs::RunError::unavailable(error.to_string())
+            })?
+            .resources
+            .mutation_fingerprint()
+            .map_err(|error| {
+                awaken_runtime_contract::runs::RunError::unavailable(error.to_string())
+            })?;
         self.application(managed)
             .resource_manifests()
             .replace_session_resource_manifest(
                 &id,
                 awaken_session_application::ReplaceSessionResourceManifest {
                     resources: desired,
-                    expected_resource_revision: Some(projection.resource_revision),
+                    expected_resource_version: Some(expected_version),
                     idempotency_key: Some(format!("fixture-resource:{thread}:{fingerprint}")),
                     request_fingerprint: fingerprint,
                 },
@@ -1006,7 +1019,7 @@ mod retry_hint_tests {
             Arc::new(awaken_worker_registry::MemoryWorkerDirectory::default());
         let feed = host
             .coordination()
-            .dispatch_observation_source()
+            .coordinator_dispatch()
             .expect("M2 existing process dispatch feed");
         let admission = awaken_session_application::SessionExecutionAdmission::new(
             feed,

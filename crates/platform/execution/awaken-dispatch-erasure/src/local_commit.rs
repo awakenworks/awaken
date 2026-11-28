@@ -52,41 +52,11 @@ pub trait LocalCommit:
     + CommittedThreadView
     + RunRecoverySource
     + awaken_agent_contract::thread::read::lifecycle::RunLifecycleFeed
+    + crate::CommittedRunQueries
+    + awaken_dispatch_contract::ClaimedRunRecoverySource
     + Send
     + Sync
 {
-    async fn authoritative_run(&self, run_id: &RunId) -> Result<Option<RunRecord>, String>;
-
-    /// Read the latest Run for one logical Thread from the authority selected by
-    /// this adapter. Shared stores must not answer from a process-local
-    /// compatibility projection.
-    async fn authoritative_latest_run(
-        &self,
-        thread_id: &ThreadId,
-    ) -> Result<Option<RunRecord>, String>;
-
-    async fn authoritative_committed_messages(
-        &self,
-        thread_id: &ThreadId,
-    ) -> Result<Vec<Message>, String>;
-
-    async fn authoritative_transcript_page(
-        &self,
-        request: &TranscriptPageRequest,
-    ) -> Result<TranscriptPage, RunError>;
-
-    /// Read the complete committed state from the selected authority. Shared
-    /// stores must bypass a process-local projection because peer commits can
-    /// advance usage, tool, and lifecycle cells after this process starts.
-    async fn authoritative_committed_state(
-        &self,
-        thread_id: &ThreadId,
-    ) -> Result<Vec<StateCommand>, String>;
-
-    async fn authoritative_open_wait_for_thread(
-        &self,
-        thread: &ThreadId,
-    ) -> Result<Option<(RunId, ResumeTicket)>, String>;
 }
 
 /// The only policy seam added by [`LocalCommitAdapter`]. It selects whether
@@ -138,6 +108,19 @@ pub trait LocalCommitQueries<S: Sync>: Send + Sync {
         thread: &ThreadId,
     ) -> Result<Option<(RunId, ResumeTicket)>, String>;
 
+    fn prepare_claimed_recovery(
+        &self,
+        store: Arc<S>,
+        guard: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<Arc<dyn RunRecoverySource>, awaken_runtime_contract::runs::RunError>;
+
+    async fn recovery_snapshot(
+        &self,
+        store: &S,
+        thread: &ThreadId,
+        run: &RunId,
+    ) -> Result<RunRecoverySnapshot, RecoveryError>;
+
     async fn events_after(
         &self,
         store: &S,
@@ -182,7 +165,7 @@ impl<S> LocalCommitAdapter<S, ProjectedQueries> {
 #[async_trait::async_trait]
 impl<S> LocalCommitQueries<S> for ProjectedQueries
 where
-    S: CheckpointReader + CommittedThreadView + Send + Sync,
+    S: CheckpointReader + CommittedThreadView + RunRecoverySource + Send + Sync + 'static,
 {
     async fn authoritative_run(
         &self,
@@ -224,6 +207,26 @@ where
         Ok(CommittedThreadView::open_wait_for_thread(store, thread))
     }
 
+    fn prepare_claimed_recovery(
+        &self,
+        store: Arc<S>,
+        guard: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<Arc<dyn RunRecoverySource>, awaken_runtime_contract::runs::RunError> {
+        // S already owns SDK recovery. Keep its exact Arc and original
+        // session-affinity behavior; do not construct another execution facade
+        // just to forward a read back to that same source.
+        guard.prepare_unshared_recovery(store)
+    }
+
+    async fn recovery_snapshot(
+        &self,
+        store: &S,
+        thread: &ThreadId,
+        run: &RunId,
+    ) -> Result<RunRecoverySnapshot, RecoveryError> {
+        store.recovery_snapshot(thread, run).await
+    }
+
     async fn events_after(
         &self,
         store: &S,
@@ -235,9 +238,9 @@ where
 }
 
 #[async_trait::async_trait]
-impl<S, Q> LocalCommit for LocalCommitAdapter<S, Q>
+impl<S, Q> crate::CommittedRunQueries for LocalCommitAdapter<S, Q>
 where
-    S: Coordinator + OperationCoordinator + CommittedThreadView + RunRecoverySource + Send + Sync,
+    S: RunRecoverySource + Send + Sync,
     Q: LocalCommitQueries<S>,
 {
     async fn authoritative_run(&self, run_id: &RunId) -> Result<Option<RunRecord>, String> {
@@ -290,6 +293,33 @@ where
             .authoritative_open_wait_for_thread(self.store.as_ref(), thread)
             .await
     }
+}
+
+impl<S, Q> awaken_dispatch_contract::ClaimedRunRecoverySource for LocalCommitAdapter<S, Q>
+where
+    S: RunRecoverySource + Send + Sync + 'static,
+    Q: LocalCommitQueries<S> + 'static,
+{
+    fn prepare_claimed_recovery(
+        self: Arc<Self>,
+        guard: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<Arc<dyn RunRecoverySource>, awaken_runtime_contract::runs::RunError> {
+        self.queries
+            .prepare_claimed_recovery(self.store.clone(), guard)
+    }
+}
+
+impl<S, Q> LocalCommit for LocalCommitAdapter<S, Q>
+where
+    S: Coordinator
+        + OperationCoordinator
+        + CommittedThreadView
+        + RunRecoverySource
+        + Send
+        + Sync
+        + 'static,
+    Q: LocalCommitQueries<S> + 'static,
+{
 }
 
 // All delegation for a Coordinator-owned commit source is centralized here so
@@ -354,7 +384,7 @@ where
 impl<S, Q> RunRecoverySource for LocalCommitAdapter<S, Q>
 where
     S: RunRecoverySource + Send + Sync,
-    Q: Send + Sync,
+    Q: LocalCommitQueries<S>,
 {
     async fn thread_store_cursor(
         &self,
@@ -395,9 +425,8 @@ where
         thread_id: &ThreadId,
         claimed_run_id: &RunId,
     ) -> Result<RunRecoverySnapshot, RecoveryError> {
-        self.store
-            .as_ref()
-            .recovery_snapshot(thread_id, claimed_run_id)
+        self.queries
+            .recovery_snapshot(self.store.as_ref(), thread_id, claimed_run_id)
             .await
     }
 }

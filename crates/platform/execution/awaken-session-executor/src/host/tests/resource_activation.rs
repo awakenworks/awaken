@@ -118,6 +118,15 @@ async fn filesystem_free_session_projects_multiple_memories_as_semantic_tools() 
     // physical Session's frozen delivery and tool projection; M7=C1+C2+
     // unpublished WebFetch -> E5. Constraint K1 a rebuild may replace only
     // process-local Runtime state, never the Session-owned delivery decision.
+    // M8: run the same actual read/write/CAS and cold rebuild against both
+    // generated and immutable publications. Generated snapshots own descriptors;
+    // immutable snapshots use exactly one Session plugin without mutation.
+    for published in [false, true] {
+        assert_semantic_memory_session(published).await;
+    }
+}
+
+async fn assert_semantic_memory_session(published: bool) {
     use awaken_agent_contract::{
         ToolExecutionPolicy, ToolPermissionRequirement, ToolPolicyOverride, ToolsetPolicy,
         ToolsetSource,
@@ -167,11 +176,18 @@ async fn filesystem_free_session_projects_multiple_memories_as_semantic_tools() 
     let model = Arc::new(SemanticMemoryModel {
         fetch_url: Mutex::new(None),
     });
-    let host = (crate::host::with_test_resource_validation(
+    let mut dependencies = crate::host::with_test_resource_validation(
         crate::SessionExecutorBuilder::ephemeral(model.clone(), "stub").await,
-    ))
-    .build()
-    .expect("validated Host dependencies");
+    );
+    if published {
+        let snapshot = awaken_runtime_contract::ExecutableAgentSnapshot::builder("assistant")
+            .model(test_model_binding())
+            .build();
+        dependencies = dependencies.with_agent_publications(Arc::new(
+            awaken_runtime_contract::StaticPublishedAgentSnapshots::try_new([snapshot]).unwrap(),
+        ));
+    }
+    let host = dependencies.build().expect("validated Host dependencies");
     let managed = managed_with_resource_source(host.clone());
     let store_a = "semantic-store-a";
     let store_b = "semantic-store-b";
@@ -292,14 +308,40 @@ async fn filesystem_free_session_projects_multiple_memories_as_semantic_tools() 
             .is_none(),
         "M1/E1 rejected file call cannot awaken Sandbox"
     );
-    assert!(
+    let has_read_memory = |context: &crate::host::SessionCtx| {
         context
             .config
             .resolved_spec
             .tool_descriptors
             .iter()
-            .any(|descriptor| descriptor.id == "read_memory"),
-        "M1/E3 model surface"
+            .any(|tool| tool.id == "read_memory")
+            || context
+                .attempt_context
+                .session_plugins
+                .iter()
+                .flat_map(|plugin| plugin.resolve().dynamic_tools)
+                .any(|tool| tool.descriptor().id == "read_memory")
+    };
+    assert!(has_read_memory(&context), "M1/E3 model surface");
+    assert_eq!(
+        context
+            .attempt_context
+            .session_plugins
+            .iter()
+            .filter(|plugin| plugin.manifest().id == "awaken.session.memory")
+            .count(),
+        usize::from(published),
+        "M8 one projection"
+    );
+    assert_eq!(
+        context
+            .config
+            .resolved_spec
+            .tool_descriptors
+            .iter()
+            .any(|tool| tool.id == "read_memory"),
+        !published,
+        "M8 immutable snapshot unchanged"
     );
     let runtime_read = run_prepared_session_messages(
         &managed,
@@ -481,12 +523,7 @@ async fn filesystem_free_session_projects_multiple_memories_as_semantic_tools() 
         "M6 keeps one delivery path"
     );
     assert!(
-        rebuilt
-            .config
-            .resolved_spec
-            .tool_descriptors
-            .iter()
-            .any(|descriptor| descriptor.id == "read_memory"),
+        has_read_memory(&rebuilt),
         "M6 preserves the Session-owned semantic Memory tools"
     );
     assert!(
@@ -1645,6 +1682,23 @@ async fn file_activation_rejects_bytes_that_do_not_match_the_file_id() {
 
     #[async_trait::async_trait]
     impl FileStore for CorruptFileStore {
+        fn prepare_file_store(
+            self: std::sync::Arc<Self>,
+            resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+        ) -> Result<
+            std::sync::Arc<dyn awaken_resource_contract::FileStore>,
+            awaken_resource_contract::FileStoreError,
+        > {
+            if resource.is_some() {
+                return Err(
+                    awaken_resource_contract::FileStoreError::AuthorityUnavailable {
+                        detail: "this fixture does not support retained File effects".into(),
+                    },
+                );
+            }
+            Ok(self)
+        }
+
         async fn put(&self, _bytes: &[u8]) -> Result<String, FileStoreError> {
             unreachable!("test only reads the corrupt entry")
         }

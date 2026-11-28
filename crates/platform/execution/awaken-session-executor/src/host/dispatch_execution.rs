@@ -364,9 +364,26 @@ impl ClaimedRunWorkers for ClaimedRunAssembly {
         &self,
         claimed: &Claimed,
     ) -> Result<Arc<DispatchWorker<AnyDispatchStore>>, Error> {
-        super::boundary_run::cancellation_worker(&self.assembly, claimed)
-            .await
-            .map(Arc::new)
+        super::boundary_run::claimed_boundary_worker(
+            &self.assembly,
+            claimed,
+            super::boundary_run::ClaimedBoundary::Cancellation,
+        )
+        .await
+        .map(Arc::new)
+    }
+
+    async fn remote_reattachment_worker(
+        &self,
+        claimed: &Claimed,
+    ) -> Result<Arc<DispatchWorker<AnyDispatchStore>>, Error> {
+        super::boundary_run::claimed_boundary_worker(
+            &self.assembly,
+            claimed,
+            super::boundary_run::ClaimedBoundary::RemoteReattachment,
+        )
+        .await
+        .map(Arc::new)
     }
 
     async fn root_worker(

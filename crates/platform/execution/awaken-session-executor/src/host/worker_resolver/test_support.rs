@@ -281,7 +281,7 @@ pub(super) fn complete_managed_test_host(
     managed: Arc<crate::ExecutorComponents>,
 ) -> Arc<crate::ExecutorComponents> {
     static APPLICATION: std::sync::OnceLock<
-        Arc<dyn awaken_session_execution_contract::SessionAgentCoordination>,
+        Arc<dyn awaken_session_execution_contract::RetainedSessionAgentCoordination>,
     > = std::sync::OnceLock::new();
     let application = APPLICATION.get_or_init(|| {
         Arc::new(crate::coordination::RecordingSessionAgentCoordination::default())

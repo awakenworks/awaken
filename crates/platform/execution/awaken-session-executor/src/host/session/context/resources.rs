@@ -41,8 +41,7 @@ pub(super) async fn acquire(
     thread: &str,
     plan: ContextPlan,
     requested_purpose: RuntimeContextPurpose,
-    force_defer_environment: bool,
-    recover_revoked_legacy: bool,
+    request: &super::super::SessionOpenRequest,
 ) -> Result<ContextResources, SessionExecutionError> {
     let installed = &plan.installed;
     let selected_agent = &plan.selected_agent;
@@ -62,15 +61,14 @@ pub(super) async fn acquire(
     // quiesced owner here, after frozen publication and local-placement
     // validation. Ordinary and remote-only contexts remain fail-closed.
     let realization = &host.realization_executor;
+    let peers = realization
+        .peers()
+        .with_environment_driver(request.environment_driver.as_ref());
     let exec = realization.environments();
-    if recover_revoked_legacy && !a2a_only {
+    if request.recover_revoked_legacy && !a2a_only {
         let provider = exec.session_environment_provider_for_thread(thread, provisioning)?;
-        exec.rebuild_claimed_legacy_environment_after_revocation(
-            realization.peers(),
-            thread,
-            provider,
-        )
-        .await?;
+        exec.rebuild_claimed_legacy_environment_after_revocation(peers, thread, provider)
+            .await?;
     }
     let retained = realization
         .sessions()
@@ -149,8 +147,9 @@ pub(super) async fn acquire(
     // dispatch is durable. It must still reject a deterministic substrate
     // mismatch before the Session activity opens; otherwise an impossible
     // mount remains `running` while the queue repeatedly relinquishes it.
-    if force_defer_environment && host.runs_local_dispatch_pool() && !a2a_only && !can_defer {
-        exec.validate_session_environment_substrate(realization.peers(), thread, provisioning)?;
+    if request.force_defer_environment && host.runs_local_dispatch_pool() && !a2a_only && !can_defer
+    {
+        exec.validate_session_environment_substrate(peers, thread, provisioning)?;
     }
     // Reservation is a projection-producing boundary, never an
     // Environment consumer. A cold Coordinator may legitimately know
@@ -180,10 +179,7 @@ pub(super) async fn acquire(
             let provider = exec.session_environment_provider_for_thread(thread, provisioning)?;
             Some(
                 exec.create_reserved_session_environment_under_lifecycle(
-                    lifecycle,
-                    realization.peers(),
-                    thread,
-                    provider,
+                    lifecycle, peers, thread, provider,
                 )
                 .await?,
             )
@@ -193,7 +189,7 @@ pub(super) async fn acquire(
         Some(environment) => Some(
             exec.ensure_published_environment_reconciled_under_lifecycle(
                 lifecycle,
-                realization.peers(),
+                peers,
                 thread,
                 environment,
             )

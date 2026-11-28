@@ -67,6 +67,101 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn driver_scope_restores_its_marker_without_releasing_the_held_phase() {
+        // C1 the canonical Host permit holds the current allocation; C2 entry
+        // records a Run-free driver; C3 a peer waits; C4 scope/permit drop.
+        // R1 C1+C2 => RunFree; R2 C3 waits through scope drop; R3 scope drop
+        // restores None before permit drop admits C3. No substitute lock is used.
+        let sessions = Arc::new(InstalledSessions::default());
+        let realizations = sessions.realizations();
+        let permit = realizations.acquire_realization("session").await.unwrap();
+        let scope = realizations
+            .enter_realization_driver(&permit, None)
+            .unwrap();
+        assert_eq!(
+            realizations
+                .read_realization("session", |r| r.execution().driver.clone())
+                .unwrap(),
+            Some(Some(crate::realization_state::RealizationDriver::RunFree))
+        );
+        let mut waiting = std::pin::pin!(realizations.acquire_realization("session"));
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending(), "R2");
+        drop(scope);
+        assert_eq!(
+            realizations
+                .read_realization("session", |r| r.execution().driver.clone())
+                .unwrap(),
+            Some(None),
+            "R3 marker restored"
+        );
+        assert!(
+            futures_util::poll!(waiting.as_mut()).is_pending(),
+            "R2 phase retained"
+        );
+        drop(permit);
+        assert!(
+            futures_util::poll!(waiting.as_mut()).is_ready(),
+            "R3 peer admitted"
+        );
+    }
+
+    #[tokio::test]
+    async fn driver_entry_rejects_removed_and_recreated_allocations_without_marker_writes() {
+        // C1 held allocation A is removed; C2 it remains absent or is recreated
+        // as B with its own Run-free scope. A attempts a distinct claimed
+        // marker so a write before refusal would be observable on B.
+        // R1 C1 => typed Unavailable and no
+        // installation; R2 C1+C2 => refusal without writing B. R3 dropping A's
+        // old scope cannot restore its marker into B; B's permit remains current.
+        for recreate in [false, true] {
+            let sessions = Arc::new(InstalledSessions::default());
+            let realizations = sessions.realizations();
+            let a = realizations.acquire_realization("session").await.unwrap();
+            let scope_a = realizations.enter_realization_driver(&a, None).unwrap();
+            sessions.remove("session");
+            let b = if recreate {
+                Some(realizations.acquire_realization("session").await.unwrap())
+            } else {
+                None
+            };
+            let scope_b = b
+                .as_ref()
+                .map(|b| realizations.enter_realization_driver(b, None).unwrap());
+            let stale_claim = awaken_worker_contract::RunClaim {
+                run_id: awaken_agent_contract::agent::run::Id("stale-a".into()),
+                owner: "worker-a".into(),
+                epoch: 1,
+            };
+            let error = realizations
+                .enter_realization_driver(&a, Some(&stale_claim))
+                .err()
+                .expect("R1/R2 stale A");
+            assert_eq!(error.code(), "session_realization_permit_stale");
+            let error = awaken_runtime_contract::runs::RunError::from(error);
+            assert_eq!(
+                error.kind,
+                awaken_runtime_contract::runs::RunErrorKind::Unavailable
+            );
+            assert_eq!(error.code, "session_realization_permit_stale");
+            drop(scope_a);
+            assert_eq!(
+                realizations
+                    .read_realization("session", |r| r.execution().driver.clone())
+                    .unwrap(),
+                recreate.then_some(Some(crate::realization_state::RealizationDriver::RunFree)),
+                "R1 no install / R2+R3 B unchanged"
+            );
+            if let Some(b) = &b {
+                assert!(
+                    crate::host::borrowed_permit_is_current(&sessions, "session", b).unwrap(),
+                    "R3"
+                );
+            }
+            drop((scope_b, b));
+        }
+    }
+
+    #[tokio::test]
     async fn a_recreated_installed_session_is_not_admitted_through_the_removed_allocation() {
         // Owner migration keeps the same Arc registry and three installed Session locks.
         // Both callers now enter the original with/permit kernel directly;

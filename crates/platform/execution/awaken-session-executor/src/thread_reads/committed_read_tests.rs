@@ -1,5 +1,7 @@
 //! Committed Thread reads through this executor's commit source: the
 //! resident-context reuse and lifecycle locking it adds to the reads.
+mod model_usage;
+
 use super::*;
 use awaken_agent_contract::agent::awaiting::{AwaitTarget, ResumeTicket};
 use awaken_agent_contract::agent::run::Id as RunId;
@@ -579,6 +581,7 @@ async fn child_recovery_snapshot_reuses_the_parent_commit_consistency_boundary()
             &awaken_session_types::SessionId::from(session_id),
             &child_id.0,
             &child_run,
+            None,
         )
         .await
         .expect("R2 ThreadReads exact read")
@@ -605,6 +608,7 @@ async fn child_recovery_snapshot_reuses_the_parent_commit_consistency_boundary()
                 &awaken_session_types::SessionId::from(session_id),
                 &child_id.0,
                 &RunId("snapshot-absent-run".into()),
+                None,
             )
             .await
             .expect("R2 absent exact read"),

@@ -162,6 +162,15 @@ impl SessionRealization {
         &self.execution
     }
 
+    /// Record the phase driver that now holds this Session's `phase`, returning
+    /// the one it replaces.
+    pub(crate) fn replace_driver(
+        &mut self,
+        driver: Option<RealizationDriver>,
+    ) -> Option<RealizationDriver> {
+        std::mem::replace(&mut self.execution.driver, driver)
+    }
+
     /// The execution authority state, for a change of that state alone.
     /// The execution authority state, for a test fixture's direct change. Production
     /// callers outside the realization use the named operations instead.
@@ -223,6 +232,8 @@ impl SessionRealization {
                 phase: self.execution.phase.clone(),
                 changed: self.execution.changed.clone(),
                 authority: self.execution.authority.clone(),
+                // The drive that holds `phase` is still in progress.
+                driver: self.execution.driver.clone(),
                 ..Default::default()
             },
             environment: EnvironmentHoldingState {
@@ -712,4 +723,35 @@ pub struct ExecutionAuthorityState {
     /// restart reassignment. The lease above remains the only projected fact;
     /// this notification carries no authority or parallel state.
     pub changed: Arc<tokio::sync::Notify>,
+    /// The Worker phase driver currently holding `phase`, with the dispatch
+    /// claim it serves. Absent between drives, when a Run's own tool, child or
+    /// context path publishes under the claim it installed at its resolve.
+    pub driver: Option<RealizationDriver>,
+}
+
+/// Who drives the Session's realization, and so which claim may write
+/// `RunDispatch.sandbox`. The installed Session can retain the claim of an
+/// already-settled Run; that claim never belongs to a later driver.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RealizationDriver {
+    /// A Run-free Worker preparation: it holds no claim and writes no raw
+    /// dispatch cache. A claimed Run copies the durable binding into its own
+    /// cache under its exact claim when it resolves.
+    RunFree,
+    /// A claimed Run's resolve, under its own exact claim.
+    Claimed(awaken_worker_contract::RunClaim),
+}
+
+impl RealizationDriver {
+    pub fn for_claim(claim: Option<&awaken_worker_contract::RunClaim>) -> Self {
+        claim.map_or(Self::RunFree, |claim| Self::Claimed(claim.clone()))
+    }
+
+    /// The driver's own claim; none for a Run-free driver.
+    pub fn claim(&self) -> Option<&awaken_worker_contract::RunClaim> {
+        match self {
+            Self::RunFree => None,
+            Self::Claimed(claim) => Some(claim),
+        }
+    }
 }

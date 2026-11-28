@@ -78,18 +78,15 @@ impl ChildRunLauncher {
                     SessionExecutionError::internal("child scheduling requires a dispatch binding")
                 })?,
                 commit: commit.clone(),
-                reader: commit.clone(),
                 owner: self.execution.lease_owner.as_str().to_owned(),
                 session_resources: self
                     .realization_executor
                     .staging()
                     .thread_resource_manifest(thread)?,
                 publication_source: Some(publication_source.clone()),
-                claimed_model_request_gate: self.capabilities.coordination_endpoint().map(
-                    |endpoint| {
-                        crate::coordination::claimed_model_request_gate_factory(endpoint, thread)
-                    },
-                ),
+                claimed_run_context: self.capabilities.coordination_endpoint().map(|endpoint| {
+                    crate::coordination::claimed_run_context_factory(endpoint, thread)
+                }),
             })
         } else {
             None

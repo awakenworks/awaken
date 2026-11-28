@@ -90,7 +90,7 @@ where
     assert!(matches!(
         awaken_dispatch_execution::DispatchWorker::from_binding(
             Arc::new(awaken_runtime::Runtime::new()), scheduler.binding.clone(),
-            scheduler.commit.clone(), scheduler.reader.clone(), "invalid-deployed-worker",
+            scheduler.commit.clone(), scheduler.commit.clone() as Arc<dyn CommittedThreadView>, "invalid-deployed-worker",
         ),
         Err(error) if error.to_string().contains("requires a committed recovery source")
     ));
@@ -273,7 +273,6 @@ async fn durable_child_permission_recovers_and_duplicate_resume_is_idempotent() 
         let path = path.clone();
         let commit = commit.clone();
         let local = local.clone();
-        let reader = memory.clone();
         async move {
             let dispatch = Arc::new(
                 awaken_dispatch::open_sqlite_dispatch_store(&path, clock.clone())
@@ -290,11 +289,10 @@ async fn durable_child_permission_recovers_and_duplicate_resume_is_idempotent() 
                 clock,
                 binding: DispatchBinding::coordinator(authority),
                 commit,
-                reader,
                 owner,
                 session_resources: None,
                 publication_source: None,
-                claimed_model_request_gate: None,
+                claimed_run_context: None,
             }
         }
     };
@@ -342,7 +340,6 @@ async fn local_postgres_child_permission_recovers_with_its_own_prefix() {
         let clock = clock.clone();
         let authority = authority.clone();
         let commit = commit.clone();
-        let reader = parent_reader.clone();
         async move {
             RunScheduler {
                 // None keeps R1-R4 on the original cold committed-read authority.
@@ -350,11 +347,10 @@ async fn local_postgres_child_permission_recovers_with_its_own_prefix() {
                 clock,
                 binding: DispatchBinding::coordinator(authority),
                 commit,
-                reader,
                 owner,
                 session_resources: None,
                 publication_source: None,
-                claimed_model_request_gate: None,
+                claimed_run_context: None,
             }
         }
     };
@@ -453,12 +449,12 @@ fn child_resume_keeps_the_answered_ticket_when_a_later_wait_is_observed() {
     assert_eq!(input.run_id, run);
     assert_eq!(input.thread_id, thread);
     assert_eq!(
-        input.context_messages, context,
+        input.delivery().unwrap().context_messages, context,
         "accepted context is not discarded"
     );
-    assert_eq!(input.result, result, "answer A is not rebuilt from wait B");
-    assert_eq!(input.correlation_id, ticket.correlation_id);
-    assert_ne!(input.correlation_id, latest.correlation_id);
+    assert_eq!(input.delivery().unwrap().result, result, "answer A is not rebuilt from wait B");
+    assert_eq!(input.delivery().unwrap().correlation_id, ticket.correlation_id);
+    assert_ne!(input.delivery().unwrap().correlation_id, latest.correlation_id);
     assert_eq!(
         input.message_id,
         "child-resume:child-frozen-ticket:answered-wait"

@@ -4,18 +4,28 @@
 //! Adapter exposing Host run/session orchestration through the neutral Run Ingress port.
 
 use awaken_agent_contract::agent::message::Message;
+use awaken_agent_contract::agent::run::Id as RunId;
+use awaken_dispatch_execution::durable_control::RunResidence;
 use awaken_session_execution_contract::{
     ApplicationError, DurableDispatchStatus, DurableRunOperations,
 };
+use awaken_session_run_delivery::application_error;
 
 use crate::session_execution_error::to_durable_error;
 
 #[async_trait::async_trait]
 impl DurableRunOperations for crate::SessionRuns {
-    async fn cancel(&self, thread: &str, run_id: &str) -> Result<(), ApplicationError> {
-        self.cancel_durable(thread, run_id)
+    async fn cancel(&self, _thread: &str, run_id: &str) -> Result<(), ApplicationError> {
+        self.require_durable_delivery().map_err(to_durable_error)?;
+        // The application records intent for the exact Run even when registered
+        // Workers own every attempt. Standalone inline cancellation retains its
+        // local-pool admission and live accelerator in `cancel_durable`.
+        self.threads
+            .durable_run_control()
+            .map_err(application_error)?
+            .cancel(&RunId(run_id.to_owned()), RunResidence::Elsewhere)
             .await
-            .map_err(to_durable_error)
+            .map_err(|error| application_error(error.into()))
     }
 
     async fn pause(&self, thread: &str, run_id: Option<&str>) -> Result<String, ApplicationError> {

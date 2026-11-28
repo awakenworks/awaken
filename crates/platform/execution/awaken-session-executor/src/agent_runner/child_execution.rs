@@ -123,10 +123,6 @@ pub(crate) struct RunScheduler {
     /// `RunClaim`; inheriting the parent's already-fenced coordinator would nest
     /// two claim guards and deadlock the shared dispatch authority.
     pub(crate) commit: Arc<awaken_session_run_delivery::SessionCommit>,
-    /// Read side of the same committed authority. Kept separately after trait
-    /// erasure so cancellation/recovery can make idempotency decisions from
-    /// committed child state after a process restart.
-    pub(crate) reader: Arc<dyn CommittedThreadView>,
     pub(crate) owner: String,
     /// Parent Session resource authority inherited by a child dispatch. The child
     /// keeps its own Run/thread lifecycle while executing in the parent's Session
@@ -137,10 +133,10 @@ pub(crate) struct RunScheduler {
     /// source; no execution path reopens the mutable host catalog.
     pub(crate) publication_source:
         Option<Arc<dyn awaken_runtime_contract::PublishedAgentSnapshotSource>>,
-    /// Rebind the existing Session model admission port to the child Worker's
-    /// own durable claim. The parent attempt's gate cannot authorize this Run.
-    pub(crate) claimed_model_request_gate:
-        Option<awaken_dispatch_execution::ClaimedModelRequestGateFactory>,
+    /// Rebind existing attempt-local Session ports to the child Worker's own
+    /// durable claim. The parent attempt cannot authorize this Run; child
+    /// composition removes primary-only coordination tools before rebinding.
+    pub(crate) claimed_run_context: Option<awaken_dispatch_execution::ClaimedRunContextFactory>,
 }
 
 impl RunScheduler {
@@ -153,7 +149,7 @@ impl RunScheduler {
         self.binding
             .local_owner()
             .is_some()
-            .then(|| self.reader.clone())
+            .then(|| self.commit.clone() as Arc<dyn CommittedThreadView>)
     }
 }
 
@@ -294,10 +290,12 @@ fn child_resume_input(command: ResumeCommand) -> PendingInput {
         ),
         run_id: command.run_id,
         thread_id: command.thread_id,
-        correlation_id: command.correlation_id,
+        payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+            command.correlation_id,
+            command.result,
+            command.context_messages,
+        ),
         available_at_ms: None,
-        context_messages: command.context_messages,
-        result: command.result,
     }
 }
 
@@ -508,12 +506,11 @@ pub(crate) async fn run_configured_agent_until_boundary(
             let (worker, worker_reader) = super::ChildWorkerFactory::parent_execution(
                 runtime,
                 &scheduler,
-                reader.clone(),
                 context.clone(),
                 adapters.credential_capabilities.clone(),
                 attempt_executor,
                 terminal_reads,
-            );
+            ).map_err(|error| AgentRunError::Configuration(error.to_string()))?;
             boundary_reader = worker_reader.clone();
             Ok::<_, AgentRunError>(match operation {
                 (Some(activation), None) => {
@@ -830,6 +827,9 @@ mod tests {
         // | R5 | boundary | Shared | yes/yes | E1+E4 configured plugin |
         // | R6 | boundary | Shared | yes/no | E5 fail closed |
         // | R7 | boundary | Shared | provider-server/restrictive policy | E6 capability-bound before inference |
+        // C7 parent context includes primary coordination tools. All successful
+        // rows additionally require E7: the actual child model request never
+        // exposes list_agents/send_message, even with inherited Session plugins.
         use awaken_agent_contract::{
             ToolExecutionPolicy, ToolPermissionRequirement, ToolPolicyOverride, ToolsetPolicy,
             ToolsetSource,
@@ -843,6 +843,13 @@ mod tests {
         #[async_trait::async_trait]
         impl LlmExecutor for SandboxWriteModel {
             async fn infer(&self, request: ChatRequest) -> LlmResult<ChatResponse> {
+                assert!(
+                    request
+                        .tools
+                        .iter()
+                        .all(|tool| tool.id != "list_agents" && tool.id != "send_message"),
+                    "C7/E7 child cannot inherit primary coordination"
+                );
                 self.inferences.fetch_add(1, Ordering::SeqCst);
                 let output = if request
                     .messages
@@ -939,12 +946,24 @@ mod tests {
         let parent_executor: Arc<dyn ToolExecutor> =
             Arc::new(RawToolRegistry::new(parent.rooted_tools()));
         let clock = awaken_time::system_clock();
+        let coordination: Arc<
+            dyn awaken_session_execution_contract::RetainedSessionAgentCoordination,
+        > = Arc::new(crate::coordination::RecordingSessionAgentCoordination::default());
         let context = || {
             let commit = Arc::new(MemoryCommitCoordinator::new(clock.clone()));
             RuntimeRunContext::new()
                 .with_commit(commit.clone())
                 .with_reader(commit)
                 .with_tool_executor(parent_executor.clone())
+                .with_session_plugin(crate::coordination::coordination_plugin(
+                    crate::coordination::CoordinationEndpoint::Local(
+                        crate::test_application_bindings::coordination_binding(
+                            coordination.clone(),
+                        ),
+                    ),
+                    "parent-thread",
+                    None,
+                ))
                 .with_inherited_toolsets(Some(
                     awaken_agent_contract::toolset::InheritedToolsets::with_caller(
                         Vec::new(),
@@ -1301,11 +1320,10 @@ mod tests {
                     commit: Arc::new(awaken_session_run_delivery::SessionCommit::Local(Arc::new(
                         crate::LocalCommitAdapter::projected_shared(commit.clone()),
                     ))),
-                    reader: commit.clone(),
                     owner: "child-worker".into(),
                     session_resources: None,
                     publication_source: None,
-                    claimed_model_request_gate: None,
+                    claimed_run_context: None,
                 })
             } else {
                 None

@@ -179,3 +179,18 @@ impl awaken_session_execution_contract::ClaimedSessionRealizationControl for Rem
         Ok(None)
     }
 }
+
+/// Assemble through the production factory, not a second test claim binder.
+pub(super) fn claimed_context(
+    endpoint: CoordinationEndpoint,
+    claim: &RunClaim,
+) -> awaken_runtime_contract::RuntimeRunContext {
+    let mut context = awaken_runtime_contract::RuntimeRunContext::new()
+        .with_model_request_gate(Arc::new(HostModelRequestGate::new(
+            endpoint.clone(),
+            "session",
+        )))
+        .with_session_plugin(coordination_plugin(endpoint.clone(), "session", None));
+    claimed_run_context_factory(endpoint, "session")(claim, &mut context);
+    context
+}

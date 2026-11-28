@@ -2015,23 +2015,24 @@ mod tests {
                 ),
             )),
             commit: commit.clone(),
-            reader: memory.clone(),
             owner: "child-holder".into(),
             session_resources: None,
             publication_source: None,
-            claimed_model_request_gate: None,
+            // C5 no extra attempt-context factory: exercise the same canonical
+            // child Worker and claimed terminal-read path, without a legacy gate.
+            claimed_run_context: None,
         };
         let executor: Arc<dyn awaken_runtime_contract::execution::RunAttemptExecutor> =
             runtime.clone();
         let (worker, _) = crate::agent_runner::ChildWorkerFactory::parent_execution(
             runtime,
             &scheduler,
-            memory.clone(),
             context,
             Default::default(),
             executor,
             reads,
-        );
+        )
+        .unwrap();
         let activation = awaken_runtime_contract::RunActivation::new(
             RunId("child-origin".into()),
             ThreadId("child".into()),
@@ -2717,6 +2718,7 @@ mod tests {
                     &awaken_session_execution_contract::SessionApplications::Local {
                         coordination: coordination.clone(),
                         background_runs: application.clone(),
+                        persistence: crate::test_application_bindings::persistence(),
                     },
                 )
                 .unwrap();

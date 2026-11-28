@@ -32,6 +32,13 @@ impl awaken_session_execution_contract::ChildRunCoordination for ChildRunCoordin
                 publication: self.session_runs.threads.publication(),
                 completion: &self.session_runs.completion,
                 commit,
+                persistence: self
+                    .capabilities
+                    .session_application
+                    .persistence_source()
+                    .map_err(|error| {
+                        awaken_runtime_contract::runs::RunError::unavailable(error.to_string())
+                    })?,
                 clock: self.session_runs.clock.as_ref(),
             },
             activity,

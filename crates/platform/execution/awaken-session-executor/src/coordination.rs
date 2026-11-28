@@ -4,7 +4,7 @@
 //! Both adapters route through the Session application's existing authority. A
 //! co-located Host reaches it through the executor's one
 //! [`SessionApplicationBinding`]; a database-less Worker
-//! uses the current dispatch claim and the existing authenticated
+//! uses its exact attempt claim and the existing authenticated
 //! [`awaken_session_execution_contract::ClaimedSessionCoordinationControl`] transport.
 
 use std::sync::{Arc, Weak};
@@ -81,36 +81,36 @@ impl crate::RunCapabilities {
     /// two existing admission/settlement roles on each Worker.
     pub(crate) fn dispatch_settlement_observer(
         &self,
+        recovery: Arc<dyn awaken_dispatch_contract::ClaimedRunRecoverySource>,
     ) -> Option<Arc<HostDispatchSettlementObserver>> {
         self.coordination_endpoint()
-            .map(|endpoint| Arc::new(HostDispatchSettlementObserver::new(endpoint)))
+            .map(|endpoint| Arc::new(HostDispatchSettlementObserver::new(endpoint, recovery)))
     }
 }
 
 impl CoordinationEndpoint {
-    /// The Session's current claim, read from the installed Sessions the
-    /// endpoint upgraded (`None` once they are released, which fails closed).
-    fn current_claim(
-        installed_sessions: Option<Arc<crate::installed_session::InstalledSessions>>,
-        session_id: &str,
+    fn coordination_claim<'a>(
+        installed_sessions: &Weak<crate::installed_session::InstalledSessions>,
         source_run_id: &str,
-    ) -> Result<(Arc<crate::installed_session::InstalledSessions>, RunClaim), ToolError> {
-        let installed_sessions = installed_sessions.ok_or_else(|| {
+        claimed: Option<&'a RunClaim>,
+    ) -> Result<
+        (
+            Arc<crate::installed_session::InstalledSessions>,
+            &'a RunClaim,
+        ),
+        ToolError,
+    > {
+        let installed_sessions = installed_sessions.upgrade().ok_or_else(|| {
             ToolError::DefinitiveFailure("Session coordination owner is unavailable".into())
         })?;
-        let claim = installed_sessions
-            .read_run(session_id, |run| run.dispatch_claim.clone())
-            .map_err(|error| ToolError::DefinitiveFailure(error.to_string()))?
-            .flatten()
-            .ok_or_else(|| {
-                ToolError::DefinitiveFailure(
-                    "Session coordination requires a current dispatch claim".to_string(),
-                )
-            })?;
+        let claim = claimed.ok_or_else(|| {
+            ToolError::DefinitiveFailure(
+                "Remote Session coordination requires its exact dispatch claim".into(),
+            )
+        })?;
         if claim.run_id.0 != source_run_id {
             return Err(ToolError::DefinitiveFailure(
-                "Session coordination source Run does not own the current dispatch claim"
-                    .to_string(),
+                "Session coordination source Run differs from its dispatch claim".to_string(),
             ));
         }
         Ok((installed_sessions, claim))
@@ -120,6 +120,7 @@ impl CoordinationEndpoint {
         &self,
         session_id: &awaken_session_types::SessionId,
         source_run_id: &str,
+        claimed: Option<&RunClaim>,
     ) -> Result<Vec<SessionAgentRosterEntry>, ToolError> {
         match self {
             Self::Local(application) => application
@@ -137,13 +138,10 @@ impl CoordinationEndpoint {
                 installed_sessions,
             } => {
                 // Retain the original owner until this control future finishes.
-                let (_owner, claim) = Self::current_claim(
-                    installed_sessions.upgrade(),
-                    session_id.as_str(),
-                    source_run_id,
-                )?;
+                let (_owner, claim) =
+                    Self::coordination_claim(installed_sessions, source_run_id, claimed)?;
                 control
-                    .list_session_agents(&claim, session_id.as_str())
+                    .list_session_agents(claim, session_id.as_str())
                     .await
                     .map_err(|error| ToolError::DefinitiveFailure(error.to_string()))
             }
@@ -198,6 +196,7 @@ impl CoordinationEndpoint {
         &self,
         source_run_id: &str,
         command: SessionAgentMessageCommand,
+        claimed: Option<&RunClaim>,
     ) -> Result<SessionAgentMessageReceipt, ToolError> {
         match self {
             Self::Local(application) => {
@@ -223,13 +222,10 @@ impl CoordinationEndpoint {
                 installed_sessions,
             } => {
                 // Retain the original owner until this control future finishes.
-                let (_owner, claim) = Self::current_claim(
-                    installed_sessions.upgrade(),
-                    command.session_id.as_str(),
-                    source_run_id,
-                )?;
+                let (_owner, claim) =
+                    Self::coordination_claim(installed_sessions, source_run_id, claimed)?;
                 control
-                    .send_session_agent_message(&claim, command)
+                    .send_session_agent_message(claim, command)
                     .await
                     .map_err(|error| ToolError::DefinitiveFailure(error.to_string()))
             }
@@ -264,21 +260,67 @@ impl HostModelRequestGate {
     }
 }
 
-/// Bind the existing Session gate once for each exact dispatch claim. The
-/// durable Worker invokes this factory in its canonical attempt-context seam;
-/// no Session-wide mutable claim cache is consulted for model admission.
-pub(crate) fn claimed_model_request_gate_factory(
+pub(crate) const COORDINATION_PLUGIN_ID: &str = "awaken.session.coordination";
+
+/// Project the builtin tools through the existing Session plugin owner. There
+/// is no static executable copy: each claimed attempt replaces this one plugin.
+pub(crate) fn coordination_plugin(
     endpoint: CoordinationEndpoint,
     session_id: impl Into<String>,
-) -> awaken_dispatch_execution::ClaimedModelRequestGateFactory {
+    claim: Option<RunClaim>,
+) -> Arc<dyn awaken_runtime_contract::plugin::Plugin> {
+    let coordinator = Arc::new(HostAgentCoordinator {
+        endpoint,
+        session_id: session_id.into(),
+        claim,
+    });
+    Arc::new(
+        crate::session_tools::SessionToolPlugin::new(
+            COORDINATION_PLUGIN_ID,
+            awaken_ext_builtin_tools::builtin_tools()
+                .into_iter()
+                .filter(|tool| tool.toolset() == awaken_ext_builtin_tools::Toolset::Coordination)
+                .map(awaken_ext_builtin_tools::BuiltinTool::into_descriptor)
+                .collect(),
+            awaken_ext_builtin_tools::coordination_tools(coordinator),
+        )
+        .expect("builtin coordination descriptors and executors have identical ids"),
+    )
+}
+
+/// A separately dispatched or directly delegated child cannot inherit the
+/// primary Session's coordination capability. Other Session plugins survive.
+pub(crate) fn child_context(
+    mut context: awaken_runtime_contract::RuntimeRunContext,
+) -> awaken_runtime_contract::RuntimeRunContext {
+    context
+        .session_plugins
+        .retain(|plugin| plugin.manifest().id != COORDINATION_PLUGIN_ID);
+    context
+}
+
+/// Bind the existing Session ports once for each exact dispatch claim. The
+/// Worker invokes this factory at its canonical attempt-context seam; no
+/// Session-wide mutable claim cache supplies model or tool-call authority.
+pub(crate) fn claimed_run_context_factory(
+    endpoint: CoordinationEndpoint,
+    session_id: impl Into<String>,
+) -> awaken_dispatch_execution::ClaimedRunContextFactory {
     let session_id = session_id.into();
-    Arc::new(move |claim| {
-        let gate: Arc<dyn ModelRequestGate> = Arc::new(HostModelRequestGate::claimed(
-            endpoint.clone(),
-            session_id.clone(),
-            claim.clone(),
-        ));
-        gate
+    Arc::new(move |claim, context| {
+        if context.model_request_gate.is_some() {
+            context.model_request_gate = Some(Arc::new(HostModelRequestGate::claimed(
+                endpoint.clone(),
+                session_id.clone(),
+                claim.clone(),
+            )));
+        }
+        for plugin in &mut context.session_plugins {
+            if plugin.manifest().id == COORDINATION_PLUGIN_ID {
+                *plugin =
+                    coordination_plugin(endpoint.clone(), session_id.clone(), Some(claim.clone()));
+            }
+        }
     })
 }
 
@@ -312,11 +354,24 @@ impl ModelRequestGate for HostModelRequestGate {
 
 pub(crate) struct HostAgentCoordinator {
     endpoint: CoordinationEndpoint,
+    session_id: String,
+    claim: Option<RunClaim>,
 }
 
 impl HostAgentCoordinator {
-    pub(crate) fn new(endpoint: CoordinationEndpoint) -> Self {
-        Self { endpoint }
+    fn validate_source(&self, thread_id: &str, run_id: &str) -> Result<(), ToolError> {
+        if thread_id != self.session_id
+            || run_id.trim().is_empty()
+            || self
+                .claim
+                .as_ref()
+                .is_some_and(|claim| claim.run_id.0 != run_id)
+        {
+            return Err(ToolError::DefinitiveFailure(
+                "Agent coordination requires its bound primary Session and Run".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -339,15 +394,12 @@ impl AgentCoordinator for HostAgentCoordinator {
         &self,
         request: AgentListRequest,
     ) -> Result<Vec<AgentRosterEntry>, ToolError> {
-        if request.source_thread_id.trim().is_empty() || request.source_run_id.trim().is_empty() {
-            return Err(ToolError::DefinitiveFailure(
-                "Agent roster lookup requires Runtime-owned source coordinates".into(),
-            ));
-        }
+        self.validate_source(&request.source_thread_id, &request.source_run_id)?;
         self.endpoint
             .list(
-                &awaken_session_types::SessionId::from(request.source_thread_id),
+                &awaken_session_types::SessionId::from(&self.session_id),
                 &request.source_run_id,
+                self.claim.as_ref(),
             )
             .await
             .map(|entries| {
@@ -366,7 +418,8 @@ impl AgentCoordinator for HostAgentCoordinator {
         &self,
         request: AgentMessageRequest,
     ) -> Result<AgentMessageReceipt, ToolError> {
-        let session_id = request.source_thread_id.clone();
+        self.validate_source(&request.source_thread_id, &request.source_run_id)?;
+        let session_id = self.session_id.clone();
         let source_run_id = request.source_run_id.clone();
         let target = match request.target {
             AgentMessageTarget::Spawn { agent_id } => SessionAgentTarget::Spawn { agent_id },
@@ -390,6 +443,7 @@ impl AgentCoordinator for HostAgentCoordinator {
                     target,
                     message: request.message,
                 },
+                self.claim.as_ref(),
             )
             .await
             .map(|receipt| AgentMessageReceipt {
@@ -405,27 +459,58 @@ impl AgentCoordinator for HostAgentCoordinator {
 /// self-affine report continuation before its queue row can settle.
 pub(crate) struct HostDispatchSettlementObserver {
     endpoint: CoordinationEndpoint,
+    recovery: Arc<dyn awaken_dispatch_contract::ClaimedRunRecoverySource>,
 }
 
 impl HostDispatchSettlementObserver {
-    pub(crate) fn new(endpoint: CoordinationEndpoint) -> Self {
-        Self { endpoint }
+    pub(crate) fn new(
+        endpoint: CoordinationEndpoint,
+        recovery: Arc<dyn awaken_dispatch_contract::ClaimedRunRecoverySource>,
+    ) -> Self {
+        Self { endpoint, recovery }
     }
 
     fn local_observer(
+        &self,
         application: &SessionApplicationBinding,
     ) -> Result<awaken_session_run_delivery::SessionDispatchObserver, DispatchSettlementError> {
-        application
-            .agent_coordination()
-            .map(awaken_session_run_delivery::SessionDispatchObserver::new)
-            .map_err(|_| {
-                DispatchSettlementError("Session coordination application is unavailable".into())
-            })
+        let coordination = application.agent_coordination().map_err(|_| {
+            DispatchSettlementError("Session coordination application is unavailable".into())
+        })?;
+        let persistence = application.persistence_source().map_err(|_| {
+            DispatchSettlementError("Session persistence source is unavailable".into())
+        })?;
+        Ok(awaken_session_run_delivery::SessionDispatchObserver::new(
+            coordination,
+            persistence,
+            self.recovery.clone(),
+        ))
     }
 }
 
+mod claimed_persistence;
+
 #[async_trait::async_trait]
 impl awaken_dispatch_execution::SessionRunAdmissionObserver for HostDispatchSettlementObserver {
+    fn prepare_claimed_recovery(
+        &self,
+        guard: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<
+        Arc<dyn awaken_agent_contract::thread::read::recovery::RunRecoverySource>,
+        DispatchSettlementError,
+    > {
+        claimed_persistence::prepare_claimed_recovery(self, guard)
+    }
+    fn prepare_session_persistence(
+        &self,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<
+        awaken_session_application_contract::ClaimedSessionPersistence,
+        DispatchSettlementError,
+    > {
+        claimed_persistence::prepare_session_persistence(self, resource)
+    }
+
     async fn prepare_session_run_activity(
         &self,
         dispatch: &RunDispatch,
@@ -434,7 +519,7 @@ impl awaken_dispatch_execution::SessionRunAdmissionObserver for HostDispatchSett
     ) -> Result<Option<awaken_session_types::SessionRevision>, DispatchSettlementError> {
         match &self.endpoint {
             CoordinationEndpoint::Local(application) => awaken_dispatch_execution::SessionRunAdmissionObserver::prepare_session_run_activity(
-                &Self::local_observer(application)?, dispatch, claim, mode,
+                &self.local_observer(application)?, dispatch, claim, mode,
             ).await,
             // The authenticated Coordinator prepares outside its own guard;
             // a remote Worker can never supply a trusted root revision.
@@ -447,7 +532,10 @@ impl awaken_dispatch_execution::SessionRunAdmissionObserver for HostDispatchSett
         dispatch: &RunDispatch,
         claim: &RunClaim,
         mode: SessionRunActivityAdmissionMode,
-        preparation: Option<awaken_session_execution_contract::PreparedSessionRunActivity>,
+        preparation: Option<(
+            awaken_session_execution_contract::PreparedSessionRunActivity,
+            awaken_session_application_contract::PreparedSessionPersistence,
+        )>,
     ) -> Result<SessionRunActivityAdmission, DispatchSettlementError> {
         let Some(session) =
             awaken_session_run_delivery::SessionDispatchObserver::activity_session(dispatch, claim)
@@ -457,7 +545,7 @@ impl awaken_dispatch_execution::SessionRunAdmissionObserver for HostDispatchSett
         match &self.endpoint {
             CoordinationEndpoint::Local(application) => {
                 awaken_dispatch_execution::SessionRunAdmissionObserver::admit_session_run_activity(
-                    &Self::local_observer(application)?,
+                    &self.local_observer(application)?,
                     dispatch,
                     claim,
                     mode,
@@ -465,16 +553,24 @@ impl awaken_dispatch_execution::SessionRunAdmissionObserver for HostDispatchSett
                 )
                 .await
             }
-            CoordinationEndpoint::Remote { control, .. } => control
-                .admit_session_run_activity(
-                    claim,
-                    &session.0,
-                    &dispatch.activation.snapshot.root_agent_id.0,
-                    dispatch.run_id(),
-                    mode,
-                )
-                .await
-                .map_err(|error| DispatchSettlementError(error.to_string())),
+            CoordinationEndpoint::Remote { control, .. } => {
+                if preparation.is_some() {
+                    return Err(DispatchSettlementError(
+                        "remote coordination selects persistence at its authoritative server"
+                            .into(),
+                    ));
+                }
+                control
+                    .admit_session_run_activity(
+                        claim,
+                        &session.0,
+                        &dispatch.activation.snapshot.root_agent_id.0,
+                        dispatch.run_id(),
+                        mode,
+                    )
+                    .await
+                    .map_err(|error| DispatchSettlementError(error.to_string()))
+            }
         }
     }
 }
@@ -491,6 +587,9 @@ impl DispatchSettlementObserver for HostDispatchSettlementObserver {
         claim: &RunClaim,
         state: &awaken_agent_contract::agent::run::RunState,
         cancellation_requested: bool,
+        _prefix: Option<
+            std::sync::Arc<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
+        >,
     ) -> Result<(), DispatchSettlementError> {
         let Some(command) = awaken_session_run_delivery::SessionDispatchObserver::boundary_command(
             dispatch,
@@ -503,7 +602,7 @@ impl DispatchSettlementObserver for HostDispatchSettlementObserver {
         };
         match &self.endpoint {
             CoordinationEndpoint::Local(application) => {
-                Self::local_observer(application)?
+                self.local_observer(application)?
                     .settle_boundary(command)
                     .await
             }
@@ -532,7 +631,7 @@ impl DispatchSettlementObserver for HostDispatchSettlementObserver {
         };
         match &self.endpoint {
             CoordinationEndpoint::Local(application) => {
-                Self::local_observer(application)?
+                self.local_observer(application)?
                     .finalize_boundary(command)
                     .await
             }
@@ -691,8 +790,46 @@ impl SessionAgentCoordination for RecordingSessionAgentCoordination {
 }
 
 #[cfg(test)]
+#[async_trait::async_trait]
+impl awaken_session_execution_contract::RetainedSessionAgentCoordination
+    for RecordingSessionAgentCoordination
+{
+    // The recorder's existing base error grades and boundary counters remain
+    // their owners. Invoking an unused selected-source entry is a fixture error,
+    // not permission to fabricate a scoped admission or completion receipt.
+    async fn admit_claimed_session_model_request(
+        &self,
+        _: &awaken_session_types::SessionId,
+        _: &awaken_agent_contract::agent::thread::Id,
+        _: &awaken_agent_contract::agent::run::Id,
+        _: awaken_session_application_contract::ClaimedSessionPersistence,
+        _: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        _condition: Option<&awaken_session_types::SessionPublicationCondition>,
+    ) -> Result<
+        awaken_session_execution_contract::SessionModelAdmissionCompletion,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        panic!("unused retained recorder model admission role was invoked")
+    }
+
+    async fn admit_claimed_prepared_session_run_activity(
+        &self,
+        _: &awaken_session_types::SessionId,
+        _: &awaken_agent_contract::agent::run::Id,
+        _: awaken_session_execution_contract::SessionRunActivityAdmissionMode,
+        _: awaken_session_execution_contract::PreparedSessionRunActivity,
+        _: awaken_session_application_contract::PreparedSessionPersistence,
+    ) -> Result<
+        awaken_session_execution_contract::SessionRunActivityAdmission,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        panic!("unused retained recorder prepared activity role was invoked")
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use super::test_support::RemoteControl;
+    use super::test_support::{RemoteControl, claimed_context};
     use super::*;
     use awaken_agent_contract::agent::run::{EndCause, Id as RunId, RunState};
     use awaken_agent_contract::agent::thread::Id as ThreadId;
@@ -725,11 +862,12 @@ mod tests {
         // and projection on the default stack, before child execution starts.
         for cancel in [false, true] {
             let gate = Arc::new(AdmissionGate::default());
-            let application: Arc<dyn SessionAgentCoordination> =
-                Arc::new(RecordingSessionAgentCoordination {
-                    message_gate: Some(gate.clone()),
-                    ..Default::default()
-                });
+            let application: Arc<
+                dyn awaken_session_execution_contract::RetainedSessionAgentCoordination,
+            > = Arc::new(RecordingSessionAgentCoordination {
+                message_gate: Some(gate.clone()),
+                ..Default::default()
+            });
             let endpoint = CoordinationEndpoint::Local(
                 crate::test_application_bindings::coordination_binding(application.clone()),
             );
@@ -744,7 +882,7 @@ mod tests {
                 },
                 message: "work".into(),
             };
-            let mut send = Box::pin(endpoint.send("run", command));
+            let mut send = Box::pin(endpoint.send("run", command, None));
             tokio::select! {
                 biased;
                 result = &mut send => panic!("admission completed before release: {result:?}"),
@@ -822,7 +960,8 @@ mod tests {
                 .await
                 .expect("original commit");
             let application = Arc::new(RecordingSessionAgentCoordination::default());
-            let port: Arc<dyn SessionAgentCoordination> = application.clone();
+            let port: Arc<dyn awaken_session_execution_contract::RetainedSessionAgentCoordination> =
+                application.clone();
             crate::test_application_bindings::select_coordination(&host, port.clone())
                 .expect("late application binding");
             let resolver = crate::host::session_worker_resolver(&host.run_assembly, &host.dispatch)
@@ -916,7 +1055,9 @@ mod tests {
         // R2 same immutable selection/expired owner/remote transport present =>
         // failed Local for every consumer; no authority switch or rebind.
         let local = Arc::new(RecordingSessionAgentCoordination::default());
-        let local_port: Arc<dyn SessionAgentCoordination> = local.clone();
+        let local_port: Arc<
+            dyn awaken_session_execution_contract::RetainedSessionAgentCoordination,
+        > = local.clone();
         let host = (crate::SessionExecutorBuilder::ephemeral(Arc::new(EndpointModel), "stub")
             .await
             .with_session_control(Arc::new(RemoteControl::default())))
@@ -937,7 +1078,7 @@ mod tests {
         let observer = host
             .run_assembly
             .capabilities
-            .dispatch_settlement_observer()
+            .dispatch_settlement_observer(host.worker_recovery_source())
             .expect("B2/O1a");
         assert!(
             matches!(&observer.endpoint, CoordinationEndpoint::Local(_)),
@@ -973,6 +1114,7 @@ mod tests {
             .list(
                 &awaken_session_types::SessionId::from("expired"),
                 "source-run",
+                None,
             )
             .await
             .unwrap_err();
@@ -984,7 +1126,7 @@ mod tests {
         let observer = host
             .run_assembly
             .capabilities
-            .dispatch_settlement_observer()
+            .dispatch_settlement_observer(host.worker_recovery_source())
             .expect("R2/E1");
         assert!(
             matches!(&observer.endpoint, CoordinationEndpoint::Local(_)),
@@ -1018,10 +1160,11 @@ mod tests {
             control: control.clone(),
             installed_sessions: Arc::downgrade(&installed_sessions),
         };
-        let factory = claimed_model_request_gate_factory(endpoint.clone(), "session");
         installed_sessions.install_run("session", |run| run.dispatch_claim = Some(parent.clone()));
         assert_eq!(
-            factory(&child)
+            claimed_context(endpoint.clone(), &child)
+                .model_request_gate
+                .unwrap()
                 .admit_model_request(ModelRequestAdmissionRequest {
                     run_id: child.run_id.clone(),
                     thread_id: ThreadId("child-thread".into()),
@@ -1033,7 +1176,9 @@ mod tests {
         );
         installed_sessions.install_run("session", |run| run.dispatch_claim = Some(child.clone()));
         assert_eq!(
-            factory(&parent)
+            claimed_context(endpoint.clone(), &parent)
+                .model_request_gate
+                .unwrap()
                 .admit_model_request(ModelRequestAdmissionRequest {
                     run_id: parent.run_id.clone(),
                     thread_id: ThreadId("parent-thread".into()),
@@ -1044,7 +1189,9 @@ mod tests {
             "R1 parent ignores child installed Session"
         );
         assert!(
-            factory(&child)
+            claimed_context(endpoint.clone(), &child)
+                .model_request_gate
+                .unwrap()
                 .admit_model_request(ModelRequestAdmissionRequest {
                     run_id: parent.run_id.clone(),
                     thread_id: ThreadId("wrong".into()),
@@ -1102,10 +1249,15 @@ mod tests {
         let child = ThreadId("child".into());
         let run = RunId("child-run".into());
         let application = Arc::new(RecordingSessionAgentCoordination::default());
-        let application_port: Arc<dyn SessionAgentCoordination> = application.clone();
-        let observer = HostDispatchSettlementObserver::new(CoordinationEndpoint::Local(
-            crate::test_application_bindings::coordination_binding(application_port.clone()),
-        ));
+        let application_port: Arc<
+            dyn awaken_session_execution_contract::RetainedSessionAgentCoordination,
+        > = application.clone();
+        let observer = HostDispatchSettlementObserver::new(
+            CoordinationEndpoint::Local(crate::test_application_bindings::coordination_binding(
+                application_port.clone(),
+            )),
+            crate::test_application_bindings::recovery(),
+        );
         let dispatch = RunDispatch::new(RunActivation::new(
             run.clone(),
             child.clone(),
@@ -1128,6 +1280,7 @@ mod tests {
                 &claim,
                 &RunState::Ended(EndCause::NaturalEnd),
                 false,
+                None,
             )
             .await
             .expect("O1");
@@ -1147,6 +1300,7 @@ mod tests {
                 &claim,
                 &RunState::Ended(EndCause::NaturalEnd),
                 true,
+                None,
             )
             .await
             .expect("O2");
@@ -1167,6 +1321,7 @@ mod tests {
                     &wrong,
                     &RunState::Ended(EndCause::NaturalEnd),
                     false,
+                    None,
                 )
                 .await
                 .is_err(),
@@ -1182,6 +1337,7 @@ mod tests {
                 &wrong,
                 &RunState::Ended(EndCause::NaturalEnd),
                 false,
+                None,
             )
             .await
             .expect("O4 ordinary synchronous/Advisor child is outside this observer");
@@ -1194,6 +1350,7 @@ mod tests {
                 &claim,
                 &RunState::Ended(EndCause::NaturalEnd),
                 false,
+                None,
             )
             .await
             .expect("O5 self-affine report transfers to the Session boundary");

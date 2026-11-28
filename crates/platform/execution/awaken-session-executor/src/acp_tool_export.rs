@@ -49,7 +49,6 @@ pub(crate) fn permission_guarded_tools(
 pub(crate) struct ClientExecutedAcpTools {
     pub(crate) descriptors: Vec<awaken_runtime_contract::resolved::ToolDescriptor>,
     pub(crate) executors: Vec<Arc<dyn RawTool>>,
-    pub(crate) ids: std::collections::HashSet<String>,
     pub(crate) requests: Option<Arc<AcpToolRequests>>,
     pub(crate) sender: tokio::sync::mpsc::Sender<ToolCall>,
 }
@@ -78,10 +77,6 @@ pub(crate) fn client_executed_tools(
         })
         .cloned()
         .collect::<Vec<_>>();
-    let ids = descriptors
-        .iter()
-        .map(|descriptor| descriptor.id.clone())
-        .collect::<std::collections::HashSet<_>>();
     // One arrival edge serves both Host and client tools. No MCP task enters an
     // Environment executor outside the Runtime-owned ToolBatch confluence.
     let (sender, requests) = acp_tool_arrivals(CLIENT_EXECUTED_TOOL_ARRIVAL_CAPACITY);
@@ -97,7 +92,6 @@ pub(crate) fn client_executed_tools(
     ClientExecutedAcpTools {
         descriptors,
         executors,
-        ids,
         requests: Some(requests),
         sender,
     }
@@ -107,7 +101,7 @@ pub(crate) fn client_executed_tools(
 /// returns Allow. It is deliberately volatile: durable truth is the approval
 /// ticket; a recovered ACP Step asks again and receives a fresh one-shot grant.
 pub(crate) struct AcpToolExecutionGrants {
-    exported: std::collections::HashSet<String>,
+    descriptors: Vec<awaken_runtime_contract::resolved::ToolDescriptor>,
     pending: awaken_sync::InvariantLock<Vec<(String, serde_json::Value)>>,
 }
 
@@ -117,21 +111,41 @@ impl AcpToolExecutionGrants {
     pub(crate) fn for_exports(
         descriptors: &[awaken_runtime_contract::resolved::ToolDescriptor],
     ) -> Self {
-        Self::new(
-            descriptors
-                .iter()
-                .filter(|descriptor| {
-                    descriptor.kind != awaken_runtime_contract::resolved::ToolKind::ClientExecuted
+        Self {
+            descriptors: descriptors.to_vec(),
+            pending: awaken_sync::InvariantLock::new(Vec::new()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(ids: impl IntoIterator<Item = String>) -> Self {
+        Self::for_exports(
+            &ids.into_iter()
+                .map(|id| {
+                    awaken_runtime_contract::resolved::ToolDescriptor::pinned(
+                        "fixture",
+                        id,
+                        "fixture export",
+                        serde_json::json!({"type":"object"}),
+                    )
                 })
-                .map(|descriptor| descriptor.id.clone()),
+                .collect::<Vec<_>>(),
         )
     }
 
-    pub(crate) fn new(ids: impl IntoIterator<Item = String>) -> Self {
-        Self {
-            exported: ids.into_iter().collect(),
-            pending: awaken_sync::InvariantLock::new(Vec::new()),
-        }
+    fn descriptor(&self, id: &str) -> Option<&awaken_runtime_contract::resolved::ToolDescriptor> {
+        let mut matching = self
+            .descriptors
+            .iter()
+            .filter(|descriptor| descriptor.id == id);
+        let descriptor = matching.next()?;
+        matching.next().is_none().then_some(descriptor)
+    }
+
+    fn host_export(&self, id: &str) -> bool {
+        self.descriptor(id).is_some_and(|descriptor| {
+            descriptor.kind != awaken_runtime_contract::resolved::ToolKind::ClientExecuted
+        })
     }
 
     /// | Rule | grant lock | matching pending grant | effect |
@@ -156,7 +170,7 @@ impl AcpToolExecutionGrants {
 
 impl awaken_runtime_contract::permission::PermissionGrantObserver for AcpToolExecutionGrants {
     fn on_allow(&self, call: &ToolCall) {
-        if !self.exported.contains(&call.tool_id) {
+        if !self.host_export(&call.tool_id) {
             return;
         }
         // A poisoned grant ledger records nothing; `consume` then refuses the
@@ -173,7 +187,6 @@ impl awaken_runtime_contract::permission::PermissionGrantObserver for AcpToolExe
 pub(crate) struct AcpToolContinuation {
     pub(crate) runtime: Arc<awaken_runtime::Runtime>,
     pub(crate) host_exports: Option<Arc<AcpToolExecutionGrants>>,
-    pub(crate) client_tools: std::collections::HashSet<String>,
     pub(crate) client_requests: Option<Arc<AcpToolRequests>>,
 }
 
@@ -183,17 +196,27 @@ impl awaken_runtime_contract::resume::OwnedToolContinuation for AcpToolContinuat
         &self,
         tool_id: &str,
     ) -> Option<awaken_agent_contract::agent::awaiting::ToolAwaitReason> {
-        if self.client_tools.contains(tool_id) {
-            Some(awaken_agent_contract::agent::awaiting::ToolAwaitReason::ClientExecution)
-        } else if self
-            .host_exports
-            .as_ref()
-            .is_some_and(|exports| exports.exported.contains(tool_id))
-        {
-            Some(awaken_agent_contract::agent::awaiting::ToolAwaitReason::Permission)
-        } else {
-            None
-        }
+        self.host_exports
+            .as_ref()?
+            .descriptor(tool_id)
+            .map(|descriptor| {
+                if descriptor.kind == awaken_runtime_contract::resolved::ToolKind::ClientExecuted {
+                    awaken_agent_contract::agent::awaiting::ToolAwaitReason::ClientExecution
+                } else {
+                    awaken_agent_contract::agent::awaiting::ToolAwaitReason::Permission
+                }
+            })
+    }
+
+    fn tool_review(
+        &self,
+        call: &ToolCall,
+    ) -> Option<awaken_agent_contract::agent::awaiting::ToolApprovalReview> {
+        let descriptor = self.host_exports.as_ref()?.descriptor(&call.tool_id)?;
+        Some(awaken_tool_contract::sensitive::capture_arguments(
+            &descriptor.parameters,
+            &call.arguments,
+        ))
     }
 
     async fn next_tool_execution(&self) -> Option<ToolCall> {
@@ -469,6 +492,72 @@ impl AcpToolExporter for RecordingAcpToolExporter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn continuation_captures_the_actual_frozen_export_schema_for_both_tool_owners() {
+        // X1 actual Host/client export schema -> the same canonical capture;
+        // X2 sensitive token -> masked, exact >2^53 number -> retained text;
+        // X3 absent/ambiguous export -> None, never a guessed schema/catalog.
+        // The original raw call and one-shot grant ledger remain untouched.
+        use awaken_agent_contract::agent::awaiting::{ToolApprovalReview, ToolAwaitReason};
+        use awaken_runtime_contract::{
+            resolved::ToolDescriptor, resume::OwnedToolContinuation as _,
+        };
+        let schema = serde_json::json!({"type":"object","properties":{
+            "token":{"type":"string","writeOnly":true},"amount":{"type":"integer"}}});
+        for client in [false, true] {
+            let descriptor = if client {
+                ToolDescriptor::client_executed("tool", "Client operation", schema.clone())
+            } else {
+                ToolDescriptor::pinned("host", "tool", "Actual exported operation", schema.clone())
+            };
+            let continuation = AcpToolContinuation {
+                runtime: Arc::new(awaken_runtime::Runtime::new()),
+                host_exports: Some(Arc::new(AcpToolExecutionGrants::for_exports(
+                    std::slice::from_ref(&descriptor),
+                ))),
+                client_requests: None,
+            };
+            let call = ToolCall {
+                tool_id: "tool".into(),
+                call_id: "call".into(),
+                arguments: serde_json::json!({"token":"private-execution-value","amount":9007199254740993_u64}), // awaken-allow(secret): test-only privacy sentinel, not a credential
+            };
+            assert_eq!(
+                continuation.tool_await_reason("tool"),
+                Some(if client {
+                    ToolAwaitReason::ClientExecution
+                } else {
+                    ToolAwaitReason::Permission
+                })
+            );
+            let Some(ToolApprovalReview::Arguments { arguments_json }) =
+                continuation.tool_review(&call)
+            else {
+                panic!("actual export needs captured arguments");
+            };
+            assert!(arguments_json.contains("9007199254740993"));
+            assert!(arguments_json.contains("[redacted]"));
+            assert!(!arguments_json.contains("private-execution-value"));
+            assert_eq!(call.arguments["token"], "private-execution-value");
+            assert!(
+                continuation
+                    .tool_review(&ToolCall {
+                        tool_id: "absent".into(),
+                        ..call.clone()
+                    })
+                    .is_none()
+            );
+            let ambiguous = AcpToolContinuation {
+                host_exports: Some(Arc::new(AcpToolExecutionGrants::for_exports(&[
+                    descriptor.clone(),
+                    descriptor,
+                ]))),
+                ..continuation
+            };
+            assert!(ambiguous.tool_review(&call).is_none());
+        }
+    }
 
     #[test]
     fn frozen_export_grants_exclude_client_and_unknown_tools() {
@@ -778,8 +867,13 @@ mod tests {
 
         let continuation = AcpToolContinuation {
             runtime: Arc::new(awaken_runtime::Runtime::new()),
-            host_exports: None,
-            client_tools: ["desktop_search".to_string()].into_iter().collect(),
+            host_exports: Some(Arc::new(AcpToolExecutionGrants::for_exports(&[
+                awaken_runtime_contract::resolved::ToolDescriptor::client_executed(
+                    "desktop_search",
+                    "fixture client",
+                    serde_json::json!({"type":"object"}),
+                ),
+            ]))),
             client_requests: None,
         };
         assert_eq!(
@@ -958,7 +1052,6 @@ mod tests {
                 let continuation = AcpToolContinuation {
                     runtime,
                     host_exports: Some(exports.clone()),
-                    client_tools: Default::default(),
                     client_requests: None,
                 };
                 assert_eq!(

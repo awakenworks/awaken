@@ -713,8 +713,11 @@ mod tests {
                 .expect("installed Sessions")
                 .unwrap()
                 .unwrap();
-            // R8 exact report Message and source Run bind the original continuation;
-            // a changed rendered name/body is not guessed from current configuration.
+            // R8 exact report Message and source Run bind the original continuation.
+            // R8a accepts the older missing marker. R8b accepts the empty V1
+            // marker added by current root lowering through the actual Dispatch
+            // receipt. R8c refuses a caller source, even an empty toolset, and
+            // a changed report body must still fail.
             let report = SessionAgentReportContinuation {
                 session_id: awaken_session_types::SessionId::from(&session_id),
                 source_thread_id: child_thread.clone(),
@@ -726,12 +729,35 @@ mod tests {
                     "Message from agent Child: original report",
                 ),
             };
-            let report_request = awaken_dispatch_contract::RunDispatch::new(RunActivation::new(
+            let report_activation = RunActivation::new(
                 report.run_id(),
                 ThreadId(report.session_id.to_string()),
                 before.snapshot.clone(),
                 vec![report.message.clone()],
-            ))
+            );
+            let admission = awaken_session_execution_contract::CoordinatedAdmissionRef::Report(
+                &report, &baseline,
+            );
+            assert!(
+                awaken_dispatch_execution::coordinated_activation_matches(
+                    &admission,
+                    &report_activation
+                ),
+                "R8a"
+            );
+            let foreign = report_activation.clone().with_inherited_toolsets(Some(
+                awaken_agent_contract::toolset::InheritedToolsets::with_caller(Vec::new(), None),
+            ));
+            assert!(
+                !awaken_dispatch_execution::coordinated_activation_matches(&admission, &foreign),
+                "R8c"
+            );
+            let report_request = awaken_dispatch_contract::RunDispatch::new(
+                awaken_dispatch_execution::placement::bind_root_tool_configuration_format(
+                    report_activation,
+                    true,
+                ),
+            )
             .for_session(ThreadId(report.session_id.to_string()))
             .with_session_activity_epoch(1);
             dispatch.enqueue(report_request).await.unwrap();

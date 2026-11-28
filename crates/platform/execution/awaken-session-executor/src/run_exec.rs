@@ -118,6 +118,15 @@ impl ArtifactHarvestAttemptExecutor {
 
 #[async_trait::async_trait]
 impl RunExecutor for ArtifactHarvestAttemptExecutor {
+    fn capabilities_for_activation(
+        &self,
+        activation: &RunActivation,
+    ) -> awaken_runtime_contract::execution::Result<
+        awaken_runtime_contract::execution::ExecutorCapabilities,
+    > {
+        self.inner.capabilities_for_activation(activation)
+    }
+
     async fn execute(
         &self,
         activation: RunActivation,
@@ -235,6 +244,15 @@ impl CaptureContextAttemptExecutor {
 
 #[async_trait::async_trait]
 impl RunExecutor for CaptureContextAttemptExecutor {
+    fn capabilities_for_activation(
+        &self,
+        activation: &RunActivation,
+    ) -> awaken_runtime_contract::execution::Result<
+        awaken_runtime_contract::execution::ExecutorCapabilities,
+    > {
+        self.inner.capabilities_for_activation(activation)
+    }
+
     async fn execute(
         &self,
         activation: RunActivation,
@@ -333,6 +351,18 @@ impl<'a> BoundRunExecutor<'a> {
 
 #[async_trait::async_trait]
 impl RunExecutor for BoundRunExecutor<'_> {
+    fn capabilities_for_activation(
+        &self,
+        _activation: &awaken_runtime_contract::RunActivation,
+    ) -> awaken_runtime_contract::execution::Result<
+        awaken_runtime_contract::execution::ExecutorCapabilities,
+    > {
+        // This Session delivery facade cannot synchronously observe its direct/durable activation leaf; use its original registry/Worker owner.
+        Err(awaken_runtime_contract::execution::Error::Resolution(
+        "This Session delivery facade cannot synchronously observe its direct/durable activation leaf; use its original registry/Worker owner.".into(),
+    ))
+    }
+
     async fn execute(
         &self,
         activation: RunActivation,
@@ -644,6 +674,16 @@ pub(crate) mod tests {
 
     #[async_trait::async_trait]
     impl RunExecutor for RecordingExecutor {
+        fn capabilities_for_activation(
+            &self,
+            _activation: &awaken_runtime_contract::RunActivation,
+        ) -> awaken_runtime_contract::execution::Result<
+            awaken_runtime_contract::execution::ExecutorCapabilities,
+        > {
+            // Fixed route-recording fixture; retain the existing declaration without incrementing effect counters.
+            Ok(self.capabilities())
+        }
+
         async fn execute(
             &self,
             _activation: RunActivation,
@@ -783,6 +823,16 @@ pub(crate) mod tests {
 
     #[async_trait::async_trait]
     impl RunExecutor for ReplacingClaimExecutor {
+        fn capabilities_for_activation(
+            &self,
+            _activation: &awaken_runtime_contract::RunActivation,
+        ) -> awaken_runtime_contract::execution::Result<
+            awaken_runtime_contract::execution::ExecutorCapabilities,
+        > {
+            // Fixed claim-replacement fixture; capability observation cannot replace the claim.
+            Ok(self.capabilities())
+        }
+
         async fn execute(
             &self,
             _activation: RunActivation,
@@ -822,6 +872,25 @@ pub(crate) mod tests {
     impl awaken_resource_contract::ArtifactPublisher<crate::ResourceOperationFence>
         for RecordingArtifactPublisher
     {
+        fn prepare_artifact_effects(
+            self: std::sync::Arc<Self>,
+            resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+        ) -> Result<
+            std::sync::Arc<
+                dyn awaken_resource_contract::ArtifactPublisher<crate::ResourceOperationFence>,
+            >,
+            awaken_resource_contract::ArtifactPublicationError,
+        > {
+            if resource.is_some() {
+                return Err(
+                    awaken_resource_contract::ArtifactPublicationError::AuthorityUnavailable {
+                        detail: "this fixture does not support retained File effects".into(),
+                    },
+                );
+            }
+            Ok(self)
+        }
+
         async fn capture(
             &self,
             workspace_id: &str,
@@ -875,6 +944,16 @@ pub(crate) mod tests {
 
     #[async_trait::async_trait]
     impl RunExecutor for FailingExecutor {
+        fn capabilities_for_activation(
+            &self,
+            _activation: &awaken_runtime_contract::RunActivation,
+        ) -> awaken_runtime_contract::execution::Result<
+            awaken_runtime_contract::execution::ExecutorCapabilities,
+        > {
+            // Fixed failing fixture; capability observation is separate from its unchanged execution failure.
+            Ok(self.capabilities())
+        }
+
         async fn execute(
             &self,
             _activation: RunActivation,

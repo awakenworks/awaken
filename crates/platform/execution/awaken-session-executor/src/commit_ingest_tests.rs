@@ -69,6 +69,26 @@ async fn apply_host_operation(
         .map_err(|error| SessionExecutionError::internal(error.to_string()))
 }
 
+/// Direct observer fixtures select one real committed prefix before calling
+/// the callback. Production ingress selects it under its claim guard; this
+/// test setup does not mint that authority or ask the callback to reread latest.
+async fn committed_prefix_for_observer(
+    host: &ExecutorComponents,
+    request: &RunDispatch,
+) -> Arc<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot> {
+    Arc::new(
+        host.thread_reads()
+            .session_thread_run_recovery_snapshot(
+                &request.session_thread_id().0,
+                request.thread_id(),
+                request.run_id(),
+                None,
+            )
+            .await
+            .expect("actual committed observer prefix from its original parent partition"),
+    )
+}
+
 fn claimed_memory_snapshot() -> (
     awaken_runtime_contract::ExecutableAgentSnapshot,
     ResolvedModelCandidate,
@@ -477,6 +497,9 @@ async fn remote_terminal_settlement_observation_is_coordinator_owned_and_idempot
         epoch: 1,
     };
     let observer = host.worker_memory_settlement_observer();
+    // R3/R4 consumes one actual terminal prefix selected outside the direct
+    // callback. Replaying the callback cannot reopen a newer transcript.
+    let prefix = committed_prefix_for_observer(&host, &dispatch).await;
     for rule in ["R3", "R4"] {
         observer
             .before_settle(
@@ -484,6 +507,7 @@ async fn remote_terminal_settlement_observation_is_coordinator_owned_and_idempot
                 &claim,
                 &RunState::Ended(EndCause::NaturalEnd),
                 false,
+                Some(prefix.clone()),
             )
             .await
             .unwrap_or_else(|error| panic!("{rule} settlement observation: {error}"));
@@ -561,7 +585,7 @@ async fn cold_durable_context_defers_terminal_delivery_to_guarded_settlement() {
     .build()
     .expect("validated Host dependencies");
     let managed = host.clone();
-    let application: Arc<dyn awaken_session_execution_contract::SessionAgentCoordination> =
+    let application: Arc<dyn awaken_session_execution_contract::RetainedSessionAgentCoordination> =
         Arc::new(crate::coordination::RecordingSessionAgentCoordination::default());
     crate::test_application_bindings::select_coordination(&managed, application.clone())
         .expect("C5 install canonical Session application authority");
@@ -655,6 +679,9 @@ async fn cold_durable_context_defers_terminal_delivery_to_guarded_settlement() {
     );
 
     let observer = host.worker_memory_settlement_observer();
+    // D2 captures committed truth without creating the resident Memory binding
+    // that this case proves must remain deferred to settlement.
+    let prefix = committed_prefix_for_observer(&host, &claimed.request).await;
     for rule in ["D2-fresh", "D2-replay"] {
         observer
             .before_settle(
@@ -662,6 +689,7 @@ async fn cold_durable_context_defers_terminal_delivery_to_guarded_settlement() {
                 &RunClaim::from(&claimed.lease),
                 &RunState::Ended(EndCause::NaturalEnd),
                 false,
+                Some(prefix.clone()),
             )
             .await
             .unwrap_or_else(|error| panic!("{rule} settlement observation: {error}"));
@@ -899,6 +927,9 @@ async fn claimed_child_commit_uses_guarded_parent_partition_and_logical_child_th
         "R4/E4 commit ingestion cannot publish Memory"
     );
     let observer = host.worker_memory_settlement_observer();
+    // R5/R6 keeps the actual parent partition and logical child identity in one
+    // prefix; it must not open a parallel child partition for either delivery.
+    let prefix = committed_prefix_for_observer(&host, &claimed.request).await;
     for rule in ["R5", "R6"] {
         observer
             .before_settle(
@@ -906,6 +937,7 @@ async fn claimed_child_commit_uses_guarded_parent_partition_and_logical_child_th
                 &RunClaim::from(&claimed.lease),
                 &RunState::Ended(EndCause::NaturalEnd),
                 false,
+                Some(prefix.clone()),
             )
             .await
             .unwrap_or_else(|error| panic!("{rule} child settlement observation: {error}"));
@@ -1118,6 +1150,14 @@ async fn retained_memory_settlement_observes_frozen_child_after_executor_release
             "commit ingestion must not perform terminal observation"
         );
         let observer = host.worker_memory_settlement_observer();
+        // Only enabled frozen Memory needs a prefix. Capture A before dropping
+        // the Host and retain this same immutable Arc for fresh/replay; absent,
+        // disabled and malformed binding cases keep their zero-prefix path.
+        let prefix = if rule == "frozen" {
+            Some(committed_prefix_for_observer(&host, &claimed.request).await)
+        } else {
+            None
+        };
         let facade = Arc::downgrade(&host);
         let installed_sessions = Arc::downgrade(&host.run_assembly.installed_sessions);
         let assembly = Arc::downgrade(&host.run_assembly);
@@ -1144,6 +1184,7 @@ async fn retained_memory_settlement_observes_frozen_child_after_executor_release
                     &RunClaim::from(&claimed.lease),
                     &RunState::Ended(EndCause::NaturalEnd),
                     false,
+                    prefix.clone(),
                 )
                 .await;
             match rule {

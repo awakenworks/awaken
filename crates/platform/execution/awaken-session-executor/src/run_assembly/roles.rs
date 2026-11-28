@@ -15,6 +15,23 @@ use awaken_session_configuration_contract::skill_delivery::skill_store_run_error
 
 #[async_trait::async_trait]
 impl awaken_session_execution_contract::RealizationRuntime for RunAssembly {
+    async fn bind_run_free_realization_driver(
+        &self,
+        permit: awaken_session_execution_contract::SessionRealizationPermit,
+    ) -> Result<awaken_session_execution_contract::SessionRealizationPermit, RunError> {
+        let realizations = self.installed_sessions.realizations();
+        let host_permit = realizations
+            .acquire_realization(permit.session_id().as_str())
+            .await
+            .map_err(RunError::from)?;
+        let driver = realizations
+            .enter_realization_driver(&host_permit, None)
+            .map_err(RunError::from)?;
+        // Tuple fields drop in declaration order: restore the marker before
+        // releasing Host phase, then release the original local exclusion.
+        Ok(permit.retain_owner((driver, host_permit)))
+    }
+
     fn observe_realization_request(
         &self,
     ) -> Result<awaken_lease_contract::authority::AuthorityProofStarted, RunError> {

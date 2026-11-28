@@ -22,13 +22,13 @@ awaken-dispatch-contract.workspace = true
 awaken-runtime-contract.workspace = true
 async-trait.workspace = true
 
-awaken-time = { workspace = true, optional = true }
+awaken-time.workspace = true
 awaken-store-inmem = { workspace = true, optional = true }
 awaken-worker-contract.workspace = true
 
 [features]
 default = []
-test-support = ["dep:awaken-time", "dep:awaken-store-inmem"]
+test-support = ["dep:awaken-store-inmem"]
 
 [dev-dependencies]
 awaken-time.workspace = true

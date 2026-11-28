@@ -146,17 +146,19 @@ impl McpStagingSession for Context {
     {
         Ok(None)
     }
-    fn frozen_agent(&self, _: &str) -> Result<Option<String>, RunError> {
-        Ok(Some("agent".into()))
-    }
-    async fn realize_environment(&self, _: &str, _: &str) -> Result<(), RunError> {
-        if let Some(gate) = &self.realization_gate {
-            gate.pause().await;
-        }
-        Err(RunError::unavailable_classified(
-            "fixture_realization_pending",
-            "exact original preparation remains pending",
-        ))
+    fn prepare_environment(
+        self: Arc<Self>,
+        _: String,
+    ) -> futures_util::future::BoxFuture<'static, Result<(), RunError>> {
+        Box::pin(async move {
+            if let Some(gate) = &self.realization_gate {
+                gate.pause().await;
+            }
+            Err(RunError::unavailable_classified(
+                "fixture_realization_pending",
+                "exact original preparation remains pending",
+            ))
+        })
     }
 }
 
@@ -422,8 +424,21 @@ async fn missing_stdio_reaper_is_rejected_before_environment_preparation() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn cancelled_stdio_waiter_retains_environment_preparation_until_the_original_drain_settles() {
+    cancelled_stdio_waiter_at_preparation_boundary(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancelled_stdio_waiter_before_first_stage_poll_still_prepares_and_drains() {
+    cancelled_stdio_waiter_at_preparation_boundary(true).await;
+}
+
+async fn cancelled_stdio_waiter_at_preparation_boundary(before_first_poll: bool) {
+    // C1 valid assigned stdio Stage; C2 drop its waiter before the child can
+    // poll (R1) or after the Environment operation enters its original gate
+    // (R2). In either row the child keeps its original staging allocation and
+    // a drain waits for that same preparation to finish.
     let slots = Slots::live();
     let mut mcp = McpSessions::new(None, awaken_time::system_clock());
     mcp.set_process_reaper(Arc::new(UnusedReaper));
@@ -436,19 +451,25 @@ async fn cancelled_stdio_waiter_retains_environment_preparation_until_the_origin
     let mut request = request("http://127.0.0.1:1/mcp");
     request.target =
         awaken_agent_contract::McpTarget::sandbox_stdio("fixture-command", vec![]).unwrap();
-    let sessions = mcp.clone();
-    let original_slots = slots.clone();
-    let input = request.clone();
-    let waiter = tokio::spawn(async move {
-        sessions
-            .stage_assigned_attachment(&original_slots, context, credentials, input)
-            .await
-    });
+    let mut waiter =
+        Box::pin(mcp.stage_assigned_attachment(&slots, context, credentials, request.clone()));
+    assert!(futures_util::poll!(waiter.as_mut()).is_pending());
+    let waiter = if before_first_poll {
+        // No other task can poll on this runtime before this test yields.
+        assert!(
+            mcp.projection(slots.as_ref(), &request.generation)
+                .unwrap()
+                .is_none()
+        );
+        drop(waiter);
+        None
+    } else {
+        Some(waiter)
+    };
     tokio::time::timeout(std::time::Duration::from_secs(10), gate.entered())
         .await
         .unwrap();
-    waiter.abort();
-    assert!(waiter.await.unwrap_err().is_cancelled());
+    drop(waiter);
     let original = mcp
         .projection(slots.as_ref(), &request.generation)
         .unwrap()

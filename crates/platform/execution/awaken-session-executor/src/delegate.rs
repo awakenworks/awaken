@@ -608,7 +608,12 @@ impl CancellableRunDelegationService for HostRunDelegationService {
             return Ok(());
         };
         if matches!(
-            scheduler.reader.run_state(&cancellation.child_run_id),
+            scheduler
+                .commit
+                .authoritative_run(&cancellation.child_run_id)
+                .await
+                .map_err(DelegationExecutionError::retryable)?
+                .map(|record| record.state),
             Some(awaken_agent_contract::agent::run::RunState::Ended(_))
         ) {
             return Ok(());
@@ -630,9 +635,10 @@ impl CancellableRunDelegationService for HostRunDelegationService {
             )
             .with_run_delegation(Arc::new(self.clone())),
         );
-        let worker = Arc::new(crate::agent_runner::ChildWorkerFactory::cancellation(
-            runtime, scheduler,
-        ));
+        let worker = Arc::new(
+            crate::agent_runner::ChildWorkerFactory::cancellation(runtime, scheduler)
+                .map_err(|error| DelegationExecutionError::retryable(error.to_string()))?,
+        );
         let Some(local) = scheduler.binding.local_owner() else {
             return Err(DelegationExecutionError::retryable(
                 "durable child cancellation requires Coordinator administration authority",
@@ -1244,11 +1250,10 @@ mod durable_cancel_tests {
             commit: Arc::new(awaken_session_run_delivery::SessionCommit::Local(Arc::new(
                 crate::LocalCommitAdapter::projected_shared(commit.clone()),
             ))),
-            reader: commit.clone(),
             owner: "advisor-child-owner".to_string(),
             session_resources: None,
             publication_source: None,
-            claimed_model_request_gate: None,
+            claimed_run_context: None,
         };
         let candidate = ResolvedModelCandidate::host(ModelBinding::new(
             "advisor-provider",
@@ -1510,11 +1515,10 @@ mod durable_cancel_tests {
             commit: Arc::new(awaken_session_run_delivery::SessionCommit::Local(Arc::new(
                 crate::LocalCommitAdapter::projected_shared(commit.clone()),
             ))),
-            reader: commit.clone(),
             owner: "child-owner".to_string(),
             session_resources: None,
             publication_source: None,
-            claimed_model_request_gate: None,
+            claimed_run_context: None,
         };
         let mut child_snapshot = crate::config::server_config(
             "researcher",

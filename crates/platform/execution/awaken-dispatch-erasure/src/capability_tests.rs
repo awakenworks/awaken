@@ -1,5 +1,6 @@
 //! Composition preserves one owner and genuine optional checkpoint identity.
 use super::*;
+use awaken_agent_contract::stream::checkpoint::StreamCheckpointStore;
 
 #[tokio::test]
 async fn erased_dispatch_retains_only_the_roles_selected_by_composition() {
@@ -31,7 +32,7 @@ async fn erased_dispatch_retains_only_the_roles_selected_by_composition() {
         "C4 durable authority retained"
     );
     assert!(
-        coordinator.stream_checkpoint_store().is_none(),
+        coordinator.stream_checkpoint_source().is_none(),
         "C3 disabled checkpoint"
     );
 
@@ -65,11 +66,14 @@ async fn erased_dispatch_retains_only_the_roles_selected_by_composition() {
         Arc::new(awaken_store_inmem::MemoryStreamCheckpointStore::new());
     let paired = AnyCoordinatorDispatch::from_durable_store(
         awaken_dispatch::MemoryDispatchStore::new(awaken_time::system_clock()),
-        Some(checkpoint.clone()),
+        Some(CheckpointSource::unshared(checkpoint.clone())),
     );
     require_continuation(&paired);
     assert!(
-        Arc::ptr_eq(&paired.stream_checkpoint_store().unwrap(), &checkpoint),
+        Arc::ptr_eq(
+            &paired.stream_checkpoint_source().unwrap().store(),
+            &checkpoint
+        ),
         "C3 exact enabled checkpoint"
     );
 }

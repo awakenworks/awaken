@@ -262,6 +262,7 @@ pub(super) fn bind_direct_child_credentials(
     mut context: RuntimeRunContext,
     adapters: &ChildExecutionAdapters,
 ) -> Result<RuntimeRunContext, AgentRunError> {
+    context = crate::coordination::child_context(context);
     let candidates = activation
         .snapshot
         .resolved_spec
@@ -572,6 +573,16 @@ mod tests {
 
     #[async_trait::async_trait]
     impl awaken_runtime_contract::execution::RunExecutor for AcpChildRecorder {
+        fn capabilities_for_activation(
+            &self,
+            _activation: &awaken_runtime_contract::RunActivation,
+        ) -> awaken_runtime_contract::execution::Result<
+            awaken_runtime_contract::execution::ExecutorCapabilities,
+        > {
+            // Fixed child recorder; capability observation does not choose or open a CLI.
+            Ok(self.capabilities())
+        }
+
         async fn execute(
             &self,
             _activation: RunActivation,

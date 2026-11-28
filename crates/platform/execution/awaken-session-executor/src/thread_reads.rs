@@ -161,6 +161,36 @@ impl awaken_session_run_delivery::SessionCommitSource for InstalledCommitSource 
         self.open_unlocked(session).await.map_err(to_run_error)
     }
 
+    fn claimed_recovery_source(
+        &self,
+        guard: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<Arc<dyn awaken_agent_contract::thread::read::recovery::RunRecoverySource>, RunError>
+    {
+        // Original authority first: do not acquire a resident lifecycle lock or
+        // hydrate an execution view while the pool's claim transaction is held.
+        self.authority.claimed_recovery_source(guard)
+    }
+
+    async fn open_claimed_queries(
+        &self,
+        session: &str,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Arc<dyn awaken_dispatch_erasure::CommittedRunQueries>, RunError> {
+        if resource.is_some() {
+            // Guarded calls cannot acquire a resident lifecycle lock or cold
+            // execution projection; the original selected authority owns SQL.
+            return self.authority.open_claimed_queries(session, resource).await;
+        }
+        match self.open_for_read(session).await?.as_ref() {
+            SessionCommit::Local(commit) => {
+                Ok(commit.clone() as Arc<dyn awaken_dispatch_erasure::CommittedRunQueries>)
+            }
+            SessionCommit::Remote(_) => Err(RunError::unavailable(
+                "a Worker projection is not original claimed query authority",
+            )),
+        }
+    }
+
     async fn durable_thread_exists(&self, thread: &str) -> Result<bool, RunError> {
         self.authority.durable_thread_exists(thread).await
     }

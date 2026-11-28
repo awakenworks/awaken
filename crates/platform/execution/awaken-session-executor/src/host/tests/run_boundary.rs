@@ -708,6 +708,16 @@ async fn host_application_decorator_wraps_the_complete_session_boundary() {
 
     #[async_trait::async_trait]
     impl RunExecutor for ObservingAttemptExecutor {
+        fn capabilities_for_activation(
+            &self,
+            activation: &awaken_runtime_contract::RunActivation,
+        ) -> awaken_runtime_contract::execution::Result<
+            awaken_runtime_contract::execution::ExecutorCapabilities,
+        > {
+            // Observe the same inner attempt as execute/resume; a decorator is not a leaf.
+            self.inner.capabilities_for_activation(activation)
+        }
+
         async fn execute(
             &self,
             activation: RunActivation,
@@ -1196,7 +1206,8 @@ async fn durable_resume_commands_read_committed_tickets_without_a_pool_or_enviro
                     let input = &pending[0].input;
                     assert_eq!(input.run_id, run, "R2 exact Run");
                     assert_eq!(
-                        input.correlation_id, ticket.correlation_id,
+                        input.delivery().unwrap().correlation_id,
+                        ticket.correlation_id,
                         "R2 exact ticket"
                     );
                     let expected = match decision {
@@ -1204,7 +1215,11 @@ async fn durable_resume_commands_read_committed_tickets_without_a_pool_or_enviro
                         Some(false) => ResumeResult::deny(None),
                         None => ResumeResult::Input("continue".into()),
                     };
-                    assert_eq!(input.result, expected, "R2 exact result");
+                    assert_eq!(
+                        input.delivery().unwrap().result,
+                        expected,
+                        "R2 exact result"
+                    );
                     assert_eq!(
                         dispatch.relay().await.unwrap(),
                         0,
@@ -1483,6 +1498,16 @@ async fn managed_primary_interrupt_recovers_the_active_dispatch_without_a_local_
 
     #[async_trait::async_trait]
     impl RunExecutor for RecordingRemoteAttempt {
+        fn capabilities_for_activation(
+            &self,
+            _activation: &awaken_runtime_contract::RunActivation,
+        ) -> awaken_runtime_contract::execution::Result<
+            awaken_runtime_contract::execution::ExecutorCapabilities,
+        > {
+            // Fixed replacement-cancellation fixture; this read cannot execute its opaque attempt.
+            Ok(self.capabilities())
+        }
+
         async fn execute(
             &self,
             _activation: RunActivation,
@@ -1788,6 +1813,16 @@ async fn run_capture_level_is_the_shared_decision_for_every_cause() {
     struct Observed(Mutex<Option<(ContentCapture, Option<DataSubjectId>)>>);
     #[async_trait::async_trait]
     impl RunExecutor for Observed {
+        fn capabilities_for_activation(
+            &self,
+            _activation: &awaken_runtime_contract::RunActivation,
+        ) -> awaken_runtime_contract::execution::Result<
+            awaken_runtime_contract::execution::ExecutorCapabilities,
+        > {
+            // Fixed capture-observation fixture; reading capabilities cannot capture or execute.
+            Ok(self.capabilities())
+        }
+
         async fn execute(
             &self,
             _activation: RunActivation,

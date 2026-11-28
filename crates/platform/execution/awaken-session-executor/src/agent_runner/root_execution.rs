@@ -187,11 +187,13 @@ async fn run_configured_agent_inner(
         .clone();
     // Configuration and committed Run truth are the admission authority. They
     // must be resolved before a Fresh provider can cause filesystem effects.
-    let mut ctx = context.ok_or_else(|| {
-        AgentRunError::Configuration(
-            "an Agent Run requires an explicitly owned commit/history context".to_string(),
-        )
-    })?;
+    let mut ctx = context
+        .map(crate::coordination::child_context)
+        .ok_or_else(|| {
+            AgentRunError::Configuration(
+                "an Agent Run requires an explicitly owned commit/history context".to_string(),
+            )
+        })?;
     if let Some(token) = cancellation {
         ctx = ctx.with_cancellation(token);
     }

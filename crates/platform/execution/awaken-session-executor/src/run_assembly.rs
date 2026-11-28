@@ -15,6 +15,7 @@
 mod mcp_attachment;
 mod roles;
 mod session_preparation;
+mod stdio_mcp;
 
 use std::sync::Arc;
 

@@ -321,16 +321,19 @@ impl crate::environment_holding::EnvironmentHolding {
         // rewrite `RunDispatch.sandbox`: the installed Session can legitimately retain the
         // preceding settled attempt's claim while an idle Session accepts a
         // live Resource generation. Create/Adopt/Rebuild remain the only raw
-        // dispatch-cache writers and retain their exact claim fence below.
+        // dispatch-cache writers and retain their exact claim fence below,
+        // under the driving Run's own claim only.
         let binds_deferred_dispatch = !matches!(
             effect.authorization.intent().kind(),
             SessionEnvironmentEffectKind::ResourceProjectionReservation { .. }
         );
+        let deferred_bind = binds_deferred_dispatch.then(|| {
+            self.bind_deferred_dispatch_before_publish(thread, &binding, peers.environment_driver)
+        });
         match &effect.authorization {
             SessionEnvironmentEffectAuthorization::Unowned { .. } => {
-                if binds_deferred_dispatch {
-                    self.bind_deferred_dispatch_before_publish(thread, &binding)
-                        .await?;
+                if let Some(bind) = deferred_bind {
+                    bind.await?;
                 }
                 return Ok(BoundSessionEnvironmentIdentity::LegacyDirect(
                     LegacyDirectEnvironmentProvenance::Direct(receipt),
@@ -368,9 +371,8 @@ impl crate::environment_holding::EnvironmentHolding {
             .map_err(RealizationError::Run)?;
         let committed_identity =
             BoundSessionEnvironmentIdentity::from_committed_receipt(&receipt, committed)?;
-        if binds_deferred_dispatch {
-            self.bind_deferred_dispatch_before_publish(thread, &binding)
-                .await
+        if let Some(bind) = deferred_bind {
+            bind.await
                 .map_err(|error| EnvironmentBindingPersistenceError {
                     error,
                     committed_identity: Some(committed_identity.clone()),
@@ -379,40 +381,49 @@ impl crate::environment_holding::EnvironmentHolding {
         Ok(committed_identity)
     }
 
-    pub async fn bind_deferred_dispatch_before_publish(
-        &self,
+    /// Select the driving claim before the caller awaits durable publication.
+    /// The returned operation binds only that claim through the Dispatch fence.
+    pub fn bind_deferred_dispatch_before_publish<'a>(
+        &'a self,
         thread: &str,
-        binding: &str,
-    ) -> Result<bool, RealizationError> {
-        let claim = self
-            .sessions
-            .modify_session(thread, |installed| installed.run.dispatch_claim().cloned())?
-            .flatten();
-        let Some(claim) = claim else {
-            return Ok(false);
+        binding: &'a str,
+        driver: Option<&crate::realization_state::RealizationDriver>,
+    ) -> impl std::future::Future<Output = Result<bool, RealizationError>> + use<'a> {
+        // The raw dispatch cache belongs to the claimed Run whose realization
+        // publishes this binding. A Run-free driver binds nothing (the next
+        // claimed resolve copies the durable binding under its own claim), and
+        // a claim a settled predecessor left installed never fences it.
+        let selected_claim = match driver {
+            Some(driver) => Ok(driver.claim().cloned()),
+            None => self.sessions.driving_dispatch_claim(thread),
         };
-        let outcome = self
-            .dispatch_execution
-            .as_ref()
-            .ok_or_else(|| {
-                RealizationError::invariant(
-                    "database-less Worker requires an injected dispatch binding",
-                )
-            })?
-            .bind_sandbox(&claim, binding)
-            .await
-            .map_err(|error| {
-                RealizationError::pending(
-                    PendingState::DispatchSandboxBindingUnavailable,
-                    error.to_string(),
-                )
-            })?;
-        if !outcome.applied() {
-            return Err(RealizationError::authority_lost(
-                AuthorityLoss::ClaimStale,
-                "deferred sandbox binding was fenced by a replacement claim",
-            ));
+        async move {
+            let Some(claim) = selected_claim? else {
+                return Ok(false);
+            };
+            let outcome = self
+                .dispatch_execution
+                .as_ref()
+                .ok_or_else(|| {
+                    RealizationError::invariant(
+                        "database-less Worker requires an injected dispatch binding",
+                    )
+                })?
+                .bind_sandbox(&claim, binding)
+                .await
+                .map_err(|error| {
+                    RealizationError::pending(
+                        PendingState::DispatchSandboxBindingUnavailable,
+                        error.to_string(),
+                    )
+                })?;
+            if !outcome.applied() {
+                return Err(RealizationError::authority_lost(
+                    AuthorityLoss::ClaimStale,
+                    "deferred sandbox binding was fenced by a replacement claim",
+                ));
+            }
+            Ok(true)
         }
-        Ok(true)
     }
 }

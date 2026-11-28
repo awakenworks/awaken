@@ -1,6 +1,6 @@
 //! Cached coordination capabilities borrow the original Session owner per call.
 
-use super::test_support::RemoteControl;
+use super::test_support::{RemoteControl, claimed_context};
 use super::*;
 use awaken_agent_contract::agent::{run::Id as RunId, thread::Id as ThreadId};
 use awaken_dispatch_execution::SessionRunAdmissionObserver as _;
@@ -110,12 +110,23 @@ enum Query {
 
 impl Query {
     async fn run(self, endpoint: &CoordinationEndpoint) -> Result<(), ToolError> {
+        self.run_with_claim(endpoint, Some(&claim())).await
+    }
+
+    async fn run_with_claim(
+        self,
+        endpoint: &CoordinationEndpoint,
+        claimed: Option<&RunClaim>,
+    ) -> Result<(), ToolError> {
         match self {
             Self::List => endpoint
-                .list(&"session".into(), "source-run")
+                .list(&"session".into(), "source-run", claimed)
                 .await
                 .map(|_| ()),
-            Self::Send => endpoint.send("source-run", message()).await.map(|_| ()),
+            Self::Send => endpoint
+                .send("source-run", message(), claimed)
+                .await
+                .map(|_| ()),
         }
     }
 
@@ -125,6 +136,189 @@ impl Query {
             Self::Send => "send",
         }
     }
+}
+
+async fn invoke_context_tool(
+    context: &awaken_runtime_contract::RuntimeRunContext,
+    query: Query,
+    run: &str,
+    thread: &str,
+) -> Result<awaken_tool_contract::tool::ToolOutput, ToolError> {
+    use awaken_tool_contract::tool::{ToolCall, ToolOperationContext, with_tool_operation_context};
+    let id = match query {
+        Query::List => "list_agents",
+        Query::Send => "send_message",
+    };
+    let plugin = context
+        .session_plugins
+        .iter()
+        .find(|p| p.manifest().id == COORDINATION_PLUGIN_ID)
+        .unwrap();
+    let tool = plugin
+        .resolve()
+        .dynamic_tools
+        .into_iter()
+        .find(|tool| tool.descriptor().id == id)
+        .unwrap();
+    with_tool_operation_context(
+        ToolOperationContext {
+            run_id: Some(RunId(run.into())),
+            thread_id: Some(ThreadId(thread.into())),
+            call_id: Some("call".into()),
+            operation_id: "operation".into(),
+            execution_scope: None,
+        },
+        tool.executable().invoke(ToolCall {
+            call_id: "call".into(),
+            tool_id: id.into(),
+            arguments: match query {
+                Query::List => serde_json::json!({}),
+                Query::Send => serde_json::json!({"agent_id":"child", "message":"check this"}),
+            },
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn attempt_plugin_rebinds_exact_tools_and_refuses_unclaimed_or_foreign_sources() {
+    // Causes: C1 shared Session slot is absent/another Run; C2 the attempt is
+    // unbound/matching/wrong Run/wrong primary thread; C3 command=list/send.
+    // Effects: E1 both real builtin executors pass their exact bound claim;
+    // E2 invalid coordinates fail before control I/O; E3 a reused base context
+    // stays unbound, and replacement neither duplicates the plugin nor changes
+    // its descriptors/recovery policy. Decision rows R1=C1+matching+C3=>E1/E3;
+    // R2=unbound+C3, R3=wrong Run+C3, R4=wrong thread+C3=>E2. Empty coordinates
+    // are R3/R4 boundary partitions, never model-authored authority.
+    let control = Arc::new(RemoteControl::default());
+    let host = remote_host(control.clone()).await;
+    let endpoint = host
+        .run_assembly
+        .capabilities
+        .coordination_endpoint()
+        .unwrap();
+    let other: Arc<dyn awaken_runtime_contract::plugin::Plugin> = Arc::new(
+        crate::session_tools::SessionToolPlugin::new("other-session-tools", Vec::new(), Vec::new())
+            .unwrap(),
+    );
+    let base = awaken_runtime_contract::RuntimeRunContext::new()
+        .with_session_plugin(coordination_plugin(endpoint.clone(), "session", None))
+        .with_session_plugin(other.clone());
+    let descriptors = |context: &awaken_runtime_contract::RuntimeRunContext| {
+        context
+            .session_plugins
+            .iter()
+            .flat_map(|p| p.resolve().dynamic_tools)
+            .map(|tool| tool.descriptor().clone())
+            .collect::<Vec<_>>()
+    };
+    let factory = claimed_run_context_factory(endpoint, "session");
+    for (index, run) in ["first-primary", "continued-primary"]
+        .into_iter()
+        .enumerate()
+    {
+        if index == 1 {
+            host.run_assembly
+                .installed_sessions
+                .install_run("session", |slot| slot.dispatch_claim = Some(claim()));
+        }
+        let exact = RunClaim {
+            run_id: RunId(run.into()),
+            owner: "worker".into(),
+            epoch: index as u64 + 4,
+        };
+        let mut context = base.clone();
+        factory(&exact, &mut context);
+        assert!(
+            context.model_request_gate.is_none(),
+            "R1 cannot add an unconfigured model gate"
+        );
+        assert_eq!(
+            context.session_plugins.len(),
+            2,
+            "R1 one coordination plugin plus unrelated plugin"
+        );
+        assert!(
+            Arc::ptr_eq(&context.session_plugins[1], &other),
+            "R1 unrelated plugin unchanged"
+        );
+        assert_eq!(
+            descriptors(&context),
+            descriptors(&base),
+            "R1 unchanged schema/recovery"
+        );
+        for query in [Query::List, Query::Send] {
+            invoke_context_tool(&context, query, run, "session")
+                .await
+                .unwrap();
+            assert_eq!(
+                control.calls.lock().unwrap().last().unwrap(),
+                &(query.name(), exact.clone()),
+                "R1"
+            );
+            let calls = control.calls.lock().unwrap().len();
+            for (candidate, source_run, thread) in [
+                (&base, run, "session"),
+                (&context, "wrong-run", "session"),
+                (&context, "", "session"),
+                (&context, run, "foreign-thread"),
+                (&context, run, ""),
+            ] {
+                assert!(
+                    invoke_context_tool(candidate, query, source_run, thread)
+                        .await
+                        .is_err(),
+                    "R2-R4"
+                );
+                assert_eq!(
+                    control.calls.lock().unwrap().len(),
+                    calls,
+                    "R2-R4 no transport"
+                );
+            }
+        }
+        // R5 child narrowing removes the primary capability; rebinding a claim
+        // cannot recreate it. Preserve unrelated Session plugin identity.
+        let mut child = child_context(context);
+        factory(&exact, &mut child);
+        assert_eq!(child.session_plugins.len(), 1, "R5 no child coordination");
+        assert!(
+            Arc::ptr_eq(&child.session_plugins[0], &other),
+            "R5 unrelated plugin retained"
+        );
+    }
+}
+
+#[tokio::test]
+async fn coordination_uses_source_attempt_not_session_last_installed_claim() {
+    // Cause/effect graph: C1 a primary Run owns its live claim; C2 a child
+    // installs another claim in the same Session while the primary is active.
+    // R1=C1+C2 => list and send still enter the canonical control with the
+    // primary claim. The Session projection is not Run ownership authority.
+    let control = Arc::new(RemoteControl::default());
+    let host = remote_host(control.clone()).await;
+    let mut child = claim();
+    child.run_id = RunId("child-run".into());
+    host.run_assembly
+        .installed_sessions
+        .install_run("session", |run| {
+            run.dispatch_claim = Some(child);
+        });
+    let endpoint = host
+        .run_assembly
+        .capabilities
+        .coordination_endpoint()
+        .unwrap();
+    for query in [Query::List, Query::Send] {
+        query
+            .run(&endpoint)
+            .await
+            .expect("R1 original primary attempt remains valid");
+    }
+    assert_eq!(
+        *control.calls.lock().unwrap(),
+        vec![("list", claim()), ("send", claim())]
+    );
 }
 
 #[tokio::test]
@@ -162,13 +356,18 @@ async fn remote_cached_consumers_release_original_installed_sessions() {
         .coordination_endpoint()
         .unwrap();
     assert!(matches!(endpoint, CoordinationEndpoint::Remote { .. }));
-    let coordinator = HostAgentCoordinator::new(endpoint.clone());
+    let coordinator = HostAgentCoordinator {
+        endpoint: endpoint.clone(),
+        session_id: "session".into(),
+        claim: None,
+    };
     let gate = HostModelRequestGate::new(endpoint.clone(), "session");
-    let factory = claimed_model_request_gate_factory(endpoint.clone(), "session");
+    let factory = claimed_run_context_factory(endpoint.clone(), "session");
+    let attempted_context = claimed_context(endpoint.clone(), &claim());
     let observer = host
         .run_assembly
         .capabilities
-        .dispatch_settlement_observer()
+        .dispatch_settlement_observer(host.worker_recovery_source())
         .unwrap();
     let weak_host = Arc::downgrade(&host);
     let weak_installed_sessions = Arc::downgrade(&host.run_assembly.installed_sessions);
@@ -188,7 +387,7 @@ async fn remote_cached_consumers_release_original_installed_sessions() {
             .expect("installed Sessions");
         drop(detached);
     }
-    drop((coordinator, gate, factory, observer));
+    drop((coordinator, gate, factory, observer, attempted_context));
     assert!(
         weak_installed_sessions.upgrade().is_none() && weak_context.upgrade().is_none(),
         "fixture cleanup releases any captured cycle"
@@ -202,7 +401,7 @@ async fn remote_cached_consumers_release_original_installed_sessions() {
 #[tokio::test]
 async fn current_claim_queries_fail_closed_after_original_owner_drops() {
     // Causes: C1 operation=list/send; C2 the original owner is gone; C3 its
-    // current claim was valid. Rules R1/R2=C1+C2+C3 -> DefinitiveFailure before
+    // bound claim was valid. Rules R1/R2=C1+C2+C3 -> DefinitiveFailure before
     // transport entry, no resurrected installed Sessions. Claim validity cannot replace C2.
     for query in [Query::List, Query::Send] {
         let control = Arc::new(RemoteControl::default());
@@ -230,36 +429,33 @@ async fn current_claim_queries_fail_closed_after_original_owner_drops() {
 
 #[tokio::test]
 async fn current_claim_queries_reject_missing_or_foreign_claim_before_control_io() {
-    // Causes: C1 operation=list/send; C2 original owner is live; C3 current
-    // claim=missing/foreign Run. Rules R3-R6=C1+C2+C3 -> original definitive
-    // missing/foreign-claim error, zero transport calls. A matching claim's
-    // success/error/cancellation effects are covered by the active-query table.
+    // Causes: C1=list/send; C2 original owner is live and its Session slot has
+    // a matching claim; C3 attempt claim is absent or belongs to another Run.
+    // R3-R6=C1+C2+C3 -> definitive error and zero control I/O. The valid slot
+    // cannot authorize an unbound or foreign attempt by lending its claim.
     for query in [Query::List, Query::Send] {
         for foreign in [false, true] {
             let control = Arc::new(RemoteControl::default());
             let host = remote_host(control.clone()).await;
-            if foreign {
-                let mut other = claim();
-                other.run_id = RunId("other-run".into());
-                host.run_assembly
-                    .installed_sessions
-                    .install_run("session", |run| run.dispatch_claim = Some(other));
-            }
+            host.run_assembly
+                .installed_sessions
+                .install_run("session", |run| run.dispatch_claim = Some(claim()));
+            let mut other = claim();
+            other.run_id = RunId("other-run".into());
+            let endpoint = host
+                .run_assembly
+                .capabilities
+                .coordination_endpoint()
+                .unwrap();
             let error = query
-                .run(
-                    &host
-                        .run_assembly
-                        .capabilities
-                        .coordination_endpoint()
-                        .unwrap(),
-                )
+                .run_with_claim(&endpoint, foreign.then_some(&other))
                 .await
                 .unwrap_err();
             assert!(matches!(error, ToolError::DefinitiveFailure(_)));
             assert!(error.to_string().contains(if foreign {
-                "does not own"
+                "differs from"
             } else {
-                "requires a current dispatch claim"
+                "requires its exact dispatch claim"
             }));
             assert!(
                 control.calls.lock().unwrap().is_empty(),
@@ -272,7 +468,7 @@ async fn current_claim_queries_reject_missing_or_foreign_claim_before_control_io
 #[tokio::test]
 async fn active_remote_queries_retain_original_installed_sessions_until_completion_or_cancellation()
 {
-    // Causes: C1 operation=list/send; C2 live owner plus matching current claim;
+    // Causes: C1 operation=list/send; C2 live owner plus matching bound claim;
     // C3 transport is entered and blocks; C4 final external owner drops;
     // C5 outcome=success/original error/caller cancellation. R7-R12=C1+C2+C3+C4
     // -> retain the same installed Sessions until C5, pass through success/original error or
@@ -368,13 +564,15 @@ async fn explicit_claim_controls_continue_after_original_installed_sessions_drop
         .capabilities
         .coordination_endpoint()
         .unwrap();
-    let factory = claimed_model_request_gate_factory(endpoint.clone(), "session");
     let weak = Arc::downgrade(&host.run_assembly.installed_sessions);
+    let recovery = host.worker_recovery_source();
     drop(host);
     assert!(weak.upgrade().is_none());
     let exact = claim();
     assert_eq!(
-        factory(&exact)
+        claimed_context(endpoint.clone(), &exact)
+            .model_request_gate
+            .unwrap()
             .admit_model_request(ModelRequestAdmissionRequest {
                 run_id: exact.run_id.clone(),
                 thread_id: ThreadId("child".into())
@@ -383,7 +581,9 @@ async fn explicit_claim_controls_continue_after_original_installed_sessions_drop
             .unwrap(),
         ModelRequestAdmission::Admit
     );
-    let observer = HostDispatchSettlementObserver::new(endpoint);
+    // The observer and the later claim adapter share the same original
+    // endpoint; cloning it does not restore the dropped installed Sessions.
+    let observer = HostDispatchSettlementObserver::new(endpoint.clone(), recovery);
     let publication = |agent| {
         awaken_runtime_contract::ExecutableAgentSnapshot::builder(agent)
             .model(
@@ -426,7 +626,7 @@ async fn explicit_claim_controls_continue_after_original_installed_sessions_drop
         awaken_agent_contract::agent::run::EndCause::NaturalEnd,
     );
     observer
-        .before_settle(&boundary, &exact, &state, false)
+        .before_settle(&boundary, &exact, &state, false, None)
         .await
         .unwrap();
     observer
@@ -434,7 +634,9 @@ async fn explicit_claim_controls_continue_after_original_installed_sessions_drop
         .await
         .unwrap();
     assert!(
-        factory(&exact)
+        claimed_context(endpoint.clone(), &exact)
+            .model_request_gate
+            .unwrap()
             .admit_model_request(ModelRequestAdmissionRequest {
                 run_id: RunId("wrong-run".into()),
                 thread_id: ThreadId("child".into())
@@ -484,7 +686,7 @@ async fn model_gate_preserves_local_and_remote_control_failure_grades() {
         ),
     ];
     for (local_error, remote_error, expected) in rows {
-        let local: Arc<dyn SessionAgentCoordination> =
+        let local: Arc<dyn awaken_session_execution_contract::RetainedSessionAgentCoordination> =
             Arc::new(RecordingSessionAgentCoordination {
                 model_error: std::sync::Mutex::new(Some(local_error)),
                 ..Default::default()

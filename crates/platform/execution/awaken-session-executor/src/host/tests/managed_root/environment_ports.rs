@@ -112,6 +112,13 @@ impl SessionWorkerLeases for UnusedEnvironmentPorts {
         panic!("private Root fixture must not release a Work lease")
     }
 
+    async fn observe_session_work(
+        &self,
+        _environment_id: &str,
+        _session_id: &awaken_session_types::SessionId,
+    ) -> Result<awaken_session_types::SessionWorkRowState, RunError> {
+        panic!("private Root fixture must not observe Session Work")
+    }
     async fn release_owner(&self, _worker_owner: &str) -> Result<usize, RunError> {
         panic!("private Root fixture must not release a Work owner")
     }

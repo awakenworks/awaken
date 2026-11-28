@@ -62,18 +62,22 @@ pub(super) async fn assemble(
             "remote-only execution cannot host local delegate targets",
         ));
     }
-    let mut coordination_tools = Vec::new();
-    if managed_coordination {
-        let coordinator = coordination_endpoint
-            .clone()
-            .map(|endpoint| Arc::new(crate::coordination::HostAgentCoordinator::new(endpoint)));
-        if let Some(coordinator) = coordinator {
-            coordination_tools = awaken_ext_builtin_tools::coordination_tools(coordinator);
-            for tool in &coordination_tools {
-                runtime = runtime.with_tool(tool.clone());
-            }
-        }
-    }
+    let coordination_plugin = managed_coordination
+        .then(|| coordination_endpoint.clone())
+        .flatten()
+        .map(|endpoint| crate::coordination::coordination_plugin(endpoint, thread, None));
+    // ACP exports derive from the same Session plugin; do not reinstall a
+    // second static coordination executor alongside attempt-bound capabilities.
+    let coordination_tools: Vec<_> = coordination_plugin
+        .iter()
+        .flat_map(|plugin| {
+            plugin
+                .resolve()
+                .dynamic_tools
+                .into_iter()
+                .map(|tool| tool.into_parts().1)
+        })
+        .collect();
     // One service assembly: Managed admission narrows this to the published
     // Advisor. Installing it cannot restore a removed AgentDelegation descriptor.
     if (!managed_coordination || has_published_advisor)
@@ -100,6 +104,7 @@ pub(super) async fn assemble(
         mut session_content_plugins,
         generated_skill_bindings,
     } = extensions::skills(host, thread, &mut resources, runtime).await?;
+    session_content_plugins.extend(coordination_plugin);
     let is_acp = resources.plan.execution_backend.is_acp();
     let (mut runtime, semantic_memory_tools) = extensions::memory_tools(
         host,
@@ -397,6 +402,15 @@ pub(super) async fn assemble(
         .installed_sessions
         .read_run(thread, |run| run.dispatch_claim.clone())?
         .flatten();
+    let model_content = Arc::new(
+        crate::model_content_materializer::ResourceModelContentMaterializer::new(
+            host.resources.file_content_source.clone(),
+            workspace_id.clone(),
+            thread,
+            dispatch_claim,
+        )
+        .with_reader_session(file_reader_session_id),
+    );
     let mut run_context = awaken_runtime_contract::RuntimeRunContext::new()
         .with_execution_scope(awaken_agent_contract::ExecutionScopeRef(
             awaken_agent_contract::ScopeId::from(workspace_id.as_str()),
@@ -407,15 +421,7 @@ pub(super) async fn assemble(
                 .background()
                 .tool_execution_admission(thread, &environment_generation)?,
         )
-        .with_model_content_materializer(Arc::new(
-            crate::model_content_materializer::ResourceModelContentMaterializer::new(
-                host.resources.file_content_source.clone(),
-                workspace_id,
-                thread,
-                dispatch_claim,
-            )
-            .with_reader_session(file_reader_session_id),
-        ));
+        .with_model_content_materializer(model_content.clone());
     run_context.resource_origin = resource_origin;
     run_context.prepared_mcp = active_mcp
         .iter()
@@ -484,14 +490,22 @@ pub(super) async fn assemble(
         run_context,
         awaken_runtime_contract::RuntimeRunContext::with_terminal_observer,
     );
-    let claimed_model_gate = run_context.model_request_gate.as_ref().and_then(|_| {
-        coordination_endpoint.clone().map(|endpoint| {
-            crate::coordination::claimed_model_request_gate_factory(endpoint, thread)
-        })
+    let coordination_context = run_context.model_request_gate.as_ref().and_then(|_| {
+        coordination_endpoint
+            .clone()
+            .map(|endpoint| crate::coordination::claimed_run_context_factory(endpoint, thread))
     });
+    let claimed_context: awaken_dispatch_execution::ClaimedRunContextFactory =
+        Arc::new(move |claim, context| {
+            // A cached Session Worker can execute a later epoch of the same Run.
+            context.model_content_materializer = Some(Arc::new(model_content.for_claim(claim)));
+            if let Some(coordinate) = &coordination_context {
+                coordinate(claim, context);
+            }
+        });
     let (delivery, claimed_worker) = host
         .build_dispatch_worker(
-            claimed_model_gate,
+            claimed_context,
             runtime.clone(),
             attempt_executor,
             commit.clone(),

@@ -56,13 +56,12 @@ pub(crate) fn borrowed_permit_is_current(
     }
     Ok(sessions
         .modify(session, |installed| {
-            permit.registered_identity_matches::<Option<std::sync::Arc<tokio::sync::Mutex<()>>>>(
-                |identity| {
-                    identity.as_ref().is_some_and(|identity| {
-                        std::sync::Arc::ptr_eq(&installed.realization.execution().phase, identity)
-                    })
-                },
-            )
+            crate::session_realizations::SessionRealizationAccess {
+                inputs: &installed.inputs,
+                realization: &mut installed.realization,
+                run: &mut installed.run,
+            }
+            .realization_permit_matches(permit)
         })?
         .unwrap_or(false))
 }
@@ -82,10 +81,11 @@ pub(crate) async fn quiesce_environment_continuation_with_permit(
     if !borrowed_permit_is_current(sessions, thread, permit)
         .map_err(crate::realization_error::RealizationError::from)?
     {
-        return Err(RunError::unavailable_classified(
-            "session_realization_permit_stale",
+        return Err(crate::realization_error::RealizationError::authority_lost(
+            crate::realization_error::AuthorityLoss::PermitStale,
             "quiescence requires this installed Session's held phase permit",
-        ));
+        )
+        .into());
     }
     let realization_view = sessions.realizations();
     host.realization_executor

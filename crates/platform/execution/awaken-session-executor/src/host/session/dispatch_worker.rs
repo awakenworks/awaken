@@ -33,7 +33,7 @@ impl crate::RunAssembly {
     )]
     pub(super) async fn build_dispatch_worker(
         &self,
-        claimed_model_gate: Option<awaken_dispatch_execution::ClaimedModelRequestGateFactory>,
+        claimed_context: awaken_dispatch_execution::ClaimedRunContextFactory,
         runtime: Arc<Runtime>,
         attempt_executor: Arc<dyn awaken_runtime_contract::execution::RunAttemptExecutor>,
         commit: Arc<SessionCommit>,
@@ -71,7 +71,7 @@ impl crate::RunAssembly {
         let mut worker = awaken_session_run_delivery::session_dispatch_worker(
             runtime.clone(),
             binding,
-            commit,
+            commit.clone(),
             self.dispatch_owner().to_owned(),
         )
         .map_err(|error| SessionExecutionError::internal(error.to_string()))?;
@@ -86,11 +86,12 @@ impl crate::RunAssembly {
             .clone()
             .bind(worker)
             .with_context(run_context)
-            .with_claimed_terminal_reads(claimed_terminal_reads);
-        if let Some(factory) = claimed_model_gate {
-            worker = worker.with_claimed_model_request_gate_factory(factory);
-        }
-        if let Some(observer) = self.capabilities.dispatch_settlement_observer() {
+            .with_claimed_terminal_reads(claimed_terminal_reads)
+            .with_claimed_run_context_factory(claimed_context);
+        if let Some(observer) = self
+            .capabilities
+            .dispatch_settlement_observer(commit.clone())
+        {
             worker = worker
                 .with_settlement_observer(observer.clone())
                 .with_session_run_admission_observer(observer);

@@ -35,6 +35,29 @@ pub struct Peers<'a> {
     pub staging: &'a dyn StagingPeer,
     pub effects: &'a dyn EffectsPeer,
     pub authority: &'a ExecutionAuthority,
+    pub(crate) environment_driver: Option<&'a crate::realization_state::RealizationDriver>,
+}
+
+impl<'a> Peers<'a> {
+    /// Carry the original driver through one detached Environment operation.
+    /// The selected claim remains subject to the existing Dispatch fence.
+    pub fn with_environment_driver(
+        mut self,
+        driver: Option<&'a crate::realization_state::RealizationDriver>,
+    ) -> Self {
+        self.environment_driver = driver;
+        self
+    }
+
+    pub(crate) fn environment_claim(
+        self,
+        installed: Option<&awaken_worker_contract::RunClaim>,
+    ) -> Option<awaken_worker_contract::RunClaim> {
+        match self.environment_driver {
+            Some(driver) => driver.claim().cloned(),
+            None => installed.cloned(),
+        }
+    }
 }
 
 /// What Resource staging and terminal effects read of Environment holding.

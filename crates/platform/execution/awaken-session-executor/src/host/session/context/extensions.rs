@@ -39,6 +39,7 @@ pub(super) async fn skills(
     let authored_skills_subdir = &resources.authored_skills_subdir;
     let skill_source_roots = &resources.skill_source_roots;
     let content_delivery = resources.content_delivery;
+    let is_acp = resources.plan.execution_backend.is_acp();
     let base_gate = &resources.authorization.gate;
     let commit = &resources.commit;
     // One registry owns Skill discovery/body resolution. Managed Sessions
@@ -167,20 +168,17 @@ pub(super) async fn skills(
                 base_gate.clone(),
                 agent_tool,
             );
-            if installed.is_some() {
-                session_content_plugins.push(Arc::new(
-                    crate::session_tools::SessionToolPlugin::new(
-                        "awaken.session.skills",
-                        adapter.descriptors.clone(),
-                        vec![adapter.list_tool.clone(), adapter.activate_tool.clone()],
-                    )
-                    .map_err(SessionExecutionError::internal)?,
-                ));
+            if !is_acp {
+                let (projected, plugin) = crate::session_tools::SessionToolPlugin::new(
+                    "awaken.session.skills",
+                    adapter.descriptors.clone(),
+                    vec![adapter.list_tool.clone(), adapter.activate_tool.clone()],
+                )
+                .map_err(SessionExecutionError::internal)?
+                .bind(runtime.with_gate(adapter.gate), installed.is_some());
+                runtime = projected;
+                session_content_plugins.extend(plugin);
             }
-            runtime = runtime
-                .with_gate(adapter.gate)
-                .with_tool(adapter.list_tool.clone())
-                .with_tool(adapter.activate_tool.clone());
             skill_descriptors = adapter.descriptors.clone();
             semantic_skill_tools = Some((
                 adapter.descriptors,
@@ -226,20 +224,18 @@ pub(super) fn memory_tools(
     };
     let installed = &resources.plan.installed;
     let tools = crate::session_memory_tools::SessionMemoryTools::new(bindings, installed.as_ref());
-    if let Some(tools) = &tools {
-        if installed.is_some() {
-            session_content_plugins.push(Arc::new(
-                crate::session_tools::SessionToolPlugin::new(
-                    "awaken.session.memory",
-                    tools.descriptors.clone(),
-                    tools.executors.clone(),
-                )
-                .map_err(SessionExecutionError::internal)?,
-            ));
-        }
-        for tool in &tools.executors {
-            runtime = runtime.with_tool(tool.clone());
-        }
+    if !resources.plan.execution_backend.is_acp()
+        && let Some(tools) = &tools
+    {
+        let (projected, plugin) = crate::session_tools::SessionToolPlugin::new(
+            "awaken.session.memory",
+            tools.descriptors.clone(),
+            tools.executors.clone(),
+        )
+        .map_err(SessionExecutionError::internal)?
+        .bind(runtime, installed.is_some());
+        runtime = projected;
+        session_content_plugins.extend(plugin);
     }
     Ok((runtime, tools))
 }

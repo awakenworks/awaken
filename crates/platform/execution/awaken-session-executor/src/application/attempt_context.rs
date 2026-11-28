@@ -212,6 +212,15 @@ impl SessionContextAttemptExecutor {
 
 #[async_trait::async_trait]
 impl awaken_runtime_contract::execution::RunExecutor for SessionContextAttemptExecutor {
+    fn capabilities_for_activation(
+        &self,
+        activation: &RunActivation,
+    ) -> awaken_runtime_contract::execution::Result<
+        awaken_runtime_contract::execution::ExecutorCapabilities,
+    > {
+        self.inner.capabilities_for_activation(activation)
+    }
+
     async fn execute(
         &self,
         activation: RunActivation,
@@ -324,6 +333,15 @@ impl AcpContextAttemptExecutor {
 
 #[async_trait::async_trait]
 impl awaken_runtime_contract::execution::RunExecutor for AcpContextAttemptExecutor {
+    fn capabilities_for_activation(
+        &self,
+        activation: &RunActivation,
+    ) -> awaken_runtime_contract::execution::Result<
+        awaken_runtime_contract::execution::ExecutorCapabilities,
+    > {
+        self.inner.capabilities_for_activation(activation)
+    }
+
     async fn execute(
         &self,
         activation: RunActivation,
@@ -380,6 +398,16 @@ mod acp_context_tests {
 
     #[async_trait::async_trait]
     impl RunExecutor for UnusedExecutor {
+        fn capabilities_for_activation(
+            &self,
+            _activation: &awaken_runtime_contract::RunActivation,
+        ) -> awaken_runtime_contract::execution::Result<
+            awaken_runtime_contract::execution::ExecutorCapabilities,
+        > {
+            // Fixed context-loading fixture; capability observation never enters its unused executor.
+            Ok(self.capabilities())
+        }
+
         async fn execute(
             &self,
             _activation: RunActivation,

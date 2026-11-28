@@ -4,7 +4,6 @@
 use std::sync::Arc;
 
 use awaken_agent_contract::stream::sink::Sink as StreamSink;
-use awaken_agent_contract::thread::read::recovery::RunRecoverySource;
 use awaken_dispatch_contract::CompletionSink;
 use awaken_dispatch_contract::{DispatchSettlementError, DispatchSettlementObserver, RunDispatch};
 use awaken_worker_contract::RunClaim;
@@ -32,6 +31,8 @@ pub fn coordinator_run_commits(
 /// Preserve the original Coordinator binding for authenticated remote streaming ports.
 pub fn coordinator_persistence_transport(
     executor: &ExecutorComponents,
+    sessions: Arc<dyn awaken_session_application_contract::SessionPersistenceSource>,
+    work: Arc<dyn awaken_session_application_contract::SessionWorkerLeaseAuthority>,
 ) -> Option<awaken_dispatch_contract::ClaimedPersistence> {
     let authority = executor
         .run_assembly
@@ -44,11 +45,16 @@ pub fn coordinator_persistence_transport(
     Some(awaken_dispatch_erasure::runtime_persistence_transport(
         authority,
         executor.worker_stream_sink(),
+        sessions,
+        work,
+        executor.run_assembly.clock(),
     ))
 }
 
 impl ExecutorComponents {
-    pub fn worker_recovery_source(&self) -> Arc<dyn RunRecoverySource> {
+    pub fn worker_recovery_source(
+        &self,
+    ) -> Arc<dyn awaken_dispatch_contract::ClaimedRunRecoverySource> {
         self.thread_reads.clone()
     }
 
@@ -85,15 +91,15 @@ impl DispatchSettlementObserver for MemoryDispatchSettlementObserver {
         claim: &RunClaim,
         committed_state: &awaken_agent_contract::agent::run::RunState,
         _cancellation_requested: bool,
+        prefix: Option<Arc<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>>,
     ) -> Result<(), DispatchSettlementError> {
         awaken_session_run_delivery::observe_dispatched_memory_terminal(
-            &self.reads,
             dispatch,
             claim,
             committed_state,
-            |commit| async move {
+            || async move {
                 self.terminal_observers
-                    .for_dispatch(dispatch, commit)
+                    .for_terminal_dispatch(dispatch, committed_state, prefix, &self.reads)
                     .await
                     .map_err(|error| DispatchSettlementError(error.to_string()))
             },
@@ -112,6 +118,25 @@ mod tests {
     impl awaken_resource_contract::ArtifactPublisher<crate::ResourceOperationFence>
         for RemotePublisher
     {
+        fn prepare_artifact_effects(
+            self: std::sync::Arc<Self>,
+            resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+        ) -> Result<
+            std::sync::Arc<
+                dyn awaken_resource_contract::ArtifactPublisher<crate::ResourceOperationFence>,
+            >,
+            awaken_resource_contract::ArtifactPublicationError,
+        > {
+            if resource.is_some() {
+                return Err(
+                    awaken_resource_contract::ArtifactPublicationError::AuthorityUnavailable {
+                        detail: "this fixture does not support retained File effects".into(),
+                    },
+                );
+            }
+            Ok(self)
+        }
+
         async fn publish(
             &self,
             _publication: awaken_resource_contract::ArtifactPublication<

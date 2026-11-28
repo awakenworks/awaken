@@ -240,49 +240,11 @@ impl awaken_session_mcp::McpStagingSession for RunAssembly {
             .map_err(RunError::from)
     }
 
-    fn frozen_agent(&self, session: &str) -> Result<Option<String>, RunError> {
-        Ok(self
-            .installed_sessions
-            .read(session, |installed| {
-                installed.inputs.agent_id.clone().or_else(|| {
-                    installed
-                        .inputs
-                        .baseline
-                        .as_ref()
-                        .map(|baseline| baseline.agent_id.clone())
-                })
-            })
-            .map_err(|error| {
-                RunError::from(crate::realization_error::RealizationError::from(error))
-            })?
-            .flatten())
-    }
-
-    async fn realize_environment(&self, session: &str, agent: &str) -> Result<(), RunError> {
-        let context = self
-            .ctx_for(session, Some(agent))
-            .await
-            .map_err(to_run_error)?;
-        if context.env.is_some() {
-            return Ok(());
-        }
-        if !self.runs_local_dispatch_pool()
-            || !awaken_session_execution_contract::requires_local_environment(
-                &context.config.resolved_spec,
-            )
-        {
-            return Err(RunError::classified(
-                "mcp_sandbox_unavailable",
-                "this Session cannot realize a local Sandbox for stdio MCP",
-            ));
-        }
-        // The ordinary context may defer a Native environment until it is
-        // needed. Staging stdio MCP is a physical consumer, like a Hand tool.
-        self.realization_executor
-            .ensure_session_environment_for_tool(session)
-            .await
-            .map(|_| ())
-            .map_err(RunError::from)
+    fn prepare_environment(
+        self: Arc<Self>,
+        session: String,
+    ) -> futures_util::future::BoxFuture<'static, Result<(), RunError>> {
+        super::stdio_mcp::prepare_stdio_mcp_environment(self, session)
     }
 }
 

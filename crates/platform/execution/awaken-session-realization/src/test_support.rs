@@ -223,14 +223,21 @@ impl crate::session_realizations::SessionRealizationSource for InMemorySessionRe
                         let phase = installed.realization.execution().phase.clone();
                         async move {
                             let owner = phase.clone().lock_owned().await;
-                            (phase, owner)
+                            (Some(phase), Some(owner))
                         }
                     },
                     |identity| {
                         let mut registry =
                             self.registry().expect("permit fixture registry is healthy");
                         let installed = registry.get_mut(session)?;
-                        std::sync::Arc::ptr_eq(&installed.realization.execution().phase, identity)
+                        identity
+                            .as_ref()
+                            .is_some_and(|identity| {
+                                std::sync::Arc::ptr_eq(
+                                    &installed.realization.execution().phase,
+                                    identity,
+                                )
+                            })
                             .then(|| {
                                 admit(crate::session_realizations::SessionRealizationAccess {
                                     inputs: &installed.inputs,

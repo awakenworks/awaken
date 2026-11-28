@@ -30,34 +30,20 @@ pub(super) async fn construct(
     lifecycle: crate::session_realizations::LifecycleHeld<'_>,
     thread: &str,
     agent: Option<&str>,
-    request: super::SessionOpenRequest,
+    mut request: super::SessionOpenRequest,
     requested_purpose: RuntimeContextPurpose,
 ) -> Result<Arc<SessionCtx>, SessionExecutionError> {
-    let super::SessionOpenRequest {
-        published_snapshot,
-        frozen_runtime_input,
-        force_defer_environment,
-        recover_revoked_legacy,
-    } = request;
     let plan = plan::prepare(
         host,
         thread,
         agent,
-        published_snapshot,
-        frozen_runtime_input.as_ref(),
-        force_defer_environment,
+        request.published_snapshot.take(),
+        request.frozen_runtime_input.as_ref(),
+        request.force_defer_environment,
     )
     .await?;
-    let resources = resources::acquire(
-        host,
-        lifecycle,
-        thread,
-        plan,
-        requested_purpose,
-        force_defer_environment,
-        recover_revoked_legacy,
-    )
-    .await?;
+    let resources =
+        resources::acquire(host, lifecycle, thread, plan, requested_purpose, &request).await?;
     // Assembly's typed extension futures are larger than this stage's output.
     // Keep their storage out of the enclosing construction future: nested polls
     // otherwise exhaust the default stack before Memory recovery can start.

@@ -996,6 +996,25 @@ struct RecordingTerminalArtifactRecovery {
 impl awaken_resource_contract::ArtifactPublisher<crate::ResourceOperationFence>
     for RecordingTerminalArtifactRecovery
 {
+    fn prepare_artifact_effects(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<
+        std::sync::Arc<
+            dyn awaken_resource_contract::ArtifactPublisher<crate::ResourceOperationFence>,
+        >,
+        awaken_resource_contract::ArtifactPublicationError,
+    > {
+        if resource.is_some() {
+            return Err(
+                awaken_resource_contract::ArtifactPublicationError::AuthorityUnavailable {
+                    detail: "this fixture does not support retained File effects".into(),
+                },
+            );
+        }
+        Ok(self)
+    }
+
     async fn publish(
         &self,
         _publication: awaken_resource_contract::ArtifactPublication<crate::ResourceOperationFence>,
@@ -1056,6 +1075,25 @@ struct RecordingScopedArtifactAuthority {
 impl awaken_resource_contract::ArtifactPublisher<crate::ResourceOperationFence>
     for RecordingScopedArtifactAuthority
 {
+    fn prepare_artifact_effects(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<
+        std::sync::Arc<
+            dyn awaken_resource_contract::ArtifactPublisher<crate::ResourceOperationFence>,
+        >,
+        awaken_resource_contract::ArtifactPublicationError,
+    > {
+        if resource.is_some() {
+            return Err(
+                awaken_resource_contract::ArtifactPublicationError::AuthorityUnavailable {
+                    detail: "this fixture does not support retained File effects".into(),
+                },
+            );
+        }
+        Ok(self)
+    }
+
     async fn publish(
         &self,
         _publication: awaken_resource_contract::ArtifactPublication<crate::ResourceOperationFence>,

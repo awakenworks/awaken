@@ -85,6 +85,13 @@ pub(crate) async fn drive_session_realization_with_synchronizer(
     realization: &awaken_session_execution_contract::SessionRealizationPermit,
 ) -> Result<(), awaken_session_execution_contract::SessionRealizationDriveError> {
     let host = synchronizer.execution;
+    // Every Environment this drive publishes writes the raw dispatch cache
+    // under this driver's own claim only: a Run-free preparation must not
+    // fence its publication with a settled predecessor's installed claim.
+    let _driver = host
+        .sessions()
+        .enter_realization_driver(realization, synchronizer.claim)
+        .map_err(awaken_runtime_contract::runs::RunError::from)?;
     awaken_session_realization_driver::drive_session_realization(
         realization,
         synchronizer.claim.map(|claim| claim.run_id.clone()),

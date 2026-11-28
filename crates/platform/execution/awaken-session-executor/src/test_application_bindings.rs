@@ -19,6 +19,38 @@ pub(crate) fn fresh() -> Arc<UnusedApplications> {
 pub(crate) fn retaining(host: Arc<crate::ExecutorComponents>) -> Arc<UnusedApplications> {
     Arc::new(UnusedApplications { _host: Some(host) })
 }
+impl awaken_session_application_contract::SessionPersistenceSource for UnusedApplications {
+    fn prepare_session_persistence(
+        &self,
+        _: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<awaken_session_application_contract::ClaimedSessionPersistence, RunError> {
+        panic!("unused persistence selection role was invoked")
+    }
+}
+#[async_trait::async_trait]
+impl awaken_agent_contract::thread::read::recovery::RunRecoverySource for UnusedApplications {
+    async fn recovery_snapshot(
+        &self,
+        _: &ThreadId,
+        _: &RunId,
+    ) -> Result<
+        awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot,
+        awaken_agent_contract::thread::read::recovery::RecoveryError,
+    > {
+        panic!("unused recovery read role was invoked")
+    }
+}
+impl awaken_dispatch_contract::ClaimedRunRecoverySource for UnusedApplications {
+    fn prepare_claimed_recovery(
+        self: Arc<Self>,
+        guard: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<
+        Arc<dyn awaken_agent_contract::thread::read::recovery::RunRecoverySource>,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        guard.prepare_unshared_recovery(self)
+    }
+}
 #[async_trait::async_trait]
 impl SessionAgentCoordination for UnusedApplications {
     // This complete-startup fixture owns lifetimes only. B's prepared callbacks
@@ -93,6 +125,33 @@ impl SessionAgentCoordination for UnusedApplications {
     }
 }
 #[async_trait::async_trait]
+impl RetainedSessionAgentCoordination for UnusedApplications {
+    // Local fixture ownership supplies this same complete role; selected-source
+    // effects are unused and must not become successful placeholder receipts.
+    async fn admit_claimed_session_model_request(
+        &self,
+        _: &SessionId,
+        _: &ThreadId,
+        _: &RunId,
+        _: awaken_session_application_contract::ClaimedSessionPersistence,
+        _: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        _condition: Option<&awaken_session_types::SessionPublicationCondition>,
+    ) -> Result<SessionModelAdmissionCompletion, RunError> {
+        panic!("unused retained model admission role was invoked")
+    }
+
+    async fn admit_claimed_prepared_session_run_activity(
+        &self,
+        _: &SessionId,
+        _: &RunId,
+        _: SessionRunActivityAdmissionMode,
+        _: PreparedSessionRunActivity,
+        _: awaken_session_application_contract::PreparedSessionPersistence,
+    ) -> Result<SessionRunActivityAdmission, RunError> {
+        panic!("unused retained prepared coordination activity role was invoked")
+    }
+}
+#[async_trait::async_trait]
 impl SessionRunBackgroundApplication for UnusedApplications {
     async fn submit_session_run_background(
         &self,
@@ -129,7 +188,14 @@ fn unused() -> Arc<UnusedApplications> {
 pub(crate) fn background() -> Arc<dyn SessionRunBackgroundApplication> {
     unused()
 }
-pub(crate) fn coordination() -> Arc<dyn SessionAgentCoordination> {
+pub(crate) fn coordination() -> Arc<dyn RetainedSessionAgentCoordination> {
+    unused()
+}
+pub(crate) fn persistence() -> Arc<dyn awaken_session_application_contract::SessionPersistenceSource>
+{
+    unused()
+}
+pub(crate) fn recovery() -> Arc<dyn awaken_dispatch_contract::ClaimedRunRecoverySource> {
     unused()
 }
 
@@ -152,18 +218,19 @@ pub(crate) fn select_standalone(
 // use. Ownership/startup sign-off always uses the production constructor.
 fn bind_local(
     binding: &SessionApplicationBinding,
-    coordination: Arc<dyn SessionAgentCoordination>,
+    coordination: Arc<dyn RetainedSessionAgentCoordination>,
     background_runs: Arc<dyn SessionRunBackgroundApplication>,
 ) -> Result<(), SessionApplicationBindingError> {
     drop(binding.bind(&SessionApplications::Local {
         coordination,
         background_runs,
+        persistence: persistence(),
     })?);
     Ok(())
 }
 pub(crate) fn select_coordination(
     host: &crate::ExecutorComponents,
-    application: Arc<dyn SessionAgentCoordination>,
+    application: Arc<dyn RetainedSessionAgentCoordination>,
 ) -> Result<(), SessionApplicationBindingError> {
     bind_local(
         host.session_application_binding(),
@@ -185,7 +252,7 @@ pub(crate) fn select_background(
 /// A binding of its own for an adapter test that holds no executor; the
 /// caller retains `application`.
 pub(crate) fn coordination_binding(
-    application: Arc<dyn SessionAgentCoordination>,
+    application: Arc<dyn RetainedSessionAgentCoordination>,
 ) -> SessionApplicationBinding {
     let binding = SessionApplicationBinding::default();
     bind_local(&binding, application, background()).expect("a fresh binding binds once");

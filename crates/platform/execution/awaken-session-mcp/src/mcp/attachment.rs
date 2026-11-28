@@ -138,12 +138,15 @@ pub trait McpStagingSession: Send + Sync {
         session: &str,
     ) -> Result<Option<Arc<awaken_session_environment_contract::SessionEnvironment>>, RunError>;
 
-    /// The Agent frozen for the Session; an unreadable registry is refused.
-    fn frozen_agent(&self, session: &str) -> Result<Option<String>, RunError>;
-
-    /// Realize the Session's Environment for `agent`.
-    async fn realize_environment(&self, session: &str, agent: &str) -> Result<(), RunError>;
+    /// Capture the Environment operation before the owned staging task is
+    /// spawned. The future is polled only for an authorized, eager stdio Stage.
+    fn prepare_environment(
+        self: Arc<Self>,
+        session: String,
+    ) -> futures_util::future::BoxFuture<'static, Result<(), RunError>>;
 }
+
+type StdioEnvironmentPreparation = futures_util::future::BoxFuture<'static, Result<(), RunError>>;
 
 pub type DeferredStdioEnvironment = Arc<
     dyn Fn() -> futures_util::future::BoxFuture<
@@ -260,6 +263,10 @@ impl McpSessions {
     ) -> Result<awaken_session_configuration_contract::mcp::McpRealizationReceipt, RunError> {
         let sessions = self.clone();
         let slots = slots.clone();
+        let prepare_environment = request.target.sandbox_stdio_target().map(|_| {
+            host.clone()
+                .prepare_environment(request.generation.session_id().as_str().to_owned())
+        });
         tokio::spawn(async move {
             let mut platform_preparation = None;
             let result = sessions
@@ -268,7 +275,7 @@ impl McpSessions {
                     host.as_ref(),
                     credentials(host.as_ref()),
                     request,
-                    admission,
+                    (admission, prepare_environment),
                     &mut platform_preparation,
                 )
                 .await;
@@ -294,11 +301,12 @@ impl McpSessions {
         host: &dyn McpStagingSession,
         credentials: McpCredentialMaterialization<'_>,
         request: awaken_session_configuration_contract::mcp::StageMcpAttachment,
-        admission: StagingAdmission,
+        preparation: (StagingAdmission, Option<StdioEnvironmentPreparation>),
         platform_preparation: &mut Option<staging::PlatformMcpPreparation>,
     ) -> Result<awaken_session_configuration_contract::mcp::McpRealizationReceipt, RunError> {
         use awaken_agent_contract::credential::PlaintextBoundary;
         use awaken_credential_contract::CredentialRealizationKind;
+        let (admission, prepare_environment) = preparation;
 
         if request.workspace_id.trim().is_empty()
             || request.generation.session_id().as_str().trim().is_empty()
@@ -789,14 +797,9 @@ impl McpSessions {
             let environment = match host.resident_environment(session_id.as_str()).await? {
                 Some(environment) => environment,
                 None => {
-                    let agent_id = host.frozen_agent(session_id.as_str())?.ok_or_else(|| {
-                            RunError::classified(
-                                "mcp_sandbox_unavailable",
-                                "sandbox stdio MCP requires a frozen Session Agent before Environment realization",
-                            )
-                        })?;
                     staging.authorize(admission, self.clock.as_ref())?;
-                    host.realize_environment(session_id.as_str(), &agent_id)
+                    prepare_environment
+                        .expect("stdio Stage captured its Environment operation")
                         .await?;
                     let realized = host.resident_environment(session_id.as_str()).await?;
                     realized.ok_or_else(|| {

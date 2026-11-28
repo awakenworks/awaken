@@ -348,7 +348,7 @@ impl crate::SessionRuns {
     /// capability before it can materialize a Session or query the dispatch
     /// store. The queue remains delivery truth; this guard only selects whether
     /// the deployment exposes that authority.
-    pub(super) fn require_durable_delivery(&self) -> Result<(), SessionExecutionError> {
+    pub(crate) fn require_durable_delivery(&self) -> Result<(), SessionExecutionError> {
         if self.execution.foreground_delivery.is_durable() {
             Ok(())
         } else {

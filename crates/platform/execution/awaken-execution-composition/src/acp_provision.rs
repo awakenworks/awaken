@@ -379,15 +379,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl SecretStore for CountingSecrets {
-        async fn put(
-            &self,
-            reference: &SecretRef,
-            secret: RedactedString,
-        ) -> Result<(), CredentialError> {
-            self.inner.put(reference, secret).await
-        }
-
+    impl awaken_credential_vault::SecretRead for CountingSecrets {
         async fn get(&self, reference: &SecretRef) -> Result<RedactedString, CredentialError> {
             self.gets.fetch_add(1, Ordering::SeqCst);
             if self.fail_get.load(Ordering::SeqCst) {
@@ -396,6 +388,29 @@ mod tests {
                 ));
             }
             self.inner.get(reference).await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SecretStore for CountingSecrets {
+        fn prepare_secret_read(
+            self: std::sync::Arc<Self>,
+            resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+        ) -> Result<
+            std::sync::Arc<dyn awaken_credential_vault::SecretRead>,
+            awaken_credential_vault::CredentialError,
+        > {
+            Ok(awaken_credential_vault::prepare_fixture_read(
+                self, resource,
+            )?)
+        }
+
+        async fn put(
+            &self,
+            reference: &SecretRef,
+            secret: RedactedString,
+        ) -> Result<(), CredentialError> {
+            self.inner.put(reference, secret).await
         }
 
         async fn delete(&self, reference: &SecretRef) -> Result<(), CredentialError> {

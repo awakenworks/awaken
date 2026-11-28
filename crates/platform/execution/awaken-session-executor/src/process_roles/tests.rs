@@ -23,12 +23,15 @@ async fn complete_startup_retains_sole_ports_through_clone_drain_and_final_drop(
     let host_weak = Arc::downgrade(&host);
     let coordination = retaining(host.clone());
     let background = retaining(host.clone());
+    let persistence = retaining(host.clone());
     let coordination_weak = Arc::downgrade(&coordination);
     let background_weak = Arc::downgrade(&background);
+    let persistence_weak = Arc::downgrade(&persistence);
     let lifecycle = session_dispatch_lifecycle(
         &host,
         host.worker_completion_sink(),
         A::Local {
+            persistence,
             coordination,
             background_runs: background,
         },
@@ -47,10 +50,12 @@ async fn complete_startup_retains_sole_ports_through_clone_drain_and_final_drop(
     assert!(host_weak.upgrade().is_some());
     assert!(coordination_weak.upgrade().is_some());
     assert!(background_weak.upgrade().is_some());
+    assert!(persistence_weak.upgrade().is_some());
     assert!(clone.drain(std::time::Duration::from_secs(2)).await);
     drop(clone);
     assert!(coordination_weak.upgrade().is_none());
     assert!(background_weak.upgrade().is_none());
+    assert!(persistence_weak.upgrade().is_none());
     assert!(host_weak.upgrade().is_none(), "no application/Host cycle");
 }
 
@@ -71,6 +76,7 @@ async fn wrong_topology_and_duplicate_selection_leave_the_original_whole_pair() 
         &host,
         host.worker_completion_sink(),
         A::Local {
+            persistence: fresh(),
             coordination: original_coordination,
             background_runs: original_background,
         },
@@ -85,6 +91,7 @@ async fn wrong_topology_and_duplicate_selection_leave_the_original_whole_pair() 
             &host,
             host.worker_completion_sink(),
             A::Local {
+                persistence: fresh(),
                 coordination: candidate_coordination,
                 background_runs: candidate_background
             }
@@ -133,6 +140,7 @@ async fn started_services_reject_application_replacement_without_publishing_a_ro
             &host,
             host.worker_completion_sink(),
             A::Local {
+                persistence: fresh(),
                 coordination,
                 background_runs: background
             }
@@ -148,9 +156,9 @@ async fn started_services_reject_application_replacement_without_publishing_a_ro
 #[tokio::test]
 async fn concurrent_complete_constructors_publish_exactly_one_coherent_pair() {
     // Two public constructors race on the same cloned Host, with distinct
-    // exact pairs. A barrier controls the race; there is no timing sleep.
-    // One success owns both winning ports, one AlreadyBound drops both losers;
-    // readers must never observe coordination from A and background from B.
+    // exact complete selections. A barrier controls the race; there is no timing sleep.
+    // One success owns all three winning ports; AlreadyBound drops the losers;
+    // readers must never observe coordination from A and background/persistence from B.
     let host = host().await;
     let barrier = Arc::new(std::sync::Barrier::new(3));
     let mut weak_pairs = Vec::new();
@@ -158,7 +166,12 @@ async fn concurrent_complete_constructors_publish_exactly_one_coherent_pair() {
     for _ in 0..2 {
         let coordination = fresh();
         let background = fresh();
-        weak_pairs.push((Arc::downgrade(&coordination), Arc::downgrade(&background)));
+        let persistence = fresh();
+        weak_pairs.push((
+            Arc::downgrade(&coordination),
+            Arc::downgrade(&background),
+            Arc::downgrade(&persistence),
+        ));
         let worker_host = host.clone();
         let gate = barrier.clone();
         let completion = host.worker_completion_sink();
@@ -168,6 +181,7 @@ async fn concurrent_complete_constructors_publish_exactly_one_coherent_pair() {
                 &worker_host,
                 completion,
                 A::Local {
+                    persistence,
                     coordination,
                     background_runs: background,
                 },
@@ -204,16 +218,31 @@ async fn concurrent_complete_constructors_publish_exactly_one_coherent_pair() {
         Arc::as_ptr(&background) as *const (),
         weak_pairs[winner].1.as_ptr() as *const ()
     );
+    let persistence = host
+        .session_application_binding()
+        .persistence_source()
+        .unwrap();
+    assert_eq!(
+        Arc::as_ptr(&persistence) as *const (),
+        weak_pairs[winner].2.as_ptr() as *const ()
+    );
     let loser = 1 - winner;
     assert!(weak_pairs[loser].0.upgrade().is_none());
     assert!(weak_pairs[loser].1.upgrade().is_none());
+    assert!(weak_pairs[loser].2.upgrade().is_none());
     drop(coordination);
     drop(background);
+    drop(persistence);
     drop(results);
-    assert!(weak_pairs.iter().all(
-        |(coordination, background)| coordination.upgrade().is_none()
-            && background.upgrade().is_none()
-    ));
+    assert!(
+        weak_pairs
+            .iter()
+            .all(
+                |(coordination, background, persistence)| coordination.upgrade().is_none()
+                    && background.upgrade().is_none()
+                    && persistence.upgrade().is_none()
+            )
+    );
 }
 
 #[tokio::test]
@@ -300,6 +329,7 @@ async fn claimed_worker_requires_both_control_capabilities_before_selection() {
             &complete,
             complete.worker_completion_sink(),
             A::Local {
+                persistence: fresh(),
                 coordination,
                 background_runs: background
             },
@@ -402,6 +432,7 @@ async fn inflight_service_construction_refuses_complete_binding_and_releases_rej
                 &composing_host,
                 composing_host.worker_completion_sink(),
                 A::Local {
+                    persistence: fresh(),
                     coordination,
                     background_runs: background,
                 },
@@ -429,6 +460,7 @@ async fn inflight_service_construction_refuses_complete_binding_and_releases_rej
             &host,
             host.worker_completion_sink(),
             A::Local {
+                persistence: fresh(),
                 coordination: fresh(),
                 background_runs: fresh(),
             },

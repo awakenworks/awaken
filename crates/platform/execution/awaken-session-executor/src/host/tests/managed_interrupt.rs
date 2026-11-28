@@ -23,6 +23,16 @@ struct BlockingManagedAttempt {
 
 #[async_trait::async_trait]
 impl RunExecutor for BlockingManagedAttempt {
+    fn capabilities_for_activation(
+        &self,
+        _activation: &awaken_runtime_contract::RunActivation,
+    ) -> awaken_runtime_contract::execution::Result<
+        awaken_runtime_contract::execution::ExecutorCapabilities,
+    > {
+        // Fixed Managed cancellation fixture; preserve its original declaration and durable Unsupported.
+        Ok(self.capabilities())
+    }
+
     async fn execute(
         &self,
         activation: RunActivation,

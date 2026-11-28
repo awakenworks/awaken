@@ -29,11 +29,41 @@ pub(crate) use content_delivery::SkillDeliveryEvidence;
 /// reservation, fresh-snapshot, claimed, and legacy-recovery Session opens.
 /// Keeping these fields together prevents positional `Option`/boolean arguments
 /// from silently selecting a different physical-attempt lifecycle path.
+#[derive(Default)]
 struct SessionOpenRequest {
     published_snapshot: Option<awaken_runtime_contract::ExecutableAgentSnapshot>,
     frozen_runtime_input: Option<FrozenRuntimeInput>,
     force_defer_environment: bool,
     recover_revoked_legacy: bool,
+    environment_driver: Option<crate::realization_state::RealizationDriver>,
+}
+
+impl SessionOpenRequest {
+    async fn open(
+        self,
+        host: &crate::RunAssembly,
+        thread: &str,
+        agent: Option<&str>,
+    ) -> Result<Arc<SessionCtx>, SessionExecutionError> {
+        host.reconcile_direct_terminal_before_environment(thread, agent)
+            .await?;
+        host.ctx_for_snapshot_with_attempt(thread, agent, self)
+            .await
+    }
+}
+
+pub(crate) async fn open_stdio_mcp_context(
+    host: &crate::RunAssembly,
+    thread: &str,
+    agent: &str,
+    driver: crate::realization_state::RealizationDriver,
+) -> Result<Arc<SessionCtx>, SessionExecutionError> {
+    SessionOpenRequest {
+        environment_driver: Some(driver),
+        ..SessionOpenRequest::default()
+    }
+    .open(host, thread, Some(agent))
+    .await
 }
 
 impl crate::RunAssembly {
@@ -42,9 +72,9 @@ impl crate::RunAssembly {
         thread: &str,
         agent: Option<&str>,
     ) -> Result<Arc<SessionCtx>, SessionExecutionError> {
-        self.reconcile_direct_terminal_before_environment(thread, agent)
-            .await?;
-        self.ctx_for_snapshot(thread, agent, None).await
+        SessionOpenRequest::default()
+            .open(self, thread, agent)
+            .await
     }
 
     /// Build the Coordinator's projection/commit context for Session admission
@@ -96,6 +126,7 @@ impl crate::RunAssembly {
                 frozen_runtime_input,
                 force_defer_environment: true,
                 recover_revoked_legacy: false,
+                environment_driver: None,
             },
         )
         .await
@@ -118,6 +149,7 @@ impl crate::RunAssembly {
                 frozen_runtime_input: None,
                 force_defer_environment: false,
                 recover_revoked_legacy: false,
+                environment_driver: None,
             },
         )
         .await
@@ -142,6 +174,7 @@ impl crate::RunAssembly {
                 frozen_runtime_input: None,
                 force_defer_environment: true,
                 recover_revoked_legacy: false,
+                environment_driver: None,
             },
         )
         .await
@@ -165,6 +198,7 @@ impl crate::RunAssembly {
                 // reconstruction before context construction. Re-entering it
                 // here would create a second physical-effect path.
                 recover_revoked_legacy: false,
+                environment_driver: None,
             },
         )
         .await
@@ -182,6 +216,7 @@ impl crate::RunAssembly {
                 frozen_runtime_input: None,
                 force_defer_environment: false,
                 recover_revoked_legacy: true,
+                environment_driver: None,
             },
         )
         .await
@@ -208,13 +243,7 @@ impl crate::RunAssembly {
         // identical lifecycle locking and effects; R2 must not require a larger
         // process/test thread stack merely because more typed stages were added.
         Box::pin(async move {
-            let SessionOpenRequest {
-                published_snapshot,
-                frozen_runtime_input,
-                force_defer_environment,
-                recover_revoked_legacy,
-            } = request;
-            let requested_purpose = if force_defer_environment {
+            let requested_purpose = if request.force_defer_environment {
                 RuntimeContextPurpose::CoordinationEnvelope
             } else {
                 RuntimeContextPurpose::Execution
@@ -230,7 +259,9 @@ impl crate::RunAssembly {
                 .environments()
                 .retry_session_environment_candidate_under_lifecycle(
                     lifecycle.held(),
-                    self.realization_executor.peers(),
+                    self.realization_executor
+                        .peers()
+                        .with_environment_driver(request.environment_driver.as_ref()),
                     thread,
                 )
                 .await?;
@@ -239,9 +270,10 @@ impl crate::RunAssembly {
                 .read_run(thread, |run| run.context.clone())?
                 .flatten()
             {
-                let cache_matches_attempt = frozen_runtime_input.as_ref().is_none_or(|attempt| {
-                    ctx.runtime_publication_identity.as_ref() == Some(&attempt.identity)
-                });
+                let cache_matches_attempt =
+                    request.frozen_runtime_input.as_ref().is_none_or(|attempt| {
+                        ctx.runtime_publication_identity.as_ref() == Some(&attempt.identity)
+                    });
                 if !runtime_context_cache_reuse_admitted(
                     cache_matches_attempt,
                     requested_purpose,
@@ -274,12 +306,7 @@ impl crate::RunAssembly {
                 lifecycle.held(),
                 thread,
                 agent,
-                SessionOpenRequest {
-                    published_snapshot,
-                    frozen_runtime_input,
-                    force_defer_environment,
-                    recover_revoked_legacy,
-                },
+                request,
                 requested_purpose,
             )
             .await

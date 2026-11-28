@@ -61,6 +61,16 @@ impl AttemptProbe {
 #[cfg(test)]
 #[async_trait::async_trait]
 impl RunExecutor for AttemptProbe {
+    fn capabilities_for_activation(
+        &self,
+        _activation: &awaken_runtime_contract::RunActivation,
+    ) -> awaken_runtime_contract::execution::Result<
+        awaken_runtime_contract::execution::ExecutorCapabilities,
+    > {
+        // Fixed lifetime probe; capability observation does not begin the attempt.
+        Ok(self.capabilities())
+    }
+
     async fn execute(&self, _: RunActivation, _: RuntimeRunContext) -> ExecutionResult<RunState> {
         self.attempt().await
     }
@@ -345,6 +355,25 @@ struct BlockingCapture {
 impl awaken_resource_contract::ArtifactPublisher<crate::ResourceOperationFence>
     for BlockingCapture
 {
+    fn prepare_artifact_effects(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<
+        std::sync::Arc<
+            dyn awaken_resource_contract::ArtifactPublisher<crate::ResourceOperationFence>,
+        >,
+        awaken_resource_contract::ArtifactPublicationError,
+    > {
+        if resource.is_some() {
+            return Err(
+                awaken_resource_contract::ArtifactPublicationError::AuthorityUnavailable {
+                    detail: "this fixture does not support retained File effects".into(),
+                },
+            );
+        }
+        Ok(self)
+    }
+
     async fn capture(
         &self,
         workspace: &str,

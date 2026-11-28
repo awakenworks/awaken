@@ -1,8 +1,9 @@
-//! One Session-scoped dynamic-tool projection shared by Resource capabilities.
+//! One Session-scoped dynamic-tool projection for runtime capabilities.
 //!
 //! Immutable Agent publications cannot be rewritten when a frozen Session adds
 //! Skill or Memory bindings. This adapter is the single convergence point for
-//! their model-visible descriptors and executors.
+//! their model-visible descriptors and executors. Fixed coordination tools use
+//! the same projection with attempt-bound executors.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -46,6 +47,23 @@ impl SessionToolPlugin {
             return Err("Session runtime executor has no matching descriptor".into());
         }
         Ok(Self { id, tools })
+    }
+
+    /// A generated snapshot uses static executors; an immutable publication
+    /// receives this one descriptor/executor plugin. Never install both copies.
+    pub(crate) fn bind(
+        self,
+        runtime: awaken_runtime::Runtime,
+        published: bool,
+    ) -> (awaken_runtime::Runtime, Option<Arc<dyn Plugin>>) {
+        if published {
+            (runtime, Some(Arc::new(self)))
+        } else {
+            let runtime = self.tools.into_iter().fold(runtime, |runtime, tool| {
+                runtime.with_tool(tool.into_parts().1)
+            });
+            (runtime, None)
+        }
     }
 }
 

@@ -318,20 +318,41 @@ async fn direct_on_tool_use_brain_skill_adapter_keeps_the_environment_absent() {
     // the one registry; it neither creates a second catalog nor grants Hand.
     // Assembly rule S1: absent Environment passes no fork tool to this same
     // adapter; narrowing its inputs must retain the Brain-only result.
+    // S2 generated versus immutable publication: both execute the same real
+    // list_skills call and remain Brain-only. Only the immutable publication
+    // uses the Session plugin; its frozen descriptors are never rewritten.
+    for published in [false, true] {
+        assert_direct_brain_skill_session(published).await;
+    }
+}
+
+async fn assert_direct_brain_skill_session(published: bool) {
     use awaken_agent_contract::{
         ToolExecutionPolicy, ToolPermissionRequirement, ToolPolicyOverride, ToolsetPolicy,
         ToolsetSource,
     };
-    let host = (crate::SessionExecutorBuilder::ephemeral(Arc::new(BrainSkillModel), "stub")
-        .await
-        .with_skills(vec![awaken_ext_skills::SkillSpec::new(
-            "think",
-            "Think",
-            "reason",
-            "Think carefully.",
-        )]))
-    .build()
-    .expect("validated Host dependencies");
+    let mut dependencies =
+        crate::SessionExecutorBuilder::ephemeral(Arc::new(BrainSkillModel), "stub")
+            .await
+            .with_skills(vec![awaken_ext_skills::SkillSpec::new(
+                "think",
+                "Think",
+                "reason",
+                "Think carefully.",
+            )]);
+    if published {
+        let snapshot = awaken_runtime_contract::ExecutableAgentSnapshot::builder("assistant")
+            .model(test_model_binding())
+            .agent_bindings(awaken_runtime_contract::agent_bindings::AgentBindings {
+                skills: vec![awaken_agent_contract::AgentSkillBinding::custom("think")],
+                ..Default::default()
+            })
+            .build();
+        dependencies = dependencies.with_agent_publications(Arc::new(
+            awaken_runtime_contract::StaticPublishedAgentSnapshots::try_new([snapshot]).unwrap(),
+        ));
+    }
+    let host = dependencies.build().expect("validated Host dependencies");
     let thread = "direct-deferred-brain";
     host.run_assembly
         .install_environment_projection(thread, &on_tool_use_environment())
@@ -370,12 +391,37 @@ async fn direct_on_tool_use_brain_skill_adapter_keeps_the_environment_absent() {
     let result = host
         .session_runs
         .run(
-            None,
+            published.then_some("assistant"),
             thread,
             vec![Message::text(MessageId("u2".into()), Role::User, "skills")],
         )
         .await
         .unwrap();
+    let context = host
+        .run_assembly
+        .ctx_for(thread, published.then_some("assistant"))
+        .await
+        .unwrap();
+    assert_eq!(
+        context
+            .attempt_context
+            .session_plugins
+            .iter()
+            .filter(|plugin| plugin.manifest().id == "awaken.session.skills")
+            .count(),
+        usize::from(published),
+        "S2 one projection"
+    );
+    assert_eq!(
+        context
+            .config
+            .resolved_spec
+            .tool_descriptors
+            .iter()
+            .any(|tool| tool.id == "list_skills"),
+        !published,
+        "S2 immutable snapshot unchanged"
+    );
     let tool_results = result
         .new_messages
         .iter()

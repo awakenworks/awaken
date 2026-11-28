@@ -23,6 +23,21 @@ pub(crate) struct UnavailableWorkerExtractions;
 #[cfg(any(test, feature = "test-support"))]
 #[async_trait::async_trait]
 impl FileStore for UnavailableWorkerFiles {
+    fn prepare_file_store(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<
+        std::sync::Arc<dyn awaken_resource_contract::FileStore>,
+        awaken_resource_contract::FileStoreError,
+    > {
+        let _ = resource;
+        Err(
+            awaken_resource_contract::FileStoreError::AuthorityUnavailable {
+                detail: "this fixture does not support retained File effects".into(),
+            },
+        )
+    }
+
     async fn put(&self, _bytes: &[u8]) -> Result<String, FileStoreError> {
         Err(FileStoreError::AuthorityUnavailable {
             detail: FILE_UNAVAILABLE.into(),
@@ -51,6 +66,21 @@ impl FileStore for UnavailableWorkerFiles {
 #[cfg(any(test, feature = "test-support"))]
 #[async_trait::async_trait]
 impl FileCatalog for UnavailableWorkerFiles {
+    fn prepare_file_catalog(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<
+        std::sync::Arc<dyn awaken_resource_contract::FileCatalog>,
+        awaken_resource_contract::FileCatalogError,
+    > {
+        let _ = resource;
+        Err(
+            awaken_resource_contract::FileCatalogError::AuthorityUnavailable {
+                detail: "this fixture does not support retained File effects".into(),
+            },
+        )
+    }
+
     async fn artifact_capture(
         &self,
         _workspace_id: &str,

@@ -694,12 +694,14 @@ async fn coordinated_child_reply_rotates_activity_at_the_parent_affined_outbox_b
         message_id: "coordinated-reply-follow-up-message".into(),
         run_id: follow_up_run.clone(),
         thread_id: child.clone(),
-        correlation_id: String::new(),
-        available_at_ms: None,
-        context_messages: Vec::new(),
-        result: awaken_runtime_contract::resume::ResumeResult::Input(
-            "continue after the pending tool".into(),
+        payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+            String::new(),
+            awaken_runtime_contract::resume::ResumeResult::Input(
+                "continue after the pending tool".into(),
+            ),
+            Vec::new(),
         ),
+        available_at_ms: None,
     };
     let follow_up_admission =
         || ContinuationAdmission::SessionChild(SessionChildAdmission::new(24, Vec::new()));
@@ -720,8 +722,11 @@ async fn coordinated_child_reply_rotates_activity_at_the_parent_affined_outbox_b
         .await
         .expect("CR6 exact follow-up retry");
     let changed_follow_up = awaken_dispatch_contract::PendingInput {
-        context_messages: Vec::new(),
-        result: awaken_runtime_contract::resume::ResumeResult::Input("changed intent".into()),
+        payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+            follow_up_input.delivery().unwrap().correlation_id.clone(),
+            awaken_runtime_contract::resume::ResumeResult::Input("changed intent".into()),
+            Vec::new(),
+        ),
         ..follow_up_input.clone()
     };
     assert!(
@@ -839,7 +844,8 @@ async fn coordinated_child_reply_rotates_activity_at_the_parent_affined_outbox_b
     );
     assert_eq!(resumed.pending.len(), 1, "CR1/E1");
     assert_eq!(
-        resumed.pending[0].correlation_id, ticket.correlation_id,
+        resumed.pending[0].delivery().unwrap().correlation_id,
+        ticket.correlation_id,
         "CR1/E1"
     );
     assert_eq!(
@@ -848,6 +854,8 @@ async fn coordinated_child_reply_rotates_activity_at_the_parent_affined_outbox_b
     );
     assert_eq!(
         resumed.pending[0]
+            .delivery()
+            .unwrap()
             .context_messages
             .iter()
             .map(|message| (&message.role, message.text_content()))
@@ -983,10 +991,7 @@ async fn coordinated_child_reply_rotates_activity_at_the_parent_affined_outbox_b
         .session_thread_tool_reply_fence(&command)
         .await
         .expect("CR8 receipt replaces the consumed ticket for exact retry");
-    assert!(
-        replay_fence.already_applied,
-        "CR8 exact receipt is terminal"
-    );
+    assert!(replay_fence.is_applied(), "CR8 exact receipt is terminal");
     host.coordination
         .threads()
         .reply_session_thread_tool(awaken_session_contract::SessionThreadToolReplyDelivery {
@@ -1052,7 +1057,7 @@ async fn coordinated_child_reply_rotates_activity_at_the_parent_affined_outbox_b
         .session_thread_tool_reply_fence(&command)
         .await
         .expect("CR10 old receipt absorbs a delayed old occurrence");
-    assert!(delayed_old_fence.already_applied, "CR10/E10");
+    assert!(delayed_old_fence.is_applied(), "CR10/E10");
     let mut later_occurrence = command.clone();
     later_occurrence.tool_request_event_id = Some("evt-coordinated-reply-tool-use-2".into());
     later_occurrence.expected_thread_version = Some(later_thread_version);
@@ -1061,13 +1066,20 @@ async fn coordinated_child_reply_rotates_activity_at_the_parent_affined_outbox_b
         command.delivery_operation_id(),
         "CR11 each public Event occurrence owns a distinct durable operation"
     );
-    let later_fence = host
+    // CR11a the old A input is still retained until original settlement. Its
+    // applied audit prevents redelivery, but cannot delete that row or weaken
+    // the writer's correlation conflict. Defer B before opening Root activity.
+    let later_error = host
         .coordination
         .threads()
         .session_thread_tool_reply_fence(&later_occurrence)
         .await
-        .expect("CR11 current occurrence targets the later active await");
-    assert!(!later_fence.already_applied, "CR11/E11");
+        .expect_err("CR11a original A settlement still owns its retained input");
+    assert_eq!(
+        later_error.kind,
+        awaken_runtime_contract::runs::RunErrorKind::Unavailable,
+        "CR11a"
+    );
 
     let mut conflicting = command;
     conflicting.reply =
@@ -1091,6 +1103,68 @@ async fn coordinated_child_reply_rotates_activity_at_the_parent_affined_outbox_b
         0,
         "CR3/E4"
     );
+    dispatch
+        .settle(
+            &child_run,
+            resumed.lease.epoch(),
+            DispatchOutcome::Awaiting,
+            &[resumed.pending[0].message_id.clone()],
+        )
+        .await
+        .expect("CR11b original settlement consumes A");
+    let later_fence = host
+        .coordination
+        .threads()
+        .session_thread_tool_reply_fence(&later_occurrence)
+        .await
+        .expect("CR11b later genuine occurrence becomes Fresh after A settlement");
+    assert!(later_fence.is_fresh(), "CR11b/E11");
+    let later_epoch =
+        awaken_lease_contract::fence::Epoch::successor_of_granted(Some(resumed_epoch))
+            .unwrap()
+            .get();
+    host.coordination
+        .threads()
+        .reply_session_thread_tool(awaken_session_contract::SessionThreadToolReplyDelivery {
+            command: later_occurrence.clone(),
+            fence: later_fence,
+            session_activity_epoch: Some(later_epoch),
+        })
+        .await
+        .expect("CR11b original writer stages B once");
+    let resumed = dispatch
+        .claim_run(
+            &child_run,
+            "coordinated-reply-owner",
+            DEFAULT_LEASE_MS,
+            &Default::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.pending.len(), 1, "CR11b only B remains on this Run");
+    assert_eq!(
+        resumed.pending[0].message_id,
+        later_occurrence.delivery_operation_id(),
+        "CR11b"
+    );
+    commit
+        .commit(ThreadCommit::assemble(
+            child.clone(),
+            RunDisposition::ended(child_run.clone(), EndCause::NaturalEnd),
+            true,
+            Vec::new(),
+            Vec::new(),
+            vec![
+                awaken_agent_contract::audit::run_event::RunEvent::ResumeApplied {
+                    operation_id: later_occurrence.delivery_operation_id(),
+                    correlation_id: later_occurrence.expected_correlation_id.clone(),
+                }
+                .into(),
+            ],
+        ))
+        .await
+        .unwrap();
     assert_eq!(
         dispatch
             .settle(
@@ -1627,6 +1701,14 @@ async fn primary_generic_tool_result_uses_the_same_fenced_durable_reply_path() {
             .await
             .expect("restore exact PR1 batch fixture");
 
+        let mut command = command;
+        command.expected_thread_version = Some(
+            commit
+                .recovery_snapshot(&parent, &run_id)
+                .await
+                .unwrap()
+                .thread_version,
+        );
         let fence = host
             .coordination
             .threads()
@@ -1636,12 +1718,196 @@ async fn primary_generic_tool_result_uses_the_same_fenced_durable_reply_path() {
         host.coordination
             .threads()
             .reply_session_thread_tool(awaken_session_contract::SessionThreadToolReplyDelivery {
-                command,
+                command: command.clone(),
                 fence,
                 session_activity_epoch: (!extension).then_some(resumed_epoch),
             })
             .await
             .expect("PR1 stage primary result");
+        // PR5a an unchanged exact snapshot still proves the original lowering
+        // target, so the complete staged result can be observed without restage.
+        let pending_before = dispatch.list(&parent).await.unwrap();
+        let staged = host
+            .coordination
+            .threads()
+            .session_thread_tool_reply_fence(&command)
+            .await
+            .unwrap();
+        assert_eq!(
+            staged.observation,
+            awaken_session_contract::SessionThreadToolReplyObservation::Staged,
+            "PR5a"
+        );
+        host.coordination
+            .threads()
+            .reply_session_thread_tool(awaken_session_contract::SessionThreadToolReplyDelivery {
+                command: command.clone(),
+                fence: staged.clone(),
+                session_activity_epoch: None,
+            })
+            .await
+            .unwrap();
+        // PR5b after prefix-only reschedule the old queue lacks a retained
+        // lowering target/version mapping. Even identical current ticket bytes
+        // cannot prove historical provenance: explicit Unavailable, no mutation.
+        commit
+            .commit(ThreadCommit::rescheduled(
+                parent.clone(),
+                RunDisposition::awaiting(ticket.clone()),
+                2,
+            ))
+            .await
+            .unwrap();
+        let unknown = host
+            .coordination
+            .threads()
+            .session_thread_tool_reply_fence(&command)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            unknown.kind,
+            awaken_runtime_contract::runs::RunErrorKind::Unavailable,
+            "PR5b"
+        );
+        assert!(
+            host.coordination
+                .threads()
+                .reply_session_thread_tool(
+                    awaken_session_contract::SessionThreadToolReplyDelivery {
+                        command: command.clone(),
+                        fence: staged,
+                        session_activity_epoch: None,
+                    },
+                )
+                .await
+                .is_err(),
+            "PR5b revalidation also refuses unknown provenance"
+        );
+        assert_eq!(
+            dispatch.list(&parent).await.unwrap(),
+            pending_before,
+            "PR5 no restage/drop"
+        );
+
+        // PR6 force a later B before A's applied fact: the old target can no
+        // longer be proved, despite the SAME corr/call and pending operation ID.
+        // Do not use B's changed arguments or pending.result to guess A's target,
+        // answer B, drop pending or close an epoch. This unknown is retryable.
+        let later_ticket = ResumeTicket::new(
+            ticket.correlation_id.clone(),
+            run_id.clone(),
+            parent.clone(),
+            ticket.snapshot_id.clone(),
+            ticket.catalog_fingerprint.clone(),
+            AwaitTarget::ToolCall {
+                reason: ToolAwaitReason::ClientExecution,
+                call_id: command.tool_use_id.clone(),
+                tool: PendingTool {
+                    tool_id: "client_lookup".into(),
+                    arguments: serde_json::json!({"query":"a different later request"}),
+                },
+                authority: ToolCallAuthority::RuntimeToolBatch,
+            },
+        );
+        commit
+            .commit(ThreadCommit::assemble(
+                parent.clone(),
+                RunDisposition::awaiting(later_ticket.clone()),
+                true,
+                Vec::new(),
+                vec![awaiting_tool_batch_state(
+                    &run_id,
+                    &later_ticket,
+                    awaken_tool_contract::ToolWaitKind::ExternalResult,
+                )],
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+        let unknown = host
+            .coordination
+            .threads()
+            .session_thread_tool_reply_fence(&command)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            unknown.kind,
+            awaken_runtime_contract::runs::RunErrorKind::Unavailable,
+            "PR6 no guessed old target"
+        );
+        assert_eq!(
+            dispatch.list(&parent).await.unwrap(),
+            pending_before,
+            "PR6 retained intake"
+        );
+
+        // PR7 normal advancement to B includes A's actual committed ResumeApplied
+        // in the same canonical history. Its exact receipt outranks the absence
+        // of A's old ticket: acknowledging A never resumes or modifies B.
+        commit
+            .commit(ThreadCommit::assemble(
+                parent.clone(),
+                RunDisposition::running(run_id.clone()),
+                true,
+                Vec::new(),
+                Vec::new(),
+                vec![
+                    awaken_agent_contract::audit::run_event::RunEvent::ResumeApplied {
+                        operation_id: command.delivery_operation_id(),
+                        correlation_id: command.expected_correlation_id.clone(),
+                    }
+                    .into(),
+                ],
+            ))
+            .await
+            .unwrap();
+        commit
+            .commit(ThreadCommit::assemble(
+                parent.clone(),
+                RunDisposition::awaiting(later_ticket.clone()),
+                true,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+        let before_replay = commit.recovery_snapshot(&parent, &run_id).await.unwrap();
+        let applied = host
+            .coordination
+            .threads()
+            .session_thread_tool_reply_fence(&command)
+            .await
+            .unwrap();
+        assert!(applied.is_applied(), "PR7 committed ToolResult receipt");
+        host.coordination
+            .threads()
+            .reply_session_thread_tool(awaken_session_contract::SessionThreadToolReplyDelivery {
+                command: command.clone(),
+                fence: applied,
+                session_activity_epoch: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            dispatch.list(&parent).await.unwrap(),
+            pending_before,
+            "PR7 one input, no B response"
+        );
+        assert_eq!(
+            commit
+                .recovery_snapshot(&parent, &run_id)
+                .await
+                .unwrap()
+                .answerable_ticket(&run_id)
+                .unwrap(),
+            Some(&later_ticket)
+        );
+        assert_eq!(
+            commit.recovery_snapshot(&parent, &run_id).await.unwrap(),
+            before_replay,
+            "PR7 later B prefix/ticket/epoch remains unchanged"
+        );
         clock.set(1);
         let resumed = dispatch
             .claim_run(
@@ -1659,7 +1925,7 @@ async fn primary_generic_tool_result_uses_the_same_fenced_durable_reply_path() {
             "PR1/E1"
         );
         assert_eq!(resumed.pending.len(), 1, "PR1/E1");
-        match &resumed.pending[0].result {
+        match &resumed.pending[0].delivery().unwrap().result {
             awaken_runtime_contract::resume::ResumeResult::ToolResult(output) => {
                 assert_eq!(output.call_id, "primary-reply-tool-use", "PR1/E2");
                 assert_eq!(output.text(), "client answer", "PR1/E2");
@@ -2210,6 +2476,7 @@ async fn durable_client_result_settles_the_authoritative_dispatch() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn coordinator_only_foreground_admission_survives_request_drop_without_a_pool() {
+    use awaken_session_execution_contract::DurableRunOperations as _;
     // Causes: C1 durable dispatch is installed; C2 this Coordinator owns no
     // local pool; C3 the foreground request is dropped before a remote Worker
     // claims. Effects: E1 one row is committed to the same DispatchStore;
@@ -2220,6 +2487,14 @@ async fn coordinator_only_foreground_admission_survives_request_drop_without_a_p
     // | Rule | C1 | C2 | C3 | Effect |
     // | Q1 | yes | no  | no  | local claim and settle (sibling) |
     // | Q2 | yes | yes | yes | E1+E2+E3 |
+    // The same actual Coordinator covers cancellation without selecting a
+    // current Run or starting a Worker. C4=the application operational role;
+    // C5=the exact Run exists; C6=typed durable delivery is enabled.
+    // | Rule | C4 | C5 | C6 | Effect |
+    // | Q3 | no (standalone) | yes | yes | original NoLocalClaimer refusal |
+    // | Q4 | yes | yes | yes | persist cancel intent; zero Thread commit |
+    // | Q5 | yes | no | yes | refusal; existing row/snapshot unchanged |
+    // | Q6 | yes | any | no | typed refusal before queue/context access |
     let dispatch = Arc::new(
         awaken_dispatch::open_sqlite_dispatch_store_in_memory(system_clock())
             .await
@@ -2276,6 +2551,76 @@ async fn coordinator_only_foreground_admission_survives_request_drop_without_a_p
             .len(),
         1,
         "Q2/E3",
+    );
+
+    let commit = host
+        .thread_reads
+        .commit_for_read(&row.thread_id.0)
+        .await
+        .unwrap();
+    let before = commit
+        .recovery_snapshot(&row.thread_id, &row.run_id)
+        .await
+        .unwrap();
+    let standalone = host
+        .session_runs
+        .cancel_durable(&row.thread_id.0, &row.run_id.0)
+        .await
+        .unwrap_err();
+    assert_eq!(standalone.kind, SessionExecutionErrorKind::BadRequest, "Q3");
+    assert!(standalone.message.contains("not enabled"), "Q3");
+    host.session_runs
+        .cancel(&row.thread_id.0, &row.run_id.0)
+        .await
+        .expect("Q4 the application persists the exact remote intent");
+    let accepted = dispatch.list_dispatches().await.unwrap();
+    assert_eq!(accepted.len(), 1, "Q4 no replacement Run");
+    assert!(accepted[0].cancellation_requested, "Q4 durable intent");
+    assert!(!accepted[0].physical_attempt_active, "Q4 no local attempt");
+    assert_eq!(
+        commit
+            .recovery_snapshot(&row.thread_id, &row.run_id)
+            .await
+            .unwrap(),
+        before,
+        "Q4 ACK cannot commit Cancelled or any other Thread fact"
+    );
+    assert!(
+        host.session_runs
+            .cancel(&row.thread_id.0, "unknown-run")
+            .await
+            .is_err(),
+        "Q5 unknown is not an acknowledged cancellation"
+    );
+    assert_eq!(dispatch.list_dispatches().await.unwrap(), accepted, "Q5");
+
+    let direct = crate::SessionExecutorBuilder::ephemeral(Arc::new(OkModel), "stub")
+        .await
+        .build()
+        .expect("original direct fixture");
+    assert!(
+        direct.session_runs.coordinator_dispatch().is_ok(),
+        "Q6 a store alone grants no durable capability"
+    );
+    let error = direct
+        .session_runs
+        .cancel("unmaterialized", "unknown-run")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.kind,
+        awaken_session_execution_contract::ApplicationErrorKind::InvalidRequest,
+        "Q6"
+    );
+    assert!(error.message.contains("durable ingress not enabled"), "Q6");
+    assert!(
+        direct
+            .run_assembly
+            .installed_sessions
+            .session_ids()
+            .unwrap()
+            .is_empty(),
+        "Q6 no Session materialized"
     );
 }
 

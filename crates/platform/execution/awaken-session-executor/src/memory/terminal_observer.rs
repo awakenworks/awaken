@@ -82,11 +82,72 @@ impl MemoryTerminalObservers {
             .flatten()
             .map(|binding| self.runtime.bound(binding)))
     }
+    /// Original observer construction for the not-yet-executed embedded Run.
+    /// Its already selected commit is unchanged; no terminal prefix exists yet.
     pub(crate) async fn for_dispatch(
         &self,
         dispatch: &awaken_dispatch_contract::RunDispatch,
-        commit: Arc<awaken_session_run_delivery::SessionCommit>,
+        commit: Arc<SessionCommit>,
     ) -> Result<Option<Arc<dyn RunTerminalObserver>>, crate::SessionExecutionError> {
+        self.with_dispatch_memory(dispatch, || async move {
+            let reader: Arc<dyn CommittedThreadView> = commit.clone();
+            Ok((commit, reader))
+        })
+        .await
+    }
+
+    /// Terminal delivery after actual guard completion, using the one captured
+    /// prefix rather than the ordinary pre-run commit projection as transcript.
+    pub(crate) async fn for_terminal_dispatch(
+        &self,
+        dispatch: &awaken_dispatch_contract::RunDispatch,
+        state: &awaken_agent_contract::agent::run::RunState,
+        prefix: Option<Arc<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>>,
+        reads: &crate::CommittedReads,
+    ) -> Result<Option<Arc<dyn RunTerminalObserver>>, crate::SessionExecutionError> {
+        self.with_dispatch_memory(dispatch, || async move {
+            let prefix = awaken_session_run_delivery::require_memory_terminal_prefix(
+                dispatch, state, prefix,
+            )
+            .map_err(|error| crate::SessionExecutionError::internal(error.to_string()))?;
+            let commit = reads
+                .commit_for_read(&dispatch.session_thread_id().0)
+                .await
+                .map_err(|error| crate::SessionExecutionError::internal(error.to_string()))?;
+            let reader: Arc<dyn CommittedThreadView> = prefix;
+            Ok((commit, reader))
+        })
+        .await
+    }
+
+    // One original frozen selection, binding and observer construction kernel.
+    // The callback only supplies the two existing read/write roles once actual
+    // enabled extraction needs them; this is not a source registry/service.
+    async fn with_dispatch_memory<F, O>(
+        &self,
+        dispatch: &awaken_dispatch_contract::RunDispatch,
+        source: F,
+    ) -> Result<Option<Arc<dyn RunTerminalObserver>>, crate::SessionExecutionError>
+    where
+        F: FnOnce() -> O + Send,
+        O: std::future::Future<
+                Output = Result<
+                    (Arc<SessionCommit>, Arc<dyn CommittedThreadView>),
+                    crate::SessionExecutionError,
+                >,
+            > + Send,
+    {
+        let Some((config, model)) = awaken_ext_memory::published_extraction_configuration(
+            &dispatch.activation.snapshot,
+            dispatch.activation.effective_model_ref(),
+        )
+        .map_err(crate::SessionExecutionError::internal)?
+        else {
+            return Ok(None);
+        };
+        if !config.extraction_enabled {
+            return Ok(None);
+        }
         let manifest =
             awaken_dispatch_execution::session_envelope::decode_dispatched_resource_manifest(
                 dispatch,
@@ -103,13 +164,20 @@ impl MemoryTerminalObservers {
                 workspace,
             )
             .map_err(crate::SessionExecutionError::internal)?;
-        self.for_published_run(
-            &dispatch.session_thread_id().0,
-            &dispatch.activation.snapshot,
-            dispatch.activation.effective_model_ref(),
-            manifest.as_ref(),
+        let Some(memory) = self
+            .select_published_memory(&dispatch.session_thread_id().0, &config, manifest.as_ref())
+            .await?
+        else {
+            return Ok(None);
+        };
+        let (commit, reader) = source().await?;
+        Self::for_configured_published_run(
+            (config, model),
+            memory,
+            manifest.is_some(),
             frozen_publications.as_ref(),
             commit,
+            reader,
         )
         .await
     }
@@ -132,6 +200,30 @@ impl MemoryTerminalObservers {
         if !config.extraction_enabled {
             return Ok(None);
         }
+        let Some(memory) = self
+            .select_published_memory(session_thread, &config, dispatched_resources)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let reader: Arc<dyn CommittedThreadView> = commit.clone();
+        Self::for_configured_published_run(
+            (config, model),
+            memory,
+            dispatched_resources.is_some(),
+            frozen_publications,
+            commit,
+            reader,
+        )
+        .await
+    }
+
+    async fn select_published_memory(
+        &self,
+        session_thread: &str,
+        config: &awaken_ext_memory::MemoryConfig,
+        dispatched_resources: Option<&crate::session_resource::SessionResourceManifest>,
+    ) -> Result<Option<BoundMemory>, crate::SessionExecutionError> {
         let memory = if let Some(manifest) = dispatched_resources {
             let binding_id = config.binding_id.as_deref().ok_or_else(|| {
                 crate::SessionExecutionError::internal(
@@ -148,10 +240,6 @@ impl MemoryTerminalObservers {
                 return Ok(None);
             }
             memory
-                .bind_recovery(commit.clone())
-                .await
-                .map_err(|error| crate::SessionExecutionError::internal(error.to_string()))?;
-            memory
         } else {
             let memory = self.for_thread(session_thread)?.ok_or_else(|| crate::SessionExecutionError::internal(
                 "Memory settlement without a frozen manifest requires its original resident Session binding",
@@ -164,12 +252,33 @@ impl MemoryTerminalObservers {
         if !memory.binding().extraction_enabled {
             return Ok(None);
         }
+        Ok(Some(memory))
+    }
+
+    async fn for_configured_published_run(
+        configuration: (
+            awaken_ext_memory::MemoryConfig,
+            awaken_runtime_contract::resolved::ResolvedModelCandidate,
+        ),
+        memory: BoundMemory,
+        needs_recovery_binding: bool,
+        frozen_publications: &dyn awaken_runtime_contract::PublishedAgentSnapshotSource,
+        commit: Arc<SessionCommit>,
+        reader: Arc<dyn CommittedThreadView>,
+    ) -> Result<Option<Arc<dyn RunTerminalObserver>>, crate::SessionExecutionError> {
+        if needs_recovery_binding {
+            memory
+                .bind_recovery(commit)
+                .await
+                .map_err(|error| crate::SessionExecutionError::internal(error.to_string()))?;
+        }
+        let (config, model) = configuration;
         Self::configured_memory_terminal_observer(
             config,
             model,
             memory,
             frozen_publications,
-            commit,
+            reader,
         )
         .await
     }
@@ -230,7 +339,7 @@ impl MemoryTerminalObservers {
         model: awaken_runtime_contract::resolved::ResolvedModelCandidate,
         memory: BoundMemory,
         frozen_publications: &dyn awaken_runtime_contract::PublishedAgentSnapshotSource,
-        commit: Arc<SessionCommit>,
+        reader: Arc<dyn CommittedThreadView>,
     ) -> Result<Option<Arc<dyn RunTerminalObserver>>, crate::SessionExecutionError> {
         let extractor = awaken_session_run_delivery::memory_extractor_snapshot(
             &memory.binding().workspace_id,
@@ -240,7 +349,6 @@ impl MemoryTerminalObservers {
         )
         .map_err(crate::SessionExecutionError::internal)?;
         let extraction = Arc::new(BoundMemoryTerminalExtraction { memory, extractor });
-        let reader: Arc<dyn CommittedThreadView> = commit;
         Ok(Some(Arc::new(MemoryTerminalObserver::new(
             reader, extraction,
         ))))

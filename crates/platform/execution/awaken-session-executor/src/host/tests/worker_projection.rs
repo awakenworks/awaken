@@ -6,6 +6,155 @@ use super::*;
 use awaken_session_execution_contract::{ChildRunCoordination as _, SessionCoordinationReads as _};
 
 #[tokio::test]
+async fn run_free_worker_preparation_honors_eager_environment_without_mcp() {
+    use crate::host::worker_resolver::test_support::{
+        deferred_environment, eager_environment, empty_frozen_projection_for_snapshot,
+        managed_test_host, test_activation,
+    };
+    use awaken_session_contract::SessionRepositoryReads as _;
+    use awaken_session_environment::{
+        SandboxEnvironmentProvider,
+        test_support::{FakeContainerProvider, FakeHandExecutorFactory},
+    };
+    use awaken_session_execution_contract::{
+        SessionProjectionSynchronizer as _, SessionRealizationAction, SessionRealizationDirective,
+    };
+    use awaken_session_realization::worker_projection::WorkerProjectionSynchronizer;
+    use std::sync::atomic::Ordering;
+
+    // DT-EMPTY-PREPARATION: C1 Eager/OnToolUse; C2 no MCP or Resource inputs;
+    // C3 exact local publication and live root lease; C4 replay after first
+    // preparation. R1 Eager -> one physical Create plus durable Resident receipt,
+    // no model or Hand. R2 OnToolUse -> no Create or binding. R3 replay -> same
+    // binding/no second Create. R4 a lease-only synchronization cannot realize
+    // even an Eager Environment. The real Root, sink and synchronizer own effects;
+    // only the physical container/Hand collaborators are the existing fakes.
+    for eager in [true, false] {
+        let fake = Arc::new(FakeContainerProvider::default());
+        let roots = ManagedSessionRootFixture::new().await;
+        let provider = SandboxEnvironmentProvider::container(
+            fake.clone(),
+            Vec::new(),
+            Arc::new(FakeHandExecutorFactory),
+            "awaken-sandbox",
+        )
+        .into_provider_roles();
+        let host = roots
+            .configure(
+                crate::SessionExecutorBuilder::ephemeral(
+                    Arc::new(crate::no_model::NoModelConfiguredExecutor),
+                    "stub",
+                )
+                .await
+                .with_session_environment_provider(provider, None),
+            )
+            .build()
+            .unwrap();
+        let managed = managed_test_host(host.clone());
+        let thread = "session-container";
+        let activation = test_activation(thread, "preparation-only");
+        let environment = if eager {
+            eager_environment()
+        } else {
+            deferred_environment()
+        };
+        let mut projection =
+            empty_frozen_projection_for_snapshot("workspace", environment, &activation.snapshot);
+        projection.agent_publication = Some(activation.snapshot.clone());
+        let mut projection = roots
+            .install_projection(&managed, thread, projection)
+            .await
+            .unwrap();
+        let id = awaken_session_types::SessionId::from(thread);
+        let root = roots.repository.get(&id).await.unwrap();
+        let authority = awaken_session_realization::test_support::test_lease_receipt(
+            root.realization.clone().unwrap(),
+        );
+        let renewal = SessionRealizationDirective {
+            projection: projection.clone(),
+            authority: authority.clone(),
+            action: SessionRealizationAction::Stage {
+                prepare_session: false,
+                mcp_stages: vec![],
+            },
+        };
+        WorkerProjectionSynchronizer::for_directive(
+            managed.run_assembly.as_ref(),
+            &renewal,
+            None,
+            None,
+            false,
+            None,
+        )
+        .synchronize_session_projection(
+            &id,
+            &projection,
+            &authority.observed(awaken_authority_clock::authority_proof_started().unwrap()),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fake.creates.load(Ordering::SeqCst),
+            0,
+            "R4 renewal is not preparation"
+        );
+        for replay in [false, true] {
+            if eager && replay {
+                *fake.observation.lock() =
+                    Some(Ok(awaken_provisioning_contract::SandboxObservation::Ready));
+            }
+            let root = roots.repository.get(&id).await.unwrap();
+            let authority = awaken_session_realization::test_support::test_lease_receipt(
+                root.realization.clone().unwrap(),
+            );
+            let directive = SessionRealizationDirective {
+                projection: projection.clone(),
+                authority: authority.clone(),
+                action: SessionRealizationAction::Stage {
+                    prepare_session: true,
+                    mcp_stages: vec![],
+                },
+            };
+            let synchronizer = WorkerProjectionSynchronizer::for_directive(
+                managed.run_assembly.as_ref(),
+                &directive,
+                None,
+                None,
+                false,
+                None,
+            );
+            let observed =
+                authority.observed(awaken_authority_clock::authority_proof_started().unwrap());
+            synchronizer
+                .synchronize_session_projection(&id, &projection, &observed, true)
+                .await
+                .unwrap();
+            let root = roots.repository.get(&id).await.unwrap();
+            assert_eq!(
+                matches!(
+                    root.environment,
+                    awaken_session_contract::SessionEnvironmentState::Resident { .. }
+                ),
+                eager,
+                "eager={eager}, replay={replay}: durable Environment proof"
+            );
+            assert_eq!(
+                fake.creates.load(Ordering::SeqCst),
+                usize::from(eager),
+                "no missing or duplicate physical preparation"
+            );
+            assert_eq!(
+                fake.hand_spawns.load(Ordering::SeqCst),
+                0,
+                "preparation cannot execute the Agent"
+            );
+            projection = roots.read_projection(thread, &projection).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn missing_projection_admits_only_the_direct_empty_revision_zero_noop() {
     struct Rule {
         id: &'static str,
@@ -1356,6 +1505,9 @@ async fn managed_user_run_reservation_precedes_physical_environment_realization(
     // | R2 | operation changed | Reserved/Completed | E6 |
     // | R3 | capabilities empty to present | Reserved/Completed | E6 |
     // | R4 | trace changed | Reserved | E5 |
+    // | R5 | current wire codecs, missing frozen reader/leaf | Activated | no claim |
+    // | R6 | same Worker also offers installed reader + Native leaf | Activated | E4 |
+    // R5/R6 model eligibility only; no executor or provider runs in this fixture.
     let thread = "cold-session-reservation";
     let run_id = RunId("cold-session-reservation-run".into());
     let clock = std::sync::Arc::new(awaken_lease_testkit::ManualClock::new(0));
@@ -1387,8 +1539,11 @@ async fn managed_user_run_reservation_precedes_physical_environment_realization(
             awaken_session_execution_contract::SessionRunExecutionRequirements {
                 tool_capability_narrowing:
                     awaken_runtime_contract::permission::ToolCapabilityNarrowing::DenyAll,
+                // The caller's frozen reader intent selects durable operator
+                // input; codec and application requirements alone do not.
                 required_worker_capabilities: std::collections::BTreeSet::from([
                     "application:test-session-envelope/v1".to_string(),
+                    awaken_worker_contract::DURABLE_OPERATOR_INPUT_READER_CAPABILITY.to_string(),
                 ]),
             },
         replacement: awaken_session_types::SessionRunReplacement::PreservePrior,
@@ -1605,7 +1760,7 @@ async fn managed_user_run_reservation_precedes_physical_environment_realization(
     let capability_fingerprint = manifest
         .fingerprint()
         .expect("R1 deterministic Worker capability fingerprint");
-    let worker = awaken_worker_contract::WorkerSnapshot {
+    let mut worker = awaken_worker_contract::WorkerSnapshot {
         identity: awaken_worker_contract::WorkerIdentity::new("inspection-worker", "boot-1", 1),
         state: awaken_worker_contract::WorkerState::Ready,
         manifest,
@@ -1617,6 +1772,24 @@ async fn managed_user_run_reservation_precedes_physical_environment_realization(
         expires_at_ms: 10_000,
     };
     clock.set(0);
+    assert!(
+        dispatch
+            .claim_compatible(&worker, 1_000)
+            .await
+            .expect("R5 inspect missing frozen operator capabilities")
+            .is_none(),
+        "R5 wire codecs alone cannot claim the new Worker-bound reservation"
+    );
+    worker.manifest.capabilities.extend([
+        awaken_worker_contract::DURABLE_OPERATOR_INPUT_READER_CAPABILITY.to_owned(),
+        awaken_runtime_contract::resolved::durable_operator_requirement("native")
+            .expect("R6 the selected Native leaf has a compiled boundary")
+            .capability,
+    ]);
+    worker.capability_fingerprint = worker
+        .manifest
+        .fingerprint()
+        .expect("R6 fingerprint includes the installed reader and Native leaf");
     let claimed = dispatch
         .claim_compatible(&worker, 1_000)
         .await

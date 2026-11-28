@@ -179,6 +179,8 @@ async fn detached_realizer_binds_only_the_original_claim_and_preserves_failure_c
     // One selected execution role; no Host, queue discovery or other execution
     // operation. Missing claims cause no I/O, missing roles fail closed, and
     // fenced versus unavailable transports retain different failure codes.
+    // In the applied row a successor is installed between selection and I/O.
+    // The Dispatch role must receive the original claim, never the successor.
     for row in ["direct", "applied", "fenced", "unavailable", "missing_role"] {
         let (mut executor, sessions) = detached_executor().await;
         let selected = Arc::new(Execution {
@@ -191,10 +193,18 @@ async fn detached_realizer_binds_only_the_original_claim_and_preserves_failure_c
         if row != "direct" {
             sessions.install_run("session", |run| run.dispatch_claim = Some(claim()));
         }
-        let result = executor
+        let binding = executor
             .environments()
-            .bind_deferred_dispatch_before_publish("session", "exact-binding")
-            .await;
+            .bind_deferred_dispatch_before_publish("session", "exact-binding", None);
+        if row == "applied" {
+            sessions.install_run("session", |run| {
+                run.dispatch_claim = Some(RunClaim {
+                    run_id: awaken_agent_contract::agent::run::Id("replacement-run".into()),
+                    ..claim()
+                });
+            });
+        }
+        let result = binding.await;
         match row {
             "direct" => assert!(!result.unwrap()),
             "applied" => assert!(result.unwrap()),
@@ -319,5 +329,191 @@ async fn detached_realizer_keeps_committed_identity_and_never_rebinds_resource_r
             }
             _ => unreachable!(),
         }
+    }
+}
+
+#[tokio::test]
+async fn publication_binds_the_dispatch_cache_only_under_its_driving_runs_own_claim() {
+    // Decision table: C1 claim left installed (none / settled predecessor);
+    // C2 driver (Run-free / claimed); C3 the driver's own claim current or
+    // fenced by the store; C4 effect kind. The settled predecessor's claim is
+    // always fenced by the store, so a bind under it would fail the row.
+    // R1 settled claim + Run-free + Create/Adopt/Rebuild => no bind, published.
+    // R2 no claim + Run-free => no bind, published.
+    // R3 settled claim + claimed driver current => one bind, driver's claim.
+    // R4 claimed driver fenced => dispatch_claim_stale, committed identity kept
+    //    for the retained Candidate.
+    // R5 Resource reservation under either driver => no bind.
+    // R6/R7 the parent captured its driver, then released its phase before
+    // the child authorizes anything. Run-free still makes no bind. A claimed
+    // child uses its captured claim, with the same exact Dispatch fence.
+    use crate::realization_state::RealizationDriver;
+    let settled = claim();
+    let driving = RunClaim {
+        run_id: awaken_agent_contract::agent::run::Id("message-run".into()),
+        owner: "message-worker".into(),
+        epoch: 9,
+    };
+    let placements = || {
+        [
+            SessionEnvironmentEffectKind::Create,
+            SessionEnvironmentEffectKind::Adopt,
+            SessionEnvironmentEffectKind::Rebuild {
+                source_generation_id: Some("source-generation".into()),
+            },
+        ]
+    };
+    let reservation = || SessionEnvironmentEffectKind::ResourceProjectionReservation {
+        transition_fingerprint: "exact-transition".into(),
+    };
+    let mut rows = Vec::new();
+    for kind in placements() {
+        rows.push(("R1", Some(settled.clone()), None, "fenced", kind.clone()));
+        rows.push(("R2", None, None, "fenced", kind.clone()));
+        rows.push((
+            "R3",
+            Some(settled.clone()),
+            Some(driving.clone()),
+            "applied",
+            kind.clone(),
+        ));
+        rows.push((
+            "R4",
+            Some(settled.clone()),
+            Some(driving.clone()),
+            "fenced",
+            kind,
+        ));
+    }
+    rows.push(("R5", Some(settled.clone()), None, "fenced", reservation()));
+    rows.push((
+        "R5",
+        Some(settled.clone()),
+        Some(driving.clone()),
+        "fenced",
+        reservation(),
+    ));
+    rows.push((
+        "R6",
+        Some(settled.clone()),
+        None,
+        "fenced",
+        SessionEnvironmentEffectKind::Create,
+    ));
+    rows.push((
+        "R7",
+        Some(settled.clone()),
+        Some(driving.clone()),
+        "applied",
+        SessionEnvironmentEffectKind::Create,
+    ));
+    for (row, installed, driver, outcome, kind) in rows {
+        let label = format!("{row} {kind:?}");
+        let (mut executor, sessions) = detached_executor().await;
+        let selected = Arc::new(Execution {
+            outcome,
+            bindings: Mutex::new(Vec::new()),
+        });
+        executor
+            .environments_mut()
+            .replace_dispatch_execution(Some(selected.clone()));
+        let sink = Arc::new(Sink {
+            response_lost: false,
+            persists: AtomicUsize::new(0),
+        });
+        executor
+            .environments()
+            .install_environment_binding_sink(sink.clone());
+        sessions.install_run("session", |run| {
+            run.dispatch_claim = installed.clone();
+            run.session_dispatch = true;
+        });
+        let phase = executor
+            .sessions()
+            .acquire_realization("session")
+            .await
+            .unwrap();
+        let scope = executor
+            .sessions()
+            .enter_realization_driver(&phase, driver.as_ref())
+            .expect("installed Sessions");
+        assert_eq!(
+            sessions
+                .read("session", |installed| installed
+                    .realization
+                    .execution()
+                    .driver
+                    .clone())
+                .expect("installed Sessions"),
+            Some(Some(RealizationDriver::for_claim(driver.as_ref()))),
+            "{label}"
+        );
+        let mut scope = Some(scope);
+        let captured =
+            matches!(row, "R6" | "R7").then(|| RealizationDriver::for_claim(driver.as_ref()));
+        if captured.is_some() {
+            drop(scope.take());
+            drop(phase);
+        }
+        let peers = executor.peers().with_environment_driver(captured.as_ref());
+        let source =
+            (!matches!(kind, SessionEnvironmentEffectKind::Create)).then_some("source-binding");
+        let intent = executor
+            .authority()
+            .new_environment_effect_intent("session", kind.clone(), source)
+            .expect("installed Sessions");
+        let effect = executor
+            .environments()
+            .authorize_environment_effect_before_io(peers, "session", &intent)
+            .await
+            .unwrap();
+        let result = executor
+            .environments()
+            .persist_authorized_environment_binding(
+                peers,
+                "session",
+                "next-binding".into(),
+                &effect,
+            )
+            .await;
+        let expected = BoundSessionEnvironmentIdentity::Durable {
+            effect_id: intent.effect_id().into(),
+            generation: awaken_session_contract::SandboxGeneration::new(
+                &awaken_session_types::SessionId::from("session"),
+                1,
+                u64::MAX,
+                "selected-environment",
+                "selected-image",
+            ),
+        };
+        assert_eq!(sink.persists.load(Ordering::SeqCst), 1, "{label}");
+        let binds = selected.bindings.lock().unwrap().clone();
+        match row {
+            "R1" | "R2" | "R5" | "R6" => {
+                assert_eq!(result.ok(), Some(expected), "{label}");
+                assert!(binds.is_empty(), "{label}: no dispatch-cache write");
+            }
+            "R3" | "R7" => {
+                assert_eq!(result.ok(), Some(expected), "{label}");
+                assert_eq!(binds, [(driving.clone(), "next-binding".into())], "{label}");
+            }
+            "R4" => {
+                let failure = result.expect_err("the driver's own fenced claim");
+                assert_eq!(failure.error.code(), "dispatch_claim_stale", "{label}");
+                assert_eq!(failure.committed_identity, Some(expected), "{label}");
+                assert_eq!(binds, [(driving.clone(), "next-binding".into())], "{label}");
+            }
+            _ => unreachable!(),
+        }
+        // Between drives a Run's own paths bind under the claim it installed.
+        drop(scope);
+        assert_eq!(
+            executor
+                .sessions()
+                .driving_dispatch_claim("session")
+                .expect("installed Sessions"),
+            installed,
+            "{label}"
+        );
     }
 }

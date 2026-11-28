@@ -94,6 +94,7 @@ impl RealizationExecutor {
             staging: &self.staging,
             effects: &self.effects,
             authority: &self.authority,
+            environment_driver: None,
         }
     }
 }

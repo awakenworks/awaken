@@ -171,6 +171,59 @@ pub struct SessionRealizationAccess<'a> {
     pub run: &'a mut dyn SessionRunQuery,
 }
 
+impl SessionRealizationAccess<'_> {
+    /// Compare the held Host phase with this allocation under the registry lock.
+    /// The caller selects the Session from the permit, or checks its ID first.
+    pub fn realization_permit_matches(
+        &self,
+        permit: &awaken_session_execution_contract::SessionRealizationPermit,
+    ) -> bool {
+        permit.registered_identity_matches::<Option<Arc<tokio::sync::Mutex<()>>>>(|identity| {
+            identity
+                .as_ref()
+                .is_some_and(|identity| Arc::ptr_eq(&self.realization.execution().phase, identity))
+        })
+    }
+
+    /// The claim under which the realization now publishing an Environment
+    /// may write the raw dispatch cache: the driving phase driver's own claim
+    /// (none for a Run-free driver), otherwise the claim the installed Session
+    /// serves. A claim left installed by a settled predecessor never fences
+    /// a later driver's publication.
+    pub fn driving_dispatch_claim(&self) -> Option<&awaken_worker_contract::RunClaim> {
+        match &self.realization.execution().driver {
+            Some(driver) => driver.claim(),
+            None => self.run.dispatch_claim(),
+        }
+    }
+}
+
+/// Holds one phase driver's identity on the installed Session for the length
+/// of its drive. Dropping it restores the driver it replaced, on the same
+/// installed Session only.
+#[must_use = "the driver identity lasts only while the scope is held"]
+pub struct RealizationDriverScope {
+    realizations: SessionRealizations,
+    session: String,
+    phase: Arc<tokio::sync::Mutex<()>>,
+    replaced: Option<crate::realization_state::RealizationDriver>,
+}
+
+impl Drop for RealizationDriverScope {
+    fn drop(&mut self) {
+        let replaced = self.replaced.take();
+        // An absent, replaced or poisoned installed Session carries no driver
+        // of this scope; there is nothing to restore.
+        let _ = self
+            .realizations
+            .modify_session(&self.session, |installed| {
+                if Arc::ptr_eq(&self.phase, &installed.realization.execution().phase) {
+                    installed.realization.replace_driver(replaced);
+                }
+            });
+    }
+}
+
 /// Where the host keeps installed Sessions, as the realization executor reaches them.
 pub trait SessionRealizationSource: Send + Sync {
     /// Existing registry operations; all keep the original installed Session owner/lock.
@@ -180,6 +233,9 @@ pub trait SessionRealizationSource: Send + Sync {
     /// Enter the installed Session owner's canonical permit kernel. This is the
     /// same exclusion and replacement retry that Host admission uses. The
     /// permit opens the claimed install path, so it may install the Session.
+    /// Its registered identity is the Host kernel's `Some(phase.clone())`,
+    /// where `phase` is this allocation's realization mutex. Driver entry
+    /// refuses other identities instead of accepting a local scheduling permit.
     fn acquire_realization<'a>(
         &'a self,
         session: &'a str,
@@ -619,6 +675,51 @@ impl SessionRealizations {
     /// See [`SessionRunQuery::enter_session_dispatch`].
     pub fn enter_session_dispatch(&self, session: &str) -> Result<(), RealizationError> {
         self.update_session(session, |installed| installed.run.enter_session_dispatch())
+    }
+
+    /// Record the phase driver that holds this installed Session's permit,
+    /// with its own claim (`None` for a Run-free preparation), until the
+    /// returned scope drops. Raw dispatch-cache writes during the drive use
+    /// only that claim (see [`SessionRealizationAccess::driving_dispatch_claim`]).
+    pub fn enter_realization_driver(
+        &self,
+        permit: &awaken_session_execution_contract::SessionRealizationPermit,
+        claim: Option<&awaken_worker_contract::RunClaim>,
+    ) -> Result<RealizationDriverScope, RealizationError> {
+        let session = permit.session_id().as_str();
+        let driver = crate::realization_state::RealizationDriver::for_claim(claim);
+        let (phase, replaced) = self
+            .modify_session(session, |installed| {
+                installed.realization_permit_matches(permit).then(|| {
+                    (
+                        installed.realization.execution().phase.clone(),
+                        installed.realization.replace_driver(Some(driver)),
+                    )
+                })
+            })?
+            .flatten()
+            .ok_or_else(|| {
+                RealizationError::authority_lost(
+                    crate::realization_error::AuthorityLoss::PermitStale,
+                    "driver entry requires this installed Session's held phase permit",
+                )
+            })?;
+        Ok(RealizationDriverScope {
+            realizations: self.clone(),
+            session: session.to_owned(),
+            phase,
+            replaced,
+        })
+    }
+
+    /// See [`SessionRealizationAccess::driving_dispatch_claim`].
+    pub fn driving_dispatch_claim(
+        &self,
+        session: &str,
+    ) -> Result<Option<awaken_worker_contract::RunClaim>, RealizationError> {
+        Ok(self
+            .modify_session(session, |access| access.driving_dispatch_claim().cloned())?
+            .flatten())
     }
 
     /// The durable dispatch claim the Session currently serves.

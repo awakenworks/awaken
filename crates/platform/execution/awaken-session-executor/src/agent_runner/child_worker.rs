@@ -1,12 +1,12 @@
 // @formal surface obligation=delegation.independent_child_scheduling_lease
-// @formal reason: This sole child assembly selects the existing combined or split
-// @formal reason: Worker constructor and installs one child-scoped recovery prefix.
+// @formal reason: This sole child assembly reuses the canonical Session Worker
+// @formal reason: constructor and its one selected child-scoped recovery prefix.
 // @formal reason: Claim, renewal, drive and settlement remain in Ingress; the
 // @formal reason: existing child scheduling proof and behavior tests own evidence.
 //! The one Host-side assembly for a durable child dispatch Worker.
 //!
 //! The Ingress Worker remains the only claim/lease/drive implementation. This
-//! module selects its existing combined or split committed authority and installs
+//! module reuses the selected combined Session committed authority and installs
 //! child-specific attempt wiring for parent delivery, cold recovery and cancel.
 
 use std::sync::Arc;
@@ -15,8 +15,8 @@ use awaken_agent_contract::agent::thread::Id as ThreadId;
 use awaken_agent_contract::thread::read::committed_thread_view::CommittedThreadView;
 use awaken_credential_contract::CredentialRealizationCapabilities;
 use awaken_dispatch_contract::Claimed;
-use awaken_dispatch_erasure::{AnyDispatchStore, DispatchBinding};
-use awaken_dispatch_execution::{DispatchWorker, Error, RecoveryProjection};
+use awaken_dispatch_erasure::AnyDispatchStore;
+use awaken_dispatch_execution::{DispatchWorker, Error};
 use awaken_runtime::Runtime;
 use awaken_runtime_contract::execution::RunAttemptExecutor;
 use awaken_runtime_contract::runtime_context::RuntimeRunContext;
@@ -36,17 +36,6 @@ pub(crate) struct ClaimedChildAttempt {
     pub(crate) context: RuntimeRunContext,
     pub(crate) credentials: CredentialRealizationCapabilities,
     pub(crate) terminal_reads: awaken_dispatch_execution::ClaimedTerminalReads,
-}
-
-fn isolated_child_recovery_projection(
-    binding: &DispatchBinding,
-) -> Option<Arc<RecoveryProjection>> {
-    (binding.local_run_commits().is_some()
-        || matches!(
-            binding.placement(),
-            awaken_dispatch_erasure::DispatchTopology::Remote { .. }
-        ))
-    .then(|| Arc::new(RecoveryProjection::new()))
 }
 
 impl ChildWorkerFactory {
@@ -168,68 +157,48 @@ impl ChildWorkerFactory {
         Ok(())
     }
 
-    fn bound(
-        runtime: Arc<Runtime>,
-        binding: DispatchBinding,
-        commit: Arc<SessionCommit>,
-        reader: Arc<dyn CommittedThreadView>,
-        owner: String,
-    ) -> DispatchWorker<AnyDispatchStore> {
-        if binding.local_run_commits().is_some() {
-            DispatchWorker::new_bound(runtime, binding, commit, owner)
-        } else {
-            DispatchWorker::from_binding(runtime, binding, commit, reader, owner)
-                .expect("compatibility binding supplies its commit authority")
-        }
-    }
-
     /// Parent-mediated start/resume. A remote parent's projection may only
-    /// identify its own Run, so mint the child's separate projection before its
-    /// claim; local execution instead reuses the Session-wide committed reader.
+    /// identify its own Run. The launcher has already selected the independent
+    /// child commit; the canonical Worker installs that source's exact prefix.
     pub(crate) fn parent_execution(
         runtime: Arc<Runtime>,
         scheduler: &RunScheduler,
-        reader: Arc<dyn CommittedThreadView>,
         context: RuntimeRunContext,
         credentials: CredentialRealizationCapabilities,
         executor: Arc<dyn RunAttemptExecutor>,
         terminal_reads: awaken_dispatch_execution::ClaimedTerminalReads,
-    ) -> (
-        DispatchWorker<AnyDispatchStore>,
-        Arc<dyn CommittedThreadView>,
-    ) {
-        let child_projection = isolated_child_recovery_projection(&scheduler.binding);
-        let worker_reader: Arc<dyn CommittedThreadView> = child_projection
-            .as_ref()
-            .map_or_else(|| reader.clone(), |projection| projection.clone());
-        let mut worker = Self::bound(
+    ) -> Result<
+        (
+            DispatchWorker<AnyDispatchStore>,
+            Arc<dyn CommittedThreadView>,
+        ),
+        Error,
+    > {
+        // Both production launchers already selected for_independent_child.
+        // Keep that exact SessionCommit; do not allocate another remote cache.
+        let mut worker = awaken_session_run_delivery::session_dispatch_worker(
             runtime,
             scheduler.binding.clone(),
             scheduler.commit.clone(),
-            worker_reader.clone(),
             scheduler.owner.clone(),
-        )
-        .with_context(context.clone())
+        )?
+        .with_context(crate::coordination::child_context(context.clone()))
         .with_claimed_terminal_reads(terminal_reads)
         .with_local_credential_capabilities(credentials);
         if context
             .model_request_gate
             .as_ref()
             .is_some_and(|gate| gate.process_bound())
-            && let Some(factory) = &scheduler.claimed_model_request_gate
+            && let Some(factory) = &scheduler.claimed_run_context
         {
-            worker = worker.with_claimed_model_request_gate_factory(factory.clone());
+            worker = worker.with_claimed_run_context_factory(factory.clone());
         }
         if let Some(cache) = &scheduler.recovery_history {
             worker = cache.clone().bind(worker);
         }
         worker.install_attempt_executor(executor);
-        if let Some(projection) = child_projection {
-            worker = worker
-                .with_recovery_projection(projection)
-                .expect("bound Worker supplies its required recovery source");
-        }
-        (worker, worker_reader)
+        let worker_reader = worker.committed_reader();
+        Ok((worker, worker_reader))
     }
 
     /// A replacement cancels through the same durable child authority. It does
@@ -237,12 +206,11 @@ impl ChildWorkerFactory {
     pub(crate) fn cancellation(
         runtime: Arc<Runtime>,
         scheduler: &RunScheduler,
-    ) -> DispatchWorker<AnyDispatchStore> {
-        Self::bound(
+    ) -> Result<DispatchWorker<AnyDispatchStore>, Error> {
+        awaken_session_run_delivery::session_dispatch_worker(
             runtime,
             scheduler.binding.clone(),
             scheduler.commit.clone(),
-            scheduler.reader.clone(),
             scheduler.owner.clone(),
         )
     }
@@ -261,15 +229,16 @@ impl ChildWorkerFactory {
             || host.local_workspace().to_owned(),
             |scope| scope.0.0.clone(),
         );
-        let context = attempt.context.with_model_content_materializer(Arc::new(
-            crate::model_content_materializer::ResourceModelContentMaterializer::new(
-                host.resources.file_content_source.clone(),
-                workspace_id,
-                claimed.request.thread_id().0.clone(),
-                Some(awaken_worker_contract::RunClaim::from(&claimed.lease)),
-            )
-            .with_reader_session(Some(session_thread_id.0.clone())),
-        ));
+        let context = crate::coordination::child_context(attempt.context)
+            .with_model_content_materializer(Arc::new(
+                crate::model_content_materializer::ResourceModelContentMaterializer::new(
+                    host.resources.file_content_source.clone(),
+                    workspace_id,
+                    claimed.request.thread_id().0.clone(),
+                    Some(awaken_worker_contract::RunClaim::from(&claimed.lease)),
+                )
+                .with_reader_session(Some(session_thread_id.0.clone())),
+            ));
         let has_model_request_gate = context.model_request_gate.is_some();
         let commit_boundaries = crate::host::boundary_run::commit_boundary_workers(host);
         let mut worker = commit_boundaries
@@ -285,8 +254,8 @@ impl ChildWorkerFactory {
         worker = worker.with_local_credential_capabilities(attempt.credentials);
         if has_model_request_gate && let Some(endpoint) = host.capabilities.coordination_endpoint()
         {
-            worker = worker.with_claimed_model_request_gate_factory(
-                crate::coordination::claimed_model_request_gate_factory(
+            worker = worker.with_claimed_run_context_factory(
+                crate::coordination::claimed_run_context_factory(
                     endpoint,
                     session_thread_id.0.clone(),
                 ),
@@ -299,54 +268,127 @@ impl ChildWorkerFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use awaken_dispatch_erasure::DispatchBinding;
     use awaken_store_inmem::MemoryCommitCoordinator;
 
     #[tokio::test]
     async fn parent_child_assembly_keeps_local_truth_and_isolates_remote_prefix() {
-        // Causes: C1 parent has local committed authority or a remote
-        // claim-scoped projection; C2 the child is independently claimed.
-        // Effects: E1 local child retains the exact Session-wide reader; E2
-        // remote child receives a distinct empty projection and leaves the
-        // parent's projection unchanged. Constraint: neither route mints
-        // another durable commit store. Decision table: R1=local+C2=>E1;
-        // R2=remote+C2=>E2. A shared remote projection would replace the
-        // parent's claim prefix and fence its next otherwise-valid commit.
+        // CW1 Local: the already-selected SessionCommit keeps the original
+        // source and the canonical Worker loads its exact child prefix. CW2
+        // Remote: the launcher's for_independent_child choice is retained once;
+        // constructor/configuration cannot replace the parent's installed prefix.
+        // Both return the Worker's actual reader after configuration; neither
+        // route installs another Store, source selector or split read authority.
+        use awaken_agent_contract::agent::awaiting::{AwaitTarget, PauseReason, ResumeTicket};
+        use awaken_agent_contract::agent::run::RunState;
+        use awaken_agent_contract::thread::commit::RunDisposition;
+        use awaken_agent_contract::thread::commit::coordinator::Coordinator as _;
+        use awaken_agent_contract::thread::read::recovery::RunRecoverySource as _;
+        use awaken_agent_contract::{RunId, ThreadCommit};
         let clock = awaken_time::system_clock();
         let store = Arc::new(
             awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
                 .await
-                .expect("test dispatch store"),
+                .unwrap(),
         );
         let commit = Arc::new(MemoryCommitCoordinator::new(clock.clone()));
-        let local_reader: Arc<dyn CommittedThreadView> = commit.clone();
         let runtime = Arc::new(Runtime::new());
         let executor: Arc<dyn RunAttemptExecutor> = runtime.clone();
-        let scheduler = |binding, reader| RunScheduler {
+        let scheduler = |binding, commit| RunScheduler {
             recovery_history: None,
             clock: clock.clone(),
             binding,
-            commit: Arc::new(SessionCommit::Local(Arc::new(
-                crate::LocalCommitAdapter::projected_shared(commit.clone()),
-            ))),
-            reader,
-            owner: "child-owner".to_string(),
+            commit,
+            owner: "child-owner".into(),
             session_resources: None,
             publication_source: None,
-            claimed_model_request_gate: None,
+            claimed_run_context: None,
         };
-        let (_, selected_local) = ChildWorkerFactory::parent_execution(
+        let local = Arc::new(SessionCommit::Local(Arc::new(
+            crate::LocalCommitAdapter::projected_shared(commit.clone()),
+        )));
+        assert!(
+            Arc::ptr_eq(&local, &local.for_independent_child()),
+            "CW1 exact source selection"
+        );
+        let (worker, selected_local) = ChildWorkerFactory::parent_execution(
             runtime.clone(),
-            &scheduler(DispatchBinding::local(store.clone()), local_reader.clone()),
-            local_reader.clone(),
+            &scheduler(DispatchBinding::local(store), local),
             RuntimeRunContext::new(),
             Default::default(),
             executor.clone(),
             Default::default(),
+        )
+        .unwrap();
+        assert!(
+            Arc::ptr_eq(&worker.committed_reader(), &selected_local),
+            "CW1 actual Worker reader"
         );
-        assert!(Arc::ptr_eq(&selected_local, &local_reader), "R1/E1");
+        let activation = crate::host::test_activation("child-prefix", "child-prefix-run");
+        let ticket = ResumeTicket::new(
+            "child-await",
+            activation.run_id.clone(),
+            activation.thread_id.clone(),
+            "snapshot",
+            "catalog",
+            AwaitTarget::Pause(PauseReason::Manual),
+        );
+        commit
+            .commit(ThreadCommit::assemble(
+                activation.thread_id.clone(),
+                RunDisposition::awaiting(ticket.clone()),
+                true,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+        let result = worker
+            .start_run(
+                awaken_dispatch_contract::RunDispatch::new(activation.clone()),
+                clock.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            Some((activation.run_id.clone(), RunState::Awaiting)),
+            "CW1 no fresh execution of known Await"
+        );
+        assert_eq!(
+            selected_local.resume_ticket(&activation.run_id),
+            Some(ticket),
+            "CW1 actual original source loaded"
+        );
 
-        let parent = Arc::new(RecoveryProjection::new());
+        let parent_run = RunId("parent-run".into());
+        let parent_thread = ThreadId("parent-thread".into());
+        commit
+            .commit(ThreadCommit::assemble(
+                parent_thread.clone(),
+                RunDisposition::running(parent_run.clone()),
+                true,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+        let parent = Arc::new(SessionCommit::Remote(
+            awaken_session_run_delivery::WorkerRecoveryCommit::new(),
+        ));
+        let parent_projection = parent.recovery_projection().unwrap();
+        let parent_prefix = commit
+            .recovery_snapshot(&parent_thread, &parent_run)
+            .await
+            .unwrap();
+        parent_projection
+            .install(&parent_run, &parent_thread, parent_prefix.clone())
+            .unwrap();
         let parent_reader: Arc<dyn CommittedThreadView> = parent.clone();
+        let child = parent.for_independent_child();
+        let expected_child: Arc<dyn CommittedThreadView> = child.recovery_projection().unwrap();
         let (_, selected_remote) = ChildWorkerFactory::parent_execution(
             runtime,
             &scheduler(
@@ -360,15 +402,26 @@ mod tests {
                         awaken_worker_contract::WorkerIdentity::new("child", "boot", 1),
                     )),
                 ),
-                parent_reader.clone(),
+                child,
             ),
-            parent_reader.clone(),
             RuntimeRunContext::new(),
             Default::default(),
             executor,
             Default::default(),
+        )
+        .unwrap();
+        assert!(
+            !Arc::ptr_eq(&selected_remote, &parent_reader),
+            "CW2 separate child"
         );
-        assert!(!Arc::ptr_eq(&selected_remote, &parent_reader), "R2/E2");
-        assert!(parent.current().is_none(), "R2 parent unchanged");
+        assert!(
+            Arc::ptr_eq(&selected_remote, &expected_child),
+            "CW2 no second child projection"
+        );
+        assert_eq!(
+            parent_projection.current(),
+            Some(parent_prefix),
+            "CW2 parent unchanged"
+        );
     }
 }

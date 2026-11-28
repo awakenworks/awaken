@@ -15,14 +15,23 @@ use awaken_dispatch_contract::{
     AppendRunProgress, ClaimedCheckpointTransport, DispatchError, ProgressBatch, ProgressError,
     ProgressReceipt, SettleOutcome,
 };
+use awaken_time::WallClockExt as _;
 use awaken_worker_contract::RunClaim;
 use std::sync::Arc;
 
 pub fn runtime_persistence_transport(
     authority: Arc<dyn RuntimeAuthority>,
     _live: Arc<dyn Sink>,
+    sessions: Arc<dyn awaken_session_application_contract::SessionPersistenceSource>,
+    work: Arc<dyn awaken_session_application_contract::SessionWorkerLeaseAuthority>,
+    clock: Arc<dyn awaken_time::WallClock>,
 ) -> awaken_dispatch_contract::ClaimedPersistence {
-    let transport = Arc::new(RuntimePersistence { authority });
+    let transport = Arc::new(RuntimePersistence {
+        authority,
+        sessions,
+        work,
+        clock,
+    });
     awaken_dispatch_contract::ClaimedPersistence {
         checkpoints: transport.clone(),
         progress: transport,
@@ -30,6 +39,12 @@ pub fn runtime_persistence_transport(
 }
 struct RuntimePersistence {
     authority: Arc<dyn RuntimeAuthority>,
+    /// The Session Root source the composition selected for this authority.
+    sessions: Arc<dyn awaken_session_application_contract::SessionPersistenceSource>,
+    /// The canonical Work owner; a presented receipt must match its current
+    /// observation through the same selected Session sources.
+    work: Arc<dyn awaken_session_application_contract::SessionWorkerLeaseAuthority>,
+    clock: Arc<dyn awaken_time::WallClock>,
 }
 impl RuntimePersistence {
     async fn legacy_checkpoint(
@@ -58,6 +73,175 @@ impl RuntimePersistence {
 }
 #[async_trait::async_trait]
 impl ClaimedCheckpointTransport for RuntimePersistence {
+    /// The same exact-claim operator selection as the PostgreSQL owner, over
+    /// the selected authority's commit authority (held or conditional): the
+    /// authenticated Worker owns the claim and its bound physical slot, the
+    /// Work identity matches, a complete current snapshot and the Root's
+    /// accepted inputs are joined to the authority's queue reads, and expiry is
+    /// rechecked before the result is published after `release_after`.
+    async fn load_operator_input(
+        &self,
+        claim: &RunClaim,
+        work: Option<&awaken_session_application_contract::SessionWorkAuthorityReceipt>,
+        verified_worker: Option<&awaken_worker_contract::WorkerIdentity>,
+    ) -> Result<awaken_dispatch_contract::OperatorInputRecovery, DispatchError> {
+        let worker = verified_worker.ok_or_else(|| {
+            DispatchError::Rejected(
+                "operator read requires an authenticated Worker identity".into(),
+            )
+        })?;
+        if worker.lease_owner() != claim.owner {
+            return Err(DispatchError::Rejected(
+                "operator read Worker does not own the claim".into(),
+            ));
+        }
+        let authority = self
+            .authority
+            .dispatch_store()
+            .acquire_commit_authority(claim)
+            .await?
+            .ok_or_else(|| DispatchError::Conflict("stale operator read claim".into()))?;
+        let request = authority.request().clone();
+        let selected = self
+            .sessions
+            .prepare_session_persistence(authority.resource_handle().clone())
+            .map_err(|error| DispatchError::unavailable(error.to_string()));
+        let clock = self.clock.clone();
+        let runtime = self.authority.clone();
+        let work_owner = self.work.clone();
+        // The authority is owned by this future (Send, never shared). Each read
+        // future is created in its own statement, so no borrow of the non-Sync
+        // authority is held across a suspension.
+        let (authority, read) = async move {
+            let read: Result<_, DispatchError> = 'read: {
+                if !authority.is_live_at(clock.now_ms()) {
+                    break 'read Err(DispatchError::Conflict("operator read claim expired".into()));
+                }
+                if request.durable_operator_boundary()
+                    == awaken_agent_contract::agent::operator_input::DurableInput::Unsupported
+                {
+                    break 'read Err(DispatchError::Rejected(
+                        "frozen Run does not require a durable operator executor/reader".into(),
+                    ));
+                }
+                let physical = authority.require_operator_input_attempt(claim);
+                let physical = match physical.await {
+                    Ok(physical) => physical,
+                    Err(error) => break 'read Err(error),
+                };
+                if physical.binding.as_ref().map(|binding| binding.worker()) != Some(worker) {
+                    break 'read Err(DispatchError::Conflict(
+                        "operator read physical Worker binding differs from authenticated incarnation"
+                            .into(),
+                    ));
+                }
+                let selected = match selected {
+                    Ok(selected) => selected,
+                    Err(error) => break 'read Err(error),
+                };
+                // The same Work table as the HTTP and PostgreSQL owners: the
+                // receipt's identity matches the claim and it equals the Work
+                // owner's current observation; an older receipt is stale.
+                match (request.requires_session_work_authority(), work) {
+                    (false, None) => {}
+                    (false, Some(_)) => {
+                        break 'read Err(DispatchError::Rejected(
+                            "ordinary recovery cannot present Session Work authority".into(),
+                        ));
+                    }
+                    (true, None) => {
+                        break 'read Err(DispatchError::Rejected(
+                            "recovery requires exact Session Work authority".into(),
+                        ));
+                    }
+                    (true, Some(receipt)) => {
+                        if receipt.session_id().as_str() != request.session_thread_id().0
+                            || receipt.worker_owner() != claim.owner
+                        {
+                            break 'read Err(DispatchError::Rejected(
+                                "Session recovery Work authority identity does not match the claim"
+                                    .into(),
+                            ));
+                        }
+                        let observed = match work_owner
+                            .acquire_claimed_session_work(
+                                &selected,
+                                &awaken_session_types::SessionId::from(
+                                    request.session_thread_id().0.clone(),
+                                ),
+                                &claim.owner,
+                                awaken_session_application_contract::SessionWorkAcquisition::RealizationRenewal,
+                            )
+                            .await
+                        {
+                            Ok(observed) => observed,
+                            Err(error) => {
+                                break 'read Err(DispatchError::unavailable(error.to_string()));
+                            }
+                        };
+                        if !receipt.matches_observation(&observed) {
+                            break 'read Err(DispatchError::Conflict(
+                                "Session recovery Work authority is stale".into(),
+                            ));
+                        }
+                    }
+                }
+                let source: Arc<dyn RunRecoverySource> = match runtime.shared_recovery_source() {
+                    Some(source) => source,
+                    None => match runtime.open_commit(&request.session_thread_id().0).await {
+                        Ok(source) => source,
+                        Err(error) => break 'read Err(DispatchError::unavailable(error)),
+                    },
+                };
+                let snapshot = match source
+                    .load_recovery(
+                        request.session_thread_id(),
+                        request.thread_id(),
+                        request.run_id(),
+                        None,
+                    )
+                    .await
+                {
+                    Ok(LoadedRunRecovery::Full { snapshot, .. }) => *snapshot,
+                    Ok(LoadedRunRecovery::Reuse { .. }) => {
+                        break 'read Err(DispatchError::Rejected(
+                            "operator selection requires a complete current snapshot".into(),
+                        ));
+                    }
+                    Err(error) => break 'read Err(DispatchError::unavailable(error)),
+                };
+                let accepted = match selected
+                    .accepted_operator_inputs(
+                        &awaken_session_types::SessionId::from(
+                            request.session_thread_id().0.clone(),
+                        ),
+                        request.run_id(),
+                    )
+                    .await
+                {
+                    Ok(accepted) => accepted,
+                    Err(error) => break 'read Err(DispatchError::unavailable(error.to_string())),
+                };
+                let joined = authority.read_operator_inputs(snapshot, accepted);
+                let recovery = match joined.await {
+                    Ok(recovery) => recovery,
+                    Err(error) => break 'read Err(error),
+                };
+                if !authority.is_live_at(clock.now_ms()) {
+                    break 'read Err(DispatchError::Conflict(
+                        "operator read expired before publication".into(),
+                    ));
+                }
+                Ok(recovery)
+            };
+            (authority, read)
+        }
+        .await;
+        authority
+            .release_after(read)
+            .await
+            .map_err(DispatchError::unavailable)?
+    }
     async fn load_stream_checkpoint(
         &self,
         claim: &RunClaim,

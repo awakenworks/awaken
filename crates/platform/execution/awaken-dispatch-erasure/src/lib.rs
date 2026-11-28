@@ -17,6 +17,8 @@
 //! higher-ranked "implementation of Send is not general enough" limitation).
 
 mod binding;
+mod checkpoint_source;
+pub use checkpoint_source::{CheckpointSource, CheckpointSourcePreparation};
 mod bundle;
 mod execution_observation;
 mod local_commit;
@@ -27,20 +29,22 @@ pub use reference_authority::ReferenceAuthority;
 mod runtime_authority;
 pub use binding::{DispatchBinding, DispatchTopology};
 pub use bundle::{Dispatch, DurableDispatch, RemoteDispatch};
+mod committed_queries;
+pub use committed_queries::CommittedRunQueries;
 pub use local_commit::{
     ClaimedCommitAdapter, LocalCommit, LocalCommitAdapter, LocalCommitQueries, ProjectedQueries,
     transcript_read_error,
 };
 pub use runtime_authority::{
     RuntimeAuthority, RuntimeAuthorityError, claimed_store_run_error, commit_claimed_operation,
-    guarded_runtime_commits, validate_claimed_operation, validate_commit_dispatch_binding,
+    guarded_runtime_commits, guarded_runtime_recovery, runtime_authority_error,
+    validate_claimed_operation, validate_commit_dispatch_binding,
 };
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use awaken_agent_contract::agent::run::Id as RunId;
 use awaken_agent_contract::agent::thread::Id as ThreadId;
-use awaken_agent_contract::stream::checkpoint::StreamCheckpointStore;
 use awaken_runtime_contract::resume::ResumeResult;
 use awaken_worker_contract::{PlacementPolicy, WorkerSnapshot};
 
@@ -111,7 +115,7 @@ use awaken_dispatch_contract::{
 /// A Worker view also cannot discover a local checkpoint authority.
 /// ```compile_fail
 /// use awaken_dispatch_erasure::AnyDispatchStore;
-/// fn checkpoint(worker: &AnyDispatchStore) { worker.stream_checkpoint_store(); }
+/// fn checkpoint(worker: &AnyDispatchStore) { worker.stream_checkpoint_source(); }
 /// ```
 /// ```compile_fail
 /// use awaken_dispatch_erasure::AnyDispatchStore;
@@ -134,12 +138,12 @@ impl AnyDispatchStore {
 pub struct AnyCoordinatorDispatch {
     owner: Arc<dyn DurableDispatch>,
     worker: Arc<AnyDispatchStore>,
-    stream_checkpoint: Option<Arc<dyn StreamCheckpointStore>>,
+    stream_checkpoint: Option<CheckpointSource>,
 }
 impl AnyCoordinatorDispatch {
     pub fn from_durable_store(
         store: impl DurableDispatch + 'static,
-        stream_checkpoint: Option<Arc<dyn StreamCheckpointStore>>,
+        stream_checkpoint: Option<CheckpointSource>,
     ) -> Self {
         Self::from_owner(Arc::new(store), stream_checkpoint)
     }
@@ -148,7 +152,7 @@ impl AnyCoordinatorDispatch {
     }
     fn from_owner(
         owner: Arc<dyn DurableDispatch>,
-        stream_checkpoint: Option<Arc<dyn StreamCheckpointStore>>,
+        stream_checkpoint: Option<CheckpointSource>,
     ) -> Self {
         let worker = Arc::new(AnyDispatchStore::from_dispatch(owner.clone()));
         Self {
@@ -160,7 +164,7 @@ impl AnyCoordinatorDispatch {
     pub fn worker_view(&self) -> Arc<AnyDispatchStore> {
         self.worker.clone()
     }
-    pub fn stream_checkpoint_store(&self) -> Option<Arc<dyn StreamCheckpointStore>> {
+    pub fn stream_checkpoint_source(&self) -> Option<CheckpointSource> {
         self.stream_checkpoint.clone()
     }
     fn dispatch_handle(&self) -> &dyn Dispatch {
@@ -476,6 +480,27 @@ impl DispatchMaintenance for AnyCoordinatorDispatch {
 }
 #[async_trait]
 impl SessionRunAdmissionReads for AnyCoordinatorDispatch {
+    async fn observe_session_operator_input(
+        &self,
+        run_id: &RunId,
+        message_id: &str,
+    ) -> Result<awaken_dispatch_contract::SessionOperatorInputObservation, DispatchError> {
+        delegate_owner!(self, observe_session_operator_input(run_id, message_id))
+    }
+
+    async fn observe_session_resume_input(
+        &self,
+        run_id: &RunId,
+        correlation_id: &str,
+        message_id: &str,
+    ) -> Result<Option<awaken_dispatch_contract::SessionResumeInputObservation>, DispatchError>
+    {
+        delegate_owner!(
+            self,
+            observe_session_resume_input(run_id, correlation_id, message_id)
+        )
+    }
+
     async fn observe_session_run_admission(
         &self,
         run_id: &RunId,

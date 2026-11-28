@@ -108,6 +108,7 @@ mod run_control;
 pub(crate) use credential_capabilities::acp_mcp_client_injection_capabilities;
 mod run;
 mod session;
+pub(crate) use session::open_stdio_mcp_context;
 #[cfg(test)]
 pub(crate) use session::quiescence::borrowed_permit_is_current;
 mod session_ctx;

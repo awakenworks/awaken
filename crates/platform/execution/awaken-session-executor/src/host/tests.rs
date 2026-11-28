@@ -10,219 +10,308 @@ use awaken_time::system_clock;
 async fn native_free_input_reuses_session_continuation_and_committed_reply_receipt() {
     // Causes: C1 exact primary Awaiting/manual-pause ticket; C2 current version;
     // C3 fresh/exact/changed operation; C4 a permission ticket instead of input;
-    // C5 ticket was consumed with ResumeApplied. Effects: E1 one canonical Inbox
+    // C5 ticket was consumed with ResumeApplied; C6 text/Continue on Manual,
+    // or Continue on BudgetReached/RateLimit. Effects: E1 one canonical Inbox
     // input and activity rotation; E2 exact retries are inert before/after C5;
     // E3 changed text, stale version or wrong kind produces zero new input.
     // R1=C1+C2+fresh=>E1; R2=exact=>E2; R3=changed|!C2|C4=>E3;
-    // R4=C5+exact=>E2. Real SQLite commit/dispatch owners are used, no receipt map.
+    // R4=C5+exact=>E2; R6=Continue+non-Manual=>E3 without dispatch or Thread
+    // mutation. Both Manual reply kinds retain the original R1-R5 crash/retry
+    // rows. Real SQLite commit/dispatch owners are used, no receipt map.
     use awaken_agent_contract::agent::awaiting::{AwaitTarget, PauseReason};
     use awaken_agent_contract::thread::commit::coordinator::Coordinator as _;
     use awaken_agent_contract::thread::commit::staged::{RunDisposition, ThreadCommit};
     use awaken_dispatch::{DispatchOutcome, Outbox as _};
-    let clock = Arc::new(awaken_lease_testkit::ManualClock::new(0));
-    let dispatch = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+    use awaken_session_contract::SessionThreadToolReply;
+    // Each row has its own exact Session/Run and sandbox identity. Reusing a
+    // retired Host's sandbox id correctly refuses foreign legacy ownership.
+    for (case, (reply, result, pause_reason)) in [
+        (
+            SessionThreadToolReply::Input("answer".into()),
+            ResumeResult::Input("answer".into()),
+            PauseReason::Manual,
+        ),
+        (
+            SessionThreadToolReply::Continue,
+            ResumeResult::Continue,
+            PauseReason::Manual,
+        ),
+        (
+            SessionThreadToolReply::Continue,
+            ResumeResult::Continue,
+            PauseReason::BudgetReached,
+        ),
+        (
+            SessionThreadToolReply::Continue,
+            ResumeResult::Continue,
+            PauseReason::RateLimit,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let clock = Arc::new(awaken_lease_testkit::ManualClock::new(0));
+        let dispatch = Arc::new(
+            awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+                .await
+                .unwrap(),
+        );
+        let host = (crate::SessionExecutorBuilder::ephemeral(Arc::new(MemoryHostModel), "stub")
             .await
-            .unwrap(),
-    );
-    let host = (crate::SessionExecutorBuilder::ephemeral(Arc::new(MemoryHostModel), "stub")
-        .await
-        .with_ephemeral_dispatch(dispatch.clone()))
-    .build()
-    .expect("validated Host dependencies");
-    let _managed = host.clone();
-    let thread = ThreadId("native-input-session".into());
-    let run = RunId("native-input-run".into());
-    let ctx = host.run_assembly.ctx_for(&thread.0, None).await.unwrap();
-    let commit = host.thread_reads.commit_for_read(&thread.0).await.unwrap();
-    commit
-        .commit(ThreadCommit::assemble(
-            thread.clone(),
-            RunDisposition::running(run.clone()),
-            true,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        ))
-        .await
-        .unwrap();
-    let ticket = ResumeTicket::new(
-        "native-input-correlation",
-        run.clone(),
-        thread.clone(),
-        "snapshot",
-        "catalog",
-        AwaitTarget::Pause(PauseReason::Manual),
-    );
-    commit
-        .commit(ThreadCommit::assemble(
-            thread.clone(),
-            RunDisposition::awaiting(ticket.clone()),
-            true,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        ))
-        .await
-        .unwrap();
-    let version = commit
-        .recovery_snapshot(&thread, &run)
-        .await
-        .unwrap()
-        .thread_version;
-    dispatch
-        .enqueue(
-            RunDispatch::new(RunActivation::new(
-                run.clone(),
+            .with_ephemeral_dispatch(dispatch.clone()))
+        .build()
+        .expect("validated Host dependencies");
+        let _managed = host.clone();
+        let thread = ThreadId(format!("native-input-session-{case}"));
+        let run = RunId(format!("native-input-run-{case}"));
+        let ctx = host.run_assembly.ctx_for(&thread.0, None).await.unwrap();
+        let commit = host.thread_reads.commit_for_read(&thread.0).await.unwrap();
+        commit
+            .commit(ThreadCommit::assemble(
                 thread.clone(),
-                ctx.config.clone(),
+                RunDisposition::running(run.clone()),
+                true,
+                Vec::new(),
+                Vec::new(),
                 Vec::new(),
             ))
-            .for_session(thread.clone())
-            .with_session_activity_epoch(10),
-        )
-        .await
-        .unwrap();
-    let claimed = dispatch
-        .claim_run(
-            &run,
-            "native-input-owner",
-            DEFAULT_LEASE_MS,
-            &Default::default(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    dispatch
-        .settle(&run, claimed.lease.epoch(), DispatchOutcome::Awaiting, &[])
-        .await
-        .unwrap();
-    let command = awaken_session_contract::SessionThreadToolReplyCommand {
-        session_id: SessionId::from(&thread.0),
-        tool_request_event_id: Some("native-response-1".into()),
-        expected_thread_version: Some(version),
-        target: awaken_session_contract::SessionThreadTarget::Primary,
-        expected_run_id: run.clone(),
-        expected_correlation_id: ticket.correlation_id.clone(),
-        tool_use_id: String::new(),
-        reply: awaken_session_contract::SessionThreadToolReply::Input("answer".into()),
-        accompanying_system: None,
-    };
-    let mut stale = command.clone();
-    stale.expected_thread_version = Some(version + 1);
-    assert!(
-        host.coordination
-            .threads()
-            .session_thread_tool_reply_fence(&stale)
             .await
-            .is_err(),
-        "R3 stale version"
-    );
-    let mut wrong_kind = command.clone();
-    wrong_kind.reply =
-        awaken_session_contract::SessionThreadToolReply::Confirm(PermissionDecision::Allow {
-            note: None,
-        });
-    assert!(
-        host.coordination
-            .threads()
-            .session_thread_tool_reply_fence(&wrong_kind)
-            .await
-            .is_err(),
-        "R3 manual pause is not permission"
-    );
-    let fence = host
-        .coordination
-        .threads()
-        .session_thread_tool_reply_fence(&command)
-        .await
-        .unwrap();
-    let delivery = awaken_session_contract::SessionThreadToolReplyDelivery {
-        command: command.clone(),
-        fence: fence.clone(),
-        session_activity_epoch: Some(11),
-    };
-    host.coordination
-        .threads()
-        .reply_session_thread_tool(delivery.clone())
-        .await
-        .unwrap();
-    host.coordination
-        .threads()
-        .reply_session_thread_tool(delivery)
-        .await
-        .unwrap();
-    let pending = dispatch.list(&thread).await.unwrap();
-    assert_eq!(pending.len(), 1, "R1/R2");
-    assert_eq!(
-        pending[0].input.result,
-        ResumeResult::Input("answer".into())
-    );
-    assert_eq!(pending[0].input.message_id, command.delivery_operation_id());
-    let resumed = dispatch
-        .claim_run(
-            &run,
-            "native-input-owner",
-            DEFAULT_LEASE_MS,
-            &Default::default(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        resumed.request.session_activity_epoch,
-        Some(11),
-        "R1 atomic rotation"
-    );
-    commit
-        .commit(ThreadCommit::assemble(
+            .unwrap();
+        let ticket = ResumeTicket::new(
+            "native-input-correlation",
+            run.clone(),
             thread.clone(),
-            RunDisposition::ended(run.clone(), EndCause::NaturalEnd),
-            true,
-            Vec::new(),
-            Vec::new(),
-            vec![
-                awaken_agent_contract::audit::run_event::RunEvent::ResumeApplied {
-                    correlation_id: ticket.correlation_id.clone(),
-                    operation_id: command.delivery_operation_id(),
-                }
-                .into(),
-            ],
-        ))
-        .await
-        .unwrap();
-    let replay = host
-        .coordination
-        .threads()
-        .session_thread_tool_reply_fence(&command)
-        .await
-        .unwrap();
-    assert!(replay.already_applied, "R4");
-    host.coordination
-        .threads()
-        .reply_session_thread_tool(awaken_session_contract::SessionThreadToolReplyDelivery {
+            "snapshot",
+            "catalog",
+            AwaitTarget::Pause(pause_reason),
+        );
+        commit
+            .commit(ThreadCommit::assemble(
+                thread.clone(),
+                RunDisposition::awaiting(ticket.clone()),
+                true,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+        let version = commit
+            .recovery_snapshot(&thread, &run)
+            .await
+            .unwrap()
+            .thread_version;
+        dispatch
+            .enqueue(
+                RunDispatch::new(RunActivation::new(
+                    run.clone(),
+                    thread.clone(),
+                    ctx.config.clone(),
+                    Vec::new(),
+                ))
+                .for_session(thread.clone())
+                .with_session_activity_epoch(10),
+            )
+            .await
+            .unwrap();
+        let claimed = dispatch
+            .claim_run(
+                &run,
+                "native-input-owner",
+                DEFAULT_LEASE_MS,
+                &Default::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        dispatch
+            .settle(&run, claimed.lease.epoch(), DispatchOutcome::Awaiting, &[])
+            .await
+            .unwrap();
+        let command = awaken_session_contract::SessionThreadToolReplyCommand {
+            session_id: SessionId::from(&thread.0),
+            tool_request_event_id: Some("native-response-1".into()),
+            expected_thread_version: Some(version),
+            target: awaken_session_contract::SessionThreadTarget::Primary,
+            expected_run_id: run.clone(),
+            expected_correlation_id: ticket.correlation_id.clone(),
+            tool_use_id: String::new(),
+            reply,
+            accompanying_system: None,
+        };
+        if pause_reason != PauseReason::Manual {
+            assert!(
+                host.coordination
+                    .threads()
+                    .session_thread_tool_reply_fence(&command)
+                    .await
+                    .is_err(),
+                "R6 public Continue cannot replace the pause's admission owner"
+            );
+            assert!(
+                dispatch.list(&thread).await.unwrap().is_empty(),
+                "R6 no delivery"
+            );
+            assert_eq!(dispatch.relay().await.unwrap(), 0, "R6 no Outbox effect");
+            let unchanged = commit.recovery_snapshot(&thread, &run).await.unwrap();
+            assert_eq!(unchanged.thread_version, version, "R6 no Thread mutation");
+            assert_eq!(unchanged.answerable_ticket(&run).unwrap(), Some(&ticket));
+            continue;
+        }
+        let mut stale = command.clone();
+        stale.expected_thread_version = Some(version + 1);
+        assert!(
+            host.coordination
+                .threads()
+                .session_thread_tool_reply_fence(&stale)
+                .await
+                .is_err(),
+            "R3 stale version"
+        );
+        let mut wrong_kind = command.clone();
+        wrong_kind.reply =
+            awaken_session_contract::SessionThreadToolReply::Confirm(PermissionDecision::Allow {
+                note: None,
+            });
+        assert!(
+            host.coordination
+                .threads()
+                .session_thread_tool_reply_fence(&wrong_kind)
+                .await
+                .is_err(),
+            "R3 manual pause is not permission"
+        );
+        let fence = host
+            .coordination
+            .threads()
+            .session_thread_tool_reply_fence(&command)
+            .await
+            .unwrap();
+        let delivery = awaken_session_contract::SessionThreadToolReplyDelivery {
             command: command.clone(),
-            fence: replay,
-            session_activity_epoch: None,
-        })
-        .await
-        .unwrap();
-    let mut changed = command;
-    changed.reply = awaken_session_contract::SessionThreadToolReply::Input("changed answer".into());
-    assert!(
+            fence: fence.clone(),
+            session_activity_epoch: Some(11),
+        };
         host.coordination
             .threads()
-            .session_thread_tool_reply_fence(&changed)
+            .reply_session_thread_tool(delivery.clone())
             .await
-            .is_err(),
-        "R3 changed payload cannot reuse the consumed correlation"
-    );
-    assert_eq!(dispatch.relay().await.unwrap(), 0, "R4 no second delivery");
-    assert_eq!(
-        dispatch.list(&thread).await.unwrap().len(),
-        1,
-        "R4 receipt leaves Inbox unchanged"
-    );
+            .unwrap();
+        host.coordination
+            .threads()
+            .reply_session_thread_tool(delivery)
+            .await
+            .unwrap();
+        let pending = dispatch.list(&thread).await.unwrap();
+        assert_eq!(pending.len(), 1, "R1/R2");
+        assert_eq!(pending[0].input.delivery().unwrap().result, result);
+        assert!(
+            pending[0]
+                .input
+                .delivery()
+                .unwrap()
+                .context_messages
+                .is_empty(),
+            "R1 no invented context"
+        );
+        assert_eq!(pending[0].input.message_id, command.delivery_operation_id());
+        // R5 ACK lost after durable stage + a reschedule-only commit advances the
+        // prefix before ResumeApplied. Exact original DTO still observes accepted
+        // input, without rewriting its expected version or creating another input.
+        commit
+            .commit(ThreadCommit::rescheduled(
+                thread.clone(),
+                RunDisposition::awaiting(ticket.clone()),
+                2,
+            ))
+            .await
+            .unwrap();
+        let staged_replay = host
+            .coordination
+            .threads()
+            .session_thread_tool_reply_fence(&command)
+            .await
+            .expect("R5 exact staged acceptance survives prefix advancement");
+        host.coordination
+            .threads()
+            .reply_session_thread_tool(awaken_session_contract::SessionThreadToolReplyDelivery {
+                command: command.clone(),
+                fence: staged_replay,
+                session_activity_epoch: None,
+            })
+            .await
+            .expect("R5 acceptance replay does not stage again");
+        assert_eq!(
+            dispatch.list(&thread).await.unwrap(),
+            pending,
+            "R5 original payload retained once"
+        );
+        let resumed = dispatch
+            .claim_run(
+                &run,
+                "native-input-owner",
+                DEFAULT_LEASE_MS,
+                &Default::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resumed.request.session_activity_epoch,
+            Some(11),
+            "R1 atomic rotation"
+        );
+        commit
+            .commit(ThreadCommit::assemble(
+                thread.clone(),
+                RunDisposition::ended(run.clone(), EndCause::NaturalEnd),
+                true,
+                Vec::new(),
+                Vec::new(),
+                vec![
+                    awaken_agent_contract::audit::run_event::RunEvent::ResumeApplied {
+                        correlation_id: ticket.correlation_id.clone(),
+                        operation_id: command.delivery_operation_id(),
+                    }
+                    .into(),
+                ],
+            ))
+            .await
+            .unwrap();
+        let replay = host
+            .coordination
+            .threads()
+            .session_thread_tool_reply_fence(&command)
+            .await
+            .unwrap();
+        assert!(replay.is_applied(), "R4");
+        host.coordination
+            .threads()
+            .reply_session_thread_tool(awaken_session_contract::SessionThreadToolReplyDelivery {
+                command: command.clone(),
+                fence: replay,
+                session_activity_epoch: None,
+            })
+            .await
+            .unwrap();
+        let mut changed = command;
+        changed.reply =
+            awaken_session_contract::SessionThreadToolReply::Input("changed answer".into());
+        assert!(
+            host.coordination
+                .threads()
+                .session_thread_tool_reply_fence(&changed)
+                .await
+                .is_err(),
+            "R3 changed payload cannot reuse the consumed correlation"
+        );
+        assert_eq!(dispatch.relay().await.unwrap(), 0, "R4 no second delivery");
+        assert_eq!(
+            dispatch.list(&thread).await.unwrap().len(),
+            1,
+            "R4 receipt leaves Inbox unchanged"
+        );
+    }
 }
 
 use awaken_sandbox_container::ContainerHandleCodec as _;
@@ -652,13 +741,52 @@ impl awaken_session_execution_contract::SessionAgentCoordination
     }
 }
 
+#[async_trait::async_trait]
+impl awaken_session_execution_contract::RetainedSessionAgentCoordination
+    for RejectingSessionAgentCoordination
+{
+    // Fixture decision rules: Local binding retains this same application;
+    // ordinary unlimited model admission keeps the base Ok(true), and ordinary
+    // coordination keeps its original rejection. These environment-only cases
+    // never select a claimed source: either retained callback is a fixture error,
+    // not authority to fabricate persistence or a completion receipt.
+    async fn admit_claimed_session_model_request(
+        &self,
+        _: &awaken_session_types::SessionId,
+        _: &awaken_agent_contract::agent::thread::Id,
+        _: &awaken_agent_contract::agent::run::Id,
+        _: awaken_session_application_contract::ClaimedSessionPersistence,
+        _: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        _condition: Option<&awaken_session_types::SessionPublicationCondition>,
+    ) -> Result<
+        awaken_session_execution_contract::SessionModelAdmissionCompletion,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        panic!("unused retained environment model admission role was invoked")
+    }
+
+    async fn admit_claimed_prepared_session_run_activity(
+        &self,
+        _: &awaken_session_types::SessionId,
+        _: &awaken_agent_contract::agent::run::Id,
+        _: awaken_session_execution_contract::SessionRunActivityAdmissionMode,
+        _: awaken_session_execution_contract::PreparedSessionRunActivity,
+        _: awaken_session_application_contract::PreparedSessionPersistence,
+    ) -> Result<
+        awaken_session_execution_contract::SessionRunActivityAdmission,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        panic!("unused retained environment prepared activity role was invoked")
+    }
+}
+
 /// Install the required Session application edge for tests whose subject is
 /// unrelated to coordination or budget admission. A process-static strong
 /// owner keeps the production-shaped weak edge alive without adding a second
 /// behavioral fake to each fixture.
 fn install_test_session_application(host: &Arc<ExecutorComponents>) {
     static APPLICATION: std::sync::OnceLock<
-        Arc<dyn awaken_session_execution_contract::SessionAgentCoordination>,
+        Arc<dyn awaken_session_execution_contract::RetainedSessionAgentCoordination>,
     > = std::sync::OnceLock::new();
     let application = APPLICATION.get_or_init(|| Arc::new(RejectingSessionAgentCoordination));
     crate::test_application_bindings::select_coordination(host, application.clone())
@@ -671,7 +799,7 @@ fn install_test_session_application(host: &Arc<ExecutorComponents>) {
 /// still fails closed.
 fn install_recording_session_application(host: &Arc<ExecutorComponents>) {
     static APPLICATION: std::sync::OnceLock<
-        Arc<dyn awaken_session_execution_contract::SessionAgentCoordination>,
+        Arc<dyn awaken_session_execution_contract::RetainedSessionAgentCoordination>,
     > = std::sync::OnceLock::new();
     let application = APPLICATION.get_or_init(|| {
         Arc::new(crate::coordination::RecordingSessionAgentCoordination::default())
@@ -757,6 +885,23 @@ impl awaken_resource_contract::ResourcePurgeRepository for TestResourceLifecycle
 
 #[async_trait::async_trait]
 impl awaken_resource_contract::ResourceReferenceIndex for TestResourceLifecycle {
+    fn prepare_reference_index(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<
+        std::sync::Arc<dyn awaken_resource_contract::ResourceReferenceIndex>,
+        awaken_resource_contract::ResourcePurgeError,
+    > {
+        if resource.is_some() {
+            return Err(
+                awaken_resource_contract::ResourcePurgeError::Indeterminate {
+                    detail: "this fixture does not support retained File effects".into(),
+                },
+            );
+        }
+        Ok(self)
+    }
+
     async fn add_reference(
         &self,
         record: awaken_resource_contract::ResourceReferenceRecord,

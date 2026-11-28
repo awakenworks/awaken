@@ -116,6 +116,37 @@ impl LocalCommitQueries<awaken_store_inmem::MemoryCommitCoordinator> for Scripte
             .await
     }
 
+    fn prepare_claimed_recovery(
+        &self,
+        store: Arc<awaken_store_inmem::MemoryCommitCoordinator>,
+        guard: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<
+        Arc<dyn awaken_agent_contract::thread::read::recovery::RunRecoverySource>,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        if guard.has_resource() {
+            return Err(awaken_runtime_contract::runs::RunError::classified(
+                "runtime_authority_misconfigured",
+                "scripted source cannot borrow backend resources",
+            ));
+        }
+        Ok(Arc::new(
+            awaken_dispatch_erasure::LocalCommitAdapter::with_queries(store, self.clone()),
+        ))
+    }
+
+    async fn recovery_snapshot(
+        &self,
+        store: &awaken_store_inmem::MemoryCommitCoordinator,
+        thread: &ThreadId,
+        run: &RunId,
+    ) -> Result<
+        awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot,
+        awaken_agent_contract::thread::read::recovery::RecoveryError,
+    > {
+        ProjectedQueries.recovery_snapshot(store, thread, run).await
+    }
+
     async fn events_after(
         &self,
         store: &awaken_store_inmem::MemoryCommitCoordinator,
@@ -318,6 +349,33 @@ impl SessionCommitSource for LocalAuthority {
             .await
     }
 
+    fn claimed_recovery_source(
+        &self,
+        guard: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<
+        Arc<dyn awaken_agent_contract::thread::read::recovery::RunRecoverySource>,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        self.runtime
+            .clone()
+            .claimed_recovery_source(guard)
+            .map_err(awaken_session_run_delivery::runtime_authority_error)
+    }
+
+    async fn open_claimed_queries(
+        &self,
+        session: &str,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<
+        Arc<dyn awaken_dispatch_erasure::CommittedRunQueries>,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        self.runtime
+            .open_claimed_queries(session, resource)
+            .await
+            .map_err(awaken_session_run_delivery::runtime_authority_error)
+    }
+
     async fn durable_thread_exists(
         &self,
         thread: &str,
@@ -491,6 +549,18 @@ impl SessionCommitSource for UpstreamAuthority {
             awaken_session_run_delivery::SessionCommit::Remote(
                 awaken_session_run_delivery::WorkerRecoveryCommit::new(),
             ),
+        ))
+    }
+
+    fn claimed_recovery_source(
+        &self,
+        _: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<
+        Arc<dyn awaken_agent_contract::thread::read::recovery::RunRecoverySource>,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        Err(awaken_runtime_contract::runs::RunError::unavailable(
+            "a remote Worker projection is not original claimed recovery authority",
         ))
     }
 

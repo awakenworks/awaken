@@ -1002,12 +1002,28 @@ mod tests {
     async fn session_projection_delivers_publication_before_first_run_claim() {
         use awaken_session_execution_contract::SessionProjectionSynchronizer as _;
 
-        let thread = "dynamic-publication-renewal";
-        let host = (crate::SessionExecutorBuilder::ephemeral(Arc::new(AdoptionModel), "stub")
-            .await)
+        let thread = "session-container";
+        let roots = crate::host::tests::ManagedSessionRootFixture::new().await;
+        let fake =
+            Arc::new(awaken_session_environment::test_support::FakeContainerProvider::default());
+        *fake.observation.lock() =
+            Some(Ok(awaken_provisioning_contract::SandboxObservation::Ready));
+        let provider = awaken_session_environment::SandboxEnvironmentProvider::container(
+            fake.clone(),
+            Vec::new(),
+            Arc::new(awaken_session_environment::test_support::FakeHandExecutorFactory),
+            "awaken-sandbox",
+        )
+        .into_provider_roles();
+        let host = roots
+            .configure(
+                crate::SessionExecutorBuilder::ephemeral(Arc::new(AdoptionModel), "stub")
+                    .await
+                    .with_session_environment_provider(provider, None),
+            )
             .build()
             .expect("validated Host dependencies");
-        let _managed = host.clone();
+        let managed = crate::host::worker_resolver::test_support::managed_test_host(host.clone());
         let mut projection = frozen_projection();
         projection.baseline.agent_revision = Some(7);
         // Use the Host-native executor supplied by AdoptionModel. An ACP
@@ -1026,19 +1042,21 @@ mod tests {
             .recompute_fingerprint()
             .expect("P1 frozen publication has a canonical fingerprint");
         projection.agent_publication = Some(snapshot.clone());
-        // This fixture explicitly prepares an Eager projection. Supply its
-        // ordinary binding authority and continue with the committed readback;
-        // publication delivery alone must not fake a resident Environment.
-        let control = RecoveryControl::fixed(projection.clone());
-        let binding_sink = Arc::new(RecoveryEnvironmentBindingSink::new(&control));
-        host.run_assembly
-            .install_test_environment_binding_sink(binding_sink.clone());
-        let lease = awaken_session_configuration_contract::resource::SessionRealizationLease {
-            owner: "worker-a".into(),
-            runtime_incarnation: "worker-a/boot-1".into(),
-            epoch: 1,
-            expires_at_unix_ms: u64::MAX,
-        };
+        // Eager preparation now requires real Root/binding authority. Preserve
+        // P1-P4's Native publication/overlay assertions using the existing fixture;
+        // do not replace that behavior with a deferred or unauthorized row.
+        projection = roots
+            .install_projection(&managed, thread, projection)
+            .await
+            .unwrap();
+        let lease = host
+            .run_assembly
+            .installed_sessions
+            .realizations()
+            .read_realization(thread, |held| held.execution().authority.lease().cloned())
+            .unwrap()
+            .flatten()
+            .unwrap();
         WorkerProjectionSynchronizer {
             execution: host.run_assembly.as_ref(),
             claim: None,
@@ -1056,11 +1074,18 @@ mod tests {
         .await
         .expect("projection publication realizes the Session before a Run claim");
 
-        projection = control.current_projection();
+        // P1 reads the actual Root binding after preparation, rather than a
+        // second fixture projection. Provider Create count and the committed
+        // binding jointly prove one physical effect under the existing owner.
+        projection = roots.read_projection(thread, &projection).await.unwrap();
+        assert!(
+            projection.environment.binding().is_some(),
+            "P1 committed Eager binding"
+        );
         assert_eq!(
-            binding_sink.calls(),
+            fake.creates.load(std::sync::atomic::Ordering::SeqCst),
             1,
-            "P1 commits the actual Eager binding"
+            "P1 creates the actual Eager substrate once"
         );
 
         let mut compatibility_renewal = projection.clone();
@@ -1088,6 +1113,11 @@ mod tests {
             .published_snapshot(thread)
             .expect("installed Sessions");
         assert_eq!(retained.as_ref(), Some(&snapshot), "P1/P2");
+        assert_eq!(
+            fake.creates.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "P2 renewal adopts the original substrate"
+        );
 
         let mut effective = snapshot.clone();
         effective.resolved_spec.tool_descriptors.push(

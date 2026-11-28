@@ -83,6 +83,25 @@ pub trait RuntimeAuthority: Send + Sync {
         thread: &str,
     ) -> Result<Arc<dyn LocalCommit>, RuntimeAuthorityError>;
 
+    /// Open the existing async query role without hydrating a second execution
+    /// projection when its actual backend participates in a retained call.
+    /// The caller clones this opaque resource before awaiting; no guard borrow
+    /// enters a Send future. Unsupported retained sources fail before I/O.
+    async fn open_claimed_queries(
+        &self,
+        session: &str,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Arc<dyn crate::CommittedRunQueries>, RuntimeAuthorityError> {
+        if resource.is_some() {
+            return Err(RuntimeAuthorityError::misconfigured(
+                "claimed queries require the selected backend resource source",
+            ));
+        }
+        self.open_commit(session)
+            .await
+            .map(|commit| commit as Arc<dyn crate::CommittedRunQueries>)
+    }
+
     async fn durable_thread_exists(&self, thread: &str) -> Result<bool, RuntimeAuthorityError>;
 
     /// Page an authorized logical Thread in its parent Session partition.
@@ -109,6 +128,19 @@ pub trait RuntimeAuthority: Send + Sync {
     /// Process-wide recovery, when the backend has one shared commit space.
     fn shared_recovery_source(&self) -> Option<Arc<dyn RunRecoverySource>> {
         None
+    }
+
+    /// Prepare the original recovery source while the claim guard is borrowed
+    /// synchronously. Returned reads retain owned facts/resources, never a
+    /// reference to the Send-but-not-Sync guard across an await.
+    fn claimed_recovery_source(
+        self: Arc<Self>,
+        guard: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<Arc<dyn RunRecoverySource>, RuntimeAuthorityError>
+    where
+        Self: 'static,
+    {
+        guarded_runtime_recovery(self, guard)
     }
 
     /// Process-wide lifecycle order, when the backend has one shared commit space.
@@ -150,6 +182,9 @@ pub trait RuntimeAuthority: Send + Sync {
         thread: &str,
     ) -> Result<Arc<dyn StreamCheckpointStore>, RuntimeAuthorityError>;
 }
+
+mod claimed_recovery;
+pub use claimed_recovery::guarded_runtime_recovery;
 
 pub fn guarded_runtime_commits<T: RuntimeAuthority + ?Sized + 'static>(
     runtime: Arc<T>,
@@ -289,5 +324,19 @@ impl RuntimeAuthorityError {
 
     pub fn misconfigured(error: impl Into<String>) -> Self {
         Self::Misconfigured(error.into())
+    }
+}
+
+/// A Runtime authority failure as the neutral Run error.
+#[must_use]
+pub fn runtime_authority_error(error: RuntimeAuthorityError) -> RunError {
+    match error {
+        RuntimeAuthorityError::Unavailable(message) => RunError::unavailable(message),
+        RuntimeAuthorityError::Corrupt(message) => {
+            RunError::classified("runtime_authority_corrupt", message)
+        }
+        RuntimeAuthorityError::Misconfigured(message) => {
+            RunError::classified("runtime_authority_misconfigured", message)
+        }
     }
 }

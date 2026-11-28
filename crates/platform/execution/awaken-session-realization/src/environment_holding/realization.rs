@@ -482,7 +482,7 @@ impl crate::environment_holding::EnvironmentHolding {
         let (claim, realization_lease) = realizations
             .modify_session(thread, |installed| {
                 (
-                    installed.run.dispatch_claim().cloned(),
+                    peers.environment_claim(installed.driving_dispatch_claim()),
                     installed.realization.execution().authority.lease().cloned(),
                 )
             })?
@@ -642,7 +642,7 @@ impl crate::environment_holding::EnvironmentHolding {
         let (claim, realization_lease) = realizations
             .modify_session(thread, |installed| {
                 (
-                    installed.run.dispatch_claim().cloned(),
+                    peers.environment_claim(installed.driving_dispatch_claim()),
                     installed.realization.execution().authority.lease().cloned(),
                 )
             })?

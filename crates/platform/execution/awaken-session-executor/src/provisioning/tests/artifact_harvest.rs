@@ -829,6 +829,25 @@ struct RecordingArtifactRecovery {
 impl awaken_resource_contract::ArtifactPublisher<crate::ResourceOperationFence>
     for RecordingArtifactRecovery
 {
+    fn prepare_artifact_effects(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<
+        std::sync::Arc<
+            dyn awaken_resource_contract::ArtifactPublisher<crate::ResourceOperationFence>,
+        >,
+        awaken_resource_contract::ArtifactPublicationError,
+    > {
+        if resource.is_some() {
+            return Err(
+                awaken_resource_contract::ArtifactPublicationError::AuthorityUnavailable {
+                    detail: "this fixture does not support retained File effects".into(),
+                },
+            );
+        }
+        Ok(self)
+    }
+
     async fn publish(
         &self,
         _publication: awaken_resource_contract::ArtifactPublication<crate::ResourceOperationFence>,
@@ -1257,6 +1276,23 @@ use awaken_resource_contract::CreateFileRecordOutcome;
 
 #[async_trait::async_trait]
 impl FileCatalog for FailingFileCatalog {
+    fn prepare_file_catalog(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<
+        std::sync::Arc<dyn awaken_resource_contract::FileCatalog>,
+        awaken_resource_contract::FileCatalogError,
+    > {
+        if resource.is_some() {
+            return Err(
+                awaken_resource_contract::FileCatalogError::AuthorityUnavailable {
+                    detail: "this fixture does not support retained File effects".into(),
+                },
+            );
+        }
+        Ok(self)
+    }
+
     async fn artifact_capture(
         &self,
         _workspace: &str,
@@ -1441,6 +1477,25 @@ struct CaptureFaultPublisher {
 impl awaken_resource_contract::ArtifactPublisher<crate::ResourceOperationFence>
     for CaptureFaultPublisher
 {
+    fn prepare_artifact_effects(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<
+        std::sync::Arc<
+            dyn awaken_resource_contract::ArtifactPublisher<crate::ResourceOperationFence>,
+        >,
+        awaken_resource_contract::ArtifactPublicationError,
+    > {
+        if resource.is_some() {
+            return Err(
+                awaken_resource_contract::ArtifactPublicationError::AuthorityUnavailable {
+                    detail: "this fixture does not support retained File effects".into(),
+                },
+            );
+        }
+        Ok(self)
+    }
+
     async fn capture(
         &self,
         workspace: &str,
