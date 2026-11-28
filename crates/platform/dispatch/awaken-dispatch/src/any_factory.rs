@@ -7,7 +7,6 @@
 
 use std::sync::Arc;
 
-use awaken_agent_contract::stream::checkpoint::StreamCheckpointStore;
 use awaken_dispatch_execution::AnyCoordinatorDispatch;
 
 #[cfg(feature = "durable")]
@@ -254,7 +253,10 @@ pub async fn connect_postgres_existing_with_nats_wake(
 }
 
 #[cfg(feature = "durable")]
-fn from_postgres_store(store: PostgresDispatchStore) -> AnyCoordinatorDispatch {
-    let stream_checkpoint: Arc<dyn StreamCheckpointStore> = Arc::new(store.checkpoint_store());
-    AnyCoordinatorDispatch::from_durable_store(store, Some(stream_checkpoint))
+/// Erase this original PostgreSQL store with its own checkpoint authority.
+/// Composition may first bind the concrete store's claim-fenced commit writer.
+pub fn from_postgres_store(store: PostgresDispatchStore) -> AnyCoordinatorDispatch {
+    let checkpoint = Arc::new(store.checkpoint_store());
+    let source = awaken_dispatch_execution::CheckpointSource::with_preparation(checkpoint);
+    AnyCoordinatorDispatch::from_durable_store(store, Some(source))
 }

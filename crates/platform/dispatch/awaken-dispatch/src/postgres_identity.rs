@@ -155,3 +155,32 @@ pub(crate) async fn load_completion_events(
 fn store_error(error: impl std::fmt::Display) -> DispatchError {
     DispatchError::unavailable(error)
 }
+
+pub(crate) fn decode_admission_observation(
+    run_id: &RunId,
+    row: &PgRow,
+) -> Result<awaken_dispatch_contract::SessionRunAdmissionObservation, DispatchError> {
+    use awaken_dispatch_contract::SessionRunAdmissionObservation;
+    if let Some(request) = decode_live_identity(row)? {
+        crate::dispatch::validate_observed_dispatch_key(
+            run_id,
+            &awaken_agent_contract::ThreadId(row.try_get("live_thread_id").map_err(store_error)?),
+            &request,
+        )?;
+        return Ok(SessionRunAdmissionObservation::Live(Box::new(request)));
+    }
+    if decode_completed_identity(row)?.is_some() {
+        let completion = decode_dispatch_completion(row)?;
+        let retained_request = row
+            .try_get::<Option<String>, _>("retained_request_json")
+            .map_err(store_error)
+            .and_then(|json| {
+                crate::dispatch::decode_retained_completion_request(&completion, json.as_deref())
+            });
+        return Ok(SessionRunAdmissionObservation::Completed {
+            completion,
+            retained_request,
+        });
+    }
+    Ok(SessionRunAdmissionObservation::Missing)
+}

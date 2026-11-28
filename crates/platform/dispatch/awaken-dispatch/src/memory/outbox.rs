@@ -15,6 +15,7 @@ impl Outbox for MemoryDispatchStore {
     async fn stage(&self, input: PendingInput) -> Result<bool, DispatchError> {
         let mut state = lock(&self.state)?;
         let input = normalize_pending_millis(input);
+        input.validate()?;
         if let Some(existing) = state
             .outbox
             .iter()
@@ -51,9 +52,39 @@ impl Outbox for MemoryDispatchStore {
                 )));
             }
         }
+        // Preserve this owner's pre-validation law for definite conflicts.
+        // Unknown operator source alone is deferred per message below, so an
+        // independent Session's ordinary delivery can still make progress.
+        for input in &state.outbox {
+            if !input.is_delivery() {
+                let source = super::admission_reads::observe_source(&state, &input.run_id)?;
+                if let Err(error) = crate::operator_input::operator_append(input, &source)
+                    && !matches!(error, DispatchError::Unavailable(_))
+                {
+                    return Err(error);
+                }
+            }
+        }
         let staged = std::mem::take(&mut state.outbox);
-        let relayed = staged.len();
+        let mut relayed = 0;
+        let mut deferred = None;
         for input in staged {
+            if !input.is_delivery() {
+                let plan = super::admission_reads::observe_source(&state, &input.run_id)
+                    .and_then(|source| crate::operator_input::operator_append(&input, &source));
+                match plan {
+                    Ok(crate::operator_input::OperatorAppend::Completed) => {
+                        relayed += 1;
+                        continue;
+                    }
+                    Ok(crate::operator_input::OperatorAppend::Append) => {}
+                    Err(error) => {
+                        state.outbox.push(input);
+                        deferred.get_or_insert(error);
+                        continue;
+                    }
+                }
+            }
             // Idempotent target append: skip a message already pending.
             if !state
                 .pending
@@ -62,8 +93,9 @@ impl Outbox for MemoryDispatchStore {
             {
                 append_pending(&mut state, input)?;
             }
+            relayed += 1;
         }
-        Ok(relayed)
+        deferred.map_or(Ok(relayed), Err)
     }
 }
 

@@ -19,6 +19,8 @@
 // awaken-allow(file-limit-ceiling): 1706
 // PostgreSQL realization of the one neutral DispatchQueue contract. Included by
 // `postgres.rs` so public type and implementation paths remain unchanged.
+// SQL source: only the existing fixed namespace/column lists or closed test identifiers
+// enter format expressions; business values remain SQL bind parameters (main SQLx 0.9).
 impl PostgresDispatchStore {
     async fn admit_physical_attempt(
         &self,
@@ -941,7 +943,7 @@ impl awaken_dispatch_contract::DispatchSettlement for PostgresDispatchStore {
                     .map(|thread| thread.0.as_str()),
             )
             .bind(i64::from(cancellation_requested != 0))
-            .bind(request.needs_background_task_control().then_some(sqlx::types::Json(&request)))
+            .bind(crate::dispatch::retains_completion_request(&request).then_some(sqlx::types::Json(&request)))
             .execute(&mut *tx)
             .await
             .map_err(store_error)?;
@@ -1317,6 +1319,7 @@ impl awaken_dispatch_contract::DispatchControlReads for PostgresDispatchStore {
         let now_ms = crate::postgres_helpers::postgres_now_ms(&self.pool).await?;
         let p = NS;
         let thread_available = thread_available_for_claim(p);
+        let i_due_1 = crate::postgres_helpers::due_delivery_sql("i", "$1");
         // p is built in; thread_available and no_running_peer are closed local
         // predicates using that namespace. The store clock remains bound.
         let (runnable, leased): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -1327,7 +1330,7 @@ impl awaken_dispatch_contract::DispatchControlReads for PostgresDispatchStore {
              (d.status = 'running' AND d.lease_until <= $1) OR \
              (d.status = 'awaiting' AND (d.cancel_requested = 1 OR EXISTS (\
                SELECT 1 FROM {p}_pending i WHERE i.run_id = d.run_id \
-               AND (i.available_at IS NULL OR i.available_at <= $1)\
+               AND {i_due_1}\
              )) AND {thread_available})) \
              AND (d.retry_not_before IS NULL \
                   OR d.retry_not_before <= $1)), \
@@ -1380,27 +1383,8 @@ impl awaken_dispatch_contract::DispatchControlReads for PostgresDispatchStore {
         &self,
         run_id: &RunId,
     ) -> Result<Option<PhysicalAttempt>, DispatchError> {
-        let row = sqlx::query("SELECT active_attempt_owner, active_attempt_epoch, active_attempt_binding, request, active_attempt_closing FROM runtime_dispatch WHERE run_id = $1").bind(&run_id.0).fetch_optional(&self.pool).await.map_err(store_error)?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let epoch: Option<i64> = row.try_get("active_attempt_epoch").map_err(store_error)?;
-        let Json(request): Json<RunDispatch> = row.try_get("request").map_err(store_error)?;
-        let closing: bool = row.try_get("active_attempt_closing").map_err(store_error)?;
-        crate::dispatch::decode_physical_attempt(
-            run_id,
-            row.try_get("active_attempt_owner").map_err(store_error)?,
-            epoch.map(crate::stored_claim_epoch).transpose()?,
-            row.try_get("active_attempt_binding").map_err(store_error)?,
-            closing,
-        )
-        .map(|attempt| {
-            attempt.map(|mut attempt| {
-                attempt.thread_id = Some(request.thread_id().clone());
-                attempt.session_thread_id = request.session_thread_id.clone();
-                attempt
-            })
-        })
+        let mut connection = self.pool.acquire().await.map_err(store_error)?;
+        physical_attempt_on_connection(&mut connection, run_id).await
     }
 
     async fn completion_events_after(
@@ -1455,38 +1439,63 @@ impl awaken_dispatch_contract::DispatchControlReads for PostgresDispatchStore {
 
 #[async_trait]
 impl awaken_dispatch_contract::SessionRunAdmissionReads for PostgresDispatchStore {
+    async fn observe_session_operator_input(
+        &self,
+        run_id: &RunId,
+        message_id: &str,
+    ) -> Result<awaken_dispatch_contract::SessionOperatorInputObservation, DispatchError> {
+        let mut tx = self.pool.begin().await.map_err(store_error)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(store_error)?;
+        let result = observe_operator_input_on_connection(&mut tx, run_id, message_id).await;
+        tx.rollback().await.map_err(store_error)?;
+        result
+    }
+
+    async fn observe_session_resume_input(
+        &self,
+        run_id: &RunId,
+        correlation_id: &str,
+        message_id: &str,
+    ) -> Result<Option<awaken_dispatch_contract::SessionResumeInputObservation>, DispatchError>
+    {
+        let mut tx = self.pool.begin().await.map_err(store_error)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(store_error)?;
+        let inputs =
+            session_resume_inputs_on_connection(&mut tx, run_id, correlation_id, message_id, false)
+                .await?;
+        let row = load_run_identity_evidence(&mut tx, NS, run_id).await?;
+        let request = decode_live_identity(&row)?;
+        if let Some(request) = &request {
+            crate::dispatch::validate_observed_dispatch_key(
+                run_id,
+                &ThreadId(row.try_get("live_thread_id").map_err(store_error)?),
+                request,
+            )?;
+        }
+        let observation = crate::dispatch::observed_session_resume_input(
+            request,
+            run_id,
+            correlation_id,
+            message_id,
+            inputs,
+        );
+        tx.rollback().await.map_err(store_error)?;
+        observation
+    }
+
     async fn observe_session_run_admission(
         &self,
         run_id: &RunId,
     ) -> Result<awaken_dispatch_contract::SessionRunAdmissionObservation, DispatchError> {
-        use awaken_dispatch_contract::SessionRunAdmissionObservation;
         let mut connection = self.pool.acquire().await.map_err(store_error)?;
         let row = load_run_identity_evidence(&mut connection, NS, run_id).await?;
-        if let Some(request) = decode_live_identity(&row)? {
-            crate::dispatch::validate_observed_dispatch_key(
-                run_id,
-                &ThreadId(row.try_get("live_thread_id").map_err(store_error)?),
-                &request,
-            )?;
-            return Ok(SessionRunAdmissionObservation::Live(Box::new(request)));
-        }
-        if decode_completed_identity(&row)?.is_some() {
-            let completion = decode_dispatch_completion(&row)?;
-            let retained_request = row
-                .try_get::<Option<String>, _>("retained_request_json")
-                .map_err(store_error)
-                .and_then(|json| {
-                    crate::dispatch::decode_retained_completion_request(
-                        &completion,
-                        json.as_deref(),
-                    )
-                });
-            return Ok(SessionRunAdmissionObservation::Completed {
-                completion,
-                retained_request,
-            });
-        }
-        Ok(SessionRunAdmissionObservation::Missing)
+        decode_admission_observation(run_id, &row)
     }
 }
 
@@ -1842,4 +1851,62 @@ impl PostgresDispatchStore {
         tx.commit().await.map_err(store_error)?;
         Ok(outcome)
     }
+}
+
+/// Observe the original operator queue through the caller's protected connection.
+/// The caller retains claim authority, transaction ownership, and isolation.
+pub async fn observe_operator_input_on_connection(
+    connection: &mut sqlx::PgConnection,
+    run_id: &RunId,
+    message_id: &str,
+) -> Result<awaken_dispatch_contract::SessionOperatorInputObservation, DispatchError> {
+    let row = load_run_identity_evidence(&mut *connection, NS, run_id).await?;
+    let source = decode_admission_observation(run_id, &row)?;
+    let staged = sqlx::query_scalar::<_, Json<PendingInput>>(sqlx::AssertSqlSafe(format!(
+        "SELECT payload FROM {NS}_outbox WHERE message_id = $1"
+    )))
+    .bind(message_id)
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(store_error)?
+    .into_iter()
+    .map(|Json(input)| input)
+    .collect();
+    let materialized = load_pending_input(&mut *connection, NS, message_id)
+        .await?
+        .into_iter()
+        .collect();
+    crate::operator_input::observe_operator_input(run_id, message_id, source, staged, materialized)
+}
+
+/// Read current physical facts on the caller's original protected connection.
+/// These facts must still pass the existing exact-claim binding validator.
+pub async fn physical_attempt_on_connection(
+    connection: &mut sqlx::PgConnection,
+    run_id: &RunId,
+) -> Result<Option<PhysicalAttempt>, DispatchError> {
+    let p = NS;
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT active_attempt_owner, active_attempt_epoch, active_attempt_binding, request, active_attempt_closing FROM {p}_dispatch WHERE run_id = $1"
+        ))).bind(&run_id.0).fetch_optional(&mut *connection).await.map_err(store_error)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let epoch: Option<i64> = row.try_get("active_attempt_epoch").map_err(store_error)?;
+    let Json(request): Json<RunDispatch> = row.try_get("request").map_err(store_error)?;
+    let closing: bool = row.try_get("active_attempt_closing").map_err(store_error)?;
+    crate::dispatch::decode_physical_attempt(
+        run_id,
+        row.try_get("active_attempt_owner").map_err(store_error)?,
+        epoch.map(crate::stored_claim_epoch).transpose()?,
+        row.try_get("active_attempt_binding").map_err(store_error)?,
+        closing,
+    )
+    .map(|attempt| {
+        attempt.map(|mut attempt| {
+            attempt.thread_id = Some(request.thread_id().clone());
+            attempt.session_thread_id = request.session_thread_id.clone();
+            attempt
+        })
+    })
 }

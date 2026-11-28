@@ -25,6 +25,7 @@ impl Inbox for MemoryDispatchStore {
             .iter()
             .position(|p| p.input.message_id == message_id);
         match plan_pending_input_mutation(
+            pos.is_none_or(|position| state.pending[position].input.is_delivery()),
             pos.map(|position| state.pending[position].revision),
             expected_revision,
             PendingInputMutation::Retract,
@@ -55,6 +56,7 @@ impl Inbox for MemoryDispatchStore {
             .iter_mut()
             .find(|p| p.input.message_id == message_id);
         match plan_pending_input_mutation(
+            row.as_ref().is_none_or(|row| row.input.is_delivery()),
             row.as_ref().map(|row| row.revision),
             expected_revision,
             PendingInputMutation::Edit,
@@ -65,7 +67,7 @@ impl Inbox for MemoryDispatchStore {
             PendingInputMutationPlan::Unchanged(outcome) => Ok(outcome),
             PendingInputMutationPlan::Edit { next_revision } => {
                 let row = row.expect("edit plan proves a present row");
-                row.input.result = result;
+                row.input.delivery_mut()?.result = result;
                 row.revision = next_revision;
                 Ok(CasOutcome::Applied)
             }
@@ -108,10 +110,12 @@ mod revision_tests {
                 message_id: "revision-limit".into(),
                 run_id: RunId("revision-limit-run".into()),
                 thread_id: thread.clone(),
-                correlation_id: "revision-limit-call".into(),
+                payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+                    "revision-limit-call".into(),
+                    ResumeResult::Input("old".into()),
+                    Vec::new(),
+                ),
                 available_at_ms: None,
-                context_messages: Vec::new(),
-                result: ResumeResult::Input("old".into()),
             })
             .await
             .unwrap();

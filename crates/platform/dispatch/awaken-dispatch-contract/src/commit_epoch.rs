@@ -8,10 +8,13 @@
 /// PostgreSQL stores a row-locking transaction in it; SQLite stores its shared
 /// single-process authority mutex guard. The ingress layer needs only the
 /// lifetime, never the backend-specific value.
+use std::any::Any;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use awaken_agent_contract::thread::read::recovery::RunRecoverySource;
+use awaken_runtime_contract::runs::RunError;
 use awaken_time::WallClockExt as _;
 
 type ReleaseFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
@@ -114,6 +117,119 @@ pub enum PreparedRunRecovery<'a> {
     ReceiptOnly,
 }
 
+/// Select the owned original recovery source at this same claim boundary.
+/// This is synchronous preparation, never a second SDK read implementation.
+/// SDK recovery remains free of guards/SQL and returned reads retain only an
+/// owned source/resource, not a borrow of this non-Sync guard.
+/// An SDK reader alone cannot silently acquire this platform preparation role:
+///
+/// ```compile_fail,E0046
+/// use awaken_agent_contract::{ThreadId, agent::run::Id as RunId};
+/// use awaken_agent_contract::thread::read::recovery::{RunRecoverySource, RunRecoverySnapshot, RecoveryError};
+/// use awaken_dispatch_contract::ClaimedRunRecoverySource;
+/// struct Selected;
+/// #[async_trait::async_trait]
+/// impl RunRecoverySource for Selected {
+///     async fn recovery_snapshot(&self, _: &ThreadId, _: &RunId)
+///         -> Result<RunRecoverySnapshot, RecoveryError> { unreachable!() }
+/// }
+/// impl ClaimedRunRecoverySource for Selected {}
+/// ```
+pub trait ClaimedRunRecoverySource: RunRecoverySource {
+    fn prepare_claimed_recovery(
+        self: Arc<Self>,
+        guard: &dyn ClaimedBackendResource,
+    ) -> Result<Arc<dyn RunRecoverySource>, RunError>;
+}
+
+/// The technical backend resource retained by one exact claim authority, and
+/// the frozen dispatch that authority protects. A held row lock may carry its
+/// transaction; a conditional object observation retains none. Source
+/// selection reads only these values: it neither grants nor extends authority.
+///
+/// Sealed: only the two claim authorities implement it, so no caller can
+/// present a fabricated resource or frozen dispatch as claim provenance.
+///
+/// ```compile_fail,E0277
+/// use awaken_dispatch_contract::ClaimedBackendResource;
+/// struct Forged;
+/// impl ClaimedBackendResource for Forged {
+///     fn resource_handle(&self) -> &Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+///         unimplemented!()
+///     }
+/// }
+/// ```
+pub trait ClaimedBackendResource: claimed_resource_seal::ClaimObservationSource {
+    fn resource_handle(&self) -> &Option<Arc<dyn Any + Send + Sync>>;
+    /// The frozen dispatch of the exact claim observation this authority holds.
+    fn request(&self) -> &RunDispatch {
+        &self.claim_observation().request
+    }
+}
+
+mod claimed_resource_seal {
+    /// Nameable only inside this crate, so only its two claim authorities can
+    /// supply the observation that seals [`super::ClaimedBackendResource`].
+    pub trait ClaimObservationSource {
+        fn claim_observation(&self) -> &crate::CommitEpochObservation;
+    }
+    impl ClaimObservationSource for super::CommitEpochGuard {
+        fn claim_observation(&self) -> &crate::CommitEpochObservation {
+            &self.observation
+        }
+    }
+    impl ClaimObservationSource for super::ClaimAuthority {
+        fn claim_observation(&self) -> &crate::CommitEpochObservation {
+            self.observation()
+        }
+    }
+}
+
+impl dyn ClaimedBackendResource + '_ {
+    #[must_use]
+    pub fn has_resource(&self) -> bool {
+        self.resource_handle().is_some()
+    }
+
+    /// Exact technical type only; see [`CommitEpochGuard::resource`].
+    #[must_use]
+    pub fn resource<R: Send + Sync + 'static>(&self) -> Option<Arc<R>> {
+        self.resource_handle().clone()?.downcast().ok()
+    }
+
+    /// The only unshared-source preparation rule, shared by held and
+    /// conditional authorities: a retained backend resource always requires
+    /// the actual storage owner's explicit source, never this path.
+    pub fn prepare_unshared_recovery(
+        &self,
+        source: Arc<dyn RunRecoverySource>,
+    ) -> Result<Arc<dyn RunRecoverySource>, RunError> {
+        if self.has_resource() {
+            Err(RunError::classified(
+                "runtime_authority_misconfigured",
+                "claimed recovery requires the original backend resource source",
+            ))
+        } else {
+            Ok(source)
+        }
+    }
+}
+
+impl ClaimedBackendResource for CommitEpochGuard {
+    fn resource_handle(&self) -> &Option<Arc<dyn Any + Send + Sync>> {
+        &self.resource
+    }
+}
+
+/// A conditional observation holds no backend transaction or connection.
+static NO_CLAIMED_RESOURCE: Option<Arc<dyn Any + Send + Sync>> = None;
+
+impl ClaimedBackendResource for ClaimAuthority {
+    fn resource_handle(&self) -> &Option<Arc<dyn Any + Send + Sync>> {
+        ClaimAuthority::resource_handle(self)
+    }
+}
+
 enum HeldAuthority {
     Drop(Box<dyn Send>),
     Release(ReleaseFuture),
@@ -122,7 +238,34 @@ enum HeldAuthority {
 pub struct CommitEpochGuard {
     held: HeldAuthority,
     observation: crate::CommitEpochObservation,
+    resource: Option<Arc<dyn Any + Send + Sync>>,
+    operator_reads: Option<GuardedOperatorReads>,
 }
+
+/// The backend's original fixed-Run queue read, retained only by its guard.
+/// It grants neither claim ownership nor application; the full snapshot and
+/// accepted Root are joined separately through the one shared prefix kernel.
+pub type GuardedOperatorObservation = Arc<
+    dyn Fn(
+            String,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<SessionOperatorInputObservation, DispatchError>> + Send>,
+        > + Send
+        + Sync,
+>;
+pub type GuardedOperatorPhysicalRead = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<Option<PhysicalAttempt>, DispatchError>> + Send>>
+        + Send
+        + Sync,
+>;
+#[derive(Clone)]
+struct GuardedOperatorReads {
+    physical: GuardedOperatorPhysicalRead,
+    observe: GuardedOperatorObservation,
+}
+
+#[path = "commit_epoch/local_operator.rs"]
+mod local_operator;
 
 impl CommitEpochGuard {
     #[must_use]
@@ -130,6 +273,8 @@ impl CommitEpochGuard {
         Self {
             held: HeldAuthority::Drop(Box::new(held)),
             observation,
+            resource: None,
+            operator_reads: None,
         }
     }
 
@@ -141,6 +286,8 @@ impl CommitEpochGuard {
         Self {
             held: HeldAuthority::Release(Box::pin(release)),
             observation,
+            resource: None,
+            operator_reads: None,
         }
     }
 
@@ -148,6 +295,52 @@ impl CommitEpochGuard {
     #[must_use]
     pub fn observation(&self) -> &crate::CommitEpochObservation {
         &self.observation
+    }
+
+    /// Retain one backend-owned technical resource alongside its sole async
+    /// completion owner. A resource clone neither releases nor extends authority.
+    /// Consumers clone it synchronously; the guard itself need not be Sync.
+    pub fn new_releasing_with_resource<R: Send + Sync + 'static>(
+        resource: Arc<R>,
+        release: impl Future<Output = Result<(), String>> + Send + 'static,
+        observation: crate::CommitEpochObservation,
+    ) -> Self {
+        Self {
+            held: HeldAuthority::Release(Box::pin(release)),
+            resource: Some(resource),
+            observation,
+            operator_reads: None,
+        }
+    }
+
+    /// Borrow the sole existing technical resource field. Consumers clone it
+    /// synchronously before suspension; the guard itself need not be Sync.
+    /// The handle contains no claim facts and adds no authority/lifetime.
+    #[must_use]
+    pub fn resource_handle(&self) -> &Option<Arc<dyn Any + Send + Sync>> {
+        &self.resource
+    }
+
+    /// Installed by the original backend while its claim row/authority is held.
+    /// A missing/unbound/closing physical slot is retained as such, never
+    /// inferred from `PhysicalAttemptSlot::ExactClaim` or settlement permission.
+    #[must_use]
+    pub fn with_operator_input_reads(
+        mut self,
+        physical: GuardedOperatorPhysicalRead,
+        observe: GuardedOperatorObservation,
+    ) -> Self {
+        self.operator_reads = Some(GuardedOperatorReads { physical, observe });
+        self
+    }
+
+    /// The returned Send future borrows the guard's lifetime, without holding
+    /// a non-Sync `&CommitEpochGuard` across await. Consuming/releasing this
+    /// guard therefore prevents a later read; no independent closed flag exists.
+    ///
+    #[must_use]
+    pub fn has_resource(&self) -> bool {
+        self.resource.is_some()
     }
 
     /// Release the exact backend authority before the guarded operation is
@@ -305,6 +498,7 @@ pub fn prepared_session_run_admission_cursor(
 pub struct ConditionalClaimAuthority {
     pub observation: crate::CommitEpochObservation,
     pub condition: awaken_session_types::SessionPublicationCondition,
+    operator_reads: Option<GuardedOperatorReads>,
 }
 /// A caller explicitly chooses between a held exclusion and a condition
 /// consumed by the selected engine. Conditional observations cannot authorize
@@ -364,6 +558,25 @@ impl ClaimAuthority {
         match self {
             Self::Locked(g) => g.release().await,
             Self::Conditional(_) => Ok(()),
+        }
+    }
+    /// The held guard's retained backend resource. A conditional observation
+    /// retains none, so selected sources take their unshared path and must
+    /// consume [`Self::publication_condition`] at the final Root CAS.
+    #[must_use]
+    pub fn resource_handle(&self) -> &Option<Arc<dyn Any + Send + Sync>> {
+        match self {
+            Self::Locked(guard) => guard.resource_handle(),
+            Self::Conditional(_) => &NO_CLAIMED_RESOURCE,
+        }
+    }
+    /// Return an already-settled result only after the exact authority has
+    /// observably released. A conditional observation has nothing to release;
+    /// its condition was already consumed by the operation's own publication.
+    pub async fn release_after<T, E>(self, settled: Result<T, E>) -> Result<Result<T, E>, String> {
+        match self {
+            Self::Locked(guard) => guard.release_after(settled).await,
+            Self::Conditional(_) => Ok(settled),
         }
     }
     /// Only a real lock can authorize an existing lock-only effect.
@@ -438,6 +651,80 @@ impl ClaimAuthority {
 #[cfg(test)]
 mod commit_epoch_tests {
     use super::*;
+
+    struct PreparationOnlySource;
+    #[async_trait::async_trait]
+    impl RunRecoverySource for PreparationOnlySource {
+        async fn recovery_snapshot(
+            &self,
+            _: &ThreadId,
+            _: &RunId,
+        ) -> Result<
+            awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot,
+            awaken_agent_contract::thread::read::recovery::RecoveryError,
+        > {
+            panic!("source preparation must perform no SDK read")
+        }
+    }
+
+    #[tokio::test]
+    async fn unshared_recovery_preparation_retains_the_exact_source_and_refuses_resources() {
+        // U1 no retained resource -> the same Arc, zero SDK calls and no
+        // forwarding reader/state. U2 any retained resource -> classified
+        // refusal, zero SDK calls, no independent I/O fallback. U3 refusal
+        // does not release the actual authority early: its original explicit
+        // release still runs exactly once. This tests technical selection;
+        // real same-pool PG progress belongs to the original live owner cases.
+        let source: Arc<dyn RunRecoverySource> = Arc::new(PreparationOnlySource);
+        let request = crate::dispatch::tests::a_request();
+        let ordinary = CommitEpochGuard::new(
+            (),
+            crate::CommitEpochObservation {
+                request: request.clone(),
+                expires_ms: 100,
+                cancellation_requested: false,
+                physical_slot: crate::PhysicalAttemptSlot::Empty,
+                physical_attempt: None,
+            },
+        );
+        let selected = ordinary.prepare_unshared_recovery(source.clone()).unwrap();
+        assert!(Arc::ptr_eq(&selected, &source), "U1 same selected source");
+        ordinary.release().await.unwrap();
+        let released = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let guard = CommitEpochGuard::new_releasing_with_resource(
+            Arc::new(()),
+            {
+                let released = released.clone();
+                async move {
+                    released.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+            crate::CommitEpochObservation {
+                request,
+                expires_ms: 100,
+                cancellation_requested: false,
+                physical_slot: crate::PhysicalAttemptSlot::Empty,
+                physical_attempt: None,
+            },
+        );
+        let error = guard
+            .prepare_unshared_recovery(source)
+            .err()
+            .expect("U2 refuses resource");
+        assert_eq!(error.code, "runtime_authority_misconfigured", "U2");
+        assert_eq!(
+            released.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "U3 still held"
+        );
+        guard.release().await.unwrap();
+        assert_eq!(
+            released.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "U3 exact completion"
+        );
+    }
 
     struct AdmissionClock(std::sync::atomic::AtomicU64);
 
@@ -779,6 +1066,93 @@ mod commit_epoch_tests {
 }
 
 #[cfg(test)]
+mod operator_guard_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn operator_read_distinguishes_actual_open_binding_unknown_source_and_definite_fence() {
+        // G1 exact live physical binding -> same data; G2 closing/foreign
+        // epoch/absent slot -> Conflict; G3 missing historical binding or SQL
+        // failure -> Unavailable. ExactClaim alone never supplies physical
+        // provenance. This tests classification over controlled callback facts;
+        // Memory/SQLite/PG conformance owns actual held-source execution.
+        let request = crate::dispatch::tests::a_request();
+        let worker = WorkerIdentity::new("operator-worker", "boot", 1);
+        let claim = RunClaim {
+            run_id: request.run_id().clone(),
+            owner: worker.lease_owner(),
+            epoch: 1,
+        };
+        let physical = PhysicalAttempt {
+            claim: claim.clone(),
+            binding: Some(
+                AttemptExecutionBinding::new(worker, "test-provider", "physical-1").unwrap(),
+            ),
+            thread_id: Some(request.thread_id().clone()),
+            session_thread_id: request.session_thread_id.clone(),
+            closing: false,
+        };
+        for rule in ["open", "closing", "foreign", "missing", "unbound", "io"] {
+            let mut observed = physical.clone();
+            match rule {
+                "closing" => observed.closing = true,
+                "foreign" => {
+                    observed.claim.epoch =
+                        awaken_lease_contract::fence::Epoch::from_persisted(observed.claim.epoch)
+                            .expect("nonzero fixture claim")
+                            .next()
+                            .expect("fixture successor exists")
+                            .get()
+                }
+                "unbound" => observed.binding = None,
+                _ => {}
+            }
+            let answer = if rule == "io" {
+                Err(DispatchError::Unavailable("SQL source failed".into()))
+            } else if rule == "missing" {
+                Ok(None)
+            } else {
+                Ok(Some(observed))
+            };
+            let guard = CommitEpochGuard::new(
+                (),
+                crate::CommitEpochObservation {
+                    request: request.clone(),
+                    expires_ms: 100,
+                    cancellation_requested: false,
+                    physical_slot: crate::PhysicalAttemptSlot::ExactClaim,
+                    // The parking witness is exact; the fresh backend callback
+                    // below independently exercises changed/unknown provenance.
+                    physical_attempt: Some(physical.clone()),
+                },
+            )
+            .with_operator_input_reads(
+                Arc::new(move || {
+                    let answer = answer.clone();
+                    Box::pin(async move { answer })
+                }),
+                Arc::new(|_| {
+                    Box::pin(async { panic!("physical validation cannot read queue payloads") })
+                }),
+            );
+            let result = guard.require_operator_input_attempt(&claim).await;
+            match rule {
+                "open" => assert_eq!(result.unwrap(), physical),
+                "unbound" | "io" => assert!(
+                    matches!(result, Err(DispatchError::Unavailable(_))),
+                    "G3 {rule}"
+                ),
+                _ => assert!(
+                    matches!(result, Err(DispatchError::Conflict(_))),
+                    "G2 {rule}"
+                ),
+            }
+            guard.release().await.unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
 mod exhaustive {
     use super::*;
 
@@ -843,4 +1217,46 @@ mod exhaustive {
             }
         }
     }
+}
+
+/// Validate fresh backend physical facts for the existing operator reader.
+/// Parking observations and a logical claim alone cannot establish this binding.
+pub fn require_operator_input_attempt(
+    physical: Option<PhysicalAttempt>,
+    request: &RunDispatch,
+    claim: &RunClaim,
+) -> Result<PhysicalAttempt, DispatchError> {
+    let physical = physical.ok_or_else(|| {
+        DispatchError::Conflict("operator read requires an actual physical attempt".into())
+    })?;
+    if physical.claim != *claim
+        || physical.closing
+        || physical
+            .thread_id
+            .as_ref()
+            .is_some_and(|thread| thread != request.thread_id())
+        || physical.session_thread_id != request.session_thread_id
+    {
+        return Err(DispatchError::Conflict(
+            "operator read does not own the current open physical binding".into(),
+        ));
+    }
+    if physical.thread_id.is_none() || physical.binding.is_none() {
+        return Err(DispatchError::Unavailable(
+            "operator physical binding provenance is unknown".into(),
+        ));
+    }
+    if physical
+        .binding
+        .as_ref()
+        .is_some_and(|binding| binding.worker().lease_owner() != claim.owner)
+    {
+        return Err(DispatchError::Conflict(
+            "operator physical Worker binding belongs to another incarnation".into(),
+        ));
+    }
+    physical
+        .validate_admission()
+        .map_err(|error| DispatchError::Unavailable(error.to_string()))?;
+    Ok(physical)
 }

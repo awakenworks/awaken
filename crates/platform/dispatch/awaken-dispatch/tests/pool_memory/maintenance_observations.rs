@@ -94,7 +94,9 @@ async fn check_case(
     let worker = Arc::new(DispatchWorker::new_bound(
         text_runtime(),
         binding.clone(),
-        Arc::new(MemoryCommitCoordinator::new(awaken_time::system_clock())),
+        Arc::new(awaken_dispatch_erasure::LocalCommitAdapter::projected(
+            MemoryCommitCoordinator::new(awaken_time::system_clock()),
+        )),
         "pool",
     ));
     let resolver = Arc::new(ObservedResolver {

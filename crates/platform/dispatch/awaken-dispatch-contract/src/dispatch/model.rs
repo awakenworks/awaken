@@ -428,19 +428,37 @@ pub struct DispatchSummary {
 /// One coherent, data-only observation of the original admission storage.
 /// Missing grants no reservation or execution authority. Live carries the
 /// original request even when its row is reserved, awaiting or quarantined;
-/// Completed retains delivery evidence and, for Task-control requests, the
-/// original input. Retained-source uncertainty never invalidates a valid receipt.
+/// Completed retains delivery evidence and may retain the original input for
+/// operations that acknowledge admission after Done. Retained-source uncertainty
+/// never invalidates a valid delivery receipt.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionRunAdmissionObservation {
     Missing,
     Live(Box<RunDispatch>),
     Completed {
         completion: DispatchCompletion,
-        /// Original Task-control request retained by the SAME Done transaction.
+        /// Original admission request retained by the SAME Done transaction.
         /// A corrupt or missing source does not invalidate the lighter receipt:
         /// exact ACK recovery uses `completion`, fresh origin reads use this result.
         retained_request: Result<Option<Box<RunDispatch>>, DispatchError>,
     },
+}
+
+/// Original reply intake evidence read atomically with its Dispatch source.
+/// These payloads are not consumption receipts or new admission authority.
+#[derive(Debug, Clone)]
+pub struct SessionResumeInputObservation {
+    pub request: Box<RunDispatch>,
+    pub inputs: Vec<PendingInput>,
+}
+
+/// Original source and queue location facts in one snapshot. Stage is not
+/// materialization; neither is a committed application receipt.
+#[derive(Debug, Clone)]
+pub struct SessionOperatorInputObservation {
+    pub source: SessionRunAdmissionObservation,
+    pub staged: Vec<PendingInput>,
+    pub materialized: Vec<PendingInput>,
 }
 
 /// Claim-fenced resolution of one expired Session Run reservation. This mutates

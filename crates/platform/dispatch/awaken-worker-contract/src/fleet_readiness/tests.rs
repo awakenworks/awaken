@@ -219,3 +219,97 @@ fn an_empty_fleet_is_not_ready_and_names_every_requirement() {
         }
     );
 }
+
+#[test]
+fn eligibility_explains_the_same_ordered_placement_decision() {
+    use crate::{Incompatibility, WorkerEligibilityRejection as Why, WorkerStanding};
+    // Cause/effect decision table: R1 live+idle+exact manifest+compatible
+    // requirements+current dynamic evidence -> accepts. R2 each failed axis
+    // yields its typed reason AND rejects through the same boolean entry.
+    // R3 two failed axes retain the original static-before-dynamic ordering.
+    let baseline = healthy("explanation").snapshot;
+    let required = PlacementRequirements::remote_preferred();
+    assert!(baseline.eligibility(&required, NOW).is_ok(), "R1");
+    assert!(baseline.accepts(&required, NOW), "R1");
+    for state in [
+        WorkerState::Starting,
+        WorkerState::Draining,
+        WorkerState::Quiesced,
+        WorkerState::Dead,
+    ] {
+        let mut value = baseline.clone();
+        value.state = state;
+        assert!(
+            matches!(value.eligibility(&required, NOW), Err(Why::NotReady(_))),
+            "R2 state"
+        );
+        assert!(!value.accepts(&required, NOW));
+    }
+    let mut value = baseline.clone();
+    value.expires_at_ms = NOW;
+    assert_eq!(
+        value.eligibility(&required, NOW),
+        Err(Why::NotReady(WorkerStanding::Expired)),
+        "R2 expiry equality"
+    );
+    let mut value = baseline.clone();
+    value.in_flight = value.manifest.capacity.max_concurrent;
+    assert_eq!(
+        value.eligibility(&required, NOW),
+        Err(Why::Capacity),
+        "R2 capacity equality"
+    );
+    let mut value = baseline.clone();
+    value.capability_fingerprint = "stale".into();
+    assert_eq!(
+        value.eligibility(&required, NOW),
+        Err(Why::Fingerprint),
+        "R2 exact manifest"
+    );
+    let mut request = required.clone();
+    request.required_capabilities.insert("gpu".into());
+    assert_eq!(
+        baseline.eligibility(&request, NOW),
+        Err(Why::Incompatible(Incompatibility::MissingCapability(
+            "gpu".into()
+        ))),
+        "R2 static capability"
+    );
+    let credential = awaken_agent_contract::credential::CredentialRef {
+        id: "private-source".into(),
+        revision: 1,
+    };
+    let mut request = required.clone();
+    request.required_credentials.insert(credential.clone());
+    assert_eq!(
+        baseline.eligibility(&request, NOW),
+        Err(Why::Credentials),
+        "R2 dynamic credential"
+    );
+    let mut value = baseline.clone();
+    value
+        .credential_observations
+        .insert(crate::WorkerCredentialObservation::available(
+            credential,
+            NOW,
+            NOW + 1,
+        ));
+    assert!(value.accepts(&request, NOW), "R1 exact live credential");
+    assert_eq!(
+        value.eligibility(&request, NOW + 1),
+        Err(Why::NotReady(WorkerStanding::Expired)),
+        "R3 registration expiry precedes credential detail"
+    );
+    let mut request = required.clone();
+    request
+        .required_acp_capabilities
+        .insert(crate::WorkerAcpCapabilityRequirement {
+            backend_ref: "acp".into(),
+            fingerprint: "exact-profile".into(),
+        });
+    assert_eq!(
+        baseline.eligibility(&request, NOW),
+        Err(Why::AcpCapabilities),
+        "R2 dynamic backend"
+    );
+}

@@ -338,7 +338,38 @@ impl MemoryDispatchStore {
         let state = lock(&self.state)?;
         let guarded = guarded_claim_row(&state, claim, required_state)?;
         drop(state);
-        Ok(guarded.map(|observation| CommitEpochGuard::new(guard, observation)))
+        Ok(guarded.map(|observation| {
+            CommitEpochGuard::new(guard, observation).with_operator_input_reads(
+                {
+                    let state = self.state.clone();
+                    let run = claim.run_id.clone();
+                    Arc::new(move || {
+                        let state = state.clone();
+                        let run = run.clone();
+                        Box::pin(async move {
+                            lock(&state)?
+                                .rows
+                                .get(&run)
+                                .map(Row::physical_attempt)
+                                .transpose()
+                                .map(Option::flatten)
+                        })
+                    })
+                },
+                {
+                    let state = self.state.clone();
+                    let run = claim.run_id.clone();
+                    Arc::new(move |message| {
+                        let state = state.clone();
+                        let run = run.clone();
+                        Box::pin(async move {
+                            let state_guard = lock(&state)?;
+                            admission_reads::observe_operator_in_state(&state_guard, &run, &message)
+                        })
+                    })
+                },
+            )
+        }))
     }
 }
 
@@ -370,6 +401,15 @@ fn is_due(input: &PendingInput, now_ms: u64) -> bool {
 /// idempotency conflict and time-normalization semantics.
 fn append_pending(state: &mut State, input: PendingInput) -> Result<bool, DispatchError> {
     let input = normalize_pending_millis(input);
+    input.validate()?;
+    if !input.is_delivery()
+        && crate::operator_input::operator_append(
+            &input,
+            &admission_reads::observe_source(state, &input.run_id)?,
+        )? == crate::operator_input::OperatorAppend::Completed
+    {
+        return Ok(false);
+    }
     if let Some(existing) = state
         .pending
         .iter()
@@ -1545,45 +1585,7 @@ impl awaken_dispatch_contract::DispatchControlReads for MemoryDispatchStore {
     }
 }
 
-#[async_trait]
-impl awaken_dispatch_contract::SessionRunAdmissionReads for MemoryDispatchStore {
-    async fn observe_session_run_admission(
-        &self,
-        run_id: &RunId,
-    ) -> Result<awaken_dispatch_contract::SessionRunAdmissionObservation, DispatchError> {
-        use awaken_dispatch_contract::SessionRunAdmissionObservation;
-        let state = lock(&self.state)?;
-        let (live, completed) = stored_run_evidence(&state, run_id);
-        if let Some(row) = live {
-            crate::dispatch::validate_observed_dispatch_key(
-                run_id,
-                row.request.thread_id(),
-                &row.request,
-            )?;
-            return Ok(SessionRunAdmissionObservation::Live(Box::new(
-                row.request.clone(),
-            )));
-        }
-        Ok(
-            completed.map_or(SessionRunAdmissionObservation::Missing, |row| {
-                SessionRunAdmissionObservation::Completed {
-                    completion: row.receipt.clone(),
-                    retained_request: row
-                        .retained_request
-                        .as_ref()
-                        .map(|request| {
-                            crate::dispatch::validate_retained_completion_request(
-                                &row.receipt,
-                                request,
-                            )?;
-                            Ok(request.clone())
-                        })
-                        .transpose(),
-                }
-            }),
-        )
-    }
-}
+mod admission_reads;
 
 #[async_trait]
 impl awaken_dispatch_contract::SessionRunReservations for MemoryDispatchStore {

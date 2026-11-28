@@ -71,10 +71,12 @@ mod pending_settlement_tests {
             message_id: message_id.into(),
             run_id: RunId(run_id.into()),
             thread_id: ThreadId("thread".into()),
-            correlation_id: "correlation".into(),
+            payload: crate::PendingInputPayload::delivery(
+                "correlation".into(),
+                ResumeResult::allow(),
+                Vec::new(),
+            ),
             available_at_ms: None,
-            result: ResumeResult::allow(),
-            context_messages: Vec::new(),
         }
     }
 

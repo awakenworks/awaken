@@ -26,6 +26,7 @@ impl SqliteDispatchStore {
         let (_authority, mut conn) = self.with_conn().await?;
         let p = NS;
         let thread_available = thread_available_for_claim(p);
+        let i_due_1 = due_delivery_sql("i", "?1");
         // Fixed runtime namespace and closed thread/peer predicates only;
         // the current clock value remains a bind parameter.
         let (runnable, leased): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -36,7 +37,7 @@ impl SqliteDispatchStore {
              (d.status = 'running' AND d.lease_until <= ?1) OR \
              (d.status = 'awaiting' AND (d.cancel_requested = 1 OR EXISTS (\
                SELECT 1 FROM {p}_pending i WHERE i.run_id = d.run_id \
-               AND (i.available_at IS NULL OR i.available_at <= ?1)\
+               AND {i_due_1}\
              )) AND {thread_available})) \
              AND (d.retry_not_before IS NULL \
                   OR d.retry_not_before <= ?1)), \

@@ -68,6 +68,9 @@ test-support = ["durable", "awaken-dispatch-execution/test-support"]
 nats = ["durable", "dep:async-nats", "dep:futures-lite"]
 
 [dev-dependencies]
+awaken-scoped-migration = { workspace = true, features = ["serde"] }
+# Bound-constructor fixtures reuse the canonical platform read adapter.
+awaken-dispatch-erasure.workspace = true
 awaken-tool-contract.workspace = true
 awaken-lease-testkit.workspace = true
 awaken-store-conformance.workspace = true

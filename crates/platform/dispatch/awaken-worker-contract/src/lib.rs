@@ -53,9 +53,9 @@ mod standing;
 pub use fleet_readiness::{FleetReadiness, fleet_readiness};
 pub use manifest::{
     BACKGROUND_TASK_CONTROL_CAPABILITY, BROKERED_MODEL_GRANT_CAPABILITY, CURRENT_CONTRACT_VERSION,
-    CURRENT_RUNTIME_PROTOCOL_VERSION, FingerprintError, HOST_EXECUTOR_CAPABILITY,
-    PREPARED_SESSION_DISPATCH_CAPABILITY, PROVIDER_CREDENTIAL_SOURCE_CAPABILITY,
-    REPOSITORY_CREDENTIALS_CAPABILITY, RegisteredCapacity,
+    CURRENT_RUNTIME_PROTOCOL_VERSION, DURABLE_OPERATOR_INPUT_READER_CAPABILITY, FingerprintError,
+    HOST_EXECUTOR_CAPABILITY, PREPARED_SESSION_DISPATCH_CAPABILITY,
+    PROVIDER_CREDENTIAL_SOURCE_CAPABILITY, REPOSITORY_CREDENTIALS_CAPABILITY, RegisteredCapacity,
     SESSION_ENVIRONMENT_CONTINUATION_CAPABILITY, SESSION_MCP_CREDENTIAL_VALIDITY_CAPABILITY,
     SESSION_RESOURCES_CAPABILITY, SESSION_TERMINAL_SOURCE_ADMISSION_CAPABILITY,
     TOOL_RESULT_JOURNAL_CAPABILITY, TRUSTED_HOST_SANDBOX_BACKEND, VersionRange,
@@ -76,15 +76,16 @@ pub use placement::{
 pub use registry::{
     AssignmentRejection, DynamicEvidenceProbeState, RegisteredWorker, RegistryError,
     RegistryMutation, WorkerAssignment, WorkerCreateLedger, WorkerCurrentSource, WorkerDirectory,
-    WorkerHeartbeat, WorkerIdentity, WorkerIncarnationGuard, WorkerIncarnationSource,
-    WorkerObservationPublicationAdmission, WorkerObservationPublicationCompletion,
-    WorkerObservationPublicationFence, WorkerObservationSource, WorkerProcessEnd,
-    WorkerProcessExit, WorkerRegistration, WorkerRegistrationHistoryAdmission, WorkerSnapshot,
-    WorkerState, assignment_recovery_rejection, can_assign, is_local_process_incarnation,
-    process_ready_after_startup, read_closed_incarnation_exit, read_current_incarnation,
-    worker_expiry_admission, worker_heartbeat_admission,
-    worker_observation_sequence_after_heartbeat, worker_process_exit_admission,
-    worker_registration_history_admission, worker_slot_is_replaceable,
+    WorkerEligibilityRejection, WorkerHeartbeat, WorkerIdentity, WorkerIncarnationGuard,
+    WorkerIncarnationSource, WorkerObservationPublicationAdmission,
+    WorkerObservationPublicationCompletion, WorkerObservationPublicationFence,
+    WorkerObservationSource, WorkerProcessEnd, WorkerProcessExit, WorkerRegistration,
+    WorkerRegistrationHistoryAdmission, WorkerSnapshot, WorkerState, assignment_recovery_rejection,
+    can_assign, is_local_process_incarnation, process_ready_after_startup,
+    read_closed_incarnation_exit, read_current_incarnation, worker_expiry_admission,
+    worker_heartbeat_admission, worker_observation_sequence_after_heartbeat,
+    worker_process_exit_admission, worker_registration_history_admission,
+    worker_slot_is_replaceable,
 };
 pub use relay_route::{
     WORKER_RELAY_DESTINATION_PATH, WorkerRelayDestination, WorkerRelayTargetError,

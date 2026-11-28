@@ -127,6 +127,33 @@ impl awaken_dispatch_contract::DispatchControlReads for FlakyDispatchStore {
 #[cfg(feature = "test-support")]
 #[async_trait::async_trait]
 impl awaken_dispatch_contract::SessionRunAdmissionReads for FlakyDispatchStore {
+    async fn observe_session_operator_input(
+        &self,
+        run_id: &RunId,
+        message_id: &str,
+    ) -> Result<
+        awaken_dispatch_contract::SessionOperatorInputObservation,
+        awaken_dispatch::DispatchError,
+    > {
+        self.inner
+            .observe_session_operator_input(run_id, message_id)
+            .await
+    }
+
+    async fn observe_session_resume_input(
+        &self,
+        run_id: &RunId,
+        correlation_id: &str,
+        message_id: &str,
+    ) -> Result<
+        Option<awaken_dispatch_contract::SessionResumeInputObservation>,
+        awaken_dispatch::DispatchError,
+    > {
+        self.inner
+            .observe_session_resume_input(run_id, correlation_id, message_id)
+            .await
+    }
+
     async fn observe_session_run_admission(
         &self,
         run_id: &RunId,

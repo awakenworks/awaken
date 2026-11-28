@@ -1027,6 +1027,32 @@ impl DispatchOperationalFeed for ObjectDispatchStore {
 
 #[async_trait::async_trait]
 impl SessionRunAdmissionReads for ObjectDispatchStore {
+    async fn observe_session_operator_input(
+        &self,
+        run_id: &RunId,
+        message_id: &str,
+    ) -> Result<awaken_dispatch_contract::SessionOperatorInputObservation, DispatchError> {
+        let partition = self
+            .for_identity(&format!("run:{}", run_id.0), &run_id.0)
+            .await?;
+        partition
+            .observe_session_operator_input(run_id, message_id)
+            .await
+    }
+    async fn observe_session_resume_input(
+        &self,
+        run_id: &RunId,
+        correlation_id: &str,
+        message_id: &str,
+    ) -> Result<Option<awaken_dispatch_contract::SessionResumeInputObservation>, DispatchError>
+    {
+        let partition = self
+            .for_identity(&format!("run:{}", run_id.0), &run_id.0)
+            .await?;
+        partition
+            .observe_session_resume_input(run_id, correlation_id, message_id)
+            .await
+    }
     async fn observe_session_run_admission(
         &self,
         run_id: &RunId,

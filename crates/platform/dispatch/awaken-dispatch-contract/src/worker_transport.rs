@@ -63,6 +63,11 @@ pub struct CheckpointRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecoveryRequest {
     pub claim: RunClaim,
+    /// Explicitly select current physical-attempt operator evidence. A client
+    /// requires its distinct response wrapper; old plain snapshots cannot be
+    /// interpreted as a successful empty operator read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_operator_input: bool,
     #[serde(default)]
     pub identity: Option<WorkerIdentity>,
     /// Required for Session recovery. It is issued with the claim and must be

@@ -4,10 +4,8 @@
 // @formal reason: selection.
 //! Focused PostgreSQL transaction helpers shared by dispatch command paths.
 
-use awaken_agent_contract::agent::message::Message;
 use awaken_agent_contract::agent::run::Id as RunId;
 use awaken_agent_contract::agent::thread::Id as ThreadId;
-use awaken_runtime_contract::resume::ResumeResult;
 use sqlx::types::Json;
 use sqlx::{Executor, PgPool, Postgres, Row};
 
@@ -82,17 +80,36 @@ pub(super) async fn append_pending_transaction(
     prefix: &str,
     input: &PendingInput,
 ) -> Result<bool, DispatchError> {
-    let inserted = sqlx::query(
-        "INSERT INTO runtime_pending \
-         (message_id, run_id, thread_id, correlation_id, result, context_messages, available_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (message_id) DO NOTHING",
-    )
+    input.validate()?;
+    if !input.is_delivery() {
+        crate::postgres_identity::lock_run_identity(tx, &input.run_id.0).await?;
+        // Done settlement owns this same dispatch row lock. Lock before reading
+        // identity so late relay either precedes its cleanup or sees completion.
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT run_id FROM {prefix}_dispatch WHERE run_id = $1 FOR UPDATE"
+        )))
+        .bind(&input.run_id.0)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(store_error)?;
+        let row =
+            crate::postgres_identity::load_run_identity_evidence(tx, prefix, &input.run_id).await?;
+        let source = crate::postgres_identity::decode_admission_observation(&input.run_id, &row)?;
+        if crate::operator_input::operator_append(input, &source)?
+            == crate::operator_input::OperatorAppend::Completed
+        {
+            return Ok(false);
+        }
+    }
+    let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {prefix}_pending \
+         (message_id, run_id, thread_id, payload, available_at) \
+         VALUES ($1, $2, $3, $4, $5) ON CONFLICT (message_id) DO NOTHING"
+    )))
     .bind(&input.message_id)
     .bind(&input.run_id.0)
     .bind(&input.thread_id.0)
-    .bind(&input.correlation_id)
-    .bind(Json(&input.result))
-    .bind(Json(&input.context_messages))
+    .bind(Json(&input.payload))
     .bind(input.available_at_ms.map(crate::clock::db_millis))
     .execute(&mut **tx)
     .await
@@ -112,48 +129,42 @@ pub(super) async fn append_pending_transaction(
 
 pub(super) async fn load_pending_input<'e, E>(
     executor: E,
-    _prefix: &str,
+    prefix: &str,
     message_id: &str,
 ) -> Result<Option<PendingInput>, DispatchError>
 where
     E: Executor<'e, Database = Postgres>,
 {
-    let row = sqlx::query(
-        "SELECT run_id, thread_id, correlation_id, result, context_messages, available_at \
-         FROM runtime_pending WHERE message_id = $1",
-    )
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT message_id, run_id, thread_id, payload, available_at \
+         FROM {prefix}_pending WHERE message_id = $1"
+    )))
     .bind(message_id)
     .fetch_optional(executor)
     .await
     .map_err(store_error)?;
-    row.map(|row| {
-        let available_at = row
+    row.map(|row| decode_pending_row(&row)).transpose()
+}
+
+pub(super) fn decode_pending_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<PendingInput, DispatchError> {
+    let Json(payload): Json<awaken_dispatch_contract::PendingInputPayload> =
+        row.try_get("payload").map_err(store_error)?;
+    let input = PendingInput {
+        message_id: row.try_get("message_id").map_err(store_error)?,
+        run_id: RunId(row.try_get("run_id").map_err(store_error)?),
+        thread_id: ThreadId(row.try_get("thread_id").map_err(store_error)?),
+        payload,
+        available_at_ms: row
             .try_get::<Option<i64>, _>("available_at")
             .map_err(store_error)?
-            .map(u64::try_from)
+            .map(crate::clock::millis_from_db)
             .transpose()
-            .map_err(|_| {
-                DispatchError::Rejected(format!(
-                    "pending-input `{message_id}` has a negative delivery time"
-                ))
-            })?;
-        let Json(result): Json<ResumeResult> = row.try_get("result").map_err(store_error)?;
-        let context_messages = row
-            .try_get::<Option<Json<Vec<Message>>>, _>("context_messages")
-            .map_err(store_error)?
-            .map(|Json(messages)| messages)
-            .unwrap_or_default();
-        Ok(PendingInput {
-            message_id: message_id.to_string(),
-            run_id: RunId(row.try_get("run_id").map_err(store_error)?),
-            thread_id: ThreadId(row.try_get("thread_id").map_err(store_error)?),
-            correlation_id: row.try_get("correlation_id").map_err(store_error)?,
-            available_at_ms: available_at,
-            result,
-            context_messages,
-        })
-    })
-    .transpose()
+            .map_err(|error| DispatchError::Rejected(error.to_string()))?,
+    };
+    input.validate()?;
+    Ok(input)
 }
 
 pub(super) fn idempotency_conflict(message_id: &str, aggregate: &str) -> DispatchError {
@@ -164,4 +175,10 @@ pub(super) fn idempotency_conflict(message_id: &str, aggregate: &str) -> Dispatc
 
 fn store_error(error: sqlx::Error) -> DispatchError {
     DispatchError::unavailable(error)
+}
+
+pub(super) fn due_delivery_sql(alias: &str, now: &str) -> String {
+    format!(
+        "{alias}.payload ->> 'kind' = 'delivery' AND ({alias}.available_at IS NULL OR {alias}.available_at <= {now})"
+    )
 }

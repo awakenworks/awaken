@@ -10,10 +10,33 @@ use awaken_runtime_contract::resume::ResumeResult;
 /// One unit of durable input delivered to a thread, awaiting consumption. Keyed
 /// by a stable `message_id` so an at-least-once delivery appends exactly once.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PendingInput {
     pub message_id: String,
     pub run_id: RunId,
     pub thread_id: ThreadId,
+    /// Earliest delivery time. It is scheduling data, never producer order.
+    #[serde(default)]
+    pub available_at_ms: Option<u64>,
+    pub payload: PendingInputPayload,
+}
+
+/// One mandatory closed payload; an operator can never decode as a resume.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PendingInputPayload {
+    Delivery(DeliveryInput),
+    Operator {
+        position: awaken_agent_contract::agent::operator_input::OperatorInputPosition,
+        input: awaken_agent_contract::agent::operator_input::OperatorInput,
+    },
+}
+
+/// Original correlated, fresh or unbound delivery. All original result and
+/// accompanying context semantics live here; no field defaults to an operator.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryInput {
     /// The awaiting-ticket correlation this input answers. Consumption is keyed to
     /// it: the worker delivers an input only while the committed ticket still
     /// carries the same correlation, so a resume that already committed (and
@@ -22,19 +45,73 @@ pub struct PendingInput {
     /// correlation; a generic idle-Thread input leaves both fields empty
     /// (ADR-0021).
     pub correlation_id: String,
-    /// Earliest delivery time (epoch millis). `None` is deliverable immediately;
-    /// a future time schedules the wake — the claim skips it until it is due and
-    /// the daemon's poll fires it when the clock reaches it (ADR-0014).
-    #[serde(default)]
-    pub available_at_ms: Option<u64>,
     /// What this input delivers back into the awaiting run on resume.
     pub result: ResumeResult,
     /// Stable committed-context Messages accepted with this input. A Session
     /// tool reply uses this only for its immediately accompanying System
     /// Message; the Worker copies the frozen values into `ResumeCommand` and
     /// Runtime commits them before the correlated tool result in one delta.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub context_messages: Vec<awaken_agent_contract::agent::message::Message>,
+}
+
+impl PendingInputPayload {
+    #[must_use]
+    pub fn delivery(
+        correlation_id: String,
+        result: ResumeResult,
+        context_messages: Vec<awaken_agent_contract::agent::message::Message>,
+    ) -> Self {
+        Self::Delivery(DeliveryInput {
+            correlation_id,
+            result,
+            context_messages,
+        })
+    }
+}
+
+impl PendingInput {
+    /// Explicit unsupported result, never an invented empty delivery.
+    pub fn delivery(&self) -> Result<&DeliveryInput, DispatchError> {
+        match &self.payload {
+            PendingInputPayload::Delivery(delivery) => Ok(delivery),
+            PendingInputPayload::Operator { .. } => Err(DispatchError::Rejected(
+                "operator input requires its durable boundary executor".into(),
+            )),
+        }
+    }
+
+    pub fn delivery_mut(&mut self) -> Result<&mut DeliveryInput, DispatchError> {
+        match &mut self.payload {
+            PendingInputPayload::Delivery(delivery) => Ok(delivery),
+            PendingInputPayload::Operator { .. } => Err(DispatchError::Rejected(
+                "admitted operator input is immutable".into(),
+            )),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_delivery(&self) -> bool {
+        matches!(self.payload, PendingInputPayload::Delivery(_))
+    }
+
+    pub fn validate(&self) -> Result<(), DispatchError> {
+        if let PendingInputPayload::Operator { position, input } = &self.payload {
+            input
+                .validate()
+                .map_err(|error| DispatchError::Rejected(error.into()))?;
+            if !position.is_valid()
+                || self.message_id.trim().is_empty()
+                || self.run_id.0.trim().is_empty()
+                || self.thread_id.0.trim().is_empty()
+            {
+                return Err(DispatchError::Rejected(
+                    "operator input requires exact target and producer position".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A pending input as stored, with its optimistic-concurrency `revision`. The
@@ -140,10 +217,12 @@ fn pending() -> PendingInput {
         message_id: "m1".into(),
         run_id: RunId("run-1".into()),
         thread_id: ThreadId("thrd-1".into()),
-        correlation_id: "corr-1".into(),
+        payload: crate::PendingInputPayload::delivery(
+            "corr-1".into(),
+            ResumeResult::allow(),
+            Vec::new(),
+        ),
         available_at_ms: Some(1_234),
-        context_messages: Vec::new(),
-        result: ResumeResult::allow(),
     }
 }
 
@@ -151,6 +230,74 @@ fn pending() -> PendingInput {
 mod delivery_tests {
     use super::*;
     use awaken_agent_contract::agent::message::{Id as MessageId, Message, Role};
+
+    #[test]
+    fn closed_payload_preserves_every_delivery_and_rejects_old_or_operator_confusion() {
+        // D1 all four original result variants + context => exact typed roundtrip;
+        // D2 closed Operator cannot become a Delivery; D3 flat old wire, extra
+        // fields, null/missing payload, zero producer revision => reject. V11,
+        // not a permanent second decoder, owns old durable-shape conversion.
+        for wire in [
+            serde_json::json!("Continue"),
+            serde_json::json!({"Input":""}),
+            serde_json::json!({"Permission":{"Allow":{"note":null}}}),
+            serde_json::json!({"ToolResult":{"call_id":"call","content":[],"is_error":false,"state":[{"key":"large","scope":"Thread","merge":"Disjoint","action":{"Set":{"n":18446744073709551615_u64,"order":[3,1,2]}}}]}}),
+        ] {
+            let mut input = pending();
+            input.delivery_mut().unwrap().result = serde_json::from_value(wire).unwrap();
+            let encoded = serde_json::to_string(&input).unwrap();
+            assert_eq!(
+                serde_json::from_str::<PendingInput>(&encoded).unwrap(),
+                input,
+                "D1"
+            );
+            if encoded.contains("large") {
+                assert!(encoded.contains("18446744073709551615"));
+            }
+        }
+        let mut operator = serde_json::to_value(pending()).unwrap();
+        operator["payload"] = serde_json::json!({"kind":"operator","position":{"admitted_revision":42,"event_ordinal":0},"input":{"kind":"pause"}});
+        let input: PendingInput = serde_json::from_value(operator.clone()).unwrap();
+        assert!(input.delivery().is_err(), "D2 no resume fallback");
+        let mut blank = input.clone();
+        if let PendingInputPayload::Operator { input, .. } = &mut blank.payload {
+            *input = awaken_agent_contract::agent::operator_input::OperatorInput::Guidance {
+                text: String::new(),
+            };
+        }
+        assert!(
+            blank.validate().is_err(),
+            "D2 typed blank does not bypass the one body validator"
+        );
+        for broken in [
+            serde_json::json!({"message_id":"m","run_id":"r","thread_id":"t","correlation_id":"c","result":"Continue"}),
+            {
+                let mut v = operator.clone();
+                v["payload"]["input"]["role"] = "System".into();
+                v
+            },
+            {
+                let mut v = operator.clone();
+                v["payload"]["position"]["admitted_revision"] = 0.into();
+                v
+            },
+            {
+                let mut v = operator.clone();
+                v["payload"] = serde_json::Value::Null;
+                v
+            },
+            {
+                let mut v = operator;
+                v["unexpected"] = true.into();
+                v
+            },
+        ] {
+            assert!(
+                serde_json::from_value::<PendingInput>(broken).is_err(),
+                "D3"
+            );
+        }
+    }
 
     #[test]
     fn pending_input_round_trips_through_serde() {
@@ -168,7 +315,7 @@ mod delivery_tests {
         // payload, and legacy decoding may not invent context. Decision rule:
         // execute P1 and P2 once to cover both field-presence partitions.
         let mut p = pending();
-        p.context_messages = vec![Message::text(
+        p.delivery_mut().unwrap().context_messages = vec![Message::text(
             MessageId("system-1".into()),
             Role::System,
             "context",
@@ -178,12 +325,15 @@ mod delivery_tests {
         assert_eq!(back, p, "P1/E1");
 
         let mut legacy = serde_json::to_value(&p).expect("to value");
-        legacy
+        legacy["payload"]
             .as_object_mut()
             .expect("object")
             .remove("context_messages");
         let legacy: PendingInput = serde_json::from_value(legacy).expect("legacy row loads");
-        assert!(legacy.context_messages.is_empty(), "P2/E2");
+        assert!(
+            legacy.delivery().unwrap().context_messages.is_empty(),
+            "P2/E2"
+        );
     }
 
     /// ADR-0014 added `available_at_ms` with `#[serde(default)]`: a row written

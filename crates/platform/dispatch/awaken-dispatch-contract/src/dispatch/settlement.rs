@@ -31,12 +31,18 @@ pub trait DispatchSettlementObserver: Send + Sync {
     /// Repair the exact Session activity admission before an expired Reserved
     /// intent is published to ordinary Pending. Implementations must derive a
     /// stable operation from the canonical Run identity.
+    /// `prefix` is the caller-owned exact guarded read, retained across actual
+    /// release; it is never authorization to reread a later current projection.
+    /// Enabled Memory requires this proof. Non-Memory observers may ignore it.
     async fn before_settle(
         &self,
         dispatch: &RunDispatch,
         claim: &RunClaim,
         committed_state: &RunState,
         cancellation_requested: bool,
+        prefix: Option<
+            std::sync::Arc<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
+        >,
     ) -> Result<(), DispatchSettlementError>;
 
     /// Observe the successful Dispatch CAS. Non-Session observers need no

@@ -149,6 +149,16 @@ struct ParentReturnsBeforeChild {
 
 #[async_trait::async_trait]
 impl RunExecutor for ParentReturnsBeforeChild {
+    fn capabilities_for_activation(
+        &self,
+        _activation: &awaken_runtime_contract::RunActivation,
+    ) -> awaken_runtime_contract::execution::Result<
+        awaken_runtime_contract::execution::ExecutorCapabilities,
+    > {
+        // Fixed parent/child quiescence fixture; this read cannot start the child.
+        Ok(self.capabilities())
+    }
+
     async fn execute(
         &self,
         activation: awaken_runtime_contract::RunActivation,
@@ -338,6 +348,16 @@ struct ContinuationOnlyAttemptExecutor {
 
 #[async_trait::async_trait]
 impl RunExecutor for ContinuationOnlyAttemptExecutor {
+    fn capabilities_for_activation(
+        &self,
+        _activation: &awaken_runtime_contract::RunActivation,
+    ) -> awaken_runtime_contract::execution::Result<
+        awaken_runtime_contract::execution::ExecutorCapabilities,
+    > {
+        // Fixed continuation fixture; capability observation cannot resubmit its operation.
+        Ok(self.capabilities())
+    }
+
     async fn execute(
         &self,
         _activation: awaken_runtime_contract::RunActivation,
@@ -1086,6 +1106,9 @@ impl<S: awaken_dispatch::ControlDispatch + awaken_dispatch::DispatchReads + 'sta
         _: &RunClaim,
         _: &RunState,
         _: bool,
+        _prefix: Option<
+            std::sync::Arc<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
+        >,
     ) -> Result<(), awaken_dispatch::DispatchSettlementError> {
         // R6 a Session callback may re-enter Dispatch to report/interrupt.
         // Holding its aggregate lock across this callback deadlocks. The outer
@@ -1695,6 +1718,11 @@ async fn killed_process_does_not_fabricate_physical_quiescence_on_sqlite_reopen(
     // from host scheduling/fsync pressure; the existing ManualClock controls
     // only durable lease expiry. Keep the original 1s lease and 10s crash
     // deadline: no longer deadline stands in for the tool-entry handshake.
+    // This is the fail-closed outcome: process death alone is not an adapter's
+    // durable proof that an arbitrary external operation stopped. The existing
+    // cooperative-return test owns the successful quiescence/NeverReplay path.
+    // An early child failure is preserved through CrashProcess's inherited
+    // stderr in the original runner, rather than collapsed into marker absence.
     const MODE: &str = "AWAKEN_PHYSICAL_CRASH_ROOT";
     if let Ok(root) = std::env::var(MODE) {
         let root = std::path::Path::new(&root);
@@ -1711,9 +1739,9 @@ async fn killed_process_does_not_fabricate_physical_quiescence_on_sqlite_reopen(
             .await
             .unwrap(),
         );
-        let (runtime, _calls, entered) = harness::blocking_tool_runtime_with_entry_signal(
-            Arc::new(tokio::sync::Semaphore::new(0)),
-        );
+        let (runtime, calls, entered) = harness::blocking_tool_runtime_with_entry_signal(Arc::new(
+            tokio::sync::Semaphore::new(0),
+        ));
         tokio::time::pause();
         let worker =
             DispatchWorker::new(runtime, dispatch, commit, "process-a").with_lease_ms(LEASE);
@@ -1728,6 +1756,11 @@ async fn killed_process_does_not_fabricate_physical_quiescence_on_sqlite_reopen(
                 () = tokio::task::yield_now() => {}
             }
         }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "one actual tool entry before crash marker"
+        );
         assert!(!driving.is_finished());
         std::fs::write(root.join("marker"), b"tool-entered").unwrap();
         // The exact physical future stays alive until SIGKILL; do not let a

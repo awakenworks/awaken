@@ -7,63 +7,70 @@
 // the one helper set used by the parent adapter's Inbox/Outbox implementation.
 async fn current_revision(
     tx: &mut SqliteConnection,
-    _prefix: &str,
+    prefix: &str,
     message_id: &str,
-) -> Result<Option<u64>, DispatchError> {
-    sqlx::query_scalar::<_, i64>("SELECT revision FROM runtime_pending WHERE message_id = ?1")
-        .bind(message_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(store_error)?
-        .map(|revision| durable_u64("pending input revision", revision))
-        .transpose()
+) -> Result<Option<(u64, bool)>, DispatchError> {
+    sqlx::query_as::<_, (i64, String)>(sqlx::AssertSqlSafe(format!(
+        "SELECT revision, payload FROM {prefix}_pending WHERE message_id = ?1"
+    )))
+    .bind(message_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(store_error)?
+    .map(|(revision, payload)| {
+        let payload: awaken_dispatch_contract::PendingInputPayload =
+            serde_json::from_str(&payload).map_err(json_err)?;
+        Ok((
+            durable_u64("pending input revision", revision)?,
+            matches!(
+                payload,
+                awaken_dispatch_contract::PendingInputPayload::Delivery(_)
+            ),
+        ))
+    })
+    .transpose()
 }
 
-type PendingForRunRow = (String, String, String, String, Option<String>, Option<i64>);
+type PendingForRunRow = (String, String, String, String, Option<i64>);
+
+fn decode_pending_row(row: PendingForRunRow) -> Result<PendingInput, DispatchError> {
+    let (message_id, run_id, thread_id, payload, available_at) = row;
+    let input = PendingInput {
+        message_id,
+        run_id: RunId(run_id),
+        thread_id: ThreadId(thread_id),
+        payload: serde_json::from_str(&payload).map_err(json_err)?,
+        available_at_ms: available_at
+            .map(crate::clock::millis_from_db)
+            .transpose()
+            .map_err(|error| DispatchError::Rejected(error.to_string()))?,
+    };
+    input.validate()?;
+    Ok(input)
+}
 
 async fn pending_for_run(
     tx: &mut SqliteConnection,
-    _prefix: &str,
+    prefix: &str,
     run_id: &str,
     now_ms: u64,
 ) -> Result<Vec<PendingInput>, DispatchError> {
-    let rows = sqlx::query_as::<_, PendingForRunRow>(
-        "SELECT message_id, thread_id, correlation_id, result, context_messages, available_at \
-         FROM runtime_pending WHERE run_id = ?1 \
-         AND (available_at IS NULL OR available_at <= ?2) ORDER BY created_at",
-    )
+    let rows = sqlx::query_as::<_, PendingForRunRow>(sqlx::AssertSqlSafe(format!(
+        "SELECT message_id, run_id, thread_id, payload, available_at FROM {prefix}_pending \
+         WHERE run_id = ?1 AND (available_at IS NULL OR available_at <= ?2) ORDER BY created_at"
+    )))
     .bind(run_id)
     .bind(crate::clock::db_millis(now_ms))
     .fetch_all(&mut *tx)
     .await
     .map_err(store_error)?;
-    let mut pending = Vec::new();
-    for (message_id, thread_id, correlation_id, result, context_messages, available_at) in rows {
-        pending.push(PendingInput {
-            message_id,
-            run_id: RunId(run_id.to_string()),
-            thread_id: ThreadId(thread_id),
-            correlation_id,
-            available_at_ms: available_at
-                .map(crate::clock::millis_from_db)
-                .transpose()
-                .map_err(|err| DispatchError::Rejected(err.to_string()))?,
-            result: serde_json::from_str(&result).map_err(json_err)?,
-            context_messages: context_messages
-                .map(|messages| serde_json::from_str::<Vec<Message>>(&messages))
-                .transpose()
-                .map_err(json_err)?
-                .unwrap_or_default(),
-        });
-    }
-    Ok(pending)
+    rows.into_iter().map(decode_pending_row).collect()
 }
 
 /// Record `operation` at `recorded_at_ms`: the store clock's reading for the
 /// transition it records, the same reading that transition was judged on.
 async fn insert_operation(
     tx: &mut SqliteConnection,
-    _prefix: &str,
     operation: impl Into<crate::dispatch::StoredDispatchOperation>,
     recorded_at_ms: u64,
 ) -> Result<(), DispatchError> {
@@ -93,17 +100,25 @@ async fn append_pending_row(
     prefix: &str,
     input: &PendingInput,
 ) -> Result<bool, DispatchError> {
-    let changed = sqlx::query(
-        "INSERT INTO runtime_pending \
-         (message_id, run_id, thread_id, correlation_id, result, context_messages, available_at) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(message_id) DO NOTHING",
-    )
+    input.validate()?;
+    if !input.is_delivery() {
+        let row = load_run_identity_evidence(conn, prefix, &input.run_id).await?;
+        let source = decode_admission_observation(&input.run_id, &row)?;
+        if crate::operator_input::operator_append(input, &source)?
+            == crate::operator_input::OperatorAppend::Completed
+        {
+            return Ok(false);
+        }
+    }
+    let changed = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO {prefix}_pending \
+         (message_id, run_id, thread_id, payload, available_at) \
+         VALUES (?1,?2,?3,?4,?5) ON CONFLICT(message_id) DO NOTHING"
+    )))
     .bind(&input.message_id)
     .bind(&input.run_id.0)
     .bind(&input.thread_id.0)
-    .bind(&input.correlation_id)
-    .bind(json(&input.result)?)
-    .bind(json(&input.context_messages)?)
+    .bind(json(&input.payload)?)
     .bind(input.available_at_ms.map(crate::clock::db_millis))
     .execute(&mut *conn)
     .await
@@ -124,38 +139,18 @@ async fn append_pending_row(
 
 async fn load_pending_input(
     conn: &mut SqliteConnection,
-    _prefix: &str,
+    prefix: &str,
     message_id: &str,
 ) -> Result<Option<PendingInput>, DispatchError> {
-    sqlx::query_as::<_, (String, String, String, String, Option<String>, Option<i64>)>(
-        "SELECT run_id, thread_id, correlation_id, result, context_messages, available_at \
-         FROM runtime_pending WHERE message_id = ?1",
-    )
+    sqlx::query_as::<_, PendingForRunRow>(sqlx::AssertSqlSafe(format!(
+        "SELECT message_id, run_id, thread_id, payload, available_at \
+         FROM {prefix}_pending WHERE message_id = ?1"
+    )))
     .bind(message_id)
     .fetch_optional(&mut *conn)
     .await
     .map_err(store_error)?
-    .map(
-        |(run_id, thread_id, correlation_id, result, context_messages, available_at)| {
-            Ok(PendingInput {
-                message_id: message_id.to_string(),
-                run_id: RunId(run_id),
-                thread_id: ThreadId(thread_id),
-                correlation_id,
-                available_at_ms: available_at.map(u64::try_from).transpose().map_err(|_| {
-                    DispatchError::Rejected(format!(
-                        "pending-input `{message_id}` has a negative delivery time"
-                    ))
-                })?,
-                result: serde_json::from_str(&result).map_err(json_err)?,
-                context_messages: context_messages
-                    .map(|messages| serde_json::from_str::<Vec<Message>>(&messages))
-                    .transpose()
-                    .map_err(json_err)?
-                    .unwrap_or_default(),
-            })
-        },
-    )
+    .map(decode_pending_row)
     .transpose()
 }
 
@@ -167,4 +162,10 @@ fn idempotency_conflict(message_id: &str, aggregate: &str) -> DispatchError {
 
 fn json_err(err: serde_json::Error) -> DispatchError {
     DispatchError::unavailable(err)
+}
+
+fn due_delivery_sql(alias: &str, now: &str) -> String {
+    format!(
+        "json_extract({alias}.payload, '$.kind') = 'delivery' AND ({alias}.available_at IS NULL OR {alias}.available_at <= {now})"
+    )
 }

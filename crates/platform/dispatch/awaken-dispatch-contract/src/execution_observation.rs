@@ -11,4 +11,13 @@ pub trait DispatchExecutionReads: DispatchOperationalFeed {
         run: &RunId,
         thread: &ThreadId,
     ) -> Result<SessionRunExecutionPhase, DispatchError>;
+
+    /// Read the original admitted placement, never current Agent configuration.
+    /// Missing or historical implicit requirements remain unknown. Consumers
+    /// authorize exact Session membership before calling this physical port.
+    async fn frozen_placement(
+        &self,
+        run: &RunId,
+        thread: &ThreadId,
+    ) -> Result<Option<awaken_worker_contract::PlacementRequirements>, DispatchError>;
 }

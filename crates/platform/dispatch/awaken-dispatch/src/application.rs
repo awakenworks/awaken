@@ -1191,12 +1191,9 @@ impl ClaimedRunCommit<RunError> for ClaimedCommitService {
     }
 }
 
-/// Memory/SQLite consume the original Registry exclusion around their canonical
-/// slot operation. PostgreSQL transfers the same resource into its transaction.
-/// `now_ms` is the store's own clock: the guarded incarnation must still hold
-/// authority there (one standing decision, the same law PostgreSQL applies on
-/// database time). A binding, when present, must name the guarded incarnation;
-/// an unbound admission is judged by the claim owner alone.
+/// Memory and non-carried backend exclusions surround the original slot
+/// operation. Store-backed adapters may carry the same transaction instead.
+/// The standing decision uses the store's original clock, never a caller clock.
 #[cfg(any(feature = "durable", test, feature = "test-support"))]
 pub(crate) async fn admit_with_incarnation_guard(
     dispatch: &dyn DispatchExecution,

@@ -319,7 +319,7 @@ pub(crate) fn selected_dispatch_bundle(
 /// their receipts; only the missing effect is appended at V8. All later
 /// migrations have one numbering stream and one SQL owner.
 #[cfg(feature = "durable")]
-pub(crate) fn selected_converged_dispatch_bundle(
+pub fn selected_converged_dispatch_bundle(
     v7_checksum: Option<&str>,
 ) -> Result<MigrationBundle, MigrationError> {
     let canonical = converged_dispatch_bundle()?;
@@ -350,7 +350,7 @@ pub(crate) fn selected_converged_dispatch_bundle(
 /// its terminal schema. V1 is a durable convergence receipt; new schema changes
 /// start at V2 instead of extending both historical numberings.
 #[cfg(feature = "durable")]
-pub(crate) fn converged_dispatch_bundle() -> Result<MigrationBundle, MigrationError> {
+pub fn converged_dispatch_bundle() -> Result<MigrationBundle, MigrationError> {
     MigrationBundle::new(
         CONVERGED_BUNDLE_ID,
         vec![
@@ -423,6 +423,12 @@ pub(crate) fn converged_dispatch_bundle() -> Result<MigrationBundle, MigrationEr
                 include_str!("migrations/V0013__dispatch_candidate_shards.postgres.sql").trim(),
                 include_str!("migrations/V0013__dispatch_candidate_shards.sqlite.sql").trim(),
             )?,
+            Migration::per_dialect(
+                14,
+                "close pending Delivery and Operator payloads",
+                include_str!("migrations/V0014__closed_pending_payload.postgres.sql"),
+                include_str!("migrations/V0014__closed_pending_payload.sqlite.sql"),
+            )?,
         ],
     )
 }
@@ -466,7 +472,9 @@ mod tests {
                 "declare inherited dispatch table ownership for lint",
                 "CREATE TABLE {prefix}_dispatch (run_id TEXT); \
                  CREATE TABLE {prefix}_dispatch_operation (run_id TEXT, sequence BIGINT); \
-                 CREATE TABLE {prefix}_dispatch_completion (run_id TEXT)",
+                 CREATE TABLE {prefix}_dispatch_completion (run_id TEXT); \
+                 CREATE TABLE {prefix}_pending (message_id TEXT); \
+                 CREATE TABLE {prefix}_outbox (message_id TEXT)",
             )
             .expect("lint owner marker"),
         ];
@@ -513,7 +521,7 @@ mod tests {
             let applied = runner.run_bundle(&full).await.unwrap();
             assert_eq!(
                 applied.iter().map(|row| row.version).collect::<Vec<_>>(),
-                [7, 8, 9, 10, 11, 12, 13],
+                [7, 8, 9, 10, 11, 12, 13, 14],
                 "I1"
             );
             let observed: (i64, String, i64) = sqlx::query_as(
@@ -634,6 +642,88 @@ mod tests {
             ),
             "H4"
         );
+
+        // H1-H4 with offline knowledge: the PostgreSQL release port projects
+        // the same two bundles and rejects the unknown V15 hash. An isolated
+        // anchor selects history but cannot prove an applied prefix.
+        use awaken_scoped_migration::MigrationReleaseBaseline;
+        let profile = crate::PostgresDispatchStore::postgres_migration_profiles;
+        let baseline = |context: &str, version: i64, checksum: &str| -> MigrationReleaseBaseline {
+            serde_json::from_value(serde_json::json!({
+                "schema_version": 3,
+                "contexts": [{
+                    "context": context,
+                    "known_receipts": [{"version": version, "checksum": checksum}]
+                }]
+            }))
+            .unwrap()
+        };
+        let dialect = Dialect::Postgres;
+        let converged = converged_dispatch_bundle()
+            .unwrap()
+            .current_release_profile(dialect)
+            .unwrap();
+        assert_eq!(
+            profile(None).unwrap(),
+            [
+                compact.current_release_profile(dialect).unwrap(),
+                converged.clone()
+            ],
+            "H1 offline"
+        );
+        for (checksum, bundle) in [
+            (COMPACT_V15_CHECKSUM, &compact),
+            (EXPANDED_V15_CHECKSUM, &expanded),
+        ] {
+            assert_eq!(
+                profile(Some(&baseline(BUNDLE_ID, 15, checksum))).unwrap(),
+                [
+                    bundle.current_release_profile(dialect).unwrap(),
+                    converged.clone()
+                ],
+                "H2/H3 offline exact history"
+            );
+        }
+        assert!(matches!(
+            profile(Some(&baseline(BUNDLE_ID, 15, &"f".repeat(64)))),
+            Err(MigrationError::ChecksumMismatch { version: 15, .. })
+        ));
+
+        // K3a pre-fork knowledge still admits the normal default. K3b/K3c
+        // later genuine receipts without their selector cannot infer a history.
+        let checksum = |bundle: &MigrationBundle, version| {
+            bundle
+                .migrations()
+                .iter()
+                .find(|migration| migration.version() == version)
+                .unwrap()
+                .checksum_for(dialect)
+        };
+        let common = baseline(BUNDLE_ID, 14, &checksum(&compact, 14));
+        assert_eq!(
+            profile(Some(&common)).unwrap(),
+            profile(None).unwrap(),
+            "K3a"
+        );
+        let incomplete = baseline(BUNDLE_ID, 16, &checksum(&compact, 16));
+        assert!(
+            matches!(
+                profile(Some(&incomplete)),
+                Err(MigrationError::MissingReleaseBaselineAnchor { context, version: 15 })
+                    if context == BUNDLE_ID
+            ),
+            "K3b missing published selector"
+        );
+        let live = converged_dispatch_bundle().unwrap();
+        let incomplete = baseline(CONVERGED_BUNDLE_ID, 8, &checksum(&live, 8));
+        assert!(
+            matches!(
+                profile(Some(&incomplete)),
+                Err(MigrationError::MissingReleaseBaselineAnchor { context, version: 7 })
+                    if context == CONVERGED_BUNDLE_ID
+            ),
+            "K3c missing convergence selector"
+        );
     }
 
     #[tokio::test]
@@ -644,11 +734,12 @@ mod tests {
 
         /* Real-storage cause/effect table:
          * E1 exact expanded V1..V24 ledger -> append V25..V29 and converged
-         * V1..V10 (including nullable retained Task source);
+         * V1..V14 (including nullable Task source, diagnostic membership, claim
+         * requests, Session-shard candidates and closed pending payload);
          * E2 completed expanded ledger -> reopen with zero writes;
          * E3 missing later columns/triggers before cutover -> one final schema
          * containing completion identity/affinity, reservation claim, pending
-         * context, and non-negative authority enforcement.
+         * context in the single payload, and non-negative authority enforcement.
          * Rules S1=expanded-prefix=>E1+E3; S2=terminal=>E2.
          */
         let connection = EmbeddedSqlite::memory().open().await.expect("sqlite");
@@ -681,14 +772,14 @@ mod tests {
                 .iter()
                 .map(|migration| migration.version)
                 .collect::<Vec<_>>(),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
             "S1/E1"
         );
         for (table, column) in [
             ("runtime_dispatch_completion", "request_fingerprint"),
             ("runtime_dispatch_completion", "thread_id"),
             ("runtime_dispatch_completion", "cancel_requested"),
-            ("runtime_pending", "context_messages"),
+            ("runtime_pending", "payload"),
             ("runtime_dispatch", "active_attempt_epoch"),
             ("runtime_dispatch", "active_attempt_binding"),
             ("runtime_dispatch", "retry_not_before"),
@@ -703,6 +794,10 @@ mod tests {
                 .any(|observed| observed == column);
             assert!(present, "S1/E3 {table}.{column}");
         }
+        // E3 current V14 physically has only the closed payload; old opened
+        // writers cannot retain a second correlation/result/context format.
+        let old_columns: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info('runtime_pending') WHERE name IN ('correlation_id','result','context_messages')").fetch_one(&connection).await.unwrap();
+        assert_eq!(old_columns, 0, "S1/E3 no parallel legacy payload columns");
         let running_index: String = sqlx::query_scalar(
             "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'runtime_dispatch_one_running_idx'",
         )
@@ -1172,6 +1267,8 @@ mod tests {
             let runner = SqliteMigrationRunner::with_prefix(conn.sqlx().clone(), NS).unwrap();
             runner.run_bundle(&history).await.unwrap();
             let full = converged_dispatch_bundle().unwrap();
+            let v12 = MigrationBundle::new(CONVERGED_BUNDLE_ID, full.migrations()[..12].to_vec())
+                .unwrap();
             let v9 =
                 MigrationBundle::new(CONVERGED_BUNDLE_ID, full.migrations()[..9].to_vec()).unwrap();
             runner.run_bundle(&v9).await.unwrap();
@@ -1209,13 +1306,13 @@ mod tests {
             );
             assert_eq!(
                 runner
-                    .run_bundle(&full)
+                    .run_bundle(&v12)
                     .await
                     .unwrap()
                     .iter()
                     .map(|migration| migration.version)
                     .collect::<Vec<_>>(),
-                [11, 12, 13],
+                [11, 12],
                 "U3 follows the published V10 ledger in order"
             );
             let latest: Vec<(String,i64,String)> = sqlx::query_as("SELECT bundle_id,version,checksum FROM runtime_schema_migrations ORDER BY bundle_id,version").fetch_all(&conn).await.unwrap();
@@ -1245,7 +1342,31 @@ mod tests {
                 claim_requests, 0,
                 "SQLite does not create a claim request store"
             );
+            let v13 = MigrationBundle::new(CONVERGED_BUNDLE_ID, full.migrations()[..13].to_vec())
+                .unwrap();
+            assert_eq!(
+                runner
+                    .run_bundle(&v13)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|migration| migration.version)
+                    .collect::<Vec<_>>(),
+                [13],
+                "U3 append Session-shard V13 after exact V12"
+            );
 
+            assert_eq!(
+                runner
+                    .run_bundle(&full)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|migration| migration.version)
+                    .collect::<Vec<_>>(),
+                [14],
+                "U4 append closed input V14 after exact V13"
+            );
             assert!(
                 runner.run_bundle(&full).await.unwrap().is_empty(),
                 "U4 reopen is stable"
@@ -1272,6 +1393,8 @@ mod tests {
             let runner = PostgresMigrationRunner::with_prefix(pool.clone(), prefix).unwrap();
             runner.run_bundle(&history).await.unwrap();
             let full = converged_dispatch_bundle().unwrap();
+            let v12 = MigrationBundle::new(CONVERGED_BUNDLE_ID, full.migrations()[..12].to_vec())
+                .unwrap();
             let v9 =
                 MigrationBundle::new(CONVERGED_BUNDLE_ID, full.migrations()[..9].to_vec()).unwrap();
             runner.run_bundle(&v9).await.unwrap();
@@ -1330,13 +1453,13 @@ mod tests {
             );
             assert_eq!(
                 runner
-                    .run_bundle(&full)
+                    .run_bundle(&v12)
                     .await
                     .unwrap()
                     .iter()
                     .map(|migration| migration.version)
                     .collect::<Vec<_>>(),
-                [11, 12, 13],
+                [11, 12],
                 "U3 follows the published V10 ledger in order"
             );
             let latest: Vec<(String, i64, String)> =
@@ -1375,7 +1498,136 @@ mod tests {
                 claim_requests, 0,
                 "V12 does not invent historical claim receipts"
             );
+            let v13 = MigrationBundle::new(CONVERGED_BUNDLE_ID, full.migrations()[..13].to_vec())
+                .unwrap();
+            assert_eq!(
+                runner
+                    .run_bundle(&v13)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|migration| migration.version)
+                    .collect::<Vec<_>>(),
+                [13],
+                "U3 append Session-shard V13 after original V12"
+            );
 
+            // U4/V14 the same actual PG owner also upgrades complete legacy
+            // pending + Outbox inputs, including all ResumeResult variants,
+            // ordered System context and a non-JS-safe unsigned integer.
+            let results = [
+                serde_json::json!("Continue"),
+                serde_json::json!({"Input":"hello"}),
+                serde_json::json!({"Permission":{"Allow":{"note":null}}}),
+                serde_json::json!({"ToolResult":{"call_id":"c","content":[],"is_error":false,"state":[{"key":"large","scope":"Thread","merge":"Disjoint","action":{"Set":{"n":18446744073709551615_u64,"array":[3,1,2]}}}]}}),
+            ];
+            let ordered_context = serde_json::json!([{"id":"system-a","role":"System","content":[{"type":"text","text":"first"}]},{"id":"system-b","role":"System","content":[{"type":"text","text":"second"}]}]);
+            let mut old_inputs = Vec::new();
+            for (ordinal, result) in results.into_iter().enumerate() {
+                let id = format!("old-input-{ordinal}");
+                let context = if ordinal == 0 {
+                    None
+                } else {
+                    Some(sqlx::types::Json(ordered_context.clone()))
+                };
+                sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {prefix}_pending (message_id,run_id,thread_id,correlation_id,result,context_messages,revision,available_at) VALUES ($1,'r','t','c',$2,$3,7,123)"))).bind(&id).bind(sqlx::types::Json(result.clone())).bind(context).execute(&pool).await.unwrap();
+                let mut old = serde_json::json!({"message_id":id,"run_id":"r","thread_id":"t","correlation_id":"c","result":result,"available_at_ms":123});
+                if ordinal > 0 {
+                    old["context_messages"] = ordered_context.clone();
+                }
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "INSERT INTO {prefix}_outbox (message_id,payload) VALUES ($1,$2)"
+                )))
+                .bind(&id)
+                .bind(sqlx::types::Json(old))
+                .execute(&pool)
+                .await
+                .unwrap();
+                old_inputs.push((
+                    id,
+                    result,
+                    if ordinal == 0 {
+                        serde_json::json!([])
+                    } else {
+                        ordered_context.clone()
+                    },
+                ));
+            }
+            let before: Vec<(String,i64,String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT bundle_id,version,checksum FROM {prefix}_schema_migrations ORDER BY bundle_id,version"))).fetch_all(&pool).await.unwrap();
+            assert_eq!(
+                runner
+                    .run_bundle(&full)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|migration| migration.version)
+                    .collect::<Vec<_>>(),
+                [14],
+                "U4 append closed-input V14 after original V13"
+            );
+            for (id, result, context) in old_inputs {
+                let (sqlx::types::Json(payload), revision, available): (
+                    sqlx::types::Json<awaken_dispatch_contract::PendingInputPayload>,
+                    i64,
+                    i64,
+                ) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                    "SELECT payload,revision,available_at FROM {prefix}_pending WHERE message_id=$1"
+                )))
+                .bind(&id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                let expected_raw = serde_json::json!({"kind":"delivery","correlation_id":"c","result":result,"context_messages":context});
+                let sqlx::types::Json(raw): sqlx::types::Json<serde_json::Value> =
+                    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                        "SELECT payload FROM {prefix}_pending WHERE message_id=$1"
+                    )))
+                    .bind(&id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                // U4a DB wrapping preserves the original JSON null/key exactly
+                // as jsonb semantics. U4b original PermissionDecision serde
+                // intentionally omits None: compare typed equality separately,
+                // never delete the raw note:null preservation assertion.
+                assert_eq!(raw, expected_raw, "U4a raw result/numbers/context retained");
+                let expected_typed: awaken_dispatch_contract::PendingInputPayload =
+                    serde_json::from_value(expected_raw.clone()).unwrap();
+                assert_eq!(
+                    payload, expected_typed,
+                    "U4b typed original delivery equivalent"
+                );
+                assert_eq!((revision, available), (7, 123));
+                let sqlx::types::Json(input): sqlx::types::Json<
+                    awaken_dispatch_contract::PendingInput,
+                > = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT payload FROM {prefix}_outbox WHERE message_id=$1"
+                )))
+                .bind(&id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(input.payload, payload, "U4 whole Outbox");
+                let sqlx::types::Json(raw_outbox): sqlx::types::Json<serde_json::Value> =
+                    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                        "SELECT payload FROM {prefix}_outbox WHERE message_id=$1"
+                    )))
+                    .bind(&id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    raw_outbox["payload"], expected_raw,
+                    "U4a complete Outbox preserves raw null/key too"
+                );
+            }
+            assert!(sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {prefix}_outbox (message_id,payload) VALUES ('old-writer',$1)"))).bind(sqlx::types::Json(serde_json::json!({"message_id":"old-writer","run_id":"r","thread_id":"t","correlation_id":"c","result":"Continue"}))).execute(&pool).await.is_err(), "U5 opened old Outbox writer refused");
+            assert!(sqlx::query(sqlx::AssertSqlSafe(format!("INSERT INTO {prefix}_pending (message_id,run_id,thread_id,correlation_id,result) VALUES ('old-writer','r','t','c','\"Continue\"')"))).execute(&pool).await.is_err(), "U5 opened old pending writer refused");
+            let after_closed: Vec<(String,i64,String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT bundle_id,version,checksum FROM {prefix}_schema_migrations ORDER BY bundle_id,version"))).fetch_all(&pool).await.unwrap();
+            assert!(
+                before.iter().all(|row| after_closed.contains(row)),
+                "U4 closed input keeps V1..11 checksums"
+            );
             assert!(
                 runner.run_bundle(&full).await.unwrap().is_empty(),
                 "U4 stable reopen"
@@ -1393,6 +1645,297 @@ mod tests {
                 .unwrap();
             }
         }
+        // U6 explicit JSON null is not omitted context. A separate successful
+        // invocation commits V1..13 first; the next invocation has only V14
+        // pending. Its failure rolls back V14 format/receipt effects, never
+        // the V13 shard-index effect or a previously committed ledger prefix.
+        // U6 schema effect: failure after the pending-column rename/drop must
+        // restore exactly the old physical columns and leave no new payload
+        // column. Preserved rows/receipts alone cannot detect partial DDL.
+        let prefix = "tasksrc_input_null";
+        let runner = PostgresMigrationRunner::with_prefix(pool.clone(), prefix).unwrap();
+        runner
+            .run_bundle(&dispatch_bundle().unwrap())
+            .await
+            .unwrap();
+        let full = converged_dispatch_bundle().unwrap();
+        runner
+            .run_bundle(
+                &MigrationBundle::new(CONVERGED_BUNDLE_ID, full.migrations()[..13].to_vec())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // The prefix is this test's fixed identifier, not a business value.
+        let ledger_sql = sqlx::SqlSafeStr::into_sql_str(sqlx::AssertSqlSafe(format!(
+            "SELECT bundle_id,version,checksum FROM {prefix}_schema_migrations ORDER BY bundle_id,version"
+        )));
+        let before_v14_ledger: Vec<(String, i64, String)> = sqlx::query_as(ledger_sql.clone())
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        let committed_before_v14 = before_v14_ledger
+            .iter()
+            .filter_map(|(bundle, version, _)| (bundle == CONVERGED_BUNDLE_ID).then_some(*version))
+            .max()
+            .unwrap();
+        assert_eq!(
+            committed_before_v14, 13,
+            "U6 prior invocation committed V13"
+        );
+        let bad = serde_json::json!({"message_id":"bad","run_id":"r","thread_id":"t","correlation_id":"c","result":"Continue","context_messages":null});
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {prefix}_outbox(message_id,payload) VALUES ('bad',$1)"
+        )))
+        .bind(sqlx::types::Json(bad.clone()))
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(
+            runner.run_bundle(&full).await.is_err(),
+            "U6 explicit null rollback"
+        );
+        let sqlx::types::Json(retained): sqlx::types::Json<serde_json::Value> =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT payload FROM {prefix}_outbox WHERE message_id='bad'"
+            )))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(retained, bad, "U6 old bytes/semantic payload retained");
+        let after_v14_ledger: Vec<(String, i64, String)> =
+            sqlx::query_as(ledger_sql).fetch_all(&pool).await.unwrap();
+        assert_eq!(
+            after_v14_ledger, before_v14_ledger,
+            "U6 failed V14 preserves every prior bundle/version/checksum"
+        );
+        assert!(
+            after_v14_ledger
+                .iter()
+                .all(|(bundle, version, _)| bundle != CONVERGED_BUNDLE_ID || *version != 14),
+            "U6 failed V14 records no receipt"
+        );
+        let pending_columns: Vec<String> = sqlx::query_scalar(
+            "SELECT column_name FROM information_schema.columns \
+             WHERE table_schema=current_schema() AND table_name=$1 \
+             AND column_name IN ('correlation_id','result','context_messages','payload') \
+             ORDER BY column_name",
+        )
+        .bind(format!("{prefix}_pending"))
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            pending_columns,
+            ["context_messages", "correlation_id", "result"],
+            "U6 failed V14 restores the V13 pending schema without a payload column"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+                "SELECT MAX(version) FROM {prefix}_schema_migrations WHERE bundle_id=$1"
+            )))
+            .bind(CONVERGED_BUNDLE_ID)
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+            committed_before_v14
+        );
+        let owned:Vec<String>=sqlx::query_scalar("SELECT tablename FROM pg_tables WHERE schemaname=current_schema() AND left(tablename,length($1))=$1").bind(format!("{prefix}_")).fetch_all(&pool).await.unwrap();
+        for table in owned {
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE {table} CASCADE")))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
         pool.close().await;
+    }
+    #[tokio::test]
+    async fn closed_pending_payload_preserves_all_delivery_shapes_and_fences_old_opened_writers() {
+        use awaken_dispatch_contract::{PendingInput, PendingInputPayload};
+        use awaken_scoped_migration::sqlite::SqliteMigrationRunner;
+        use awaken_sqlite_pool::EmbeddedSqlite;
+        // V1 both immutable published streams + converged1..13 => append ONLY14;
+        // V2 four original results, >2^53/u64 JSON numbers, ordered arrays and
+        // System contexts retain typed equality. SQL NULL is missing context;
+        // explicit JSON null is invalid and must roll DDL+ledger back. V3 old
+        // already-open writer SQL/flat whole-Outbox is refused after migration;
+        // V4 semantic corruption is refused by typed codec, not claimed SQL proof.
+        for history in [
+            dispatch_bundle().unwrap(),
+            expanded_dispatch_bundle().unwrap(),
+        ] {
+            let db = EmbeddedSqlite::memory().open().await.unwrap();
+            let runner = SqliteMigrationRunner::with_prefix(db.sqlx().clone(), NS).unwrap();
+            runner.run_bundle(&history).await.unwrap();
+            let full = converged_dispatch_bundle().unwrap();
+            runner
+                .run_bundle(
+                    &MigrationBundle::new(CONVERGED_BUNDLE_ID, full.migrations()[..13].to_vec())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let results = [
+                serde_json::json!("Continue"),
+                serde_json::json!({"Input":"hello"}),
+                serde_json::json!({"Permission":{"Deny":{"reason":"no"}}}),
+                serde_json::json!({"ToolResult":{"call_id":"c","content":[],"is_error":false,"state":[{"key":"large","scope":"Thread","merge":"Disjoint","action":{"Set":{"n":18446744073709551615_u64,"array":[3,1,2]}}}]}}),
+            ];
+            let context = serde_json::json!([{"id":"system-a","role":"System","content":[{"type":"text","text":"first"}]},{"id":"system-b","role":"System","content":[{"type":"text","text":"second"}]}]);
+            let mut expected = Vec::new();
+            for (ordinal, result) in results.into_iter().enumerate() {
+                let id = format!("delivery-{ordinal}");
+                let context_json = if ordinal == 0 {
+                    None
+                } else {
+                    Some(context.to_string())
+                };
+                sqlx::query("INSERT INTO runtime_pending (message_id,run_id,thread_id,correlation_id,result,context_messages,revision,available_at,created_at) VALUES (?1,'r','t','c',?2,?3,7,123,456)").bind(&id).bind(result.to_string()).bind(&context_json).execute(&db).await.unwrap();
+                let old = serde_json::json!({"message_id":id,"run_id":"r","thread_id":"t","correlation_id":"c","available_at_ms":123,"result":result});
+                let mut old = old;
+                if ordinal > 0 {
+                    old["context_messages"] = context.clone();
+                }
+                sqlx::query("INSERT INTO runtime_outbox (message_id,payload) VALUES (?1,?2)")
+                    .bind(&id)
+                    .bind(old.to_string())
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                expected.push((
+                    id,
+                    result,
+                    if ordinal == 0 {
+                        serde_json::json!([])
+                    } else {
+                        context.clone()
+                    },
+                ));
+            }
+            let applied = runner.run_bundle(&full).await.unwrap();
+            assert_eq!(
+                applied.iter().map(|m| m.version).collect::<Vec<_>>(),
+                [14],
+                "V1"
+            );
+            for (id, result, context) in expected {
+                let (payload,revision,available,created):(String,i64,i64,String) = sqlx::query_as("SELECT payload,revision,available_at,created_at FROM runtime_pending WHERE message_id=?1").bind(&id).fetch_one(&db).await.unwrap();
+                let payload: PendingInputPayload = serde_json::from_str(&payload).unwrap();
+                assert_eq!(
+                    serde_json::to_value(&payload).unwrap(),
+                    serde_json::json!({"kind":"delivery","correlation_id":"c","result":result,"context_messages":context}),
+                    "V2"
+                );
+                // The original migration dialect owns created_at as SQLite TEXT.
+                assert_eq!((revision, available, created), (7, 123, "456".into()));
+                let outbox: String =
+                    sqlx::query_scalar("SELECT payload FROM runtime_outbox WHERE message_id=?1")
+                        .bind(&id)
+                        .fetch_one(&db)
+                        .await
+                        .unwrap();
+                let outbox: PendingInput = serde_json::from_str(&outbox).unwrap();
+                assert_eq!(outbox.payload, payload, "V2 whole Outbox");
+            }
+            assert!(sqlx::query("INSERT INTO runtime_pending (message_id,run_id,thread_id,correlation_id,result) VALUES ('old','r','t','c','\"Continue\"')").execute(&db).await.is_err(),"V3 old pending writer");
+            assert!(sqlx::query("INSERT INTO runtime_outbox (message_id,payload) VALUES ('old',?1)").bind(serde_json::json!({"message_id":"old","run_id":"r","thread_id":"t","correlation_id":"c","result":"Continue"}).to_string()).execute(&db).await.is_err(),"V3 old Outbox writer");
+            assert!(runner.run_bundle(&full).await.unwrap().is_empty());
+            let old_reader =
+                MigrationBundle::new(CONVERGED_BUNDLE_ID, full.migrations()[..13].to_vec())
+                    .unwrap();
+            assert!(
+                runner.run_bundle(&old_reader).await.is_err(),
+                "V3 old reader refuses unknown V14 ledger"
+            );
+            let corrupt = serde_json::json!({"kind":"operator","position":{"admitted_revision":42,"event_ordinal":0},"input":{"kind":"pause","role":"System"}});
+            // SQL accepts structurally representable future data; typed codec
+            // still refuses semantic extras before any execution.
+            assert!(
+                serde_json::from_value::<PendingInputPayload>(corrupt).is_err(),
+                "V4"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_pending_payload_invalid_null_rolls_back_format_and_ledger() {
+        use awaken_scoped_migration::sqlite::SqliteMigrationRunner;
+        use awaken_sqlite_pool::EmbeddedSqlite;
+        // N1 valid SQL NULL context => empty (covered above). N2 first commits
+        // V1..13 in a successful invocation, then explicit JSON null makes the
+        // next invocation's sole pending V14 fail. Old row/format and the exact
+        // committed ledger remain; failure cannot roll back the earlier V13
+        // receipt. No universal Serde-validation rollback is claimed.
+        let db = EmbeddedSqlite::memory().open().await.unwrap();
+        let runner = SqliteMigrationRunner::with_prefix(db.sqlx().clone(), NS).unwrap();
+        runner
+            .run_bundle(&dispatch_bundle().unwrap())
+            .await
+            .unwrap();
+        let full = converged_dispatch_bundle().unwrap();
+        runner
+            .run_bundle(
+                &MigrationBundle::new(CONVERGED_BUNDLE_ID, full.migrations()[..13].to_vec())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let ledger_sql = "SELECT bundle_id,version,checksum FROM runtime_schema_migrations ORDER BY bundle_id,version";
+        let before_v14_ledger: Vec<(String, i64, String)> =
+            sqlx::query_as(ledger_sql).fetch_all(&db).await.unwrap();
+        let committed_before_v14 = before_v14_ledger
+            .iter()
+            .filter_map(|(bundle, version, _)| (bundle == CONVERGED_BUNDLE_ID).then_some(*version))
+            .max()
+            .unwrap();
+        assert_eq!(
+            committed_before_v14, 13,
+            "N2 prior invocation committed V13"
+        );
+        let old=serde_json::json!({"message_id":"null","run_id":"r","thread_id":"t","correlation_id":"c","result":"Continue","context_messages":null}).to_string();
+        sqlx::query("INSERT INTO runtime_outbox(message_id,payload) VALUES ('null',?1)")
+            .bind(&old)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(runner.run_bundle(&full).await.is_err());
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(
+                "SELECT payload FROM runtime_outbox WHERE message_id='null'"
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+            old
+        );
+        let after_v14_ledger: Vec<(String, i64, String)> =
+            sqlx::query_as(ledger_sql).fetch_all(&db).await.unwrap();
+        assert_eq!(
+            after_v14_ledger, before_v14_ledger,
+            "N2 failed V14 preserves every prior bundle/version/checksum"
+        );
+        assert!(
+            after_v14_ledger
+                .iter()
+                .all(|(bundle, version, _)| bundle != CONVERGED_BUNDLE_ID || *version != 14),
+            "N2 failed V14 records no receipt"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT MAX(version) FROM runtime_schema_migrations WHERE bundle_id=?1"
+            )
+            .bind(CONVERGED_BUNDLE_ID)
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+            committed_before_v14
+        );
+        assert!(
+            sqlx::query("SELECT correlation_id,result FROM runtime_pending")
+                .fetch_all(&db)
+                .await
+                .is_ok(),
+            "N2 old shape rolled back"
+        );
     }
 }

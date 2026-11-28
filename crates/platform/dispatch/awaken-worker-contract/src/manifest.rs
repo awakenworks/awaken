@@ -31,6 +31,12 @@ pub const TOOL_RESULT_JOURNAL_CAPABILITY: &str = "tool-result-journal/v1";
 /// attention to the Coordinator. It grants no Run claim and no Task tenure.
 pub const BACKGROUND_TASK_CONTROL_CAPABILITY: &str = "background-task-control/v1";
 
+/// Worker installs the signed, exact-current-physical-attempt async reader for
+/// original Root/Inbox/atomic operator application. This is source protocol
+/// support only: a frozen Run ALSO requires every selected leaf boundary tag.
+/// Codec v6, LiveInput and configured extra capabilities are not this proof.
+pub const DURABLE_OPERATOR_INPUT_READER_CAPABILITY: &str = "durable-operator-input-reader/v1";
+
 /// Worker has an explicitly installed in-process executor for a published Host
 /// candidate. This is a realization capability, not a snapshot wire scheme.
 pub const HOST_EXECUTOR_CAPABILITY: &str = "host-executor/v1";
@@ -64,12 +70,73 @@ pub const TRUSTED_HOST_SANDBOX_BACKEND: &str = "trusted-host";
 
 pub const CURRENT_CONTRACT_VERSION: u32 = 1;
 
-/// Current registered Worker execution protocol. V4 retires one complete claim
+/// Current registered Worker execution protocol. V6 requires the closed
+/// Delivery/Operator pending codec; compatibility does not install a durable
+/// operator boundary consumer. V4 retires one complete claim
 /// execution after its final ACK and uses typed renewal outcomes. V3 introduced
 /// request-relative Session leases, but still ACKed individual scheduled stages.
 /// A v3 peer cannot execute safely against whole-claim retirement semantics.
 /// Manifest/dispatch envelope versions remain independent and unchanged.
-pub const CURRENT_RUNTIME_PROTOCOL_VERSION: u32 = 5;
+pub const CURRENT_RUNTIME_PROTOCOL_VERSION: u32 = 6;
+
+#[cfg(test)]
+mod pending_codec_protocol_tests {
+    use super::*;
+    #[test]
+    fn codec_compatible_replacement_without_the_frozen_reader_demand_cannot_claim() {
+        // R1 exact current codec but no reader capability -> MissingCapability;
+        // R2 the original registered eligibility subset admits the same demand
+        // only when explicitly offered. R3 RemoteRequired prevents the local
+        // non-manifest fallback. This is reader-protocol compatibility only,
+        // not a declaration of a leaf executor or positive feature availability.
+        let mut requirement = crate::PlacementRequirements::remote_required();
+        requirement
+            .required_capabilities
+            .insert(DURABLE_OPERATOR_INPUT_READER_CAPABILITY.to_owned());
+        let mut worker = WorkerManifest {
+            runtime_protocol: VersionRange::exact(CURRENT_RUNTIME_PROTOCOL_VERSION),
+            ..WorkerManifest::default()
+        };
+        assert!(
+            matches!(crate::can_claim(&worker, &requirement), Err(crate::Incompatibility::MissingCapability(value)) if value==DURABLE_OPERATOR_INPUT_READER_CAPABILITY)
+        );
+        worker
+            .capabilities
+            .insert(DURABLE_OPERATOR_INPUT_READER_CAPABILITY.to_owned());
+        assert!(crate::can_claim(&worker, &requirement).is_ok());
+        assert!(!crate::can_claim_locally(&requirement));
+    }
+    #[test]
+    fn closed_input_codec_floor_does_not_rewrite_frozen_old_requirements() {
+        // P1 omitted ANY / old1..5 => no current execution proof; P2 new1..6
+        // => current codec and frozen row5 both supported; P3 exact6 => current
+        // codec only, not row5. Compatibility is not operator executor support.
+        for (range, current, old_row) in [
+            (VersionRange::ANY, false, true),
+            (VersionRange { min: 1, max: 5 }, false, true),
+            (
+                VersionRange {
+                    min: 1,
+                    max: CURRENT_RUNTIME_PROTOCOL_VERSION,
+                },
+                true,
+                true,
+            ),
+            (
+                VersionRange::exact(CURRENT_RUNTIME_PROTOCOL_VERSION),
+                true,
+                false,
+            ),
+        ] {
+            let manifest = WorkerManifest {
+                runtime_protocol: range,
+                ..WorkerManifest::default()
+            };
+            assert_eq!(manifest.supports_current_runtime_protocol(), current);
+            assert_eq!(manifest.runtime_protocol.contains(5), old_row);
+        }
+    }
+}
 
 /// Inclusive protocol-version range supported by a worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

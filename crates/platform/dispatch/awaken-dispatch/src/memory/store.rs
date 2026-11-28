@@ -16,7 +16,7 @@ use super::State;
     )
 )]
 pub struct MemoryDispatchStore {
-    pub(super) state: InvariantLock<State>,
+    pub(super) state: Arc<InvariantLock<State>>,
     pub(super) authority: Arc<tokio::sync::Mutex<()>>,
     pub(super) clock: Arc<dyn awaken_time::WallClock>,
 }
@@ -50,7 +50,7 @@ impl MemoryDispatchStore {
     )]
     pub fn new(clock: Arc<dyn awaken_time::WallClock>) -> Self {
         Self {
-            state: InvariantLock::new(State::new(clock.clone())),
+            state: Arc::new(InvariantLock::new(State::new(clock.clone()))),
             authority: Arc::new(tokio::sync::Mutex::new(())),
             clock,
         }

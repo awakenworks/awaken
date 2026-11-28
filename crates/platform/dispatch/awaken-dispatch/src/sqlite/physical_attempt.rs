@@ -33,26 +33,62 @@ impl SqliteDispatchStore {
     async fn admit_physical_attempt(
         &self,
         claim: &RunClaim,
-        now_ms: u64,
         handoff: bool,
         binding: Option<&AttemptExecutionBinding>,
+        worker: Option<&WorkerSnapshot>,
     ) -> Result<AttemptAdmission, DispatchError> {
         let (_authority, mut conn) = self.with_conn().await?;
-        let mut tx = immediate(&mut conn).await?;
-        let admission =
-            Self::admit_physical_attempt_in(&mut tx, claim, now_ms, handoff, binding).await?;
-        tx.commit().await.map_err(store_error)?;
-        Ok(admission)
+        self.admit_physical_attempt_on_connection(&mut conn, claim, handoff, binding, worker)
+            .await
     }
 
-    async fn admit_physical_attempt_in(
+    async fn admit_physical_attempt_on_connection(
+        &self,
+        conn: &mut SqliteConnection,
+        claim: &RunClaim,
+        handoff: bool,
+        binding: Option<&AttemptExecutionBinding>,
+        worker: Option<&WorkerSnapshot>,
+    ) -> Result<AttemptAdmission, DispatchError> {
+        let mut tx = immediate(conn).await?;
+        let result = self
+            .admit_physical_attempt_transaction(
+                &mut tx,
+                claim,
+                self.clock.now_ms(),
+                handoff,
+                binding,
+                worker,
+            )
+            .await;
+        match result {
+            Ok(admission) => {
+                tx.commit().await.map_err(store_error)?;
+                Ok(admission)
+            }
+            Err(error) => {
+                tx.rollback().await.map_err(store_error)?;
+                Err(error)
+            }
+        }
+    }
+
+    // The one physical-slot SQL core, regardless of which original transaction
+    // owns it. Registry and Dispatch state are never copied or re-decided.
+    async fn admit_physical_attempt_transaction(
+        &self,
         tx: &mut SqliteConnection,
         claim: &RunClaim,
         now_ms: u64,
         handoff: bool,
         binding: Option<&AttemptExecutionBinding>,
+        worker: Option<&WorkerSnapshot>,
     ) -> Result<AttemptAdmission, DispatchError> {
-        let p = NS;
+        if worker.is_some_and(|snapshot| !snapshot.standing(now_ms).holds_authority()) {
+            return Ok(AttemptAdmission::Fenced);
+        }
+        let claim = claim.clone();
+        let binding = binding.cloned();
         let epoch = durable_i64("dispatch lease epoch", claim.epoch)?;
         let current: Option<PersistedAttemptFacts> = sqlx::query_as::<_, PersistedAttemptRow>(
             "SELECT status, lease_owner, lease_epoch, lease_until, \
@@ -142,9 +178,9 @@ impl SqliteDispatchStore {
             .transpose()?;
         crate::dispatch::verify_physical_attempt_binding(
             transition,
-            claim,
+            &claim,
             assignment.as_ref(),
-            binding,
+            binding.as_ref(),
             stored.as_ref().and_then(|a| a.binding.as_ref()),
         )?;
         if matches!(
@@ -152,8 +188,9 @@ impl SqliteDispatchStore {
             PhysicalAttemptTransition::Install | PhysicalAttemptTransition::Replace
         ) {
             let request: RunDispatch = serde_json::from_str(&current.request).map_err(json_err)?;
-            let operation = crate::dispatch::physical_admission_operation(claim, binding, &request);
-            insert_operation(&mut *tx, p, operation, now_ms).await?;
+            let operation =
+                crate::dispatch::physical_admission_operation(&claim, binding.as_ref(), &request);
+            insert_operation(&mut *tx, operation, now_ms).await?;
             let binding_json = binding
                 .as_ref()
                 .map(serde_json::to_string)
@@ -181,7 +218,6 @@ impl SqliteDispatchStore {
     ) -> Result<SettleOutcome, DispatchError> {
         let (_authority, mut connection) = self.with_conn().await?;
         let mut tx = immediate(&mut connection).await?;
-        let p = NS;
         let epoch = durable_i64("dispatch attempt epoch", claim.epoch)?;
         let current: Option<crate::dispatch::PhysicalAttemptStorageRow<String>> = sqlx::query_as("SELECT active_attempt_owner, active_attempt_epoch, active_attempt_binding, request, active_attempt_closing FROM runtime_dispatch WHERE run_id = ?1")
             .bind(&claim.run_id.0).fetch_optional(&mut *tx).await.map_err(store_error)?;
@@ -244,7 +280,7 @@ impl SqliteDispatchStore {
             // Both append and exact slot retirement share this original
             // transaction. Append failure cannot discard the original binding.
             if let Some(fact) = &fact {
-                insert_operation(&mut tx, p, fact, self.clock.now_ms()).await?;
+                insert_operation(&mut tx, fact, self.clock.now_ms()).await?;
             }
             sqlx::query("UPDATE runtime_dispatch SET active_attempt_owner = NULL, active_attempt_epoch = NULL, active_attempt_binding = NULL, active_attempt_closing = FALSE, retired_attempt_epoch = ?3 WHERE run_id = ?1 AND active_attempt_owner = ?2 AND active_attempt_epoch = ?3")
                 .bind(&claim.run_id.0).bind(&claim.owner).bind(epoch).execute(&mut *tx).await.map_err(store_error)?;
@@ -289,77 +325,5 @@ impl SqliteDispatchStore {
         }
         tx.commit().await.map_err(store_error)?;
         Ok(outcome)
-    }
-}
-
-impl SqliteDispatchStore {
-    async fn admit_with_registry_transaction(
-        &self,
-        claim: &RunClaim,
-        binding: Option<&AttemptExecutionBinding>,
-        mut guard: awaken_worker_contract::WorkerIncarnationGuard,
-        handoff: bool,
-    ) -> Result<AttemptAdmission, DispatchError> {
-        let now_ms = self.clock.now_ms();
-        let Some((mut tx, registry_pool)) =
-            guard.take_resource::<(awaken_sqlite_pool::EmbeddedTransaction, EmbeddedPool)>()
-        else {
-            return crate::application::admit_with_incarnation_guard(
-                self, now_ms, claim, binding, guard, handoff,
-            )
-            .await;
-        };
-        let same_database = self.pool.shares_database(&registry_pool);
-        match same_database {
-            Err(error) => {
-                tx.rollback().await.map_err(store_error)?;
-                return Err(store_error(error));
-            }
-            Ok(false) => {
-                // Independently persisted Registry and Dispatch are a supported
-                // pairing. Keep the original exclusion through their operation.
-                let guard = awaken_worker_contract::WorkerIncarnationGuard::new_resource(
-                    guard.snapshot().clone(),
-                    (tx, registry_pool),
-                    |(tx, _pool)| async move { tx.rollback().await.map_err(|e| e.to_string()) },
-                );
-                return crate::application::admit_with_incarnation_guard(
-                    self, now_ms, claim, binding, guard, handoff,
-                )
-                .await;
-            }
-            Ok(true) => {}
-        }
-        let snapshot = guard.snapshot();
-        if let Err(error) =
-            crate::application::validate_guarded_incarnation_identity(snapshot, claim, binding)
-        {
-            tx.rollback().await.map_err(store_error)?;
-            return Err(error);
-        }
-        if !snapshot.standing(now_ms).holds_authority() {
-            tx.rollback().await.map_err(store_error)?;
-            return Ok(AttemptAdmission::Fenced);
-        }
-        // Never await a mutex whose owner may be waiting for this database.
-        // Busy means unavailable with zero effects, not a predecessor result.
-        let Ok(_authority) = self.authority.try_lock() else {
-            tx.rollback().await.map_err(store_error)?;
-            return Err(DispatchError::unavailable(
-                "Dispatch commit exclusion is busy",
-            ));
-        };
-        let result =
-            Self::admit_physical_attempt_in(&mut tx, claim, now_ms, handoff, binding).await;
-        match result {
-            Ok(admission) => {
-                tx.commit().await.map_err(store_error)?;
-                Ok(admission)
-            }
-            Err(error) => {
-                tx.rollback().await.map_err(store_error)?;
-                Err(error)
-            }
-        }
     }
 }

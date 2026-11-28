@@ -288,6 +288,94 @@ const fn classify_dispatch_admission(
 }
 
 impl RunDispatch {
+    /// Fresh registered-Worker reservation compilation only. The admission
+    /// store retains an earlier exact caller receipt/request verbatim; this
+    /// never rewrites an old Run's placement after retry or recovery.
+    #[must_use]
+    pub fn with_durable_operator_requirements(mut self) -> Self {
+        if self.placement.location != awaken_worker_contract::ExecutionLocation::RemoteRequired {
+            return self;
+        }
+        let candidates = self
+            .activation
+            .snapshot
+            .resolved_spec
+            .execution_candidates(self.activation.model_ref_override.as_deref());
+        let required = candidates
+            .into_iter()
+            .map(|candidate| {
+                awaken_runtime_contract::resolved::durable_operator_requirement(
+                    candidate.binding().identity().2,
+                )
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(required) = required.filter(|items| !items.is_empty()) {
+            self.placement.required_capabilities.insert(
+                awaken_worker_contract::DURABLE_OPERATOR_INPUT_READER_CAPABILITY.to_owned(),
+            );
+            self.placement
+                .required_capabilities
+                .extend(required.into_iter().map(|item| item.capability));
+        }
+        self
+    }
+
+    /// Common guarantee of the original frozen candidate/requirement set.
+    /// Reader/codec/current Worker observations cannot strengthen an old row.
+    #[must_use]
+    pub fn durable_operator_boundary(
+        &self,
+    ) -> awaken_agent_contract::agent::operator_input::DurableInput {
+        use awaken_agent_contract::agent::operator_input::DurableInput;
+        use awaken_runtime_contract::resolved::durable_operator_requirement;
+        if self.session_thread_id.is_none()
+            || self.placement.location != awaken_worker_contract::ExecutionLocation::RemoteRequired
+            || !self
+                .placement
+                .required_capabilities
+                .contains(awaken_worker_contract::DURABLE_OPERATOR_INPUT_READER_CAPABILITY)
+        {
+            return DurableInput::Unsupported;
+        }
+        let candidates = self
+            .activation
+            .snapshot
+            .resolved_spec
+            .execution_candidates(self.activation.model_ref_override.as_deref());
+        let mut boundary = None;
+        for candidate in candidates {
+            let Some(required) = durable_operator_requirement(candidate.binding().identity().2)
+            else {
+                return DurableInput::Unsupported;
+            };
+            if !self
+                .placement
+                .required_capabilities
+                .contains(&required.capability)
+            {
+                return DurableInput::Unsupported;
+            }
+            boundary = Some(boundary.map_or(required.boundary, |old: DurableInput| {
+                old.common_boundary(required.boundary)
+            }));
+        }
+        boundary.unwrap_or(DurableInput::Unsupported)
+    }
+
+    /// The immutable dispatch shape eligible for remote-only Session recovery.
+    #[must_use]
+    pub fn is_remote_session_root(&self) -> bool {
+        self.session_thread_id.as_ref() == Some(self.thread_id())
+            && matches!(
+                self.activation
+                    .snapshot
+                    .resolved_spec
+                    .model_binding
+                    .backend(),
+                awaken_runtime_contract::resolved::Backend::Remote(_)
+            )
+    }
+
     /// Whether this durable request carries Session-owned execution state and
     /// therefore requires the subordinate Work fence on registered transport.
     #[must_use]
@@ -1049,6 +1137,113 @@ mod tests {
     /// The request a durable queue persists and replays must survive a
     /// serialize→deserialize round-trip unchanged — G3's whole point (it carries no
     /// live handle), and the accessors read the same ids back out.
+    #[test]
+    fn durable_input_is_frozen_for_registered_full_fallbacks_and_never_retrofits_legacy_rows() {
+        // F1 ordinary Local/legacy request -> byte-identical no-op/Unsupported.
+        // F2 registered Native + exact reader/leaf demand -> BeforeInference.
+        // F3 mixed Native/ACP candidates -> common OpaqueStep; drop any leaf
+        // tag -> Unsupported, even while primary Native is available. F4 an
+        // unsupported A2A fallback leaves original task runnable without a
+        // fabricated input guarantee. F5 equal original Session command replay
+        // absorbs changed derived tags without rewriting the old accepted row.
+        use awaken_agent_contract::agent::operator_input::DurableInput;
+        // The shared helper intentionally selects ACP. F2 needs an explicit
+        // Native primary so F3 is actually the Native/ACP mixed-candidate row.
+        let mut native = activation();
+        native.snapshot.resolved_spec.model_binding =
+            awaken_runtime_contract::resolved::ResolvedModelCandidate::host(
+                ModelBinding::parse("prov", "model", "native")
+                    .expect("valid Native boundary fixture"),
+            );
+        let old = RunDispatch::new(native)
+            .for_session(ThreadId("thread".into()))
+            .with_session_command_fingerprint(command_fingerprint('a'))
+            .with_session_command_identity();
+        let before = serde_json::to_vec(&old).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&old.clone().with_durable_operator_requirements()).unwrap(),
+            before
+        );
+        assert_eq!(old.durable_operator_boundary(), DurableInput::Unsupported);
+        let frozen = old
+            .clone()
+            .with_placement(PlacementRequirements::remote_required())
+            .with_durable_operator_requirements();
+        assert_eq!(
+            frozen.durable_operator_boundary(),
+            DurableInput::BeforeInferenceV1
+        );
+        let mut mixed = frozen.clone();
+        mixed
+            .activation
+            .snapshot
+            .resolved_spec
+            .model_candidates
+            .push(
+                awaken_runtime_contract::resolved::ResolvedModelCandidate::host(
+                    awaken_runtime_contract::ModelBinding::parse("cli", "fallback", "acp:claude")
+                        .expect("valid ACP fixture binding"),
+                ),
+            );
+        let mixed = mixed.with_durable_operator_requirements();
+        assert_eq!(
+            mixed.durable_operator_boundary(),
+            DurableInput::OpaqueStepV1
+        );
+        let mut incomplete = mixed.clone();
+        incomplete.placement.required_capabilities.remove(
+            &awaken_runtime_contract::resolved::durable_operator_requirement("acp:claude")
+                .unwrap()
+                .capability,
+        );
+        assert_eq!(
+            incomplete.durable_operator_boundary(),
+            DurableInput::Unsupported
+        );
+        let mut unsupported = old
+            .clone()
+            .with_placement(PlacementRequirements::remote_required());
+        unsupported
+            .activation
+            .snapshot
+            .resolved_spec
+            .model_candidates
+            .push(
+                awaken_runtime_contract::resolved::ResolvedModelCandidate::host(
+                    awaken_runtime_contract::ModelBinding::parse(
+                        "",
+                        "",
+                        "a2a:https://peer.example",
+                    )
+                    .expect("valid A2A fixture binding"),
+                ),
+            );
+        assert_eq!(
+            unsupported
+                .with_durable_operator_requirements()
+                .durable_operator_boundary(),
+            DurableInput::Unsupported
+        );
+        // F5 original-row adoption is deliberately strict over placement and
+        // every execution projection. Only the dedicated Session reservation
+        // receipt compares the same original command across re-projection.
+        assert!(
+            !old.same_original_dispatch(&frozen),
+            "F5 strict original row"
+        );
+        assert!(old.same_session_reservation(&frozen), "F5 original command");
+        assert_eq!(
+            old.session_reservation_fingerprint(),
+            frozen.session_reservation_fingerprint(),
+            "F5 same original reservation receipt"
+        );
+        assert_eq!(
+            serde_json::to_vec(&old).unwrap(),
+            before,
+            "F5 original admitted bytes remain immutable"
+        );
+    }
+
     #[test]
     fn round_trips_through_serde_with_its_accessors_intact() {
         let req = RunDispatch::new(activation()).with_traceparent(Some("00-abc-01".into()));

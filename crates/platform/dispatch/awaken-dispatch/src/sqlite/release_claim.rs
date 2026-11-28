@@ -15,7 +15,6 @@ type ReleaseClaimRow = (
 
 async fn release_claim_transaction(
     conn: &mut SqliteConnection,
-    p: &str,
     claim: RunClaim,
     retry_not_before: Option<i64>,
     attempt: awaken_dispatch_contract::ReleasedAttempt,
@@ -112,7 +111,6 @@ async fn release_claim_transaction(
     }
     insert_operation(
         &mut tx,
-        p,
         &DispatchOperation::LeaseLost {
             claim,
             reason: LeaseLossReason::Relinquished,

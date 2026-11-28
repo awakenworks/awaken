@@ -93,6 +93,13 @@ impl PostgresStreamCheckpointStore {
         connection: &mut sqlx::PgConnection,
         checkpoint: StreamCheckpoint,
     ) -> Result<(), StreamCheckpointError> {
+        Self::put_count_on(connection, checkpoint).await.map(|_| ())
+    }
+
+    async fn put_count_on(
+        connection: &mut sqlx::PgConnection,
+        checkpoint: StreamCheckpoint,
+    ) -> Result<u64, StreamCheckpointError> {
         let run_id = checkpoint.run_id.clone();
         sqlx::query(
             "INSERT INTO runtime_stream_checkpoint (run_id, checkpoint) VALUES ($1, $2) \
@@ -102,7 +109,7 @@ impl PostgresStreamCheckpointStore {
         .bind(Json(checkpoint))
         .execute(&mut *connection)
         .await
-        .map(|_| ())
+        .map(|done| done.rows_affected())
         .map_err(|error| StreamCheckpointError::Storage(error.to_string()))
     }
 
@@ -112,11 +119,18 @@ impl PostgresStreamCheckpointStore {
         connection: &mut sqlx::PgConnection,
         run_id: &str,
     ) -> Result<(), StreamCheckpointError> {
+        Self::delete_count_on(connection, run_id).await.map(|_| ())
+    }
+
+    async fn delete_count_on(
+        connection: &mut sqlx::PgConnection,
+        run_id: &str,
+    ) -> Result<u64, StreamCheckpointError> {
         sqlx::query("DELETE FROM runtime_stream_checkpoint WHERE run_id = $1")
             .bind(run_id)
             .execute(&mut *connection)
             .await
-            .map(|_| ())
+            .map(|done| done.rows_affected())
             .map_err(|error| StreamCheckpointError::Storage(error.to_string()))
     }
 }
@@ -245,3 +259,9 @@ mod borrowed_tests {
         pool.close().await;
     }
 }
+
+fn storage(error: impl std::fmt::Display) -> StreamCheckpointError {
+    StreamCheckpointError::Storage(error.to_string())
+}
+
+mod participation;

@@ -60,9 +60,11 @@ pub mod dispatch;
 mod dispatch_transition;
 mod execution_observation;
 pub mod operational;
+mod operator_recovery;
 pub mod run_dispatch;
 mod scheduling;
 mod session_run_events;
+pub use operator_recovery::OperatorInputRecovery;
 mod wake;
 pub use scheduling::{ClaimSearch, dispatch_shard};
 mod worker_transport;
@@ -70,7 +72,7 @@ pub use completion_sink::CompletionSink;
 pub use execution_observation::DispatchExecutionReads;
 pub use wake::WakeSignal;
 
-pub use session_run_events::SessionRunEventPage;
+pub use session_run_events::{SessionRunEventPage, SessionRunOperatorInputStatus};
 
 pub use claimed_commit::{
     COMMIT_CAPACITY_EXHAUSTED, COMMIT_CONFLICT, COMMIT_FENCED, COMMIT_IDENTITY_MISMATCH,
@@ -82,18 +84,20 @@ pub use claimed_stream::{
 pub use dispatch::{
     AttemptAcknowledgementRecord, AttemptAdmission, AttemptClosureEvent, AttemptClosureKind,
     AttemptClosurePage, AttemptClosureRecord, AttemptPhysicalFact, AttemptReturnCause, CasOutcome,
-    ClaimAuthority, ClaimCredentialOperation, Claimed, ClaimedCheckpointRead,
-    ClaimedCheckpointTransport, ClaimedCommitCommand, CommitEpochAdmission, CommitEpochBoundary,
-    CommitEpochCompletion, CommitEpochGuard, ConditionalClaimAuthority, ContinuationAdmission,
+    ClaimAuthority, ClaimCredentialOperation, Claimed, ClaimedBackendResource,
+    ClaimedCheckpointRead, ClaimedCheckpointTransport, ClaimedCommitCommand,
+    ClaimedRunRecoverySource, CommitEpochAdmission, CommitEpochBoundary, CommitEpochCompletion,
+    CommitEpochGuard, ConditionalClaimAuthority, ContinuationAdmission, DeliveryInput,
     DispatchCompletion, DispatchCredentialAdmissionError, DispatchDepths, DispatchError,
     DispatchLease, DispatchOutcome, DispatchSettlementError, DispatchSettlementObserver,
     DispatchState, DispatchSummary, Inbox, LeaseRenewalOutcome, Outbox, PendingInput,
-    PendingRecord, PreparedRunRecovery, SessionChildAdmission, SessionContinuationOutbox,
+    PendingInputPayload, PendingRecord, PreparedRunRecovery, SessionChildAdmission,
+    SessionContinuationOutbox, SessionOperatorInputObservation, SessionResumeInputObservation,
     SessionRunAdmissionObservation, SessionRunReservationActivation, SessionRunReservationOutcome,
     SessionRunReservationResolution, SettleOutcome, SubmitOptions, can_admit_claim_credentials,
     claim_credential_operation, classify_commit_epoch_admission,
     compile_attempt_credential_bindings, compile_claim_credential_bindings, deadline_has_passed,
-    decide_lease_renewal, prepared_session_run_admission_cursor,
+    decide_lease_renewal, prepared_session_run_admission_cursor, require_operator_input_attempt,
     session_run_replacement_candidate_is_safe, verify_attempt_credential_bindings,
     verify_claim_credential_bindings, worker_credential_realization_capabilities,
 };

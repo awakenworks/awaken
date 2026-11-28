@@ -65,6 +65,184 @@ use harness::{THREAD, TICKET, activation, input_echo_runtime, pending, tool_runt
 const LEASE: u64 = awaken_dispatch::DEFAULT_LEASE_MS;
 const SQLITE_CRASH_MODE: &str = "AWAKEN_PENDING_INPUT_CRASH_ROOT";
 
+async fn assert_applied_input_is_not_an_answer_to_a_later_reused_await<S>(
+    store: Arc<S>,
+    authority_clock: &dyn awaken_dispatch_testkit::ConformanceClock,
+    drive_clock: Arc<dyn awaken_time::WallClock>,
+) where
+    S: ControlDispatch + 'static,
+{
+    // CA1 A's complete ResumeApplied commits, then B legitimately reuses its
+    // corr/call before the old claim settles. Crash/reclaim -> zero external
+    // Steps, unchanged B prefix, original settle consumes only retained A.
+    // CA2 B's distinct operation has no applied audit -> original resume runs
+    // once and settles normally. No correlation-only shortcut or blanket drop.
+    // The abandoned fixture claim is short because it never executes; the real
+    // recovering Worker retains its ordinary production lease/renewal budget.
+    // The three adapters own real queue/claim/settle transactions. Logical audit
+    // uses the same real MemoryCommit authority in all rows; this is not a claim
+    // about PostgreSQL logical-history persistence, qualified by its own owners.
+    use awaken_agent_contract::agent::awaiting::{AwaitTarget, PauseReason, ResumeTicket};
+    use awaken_agent_contract::thread::read::recovery::RunRecoverySource as _;
+    let activation = activation("reused-await-operation");
+    let run = activation.run_id.clone();
+    let thread = activation.thread_id.clone();
+    let commit = Arc::new(MemoryCommitCoordinator::new(awaken_time::system_clock()));
+    let ticket = ResumeTicket::new(
+        TICKET,
+        run.clone(),
+        thread.clone(),
+        activation.snapshot.id.0.clone(),
+        activation
+            .snapshot
+            .resolved_spec
+            .catalog_fingerprint
+            .0
+            .clone(),
+        AwaitTarget::Pause(PauseReason::Manual),
+    );
+    commit
+        .commit(ThreadCommit::assemble(
+            thread.clone(),
+            RunDisposition::awaiting(ticket.clone()),
+            true,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+    store.enqueue(RunDispatch::new(activation)).await.unwrap();
+    let input = pending(
+        "applied-A",
+        &run.0,
+        TICKET,
+        ResumeResult::Input("old answer".into()),
+    );
+    store.append(input.clone()).await.unwrap();
+    let abandoned = store
+        .claim_run(&run, "abandoned", 1, &Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    commit
+        .commit(ThreadCommit::assemble(
+            thread.clone(),
+            RunDisposition::running(run.clone()),
+            true,
+            Vec::new(),
+            Vec::new(),
+            vec![
+                awaken_agent_contract::audit::run_event::RunEvent::ResumeApplied {
+                    correlation_id: TICKET.into(),
+                    operation_id: input.message_id.clone(),
+                }
+                .into(),
+            ],
+        ))
+        .await
+        .unwrap();
+    commit
+        .commit(ThreadCommit::assemble(
+            thread.clone(),
+            RunDisposition::awaiting(ticket),
+            true,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+    let before = commit.recovery_snapshot(&thread, &run).await.unwrap();
+    authority_clock
+        .advance_past(abandoned.lease.expires_ms())
+        .await;
+    drop(abandoned);
+    let (runtime, calls) = harness::counting_text_runtime();
+    let worker = DispatchWorker::new(runtime, store.clone(), commit.clone(), "recovered");
+    assert_eq!(
+        worker.tick(drive_clock.clone()).await.unwrap(),
+        Some((run.clone(), RunState::Awaiting)),
+        "CA1 only original settlement, never answer B using A"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "CA1 zero external model Steps"
+    );
+    assert_eq!(
+        commit.recovery_snapshot(&thread, &run).await.unwrap(),
+        before,
+        "CA1 no new resume or reschedule lifecycle commit"
+    );
+    assert!(
+        store.list(&thread).await.unwrap().is_empty(),
+        "CA1 original settlement consumed A"
+    );
+    store
+        .append(pending(
+            "fresh-B",
+            &run.0,
+            TICKET,
+            ResumeResult::Input("new answer".into()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        worker.tick(drive_clock).await.unwrap(),
+        Some((run.clone(), RunState::Ended(EndCause::NaturalEnd))),
+        "CA2 B has no applied receipt and remains deliverable"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "CA2 one fresh operation");
+    assert!(
+        store.list(&thread).await.unwrap().is_empty(),
+        "CA2 original settlement"
+    );
+}
+
+#[tokio::test]
+async fn memory_applied_input_never_answers_later_reused_await() {
+    // M1 the shared CA1/CA2 crash oracle on the original Memory store.
+    let clock = awaken_dispatch_testkit::ManualStoreClock::new(0);
+    let store = Arc::new(MemoryDispatchStore::new(clock.clock()));
+    assert_applied_input_is_not_an_answer_to_a_later_reused_await(store, &clock, clock.clock())
+        .await;
+}
+
+#[tokio::test]
+async fn sqlite_applied_input_never_answers_later_reused_await() {
+    // S1 same CA1/CA2, actual SQLite queue/claim/settle transactions.
+    let clock = awaken_dispatch_testkit::ManualStoreClock::new(0);
+    let store = Arc::new(
+        SqliteDispatchStore::open_in_memory(clock.clock())
+            .await
+            .unwrap(),
+    );
+    assert_applied_input_is_not_an_answer_to_a_later_reused_await(store, &clock, clock.clock())
+        .await;
+}
+
+#[tokio::test]
+async fn postgres_applied_input_never_answers_later_reused_await() {
+    // P1 actual configured PG + moving store clock -> CA1/CA2. No URL is the
+    // original explicit fixture skip, never PostgreSQL qualification evidence.
+    let Some(pool) = harness::schema_pool("t_applied_reused_await").await else {
+        return;
+    };
+    let clock = harness::postgres_clock(&pool);
+    let store = Arc::new(
+        awaken_dispatch::PostgresDispatchStore::with_pool(pool)
+            .await
+            .unwrap(),
+    );
+    assert_applied_input_is_not_an_answer_to_a_later_reused_await(
+        store,
+        &clock,
+        awaken_time::system_clock(),
+    )
+    .await;
+}
+
 #[derive(Default)]
 struct TerminalCount {
     attempts: AtomicUsize,

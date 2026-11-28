@@ -85,6 +85,9 @@ fn candidate_epoch_not_exhausted() -> &'static str {
 
 fn runnable_predicate() -> String {
     let p = NS;
+    // Only a due closed Delivery payload wakes an awaiting Run; queued
+    // Operator input is read by its boundary owner, never a claim trigger.
+    let pe_due_1 = crate::postgres_helpers::due_delivery_sql("pe", "$1");
     format!(
         "((d.status IN ('reserved', 'reservation_running') AND \
                d.lease_until IS NOT NULL AND d.lease_until <= $1) OR \
@@ -92,7 +95,7 @@ fn runnable_predicate() -> String {
                d.lease_until <= $1) OR \
               (d.status = 'awaiting' AND (d.cancel_requested = 1 OR EXISTS ( \
                SELECT 1 FROM {p}_pending pe WHERE pe.run_id = d.run_id AND \
-               (pe.available_at IS NULL OR pe.available_at <= $1)))) OR \
+               {pe_due_1}))) OR \
               d.status = 'pending')"
     )
 }
@@ -655,12 +658,13 @@ async fn claim_exact_transaction_with_mode(
     let now_ms = crate::postgres_helpers::postgres_now_ms(&mut **tx).await?;
     let thread_available = thread_available_for_claim(p);
     let no_running_peer = no_running_peer(p);
+    let pe_due_2 = crate::postgres_helpers::due_delivery_sql("pe", "$2");
     let eligibility = match mode {
         ExactClaimMode::Runnable => format!(
             "((d.status = 'running' AND d.lease_until IS NOT NULL AND d.lease_until <= $2) \
              OR (d.status = 'awaiting' AND (d.cancel_requested = 1 OR EXISTS ( \
                SELECT 1 FROM {p}_pending pe WHERE pe.run_id = d.run_id \
-               AND (pe.available_at IS NULL OR pe.available_at <= $2))) AND {thread_available}) \
+               AND {pe_due_2})) AND {thread_available}) \
              OR (d.status = 'pending' AND {thread_available})) \
              AND (d.retry_not_before IS NULL OR d.retry_not_before <= $2) \
              AND $3::bigint IS NULL"
@@ -853,39 +857,20 @@ async fn claim_exact_transaction_with_mode(
         )
         .await?;
     }
-    let rows = sqlx::query(
-        "SELECT message_id, thread_id, correlation_id, result, context_messages, available_at \
-         FROM runtime_pending WHERE run_id = $1 \
-         AND (available_at IS NULL OR available_at <= $2) ORDER BY created_at",
-    )
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT message_id, run_id, thread_id, payload, available_at \
+         FROM {p}_pending WHERE run_id = $1 \
+         AND (available_at IS NULL OR available_at <= $2) ORDER BY created_at"
+    )))
     .bind(&requested_run.0)
     .bind(crate::clock::db_millis(now_ms))
     .fetch_all(&mut **tx)
     .await
     .map_err(store_error)?;
-    let mut pending = Vec::with_capacity(rows.len());
-    for row in rows {
-        let Json(result): Json<ResumeResult> = row.try_get("result").map_err(store_error)?;
-        let context_messages = row
-            .try_get::<Option<Json<Vec<Message>>>, _>("context_messages")
-            .map_err(store_error)?
-            .map(|Json(messages)| messages)
-            .unwrap_or_default();
-        pending.push(PendingInput {
-            message_id: row.try_get("message_id").map_err(store_error)?,
-            run_id: requested_run.clone(),
-            thread_id: ThreadId(row.try_get("thread_id").map_err(store_error)?),
-            correlation_id: row.try_get("correlation_id").map_err(store_error)?,
-            available_at_ms: row
-                .try_get::<Option<i64>, _>("available_at")
-                .map_err(store_error)?
-                .map(crate::clock::millis_from_db)
-                .transpose()
-                .map_err(|err| DispatchError::Rejected(err.to_string()))?,
-            result,
-            context_messages,
-        });
-    }
+    let pending = rows
+        .iter()
+        .map(crate::postgres_helpers::decode_pending_row)
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(Some(Claimed {
         session_work_authority: None,
         request,

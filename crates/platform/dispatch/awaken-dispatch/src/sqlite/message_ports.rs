@@ -5,22 +5,55 @@ use crate::inbox_mutation::{
     PendingInputMutation, PendingInputMutationPlan, plan_pending_input_mutation,
 };
 
-type PendingRecordRow = (
-    String,
-    String,
-    String,
-    String,
-    Option<String>,
-    i64,
-    Option<i64>,
-);
+async fn session_resume_inputs_on_connection(
+    conn: &mut SqliteConnection,
+    run_id: &RunId,
+    correlation_id: &str,
+    message_id: &str,
+) -> Result<Vec<PendingInput>, DispatchError> {
+    let p = NS;
+    let mut evidence = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+        "SELECT payload FROM {p}_outbox WHERE message_id = ?1 OR \
+             (json_extract(payload, '$.run_id') = ?2 AND \
+             json_extract(payload, '$.payload.correlation_id') = ?3)"
+    )))
+    .bind(message_id)
+    .bind(&run_id.0)
+    .bind(correlation_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(store_error)?
+    .into_iter()
+    .map(|payload| serde_json::from_str::<PendingInput>(&payload).map_err(json_err))
+    .collect::<Result<Vec<_>, _>>()?;
+    let pending_ids = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+        "SELECT message_id FROM {p}_pending \
+             WHERE message_id = ?1 OR \
+             (run_id = ?2 AND json_extract(payload, '$.correlation_id') = ?3)"
+    )))
+    .bind(message_id)
+    .bind(&run_id.0)
+    .bind(correlation_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(store_error)?;
+    for message_id in pending_ids {
+        if let Some(pending) = load_pending_input(&mut *conn, p, &message_id).await? {
+            evidence.push(pending);
+        }
+    }
+    Ok(evidence)
+}
 
 #[async_trait]
 impl Inbox for SqliteDispatchStore {
     async fn append(&self, input: PendingInput) -> Result<bool, DispatchError> {
         let input = normalize_pending_millis(input);
         let (_authority, mut conn) = self.with_conn().await?;
-        append_pending_row(&mut conn, NS, &input).await
+        let mut tx = immediate(&mut conn).await?;
+        let result = append_pending_row(&mut tx, NS, &input).await?;
+        tx.commit().await.map_err(store_error)?;
+        Ok(result)
     }
 
     async fn retract(
@@ -32,8 +65,10 @@ impl Inbox for SqliteDispatchStore {
         let (_authority, mut conn) = self.with_conn().await?;
         let p = NS;
         let mut tx = immediate(&mut conn).await?;
+        let current = current_revision(&mut tx, p, &message_id).await?;
         let outcome = match plan_pending_input_mutation(
-            current_revision(&mut tx, p, &message_id).await?,
+            current.is_none_or(|(_, mutable)| mutable),
+            current.map(|(revision, _)| revision),
             expected_revision,
             PendingInputMutation::Retract,
             i64::MAX as u64,
@@ -62,12 +97,13 @@ impl Inbox for SqliteDispatchStore {
         result: ResumeResult,
     ) -> Result<CasOutcome, DispatchError> {
         let message_id = message_id.to_string();
-        let result_json = json(&result)?;
         let (_authority, mut conn) = self.with_conn().await?;
         let p = NS;
         let mut tx = immediate(&mut conn).await?;
+        let current = current_revision(&mut tx, p, &message_id).await?;
         let outcome = match plan_pending_input_mutation(
-            current_revision(&mut tx, p, &message_id).await?,
+            current.is_none_or(|(_, mutable)| mutable),
+            current.map(|(revision, _)| revision),
             expected_revision,
             PendingInputMutation::Edit,
             i64::MAX as u64,
@@ -76,11 +112,17 @@ impl Inbox for SqliteDispatchStore {
         {
             PendingInputMutationPlan::Unchanged(outcome) => outcome,
             PendingInputMutationPlan::Edit { next_revision } => {
-                sqlx::query(
-                    "UPDATE runtime_pending SET result = ?1, revision = ?3 \
-                     WHERE message_id = ?2",
-                )
-                .bind(&result_json)
+                let mut input = load_pending_input(&mut tx, p, &message_id)
+                    .await?
+                    .ok_or_else(|| {
+                        DispatchError::Unavailable("mutable pending input disappeared".into())
+                    })?;
+                input.delivery_mut()?.result = result;
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "UPDATE {p}_pending SET payload = ?1, revision = ?3 \
+                     WHERE message_id = ?2"
+                )))
+                .bind(json(&input.payload)?)
                 .bind(&message_id)
                 .bind(durable_i64("pending input revision", next_revision)?)
                 .execute(&mut *tx)
@@ -100,40 +142,21 @@ impl awaken_dispatch_contract::InboxRead for SqliteDispatchStore {
     async fn list(&self, thread_id: &ThreadId) -> Result<Vec<PendingRecord>, DispatchError> {
         let thread = thread_id.clone();
         let (_authority, mut conn) = self.with_conn().await?;
-        let rows = sqlx::query_as::<_, PendingRecordRow>("SELECT message_id, run_id, correlation_id, result, context_messages, revision, available_at \
-             FROM runtime_pending WHERE thread_id = ?1 ORDER BY created_at")
+        let p = NS;
+        let rows = sqlx::query_as::<_, (String, String, String, String, Option<i64>, i64)>(
+            sqlx::AssertSqlSafe(format!(
+                "SELECT message_id, run_id, thread_id, payload, available_at, revision \
+             FROM {p}_pending WHERE thread_id = ?1 ORDER BY created_at"
+            )),
+        )
         .bind(&thread.0)
         .fetch_all(&mut *conn)
         .await
         .map_err(store_error)?;
         let mut records = Vec::new();
-        for (
-            message_id,
-            run_id,
-            correlation_id,
-            result,
-            context_messages,
-            revision,
-            available_at,
-        ) in rows
-        {
+        for (message, run, thread, payload, available, revision) in rows {
             records.push(PendingRecord {
-                input: PendingInput {
-                    message_id,
-                    run_id: RunId(run_id),
-                    thread_id: thread.clone(),
-                    correlation_id,
-                    available_at_ms: available_at
-                        .map(crate::clock::millis_from_db)
-                        .transpose()
-                        .map_err(|err| DispatchError::Rejected(err.to_string()))?,
-                    result: serde_json::from_str(&result).map_err(json_err)?,
-                    context_messages: context_messages
-                        .map(|messages| serde_json::from_str::<Vec<Message>>(&messages))
-                        .transpose()
-                        .map_err(json_err)?
-                        .unwrap_or_default(),
-                },
+                input: decode_pending_row((message, run, thread, payload, available))?,
                 revision: durable_u64("pending input revision", revision)?,
             });
         }
@@ -162,10 +185,12 @@ mod inbox_revision_tests {
                 message_id: "sqlite-revision-limit".into(),
                 run_id: RunId("run".into()),
                 thread_id: thread.clone(),
-                correlation_id: "call".into(),
+                payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+                    "call".into(),
+                    ResumeResult::Input("old".into()),
+                    Vec::new(),
+                ),
                 available_at_ms: None,
-                context_messages: Vec::new(),
-                result: ResumeResult::Input("old".into()),
             })
             .await
             .unwrap();
@@ -290,6 +315,7 @@ impl DispatchOperationalFeed for SqliteDispatchStore {
 impl Outbox for SqliteDispatchStore {
     async fn stage(&self, input: PendingInput) -> Result<bool, DispatchError> {
         let input = normalize_pending_millis(input);
+        input.validate()?;
         let payload = json(&input)?;
         let (_authority, mut conn) = self.with_conn().await?;
         let changed = sqlx::query(
@@ -334,6 +360,7 @@ impl Outbox for SqliteDispatchStore {
                 .map_err(store_error)?;
 
         let mut relayed = 0;
+        let mut deferred = None;
         for (message_id, payload) in staged {
             let input = normalize_pending_millis(
                 serde_json::from_str::<PendingInput>(&payload).map_err(json_err)?,
@@ -341,16 +368,28 @@ impl Outbox for SqliteDispatchStore {
             // One transaction per message: idempotent target append, then
             // drop the outbox row.
             let mut tx = immediate(&mut conn).await?;
-            append_pending_row(&mut tx, p, &input).await?;
-            sqlx::query("DELETE FROM runtime_outbox WHERE message_id = ?1")
-                .bind(&message_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(store_error)?;
+            match append_pending_row(&mut tx, p, &input).await {
+                Ok(_) => {}
+                Err(error)
+                    if !input.is_delivery() && matches!(error, DispatchError::Unavailable(_)) =>
+                {
+                    tx.rollback().await.map_err(store_error)?;
+                    deferred.get_or_insert(error);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DELETE FROM {p}_outbox WHERE message_id = ?1"
+            )))
+            .bind(&message_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(store_error)?;
             tx.commit().await.map_err(store_error)?;
             relayed += 1;
         }
-        Ok(relayed)
+        deferred.map_or(Ok(relayed), Err)
     }
 }
 
@@ -366,7 +405,6 @@ impl awaken_dispatch_contract::SessionContinuationOutbox for SqliteDispatchStore
         let input = normalize_pending_millis(input);
         let session_thread_id = session_thread_id.clone();
         let (_authority, mut conn) = self.with_conn().await?;
-        let p = NS;
         let mut tx = immediate(&mut conn).await?;
         let stored = sqlx::query_as::<_, (String, String, i64, Option<String>, Option<i64>)>(
             "SELECT request, status, cancel_requested, lease_owner, lease_until \
@@ -392,36 +430,13 @@ impl awaken_dispatch_contract::SessionContinuationOutbox for SqliteDispatchStore
             session_activity_epoch,
         )?;
 
-        let mut evidence = sqlx::query_scalar::<_, String>(
-            "SELECT payload FROM runtime_outbox WHERE message_id = ?1 OR \
-             (json_extract(payload, '$.run_id') = ?2 AND \
-             json_extract(payload, '$.correlation_id') = ?3)",
+        let evidence = session_resume_inputs_on_connection(
+            &mut tx,
+            &input.run_id,
+            &input.delivery()?.correlation_id,
+            &input.message_id,
         )
-        .bind(&input.message_id)
-        .bind(&input.run_id.0)
-        .bind(&input.correlation_id)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(store_error)?
-        .into_iter()
-        .map(|payload| serde_json::from_str::<PendingInput>(&payload).map_err(json_err))
-        .collect::<Result<Vec<_>, _>>()?;
-        let pending_ids = sqlx::query_scalar::<_, String>(
-            "SELECT message_id FROM runtime_pending \
-             WHERE message_id = ?1 OR \
-             (run_id = ?2 AND correlation_id = ?3)",
-        )
-        .bind(&input.message_id)
-        .bind(&input.run_id.0)
-        .bind(&input.correlation_id)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(store_error)?;
-        for message_id in pending_ids {
-            if let Some(pending) = load_pending_input(&mut tx, p, &message_id).await? {
-                evidence.push(pending);
-            }
-        }
+        .await?;
         let exact = validate_session_resume_evidence(&input, evidence.iter())?;
         if !validate_session_resume_activity_transition(
             request.session_activity_epoch,

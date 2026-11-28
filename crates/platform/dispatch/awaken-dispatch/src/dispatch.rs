@@ -708,6 +708,23 @@ pub(crate) enum RunIdentityDecision {
     Replay,
 }
 
+/// Retain exact admission evidence for operations that can be acknowledged
+/// after their dispatch is settled. A coordinated report transfers its source
+/// child's activity, which can still be waiting for settlement.
+#[cfg(any(feature = "durable", test, feature = "test-support"))]
+pub(crate) fn retains_completion_request(request: &RunDispatch) -> bool {
+    request.needs_background_task_control()
+        || (request.identity_scope == awaken_dispatch_contract::DispatchIdentityScope::FullDispatch
+            && request.session_command_fingerprint.is_none()
+            && request.session_thread_id.as_ref() == Some(request.thread_id())
+            && request
+                .session_activity_epoch
+                .is_some_and(|epoch| epoch != 0)
+            && matches!(request.activation.input.as_slice(), [message]
+                if message.role == awaken_agent_contract::agent::message::Role::User
+                    && message.id.is_agent_thread_report()))
+}
+
 /// Validate the retained original request against its same-transaction receipt.
 /// Source corruption is uncertainty; the lightweight receipt remains independent.
 #[cfg(any(feature = "durable", test, feature = "test-support"))]
@@ -715,7 +732,7 @@ pub(crate) fn validate_retained_completion_request(
     completion: &awaken_dispatch_contract::DispatchCompletion,
     request: &RunDispatch,
 ) -> Result<(), DispatchError> {
-    if !request.needs_background_task_control()
+    if !retains_completion_request(request)
         || request.run_id() != &completion.run_id
         || completion.thread_id.as_ref() != Some(request.thread_id())
         || completion.session_thread_id != request.session_thread_id
@@ -723,13 +740,13 @@ pub(crate) fn validate_retained_completion_request(
             != Some(request.admission_fingerprint().as_str())
     {
         return Err(DispatchError::Unavailable(
-            "retained Task source differs from its completion receipt".into(),
+            "retained admission source differs from its completion receipt".into(),
         ));
     }
     Ok(())
 }
 
-/// Both SQL adapters use this one typed decoder; no loose Task/source parser.
+/// Both SQL adapters use this one typed decoder for retained admission evidence.
 #[cfg(any(feature = "durable", test, feature = "test-support"))]
 pub(crate) fn decode_retained_completion_request(
     completion: &awaken_dispatch_contract::DispatchCompletion,
@@ -737,7 +754,9 @@ pub(crate) fn decode_retained_completion_request(
 ) -> Result<Option<Box<RunDispatch>>, DispatchError> {
     json.map(|json| {
         let request: RunDispatch = serde_json::from_str(json).map_err(|error| {
-            DispatchError::Unavailable(format!("retained Task source does not decode: {error}"))
+            DispatchError::Unavailable(format!(
+                "retained admission source does not decode: {error}"
+            ))
         })?;
         validate_retained_completion_request(completion, &request)?;
         Ok(Box::new(request))
@@ -1437,7 +1456,7 @@ pub(crate) fn validate_outbox_continuation(
     admission: &ContinuationAdmission,
 ) -> Result<(), DispatchError> {
     if input.run_id != *request.run_id()
-        || !input.correlation_id.is_empty()
+        || !input.delivery()?.correlation_id.is_empty()
         || input.available_at_ms.is_some()
     {
         return Err(DispatchError::Rejected(
@@ -1522,7 +1541,7 @@ pub(crate) fn validate_session_resume_target(
             "Session resume has an invalid existing activity coordinate".to_string(),
         ));
     }
-    if input.correlation_id.is_empty() || input.available_at_ms.is_some() {
+    if input.delivery()?.correlation_id.is_empty() || input.available_at_ms.is_some() {
         return Err(DispatchError::Rejected(
             "Session resume requires an immediate bound correlation".to_string(),
         ));
@@ -1575,6 +1594,7 @@ pub(crate) fn validate_session_resume_evidence<'a>(
     input: &PendingInput,
     existing: impl IntoIterator<Item = &'a PendingInput>,
 ) -> Result<bool, DispatchError> {
+    let delivery = input.delivery()?;
     let mut exact = false;
     for candidate in existing {
         if candidate.message_id == input.message_id {
@@ -1586,15 +1606,76 @@ pub(crate) fn validate_session_resume_evidence<'a>(
             }
             exact = true;
         } else if candidate.run_id == input.run_id
-            && candidate.correlation_id == input.correlation_id
+            && candidate
+                .delivery()
+                .is_ok_and(|candidate| candidate.correlation_id == delivery.correlation_id)
         {
             return Err(DispatchError::Conflict(format!(
                 "Run `{}` correlation `{}` already has another durable reply",
-                input.run_id.0, input.correlation_id
+                input.run_id.0, delivery.correlation_id
             )));
         }
     }
     Ok(exact)
+}
+
+/// One read-only projection of original intake facts for all storage adapters.
+/// Equal relay copies are one fact; no source or payload is invented by a read.
+#[cfg(any(feature = "durable", test, feature = "test-support"))]
+pub(crate) fn observed_session_resume_input(
+    request: Option<RunDispatch>,
+    run_id: &awaken_agent_contract::agent::run::Id,
+    correlation_id: &str,
+    message_id: &str,
+    inputs: Vec<PendingInput>,
+) -> Result<Option<awaken_dispatch_contract::SessionResumeInputObservation>, DispatchError> {
+    if inputs.is_empty() {
+        return Ok(None);
+    }
+    let request = request.ok_or_else(|| {
+        DispatchError::Rejected("durable Session reply has no original Dispatch source".into())
+    })?;
+    if request.run_id() != run_id
+        || inputs.iter().any(|input| {
+            input.run_id != *run_id
+                || input.thread_id != *request.thread_id()
+                || input
+                    .delivery()
+                    .map_or(true, |delivery| delivery.correlation_id != correlation_id)
+                || input.message_id.trim().is_empty()
+                || input.available_at_ms.is_some()
+        })
+    {
+        return Err(DispatchError::Rejected(
+            "durable Session reply source differs from its original target".into(),
+        ));
+    }
+    if message_id.trim().is_empty() {
+        return Err(DispatchError::Rejected(
+            "reply observation requires an operation identity".into(),
+        ));
+    }
+    // The store owns raw intake consistency, not Runtime consumption. Distinct
+    // ids on one correlation must remain visible so the committed-read owner
+    // can distinguish an already-applied retained A from a competing input.
+    // Equal relay copies are one fact; same-id changed payload still conflicts.
+    let mut unique: Vec<PendingInput> = Vec::new();
+    for input in inputs {
+        if let Some(original) = unique
+            .iter()
+            .find(|original| original.message_id == input.message_id)
+        {
+            validate_session_resume_evidence(original, std::iter::once(&input))?;
+        } else {
+            unique.push(input);
+        }
+    }
+    Ok(Some(
+        awaken_dispatch_contract::SessionResumeInputObservation {
+            request: Box::new(request),
+            inputs: unique,
+        },
+    ))
 }
 
 #[cfg(any(feature = "durable", test, kani))]

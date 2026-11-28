@@ -141,6 +141,39 @@ async fn sqlite_guarded_pair(topology: SqliteTopology) {
 }
 
 #[tokio::test]
+async fn sqlite_separate_files_keep_the_original_guarded_admission() {
+    // S2 canonical separate-file production pairing -> the same original
+    // standing/binding/epoch table, retaining Registry exclusion throughout.
+    let clock = Arc::new(ManualClock::new(10_000_000));
+    let files = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        SqliteDispatchStore::open(
+            files.path().join("dispatch.db").to_str().unwrap(),
+            clock.clone(),
+        )
+        .await
+        .unwrap(),
+    );
+    let directory = SqliteWorkerDirectory::open(files.path().join("worker-registry.db"))
+        .await
+        .unwrap();
+    assert_guarded_admission_follows_standing(
+        "sqlite-separate-files",
+        store.as_ref(),
+        &directory,
+        || {
+            let clock = clock.clone();
+            async move { clock.now_ms() }
+        },
+        |tag, worker| {
+            let store = store.clone();
+            async move { claim_with(store.as_ref(), tag, worker).await }
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn postgres_guarded_admission_follows_incarnation_standing() {
     // The production pairing: Registry and Dispatch on one process pool, the
     // Registry transaction carried into the admission. Database time is the

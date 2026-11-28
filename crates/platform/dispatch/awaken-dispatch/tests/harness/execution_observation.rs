@@ -86,6 +86,27 @@ async fn assert_observation(
         .await
         .unwrap();
     let actual = store.observe_execution(run, thread).await;
+    // F1 a strict original row returns its frozen requirements, F2 a missing
+    // row is unknown, F3 a foreign Thread refuses; none changes queue/attempts.
+    let frozen = store.frozen_placement(run, thread).await;
+    match expected {
+        Ok(Phase::Unavailable) => assert!(frozen.unwrap().is_none(), "F2"),
+        Ok(_) => {
+            let value = frozen.unwrap().unwrap();
+            assert_eq!(
+                value.location,
+                awaken_worker_contract::ExecutionLocation::RemoteRequired,
+                "F1"
+            );
+            assert_eq!(
+                value.runtime_protocol_version,
+                awaken_worker_contract::CURRENT_RUNTIME_PROTOCOL_VERSION,
+                "F1"
+            );
+        }
+        Err(()) => assert!(matches!(frozen, Err(DispatchError::Rejected(_))), "F3"),
+    }
+
     match expected {
         Ok(expected) => assert_eq!(actual.unwrap(), expected),
         Err(()) => assert!(matches!(actual, Err(DispatchError::Rejected(_))), "R6"),

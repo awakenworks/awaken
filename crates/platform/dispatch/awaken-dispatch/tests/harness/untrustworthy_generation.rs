@@ -353,10 +353,12 @@ pub async fn assert_untrustworthy_generation_rows<S, P>(
             message_id: "u8-input".to_string(),
             run_id: RunId("u8-poisoned".into()),
             thread_id: awaken_agent_contract::agent::thread::Id("u8-thread".into()),
-            correlation_id: "u8-ticket".to_string(),
+            payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+                "u8-ticket".to_string(),
+                awaken_runtime_contract::resume::ResumeResult::allow(),
+                Vec::new(),
+            ),
             available_at_ms: None,
-            result: awaken_runtime_contract::resume::ResumeResult::allow(),
-            context_messages: Vec::new(),
         })
         .await
         .unwrap();

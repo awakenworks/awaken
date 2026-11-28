@@ -20,10 +20,10 @@
 
 use crate::dispatch::{no_running_peer, thread_available_for_claim};
 use async_trait::async_trait;
-use awaken_agent_contract::agent::message::Message;
 use awaken_agent_contract::agent::run::Id as RunId;
 use awaken_agent_contract::agent::thread::Id as ThreadId;
 use awaken_runtime_contract::resume::ResumeResult;
+use awaken_scoped_migration::{MigrationBundle, MigrationError};
 use sqlx::Row;
 use sqlx::postgres::PgPool;
 use sqlx::types::Json;
@@ -37,8 +37,8 @@ use crate::postgres_helpers::{
     retry_exhausted_candidate,
 };
 use crate::postgres_identity::{
-    decode_completed_identity, decode_dispatch_completion, decode_live_identity, exact_run_replay,
-    load_completion_events, load_run_identity_evidence, lock_run_identity,
+    decode_admission_observation, decode_completed_identity, decode_live_identity,
+    exact_run_replay, load_completion_events, load_run_identity_evidence, lock_run_identity,
     lock_session_child_admission,
 };
 use crate::{
@@ -133,16 +133,27 @@ pub struct PostgresDispatchStore {
     discovery: tokio::sync::Semaphore,
 }
 
+async fn selected_postgres_bundles(
+    pool: &PgPool,
+) -> Result<(MigrationBundle, MigrationBundle), StoreError> {
+    let v15_checksum = published_checksum(pool, BUNDLE_ID, 15).await?;
+    let v7_checksum = published_checksum(pool, CONVERGED_BUNDLE_ID, 7).await?;
+    postgres_bundles(v15_checksum.as_deref(), v7_checksum.as_deref())
+        .map_err(|error| StoreError::Migrate(error.to_string()))
+}
+
+fn postgres_bundles(
+    v15_checksum: Option<&str>,
+    v7_checksum: Option<&str>,
+) -> Result<(MigrationBundle, MigrationBundle), MigrationError> {
+    Ok((
+        selected_dispatch_bundle(v15_checksum)?,
+        selected_converged_dispatch_bundle(v7_checksum)?,
+    ))
+}
+
 pub(super) async fn migrate(pool: &PgPool) -> Result<(), StoreError> {
-    let published =
-        selected_dispatch_bundle(published_checksum(pool, BUNDLE_ID, 15).await?.as_deref())
-            .map_err(|err| StoreError::Migrate(err.to_string()))?;
-    let converged = selected_converged_dispatch_bundle(
-        published_checksum(pool, CONVERGED_BUNDLE_ID, 7)
-            .await?
-            .as_deref(),
-    )
-    .map_err(|err| StoreError::Migrate(err.to_string()))?;
+    let (published, converged) = selected_postgres_bundles(pool).await?;
     let runner =
         awaken_scoped_migration::postgres::PostgresMigrationRunner::with_prefix(pool.clone(), NS)
             .map_err(|err| StoreError::Migrate(err.to_string()))?;
@@ -158,15 +169,7 @@ pub(super) async fn migrate(pool: &PgPool) -> Result<(), StoreError> {
 }
 
 pub(super) async fn verify_schema(pool: &PgPool) -> Result<(), StoreError> {
-    let published =
-        selected_dispatch_bundle(published_checksum(pool, BUNDLE_ID, 15).await?.as_deref())
-            .map_err(|err| StoreError::Migrate(err.to_string()))?;
-    let converged = selected_converged_dispatch_bundle(
-        published_checksum(pool, CONVERGED_BUNDLE_ID, 7)
-            .await?
-            .as_deref(),
-    )
-    .map_err(|err| StoreError::Migrate(err.to_string()))?;
+    let (published, converged) = selected_postgres_bundles(pool).await?;
     let runner =
         awaken_scoped_migration::postgres::PostgresMigrationRunner::with_prefix(pool.clone(), NS)
             .map_err(|err| StoreError::Migrate(err.to_string()))?;
@@ -358,7 +361,19 @@ async fn admit_session_child(
     ensure_session_child_capacity(request, admission, known)
 }
 
+mod migration_profiles;
+
 impl PostgresDispatchStore {
+    /// Read the PostgreSQL profiles of the selected published and convergence histories.
+    pub fn postgres_migration_profiles(
+        baseline: Option<&awaken_scoped_migration::MigrationReleaseBaseline>,
+    ) -> Result<
+        Vec<awaken_scoped_migration::MigrationReleaseProfile>,
+        awaken_scoped_migration::MigrationError,
+    > {
+        migration_profiles::postgres_migration_profiles(baseline)
+    }
+
     /// Connect and apply the dispatch-schema migrations.
     ///
     /// `max_connections` is deployment policy resolved by the composition root.
@@ -443,14 +458,40 @@ impl PostgresDispatchStore {
         claim: &RunClaim,
         required_status: &'static str,
     ) -> Result<Option<CommitEpochGuard>, DispatchError> {
-        let mut tx = self.pool.begin().await.map_err(store_error)?;
-        let observation = lock_claim_row(&mut tx, claim, required_status).await?;
-        Ok(observation.map(|observation| {
-            CommitEpochGuard::new_releasing(
-                async move { tx.rollback().await.map_err(|error| error.to_string()) },
+        let owner = awaken_sql_storage::PgTransactionOwner::begin_repeatable_read(&self.pool)
+            .await
+            .map_err(|error| DispatchError::unavailable(error.to_string()))?;
+        let resource = owner.resource();
+        let request = {
+            let mut connection = resource
+                .borrow_same_source(&self.pool)
+                .await
+                .map_err(|error| DispatchError::unavailable(error.to_string()))?;
+            lock_claim_row(&mut connection, claim, required_status).await?
+        };
+        let Some(observation) = request else {
+            owner
+                .finish()
+                .await
+                .map_err(|error| DispatchError::unavailable(error.to_string()))?;
+            return Ok(None);
+        };
+        Ok(Some(migration_profiles::with_claimed_operator_reads(
+            CommitEpochGuard::new_releasing_with_resource(
+                resource.clone(),
+                async move {
+                    owner
+                        .finish()
+                        .await
+                        .map(|_| ())
+                        .map_err(|error| error.to_string())
+                },
                 observation,
-            )
-        }))
+            ),
+            resource,
+            self.pool.clone(),
+            claim.run_id.clone(),
+        )))
     }
 }
 

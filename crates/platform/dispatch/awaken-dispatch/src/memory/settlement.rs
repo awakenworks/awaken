@@ -60,7 +60,7 @@ impl MemoryDispatchStore {
                 let retained_request = state
                     .rows
                     .get(run_id)
-                    .filter(|row| row.request.needs_background_task_control())
+                    .filter(|row| crate::dispatch::retains_completion_request(&row.request))
                     .map(|row| Box::new(row.request.clone()));
                 state.completions.push(CompletionRecord {
                     receipt: DispatchCompletion {

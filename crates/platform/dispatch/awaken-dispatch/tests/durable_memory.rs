@@ -66,6 +66,9 @@ impl DispatchSettlementObserver for RecordingSettlementObserver {
         claim: &RunClaim,
         committed_state: &RunState,
         cancellation_requested: bool,
+        _prefix: Option<
+            std::sync::Arc<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
+        >,
     ) -> Result<(), DispatchSettlementError> {
         self.observed.lock().unwrap().push((
             dispatch.run_id().0.clone(),
@@ -507,6 +510,16 @@ struct ExpiringOwnershipAttemptExecutor {
 
 #[async_trait::async_trait]
 impl RunExecutor for OwnershipCheckingAttemptExecutor {
+    fn capabilities_for_activation(
+        &self,
+        _activation: &awaken_runtime_contract::RunActivation,
+    ) -> awaken_runtime_contract::execution::Result<
+        awaken_runtime_contract::execution::ExecutorCapabilities,
+    > {
+        // Fixed ownership probe; retain its existing control declaration without entering the attempt.
+        Ok(self.capabilities())
+    }
+
     async fn execute(
         &self,
         activation: RunActivation,
@@ -554,6 +567,16 @@ impl RunAttemptExecutor for OwnershipCheckingAttemptExecutor {
 
 #[async_trait::async_trait]
 impl RunExecutor for CredentialCheckingCancelExecutor {
+    fn capabilities_for_activation(
+        &self,
+        _activation: &awaken_runtime_contract::RunActivation,
+    ) -> awaken_runtime_contract::execution::Result<
+        awaken_runtime_contract::execution::ExecutorCapabilities,
+    > {
+        // Fixed cancellation fixture; this read neither executes nor realizes credentials.
+        Ok(self.capabilities())
+    }
+
     async fn execute(
         &self,
         _activation: RunActivation,
@@ -602,6 +625,16 @@ impl RunAttemptExecutor for CredentialCheckingCancelExecutor {
 
 #[async_trait::async_trait]
 impl RunExecutor for ExpiringOwnershipAttemptExecutor {
+    fn capabilities_for_activation(
+        &self,
+        _activation: &awaken_runtime_contract::RunActivation,
+    ) -> awaken_runtime_contract::execution::Result<
+        awaken_runtime_contract::execution::ExecutorCapabilities,
+    > {
+        // Fixed ownership-expiry fixture; capability observation never samples its clock.
+        Ok(self.capabilities())
+    }
+
     async fn execute(
         &self,
         _activation: RunActivation,
@@ -653,6 +686,16 @@ impl RecordingAttemptExecutor {
 
 #[async_trait::async_trait]
 impl RunExecutor for RecordingAttemptExecutor {
+    fn capabilities_for_activation(
+        &self,
+        _activation: &awaken_runtime_contract::RunActivation,
+    ) -> awaken_runtime_contract::execution::Result<
+        awaken_runtime_contract::execution::ExecutorCapabilities,
+    > {
+        // Fixed recorded attempt; capability observation does not alter the existing execute counters.
+        Ok(self.capabilities())
+    }
+
     async fn execute(
         &self,
         activation: RunActivation,
@@ -687,6 +730,16 @@ impl RunAttemptExecutor for RecordingAttemptExecutor {
 
 #[async_trait::async_trait]
 impl RunExecutor for LiveBoundaryAttemptExecutor {
+    fn capabilities_for_activation(
+        &self,
+        _activation: &awaken_runtime_contract::RunActivation,
+    ) -> awaken_runtime_contract::execution::Result<
+        awaken_runtime_contract::execution::ExecutorCapabilities,
+    > {
+        // Fixed shared-boundary fixture; retain its existing attempt-local control declaration.
+        Ok(self.capabilities())
+    }
+
     async fn execute(
         &self,
         activation: RunActivation,
@@ -708,8 +761,10 @@ impl RunExecutor for LiveBoundaryAttemptExecutor {
             &context,
             &activation.run_id,
             &[],
+            None,
+            awaken_runtime_contract::boundary::BoundaryObservationScope::ModelCompletion,
         ) {
-            awaken_runtime_contract::boundary::BoundaryOutcome::Continue { fold }
+            awaken_runtime_contract::boundary::BoundaryOutcome::Continue { fold, .. }
             | awaken_runtime_contract::boundary::BoundaryOutcome::Await { fold, .. } => fold,
             awaken_runtime_contract::boundary::BoundaryOutcome::Idle => Vec::new(),
         };

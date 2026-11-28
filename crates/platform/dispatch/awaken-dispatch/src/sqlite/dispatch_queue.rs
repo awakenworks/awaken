@@ -95,11 +95,12 @@ async fn select_claim_band(
     // ADR-0022 single writer is an open-Run fence: an Awaiting Run keeps
     // ownership until its exact reply/cancel resumes that same row.
     let thread_available = thread_available_for_claim(p);
+    let pe_due_1 = due_delivery_sql("pe", "?1");
     let wake = format!(
         "SELECT d.run_id, d.request, d.cancel_requested, d.lease_epoch FROM {p}_dispatch d \
          WHERE {physical_eligible} AND d.status = 'awaiting' AND (d.cancel_requested = 1 OR EXISTS ( \
              SELECT 1 FROM {p}_pending pe WHERE pe.run_id = d.run_id \
-         AND (pe.available_at IS NULL OR pe.available_at <= ?1))) \
+         AND {pe_due_1})) \
          AND {thread_available} AND {retry_due} AND {local_eligible} \
          ORDER BY d.cancel_requested DESC, d.created_at"
     );
@@ -539,13 +540,14 @@ impl awaken_dispatch_contract::DispatchClaims for SqliteDispatchStore {
         let mut tx = immediate(&mut conn).await?;
         refuse_untrustworthy_expired_leases(&mut tx, p, now_ms).await?;
         let thread_available = thread_available_for_claim(p);
+        let pe_due_1 = due_delivery_sql("pe", "?1");
         let sql = format!(
             "SELECT d.run_id, d.request, d.sandbox, d.worker_assignment, d.status, d.cancel_requested, d.lease_epoch FROM {p}_dispatch d WHERE \
              ((d.status IN ('reserved', 'reservation_running') AND \
                d.lease_until IS NOT NULL AND d.lease_until <= ?1 AND {}) OR \
              (d.status = 'running' AND d.lease_until IS NOT NULL AND d.lease_until <= ?1) OR \
              (d.status = 'awaiting' AND (d.cancel_requested = 1 OR EXISTS (SELECT 1 FROM {p}_pending pe \
-               WHERE pe.run_id = d.run_id AND (pe.available_at IS NULL OR pe.available_at <= ?1)) \
+               WHERE pe.run_id = d.run_id AND {pe_due_1}) \
                ) AND {thread_available}) OR \
              (d.status = 'pending' AND {thread_available})) \
              AND (d.retry_not_before IS NULL OR d.retry_not_before <= ?1) \
@@ -884,8 +886,7 @@ impl awaken_dispatch_contract::DispatchExecution for SqliteDispatchStore {
         claim: &RunClaim,
         _binding: Option<&awaken_dispatch_contract::dispatch::AttemptExecutionBinding>,
     ) -> Result<AttemptAdmission, DispatchError> {
-        let now_ms = self.clock.now_ms();
-        self.admit_physical_attempt(claim, now_ms, false, _binding)
+        self.admit_physical_attempt(claim, false, _binding, None)
             .await
     }
 
@@ -894,8 +895,7 @@ impl awaken_dispatch_contract::DispatchExecution for SqliteDispatchStore {
         claim: &RunClaim,
         _binding: Option<&awaken_dispatch_contract::dispatch::AttemptExecutionBinding>,
     ) -> Result<AttemptAdmission, DispatchError> {
-        let now_ms = self.clock.now_ms();
-        self.admit_physical_attempt(claim, now_ms, true, _binding)
+        self.admit_physical_attempt(claim, true, _binding, None)
             .await
     }
 
@@ -917,7 +917,6 @@ impl awaken_dispatch_contract::DispatchExecution for SqliteDispatchStore {
         let (_authority, mut conn) = self.with_conn().await?;
         release_claim_transaction(
             &mut conn,
-            NS,
             claim,
             None,
             awaken_dispatch_contract::ReleasedAttempt::Unspent,
@@ -940,7 +939,6 @@ impl awaken_dispatch_contract::DispatchExecution for SqliteDispatchStore {
         let (_authority, mut conn) = self.with_conn().await?;
         release_claim_transaction(
             &mut conn,
-            NS,
             claim,
             Some(retry_not_before),
             awaken_dispatch_contract::ReleasedAttempt::Unspent,
@@ -964,7 +962,6 @@ impl awaken_dispatch_contract::DispatchExecution for SqliteDispatchStore {
         let (_authority, mut conn) = self.with_conn().await?;
         release_claim_transaction(
             &mut conn,
-            NS,
             claim,
             Some(retry_not_before),
             awaken_dispatch_contract::ReleasedAttempt::Failed { max_attempts },
@@ -1007,7 +1004,7 @@ async fn insert_completion(
     .bind(&request.thread_id().0)
     .bind(request.session_thread_id.as_ref().map(|thread| &thread.0))
     .bind(i64::from(cancellation_requested))
-    .bind(request.needs_background_task_control().then(|| serde_json::to_string(request))
+    .bind(crate::dispatch::retains_completion_request(request).then(|| serde_json::to_string(request))
         .transpose().map_err(|error| DispatchError::Unavailable(error.to_string()))?)
     .execute(tx)
     .await
@@ -1028,7 +1025,6 @@ impl awaken_dispatch_contract::DispatchSettlement for SqliteDispatchStore {
         let consumed = consumed.to_vec();
         let now_ms = self.clock.now_ms();
         let (_authority, mut conn) = self.with_conn().await?;
-        let p = NS;
         let epoch_i64 = durable_i64("dispatch lease epoch", epoch)?;
         let mut tx = immediate(&mut conn).await?;
         let authority: Option<(
@@ -1161,7 +1157,6 @@ impl awaken_dispatch_contract::DispatchSettlement for SqliteDispatchStore {
         }
         insert_operation(
             &mut tx,
-            p,
             &DispatchOperation::Settled { claim, outcome },
             now_ms,
         )
@@ -1201,7 +1196,6 @@ impl awaken_dispatch_contract::DispatchMaintenance for SqliteDispatchStore {
         for row in candidates {
             if dead_letter_expired_lease(
                 &mut tx,
-                p,
                 row,
                 LeaseLossReason::RetryExhausted,
                 expired_before_ms,
@@ -1331,7 +1325,6 @@ impl awaken_dispatch_contract::DispatchAdministration for SqliteDispatchStore {
         let run_id = run_id.0.clone();
         let now_ms = self.clock.now_ms();
         let (_authority, mut conn) = self.with_conn().await?;
-        let p = NS;
         let mut tx = immediate(&mut conn).await?;
         let current: Option<(String, String, Option<String>, i64, i64)> = sqlx::query_as("SELECT thread_id, status, lease_owner, lease_epoch, cancel_requested FROM runtime_dispatch \
              WHERE run_id = ?1 AND status IN \
@@ -1373,7 +1366,6 @@ impl awaken_dispatch_contract::DispatchAdministration for SqliteDispatchStore {
                 let (_, _, owner, epoch, _) = current.as_ref().expect("current exists");
                 insert_operation(
                     &mut tx,
-                    p,
                     &DispatchOperation::LeaseLost {
                         claim: RunClaim {
                             run_id: RunId(run_id.clone()),

@@ -480,7 +480,7 @@ async fn postgres_pending_mutations_lock_revision_before_effect_and_preserve_exh
             let row = row.unwrap();
             assert_eq!(row.revision, 2, "R1 exactly one successor");
             assert_eq!(
-                row.input.result,
+                row.input.delivery().unwrap().result,
                 ResumeResult::Input(
                     if edited == CasOutcome::Applied {
                         "left"
@@ -1008,10 +1008,12 @@ async fn durable_submit_awaits_then_delivered_decision_resumes_on_postgres() {
                 message_id: "msg-1".to_string(),
                 run_id: RunId("run-1".to_string()),
                 thread_id: ThreadId(THREAD.to_string()),
-                correlation_id: TICKET.to_string(),
+                payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+                    TICKET.to_string(),
+                    ResumeResult::allow(),
+                    Vec::new(),
+                ),
                 available_at_ms: None,
-                result: ResumeResult::allow(),
-                context_messages: Vec::new(),
             },
             harness::clock(0),
         )

@@ -39,6 +39,16 @@ struct UncertainScheduledExecutor(
 
 #[async_trait::async_trait]
 impl RunExecutor for UncertainScheduledExecutor {
+    fn capabilities_for_activation(
+        &self,
+        activation: &awaken_runtime_contract::RunActivation,
+    ) -> awaken_runtime_contract::execution::Result<
+        awaken_runtime_contract::execution::ExecutorCapabilities,
+    > {
+        // Preserve the wrapped real Runtime selection before the fixture observes its physical effect.
+        self.0.capabilities_for_activation(activation)
+    }
+
     async fn execute(
         &self,
         activation: awaken_runtime_contract::RunActivation,

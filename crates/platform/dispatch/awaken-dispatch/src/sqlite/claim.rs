@@ -126,12 +126,13 @@ pub(super) async fn claim_exact_transaction_with_mode(
     );
     let thread_available = thread_available_for_claim(prefix);
     let no_running_peer = no_running_peer(prefix);
+    let pe_due_2 = due_delivery_sql("pe", "?2");
     let eligibility = match mode {
         ExactClaimMode::Runnable => format!(
             "((d.status = 'running' AND d.lease_until IS NOT NULL AND d.lease_until <= ?2) \
              OR (d.status = 'awaiting' AND (d.cancel_requested = 1 OR EXISTS ( \
                SELECT 1 FROM {prefix}_pending pe WHERE pe.run_id = d.run_id \
-               AND (pe.available_at IS NULL OR pe.available_at <= ?2))) AND {thread_available}) \
+               AND {pe_due_2})) AND {thread_available}) \
              OR (d.status = 'pending' AND {thread_available})) \
              AND (d.retry_not_before IS NULL \
                   OR d.retry_not_before <= ?2) AND ?3 IS NULL"
@@ -302,7 +303,6 @@ pub(super) async fn claim_exact_transaction_with_mode(
         };
         insert_operation(
             tx,
-            prefix,
             &DispatchOperation::LeaseLost {
                 claim: previous.clone(),
                 reason,
@@ -312,7 +312,6 @@ pub(super) async fn claim_exact_transaction_with_mode(
         .await?;
         insert_operation(
             tx,
-            prefix,
             &DispatchOperation::Reclaimed {
                 previous,
                 claim: claim.clone(),
@@ -323,7 +322,6 @@ pub(super) async fn claim_exact_transaction_with_mode(
     } else {
         insert_operation(
             tx,
-            prefix,
             &DispatchOperation::Claimed {
                 claim: claim.clone(),
             },

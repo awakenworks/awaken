@@ -100,7 +100,7 @@ async fn non_postgres_wrapper_does_not_fabricate_a_checkpoint_authority() {
     // checkpoint at all (compile-fail docs). Required remote transport identity
     // is checked by awaken-coordinator-client's composition tests and HTTP E2E.
     assert!(
-        any_in_memory().await.stream_checkpoint_store().is_none(),
+        any_in_memory().await.stream_checkpoint_source().is_none(),
         "R2"
     );
     let local = Arc::new(AnyCoordinatorDispatch::from_durable_dispatch(Arc::new(
@@ -870,8 +870,9 @@ async fn any_postgres_connect_and_claim() {
     );
 
     let checkpoint = store
-        .stream_checkpoint_store()
-        .expect("Postgres wrapper carries its paired checkpoint store");
+        .stream_checkpoint_source()
+        .expect("Postgres wrapper carries its paired checkpoint store")
+        .store();
     let partial = StreamCheckpoint {
         run_id: "any-checkpoint".to_string(),
         thread_id: "any-thread".to_string(),
@@ -893,8 +894,9 @@ async fn any_postgres_connect_and_claim() {
     .expect("reconnect postgres backend");
     assert_eq!(
         restarted
-            .stream_checkpoint_store()
+            .stream_checkpoint_source()
             .expect("restarted wrapper carries checkpoint store")
+            .store()
             .get("any-checkpoint")
             .await,
         awaken_agent_contract::observation::Observed::Present(partial)
@@ -907,3 +909,130 @@ use awaken_dispatch_contract::{
 };
 
 use awaken_dispatch_testkit::ConformanceDispatch;
+
+async fn placed_claim_wakes_only_on_due_delivery<
+    S: ConformanceDispatch + awaken_dispatch_contract::Inbox + awaken_dispatch_contract::InboxRead,
+>(
+    store: &S,
+    clock: &dyn awaken_dispatch_testkit::ConformanceClock,
+) {
+    // W1 an Awaiting Run whose only due pending input is an Operator is not a
+    // placed-claim candidate; W2 a due Delivery for the same Run wakes it.
+    // The same due-Delivery law as broad, exact, PostgreSQL and object claims.
+    use awaken_agent_contract::agent::operator_input::{OperatorInput, OperatorInputPosition};
+    use awaken_dispatch_contract::{PendingInput, PendingInputPayload};
+    let mut requirements = PlacementRequirements::remote_required();
+    requirements.required_capabilities.insert("cpu".to_string());
+    // An Operator input belongs to a Session Run; its Session affinity is the
+    // request's own frozen Session thread.
+    let request = RunDispatch::new(activation_on("placed-await", "placed-await-thread"))
+        .for_session(awaken_agent_contract::ThreadId(
+            "placed-await-thread".into(),
+        ))
+        .with_placement(requirements)
+        .with_worker_codec_requirements()
+        .with_session_activity_epoch(1);
+    store.enqueue(request.clone()).await.unwrap();
+    let worker = worker_with_load("placed", 0);
+    let workers = vec![worker.clone()];
+    clock.set(0);
+    let claimed = store
+        .claim_placed(&worker, workers.clone(), Arc::new(LeastLoadedPolicy), 100)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .settle(
+            request.run_id(),
+            claimed.lease.epoch(),
+            DispatchOutcome::Awaiting,
+            &[],
+        )
+        .await
+        .unwrap();
+    let input = |id: &str, payload| PendingInput {
+        message_id: id.into(),
+        run_id: request.run_id().clone(),
+        thread_id: request.thread_id().clone(),
+        available_at_ms: None,
+        payload,
+    };
+    assert!(
+        store
+            .append(input(
+                "placed-operator",
+                PendingInputPayload::Operator {
+                    position: OperatorInputPosition {
+                        admitted_revision: 1,
+                        event_ordinal: 0,
+                    },
+                    input: OperatorInput::Pause {},
+                },
+            ))
+            .await
+            .unwrap()
+    );
+    let pending = awaken_dispatch_contract::InboxRead::list(store, request.thread_id())
+        .await
+        .unwrap();
+    assert_eq!(
+        pending
+            .iter()
+            .map(|record| record.input.message_id.as_str())
+            .collect::<Vec<_>>(),
+        ["placed-operator"],
+        "W1 precondition: the Operator input is materialized and due"
+    );
+    // A runnable Pending Run on another Thread ranks after any Awaiting
+    // candidate. An Operator-woken Awaiting candidate would shadow it.
+    let mut other_requirements = PlacementRequirements::remote_required();
+    other_requirements
+        .required_capabilities
+        .insert("cpu".to_string());
+    let other = RunDispatch::new(activation_on("placed-other", "placed-other-thread"))
+        .with_placement(other_requirements)
+        .with_worker_codec_requirements();
+    store.enqueue(other.clone()).await.unwrap();
+    clock.set(1);
+    let selected = store
+        .claim_placed(&worker, workers.clone(), Arc::new(LeastLoadedPolicy), 100)
+        .await
+        .unwrap()
+        .expect("W1 the runnable Pending Run is claimed");
+    assert_eq!(
+        selected.request.run_id(),
+        other.run_id(),
+        "W1 a due Operator input does not wake or shadow an Awaiting Run"
+    );
+    assert!(
+        store
+            .claim_placed(&worker, workers.clone(), Arc::new(LeastLoadedPolicy), 100)
+            .await
+            .unwrap()
+            .is_none(),
+        "W1 the Operator-only Awaiting Run stays unclaimable"
+    );
+    assert!(
+        store
+            .append(input(
+                "placed-delivery",
+                PendingInputPayload::delivery(TICKET.into(), ResumeResult::Continue, Vec::new()),
+            ))
+            .await
+            .unwrap()
+    );
+    let woken = store
+        .claim_placed(&worker, workers, Arc::new(LeastLoadedPolicy), 100)
+        .await
+        .unwrap()
+        .expect("W2 a due Delivery wakes the Awaiting Run");
+    assert_eq!(woken.request.run_id(), request.run_id());
+}
+
+#[tokio::test]
+async fn placed_claim_wakes_only_on_due_delivery_in_memory_and_sqlite() {
+    let clock = awaken_dispatch_testkit::ManualStoreClock::new(0);
+    placed_claim_wakes_only_on_due_delivery(&MemoryDispatchStore::new(clock.clock()), &clock).await;
+    let clock = awaken_dispatch_testkit::ManualStoreClock::new(0);
+    placed_claim_wakes_only_on_due_delivery(&any_in_memory_with_clock(&clock).await, &clock).await;
+}

@@ -930,35 +930,63 @@ impl WorkerIncarnationGuard {
     }
 }
 
+/// Explanation of the SAME Worker eligibility decision used by placement.
+/// It contains no credential material and grants no authority to claim work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerEligibilityRejection {
+    NotReady(crate::WorkerStanding),
+    Capacity,
+    Fingerprint,
+    Incompatible(crate::Incompatibility),
+    Credentials,
+    AcpCapabilities,
+}
+
 impl WorkerSnapshot {
     #[must_use]
     pub fn accepts(&self, requirements: &PlacementRequirements, now_ms: u64) -> bool {
-        let process_and_static_eligible =
-            matches!(self.standing(now_ms), crate::WorkerStanding::Ready)
-                && self.in_flight < self.manifest.capacity.max_concurrent
-                && self.manifest.fingerprint().ok().as_deref()
-                    == Some(self.capability_fingerprint.as_str())
-                && can_claim(&self.manifest, requirements).is_ok();
-        let credential_evidence_satisfied =
-            requirements.required_credentials.iter().all(|required| {
-                self.credential_observations
-                    .iter()
-                    .any(|observation| observation.is_selectable_at(required, now_ms))
-            });
-        let acp_evidence_satisfied =
-            requirements
-                .required_acp_capabilities
+        self.eligibility(requirements, now_ms).is_ok()
+    }
+
+    /// One ordered decision for placement and its read-only explanation.
+    pub fn eligibility(
+        &self,
+        requirements: &PlacementRequirements,
+        now_ms: u64,
+    ) -> Result<(), WorkerEligibilityRejection> {
+        let standing = self.standing(now_ms);
+        if standing != crate::WorkerStanding::Ready {
+            return Err(WorkerEligibilityRejection::NotReady(standing));
+        }
+        if self.in_flight >= self.manifest.capacity.max_concurrent {
+            return Err(WorkerEligibilityRejection::Capacity);
+        }
+        if self.manifest.fingerprint().ok().as_deref() != Some(self.capability_fingerprint.as_str())
+        {
+            return Err(WorkerEligibilityRejection::Fingerprint);
+        }
+        can_claim(&self.manifest, requirements)
+            .map_err(WorkerEligibilityRejection::Incompatible)?;
+        let credentials = requirements.required_credentials.iter().all(|required| {
+            self.credential_observations
                 .iter()
-                .all(|required| {
-                    self.acp_capability_observations
-                        .iter()
-                        .any(|observation| observation.is_selectable_at(required, now_ms))
-                });
-        dynamic_evidence_admits(
-            process_and_static_eligible,
-            credential_evidence_satisfied,
-            acp_evidence_satisfied,
-        )
+                .any(|entry| entry.is_selectable_at(required, now_ms))
+        });
+        let acp = requirements
+            .required_acp_capabilities
+            .iter()
+            .all(|required| {
+                self.acp_capability_observations
+                    .iter()
+                    .any(|entry| entry.is_selectable_at(required, now_ms))
+            });
+        if dynamic_evidence_admits(true, credentials, acp) {
+            Ok(())
+        } else if !credentials {
+            Err(WorkerEligibilityRejection::Credentials)
+        } else {
+            Err(WorkerEligibilityRejection::AcpCapabilities)
+        }
     }
 }
 

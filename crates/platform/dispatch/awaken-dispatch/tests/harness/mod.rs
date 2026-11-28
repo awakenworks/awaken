@@ -577,10 +577,12 @@ pub fn pending(
         message_id: message_id.to_string(),
         run_id: RunId(run.to_string()),
         thread_id: ThreadId(THREAD.to_string()),
-        correlation_id: correlation.to_string(),
+        payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+            correlation.to_string(),
+            result,
+            Vec::new(),
+        ),
         available_at_ms: None,
-        result,
-        context_messages: Vec::new(),
     }
 }
 
@@ -1500,10 +1502,12 @@ pub async fn assert_pending_revision_cas<S: awaken_dispatch::Inbox>(store: &S) {
         message_id: "m1".to_string(),
         run_id: RunId("run-1".to_string()),
         thread_id: thread.clone(),
-        correlation_id: TICKET.to_string(),
+        payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+            TICKET.to_string(),
+            result,
+            Vec::new(),
+        ),
         available_at_ms: None,
-        result,
-        context_messages: Vec::new(),
     };
     store
         .append(input(ResumeResult::Input("a".to_string())))
@@ -1532,7 +1536,7 @@ pub async fn assert_pending_revision_cas<S: awaken_dispatch::Inbox>(store: &S) {
     let records = store.list(&thread).await.unwrap();
     assert_eq!(records[0].revision, 2);
     assert_eq!(
-        records[0].input.result,
+        records[0].input.delivery().unwrap().result,
         ResumeResult::Input("b".to_string())
     );
 
@@ -1578,7 +1582,7 @@ pub async fn assert_pending_revision_cas<S: awaken_dispatch::Inbox>(store: &S) {
         .unwrap();
     assert_eq!(row.revision, 2, "R6 one successor");
     assert_eq!(
-        row.input.result,
+        row.input.delivery().unwrap().result,
         ResumeResult::Input(
             if left == CasOutcome::Applied {
                 "left"
@@ -1607,7 +1611,7 @@ pub async fn assert_pending_revision_cas<S: awaken_dispatch::Inbox>(store: &S) {
             .unwrap();
         assert_eq!(row.revision, 3, "R7 exact edited successor");
         assert_eq!(
-            row.input.result,
+            row.input.delivery().unwrap().result,
             ResumeResult::Input("third".into()),
             "R7 exact bytes"
         );
@@ -1635,10 +1639,12 @@ pub async fn assert_cross_thread_outbox<S: awaken_dispatch::ControlDispatch>(sto
         message_id: "x1".to_string(),
         run_id: RunId("run-2".to_string()),
         thread_id: target.clone(),
-        correlation_id: "c2".to_string(),
+        payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+            "c2".to_string(),
+            ResumeResult::Input("hi".to_string()),
+            Vec::new(),
+        ),
         available_at_ms: None,
-        context_messages: Vec::new(),
-        result: ResumeResult::Input("hi".to_string()),
     };
 
     // Staging is idempotent and does not yet appear as pending on the target.
@@ -1674,10 +1680,12 @@ pub async fn assert_message_idempotency_conflicts<S: awaken_dispatch::ControlDis
         message_id: message_id.to_string(),
         run_id: RunId("run-idempotency".to_string()),
         thread_id: ThreadId("thread-idempotency".to_string()),
-        correlation_id: "correlation-idempotency".to_string(),
+        payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+            "correlation-idempotency".to_string(),
+            ResumeResult::Input(content.to_string()),
+            Vec::new(),
+        ),
         available_at_ms: None,
-        context_messages: Vec::new(),
-        result: ResumeResult::Input(content.to_string()),
     };
 
     let outbox = input("outbox-key", "one");
@@ -1787,10 +1795,12 @@ pub async fn assert_scheduled_due<S: awaken_dispatch::ControlDispatch>(
             message_id: "sched".to_string(),
             run_id: run.clone(),
             thread_id: ThreadId(THREAD.to_string()),
-            correlation_id: TICKET.to_string(),
+            payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+                TICKET.to_string(),
+                ResumeResult::allow(),
+                Vec::new(),
+            ),
             available_at_ms: Some(delivery_at),
-            result: ResumeResult::allow(),
-            context_messages: Vec::new(),
         })
         .await
         .unwrap();
@@ -1852,10 +1862,12 @@ pub async fn assert_millis_boundaries<S: awaken_dispatch::ControlDispatch>(
                 message_id: format!("millis-message-{nth}"),
                 run_id: run.clone(),
                 thread_id: ThreadId(THREAD.to_string()),
-                correlation_id: TICKET.to_string(),
+                payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+                    TICKET.to_string(),
+                    ResumeResult::Input("future".to_string()),
+                    Vec::new(),
+                ),
                 available_at_ms: Some(available_at),
-                context_messages: Vec::new(),
-                result: ResumeResult::Input("future".to_string()),
             })
             .await
             .unwrap();

@@ -95,10 +95,9 @@ fn select_in_physical_band(
             && row.active_attempt.is_some() == occupied
             && row.state == DispatchState::Awaiting
             && retry_deadline_is_due(row, now_ms)
-            && state
-                .pending
-                .iter()
-                .any(|p| &p.input.run_id == run && is_due(&p.input, now_ms))
+            && state.pending.iter().any(|p| {
+                &p.input.run_id == run && (p.input.is_delivery() && is_due(&p.input, now_ms))
+            })
             && !thread_has_claim_blocking_peer(state, run, true)
             && compatible(row)
         {
@@ -179,10 +178,10 @@ pub(super) fn runnable(state: &State, run_id: &RunId, now_ms: u64) -> Option<boo
     }
     if row.state == DispatchState::Awaiting
         && (row.cancellation_requested
-            || state
-                .pending
-                .iter()
-                .any(|pending| pending.input.run_id == *run_id && is_due(&pending.input, now_ms)))
+            || state.pending.iter().any(|pending| {
+                pending.input.run_id == *run_id
+                    && (pending.input.is_delivery() && is_due(&pending.input, now_ms))
+            }))
     {
         return Some(false);
     }

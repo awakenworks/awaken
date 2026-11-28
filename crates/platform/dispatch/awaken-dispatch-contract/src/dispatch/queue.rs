@@ -67,6 +67,18 @@ where
             .into()),
         }
     }
+
+    /// Explicit current physical-attempt selection. The authenticated Worker
+    /// identity is mandatory for a local typed PostgreSQL ingress; a remote
+    /// client without an assertion uses its already configured signer.
+    async fn load_operator_input(
+        &self,
+        claim: &RunClaim,
+        session_work_authority: Option<
+            &awaken_session_application_contract::SessionWorkAuthorityReceipt,
+        >,
+        verified_worker: Option<&awaken_worker_contract::WorkerIdentity>,
+    ) -> Result<crate::OperatorInputRecovery, OperationError>;
 }
 
 /// One operational observation from the canonical Dispatch store.
@@ -559,6 +571,24 @@ pub trait DispatchMaintenance: Send + Sync {
 /// ```
 #[async_trait]
 pub trait SessionRunAdmissionReads: Send + Sync {
+    /// Preserve Outbox/Inbox source locations at the original atomic read,
+    /// without claiming, relaying, consuming or proving application.
+    async fn observe_session_operator_input(
+        &self,
+        run_id: &RunId,
+        message_id: &str,
+    ) -> Result<SessionOperatorInputObservation, DispatchError>;
+
+    /// Read full original Outbox/Inbox evidence at one snapshot. Selection by
+    /// id OR exact Run/correlation retains conflicting evidence; it never
+    /// stages, claims, relays, consumes or proves a resume commit.
+    async fn observe_session_resume_input(
+        &self,
+        run_id: &RunId,
+        correlation_id: &str,
+        message_id: &str,
+    ) -> Result<Option<SessionResumeInputObservation>, DispatchError>;
+
     /// Observe this exact Run's original request or retained completion in one
     /// store snapshot. This never claims, writes, consumes a cursor or authorizes
     /// replay. Missing is not historical nonexecution; legacy absent fields stay

@@ -29,7 +29,6 @@ pub(super) const EXPIRED_LEASE_COLUMNS: &str = "run_id, lease_owner, lease_epoch
 /// moved; the caller's transaction commits it with its two operational facts.
 pub(super) async fn dead_letter_expired_lease(
     tx: &mut SqliteConnection,
-    p: &str,
     row: ExpiredLeaseRow,
     reason: LeaseLossReason,
     dead_lettered_at_ms: u64,
@@ -92,7 +91,6 @@ pub(super) async fn dead_letter_expired_lease(
     };
     insert_operation(
         tx,
-        p,
         &DispatchOperation::LeaseLost {
             claim: claim.clone(),
             reason,
@@ -102,7 +100,6 @@ pub(super) async fn dead_letter_expired_lease(
     .await?;
     insert_operation(
         tx,
-        p,
         &DispatchOperation::DeadLettered {
             claim,
             attempt_count: durable_u64("dispatch attempt count", attempt_count)?,
@@ -145,7 +142,6 @@ pub(super) async fn refuse_untrustworthy_expired_leases(
         let run_id = row.0.clone();
         if dead_letter_expired_lease(
             tx,
-            p,
             row,
             LeaseLossReason::LeaseGenerationIntegrityViolated,
             now_ms,

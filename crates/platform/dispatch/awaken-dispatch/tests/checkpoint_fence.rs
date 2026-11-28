@@ -56,7 +56,9 @@ async fn replacement_fences_stale_checkpoint_put_and_delete() {
         .unwrap();
     let inner = Arc::new(MemoryStreamCheckpointStore::new());
     let first_store = FencedStreamCheckpointStore::new(
-        Some(inner.clone()),
+        Some(awaken_dispatch_execution::CheckpointSource::unshared(
+            inner.clone(),
+        )),
         dispatch.clone(),
         RunClaim::from(&first.lease),
     );
@@ -73,7 +75,9 @@ async fn replacement_fences_stale_checkpoint_put_and_delete() {
         .unwrap()
         .unwrap();
     let second_store = FencedStreamCheckpointStore::new(
-        Some(inner.clone()),
+        Some(awaken_dispatch_execution::CheckpointSource::unshared(
+            inner.clone(),
+        )),
         dispatch,
         RunClaim::from(&second.lease),
     );

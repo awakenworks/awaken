@@ -53,6 +53,52 @@ impl awaken_dispatch_contract::DispatchAttemptRecordReads for PostgresDispatchSt
     }
 }
 
+async fn session_resume_inputs_on_connection(
+    conn: &mut sqlx::PgConnection,
+    run_id: &RunId,
+    correlation_id: &str,
+    message_id: &str,
+    lock_rows: bool,
+) -> Result<Vec<PendingInput>, DispatchError> {
+    let p = NS;
+    let locking = if lock_rows { "FOR UPDATE" } else { "" };
+    let mut evidence = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT payload FROM {p}_outbox \
+             WHERE message_id = $1 OR (payload ->> 'run_id' = $2 \
+             AND payload -> 'payload' ->> 'correlation_id' = $3) {locking}"
+    )))
+    .bind(message_id)
+    .bind(&run_id.0)
+    .bind(correlation_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(store_error)?
+    .into_iter()
+    .map(|row| {
+        row.try_get::<Json<PendingInput>, _>("payload")
+            .map(|Json(input)| input)
+            .map_err(store_error)
+    })
+    .collect::<Result<Vec<_>, _>>()?;
+    let pending_ids = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+        "SELECT message_id FROM {p}_pending \
+             WHERE message_id = $1 OR \
+             (run_id = $2 AND payload ->> 'correlation_id' = $3) {locking}"
+    )))
+    .bind(message_id)
+    .bind(&run_id.0)
+    .bind(correlation_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(store_error)?;
+    for message_id in pending_ids {
+        if let Some(pending) = load_pending_input(&mut *conn, p, &message_id).await? {
+            evidence.push(pending);
+        }
+    }
+    Ok(evidence)
+}
+
 #[async_trait]
 impl DispatchOperationalFeed for PostgresDispatchStore {
     async fn events_after(
@@ -89,8 +135,11 @@ impl Inbox for PostgresDispatchStore {
         expected_revision: u64,
     ) -> Result<CasOutcome, DispatchError> {
         let mut tx = self.pool.begin().await.map_err(store_error)?;
+        let revision = current_revision(&mut tx, message_id).await?;
+        let current = load_pending_input(&mut *tx, NS, message_id).await?;
         let outcome = match plan_pending_input_mutation(
-            current_revision(&mut tx, message_id).await?,
+            current.as_ref().is_none_or(PendingInput::is_delivery),
+            revision,
             expected_revision,
             PendingInputMutation::Retract,
             i64::MAX as u64,
@@ -119,8 +168,11 @@ impl Inbox for PostgresDispatchStore {
         result: ResumeResult,
     ) -> Result<CasOutcome, DispatchError> {
         let mut tx = self.pool.begin().await.map_err(store_error)?;
+        let revision = current_revision(&mut tx, message_id).await?;
+        let current = load_pending_input(&mut *tx, NS, message_id).await?;
         let outcome = match plan_pending_input_mutation(
-            current_revision(&mut tx, message_id).await?,
+            current.as_ref().is_none_or(PendingInput::is_delivery),
+            revision,
             expected_revision,
             PendingInputMutation::Edit,
             i64::MAX as u64,
@@ -129,11 +181,15 @@ impl Inbox for PostgresDispatchStore {
         {
             PendingInputMutationPlan::Unchanged(outcome) => outcome,
             PendingInputMutationPlan::Edit { next_revision } => {
+                let mut input = current.ok_or_else(|| {
+                    DispatchError::Unavailable("mutable pending input disappeared".into())
+                })?;
+                input.delivery_mut()?.result = result;
                 sqlx::query(
-                    "UPDATE runtime_pending SET result = $1, revision = $3 \
+                    "UPDATE runtime_pending SET payload = $1, revision = $3 \
                      WHERE message_id = $2",
                 )
-                .bind(Json(&result))
+                .bind(Json(&input.payload))
                 .bind(message_id)
                 .bind(durable_i64("pending input revision", next_revision)?)
                 .execute(&mut *tx)
@@ -151,40 +207,23 @@ impl Inbox for PostgresDispatchStore {
 #[async_trait]
 impl awaken_dispatch_contract::InboxRead for PostgresDispatchStore {
     async fn list(&self, thread_id: &ThreadId) -> Result<Vec<PendingRecord>, DispatchError> {
-        let rows = sqlx::query("SELECT message_id, run_id, correlation_id, result, context_messages, revision, available_at \
-             FROM runtime_pending WHERE thread_id = $1 ORDER BY created_at")
+        let p = NS;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT message_id, run_id, thread_id, payload, available_at, revision \
+             FROM {p}_pending WHERE thread_id = $1 ORDER BY created_at"
+        )))
         .bind(&thread_id.0)
         .fetch_all(&self.pool)
         .await
         .map_err(store_error)?;
-
         let mut records = Vec::with_capacity(rows.len());
         for row in rows {
-            let message_id: String = row.try_get("message_id").map_err(store_error)?;
-            let run_id: String = row.try_get("run_id").map_err(store_error)?;
-            let correlation_id: String = row.try_get("correlation_id").map_err(store_error)?;
-            let Json(result): Json<ResumeResult> = row.try_get("result").map_err(store_error)?;
-            let context_messages = row
-                .try_get::<Option<Json<Vec<Message>>>, _>("context_messages")
-                .map_err(store_error)?
-                .map(|Json(messages)| messages)
-                .unwrap_or_default();
-            let revision: i64 = row.try_get("revision").map_err(store_error)?;
-            let available_at: Option<i64> = row.try_get("available_at").map_err(store_error)?;
             records.push(PendingRecord {
-                input: PendingInput {
-                    message_id,
-                    run_id: RunId(run_id),
-                    thread_id: thread_id.clone(),
-                    correlation_id,
-                    available_at_ms: available_at
-                        .map(crate::clock::millis_from_db)
-                        .transpose()
-                        .map_err(|err| DispatchError::Rejected(err.to_string()))?,
-                    result,
-                    context_messages,
-                },
-                revision: durable_u64("pending input revision", revision)?,
+                input: crate::postgres_helpers::decode_pending_row(&row)?,
+                revision: durable_u64(
+                    "pending input revision",
+                    row.try_get("revision").map_err(store_error)?,
+                )?,
             });
         }
         Ok(records)
@@ -195,10 +234,12 @@ impl awaken_dispatch_contract::InboxRead for PostgresDispatchStore {
 impl Outbox for PostgresDispatchStore {
     async fn stage(&self, input: PendingInput) -> Result<bool, DispatchError> {
         let input = normalize_pending_millis(input);
-        let result = sqlx::query(
-            "INSERT INTO runtime_outbox (message_id, payload) VALUES ($1, $2) \
-             ON CONFLICT (message_id) DO NOTHING",
-        )
+        input.validate()?;
+        let p = NS;
+        let result = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {p}_outbox (message_id, payload) VALUES ($1, $2) \
+             ON CONFLICT (message_id) DO NOTHING"
+        )))
         .bind(&input.message_id)
         .bind(Json(&input))
         .execute(&self.pool)
@@ -258,6 +299,7 @@ impl Outbox for PostgresDispatchStore {
         .map_err(store_error)?;
 
         let mut relayed = 0;
+        let mut deferred = None;
         for row in staged {
             let message_id: String = row.try_get("message_id").map_err(store_error)?;
             let Json(input): Json<PendingInput> = row.try_get("payload").map_err(store_error)?;
@@ -266,7 +308,17 @@ impl Outbox for PostgresDispatchStore {
             // One transaction per message: idempotent target append, then drop
             // the outbox row. A crash before the delete re-appends (a no-op).
             let mut tx = self.pool.begin().await.map_err(store_error)?;
-            append_pending_transaction(&mut tx, NS, &input).await?;
+            match append_pending_transaction(&mut tx, NS, &input).await {
+                Ok(_) => {}
+                Err(error)
+                    if !input.is_delivery() && matches!(error, DispatchError::Unavailable(_)) =>
+                {
+                    tx.rollback().await.map_err(store_error)?;
+                    deferred.get_or_insert(error);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
             sqlx::query("DELETE FROM runtime_outbox WHERE message_id = $1")
                 .bind(&message_id)
                 .execute(&mut *tx)
@@ -275,7 +327,7 @@ impl Outbox for PostgresDispatchStore {
             tx.commit().await.map_err(store_error)?;
             relayed += 1;
         }
-        Ok(relayed)
+        deferred.map_or(Ok(relayed), Err)
     }
 }
 
@@ -289,7 +341,6 @@ impl awaken_dispatch_contract::SessionContinuationOutbox for PostgresDispatchSto
         session_activity_epoch: Option<u64>,
     ) -> Result<bool, DispatchError> {
         let input = normalize_pending_millis(input);
-        let p = NS;
         let mut tx = self.pool.begin().await.map_err(store_error)?;
         let row = sqlx::query(
             "SELECT request, status, cancel_requested, lease_owner, lease_until \
@@ -318,40 +369,14 @@ impl awaken_dispatch_contract::SessionContinuationOutbox for PostgresDispatchSto
         let lease_owner: Option<String> = row.try_get("lease_owner").map_err(store_error)?;
         let lease_until: Option<i64> = row.try_get("lease_until").map_err(store_error)?;
 
-        let mut evidence = sqlx::query(
-            "SELECT payload FROM runtime_outbox \
-             WHERE message_id = $1 OR (payload ->> 'run_id' = $2 \
-             AND payload ->> 'correlation_id' = $3) FOR UPDATE",
+        let evidence = session_resume_inputs_on_connection(
+            &mut tx,
+            &input.run_id,
+            &input.delivery()?.correlation_id,
+            &input.message_id,
+            true,
         )
-        .bind(&input.message_id)
-        .bind(&input.run_id.0)
-        .bind(&input.correlation_id)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(store_error)?
-        .into_iter()
-        .map(|row| {
-            row.try_get::<Json<PendingInput>, _>("payload")
-                .map(|Json(input)| input)
-                .map_err(store_error)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-        let pending_ids = sqlx::query_scalar::<_, String>(
-            "SELECT message_id FROM runtime_pending \
-             WHERE message_id = $1 OR \
-             (run_id = $2 AND correlation_id = $3) FOR UPDATE",
-        )
-        .bind(&input.message_id)
-        .bind(&input.run_id.0)
-        .bind(&input.correlation_id)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(store_error)?;
-        for message_id in pending_ids {
-            if let Some(pending) = load_pending_input(&mut *tx, p, &message_id).await? {
-                evidence.push(pending);
-            }
-        }
+        .await?;
         let exact = validate_session_resume_evidence(&input, evidence.iter())?;
         if !validate_session_resume_activity_transition(
             request.session_activity_epoch,

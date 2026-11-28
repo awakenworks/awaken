@@ -47,6 +47,15 @@ impl DispatchOperationalFeed for FlakyDispatchStore {
 // never be called: selecting topology itself has zero execution effects.
 #[async_trait::async_trait]
 impl ClaimedCheckpointTransport for FlakyDispatchStore {
+    async fn load_operator_input(
+        &self,
+        _: &RunClaim,
+        _: Option<&awaken_session_application_contract::SessionWorkAuthorityReceipt>,
+        _: Option<&awaken_worker_contract::WorkerIdentity>,
+    ) -> Result<awaken_dispatch_contract::OperatorInputRecovery, DispatchError> {
+        panic!("this original checkpoint/terminal-only fixture cannot read active operator input")
+    }
+
     async fn load_stream_checkpoint(
         &self,
         _: &RunClaim,

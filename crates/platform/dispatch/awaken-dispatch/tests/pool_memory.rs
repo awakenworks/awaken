@@ -1101,6 +1101,16 @@ struct NonQuiescingAttemptExecutor {
 
 #[async_trait]
 impl awaken_runtime_contract::execution::RunExecutor for NonQuiescingAttemptExecutor {
+    fn capabilities_for_activation(
+        &self,
+        _activation: &awaken_runtime_contract::RunActivation,
+    ) -> awaken_runtime_contract::execution::Result<
+        awaken_runtime_contract::execution::ExecutorCapabilities,
+    > {
+        // Fixed quiescence fixture; retain its declaration without entering its pending execution.
+        Ok(self.capabilities())
+    }
+
     async fn execute(
         &self,
         _activation: awaken_runtime_contract::activation::RunActivation,
@@ -1127,6 +1137,16 @@ impl awaken_runtime_contract::execution::RunAttemptExecutor for NonQuiescingAtte
 
 #[async_trait]
 impl awaken_runtime_contract::execution::RunExecutor for OwnershipCancellationAttemptExecutor {
+    fn capabilities_for_activation(
+        &self,
+        _activation: &awaken_runtime_contract::RunActivation,
+    ) -> awaken_runtime_contract::execution::Result<
+        awaken_runtime_contract::execution::ExecutorCapabilities,
+    > {
+        // Fixed ownership-cancellation fixture; this observation cannot signal cancellation.
+        Ok(self.capabilities())
+    }
+
     async fn execute(
         &self,
         _activation: awaken_runtime_contract::activation::RunActivation,
@@ -1175,6 +1195,16 @@ impl awaken_runtime_contract::execution::RunAttemptExecutor
 
 #[async_trait]
 impl awaken_runtime_contract::execution::RunExecutor for BlockingCancelAttemptExecutor {
+    fn capabilities_for_activation(
+        &self,
+        _activation: &awaken_runtime_contract::RunActivation,
+    ) -> awaken_runtime_contract::execution::Result<
+        awaken_runtime_contract::execution::ExecutorCapabilities,
+    > {
+        // Fixed cancellation-only fixture; capability observation never enters its effect.
+        Ok(self.capabilities())
+    }
+
     async fn execute(
         &self,
         _activation: awaken_runtime_contract::activation::RunActivation,
@@ -1507,6 +1537,9 @@ async fn failed_post_commit_observation_relinquishes_and_self_retries() {
             _claim: &RunClaim,
             _committed_state: &RunState,
             _cancellation_requested: bool,
+            _prefix: Option<
+                std::sync::Arc<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
+            >,
         ) -> Result<(), DispatchSettlementError> {
             if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
                 Err(DispatchSettlementError("projection not ready".into()))
@@ -1591,6 +1624,9 @@ async fn unavailable_settlement_observer_does_not_starve_an_independent_thread()
             _claim: &RunClaim,
             _committed_state: &RunState,
             _cancellation_requested: bool,
+            _prefix: Option<
+                std::sync::Arc<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
+            >,
         ) -> Result<(), DispatchSettlementError> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Err(DispatchSettlementError(
@@ -3036,10 +3072,12 @@ async fn staged_cross_thread_delivery_is_relayed_at_least_once() {
         message_id: "xthread-1".to_string(),
         run_id: RunId("run-1".to_string()),
         thread_id: thread.clone(),
-        correlation_id: harness::TICKET.to_string(),
+        payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+            harness::TICKET.to_string(),
+            ResumeResult::allow(),
+            Vec::new(),
+        ),
         available_at_ms: None,
-        result: ResumeResult::allow(),
-        context_messages: Vec::new(),
     };
     pool.send(staged).await.unwrap();
 

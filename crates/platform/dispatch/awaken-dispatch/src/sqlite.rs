@@ -23,7 +23,6 @@ use crate::dispatch::{no_running_peer, thread_available_for_claim};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use awaken_agent_contract::agent::message::Message;
 use awaken_agent_contract::agent::run::Id as RunId;
 use awaken_agent_contract::agent::thread::Id as ThreadId;
 use awaken_runtime_contract::resume::ResumeResult;
@@ -537,7 +536,41 @@ impl SqliteDispatchStore {
                 }
             }
         };
-        Ok(request.map(|observation| CommitEpochGuard::new(guard, observation)))
+        Ok(request.map(|observation| {
+            CommitEpochGuard::new(guard, observation).with_operator_input_reads(
+                {
+                    let pool = self.pool.clone();
+                    let run = claim.run_id.clone();
+                    Arc::new(move || {
+                        let pool = pool.clone();
+                        let run = run.clone();
+                        Box::pin(async move {
+                            let mut connection = pool
+                                .acquire()
+                                .await
+                                .map_err(|error| DispatchError::Rejected(error.to_string()))?;
+                            physical_attempt_on_connection(&mut connection, &run).await
+                        })
+                    })
+                },
+                {
+                    let pool = self.pool.clone();
+                    let run = claim.run_id.clone();
+                    Arc::new(move |message| {
+                        let pool = pool.clone();
+                        let run = run.clone();
+                        Box::pin(async move {
+                            let mut connection = pool
+                                .acquire()
+                                .await
+                                .map_err(|error| DispatchError::Rejected(error.to_string()))?;
+                            observe_operator_input_on_connection(&mut connection, &run, &message)
+                                .await
+                        })
+                    })
+                },
+            )
+        }))
     }
 }
 
@@ -587,9 +620,11 @@ mod migration_history_tests {
         // index; C2 restart after applying V8. Effects: E1 retain exact V7
         // checksum; E2 both effects exist once; E3 reopen creates no receipts.
         // R1=C1 closure -> append index@8; R2=C1 index -> append closure@8;
-        // R3=R1/R2+C2 -> same 12 receipts: V9 records completion cancellation,
+        // R3=R1/R2+C2 -> same 14 receipts: V9 records completion cancellation,
         // V10 adds nullable retained Task source, V11 and V12 record the SQLite
-        // no-ops for Session membership and replayable Worker claims.
+        // no-ops for Session membership and replayable Worker claims, V13 the
+        // SQLite no-op for Session-shard candidates, and V14 closes the pending
+        // Delivery and Operator payload.
         // The task-source upgrade tests
         // own legacy-row/checksum preservation. Unknown V7 is tested separately.
         for index_first in [false, true] {
@@ -643,7 +678,10 @@ mod migration_history_tests {
             .fetch_one(&pool)
             .await
             .unwrap();
-            assert_eq!(receipts, 13, "E3 exact replay");
+            assert_eq!(
+                receipts, 14,
+                "E3 exact replay including replayable-claim V12, shard V13 and closed-input V14"
+            );
             let closed_columns: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM pragma_table_info('runtime_dispatch') WHERE name='active_attempt_closing'",
             )
@@ -700,10 +738,11 @@ mod migration_history_tests {
     async fn store_open_selects_and_converges_the_durable_expanded_history() {
         /* Adapter-selection cause/effect table:
          * Q1 no ledger -> fresh compact history; Q2 exact expanded V15 receipt
-         * with V1..V24 -> finish expanded V25..V29 then apply converged V1..V12;
+         * with V1..V24 -> finish expanded V25..V29 then apply converged V1..V14;
          * Q3 reopen Q2 -> no duplicate columns/triggers or receipts, including
-         * V9 completion cancellation, V10 nullable retained Task source and
-         * SQLite no-op receipts for Session membership and replayable Worker claims.
+         * V9 completion cancellation, V10 nullable retained Task source,
+         * SQLite no-op receipts for Session membership and replayable Worker
+         * claims and Session-shard candidates, and V14 closed pending input.
          * This test owns Q2/Q3; ordinary open-in-memory tests own Q1.
          */
         let directory = tempfile::tempdir().expect("migration database directory");
@@ -746,8 +785,8 @@ mod migration_history_tests {
         .expect("Q2 convergence receipt");
         assert_eq!(published_max, 29, "Q2 expanded terminal");
         assert_eq!(
-            converged_count, 13,
-            "Q2/Q3 seal, paired slot, Thread exclusion, retired epoch, execution binding, retry deadline, entry closure, operation index, completion cancel fact, retained Task source and SQLite no-op receipts for Session membership, replayable Worker claims and Session-shard candidates"
+            converged_count, 14,
+            "Q2/Q3 seal, paired slot, Thread exclusion, retired epoch, execution binding, retry deadline, entry closure, operation index, completion cancel fact, retained Task source, SQLite no-op receipts for Session membership, replayable Worker claims and Session-shard candidates, and V14 closed pending input"
         );
     }
 }
@@ -755,3 +794,32 @@ mod migration_history_tests {
 #[cfg(test)]
 #[path = "sqlite/guarded_admission_tests.rs"]
 mod guarded_admission_tests;
+
+fn decode_admission_observation(
+    run_id: &RunId,
+    row: &SqliteRow,
+) -> Result<awaken_dispatch_contract::SessionRunAdmissionObservation, DispatchError> {
+    use awaken_dispatch_contract::SessionRunAdmissionObservation;
+    if let Some(request) = decode_live_identity(row)? {
+        crate::dispatch::validate_observed_dispatch_key(
+            run_id,
+            &awaken_agent_contract::ThreadId(row.try_get("live_thread_id").map_err(store_error)?),
+            &request,
+        )?;
+        return Ok(SessionRunAdmissionObservation::Live(Box::new(request)));
+    }
+    if decode_completed_identity(row)?.is_some() {
+        let completion = decode_dispatch_completion(row)?;
+        let retained_request = row
+            .try_get::<Option<String>, _>("retained_request_json")
+            .map_err(store_error)
+            .and_then(|json| {
+                crate::dispatch::decode_retained_completion_request(&completion, json.as_deref())
+            });
+        return Ok(SessionRunAdmissionObservation::Completed {
+            completion,
+            retained_request,
+        });
+    }
+    Ok(SessionRunAdmissionObservation::Missing)
+}

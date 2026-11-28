@@ -9,6 +9,8 @@
 
 /// One worker-compatible claim candidate: run id, request, sandbox, previous
 /// assignment, status, cancellation flag and the persisted lease epoch.
+// SQL source: only the existing fixed namespace/column lists or closed test identifiers
+// enter format expressions; business values remain SQL bind parameters (main SQLx 0.9).
 type CompatibleCandidateRow = (
     String,
     String,
@@ -36,11 +38,100 @@ impl awaken_dispatch_contract::DispatchAttemptControl for SqliteDispatchStore {
         &self,
         claim: &RunClaim,
         binding: Option<&AttemptExecutionBinding>,
-        guard: awaken_worker_contract::WorkerIncarnationGuard,
+        mut guard: awaken_worker_contract::WorkerIncarnationGuard,
         handoff: bool,
     ) -> Result<AttemptAdmission, DispatchError> {
-        self.admit_with_registry_transaction(claim, binding, guard, handoff)
-            .await
+        let snapshot = guard.snapshot().clone();
+        if let Err(error) =
+            crate::application::validate_guarded_incarnation_identity(&snapshot, claim, binding)
+        {
+            guard.release().await.map_err(DispatchError::unavailable)?;
+            return Err(error);
+        }
+        let Some((mut registry, pool)) = guard.take_resource::<(
+            awaken_sqlite_pool::EmbeddedTransaction,
+            awaken_sqlite_pool::EmbeddedPool,
+        )>() else {
+            // Memory-backed exclusions keep their original generic path. A
+            // different backend resource is not consumed by take_resource.
+            return crate::application::admit_with_incarnation_guard(
+                self,
+                self.clock.now_ms(),
+                claim,
+                binding,
+                guard,
+                handoff,
+            )
+            .await;
+        };
+        let relation = match self.pool.database_relation(&pool) {
+            Ok(relation) => relation,
+            Err(error) => {
+                registry.rollback().await.map_err(store_error)?;
+                return Err(store_error(error));
+            }
+        };
+        // Preserve the original standing-before-Dispatch-exclusion law for a
+        // known pairing. Unknown is refused as a relationship, never guessed
+        // Different. The SQL core rechecks standing after any separate-file wait.
+        if relation != awaken_sqlite_pool::DatabaseRelation::Unknown
+            && !snapshot.standing(self.clock.now_ms()).holds_authority()
+        {
+            registry.rollback().await.map_err(store_error)?;
+            return Ok(AttemptAdmission::Fenced);
+        }
+        match relation {
+            awaken_sqlite_pool::DatabaseRelation::Same => {
+                // An ordinary Dispatch mutation may own this authority while
+                // waiting for Registry's same database writer. Do not invert
+                // that order: roll back before the original transient source deferral.
+                // Different databases retain their original waiting behavior.
+                let Ok(_authority) = self.authority.try_lock() else {
+                    registry.rollback().await.map_err(store_error)?;
+                    return Err(DispatchError::unavailable(
+                        "SQLite Dispatch authority is busy during guarded admission",
+                    ));
+                };
+                // Registry already holds the database write transaction. Take
+                // only Dispatch's process authority, never its second pool
+                // connection/BEGIN; the original clock hold travels with it.
+                let result = self
+                    .admit_physical_attempt_transaction(
+                        &mut registry,
+                        claim,
+                        self.clock.now_ms(),
+                        handoff,
+                        binding,
+                        Some(&snapshot),
+                    )
+                    .await;
+                match result {
+                    Ok(admission) => {
+                        registry.commit().await.map_err(store_error)?;
+                        Ok(admission)
+                    }
+                    Err(error) => {
+                        registry.rollback().await.map_err(store_error)?;
+                        Err(error)
+                    }
+                }
+            }
+            awaken_sqlite_pool::DatabaseRelation::Different => {
+                // The original separate-file composition retains Registry's
+                // exclusion until Dispatch's canonical slot write settles.
+                let result = self
+                    .admit_physical_attempt(claim, handoff, binding, Some(&snapshot))
+                    .await;
+                registry.rollback().await.map_err(store_error)?;
+                result
+            }
+            awaken_sqlite_pool::DatabaseRelation::Unknown => {
+                registry.rollback().await.map_err(store_error)?;
+                Err(DispatchError::Rejected(
+                    "SQLite guarded admission cannot establish the database relationship".into(),
+                ))
+            }
+        }
     }
 }
 
@@ -87,32 +178,8 @@ impl awaken_dispatch_contract::DispatchControlReads for SqliteDispatchStore {
         &self,
         run_id: &RunId,
     ) -> Result<Option<PhysicalAttempt>, DispatchError> {
-        let run_id = run_id.clone();
-        let (_authority, mut conn) = self.with_conn().await?;
-        let row: Option<crate::dispatch::PhysicalAttemptStorageRow<String>> =
-            sqlx::query_as("SELECT active_attempt_owner, active_attempt_epoch, active_attempt_binding, request, active_attempt_closing FROM runtime_dispatch WHERE run_id = ?1")
-            .bind(&run_id.0)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(store_error)?;
-        let Some((owner, epoch, binding, request_json, closing)) = row else {
-            return Ok(None);
-        };
-        let request: RunDispatch = serde_json::from_str(&request_json).map_err(json_err)?;
-        crate::dispatch::decode_physical_attempt(
-            &run_id,
-            owner,
-            epoch.map(crate::stored_claim_epoch).transpose()?,
-            binding,
-            closing,
-        )
-        .map(|attempt| {
-            attempt.map(|mut attempt| {
-                attempt.thread_id = Some(request.thread_id().clone());
-                attempt.session_thread_id = request.session_thread_id.clone();
-                attempt
-            })
-        })
+        let (_authority, mut connection) = self.with_conn().await?;
+        physical_attempt_on_connection(&mut connection, run_id).await
     }
 
     async fn physical_slot_occupied_guarded(
@@ -212,38 +279,61 @@ impl awaken_dispatch_contract::DispatchControlReads for SqliteDispatchStore {
 
 #[async_trait]
 impl awaken_dispatch_contract::SessionRunAdmissionReads for SqliteDispatchStore {
+    async fn observe_session_operator_input(
+        &self,
+        run_id: &RunId,
+        message_id: &str,
+    ) -> Result<awaken_dispatch_contract::SessionOperatorInputObservation, DispatchError> {
+        use sqlx::Connection as _;
+        let (_authority, mut conn) = self.with_conn().await?;
+        let mut tx = conn.begin().await.map_err(store_error)?;
+        let result = observe_operator_input_on_connection(&mut tx, run_id, message_id).await;
+        tx.rollback().await.map_err(store_error)?;
+        result
+    }
+
+    async fn observe_session_resume_input(
+        &self,
+        run_id: &RunId,
+        correlation_id: &str,
+        message_id: &str,
+    ) -> Result<Option<awaken_dispatch_contract::SessionResumeInputObservation>, DispatchError>
+    {
+        use sqlx::Connection as _;
+        let (_authority, mut conn) = self.with_conn().await?;
+        // A deferred read transaction freezes both sides of relay without
+        // BEGIN IMMEDIATE or a second writer/claim admission.
+        let mut tx = conn.begin().await.map_err(store_error)?;
+        let inputs =
+            session_resume_inputs_on_connection(&mut tx, run_id, correlation_id, message_id)
+                .await?;
+        let row = load_run_identity_evidence(&mut tx, NS, run_id).await?;
+        let request = decode_live_identity(&row)?;
+        if let Some(request) = &request {
+            crate::dispatch::validate_observed_dispatch_key(
+                run_id,
+                &ThreadId(row.try_get("live_thread_id").map_err(store_error)?),
+                request,
+            )?;
+        }
+        let observation = crate::dispatch::observed_session_resume_input(
+            request,
+            run_id,
+            correlation_id,
+            message_id,
+            inputs,
+        );
+        tx.rollback().await.map_err(store_error)?;
+        observation
+    }
+
     async fn observe_session_run_admission(
         &self,
         run_id: &RunId,
     ) -> Result<awaken_dispatch_contract::SessionRunAdmissionObservation, DispatchError> {
-        use awaken_dispatch_contract::SessionRunAdmissionObservation;
         let (_authority, mut conn) = self.with_conn().await?;
         let row = load_run_identity_evidence(&mut conn, NS, run_id).await?;
-        if let Some(request) = decode_live_identity(&row)? {
-            crate::dispatch::validate_observed_dispatch_key(
-                run_id,
-                &ThreadId(row.try_get("live_thread_id").map_err(store_error)?),
-                &request,
-            )?;
-            return Ok(SessionRunAdmissionObservation::Live(Box::new(request)));
-        }
-        if decode_completed_identity(&row)?.is_some() {
-            let completion = decode_dispatch_completion(&row)?;
-            let retained_request = row
-                .try_get::<Option<String>, _>("retained_request_json")
-                .map_err(store_error)
-                .and_then(|json| {
-                    crate::dispatch::decode_retained_completion_request(
-                        &completion,
-                        json.as_deref(),
-                    )
-                });
-            return Ok(SessionRunAdmissionObservation::Completed {
-                completion,
-                retained_request,
-            });
-        }
-        Ok(SessionRunAdmissionObservation::Missing)
+        decode_admission_observation(run_id, &row)
     }
 }
 
@@ -586,13 +676,16 @@ impl awaken_dispatch_contract::DispatchControlClaims for SqliteDispatchStore {
         let mut tx = immediate(&mut conn).await?;
         refuse_untrustworthy_expired_leases(&mut tx, p, now_ms).await?;
         let thread_available = thread_available_for_claim(p);
+        // Only a due closed Delivery wakes an awaiting Run, as every other
+        // claim kernel; queued Operator input is read by its boundary owner.
+        let pe_due_1 = due_delivery_sql("pe", "?1");
         let sql = format!(
             "SELECT d.run_id, d.request, d.sandbox, d.worker_assignment, d.status, d.cancel_requested, d.lease_epoch FROM {p}_dispatch d WHERE \
              ((d.status IN ('reserved', 'reservation_running') AND \
                d.lease_until IS NOT NULL AND d.lease_until <= ?1 AND {}) OR \
              (d.status = 'running' AND d.lease_until IS NOT NULL AND d.lease_until <= ?1) OR \
              (d.status = 'awaiting' AND (d.cancel_requested = 1 OR EXISTS (SELECT 1 FROM {p}_pending pe \
-               WHERE pe.run_id = d.run_id AND (pe.available_at IS NULL OR pe.available_at <= ?1)) \
+               WHERE pe.run_id = d.run_id AND {pe_due_1}) \
                ) AND {thread_available}) OR \
              (d.status = 'pending' AND {thread_available})) \
              AND (d.retry_not_before IS NULL OR d.retry_not_before <= ?1) \
@@ -705,4 +798,61 @@ impl awaken_dispatch_contract::DispatchControlClaims for SqliteDispatchStore {
         tx.commit().await.map_err(store_error)?;
         Ok(claimed)
     }
+}
+
+async fn observe_operator_input_on_connection(
+    connection: &mut SqliteConnection,
+    run_id: &RunId,
+    message_id: &str,
+) -> Result<awaken_dispatch_contract::SessionOperatorInputObservation, DispatchError> {
+    let row = load_run_identity_evidence(&mut *connection, NS, run_id).await?;
+    let source = decode_admission_observation(run_id, &row)?;
+    let staged = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+        "SELECT payload FROM {NS}_outbox WHERE message_id = ?1"
+    )))
+    .bind(message_id)
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(store_error)?
+    .into_iter()
+    .map(|json| serde_json::from_str::<PendingInput>(&json).map_err(json_err))
+    .collect::<Result<Vec<_>, _>>()?;
+    let materialized = load_pending_input(&mut *connection, NS, message_id)
+        .await?
+        .into_iter()
+        .collect();
+    crate::operator_input::observe_operator_input(run_id, message_id, source, staged, materialized)
+}
+
+async fn physical_attempt_on_connection(
+    connection: &mut SqliteConnection,
+    run_id: &RunId,
+) -> Result<Option<PhysicalAttempt>, DispatchError> {
+    let p = NS;
+    let row: Option<crate::dispatch::PhysicalAttemptStorageRow<String>> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT active_attempt_owner, active_attempt_epoch, active_attempt_binding, request, active_attempt_closing FROM {p}_dispatch WHERE run_id = ?1"
+            )))
+            .bind(&run_id.0)
+            .fetch_optional(&mut *connection)
+            .await
+            .map_err(store_error)?;
+    let Some((owner, epoch, binding, request_json, closing)) = row else {
+        return Ok(None);
+    };
+    let request: RunDispatch = serde_json::from_str(&request_json).map_err(json_err)?;
+    crate::dispatch::decode_physical_attempt(
+        run_id,
+        owner,
+        epoch.map(crate::stored_claim_epoch).transpose()?,
+        binding,
+        closing,
+    )
+    .map(|attempt| {
+        attempt.map(|mut attempt| {
+            attempt.thread_id = Some(request.thread_id().clone());
+            attempt.session_thread_id = request.session_thread_id.clone();
+            attempt
+        })
+    })
 }

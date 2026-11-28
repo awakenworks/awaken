@@ -199,10 +199,12 @@ async fn service_fires_a_scheduled_delivery_when_due() {
             message_id: "sched".to_string(),
             run_id: RunId("run-1".to_string()),
             thread_id: ThreadId(THREAD.to_string()),
-            correlation_id: TICKET.to_string(),
+            payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+                TICKET.to_string(),
+                ResumeResult::allow(),
+                Vec::new(),
+            ),
             available_at_ms: Some(2_000),
-            result: ResumeResult::allow(),
-            context_messages: Vec::new(),
         })
         .await
         .expect("deliver");

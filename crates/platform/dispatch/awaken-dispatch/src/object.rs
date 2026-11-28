@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use awaken_agent_contract::agent::{run::Id as RunId, thread::Id as ThreadId};
 
+#[derive(Clone)]
 pub struct ObjectDispatchPartition {
     objects: Arc<dyn SessionObjectStore>,
     owner: String,
@@ -838,6 +839,32 @@ impl DispatchOperationalFeed for ObjectDispatchPartition {
 
 #[async_trait::async_trait]
 impl SessionRunAdmissionReads for ObjectDispatchPartition {
+    async fn observe_session_operator_input(
+        &self,
+        run_id: &RunId,
+        message_id: &str,
+    ) -> Result<awaken_dispatch_contract::SessionOperatorInputObservation, DispatchError> {
+        self.transact((run_id, message_id), |state, args| {
+            Box::pin(async move { state.observe_session_operator_input(args.0, args.1).await })
+        })
+        .await
+    }
+    async fn observe_session_resume_input(
+        &self,
+        run_id: &RunId,
+        correlation_id: &str,
+        message_id: &str,
+    ) -> Result<Option<awaken_dispatch_contract::SessionResumeInputObservation>, DispatchError>
+    {
+        self.transact((run_id, correlation_id, message_id), |state, args| {
+            Box::pin(async move {
+                state
+                    .observe_session_resume_input(args.0, args.1, args.2)
+                    .await
+            })
+        })
+        .await
+    }
     async fn observe_session_run_admission(
         &self,
         run_id: &RunId,
@@ -960,6 +987,35 @@ impl ObjectDispatchPartition {
             object.payload.as_deref(),
             self.clock.clone(),
         )?;
+        let physical = {
+            let partition = self.clone();
+            let claim = claim.clone();
+            Arc::new(move || {
+                let partition = partition.clone();
+                let claim = claim.clone();
+                Box::pin(async move {
+                    partition
+                        .current_state()
+                        .await?
+                        .exact_claim_operator_physical(&claim, reservation)
+                }) as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>
+            })
+        };
+        let observe = {
+            let partition = self.clone();
+            let claim = claim.clone();
+            Arc::new(move |message: String| {
+                let partition = partition.clone();
+                let claim = claim.clone();
+                Box::pin(async move {
+                    partition.current_state().await?.exact_claim_operator_input(
+                        &claim,
+                        reservation,
+                        &message,
+                    )
+                }) as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>
+            })
+        };
         Ok(state
             .conditional_claim_authority(
                 claim,
@@ -967,7 +1023,32 @@ impl ObjectDispatchPartition {
                 awaken_session_types::SessionPublicationCondition::new(condition.clone())
                     .map_err(DispatchError::unavailable)?,
             )?
-            .map(ClaimAuthority::Conditional))
+            .map(|authority| {
+                ClaimAuthority::Conditional(authority.with_operator_input_reads(physical, observe))
+            }))
+    }
+
+    /// The partition's current published Dispatch state, read without a CAS.
+    async fn current_state(&self) -> Result<super::memory::MemoryDispatchStore, DispatchError> {
+        let observed = self
+            .objects
+            .load(&self.session)
+            .await
+            .map_err(DispatchError::unavailable)?;
+        if observed
+            .as_ref()
+            .is_some_and(|object| object.owner_scope != self.owner)
+        {
+            return Err(DispatchError::Rejected(
+                "Session owner scope mismatch".into(),
+            ));
+        }
+        super::memory::MemoryDispatchStore::from_snapshot(
+            observed
+                .as_ref()
+                .and_then(|object| object.payload.as_deref()),
+            self.clock.clone(),
+        )
     }
 }
 #[async_trait::async_trait]

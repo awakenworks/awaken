@@ -64,6 +64,8 @@ pub use object::ObjectDispatchPartition;
 mod object_router;
 #[cfg(feature = "durable")]
 pub use object_router::ObjectDispatchStore;
+#[cfg(any(feature = "durable", test, feature = "test-support"))]
+mod operator_input;
 #[cfg(feature = "durable")]
 mod postgres;
 #[cfg(feature = "durable")]
@@ -84,6 +86,7 @@ pub use any_factory::{
     connect_postgres_existing as connect_postgres_existing_dispatch_store,
     connect_postgres_existing_with_wake as connect_postgres_existing_dispatch_store_with_wake,
     connect_postgres_with_wake as connect_postgres_dispatch_store_with_wake,
+    from_postgres_store as erase_postgres_dispatch_store,
     open_sqlite as open_sqlite_dispatch_store,
     with_existing_postgres_pool as with_existing_postgres_dispatch_pool,
     with_existing_postgres_pool_and_wake as with_existing_postgres_dispatch_pool_and_wake,
@@ -131,7 +134,7 @@ pub use awaken_dispatch_contract::{
 };
 pub use awaken_dispatch_execution::{AnyDispatchStore, Dispatch};
 pub use awaken_dispatch_execution::{
-    ClaimedCommitCoordinator, ClaimedModelRequestGateFactory, ClaimedRunCommit, ControlDispatch,
+    ClaimedCommitCoordinator, ClaimedRunCommit, ClaimedRunContextFactory, ControlDispatch,
     DEFAULT_LEASE_MS, DispatchPool, DispatchReconciler, DispatchService, DispatchServiceConfig,
     DispatchWorker, FencedStreamCheckpointStore, GuardedRunCommit, InferenceMaterializerFn,
     LiveRunControlError, LiveRunControlService, LocalWakeSignal, PoolDrainFence, PoolShutdown,
@@ -161,7 +164,11 @@ pub use dispatch::{
     SessionChildAdmission, SessionRunReservationActivation, SessionRunReservationOutcome,
     SessionRunReservationResolution, SettleOutcome, SubmitOptions,
 };
+#[cfg(feature = "durable")]
+pub use dispatch_schema::converged_dispatch_bundle;
 pub use dispatch_schema::dispatch_bundle;
+#[cfg(feature = "durable")]
+pub use dispatch_schema::selected_converged_dispatch_bundle;
 #[cfg(feature = "test-support")]
 pub use durable::DispatchTestHarness;
 #[cfg(any(test, feature = "test-support"))]
@@ -171,6 +178,8 @@ pub use postgres::{
     PostgresDispatchStore, PostgresStreamCheckpointStore, StoreError as PostgresStoreError,
     lock_live_running_claim, lock_running_claim_for_commit,
     lock_session_run_reservation_for_admission,
+    observe_operator_input_on_connection as postgres_operator_input_on,
+    physical_attempt_on_connection as postgres_physical_attempt_on,
 };
 #[cfg(feature = "durable")]
 pub use sqlite::{SqliteDispatchStore, StoreError as SqliteStoreError};

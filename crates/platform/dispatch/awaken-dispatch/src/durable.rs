@@ -298,7 +298,7 @@ impl<S: ControlDispatch + awaken_dispatch_contract::DispatchReads + 'static>
 
     /// Deliver durable input to an awaiting run and drive its resume. The input is
     /// appended idempotently (duplicate `message_id` is a no-op), then the worker
-    /// resumes against the committed ticket — but only if `input.correlation_id`
+    /// resumes against the committed ticket — but only if `input` Delivery correlation
     /// matches the run's current ticket; input for a superseded or already-resumed
     /// ticket is dropped, never re-applied (ADR-0010). Returns the run's resulting
     /// state. Only runs submitted durably (with a dispatch row) can be woken this
