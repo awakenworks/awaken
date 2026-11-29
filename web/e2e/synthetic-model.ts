@@ -4,6 +4,7 @@ import { startFakeAnthropic } from "../../e2e/fixtures/fake_anthropic_fixture.mj
 const SYNTHETIC_API_KEY = "sk-synthetic-e2e"; // awaken-allow(secret): (synthetic e2e fixture)
 
 export class SyntheticModelDirectory {
+  constructor(private readonly behavior: string | ((input: any) => any) = "default") {}
   private upstream?: Awaited<ReturnType<typeof startFakeAnthropic>>;
   private baseUrl = "";
 
@@ -14,7 +15,7 @@ export class SyntheticModelDirectory {
     // leaving its durable Session active and starving later browser scenarios.
     // The fixture copies `models` on start; its returned `models` array is the
     // directory it serves on GET /v1/models, so later bindings grow that array.
-    this.upstream = await startFakeAnthropic(SYNTHETIC_API_KEY);
+    this.upstream = await startFakeAnthropic(SYNTHETIC_API_KEY, { behavior: this.behavior });
     this.baseUrl = this.upstream.url;
   }
 

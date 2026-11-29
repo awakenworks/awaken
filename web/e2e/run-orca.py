@@ -25,6 +25,7 @@ import tempfile
 import wave
 
 REPO = Path(__file__).resolve().parents[2]
+WINDOW_MANAGER = os.environ.get("AWAKEN_ORCA_WINDOW_MANAGER", "openbox")
 
 
 def await_condition(check, description, timeout=15):
@@ -116,6 +117,22 @@ def private_session(root):
         if not number.isdigit():
             raise RuntimeError("Xvfb startup failed")
         os.environ["DISPLAY"] = ":" + number
+        # R7 a real private window manager owns activation/deactivation between
+        # browser contexts; bare Xvfb does not supply that desktop lifecycle.
+        # R8 missing/crashed WM -> no acceptance; the same owned-child cleanup
+        # below closes it after the reader/browser, before the private display.
+        manager_binary = Path(shutil.which(WINDOW_MANAGER) or WINDOW_MANAGER)
+        manager_config = manager_binary.parents[2] / "etc/xdg/openbox/rc.xml"
+        manager = launch([str(manager_binary), "--sm-disable", "--config-file",
+                          str(manager_config)], "window-manager.log")
+
+        def manager_ready():
+            observed = subprocess.run(["xprop", "-root", "_NET_SUPPORTING_WM_CHECK"],
+                                      capture_output=True, text=True, check=False)
+            identity = re.search(r"window id # (0x[0-9a-fA-F]+)", observed.stdout)
+            return manager.poll() is None and identity and int(identity[1], 16) != 0
+
+        await_condition(manager_ready, "private window manager readiness")
         subprocess.run(["gsettings", "set", "org.gnome.desktop.a11y.applications",
                         "screen-reader-enabled", "true"], check=True)
         speech = launch(["speech-dispatcher", "-s", "-t", "0", "-C", str(root / "speech"),
@@ -133,8 +150,8 @@ def private_session(root):
                           "mcp-config.spec.ts", "--grep", "Orca acceptance", "--headed",
                           "--output", str(root / "browser-artifacts")], "browser.log")
         result = browser.wait(timeout=360)
-        if reader.poll() is not None or speech.poll() is not None:
-            raise RuntimeError("Reader or synthesizer exited during acceptance")
+        if reader.poll() is not None or speech.poll() is not None or manager.poll() is not None:
+            raise RuntimeError("Reader, synthesizer or window manager exited during acceptance")
     finally:
         for child in reversed(children):
             if child.poll() is None:
@@ -173,6 +190,8 @@ def private_session(root):
     shutil.copy2(REPO / "web/test-results/results.json", root / "results.json")
     (root / "reader-evidence.json").write_text(json.dumps({
         "pass": True, "reader": subprocess.check_output(["orca", "--version"], text=True).strip(),
+        "browser": subprocess.check_output(["google-chrome", "--version"], text=True).strip(),
+        "window_manager": subprocess.check_output([str(manager_binary), "--version"], text=True).strip(),
         "transport": "AT-SPI", "synthesizer": "Speech Dispatcher / espeak-ng", "audio": audio,
         "audio_sink": "ALSA file; not human listening", "human_participants": 0,
         "physical_mobile_devices_tested": 0,
@@ -183,7 +202,7 @@ def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--private-session":
         private_session(Path(sys.argv[2]))
         return
-    for executable in ["Xvfb", "dbus-run-session", "orca", "speech-dispatcher", "pnpm", "gsettings"]:
+    for executable in ["Xvfb", WINDOW_MANAGER, "xprop", "google-chrome", "dbus-run-session", "orca", "speech-dispatcher", "pnpm", "gsettings"]:
         if not shutil.which(executable):
             raise RuntimeError(f"Reader acceptance dependency missing: {executable}")
     root = Path(os.environ.get("AWAKEN_ORCA_ARTIFACT_DIR", Path(tempfile.gettempdir()) / f"awaken-orca-{time.time_ns()}")).resolve()

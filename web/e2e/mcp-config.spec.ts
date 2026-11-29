@@ -1,11 +1,14 @@
-import { test, expect, type Page, type APIRequestContext } from "@playwright/test";
+import { openConsolePreferences } from "../record/support/ui-locators.mjs";
+import { test, expect, type Page, type APIRequestContext, type Locator } from "@playwright/test";
 import { readFileSync } from "node:fs";
 import AxeBuilder from "@axe-core/playwright";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { MANAGED_HEADERS } from "./betas";
 import { workspaceApiPath, workspaceId } from "./workspace";
 import { startTemplateMcp } from "../../e2e/fixtures/template_mcp_fixture.mjs";
 import { startFakeAnthropic } from "../../e2e/fixtures/fake_anthropic_fixture.mjs";
+import { createMcpAccountCredentials, runMcpAccountReadJourney } from "./journeys/mcp-account.mjs";
+import { openAgentConfiguration, openAgentFirstRun, openAgentRunDialog, saveAgentDraft } from "./agent-editor-journey";
 
 const tokenA = randomBytes(24).toString("hex"), tokenB = randomBytes(24).toString("hex");
 const marker = `mcp-ui-${randomBytes(6).toString("hex")}`;
@@ -13,108 +16,257 @@ const runId = randomBytes(4).toString("hex");
 const live = process.env.AWAKEN_UIUX_LIVE === "1";
 const liveKey = live ? process.env.DEEPSEEK_API_KEY : undefined;
 const model = liveKey ? "deepseek-flash" : `mcp-ui-model-${runId}`;
+// Playwright projects share one owned backend but load this module in separate
+// workers. One idempotent Provider route per backend avoids manufacturing two
+// indistinguishable model bindings before the second viewport starts.
+const providerRunId = live && process.env.AWAKEN_E2E_OWNED_DATA_DIR
+  ? createHash("sha256").update(process.env.AWAKEN_E2E_OWNED_DATA_DIR).digest("hex").slice(0, 12)
+  : runId;
 let mcp: Awaited<ReturnType<typeof startTemplateMcp>>;
 let upstream: Awaited<ReturnType<typeof startFakeAnthropic>>;
 let credentialA: string, credentialB: string, vaultB: string;
+let authorCredential: string;
 let serverId: string;
+let providerCredential: string | undefined;
 
 test.beforeAll(async ({ request }) => {
   if (live) expect(liveKey, "live acceptance requires a DeepSeek key; never fall back to a fixture").toBeTruthy();
-  mcp = await startTemplateMcp({ tools: { accounts: ["read_source"] }, records: { accounts: [{ marker }] } }, { accounts: { [tokenA]: "Product", [tokenB]: "Personal" } });
+  if (live) expect(process.env.AWAKEN_E2E_OWNED_DATA_DIR, "live multi-viewport review requires one owned backend identity").toBeTruthy();
+  mcp = await startTemplateMcp({ tools: { accounts: ["read_source"], objects: ["resource.type.history", "resource.type.check", "resource.type.save", "resource.type.select"] }, records: { accounts: [{ marker }], objects: [{ marker: `${marker}-author` }] } }, { accounts: { [tokenA]: "Product", [tokenB]: "Personal" } });
   const providerKey = "mcp-ui-provider-key"; // awaken-allow(secret):
   if (!liveKey) upstream = await startFakeAnthropic(providerKey, { models: [model], behavior: (req: { messages?: { content?: unknown[] }[]; tools?: { name: string }[] }) => {
     const blocks = (req.messages ?? []).flatMap((m) => Array.isArray(m.content) ? m.content : []) as { type?: string }[];
     const results = blocks.filter((b) => b.type === "tool_result");
     if (results.length) return { text: JSON.stringify(results.at(-1)) };
-    const tool = req.tools?.find((t) => t.name.includes("read_source"));
+    const tool = req.tools?.find((t) => t.name.includes("read_source"))
+      ?? req.tools?.find((t) => t.name.includes("resource") && t.name.includes("history"));
     if (!tool) return { text: "No MCP tool available" };
     return { tool: { id: "ui-read", name: tool.name, input: {} } };
   } });
   const workspace = await workspaceId(request);
   const supplied = await request.post(await workspaceApiPath(request, "/v1/config/provider-connections"), { data: {
-    workspace_id: workspace, idempotency_key: `mcp-ui-provider-${runId}`, provider_id: liveKey ? "deepseek" : "anthropic", endpoint_name: `mcp-ui-${runId}`,
+    workspace_id: workspace, idempotency_key: `mcp-ui-provider-${providerRunId}`, provider_id: liveKey ? "deepseek" : "anthropic", endpoint_name: `mcp-ui-${providerRunId}`,
     display_name: "MCP UI test", dialect: liveKey ? "open_ai_chat" : "anthropic_messages", base_url: liveKey ? "https://api.deepseek.com" : `${upstream.url}/v1`, secret: liveKey ?? providerKey, timeout_secs: 120,
   } });
   expect(supplied.ok(), await supplied.text()).toBe(true);
-  for (const [name, token, authType] of [["Product", tokenA, "static_bearer"], ["Personal", tokenB, "mcp_oauth"]]) {
-    const created = await request.post(await workspaceApiPath(request, "/v1/vaults"), { headers: MANAGED_HEADERS, data: { display_name: `${name} UI Vault ${runId}` } });
-    expect(created.ok()).toBe(true); const vault = await created.json(); expect(vault.type).toBe("vault");
-    const result = await request.post(await workspaceApiPath(request, `/v1/vaults/${vault.id}/credentials`), { headers: MANAGED_HEADERS, data: {
-      display_name: `${name} Notion`, auth: { type: authType, mcp_server_url: mcp.servers[0].url, ...(authType === "mcp_oauth" ? { access_token: token } : { token }) },
-    } });
-    expect(result.ok(), await result.text()).toBe(true); const credential = await result.json();
-    if (name === "Product") credentialA = credential.id; else { credentialB = credential.id; vaultB = vault.id; }
-  }
+  providerCredential = ((await supplied.json()) as { credential: { id: string } }).credential.id;
+  const accounts = await createMcpAccountCredentials({
+    request, apiPath: (path: string) => workspaceApiPath(request, path), mcpUrl: mcp.servers[0].url,
+    tokens: { product: tokenA, personal: tokenB }, runId, headers: MANAGED_HEADERS,
+  });
+  credentialA = accounts.product.credentialId;
+  credentialB = accounts.personal.credentialId;
+  vaultB = accounts.personal.vaultId;
+  const authorAccount = await request.post(await workspaceApiPath(request, `/v1/vaults/${vaultB}/credentials`), { headers: MANAGED_HEADERS, data: {
+    display_name: "Objects author", auth: { type: "static_bearer", mcp_server_url: mcp.servers.find((server: { name: string }) => server.name === "objects")!.url, token: tokenB },
+  } });
+  expect(authorAccount.ok(), await authorAccount.text()).toBe(true);
+  authorCredential = (await authorAccount.json()).id;
 });
-test.afterAll(async () => { await mcp?.close(); await upstream?.close(); });
+test.afterAll(async ({ request }) => {
+  // The provider connection outlives this file in the shared backend. Archive its
+  // credential so later suites never route a model request to the closed upstream.
+  if (providerCredential) {
+    const path = await workspaceApiPath(request, `/v1/config/credentials/${providerCredential}`);
+    const current = await request.get(path);
+    expect(current.ok(), await current.text()).toBe(true);
+    const archived = await request.post(`${path}/archive`, { data: { expected_version: (await current.json()).version } });
+    expect(archived.ok(), await archived.text()).toBe(true);
+  }
+  await mcp?.close(); await upstream?.close();
+});
 
 test("MCP catalog config selects an exact account and runs through the real UI", async ({ page, request }) => {
   // Graph: C1 local definition, C2 two matching credentials, C3 selected B,
   // C4 actual probe, C5 exact debug publication, C6 approval. U1 C1+C2 -> both
   // accounts; U2 C3+C4 -> B validation; U3 save/reload -> same default; U4 C5+C6
-  // -> actual B tool invocation/marker; U5 Vault service grouping preserves both.
+  // -> actual B tool invocation/marker plus committed MCP/approval events; U5
+  // Vault service grouping preserves both.
   test.setTimeout(liveKey ? 180_000 : 90_000);
-  serverId = `ui-notion-${Date.now()}`;
   await page.goto("/w/default/mcp");
-  await page.getByRole("button", { name: "Add MCP server", exact: true }).click();
-  const modal = page.getByRole("dialog");
-  await modal.getByLabel("Server ID").fill(serverId);
-  await modal.getByLabel("Display name").fill(`Local Notion UI ${runId}`);
-  await modal.getByLabel("Description").fill("Read account-specific source records.");
-  await modal.getByLabel("MCP URL").fill(mcp.servers[0].url);
-  await modal.getByRole("button", { name: "Save server" }).click();
-  await expect(modal).not.toBeVisible();
-  const accounts = page.getByLabel("Credential account");
-  await expect(accounts.locator(`option[value="${credentialA}"]`)).toContainText("Product Notion");
-  await expect(accounts.locator(`option[value="${credentialB}"]`)).toContainText("Personal Notion");
-  await accounts.selectOption(credentialB);
-  await page.getByRole("button", { name: "Check connection", exact: true }).click();
-  const result = page.getByLabel("Connection test result");
-  await expect(result).toContainText("valid"); await expect(result).toContainText("Personal Notion");
-  await expect(result).toContainText("read_source");
-  await page.screenshot({ path: test.info().outputPath("mcp-configuration.png"), fullPage: true });
-  await page.getByRole("button", { name: "Save default credential" }).click();
-  await expect(page.getByText("Default saved. Existing Agents and Sessions are unchanged.")).toBeVisible();
-  await page.reload(); await page.getByRole("button", { name: new RegExp(`^Local Notion UI ${runId} Read`) }).click();
-  await expect(page.getByLabel("Credential account")).toHaveValue(credentialB);
-  await page.getByRole("button", { name: "Test with an Agent" }).click();
-  await page.getByLabel("Model", { exact: true }).selectOption(model);
-  // Live SSE must be admitted with the same beta as ordinary API calls;
-  // a successful poll cannot conceal a permanently rejected subscription.
-  const streaming = page.waitForResponse((response) => /\/events\/stream$/.test(new URL(response.url()).pathname));
-  await page.getByRole("button", { name: "Start debug session" }).click();
-  await expect(page.getByRole("link", { name: "Open full Session" })).toBeVisible();
-  await page.getByRole("textbox", { name: "Message to agent" }).fill("Call read_source once and return its exact account and marker.");
-  await page.getByRole("button", { name: "Send", exact: true }).click();
-  expect((await streaming).status()).toBe(200);
-  await expect(page.getByRole("button", { name: "Allow", exact: true })).toBeVisible({ timeout: 90_000 });
-  const before = mcp.state.calls.length;
-  await page.getByRole("button", { name: "Allow", exact: true }).click();
-  await expect(page.getByLabel("Session conversation")).toContainText(marker, { timeout: 90_000 });
-  expect(mcp.state.calls.slice(before).some((c: { account: string }) => c.account === "Personal")).toBe(true);
-  // U7 internal spans/usage/confirmation receipts remain in the event log,
-  // while chat presents messages, tool results and actionable approval only.
-  await expect(page.getByLabel("Session conversation")).not.toContainText("[session.usage]");
-  await expect(page.getByLabel("Session conversation")).not.toContainText("[span.model_request_start]");
-  await expect(page.getByLabel("Session conversation")).not.toContainText("requires_action");
-  await test.info().attach("execution-evidence", { body: JSON.stringify({ live, model, selected_account: "Personal", actual_calls: mcp.state.calls.slice(before), source_marker: marker }), contentType: "application/json" });
+  const journey = await runMcpAccountReadJourney({
+    page, request, apiPath: (path: string) => workspaceApiPath(request, path),
+    mcp, marker, model, runId, headers: MANAGED_HEADERS,
+    accounts: { product: { credentialId: credentialA }, personal: { credentialId: credentialB } },
+    onConfigured: async () => { await page.screenshot({ path: test.info().outputPath("mcp-configuration.png"), fullPage: true }); },
+  });
+  serverId = journey.serverId;
+  await test.info().attach("execution-evidence", { body: JSON.stringify({
+    live, model, selected_account: "Personal", session_id: journey.sessionId,
+    actual_calls: journey.actualCalls, source_marker: marker,
+  }), contentType: "application/json" });
   await page.screenshot({ path: test.info().outputPath("mcp-debug-conversation.png"), fullPage: true });
-  const listing = await request.get(await workspaceApiPath(request, "/v1/config/mcp-servers"));
-  expect((await listing.json()).servers.find((s: { key: string }) => s.key === `local:${serverId}`).default_credential.vault_credential_id).toBe(credentialB);
   await page.goto("/w/default/vaults"); await page.getByRole("button", { name: "By MCP service" }).click();
   await expect(page.getByText(new RegExp(`Product Notion · static_bearer · Product UI Vault ${runId}`))).toBeVisible();
   await expect(page.getByText(new RegExp(`Personal Notion · mcp_oauth · Personal UI Vault ${runId}`))).toBeVisible();
   // U6 a selected catalog default seeds the Agent server plus first-run Vault;
   // shared-account opt-in stays false; switching editor stages cannot silently
-  // turn that Session identity into an Agent-wide credential.
+  // turn that Session identity into an Agent-wide credential. U7 the existing
+  // execution-settings disclosure hides details, never their selected value.
   await page.goto(`/w/default/agents/new?mcp=${encodeURIComponent(`local:${serverId}`)}`);
+  // The first-run Vault selection belongs to Test mode's Session start.
+  await openAgentFirstRun(page);
   await expect(page.getByRole("checkbox", { name: new RegExp(`Personal UI Vault.*${vaultB}`) })).toBeChecked();
+  // Sharing the account Agent-wide is an Agent configuration choice, off by default.
+  await openAgentConfiguration(page, "integrations");
   await expect(page.getByRole("checkbox", { name: "Pin this shared account to the Agent for all future Sessions" })).not.toBeChecked();
-  await page.getByRole("tab", { name: "Build", exact: true }).click();
-  await page.getByRole("tab", { name: "Skills & MCP", exact: true }).click();
   await expect(page.getByLabel("Server name")).toHaveValue(serverId);
   await expect(page.getByLabel("Credential account").last()).toHaveValue("");
   expect(vaultB).toBeTruthy(); expect(credentialA).not.toBe(credentialB);
+});
+
+test("controlled-source labels retain the same account-bound MCP result", async ({ page, request }) => {
+  // V1 source is a local controlled service, not a Notion integration; V2
+  // Product and Personal credentials still resolve to the original fixture.
+  // E1 the film's honest labels survive UI save/reload; E2 actual MCP call,
+  // explicit Allow, terminal result marker and exact Session events remain
+  // unchanged; visible content alone is not completion while Agent is working.
+  // E3 the short stable server id belongs to this run, while editorial
+  // milestones are observational and cannot replace those state receipts.
+  // E4 desktop and mobile project workers share one backend-owned Provider
+  // route, so a duplicate same-name model cannot make the second publication
+  // unresolvable; the viewport changes, not the executable model identity.
+  test.setTimeout(liveKey ? 180_000 : 90_000);
+  const storyRun = `${runId}-source`;
+  const accounts = await createMcpAccountCredentials({
+    request, apiPath: (path: string) => workspaceApiPath(request, path), mcpUrl: mcp.servers[0].url,
+    tokens: { product: tokenA, personal: tokenB }, runId: storyRun,
+    headers: MANAGED_HEADERS, credentialLabel: "source",
+  });
+  await page.goto("/w/default/mcp");
+  const journey = await runMcpAccountReadJourney({
+    page, request, apiPath: (path: string) => workspaceApiPath(request, path),
+    mcp, marker, model, accounts, runId: storyRun, headers: MANAGED_HEADERS,
+    credentialLabel: "source", serverDisplayName: `Controlled source ${storyRun}`,
+    serverIdPrefix: "controlled-source",
+    onResult: async () => {
+      // V4: a narrow viewport must retain the first column of the result
+      // without a hidden conversation-wide horizontal scroll. Record only
+      // element geometry, never source values or credential material.
+      const geometry = await page.getByLabel("Session conversation").evaluate((node) => {
+        const box = node.getBoundingClientRect();
+        const header = node.querySelector(".ui-chat-tool__header");
+        const badgeLane = node.querySelector(".ui-chat-tool__badges");
+        return { scrollLeft: node.scrollLeft, scrollWidth: node.scrollWidth, clientWidth: node.clientWidth,
+          header: header ? { display: getComputedStyle(header).display, width: Math.round(header.getBoundingClientRect().width),
+            columns: getComputedStyle(header).gridTemplateColumns } : null,
+          badgeLane: badgeLane ? { display: getComputedStyle(badgeLane).display, width: Math.round(badgeLane.getBoundingClientRect().width) } : null,
+          overflow: [...node.querySelectorAll("*")].flatMap((element) => {
+            const rect = element.getBoundingClientRect();
+            const left = Math.round(rect.left - box.left + node.scrollLeft);
+            const right = Math.round(rect.right - box.left + node.scrollLeft);
+            return right > node.clientWidth + 1
+              ? [{ tag: element.tagName, className: typeof element.className === "string" ? element.className : "",
+                left, right }]
+              : [];
+          }).sort((a, b) => b.right - a.right).slice(0, 15) };
+      });
+      await test.info().attach("conversation-layout", { body: JSON.stringify(geometry), contentType: "application/json" });
+      if (page.viewportSize()!.width <= 390) {
+        expect(geometry.scrollLeft, JSON.stringify(geometry)).toBe(0);
+        expect(geometry.scrollWidth, JSON.stringify(geometry)).toBeLessThanOrEqual(geometry.clientWidth + 1);
+      }
+    },
+  });
+  expect(journey.serverId).toBe(`controlled-source-${storyRun}`);
+  expect(journey.actualCalls.filter((call: { connector: string; name: string; account: string }) =>
+    call.connector === "accounts" && call.name === "read_source" && call.account === "Personal")).toHaveLength(1);
+});
+
+test("discovered Object authoring reuses one exact MCP Agent Session and recovers lost publication", async ({ page, request }) => {
+  // A1 no probe -> no author entry; A2 successful exact three-tool discovery ->
+  // entry. A3 original account/model/environment frozen + actual publication
+  // committed then response lost -> ONE save, same publication revision retry.
+  // A4 create -> exact published narrow ToolSet; A5 approval -> real socket call
+  // with selected account. A6 non-author tools remain disabled, not prompt-only.
+  // A7 discovery was valid but the preparation-time inspection is unavailable
+  // -> zero Agent/publication writes, with account/model/environment fixed.
+  // A8 explicit retry after recovery -> inspect once more, then one original
+  // prepare/save; ambiguous publication retry must not repeat discovery.
+  // MCP/provider here are explicit deterministic fixtures, NOT native Objects
+  // domain persistence or real-LLM authoring acceptance.
+  test.setTimeout(liveKey ? 180_000 : 90_000);
+  const id = `ui-objects-${runId}`;
+  await page.goto("/w/default/mcp");
+  await page.getByRole("button", { name: "Add MCP server", exact: true }).click();
+  const modal = page.getByRole("dialog");
+  await modal.getByLabel("Server ID").fill(id);
+  await modal.getByLabel("Display name").fill("Objects authoring service");
+  await modal.getByLabel("MCP URL").fill(mcp.servers.find((server: { name: string }) => server.name === "objects")!.url);
+  await modal.getByRole("button", { name: "Save server", exact: true }).click();
+  await expect(modal).not.toBeVisible();
+  await expect(page.getByRole("button", { name: "Design Object types", exact: true })).toHaveCount(0);
+  await page.getByLabel("Credential account").selectOption(authorCredential);
+  await page.getByRole("button", { name: "Check connection", exact: true }).click();
+  await expect(page.getByLabel("Connection test result")).toContainText("resource.type.save");
+  await page.getByRole("button", { name: "Design Object types", exact: true }).click();
+  await page.getByLabel("Model", { exact: true }).selectOption(model);
+  await expect(page.getByText("Only type history, checks and candidate saves are enabled. Review saved versions in Objects; enabling a type and migrating records remain separate human actions.")).toBeVisible();
+  const saved: unknown[] = [], publications: unknown[] = [];
+  let publicationLost = false;
+  let preparationInspections = 0;
+  await page.route(/\/config\/mcp-servers\/[^/]+\/inspect$/, async (route) => {
+    preparationInspections++;
+    if (preparationInspections === 1) {
+      await route.fulfill({ status: 503, json: { type: "about:blank", title: "Temporarily unavailable" } });
+      return;
+    }
+    await route.continue();
+  });
+  await page.route(/\/config\/agents\/mcp-[^/]+(?:\/publish)?$/, async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (route.request().method() === "PUT") saved.push(route.request().postDataJSON());
+    if (path.endsWith("/publish") && route.request().method() === "POST") {
+      publications.push(route.request().postDataJSON());
+      if (!publicationLost) {
+        const committed = await route.fetch();
+        expect(committed.ok(), await committed.text()).toBe(true);
+        publicationLost = true;
+        await route.abort("failed");
+        return;
+      }
+    }
+    await route.continue();
+  });
+  await page.getByRole("button", { name: "Start designing", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Retry the same session", exact: true })).toBeVisible();
+  expect(saved).toHaveLength(0);
+  expect(publications).toHaveLength(0);
+  expect(preparationInspections).toBe(1);
+  await expect(page.getByLabel("Credential account")).toBeDisabled();
+  await expect(page.getByLabel("Model", { exact: true })).toHaveValue(model);
+  await page.getByRole("button", { name: "Retry the same session", exact: true }).click();
+  await expect.poll(() => publications.length).toBe(1);
+  await expect(page.getByRole("button", { name: "Retry the same session", exact: true })).toBeVisible();
+  await expect(page.getByLabel("Model", { exact: true })).toBeDisabled();
+  await expect(page.getByLabel("Authoring environment", { exact: true })).toBeDisabled();
+  await expect(page.getByLabel("Credential account")).toBeDisabled();
+  await page.getByRole("button", { name: "Retry the same session", exact: true }).click();
+  const link = page.getByRole("link", { name: "Open full Session", exact: true });
+  await expect(link).toBeVisible();
+  expect(saved).toHaveLength(1);
+  expect(publications).toHaveLength(2);
+  expect(preparationInspections).toBe(2);
+  expect(publications[0]).toEqual(publications[1]);
+  const sessionId = (await link.getAttribute("href"))!.split("/").at(-1)!;
+  const session = await (await request.get(await workspaceApiPath(request, `/v1/sessions/${sessionId}`), { headers: MANAGED_HEADERS })).json();
+  const config = await (await request.get(await workspaceApiPath(request, `/v1/config/agents/${session.agent.id}`))).json();
+  expect(config.tools).toEqual([{
+    type: "mcp_toolset", mcp_server_name: id,
+    default_config: { enabled: false, permission_policy: { type: "always_ask" } },
+    configs: ["resource.type.history", "resource.type.check", "resource.type.save"].map((name) => ({ name, enabled: true, permission_policy: { type: "always_ask" } })),
+  }]);
+  expect(config.mcp_servers[0].credential.id).toBe((await (await request.get(await workspaceApiPath(request, "/v1/config/mcp-servers/credential-inventory"))).json()).data.find((credential: { id: string }) => credential.id === authorCredential).source.id);
+  await page.getByRole("textbox", { name: "Message to agent" }).fill("Call resource.type.history once. Return the exact source marker. Do not save or enable anything.");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Allow", exact: true })).toBeVisible({ timeout: 90_000 });
+  const before = mcp.state.calls.length;
+  await page.getByRole("button", { name: "Allow", exact: true }).click();
+  await expect(page.getByLabel("Session conversation")).toContainText(`${marker}-author`, { timeout: 90_000 });
+  const actual = mcp.state.calls.slice(before);
+  expect(actual.some((call: { connector: string; name: string; account: string }) => call.connector === "objects" && call.name === "resource.type.history" && call.account === "Personal")).toBe(true);
+  expect(actual.some((call: { name: string }) => call.name === "resource.type.select")).toBe(false);
+  await test.info().attach("authoring-consumer-evidence", { body: JSON.stringify({ model, source_kind: liveKey ? "real-model-with-fixture-tools" : "deterministic-model-and-tool-fixtures", saves: saved.length, publications, actual_calls: actual }), contentType: "application/json" });
 });
 
 test("Vault names do not restrict authentication types", async ({ page, request }) => {
@@ -148,6 +300,20 @@ async function openServer(page: Page, server: { name: string }) {
 }
 async function noOverflow(page: Page) {
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
+}
+
+async function inspectApiFailure(page: Page, primary: string, diagnostic: string, timeout?: number) {
+  // F1 failure -> one visible localized explanation; F2 native keyboard
+  // disclosure -> the exact original diagnostic becomes visible. Hidden DOM
+  // text alone cannot satisfy the operator's ability to inspect the failure.
+  const notice = page.getByRole("alert");
+  await expect(notice).toHaveCount(1);
+  await expect(notice).toContainText(primary, timeout === undefined ? undefined : { timeout });
+  await expect(notice.locator("details")).not.toHaveAttribute("open");
+  await notice.locator("summary").focus();
+  await page.keyboard.press("Enter");
+  await expect(notice.locator("details p")).toBeVisible();
+  await expect(notice.locator("details p")).toHaveText(diagnostic);
 }
 async function accessibility(page: Page) {
   const result = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21aa"]).analyze();
@@ -197,7 +363,7 @@ test("UX list and credential read failures recover without blank-success states"
   let accountsFail = true;
   await page.route("**/config/mcp-servers/credentials?*", async (route) => { if (accountsFail) await route.fulfill({ status: 503, json: { error: { message: "Account service unavailable" } } }); else await route.continue(); });
   await page.reload(); await page.getByLabel("Search MCP servers").fill(server.name); await page.getByRole("button", { name: `${server.name} Configuration acceptance HTTP · local` }).click();
-  await expect(page.getByRole("alert")).toContainText("Account service unavailable"); await expect(page.getByLabel("Credential account")).toBeDisabled();
+  await inspectApiFailure(page, "A dependency is temporarily unavailable.", "Account service unavailable"); await expect(page.getByLabel("Credential account")).toBeDisabled();
   accountsFail = false; await page.getByRole("button", { name: "Retry accounts" }).click();
   await expect(page.getByLabel("Credential account")).toBeEnabled(); await expect(page.getByLabel("Credential account").locator(`option[value="${credentialB}"]`)).toBeAttached();
 });
@@ -213,7 +379,7 @@ test("UX pending probe fixes identity and timeout retry clears the previous resu
   });
   await page.getByRole("button", { name: "Check connection", exact: true }).click();
   await expect(page.getByRole("button", { name: "Checking…" })).toBeDisabled(); await expect(page.getByLabel("Credential account")).toBeDisabled();
-  release(); await expect(page.getByRole("alert")).toContainText("Connection timed out");
+  release(); await inspectApiFailure(page, "The request could not be completed.", "Connection timed out");
   fault = false; await page.getByRole("button", { name: "Check connection", exact: true }).click();
   await expect(page.getByLabel("Connection test result")).toContainText("Personal Notion");
   await page.getByLabel("Credential account").selectOption(credentialA); await expect(page.getByLabel("Connection test result")).not.toBeVisible();
@@ -272,7 +438,7 @@ test("UX catalog failure keeps cache and source repair retries successfully", as
   await page.route("**/mcp-catalog/sync", async (route) => fault
     ? route.fulfill({ status: 503, json: { error: { message: "Catalog download failed" } } })
     : route.fulfill({ json: await (await request.get(server.endpoint)).json() }));
-  await page.getByRole("button", { name: "Sync now" }).click(); await expect(page.getByRole("alert")).toContainText("Catalog download failed");
+  await page.getByRole("button", { name: "Sync now" }).click(); await inspectApiFailure(page, "A dependency is temporarily unavailable.", "Catalog download failed");
   await expect(page.getByRole("button", { name: `${server.name} Configuration acceptance HTTP · local` })).toBeVisible();
   fault = false; await page.getByRole("button", { name: "Sync now" }).click(); await expect(page.getByRole("status").filter({ hasText: "Catalog synchronized." })).toBeVisible();
 });
@@ -296,15 +462,22 @@ test("UX archived default is explicit and never silently replaced by another acc
 });
 
 test("UX missing models, forbidden writes and empty search give actionable feedback", async ({ page, request }) => {
-  // E1 no model -> start disabled + route to model setup; E2 403 on save ->
+  // E1 no model -> start disabled + in-place model setup, then return to the
+  // same server without starting a Session; E2 403 on save ->
   // retained form/permission message; E3 search zero -> explicit empty state.
   const server = await configured(request); await page.route("**/config/executable-models**", (route) => route.fulfill({ json: [] }));
   await openServer(page, server); await page.getByRole("button", { name: "Test with an Agent" }).click();
-  await expect(page.getByRole("button", { name: "Start debug session" })).toBeDisabled(); await expect(page.getByRole("link", { name: "Configure a model" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Start debug session" })).toBeDisabled();
+  await page.getByRole("button", { name: "Configure a model", exact: true }).click();
+  const models = page.getByRole("dialog", { name: "Models", exact: true });
+  await expect(models).toBeVisible();
+  await models.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Start debug session" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: `${server.name} Configuration acceptance HTTP · local`, exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Edit server", exact: true }).click(); await page.getByRole("dialog").getByLabel("Display name").fill("Forbidden retained");
   await page.route("**/config/mcp-servers", async (route) => route.request().method() === "PUT" ? route.fulfill({ status: 403, json: { error: { message: "Permission denied: credential write required" } } }) : route.continue());
   await page.getByRole("dialog").getByRole("button", { name: "Save server" }).click();
-  await expect(page.getByRole("dialog").getByRole("alert")).toContainText("Permission denied"); await expect(page.getByRole("dialog").getByLabel("Display name")).toHaveValue("Forbidden retained");
+  await inspectApiFailure(page, "This Workspace does not authorize the requested action.", "Permission denied: credential write required"); await expect(page.getByRole("dialog").getByLabel("Display name")).toHaveValue("Forbidden retained");
   await page.getByRole("dialog").getByRole("button", { name: "Close", exact: true }).click(); await page.getByRole("button", { name: "Discard", exact: true }).click();
   await page.getByLabel("Search MCP servers").fill("does-not-exist-ever"); await expect(page.getByText("No servers match your search.")).toBeVisible();
 });
@@ -312,6 +485,8 @@ test("UX missing models, forbidden writes and empty search give actionable feedb
 test("UX debug retry reuses Session identity and denial prevents tool effects", async ({ page, request }) => {
   // D1 response lost after Session create -> show error; D2 explicit retry ->
   // same idempotency key and Session id, no second Session; D3 Deny -> zero call.
+  // D4 selected source name -> initial Session title; lost ACK + retry retains
+  // that exact human context rather than creating or renaming another Session.
   test.setTimeout(120_000); const server = await configured(request); await openServer(page, server);
   await page.getByLabel("Credential account").selectOption(credentialB); await page.getByRole("button", { name: "Test with an Agent" }).click();
   await page.getByLabel("Model", { exact: true }).selectOption(model);
@@ -319,11 +494,16 @@ test("UX debug retry reuses Session identity and denial prevents tool effects", 
   await page.route("**/v1/**", async (route) => {
     if (!/\/sessions$/.test(new URL(route.request().url()).pathname) || route.request().method() !== "POST") return route.continue();
     keys.push(route.request().headers()["idempotency-key"]);
+    expect(route.request().postDataJSON().title).toBe(server.name);
     const response = await route.fetch(); const body = await response.json(); sessionIds.push(body.id);
     if (!lost) { lost = true; await route.abort("connectionreset"); } else await route.fulfill({ response });
   });
   await page.getByRole("button", { name: "Start debug session" }).click(); await expect(page.getByRole("alert")).toBeVisible();
-  await page.getByRole("button", { name: "Start debug session" }).click(); await expect(page.getByRole("link", { name: "Open full Session" })).toBeVisible();
+  // D2's recovery is explicitly a retry, not another start. Its controls
+  // retain the original model/environment while the same create is reconciled.
+  await expect(page.getByLabel("Model", { exact: true })).toBeDisabled();
+  await expect(page.getByLabel("Debug environment", { exact: true })).toBeDisabled();
+  await page.getByRole("button", { name: "Retry the same session", exact: true }).click(); await expect(page.getByRole("link", { name: "Open full Session" })).toBeVisible();
   expect(keys[0]).toBeTruthy(); expect(new Set(keys).size).toBe(1); expect(new Set(sessionIds).size).toBe(1);
   const before = mcp.state.calls.length; await page.getByRole("textbox", { name: "Message to agent" }).fill("Call read_source once."); await page.getByRole("button", { name: "Send", exact: true }).click();
   await page.getByRole("button", { name: "Deny", exact: true }).click(); await expect(page.getByLabel("Session conversation")).toContainText("denied"); expect(mcp.state.calls.length).toBe(before);
@@ -333,14 +513,18 @@ test("UX debug retry reuses Session identity and denial prevents tool effects", 
 test("UX saving a seeded new Agent preserves its first-run Vault selection", async ({ page, request }) => {
   // V1 configured default -> first run identity; V2 new->saved route transition
   // is the same Agent, so identity survives; switching Agent remains a reset.
+  // V3 reopening the canonical execution settings after a tab remount reveals
+  // the same selected Vault, without pinning its account to future Sessions.
   const server = await configured(request); const data = await (await request.get(server.endpoint)).json();
   await request.put(`${server.endpoint}/${server.key}/default-credential`, { data: { expected_revision: data.revision, credential_id: credentialB } });
   await page.goto(`/w/default/agents/new?mcp=${encodeURIComponent(server.key)}`);
+  await openAgentFirstRun(page);
   await expect(page.getByRole("checkbox", { name: new RegExp(`Personal UI Vault.*${vaultB}`) })).toBeChecked();
-  await page.getByRole("tab", { name: "Build", exact: true }).click(); await page.getByRole("tab", { name: "Instructions", exact: true }).click();
-  await page.getByLabel("System instructions").fill("Read the selected MCP source when requested.");
-  await page.getByRole("button", { name: "Save draft", exact: true }).click(); await expect(page).not.toHaveURL(/agents\/new/);
-  await page.getByRole("tab", { name: "Quickstart", exact: true }).click(); await expect(page.getByRole("checkbox", { name: new RegExp(`Personal UI Vault.*${vaultB}`) })).toBeChecked();
+  await openAgentConfiguration(page); await openAgentConfiguration(page, "instructions");
+  await page.locator(".agent-workspace__main").getByLabel("System instructions", { exact: true }).fill("Read the selected MCP source when requested.");
+  await saveAgentDraft(page); await expect(page).not.toHaveURL(/agents\/new/);
+  await openAgentFirstRun(page);
+  await expect(page.getByRole("checkbox", { name: new RegExp(`Personal UI Vault.*${vaultB}`) })).toBeChecked();
 });
 
 
@@ -428,12 +612,15 @@ test("UX endpoint edits invalidate old default and allow explicit clearing", asy
 
 test("UX model read failure is distinguished from no models and retry restores debugging", async ({ page, request }) => {
   // M1 model read error -> error+retry (not only empty); M2 retry -> actual ready
-  // model and enabled start. Shared useModels remains the sole model query owner.
+  // model, then explicit selection enables start even when prior journeys added
+  // other ready models. The canonical mcpSessionModel unit table owns the
+  // zero/one/multiple-choice rules; useModels remains the sole query owner.
   const server = await configured(request); let fault = true;
   await page.route("**/config/executable-models**", async (route) => fault ? route.fulfill({ status: 503, json: { error: { message: "Models temporarily unavailable" } } }) : route.continue());
   await openServer(page, server); await page.getByRole("button", { name: "Test with an Agent" }).click();
-  await expect(page.getByRole("alert")).toContainText("Models temporarily unavailable", { timeout: 20000 });
+  await inspectApiFailure(page, "A dependency is temporarily unavailable.", "Models temporarily unavailable", 20000);
   fault = false; await page.getByRole("button", { name: "Retry models" }).click();
+  await page.getByLabel("Model", { exact: true }).selectOption(model);
   await expect(page.getByRole("button", { name: "Start debug session" })).toBeEnabled();
 });
 
@@ -537,55 +724,106 @@ async function heardAfter(cursor: number, expected: string) {
     .filter((line) => line.includes("SPEECH OUTPUT:")).join("\n"), { timeout: 15000 }).toContain(expected);
 }
 
+async function focusAndHear(page: Page, control: Locator, expected: string) {
+  // F1 already-focused control -> focus() has no new native transition/speech.
+  // F2 real Tab departure + reader-processed departure + Shift+Tab return ->
+  // fresh native focus and per-action speech. F3 DOM blur alone is insufficient:
+  // Orca can obsolete a queued sibling focus when return arrives too soon.
+  // The browser's own accessible name identifies only that native focus event;
+  // target speech below must still come from Orca, never DOM/AX text or a mock.
+  const departureCursor = readerLog().length;
+  await control.press("Tab");
+  await expect(control).not.toBeFocused();
+  // F4 modal focus guards can redirect through an unnamed node. Wait for the
+  // original headless modal owner to finish, never assign focus around it.
+  let nameToken: string | undefined;
+  await expect.poll(async () => {
+    const departure = await page.locator(":focus").ariaSnapshot();
+    nameToken = departure.match(/^- \S+ ("(?:[^"\\]|\\.)*")/m)?.[1];
+    return Boolean(nameToken);
+  }, { timeout: 15000 }).toBe(true);
+  const departureName = JSON.parse(nameToken!) as string;
+  // An already-known native locus can process focus without logging a change.
+  // Require the non-obsoleted focus-in event, not that optional change message.
+  await expect.poll(() => readerLog().slice(departureCursor).split("\n").some(line =>
+    line.includes("OBJECT EVENT: object:state-changed:focused")
+    && line.includes(departureName) && line.trimEnd().endsWith("(1, 0, 0)")), { timeout: 15000 }).toBe(true);
+  const cursor = readerLog().length;
+  await page.keyboard.press("Shift+Tab");
+  await expect(control).toBeFocused();
+  await heardAfter(cursor, expected);
+  return cursor;
+}
+
 test.describe("Orca acceptance", () => {
   test.skip(!process.env.AWAKEN_ORCA_LOG, "requires the isolated real-reader runner");
   test("account, keyboard action and asynchronous result are spoken", async ({ page, request }) => {
     // O1 focused account -> name/value spoken; O2 keyboard Enter invokes real
-    // MCP -> live status spoken; O3 HTTP error -> alert spoken without focus.
+    // MCP -> live status spoken; O3 HTTP error -> localized alert without focus;
+    // O4 native diagnostic disclosure -> exact backend text is reachable/spoken.
     const server = await configured(request); await openServer(page, server); await page.bringToFront();
     const account = page.getByLabel("Credential account"); await account.selectOption(credentialB);
-    let cursor = readerLog().length; await page.getByLabel("Search MCP servers").focus(); await heardAfter(cursor, "Search MCP servers");
-    cursor = readerLog().length; await account.focus(); await heardAfter(cursor, "Credential account"); await heardAfter(cursor, "Personal Notion");
-    cursor = readerLog().length; await page.getByRole("button", { name: "Save default credential" }).focus();
+    let cursor = await focusAndHear(page, page.getByLabel("Search MCP servers"), "Search MCP servers");
+    cursor = await focusAndHear(page, account, "Credential account"); await heardAfter(cursor, "Personal Notion");
+    cursor = await focusAndHear(page, page.getByRole("button", { name: "Save default credential" }), "Save default credential");
     await heardAfter(cursor, "adding this server to an Agent");
     const check = page.getByRole("button", { name: "Check connection", exact: true });
-    cursor = readerLog().length; await check.focus(); await heardAfter(cursor, "Check connection");
+    cursor = await focusAndHear(page, check, "Check connection");
     cursor = readerLog().length; await page.keyboard.press("Enter"); await heardAfter(cursor, "valid");
     expect(await page.getByLabel("Connection test result").textContent()).toContain("Personal Notion");
     await page.route("**/mcp-servers/*/inspect", (route) => route.fulfill({ status: 504, json: { error: { message: "Connection timed out" } } }));
-    cursor = readerLog().length; await check.click(); await heardAfter(cursor, "Connection timed out");
+    cursor = readerLog().length; await check.click(); await heardAfter(cursor, "The request could not be completed");
+    const disclosure = page.getByRole("alert").locator("summary");
+    cursor = await focusAndHear(page, disclosure, "Diagnostic details");
+    cursor = readerLog().length; await page.keyboard.press("Enter");
+    await expect(page.getByRole("alert").locator("details")).toHaveAttribute("open", "");
+    await page.keyboard.press("ArrowDown"); await page.keyboard.press("ArrowDown");
+    await heardAfter(cursor, "Connection timed out");
     await page.screenshot({ path: test.info().outputPath("orca-account-error.png"), fullPage: true });
   });
   test("Agent shared-account choice and Session Vault choice have spoken context", async ({ page, request }) => {
     // I1 Agent-wide pin vs Session-only Vault are different decisions; focusing
     // each native control must expose its label and explanatory scope to Orca.
+    // I2 the existing execution-settings disclosure must be expanded before
+    // entering its Session-only Vault controls; expansion changes no selection.
     const server = await configured(request); let data = await (await request.get(server.endpoint)).json();
     await request.put(`${server.endpoint}/${server.key}/default-credential`, { data: { expected_revision: data.revision, credential_id: credentialB } });
     await page.goto(`/w/default/agents/new?mcp=${encodeURIComponent(server.key)}`); await page.bringToFront();
     const pin = page.getByRole("checkbox", { name: "Pin this shared account to the Agent for all future Sessions" });
-    let cursor = readerLog().length; await pin.focus(); await heardAfter(cursor, "all future Sessions");
+    let cursor = await focusAndHear(page, pin, "all future Sessions");
+    await page.getByText("Execution settings", { exact: true }).click();
     const vault = page.getByRole("checkbox", { name: new RegExp(`Personal UI Vault.*${vaultB}`) });
-    cursor = readerLog().length; await vault.focus(); await heardAfter(cursor, "Personal UI Vault");
+    cursor = await focusAndHear(page, vault, "Personal UI Vault");
     await heardAfter(cursor, "this Session");
     await page.screenshot({ path: test.info().outputPath("orca-agent-vault.png"), fullPage: true });
   });
   test("Chinese document language, required form controls and secret masking", async ({ page }) => {
     // C1 app language -> document lang (voice selection); C2 required field ->
     // localized name/requirement spoken; C3 password input never speaks its value.
+    // C4 hear the real language control before changing it: programmatic
+    // selection alone can race the reader's initial document-entry events.
     await page.goto("/w/default/mcp"); await page.bringToFront();
-    await page.getByRole("button", { name: "Switch language" }).click();
+    // C5 the header appears before the lazy MCP surface. Its existing enabled
+    // Add control proves that page/data admission finished before reader focus.
+    await expect(page.getByRole("button", { name: "Add MCP server", exact: true })).toBeEnabled();
+    await openConsolePreferences(page);
+    const language = page.getByRole("combobox", { name: "Language" });
+    await focusAndHear(page, language, "Language");
+    await language.selectOption("zh");
     await expect(page.locator("html")).toHaveAttribute("lang", "zh-Hans");
     await page.getByRole("button", { name: "添加 MCP 服务器", exact: true }).click();
-    const dialog = page.getByRole("dialog"); let cursor = readerLog().length;
-    await dialog.getByLabel("服务器 ID", { exact: true }).focus(); await heardAfter(cursor, "服务器 ID"); await heardAfter(cursor, "required");
+    const dialog = page.getByRole("dialog");
+    let cursor = await focusAndHear(page, dialog.getByLabel("服务器 ID", { exact: true }), "服务器 ID");
+    await heardAfter(cursor, "required");
     await dialog.getByRole("button", { name: "关闭", exact: true }).click();
-    await page.getByRole("button", { name: "切换语言" }).click();
-    await expect(page.locator("html")).toHaveAttribute("lang", "en");
+    await openConsolePreferences(page);
+    await page.getByRole("combobox", { name: "语言" }).selectOption("en");
+    await expect(page.locator("html")).toHaveAttribute("lang", "en-US");
     const { modal } = await credentialEntry(page, `Reader secret ${runId}`);
     await modal.getByRole("button", { name: /MCP bearer token/ }).click();
     await modal.getByLabel("MCP server URL").fill("https://reader.example.test/mcp");
     const secret = modal.getByLabel("Secret (write-only)", { exact: true });
-    cursor = readerLog().length; await secret.focus(); await heardAfter(cursor, "Secret");
+    cursor = await focusAndHear(page, secret, "Secret");
     const marker = "synthetic-reader-hidden-value";
     await secret.fill(marker); await page.keyboard.press("Tab");
     await heardAfter(cursor, "Save");

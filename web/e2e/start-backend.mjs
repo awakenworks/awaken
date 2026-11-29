@@ -14,7 +14,17 @@ if (process.env.AWAKEN_E2E_CARGO_TARGET_DIR) {
 // L1 live browser owns a provider key -> only config ingress may receive it;
 // L2 production child -> canonical environment filter removes ambient keys.
 // Live MCP browser acceptance proves setup+execution without bypassing this gate.
-const server = spawnProduction(dataDir, Number(process.env.AWAKEN_E2E_BACKEND_PORT), {}, withoutAmbientProviderKeys(process.env));
+// Filesystem input scenarios choose the existing E2E substrate selector.
+// The one deployment factory writes sandbox_tier; Local remains the default.
+// Never relax read-only requirements to make a Workdir fixture eligible.
+const fields = process.env.SESSION_ENVIRONMENT_TIER ? { sandbox_tier: process.env.SESSION_ENVIRONMENT_TIER } : {};
+// D1 an explicit per-run log filter uses the existing harness stdout port;
+// Playwright's own stdout/DEBUG option still controls reporter visibility.
+// D2 ordinary runs stay quiet. No additional trace sink is installed.
+const server = spawnProduction(dataDir, Number(process.env.AWAKEN_E2E_BACKEND_PORT), {
+  fields,
+  stdout: process.env.RUST_LOG ? 'inherit' : 'ignore',
+}, withoutAmbientProviderKeys(process.env));
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.on(signal, () => server.kill(signal));
 }

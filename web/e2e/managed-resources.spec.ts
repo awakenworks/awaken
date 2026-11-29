@@ -5,8 +5,9 @@ import { join } from "node:path";
 import { FILES_HEADERS, MANAGED_HEADERS, MEMORY_HEADERS, SKILLS_HEADERS } from "./betas";
 import { SyntheticModelDirectory } from "./synthetic-model";
 import { logicalApiPath, workspaceApiPath } from "./workspace";
-import { skillFilesFromTar } from "../src/surfaces/skills";
+import { skillFilesFromTar } from "../src/lib/skill-bundle";
 import { typedAgentTools } from "../test-support/agent-tools.mjs";
+import { openAgentConfiguration, saveAgentDraft } from "./agent-editor-journey";
 
 const syntheticModels = new SyntheticModelDirectory();
 
@@ -19,8 +20,9 @@ test.afterAll(async () => {
 });
 
 async function openBuild(page: Page, section: "Tools & permissions" | "Skills & MCP" | "Memory & resources") {
-  await page.getByRole("tab", { name: "Build", exact: true }).click();
-  await page.getByRole("tab", { name: section, exact: true }).click();
+  // Each section is a context-panel row that opens its drawer in place.
+  const key = ({ "Tools & permissions": "tools", "Skills & MCP": "integrations", "Memory & resources": "knowledge" } as const)[section];
+  await openAgentConfiguration(page, key);
 }
 
 // Locks the console↔endpoint round-trip for the managed-resource surfaces
@@ -55,6 +57,11 @@ test("Environment: create in the UI and see it listed", async ({ page }) => {
 });
 
 test("Environment: configure native Sandbox creation on the first Hand tool", async ({ page, request }) => {
+  // DT-ENV-ATOMIC: policy is a separate immutable resource; one existing
+  // native create command carries its exact v1 reference. No later bind call
+  // may hide an already-created Environment after a partial UI chain failure.
+  const writes: string[] = [];
+  page.on("request", request => { if (request.method() === "POST") writes.push(logicalApiPath(request.url())); });
   const name = `lazy-env-${Date.now()}`;
   await page.goto("/w/default/environments");
   await page.getByRole("button", { name: /New environment/ }).click();
@@ -76,6 +83,7 @@ test("Environment: configure native Sandbox creation on the first Hand tool", as
     provisioning: "on_tool_use",
     version: 1,
   });
+  expect(writes).toEqual(["/v1/awaken/sandbox-execution-policies", "/v1/awaken/environments"]);
 });
 
 test("Environment work queue: a fresh self-hosted env shows its seeded healthcheck queued", async ({ page }) => {
@@ -95,7 +103,11 @@ test("Environment work queue: a fresh self-hosted env shows its seeded healthche
 
 test("Models exposes Provider Connections as the single authoring path", async ({ page }) => {
   await page.goto("/w/default/models");
-  await expect(page.getByRole("heading", { name: /Provider connections|Provider 连接/ })).toBeVisible();
+  // The directory and its access sources are two views of one page; access is
+  // created only through "Add model access", never by authoring a model here.
+  await expect(page.getByRole("heading", { name: "Models & credentials", level: 1 })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Model providers", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Add model access", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Author", exact: true })).toHaveCount(0);
   await expect(page.getByPlaceholder("model-id")).toHaveCount(0);
 });
@@ -204,19 +216,29 @@ test("Agent Resources: attach a file to an agent and persist it", async ({ page,
   await page.goto(`/w/default/agents/${agent}`);
   await openBuild(page, "Memory & resources");
   await page.getByRole("button", { name: /attach a file/ }).click();
+  // DT-MOUNT: a new untouched File placeholder gets its acknowledged filename
+  // inside the capability-projected directory. Once attached, reload preserves
+  // that address and the server-owned filename; no fixed browser path is used.
+  const advertised = await page.getByPlaceholder("/mnt/…").inputValue();
   // Uploading is a two-step: the row's button opens a file chooser; feeding it POSTs the
   // bytes to the Files API and stamps the returned blob id (+ filename) onto the row.
   const chooser = page.waitForEvent("filechooser");
   await page.getByRole("button", { name: /Upload/ }).click();
   await (await chooser).setFiles({ name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("the port is 8080") });
   await expect(page.getByRole("button", { name: "notes.txt" })).toBeVisible(); // filename shown after upload
+  const mountedAt = await page.getByPlaceholder("/mnt/…").inputValue();
+  expect(mountedAt.startsWith(advertised.slice(0, advertised.lastIndexOf("/") + 1))).toBe(true);
+  expect(mountedAt.endsWith("/notes.txt")).toBe(true);
   await page.getByRole("button", { name: /Save draft/ }).click();
   await expect(page.locator(".ui-toast").filter({ hasText: /Saved|已保存/ })).toBeVisible();
 
   // Reload → the file binding rehydrates (label is client-only; the mount path persists).
   await page.reload();
   await openBuild(page, "Memory & resources");
-  await expect(page.getByPlaceholder("/mnt/…")).toHaveValue("/mnt/files/notes.txt");
+  await expect(page.getByPlaceholder("/mnt/…")).toHaveValue(mountedAt);
+  // DT-NAME: reload discards local upload state; canonical File metadata still
+  // supplies the same filename instead of replacing it with the logical id.
+  await expect(page.getByRole("button", { name: "notes.txt", exact: true })).toBeVisible();
 });
 
 test("Files: upload an input through the global resource library and keep it out of Artifacts", async ({ page, request }) => {
@@ -254,18 +276,27 @@ test("Files: upload an input through the global resource library and keep it out
 test("Agent Resources: connect a GitHub repo to an agent and persist it", async ({ page, request }) => {
   const agent = `repo-agent-${Date.now()}`;
   await request.put(await workspaceApiPath(request, `/v1/config/agents/${agent}`), { data: { id: agent, ...MIN_AGENT } });
-  const repositoryId = `repo-${Date.now()}`;
+  // An Agent selects a registered Code repository. Registration validates the
+  // HTTPS address only and needs no credential, so the seed never reaches GitHub.
+  const name = `e2e-repository-${Date.now()}`;
+  const created = await request.post(await workspaceApiPath(request, "/v1/awaken/repositories"), {
+    headers: { ...MANAGED_HEADERS, "Idempotency-Key": `seed-${name}` },
+    data: { name, remote_url: `https://github.com/awaken-e2e/${name}` },
+  });
+  expect(created.ok(), await created.text()).toBe(true);
+  const repository = await created.json() as { id: string; state: string };
+  expect(repository.state).toBe("active");
 
   await page.goto(`/w/default/agents/${agent}`);
   await openBuild(page, "Memory & resources");
   await page.getByRole("button", { name: /connect a repo/ }).click();
-  await page.getByPlaceholder("repo-…").fill(repositoryId);
+  await page.getByLabel("Code repository", { exact: true }).selectOption({ label: name });
   await page.getByRole("button", { name: /Save draft/ }).click();
   await expect(page.locator(".ui-toast").filter({ hasText: /Saved|已保存/ })).toBeVisible();
 
   await page.reload();
   await openBuild(page, "Memory & resources");
-  await expect(page.getByPlaceholder("repo-…")).toHaveValue(repositoryId);
+  await expect(page.getByLabel("Code repository", { exact: true })).toHaveValue(repository.id);
 });
 
 test("Agent Resources: add a skill to an agent and persist it", async ({ page, request }) => {
@@ -326,7 +357,7 @@ test("Tool presentation: alias a tool in the editor and persist it", async ({ pa
   // The override row: canonical target input defaults to "read", followed by alias.
   await page.getByPlaceholder("rename").fill("open_file");
   await page.getByPlaceholder("override description").fill("Read a file.");
-  await page.getByRole("button", { name: "Save draft", exact: true }).click();
+  await saveAgentDraft(page);
   await expect(page.locator(".ui-toast").filter({ hasText: /Saved|已保存/ })).toBeVisible();
 
   // Reload → the override rehydrates from the stored config.
@@ -387,9 +418,15 @@ test("Session Inputs and Artifacts are separate backend projections", async ({ p
   expect(run.ok(), await run.text()).toBe(true);
 
   await page.goto(`/w/default/sessions/${sid}`);
-  await page.getByRole("link", { name: "Inputs", exact: true }).click();
-  await expect(page.getByText(derivedMountPath)).toBeVisible(); // mounted resource path
-  await expect(page.getByRole("main").getByText("Memory", { exact: true })).toBeVisible();
+  // Sole ConversationInputs projects the SAME name/type/access/path facts.
+  // The on-demand path is configuration evidence, not proof of model use.
+  const inputs = page.getByRole("region", { name: "Conversation inputs", exact: true });
+  await inputs.getByRole("button", { name: store, exact: true }).click();
+  const inputDetails = page.getByRole("dialog", { name: new RegExp(store) });
+  await expect(inputDetails).toContainText("Memory store");
+  await expect(inputDetails.getByText("Read and write", { exact: true })).toBeVisible();
+  await inputDetails.locator("details > summary").click();
+  await expect(inputDetails.getByText(derivedMountPath, { exact: true })).toBeVisible();
   const resourcesResponse = await request.get(await workspaceApiPath(request, `/v1/sessions/${sid}/resources`), {
     headers: MANAGED_HEADERS,
   });
@@ -400,12 +437,21 @@ test("Session Inputs and Artifacts are separate backend projections", async ({ p
     memory_store_id: storeId,
     mount_path: derivedMountPath,
   }));
-  await expect(page.getByText(/stay the same for the life|本次 Session 中保持不变/)).toBeVisible();
+  // An ordinary Agents Session may change its inputs through the one resource change path.
+  await inputDetails.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Add to conversation", exact: true })).toBeVisible();
+  // Inputs are inspected on demand; Artifacts remains one of the three primary
+  // work views, backed by its separate live read rather than the Inputs cache.
   await page.getByRole("navigation", { name: "Session views" }).getByRole("link", { name: "Artifacts", exact: true }).click();
   await expect(page.getByText(/No artifacts yet|还没有产物/)).toBeVisible(); // live artifacts read
 });
 
-test("Deployment: create in the UI, run once, and open its resulting Session", async ({ page, request }) => {
+for (const builtin of [false, true]) {
+test(`Deployment: create in the UI, run once, and open its resulting Session (builtin=${builtin})`, async ({ page, request }) => {
+  // DT-DEPLOY: D1 authored Environment -> retain original explicit selection;
+  // D2 builtin, absent from the real directory -> same canonical selector can
+  // select it without creating a fake Environment. Both persist the exact id,
+  // create one real run and open its accepted task on the returned Session.
   const name = `Scheduled maintenance ${Date.now()}`;
   // A deployment needs a published agent + an environment — seed both via the API.
   const agent = `dep-agent-${Date.now()}`;
@@ -426,12 +472,19 @@ test("Deployment: create in the UI, run once, and open its resulting Session", a
   });
   const publish = await request.post(await workspaceApiPath(request, `/v1/config/agents/${agent}/publish`));
   expect(publish.ok(), await publish.text()).toBe(true);
-  const environment = await request.post(await workspaceApiPath(request, "/v1/environments"), {
-    headers: MANAGED_HEADERS,
-    data: { name: "Scheduled maintenance environment", config: { type: "cloud", networking: { type: "unrestricted" } } },
-  });
-  expect(environment.ok(), await environment.text()).toBe(true);
-  const environmentId = (await environment.json()).id as string;
+  let environmentId = "env_local";
+  if (!builtin) {
+    const environment = await request.post(await workspaceApiPath(request, "/v1/environments"), {
+      headers: MANAGED_HEADERS,
+      data: { name: "Scheduled maintenance environment", config: { type: "cloud", networking: { type: "unrestricted" } } },
+    });
+    expect(environment.ok(), await environment.text()).toBe(true);
+    environmentId = (await environment.json()).id as string;
+  } else {
+    const directory = await request.get(await workspaceApiPath(request, "/v1/environments"), { headers: MANAGED_HEADERS });
+    expect(directory.ok(), await directory.text()).toBe(true);
+    expect((await directory.json()).data.some((environment: { id: string }) => environment.id === environmentId)).toBe(false);
+  }
 
   await page.goto("/w/default/deployments");
   await page.getByRole("button", { name: /New deployment/ }).click();
@@ -443,6 +496,9 @@ test("Deployment: create in the UI, run once, and open its resulting Session", a
   await modal.getByRole("button", { name: "Create", exact: true }).click();
   const row = page.locator("tr", { hasText: name });
   await expect(row).toBeVisible();
+  const stored = await request.get(await workspaceApiPath(request, "/v1/deployments"), { headers: MANAGED_HEADERS });
+  expect(stored.ok(), await stored.text()).toBe(true);
+  expect((await stored.json()).data.find((deployment: { name: string }) => deployment.name === name)?.environment_id).toBe(environmentId);
   await expect(row.getByRole("button", { name: "Run once", exact: true })).toBeVisible();
   await expect(row.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
   await row.getByRole("button", { name: "Run once", exact: true }).click();
@@ -455,3 +511,4 @@ test("Deployment: create in the UI, run once, and open its resulting Session", a
   await expect(page).toHaveURL(/\/w\/default\/sessions\/[^/]+$/);
   await expect(page.getByText("Run the scheduled task.", { exact: true })).toBeVisible();
 });
+}

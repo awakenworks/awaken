@@ -1,3 +1,4 @@
+import { openAgentConfiguration, openAgentRunDialog, saveAgentDraft, selectAgentModel } from "./agent-editor-journey";
 import { expect, test, type APIRequestContext } from "@playwright/test";
 import { MANAGED_HEADERS, MEMORY_HEADERS } from "./betas";
 import { workspaceId } from "./workspace";
@@ -16,6 +17,8 @@ import { typedAgentTools } from "../test-support/agent-tools.mjs";
 const KEY = process.env.GOOGLE_API_KEY ?? process.env.GEMINI_API_KEY ?? "";
 const REPLY = "⬡ agent";
 const REPLY_TIMEOUT = 45_000;
+
+test.use({ trace: "off", screenshot: "off", video: "off" });
 
 test.skip(!KEY, "needs a Gemini/Google key to submit via the credential API");
 
@@ -70,13 +73,13 @@ test("Sandbox answers for real via config-plane credential (no env)", async ({ p
   await configureGemini(request);
 
   // Author + publish an agent bound to that model, via the console.
-  await page.goto("/w/default/agents/new");
+  await page.goto("/w/default/agents/new?view=design");
   await page.getByPlaceholder("coding-agent").fill(id);
-  await page.getByLabel("Model", { exact: true }).selectOption({ label: "gemini-2.5-flash" });
+  await selectAgentModel(page, "gemini-2.5-flash");
   await page.getByRole("tab", { name: "Build", exact: true }).click();
-  await page.getByRole("tab", { name: "Instructions", exact: true }).click();
+  await openAgentConfiguration(page, "instructions");
   await page.getByLabel("System instructions").fill("You are a terse assistant. Answer in one short sentence.");
-  await page.getByRole("button", { name: "Save draft", exact: true }).click();
+  await saveAgentDraft(page);
   await expect(page.locator(".ui-toast").filter({ hasText: /Saved|已保存/ })).toBeVisible();
   await expect(page).toHaveURL(new RegExp(`/agents/${id}$`));
   await page.getByRole("button", { name: /Publish/ }).click();
@@ -85,7 +88,7 @@ test("Sandbox answers for real via config-plane credential (no env)", async ({ p
 
   // Sandbox: the runtime resolves the model to a REAL Gemini executor from the
   // configured credential (no env), and a real reply lands on screen.
-  await page.getByRole("button", { name: /Try draft/ }).click();
+  await openAgentRunDialog(page);
   await page.getByRole("button", { name: /Start preview/ }).click();
   const ask = page.getByPlaceholder("Ask the agent…");
   await expect(ask).toBeVisible();
@@ -135,7 +138,7 @@ test("Agent reads/writes its bound memory store across sessions (real model)", a
   // Bind the store to the agent through the SAME console tab a user would use.
   await page.goto(`/w/default/agents/${agent}`);
   await page.getByRole("tab", { name: "Build", exact: true }).click();
-  await page.getByRole("tab", { name: "Memory & resources", exact: true }).click();
+  await openAgentConfiguration(page, "knowledge");
   await page.getByRole("button", { name: /bind a store/ }).click();
   await page.locator("select").nth(1).selectOption({ label: store.name }); // 0=kind, 1=store
   await page.getByRole("button", { name: /Save draft/ }).click();

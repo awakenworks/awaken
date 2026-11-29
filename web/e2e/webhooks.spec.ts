@@ -25,6 +25,14 @@ test("Webhook setup closes the outbound notification lifecycle", async ({ page }
 
   await row.getByRole("button", { name: "Pause" }).click();
   await expect(row).toContainText("Paused");
+  // Hover/focus intentionally pauses the existing finite success toast. If
+  // present over this next action, dismiss ONLY its exact known feedback via
+  // the real human control: no forceclick/sleep/timer/secret or error clear.
+  const pausedFeedback = page.getByRole("region", { name: "Notifications", exact: true })
+    .getByRole("status").filter({ hasText: "Webhook paused." });
+  if (await pausedFeedback.isVisible()) {
+    await pausedFeedback.getByRole("button", { name: "Dismiss notification", exact: true }).click();
+  }
   await row.getByRole("button", { name: "Enable" }).click();
   await expect(row).toContainText("Active");
 
