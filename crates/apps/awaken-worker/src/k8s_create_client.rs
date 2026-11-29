@@ -7,7 +7,10 @@
 use awaken_container_contract::{
     CreateReplyProfile, K8S_CREATE_CAPTURE_HEADER, K8S_CREATE_WIRE_VERSION, RequestJoin,
 };
-use awaken_container_contract::{K8sCreateRequest, K8sCreateResponse};
+use awaken_container_contract::{
+    K8S_CREATE_PATH as PATH, K8S_CREATE_SEAL_PATH as SEAL_PATH, K8sCreateRequest,
+    K8sCreateResponse, K8sCreateWire, K8sSealWire,
+};
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
@@ -18,9 +21,6 @@ use awaken_worker_fleet_kubernetes::K8sCreateTransport;
 use awaken_worker_transport_security::WorkerUpstream;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-
-const PATH: &str = "/v1/worker/k8s/create";
-const SEAL_PATH: &str = "/v1/worker/k8s/create/seal";
 
 /// The exact Registry identity is installed once from the registration
 /// receipt, after the provider has been assembled but before Worker Ready.
@@ -169,28 +169,12 @@ impl WorkerK8sCreateClient {
     }
 }
 
-#[derive(Serialize)]
-struct CreateWire<'a> {
-    wire_version: u8,
-    identity: &'a WorkerIdentity,
-    create: K8sCreateRequest,
-}
-
-#[derive(Serialize)]
-struct SealWire<'a> {
-    wire_version: u8,
-    identity: &'a WorkerIdentity,
-    scope: &'a str,
-    predecessor: &'a SandboxEffectFence,
-    expected_pod_name: &'a str,
-}
-
 #[async_trait]
 impl K8sCreateTransport for WorkerK8sCreateClient {
     async fn create(&self, request: K8sCreateRequest) -> Result<K8sCreateResponse, RuntimeError> {
         self.post(
             PATH,
-            &CreateWire {
+            &K8sCreateWire {
                 wire_version: K8S_CREATE_WIRE_VERSION,
                 identity: self.identity()?,
                 create: request,
@@ -207,12 +191,12 @@ impl K8sCreateTransport for WorkerK8sCreateClient {
     ) -> Result<RequestJoin, RuntimeError> {
         self.post(
             SEAL_PATH,
-            &SealWire {
+            &K8sSealWire {
                 wire_version: K8S_CREATE_WIRE_VERSION,
                 identity: self.identity()?,
-                scope,
-                predecessor,
-                expected_pod_name,
+                scope: scope.to_owned(),
+                predecessor: predecessor.clone(),
+                expected_pod_name: expected_pod_name.to_owned(),
             },
         )
         .await

@@ -154,6 +154,7 @@ mod directory;
 mod entitlement;
 mod hosted_route_profile;
 mod local_browser;
+pub(crate) use local_browser::handoff_router;
 mod managed_context;
 pub(crate) mod off_event_loop;
 mod private_assistant;
@@ -161,6 +162,8 @@ mod profiles;
 mod route_policy;
 pub(crate) use credentials::authorization_bearer_token;
 use credentials::{bearer_token, is_legacy_tunnel_route, is_tunnel_route, query_workspace_id};
+use route_policy::{in_family, is_public_protocol_discovery, target_scope};
+mod tool_review;
 use managed_context::memory_actor;
 pub(crate) use managed_context::with_composed_workspace;
 use route_policy::ROUTE_POLICIES;
@@ -997,14 +1000,6 @@ enum ScopeClass {
 #[derive(Debug, Clone)]
 pub(crate) struct AuthedPrincipal(pub(crate) PrincipalRef);
 
-/// A2A v1 discovery is intentionally anonymous: peers need the standard card
-/// before they can learn which authenticated runtime interface to call. Keep
-/// this exception exact and read-only; every `/v1/a2a` operation still enters
-/// the normal management/runtime authorization table.
-fn is_public_protocol_discovery(method: &Method, path: &str) -> bool {
-    method == Method::GET && path == "/.well-known/agent-card.json"
-}
-
 /// The management-plane guard: authenticate the bearer token, fence any
 /// `workspace_id` the request names against the token's workspace, map the
 /// route to its management action, and authorize at the token's workspace
@@ -1022,12 +1017,18 @@ pub async fn management_guard(
     if is_public_protocol_discovery(req.method(), req.uri().path()) {
         return next.run(req).await;
     }
+    let review_policy = tool_review::review_actions(&req);
+    let review_actions = review_policy.as_ref().ok().copied().flatten();
     // The outer Managed Work guard has already authenticated the current lease,
     // classified this exact route, and stamped its Workspace. Do not reinterpret
     // the same bearer as a management API token; the extension is unforgeable by
     // an HTTP caller and is absent from every non-Work route.
     if has_work_session_access(&req) {
-        return next.run(req).await;
+        return match review_policy {
+            Ok(None) => next.run(req).await,
+            Ok(Some(_)) => forbidden("Work lease does not authorize current tool review"),
+            Err(response) => *response,
+        };
     }
     // Fail closed on an unmapped route: the guard only wraps the management
     // routers, so reaching this arm means a route was added without extending
@@ -1177,18 +1178,27 @@ pub async fn management_guard(
         );
     };
 
-    let decision =
-        match authz.authorize_action(principal.clone(), action, target_scope, action_namespace) {
-            Ok(decision) => decision,
-            Err(_) => {
-                return awaken_protocol_managed::with_managed_workspace_header(
-                    iam_unavailable(),
-                    &workspace.0,
-                );
-            }
-        };
+    let decision = match tool_review::authorize_required(
+        action,
+        action_namespace,
+        review_actions,
+        |required, namespace| {
+            authz.authorize_action(principal.clone(), required, target_scope.clone(), namespace)
+        },
+    ) {
+        Ok(decision) => decision,
+        Err(_) => {
+            return awaken_protocol_managed::with_managed_workspace_header(
+                iam_unavailable(),
+                &workspace.0,
+            );
+        }
+    };
     match decision {
         AuthorizationDecision::Allow => {
+            if let Err(response) = review_policy {
+                return *response;
+            }
             req.extensions_mut().insert(memory_actor(&principal));
             req.extensions_mut().insert(AuthedPrincipal(principal));
             awaken_protocol_managed::with_managed_workspace_header(
@@ -1206,10 +1216,12 @@ pub async fn management_guard(
                 &workspace.0,
             )
         }
-        AuthorizationDecision::Deny => awaken_protocol_managed::with_managed_workspace_header(
-            forbidden("the API token's role does not authorize this action"),
-            &workspace.0,
-        ),
+        AuthorizationDecision::Deny | AuthorizationDecision::ReauthenticationRequired => {
+            awaken_protocol_managed::with_managed_workspace_header(
+                forbidden("the API token's role does not authorize this action"),
+                &workspace.0,
+            )
+        }
     }
 }
 
@@ -1228,10 +1240,16 @@ pub async fn cloud_management_guard(
     if is_public_protocol_discovery(req.method(), req.uri().path()) {
         return next.run(req).await;
     }
+    let review_policy = tool_review::review_actions(&req);
+    let review_actions = review_policy.as_ref().ok().copied().flatten();
     // See `management_guard`: the WorkQueue-backed edge has already verified
     // this Work bearer and its exact Workspace before generic Cloud IAM runs.
     if has_work_session_access(&req) {
-        return next.run(req).await;
+        return match review_policy {
+            Ok(None) => next.run(req).await,
+            Ok(Some(_)) => forbidden("Work lease does not authorize current tool review"),
+            Err(response) => *response,
+        };
     }
     let Some(route) = action_for(req.method(), req.uri().path()) else {
         return unscoped_forbidden("no management action is mapped for this route");
@@ -1328,29 +1346,38 @@ pub async fn cloud_management_guard(
     let authz_for_pdp = authz.clone();
     let principal_for_pdp = principal.clone();
     let decision = match tokio::task::spawn_blocking(move || {
-        if let Some(admission) = current_definition {
-            let evaluation = authz_for_pdp.agent_governance_observation(
-                awaken_iam_contract::ResourceAuthorizationRequest {
-                    request: AuthorizationRequest::direct(
-                        principal_for_pdp,
-                        qualified_action(action_namespace, action),
-                        target_scope,
-                    ),
-                    context: awaken_iam_contract::AuthorizationContext::default(),
-                },
-            )?;
-            if evaluation.freshness.as_deref() != Some(admission.fence()) {
-                return Err(IamDecisionError::Unavailable);
-            }
-            Ok(evaluation.outcome.decision)
-        } else {
-            authz_for_pdp.authorize_action(
-                principal_for_pdp,
-                action,
-                target_scope,
-                action_namespace,
-            )
-        }
+        tool_review::authorize_required(
+            action,
+            action_namespace,
+            review_actions,
+            |required, namespace| {
+                if let Some(admission) = current_definition.as_ref() {
+                    // Both selected grants retain the original current-definition
+                    // fence; an unavailable or changed observation never widens it.
+                    let evaluation = authz_for_pdp.agent_governance_observation(
+                        awaken_iam_contract::ResourceAuthorizationRequest {
+                            request: AuthorizationRequest::direct(
+                                principal_for_pdp.clone(),
+                                qualified_action(namespace, required),
+                                target_scope.clone(),
+                            ),
+                            context: awaken_iam_contract::AuthorizationContext::default(),
+                        },
+                    )?;
+                    if evaluation.freshness.as_deref() != Some(admission.fence()) {
+                        return Err(IamDecisionError::Unavailable);
+                    }
+                    Ok(evaluation.outcome.decision)
+                } else {
+                    authz_for_pdp.authorize_action(
+                        principal_for_pdp.clone(),
+                        required,
+                        target_scope.clone(),
+                        namespace,
+                    )
+                }
+            },
+        )
     })
     .await
     {
@@ -1364,6 +1391,9 @@ pub async fn cloud_management_guard(
     };
     match decision {
         AuthorizationDecision::Allow => {
+            if let Err(response) = review_policy {
+                return *response;
+            }
             if req.uri().path() == "/v1/config/capabilities" {
                 let authz = authz.clone();
                 let principal = principal.clone();
@@ -1414,10 +1444,12 @@ pub async fn cloud_management_guard(
                 &workspace,
             )
         }
-        AuthorizationDecision::Deny => awaken_protocol_managed::with_managed_workspace_header(
-            forbidden(&denial_detail),
-            &workspace,
-        ),
+        AuthorizationDecision::Deny | AuthorizationDecision::ReauthenticationRequired => {
+            awaken_protocol_managed::with_managed_workspace_header(
+                forbidden(&denial_detail),
+                &workspace,
+            )
+        }
     }
 }
 
@@ -1513,23 +1545,6 @@ fn is_memory_version_redaction(path: &str) -> bool {
         segments.as_slice(),
         [store, "memory_versions", version, "redact"] if !store.is_empty() && !version.is_empty()
     )
-}
-
-fn in_family(path: &str, prefix: &str) -> bool {
-    path == prefix
-        || path
-            .strip_prefix(prefix)
-            .is_some_and(|suffix| suffix.starts_with('/'))
-}
-
-/// Resolve the concrete IAM target from one centrally classified resource
-/// family. Runtime authorization intentionally stops at Workspace.
-fn target_scope(class: ScopeClass, workspace: &str, _path: &str) -> Option<ScopeRef> {
-    match class {
-        ScopeClass::Workspace => Some(ScopeRef::Workspace {
-            workspace_id: WorkspaceId(workspace.to_string()),
-        }),
-    }
 }
 
 fn unauthorized(message: &str) -> Response {
@@ -1723,7 +1738,7 @@ fn authorize_at_target(
     scope: ScopeRef,
 ) -> Option<Response> {
     let denied = if matches!(&scope, ScopeRef::Org { .. }) {
-        "organization-level credential management is required to select a service principal"
+        "organization-level credential management is required"
     } else {
         "the API token's role does not authorize token management for this workspace"
     };
@@ -1732,7 +1747,9 @@ fn authorize_at_target(
         Ok(AuthorizationDecision::RequireApproval) => Some(forbidden(
             "this action requires approval, which the embedded P1 plane cannot grant",
         )),
-        Ok(AuthorizationDecision::Deny) => Some(forbidden(denied)),
+        Ok(AuthorizationDecision::Deny | AuthorizationDecision::ReauthenticationRequired) => {
+            Some(forbidden(denied))
+        }
         Err(_) => Some(iam_unavailable()),
     }
 }

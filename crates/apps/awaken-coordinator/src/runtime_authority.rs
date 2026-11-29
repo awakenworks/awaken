@@ -26,6 +26,7 @@ use awaken_agent_contract::thread::commit::operation::{
 use awaken_agent_contract::thread::read::lifecycle::{
     RunLifecycleCursor, RunLifecycleFeed, RunLifecycleFeedError, RunLifecyclePage,
 };
+use awaken_agent_contract::thread::read::recovery::RunRecoverySource;
 use awaken_agent_contract::thread::read::transcript::{TranscriptPage, TranscriptPageRequest};
 use awaken_deployment_config::{CoordinatorStorage, DispatchBackend, StoreKind, Wake};
 use awaken_dispatch::AnyCoordinatorDispatch;
@@ -54,7 +55,10 @@ pub(crate) struct DurableRuntimeAuthority {
     dispatch: Arc<AnyCoordinatorDispatch>,
     wake: Option<Arc<dyn WakeSignal>>,
     postgres_commit: Option<Arc<PostgresCommitCoordinator>>,
+    /// Clone of the already-selected dependent-read allocation for cold committed archives.
+    postgres_archive_read_pool: Option<sqlx::PgPool>,
     postgres_run_commits: Option<Arc<PostgresClaimedRunCommit>>,
+
     /// One live execution projection per Thread, opened only on demand. The
     /// registry prunes idle handles so historic Threads do not accumulate
     /// in Coordinator memory after their Hosts are released.
@@ -65,6 +69,26 @@ pub(crate) struct DurableRuntimeAuthority {
 struct PostgresClaimedRunCommit {
     pool: sqlx::PgPool,
     commit: Arc<PostgresCommitCoordinator>,
+}
+
+mod nats_wake;
+mod postgres_claimed;
+use nats_wake::{nats_wake_url, open_nats_wake};
+pub use postgres_claimed::{
+    postgres_claimed_queries_source, postgres_claimed_recovery_source, postgres_claimed_run_commits,
+};
+
+fn bind_postgres_claimed_run_commits(
+    dispatch: &awaken_dispatch::PostgresDispatchStore,
+    commit: Arc<PostgresCommitCoordinator>,
+) -> Result<Arc<PostgresClaimedRunCommit>, RuntimeAuthorityError> {
+    let pool = dispatch.wake_pool();
+    if !commit.uses_pool(&pool) {
+        return Err(RuntimeAuthorityError::misconfigured(
+            "PostgreSQL claimed commits require the original Dispatch process pool",
+        ));
+    }
+    Ok(Arc::new(PostgresClaimedRunCommit { pool, commit }))
 }
 
 #[async_trait::async_trait]
@@ -389,13 +413,15 @@ impl DurableRuntimeAuthority {
     ) -> Result<Arc<Self>, String> {
         let (dispatch, wake) =
             open_dispatch(storage, schema, postgres_pool.clone(), clock.clone()).await?;
-        let postgres_commit = if storage.store == StoreKind::Postgres {
+        let (postgres_commit, postgres_archive_read_pool) = if storage.store == StoreKind::Postgres
+        {
             let pool = postgres_pool.clone().ok_or_else(|| {
                 "Postgres commit requires the process-owned Coordinator pool".to_owned()
             })?;
             let read_pool = postgres_read_pool.ok_or_else(|| {
                 "Postgres commit requires the process-owned dependency read pool".to_owned()
             })?;
+            let archive_read_pool = read_pool.clone();
             let commit = match schema {
                 SchemaAccess::Migrate => {
                     PostgresCommitCoordinator::with_read_pool(pool, read_pool).await
@@ -405,29 +431,30 @@ impl DurableRuntimeAuthority {
                 }
             }
             .map_err(|error| error.to_string())?;
-            Some(Arc::new(commit))
+            (Some(Arc::new(commit)), Some(archive_read_pool))
         } else {
-            None
+            (None, None)
         };
-        let postgres_run_commits = if storage.dispatch_backend == DispatchBackend::Postgres {
-            postgres_commit
-                .as_ref()
-                .zip(postgres_pool)
-                .map(|(commit, pool)| {
-                    Arc::new(PostgresClaimedRunCommit {
-                        pool,
-                        commit: commit.clone(),
-                    })
-                })
-        } else {
-            None
+        let postgres_run_commits = match (&dispatch, &postgres_commit) {
+            (SelectedDispatch::Postgres(store), Some(commit)) => Some(
+                bind_postgres_claimed_run_commits(store, commit.clone())
+                    .map_err(|error| error.to_string())?,
+            ),
+            _ => None,
         };
+        let dispatch = Arc::new(match dispatch {
+            SelectedDispatch::Other(store) => store,
+            SelectedDispatch::Postgres(store) => {
+                awaken_dispatch::erase_postgres_dispatch_store(store)
+            }
+        });
         Ok(Arc::new(Self {
             commit: CommitAuthorityConfig::from(storage),
             clock,
             dispatch,
             wake,
             postgres_commit,
+            postgres_archive_read_pool,
             postgres_run_commits,
             local_commits: Arc::new(LocalCommitInitialization::new(
                 MAX_CONCURRENT_LOCAL_COMMIT_INITIALIZATIONS,
@@ -452,10 +479,11 @@ pub(crate) async fn migrate_with_pool(
     storage: &CoordinatorStorage,
     pool: sqlx::PgPool,
 ) -> Result<(), String> {
-    if storage.dispatch_backend == DispatchBackend::Postgres {
+    let components = super::postgres_pools::postgres_components(storage);
+    if components.dispatch {
         awaken_dispatch::with_postgres_dispatch_pool(pool.clone()).await?;
     }
-    if storage.store == StoreKind::Postgres {
+    if components.commit {
         PostgresCommitCoordinator::with_pool(pool)
             .await
             .map_err(|error| error.to_string())?;
@@ -463,12 +491,17 @@ pub(crate) async fn migrate_with_pool(
     Ok(())
 }
 
+enum SelectedDispatch {
+    Other(AnyCoordinatorDispatch),
+    Postgres(awaken_dispatch::PostgresDispatchStore),
+}
+
 async fn open_dispatch(
     storage: &CoordinatorStorage,
     schema: SchemaAccess,
     postgres_pool: Option<sqlx::PgPool>,
     clock: Arc<dyn awaken_time::WallClock>,
-) -> Result<(Arc<AnyCoordinatorDispatch>, Option<Arc<dyn WakeSignal>>), String> {
+) -> Result<(SelectedDispatch, Option<Arc<dyn WakeSignal>>), String> {
     match storage.dispatch_backend {
         DispatchBackend::Sqlite => {
             if storage.wake != Wake::None {
@@ -484,78 +517,38 @@ async fn open_dispatch(
                 clock,
             )
             .await?;
-            Ok((Arc::new(store), None))
+            Ok((SelectedDispatch::Other(store), None))
         }
         DispatchBackend::Postgres => {
             let pool = postgres_pool.ok_or_else(|| {
                 "Postgres dispatch requires the process-owned Coordinator pool".to_owned()
             })?;
-            match storage.wake {
-                Wake::None => {
-                    let store = match schema {
-                        SchemaAccess::Migrate => {
-                            awaken_dispatch::with_postgres_dispatch_pool(pool).await?
-                        }
-                        SchemaAccess::Verify => {
-                            awaken_dispatch::with_existing_postgres_dispatch_pool(pool).await?
-                        }
-                    };
-                    Ok((Arc::new(store), None))
-                }
-                Wake::PgNotify => {
-                    let (store, wake) = match schema {
-                        SchemaAccess::Migrate => {
-                            awaken_dispatch::with_postgres_dispatch_pool_and_wake(
-                                pool,
-                                &storage.wake_channel,
-                            )
-                            .await?
-                        }
-                        SchemaAccess::Verify => {
-                            awaken_dispatch::with_existing_postgres_dispatch_pool_and_wake(
-                                pool,
-                                &storage.wake_channel,
-                            )
-                            .await?
-                        }
-                    };
-                    Ok((Arc::new(store), Some(wake)))
-                }
-                Wake::Nats => open_nats_dispatch(pool, storage, schema).await,
+            // Validate capability/configuration before database opening. The
+            // actual enabled NATS provider still connects after the store, in
+            // the original order; no SQL transaction spans provider IO.
+            if storage.wake == Wake::Nats {
+                nats_wake_url(storage)?;
             }
+            let store = match schema {
+                SchemaAccess::Migrate => {
+                    awaken_dispatch::PostgresDispatchStore::with_pool(pool).await
+                }
+                SchemaAccess::Verify => {
+                    awaken_dispatch::PostgresDispatchStore::with_existing_pool(pool).await
+                }
+            }
+            .map_err(|error| error.to_string())?;
+            let wake = match storage.wake {
+                Wake::None => None,
+                Wake::PgNotify => Some(Arc::new(awaken_dispatch::PgNotifyWake::new(
+                    store.wake_pool(),
+                    &storage.wake_channel,
+                )) as Arc<dyn WakeSignal>),
+                Wake::Nats => Some(open_nats_wake(storage).await?),
+            };
+            Ok((SelectedDispatch::Postgres(store), wake))
         }
     }
-}
-
-#[cfg(feature = "nats")]
-async fn open_nats_dispatch(
-    pool: sqlx::PgPool,
-    storage: &CoordinatorStorage,
-    schema: SchemaAccess,
-) -> Result<(Arc<AnyCoordinatorDispatch>, Option<Arc<dyn WakeSignal>>), String> {
-    let nats_url = storage
-        .nats_url
-        .as_deref()
-        .ok_or_else(|| "NATS dispatch wake requires runtime.nats_url".to_owned())?;
-    let store = match schema {
-        SchemaAccess::Migrate => awaken_dispatch::with_postgres_dispatch_pool(pool).await?,
-        SchemaAccess::Verify => awaken_dispatch::with_existing_postgres_dispatch_pool(pool).await?,
-    };
-    let wake: Arc<dyn WakeSignal> = Arc::new(
-        awaken_dispatch::NatsWakeSignal::connect(nats_url, storage.wake_channel.clone())
-            .await
-            .map_err(|error| error.to_string())?,
-    );
-    Ok((Arc::new(store), Some(wake)))
-}
-
-#[cfg(not(feature = "nats"))]
-async fn open_nats_dispatch(
-    _pool: sqlx::PgPool,
-    _storage: &CoordinatorStorage,
-    _schema: SchemaAccess,
-) -> Result<(Arc<AnyCoordinatorDispatch>, Option<Arc<dyn WakeSignal>>), String> {
-    Err("NATS dispatch wake requested but awaken-coordinator was built without `nats`".to_owned())
 }
 
 #[async_trait::async_trait]
@@ -581,10 +574,15 @@ impl RuntimeAuthority for DurableRuntimeAuthority {
         run: &RunId,
     ) -> Result<Option<awaken_dispatch_contract::run_dispatch::ArchivedRunActivation>, RunError>
     {
-        let Some(writer) = &self.postgres_run_commits else {
+        if self.postgres_run_commits.is_none() {
             return Ok(None);
-        };
-        crate::session_replay::archived_admission(&writer.pool, session, thread, run)
+        }
+        let pool = self.postgres_archive_read_pool.as_ref().ok_or_else(|| {
+            RunError::unavailable(
+                "PostgreSQL archived admission requires the process-owned dependency read pool",
+            )
+        })?;
+        crate::session_replay::archived_admission(pool, session, thread, run)
             .await
             .map_err(|error| RunError::unavailable(error.to_string()))
     }
@@ -651,6 +649,27 @@ impl RuntimeAuthority for DurableRuntimeAuthority {
         }
     }
 
+    async fn open_claimed_queries(
+        &self,
+        session: &str,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Arc<dyn awaken_dispatch_erasure::CommittedRunQueries>, RuntimeAuthorityError> {
+        match resource {
+            Some(resource) => {
+                let store = self.postgres_commit.as_ref().ok_or_else(|| {
+                    RuntimeAuthorityError::misconfigured(
+                        "claimed queries require the original PostgreSQL commit source",
+                    )
+                })?;
+                postgres_claimed_queries_source(store.clone(), resource)
+            }
+            None => self
+                .open_commit(session)
+                .await
+                .map(|commit| commit as Arc<dyn awaken_dispatch_erasure::CommittedRunQueries>),
+        }
+    }
+
     async fn read_transcript_page(
         &self,
         session: &str,
@@ -712,6 +731,23 @@ impl RuntimeAuthority for DurableRuntimeAuthority {
         })
     }
 
+    fn claimed_recovery_source(
+        self: Arc<Self>,
+        guard: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<
+        Arc<dyn awaken_agent_contract::thread::read::recovery::RunRecoverySource>,
+        RuntimeAuthorityError,
+    > {
+        match self.postgres_commit.clone() {
+            Some(store) if self.postgres_run_commits.is_some() => {
+                postgres_claimed_recovery_source(store, guard)
+            }
+            // Only an actually non-PG claim source takes the original unshared
+            // read path. This is not recovery from a failed resource selection.
+            _ => awaken_dispatch_erasure::guarded_runtime_recovery(self, guard),
+        }
+    }
+
     fn shared_lifecycle_feed(&self) -> Option<Arc<dyn RunLifecycleFeed>> {
         self.postgres_commit
             .clone()
@@ -733,8 +769,8 @@ impl RuntimeAuthority for DurableRuntimeAuthority {
         if self.commit.store == StoreKind::Postgres {
             return self
                 .dispatch
-                .stream_checkpoint_store()
-                .map(|store| store as Arc<dyn StreamCheckpointStore>)
+                .stream_checkpoint_source()
+                .map(|source| source.store())
                 .ok_or_else(|| {
                     RuntimeAuthorityError::misconfigured(
                         "Postgres runtime requires the checkpoint store paired with dispatch",
@@ -791,7 +827,10 @@ fn postgres_transcript_read_error(error: awaken_store_postgres::StoreError) -> R
     }
 }
 
-struct PostgresQueries;
+enum PostgresQueries {
+    Ordinary,
+    Claimed(Arc<awaken_store_postgres::ClaimedPostgresReads>),
+}
 
 /// Open one PostgreSQL Thread execution view behind the canonical
 /// Coordinator-owned [`LocalCommit`] query policy.
@@ -812,7 +851,7 @@ pub async fn postgres_local_commit(
     );
     Ok(Arc::new(LocalCommitAdapter::with_queries(
         view,
-        PostgresQueries,
+        PostgresQueries::Ordinary,
     )))
 }
 
@@ -823,10 +862,11 @@ impl LocalCommitQueries<PostgresCommitCoordinator> for PostgresQueries {
         store: &PostgresCommitCoordinator,
         run_id: &RunId,
     ) -> Result<Option<RunRecord>, String> {
-        store
-            .authoritative_run_record(run_id)
-            .await
-            .map_err(|error| error.to_string())
+        match self {
+            Self::Ordinary => store.authoritative_run_record(run_id).await,
+            Self::Claimed(source) => source.authoritative_run_record(run_id).await,
+        }
+        .map_err(|error| error.to_string())
     }
 
     async fn authoritative_latest_run(
@@ -834,10 +874,11 @@ impl LocalCommitQueries<PostgresCommitCoordinator> for PostgresQueries {
         store: &PostgresCommitCoordinator,
         thread_id: &ThreadId,
     ) -> Result<Option<RunRecord>, String> {
-        store
-            .authoritative_latest_run_record(thread_id)
-            .await
-            .map_err(|error| error.to_string())
+        match self {
+            Self::Ordinary => store.authoritative_latest_run_record(thread_id).await,
+            Self::Claimed(source) => source.authoritative_latest_run_record(thread_id).await,
+        }
+        .map_err(|error| error.to_string())
     }
 
     async fn authoritative_committed_messages(
@@ -845,10 +886,11 @@ impl LocalCommitQueries<PostgresCommitCoordinator> for PostgresQueries {
         store: &PostgresCommitCoordinator,
         thread_id: &ThreadId,
     ) -> Result<Vec<Message>, String> {
-        store
-            .authoritative_committed_messages(thread_id)
-            .await
-            .map_err(|error| error.to_string())
+        match self {
+            Self::Ordinary => store.authoritative_committed_messages(thread_id).await,
+            Self::Claimed(source) => source.authoritative_committed_messages(thread_id).await,
+        }
+        .map_err(|error| error.to_string())
     }
 
     async fn authoritative_committed_state(
@@ -856,10 +898,11 @@ impl LocalCommitQueries<PostgresCommitCoordinator> for PostgresQueries {
         store: &PostgresCommitCoordinator,
         thread_id: &ThreadId,
     ) -> Result<Vec<StateCommand>, String> {
-        store
-            .authoritative_committed_state(thread_id)
-            .await
-            .map_err(|error| error.to_string())
+        match self {
+            Self::Ordinary => store.authoritative_committed_state(thread_id).await,
+            Self::Claimed(source) => source.authoritative_committed_state(thread_id).await,
+        }
+        .map_err(|error| error.to_string())
     }
 
     async fn authoritative_transcript_page(
@@ -867,10 +910,11 @@ impl LocalCommitQueries<PostgresCommitCoordinator> for PostgresQueries {
         store: &PostgresCommitCoordinator,
         request: &TranscriptPageRequest,
     ) -> Result<TranscriptPage, RunError> {
-        store
-            .authoritative_transcript_page(request)
-            .await
-            .map_err(postgres_transcript_read_error)
+        match self {
+            Self::Ordinary => store.authoritative_transcript_page(request).await,
+            Self::Claimed(source) => source.authoritative_transcript_page(request).await,
+        }
+        .map_err(postgres_transcript_read_error)
     }
 
     async fn authoritative_open_wait_for_thread(
@@ -878,10 +922,35 @@ impl LocalCommitQueries<PostgresCommitCoordinator> for PostgresQueries {
         store: &PostgresCommitCoordinator,
         thread: &ThreadId,
     ) -> Result<Option<(RunId, ResumeTicket)>, String> {
-        store
-            .authoritative_open_wait_for_thread(thread)
-            .await
-            .map_err(|error| error.to_string())
+        match self {
+            Self::Ordinary => store.authoritative_open_wait_for_thread(thread).await,
+            Self::Claimed(source) => source.authoritative_open_wait_for_thread(thread).await,
+        }
+        .map_err(|error| error.to_string())
+    }
+
+    fn prepare_claimed_recovery(
+        &self,
+        store: Arc<PostgresCommitCoordinator>,
+        guard: &dyn awaken_dispatch_contract::ClaimedBackendResource,
+    ) -> Result<Arc<dyn awaken_agent_contract::thread::read::recovery::RunRecoverySource>, RunError>
+    {
+        postgres_claimed::prepare_postgres_claimed_recovery(store, guard)
+    }
+
+    async fn recovery_snapshot(
+        &self,
+        store: &PostgresCommitCoordinator,
+        thread: &ThreadId,
+        run: &RunId,
+    ) -> Result<
+        awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot,
+        awaken_agent_contract::thread::read::recovery::RecoveryError,
+    > {
+        match self {
+            Self::Ordinary => store.recovery_snapshot(thread, run).await,
+            Self::Claimed(source) => source.recovery_snapshot(thread, run).await,
+        }
     }
 
     async fn events_after(
@@ -890,7 +959,12 @@ impl LocalCommitQueries<PostgresCommitCoordinator> for PostgresQueries {
         cursor: RunLifecycleCursor,
         limit: usize,
     ) -> Result<RunLifecyclePage, RunLifecycleFeedError> {
-        store.events_after(cursor, limit).await
+        match self {
+            Self::Ordinary => store.events_after(cursor, limit).await,
+            Self::Claimed(_) => Err(RunLifecycleFeedError::Rejected(
+                "claimed query view does not expose a lifecycle feed".into(),
+            )),
+        }
     }
 }
 
@@ -1036,10 +1110,7 @@ pub(crate) mod tests {
 
         #[cfg(not(feature = "nats"))]
         {
-            let pool = sqlx::postgres::PgPoolOptions::new()
-                .connect_lazy("postgres://must-not-be-dialed.invalid/db")
-                .expect("syntactically valid lazy pool");
-            let error = match open_nats_dispatch(pool, &durable, SchemaAccess::Verify).await {
+            let error = match open_nats_wake(&durable).await {
                 Ok(_) => panic!("A3 must reject a missing NATS capability"),
                 Err(error) => error,
             };
@@ -1422,256 +1493,8 @@ mod ambient_runtime_bridge_tests {
     }
 }
 
-/// Object-backed Agent truth. The original RuntimeAuthority stays the only
-/// binding consumed by Hosts; each role below shares this exact engine.
-pub(crate) struct ObjectRuntimeAuthority {
-    storage: awaken_store_s3::S3Storage,
-    dispatch: Arc<AnyCoordinatorDispatch>,
-    local_commits: Arc<LocalCommitInitialization>,
-}
-impl ObjectRuntimeAuthority {
-    pub(crate) fn new(
-        storage: awaken_store_s3::S3Storage,
-        dispatch_objects: Arc<awaken_store_s3::S3ComponentStore>,
-        default_scope: &str,
-    ) -> Self {
-        let queue = awaken_dispatch::ObjectDispatchStore::new(
-            dispatch_objects,
-            default_scope.into(),
-            storage.clock(),
-        );
-        let dispatch = Arc::new(AnyCoordinatorDispatch::from_durable_dispatch(Arc::new(
-            queue,
-        )));
-        Self {
-            storage,
-            dispatch,
-            local_commits: Arc::new(LocalCommitInitialization::new(
-                MAX_CONCURRENT_LOCAL_COMMIT_INITIALIZATIONS,
-            )),
-        }
-    }
-}
-type ObjectReadAdapter =
-    awaken_dispatch_erasure::ClaimedCommitAdapter<awaken_store_s3::SessionProjection>;
-struct ObjectQueries;
-fn object_authority_error(error: awaken_store_s3::Error) -> RuntimeAuthorityError {
-    match error {
-        awaken_store_s3::Error::Corrupt(detail) => RuntimeAuthorityError::Corrupt(detail),
-        awaken_store_s3::Error::Invalid(detail) => RuntimeAuthorityError::Misconfigured(detail),
-        error => RuntimeAuthorityError::unavailable(error.to_string()),
-    }
-}
-fn object_page_error(error: awaken_store_s3::Error, request: &TranscriptPageRequest) -> RunError {
-    use awaken_store_s3::Error;
-    match error {
-        Error::Storage(detail) | Error::OutcomeUnknown(detail) => RunError::unavailable(detail),
-        Error::Corrupt(detail) => RunError::internal(detail),
-        Error::Invalid(detail) if request.snapshot.is_some() => {
-            RunError::conflict_classified("transcript_snapshot_unavailable", detail)
-        }
-        error => RunError::bad_request_classified("invalid_transcript_page", error.to_string()),
-    }
-}
-#[async_trait::async_trait]
-impl LocalCommitQueries<ObjectReadAdapter> for ObjectQueries {
-    async fn authoritative_run(
-        &self,
-        store: &ObjectReadAdapter,
-        run: &RunId,
-    ) -> Result<Option<RunRecord>, String> {
-        use awaken_agent_contract::thread::read::committed_thread_view::CommittedThreadView as _;
-        store
-            .source()
-            .refresh()
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(store.run(run))
-    }
-    async fn authoritative_latest_run(
-        &self,
-        store: &ObjectReadAdapter,
-        thread: &ThreadId,
-    ) -> Result<Option<RunRecord>, String> {
-        use awaken_agent_contract::thread::read::committed_thread_view::CommittedThreadView as _;
-        store
-            .source()
-            .refresh()
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(store.latest_run(thread))
-    }
-    async fn authoritative_committed_messages(
-        &self,
-        store: &ObjectReadAdapter,
-        thread: &ThreadId,
-    ) -> Result<Vec<Message>, String> {
-        use awaken_agent_contract::thread::read::committed_thread_view::CommittedThreadView as _;
-        store
-            .source()
-            .refresh()
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(store.committed_messages(thread))
-    }
-    async fn authoritative_committed_state(
-        &self,
-        store: &ObjectReadAdapter,
-        thread: &ThreadId,
-    ) -> Result<Vec<StateCommand>, String> {
-        use awaken_agent_contract::thread::read::committed_thread_view::CommittedThreadView as _;
-        store
-            .source()
-            .refresh()
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(store.committed_state(thread))
-    }
-    async fn authoritative_open_wait_for_thread(
-        &self,
-        store: &ObjectReadAdapter,
-        thread: &ThreadId,
-    ) -> Result<Option<(RunId, ResumeTicket)>, String> {
-        use awaken_agent_contract::thread::read::committed_thread_view::CommittedThreadView as _;
-        store
-            .source()
-            .refresh()
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(store.open_wait_for_thread(thread))
-    }
-    async fn authoritative_transcript_page(
-        &self,
-        store: &ObjectReadAdapter,
-        request: &TranscriptPageRequest,
-    ) -> Result<TranscriptPage, RunError> {
-        object_transcript_page(store.source().session(), request).await
-    }
-    async fn events_after(
-        &self,
-        store: &ObjectReadAdapter,
-        cursor: RunLifecycleCursor,
-        limit: usize,
-    ) -> Result<RunLifecyclePage, RunLifecycleFeedError> {
-        awaken_agent_contract::thread::read::lifecycle::checkpoint_lifecycle_events_after(
-            store, cursor, limit,
-        )
-        .await
-    }
-}
-async fn object_transcript_page(
-    session: &awaken_store_s3::SessionStorage,
-    request: &TranscriptPageRequest,
-) -> Result<TranscriptPage, RunError> {
-    if let Some(snapshot) = &request.snapshot
-        && (snapshot.thread_id != request.thread_id
-            || snapshot.view != request.view
-            || request.start > snapshot.end_seq)
-    {
-        return Err(RunError::bad_request_classified(
-            "invalid_transcript_page",
-            "snapshot scope or range mismatch",
-        ));
-    }
-    session
-        .read_page(request.clone())
-        .await
-        .map_err(|error| object_page_error(error, request))
-}
-#[async_trait::async_trait]
-impl RuntimeAuthority for ObjectRuntimeAuthority {
-    fn uses_conditional_publication(&self) -> bool {
-        true
-    }
-
-    async fn open_commit(
-        &self,
-        thread: &str,
-    ) -> Result<Arc<dyn LocalCommit>, RuntimeAuthorityError> {
-        let session = self
-            .storage
-            .find_session(thread)
-            .await
-            .map_err(object_authority_error)?
-            .ok_or_else(|| {
-                RuntimeAuthorityError::unavailable(
-                    "Session identity is not present in the selected engine",
-                )
-            })?;
-        let id = session.key().session_id().to_string();
-        self.local_commits
-            .open(id, move || async move {
-                let projection = session
-                    .open_projection()
-                    .await
-                    .map_err(object_authority_error)?;
-                let read = Arc::new(awaken_dispatch_erasure::ClaimedCommitAdapter::read_only(
-                    Arc::new(projection),
-                ));
-                Ok(
-                    Arc::new(LocalCommitAdapter::with_queries(read, ObjectQueries))
-                        as Arc<dyn LocalCommit>,
-                )
-            })
-            .await
-    }
-    async fn durable_thread_exists(&self, thread: &str) -> Result<bool, RuntimeAuthorityError> {
-        self.storage
-            .find_session(thread)
-            .await
-            .map(|session| session.is_some())
-            .map_err(object_authority_error)
-    }
-    async fn read_transcript_page(
-        &self,
-        session: &str,
-        request: &TranscriptPageRequest,
-    ) -> Result<TranscriptPage, RunError> {
-        let session = self
-            .storage
-            .find_session(session)
-            .await
-            .map_err(|error| RunError::unavailable(error.to_string()))?
-            .ok_or_else(|| RunError::bad_request("Session identity does not exist"))?;
-        object_transcript_page(&session, request).await
-    }
-    fn run_commits(self: Arc<Self>) -> Arc<dyn ClaimedRunCommit<RunError>> {
-        Arc::new(self.storage.canonical_commits(self.dispatch.clone()))
-    }
-    fn bind_run_checkpoint(
-        &self,
-        claim: &awaken_worker_contract::RunClaim,
-    ) -> Option<Arc<dyn StreamCheckpointStore>> {
-        Some(Arc::new(
-            self.storage
-                .canonical_checkpoints(claim.clone(), self.dispatch.clone()),
-        ))
-    }
-    async fn append_progress_batch(
-        &self,
-        claim: &awaken_worker_contract::RunClaim,
-        batch: awaken_dispatch_contract::ProgressBatch,
-    ) -> Result<awaken_dispatch_contract::ProgressReceipt, awaken_dispatch_contract::ProgressError>
-    {
-        self.storage
-            .canonical_commits(self.dispatch.clone())
-            .append_progress_batch(claim, batch)
-            .await
-    }
-
-    fn dispatch_store(&self) -> Arc<AnyCoordinatorDispatch> {
-        self.dispatch.clone()
-    }
-    fn dispatch_wake(&self) -> Option<Arc<dyn WakeSignal>> {
-        None
-    }
-    async fn stream_checkpoint(
-        &self,
-        thread: &str,
-    ) -> Result<Arc<dyn StreamCheckpointStore>, RuntimeAuthorityError> {
-        Ok(Arc::new(self.storage.read_only_checkpoints(thread)))
-    }
-}
+mod object;
+pub(crate) use object::ObjectRuntimeAuthority;
 
 #[cfg(test)]
 #[path = "runtime_authority_object_tests.rs"]

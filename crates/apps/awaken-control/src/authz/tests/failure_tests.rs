@@ -12,6 +12,138 @@ fn spec(id: &str) -> TokenSpec {
     }
 }
 
+#[tokio::test]
+async fn local_browser_recovery_requires_the_original_org_authority() {
+    // Cause/effect table: C1 authenticated principal, C2 Org apikey.write,
+    // C3 same Origin (or non-browser caller). R1 !C1 ->401; R2 C1+!C2 ->403;
+    // R3 C1+C2+!C3 ->403; these never rotate the old challenge. R4 all ->200,
+    // no-store, old setup fails and successor exchanges once as original admin.
+    let (dir, iam) = fresh_iam();
+    let operator = admin_token(dir.path());
+    let workspace = mint(
+        &iam,
+        "workspace-only-recovery",
+        BOOTSTRAP_WORKSPACE,
+        "workspace_admin",
+    );
+    let (browser, first) = iam
+        .begin_local_browser(AccountId("local-console-admin".into()))
+        .unwrap();
+    let app = super::super::local_browser::handoff_router(iam.clone(), browser.clone())
+        .layer(axum::middleware::from_fn_with_state(
+            iam.clone(),
+            management_guard,
+        ))
+        .merge(awaken_iam_host::local_browser_router(browser));
+    let recover = |bearer: Option<&str>, origin: &str| {
+        let mut request = axum::http::Request::post("/v1/config/iam/local-browser-handoff")
+            .header("host", "127.0.0.1:8080")
+            .header("origin", origin);
+        if let Some(bearer) = bearer {
+            request = request.header("authorization", format!("Bearer {bearer}"));
+        }
+        request.body(Body::empty()).unwrap()
+    };
+    for (token, origin, status) in [
+        (None, "http://127.0.0.1:8080", StatusCode::UNAUTHORIZED),
+        (
+            Some(workspace.as_str()),
+            "http://127.0.0.1:8080",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            Some(operator.as_str()),
+            "http://127.0.0.1:8081",
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        assert_eq!(
+            app.clone()
+                .oneshot(recover(token, origin))
+                .await
+                .unwrap()
+                .status(),
+            status
+        );
+    }
+    let exchange = |token: &str| {
+        axum::http::Request::post("/v1/auth/local/exchange")
+            .header("host", "127.0.0.1:8080")
+            .header("origin", "http://127.0.0.1:8080")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"setup_token":token}).to_string()))
+            .unwrap()
+    };
+    let admitted = app
+        .clone()
+        .oneshot(exchange(&first.setup_token))
+        .await
+        .unwrap();
+    assert_eq!(admitted.status(), StatusCode::OK, "R1-R3 did not rotate");
+    let cookie = admitted.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let renewed = app
+        .clone()
+        .oneshot(recover(Some(&operator), "http://127.0.0.1:8080"))
+        .await
+        .unwrap();
+    assert_eq!(renewed.status(), StatusCode::OK);
+    assert_eq!(renewed.headers()["cache-control"], "no-store");
+    let bytes = renewed.into_body().collect().await.unwrap().to_bytes();
+    let next: awaken_iam_host::LocalSetupHandoff = serde_json::from_slice(&bytes).unwrap();
+    assert_ne!(next.setup_token, first.setup_token);
+    assert_eq!(
+        app.clone()
+            .oneshot(exchange(&first.setup_token))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(exchange(&next.setup_token))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(exchange(&next.setup_token))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let mut cookie_recovery = recover(None, "http://127.0.0.1:8080");
+    cookie_recovery
+        .headers_mut()
+        .insert("cookie", cookie.parse().unwrap());
+    assert_eq!(
+        app.clone().oneshot(cookie_recovery).await.unwrap().status(),
+        StatusCode::OK,
+        "old cookie retains original Org authority after renewal"
+    );
+    assert_eq!(
+        app.oneshot(
+            axum::http::Request::get("/v1/session")
+                .header("cookie", cookie)
+                .body(Body::empty())
+                .unwrap()
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::OK
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn selected_service_principals_require_org_credential_management() {
     // C/E table: C1=target Workspace credential write is allowed; C2=request

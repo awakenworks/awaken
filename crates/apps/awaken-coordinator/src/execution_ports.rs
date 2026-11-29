@@ -28,7 +28,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use awaken_agent_contract::stream::sink::Sink as StreamSink;
-use awaken_agent_contract::thread::read::recovery::RunRecoverySource;
 use awaken_dispatch::{CompletionSink, DispatchSettlementObserver};
 use awaken_dispatch_erasure::AnyCoordinatorDispatch;
 use awaken_dispatch_execution::{ProcessDispatch, ProcessDispatchLifecycle};
@@ -59,7 +58,7 @@ pub struct ExecutionPorts {
         dyn awaken_dispatch_contract::ClaimedRunCommit<awaken_runtime_contract::runs::RunError>,
     >,
     /// Committed-run recovery the Worker transport serves.
-    pub worker_recovery: Arc<dyn RunRecoverySource>,
+    pub worker_recovery: Arc<dyn awaken_dispatch_contract::ClaimedRunRecoverySource>,
     /// Required claimed HTTP persistence selected with the process stores.
     pub worker_claim_persistence: awaken_dispatch_http::WorkerClaimPersistence,
     pub worker_work_release: Arc<dyn awaken_dispatch::ConditionalSessionWorkRelease>,
@@ -198,6 +197,8 @@ type FinishColocatedExecution = dyn FnOnce(
 pub struct PreparedColocatedExecution {
     pub roles: awaken_session_execution_contract::SessionExecutionRoleSelection,
     pub dispatch: Arc<awaken_dispatch_execution::ProcessDispatch>,
+    /// Same canonical allocation, including accepted-Root input stage/relay;
+    /// this is explicitly more than the feed-only observation role.
     pub dispatch_observation: Arc<AnyCoordinatorDispatch>,
     pub capture_policy: awaken_data_governance_contract::CapturePolicy,
     pub artifact_fence: Arc<crate::ClaimFencedArtifactPublisher>,

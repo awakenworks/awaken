@@ -1377,9 +1377,24 @@ mod tests {
             .expect("installed");
         let spec = &installed.snapshot.resolved_spec;
         assert_eq!(spec.model_binding.identity().1, "m-1");
-        // It carries the admin tool descriptors (nameable because it published in
-        // the reserved scope): capabilities/draft/patch/validate/explain + draft-environment.
-        assert_eq!(spec.tool_descriptors.len(), 6);
+        // DT-SEED: C1 reserved configuration namespace + C2 real execution
+        // Workspace -> E1 the complete canonical management catalog, including
+        // the read-only Skill proposal; E2 no executable in the reserved scope.
+        // Compare identities, not a stale descriptor count or a second list.
+        let mut actual: Vec<_> = spec
+            .tool_descriptors
+            .iter()
+            .map(|tool| tool.id.clone())
+            .collect();
+        let mut expected = awaken_admin_assistant::admin_tool_ids();
+        actual.sort();
+        expected.sort();
+        assert_eq!(actual, expected);
+        assert!(
+            actual
+                .iter()
+                .any(|id| id == awaken_admin_assistant::DRAFT_SKILL_TOOL)
+        );
     }
 
     #[tokio::test]

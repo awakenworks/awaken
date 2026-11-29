@@ -253,8 +253,13 @@ async fn selected_object_remote_http_persists_checkpoint_stream_and_fences_takeo
             .lease,
     );
     let live = Arc::new(Live::default());
-    let persistence =
-        awaken_dispatch_erasure::runtime_persistence_transport(authority, live.clone());
+    let persistence = awaken_dispatch_erasure::runtime_persistence_transport(
+        authority,
+        live.clone(),
+        Arc::new(awaken_session_application_contract::OrdinarySessionPersistence),
+        Arc::new(awaken_dispatch_testkit::worker_dispatch::UnconfiguredCollaborators),
+        awaken_time::system_clock(),
+    );
     let mut dependencies = awaken_dispatch_testkit::worker_dispatch::worker_dispatch_dependencies(
         queue.clone(),
         ready_workers(&["worker"]),
@@ -957,8 +962,13 @@ async fn live_object_cold_restart_recovers_session_dispatch_runtime_and_checkpoi
     })
     .await
     .expect("Runtime must enter the first provider invocation");
-    let persistence =
-        awaken_dispatch_erasure::runtime_persistence_transport(authority, old_live.clone());
+    let persistence = awaken_dispatch_erasure::runtime_persistence_transport(
+        authority,
+        old_live.clone(),
+        Arc::new(awaken_session_application_contract::OrdinarySessionPersistence),
+        Arc::new(awaken_dispatch_testkit::worker_dispatch::UnconfiguredCollaborators),
+        awaken_time::system_clock(),
+    );
     let checkpoint = tokio::time::timeout(std::time::Duration::from_secs(60), async {
         loop {
             if let Some(value) = persistence
@@ -1109,4 +1119,416 @@ async fn live_object_cold_restart_recovers_session_dispatch_runtime_and_checkpoi
             .is_none()
     );
     session.collect_garbage().await.unwrap();
+}
+
+/// Selected Session Root source for the operator rows: only its repository is
+/// read; this source acquires no Work, so its lease role is never selected.
+struct RootOnlySessions(Arc<dyn awaken_session_contract::SessionRepository>);
+struct NoWorkLeases;
+#[async_trait::async_trait]
+impl awaken_session_application_contract::SessionWorkerLeases for NoWorkLeases {
+    async fn acquire_session(
+        &self,
+        _: &str,
+        _: &awaken_session_types::SessionId,
+        _: &str,
+    ) -> Result<Option<awaken_session_types::SessionWorkLease>, RunError> {
+        panic!("operator reads acquire no Session Work")
+    }
+    async fn renew_session(
+        &self,
+        _: &str,
+        _: &awaken_session_types::SessionId,
+        _: &str,
+    ) -> Result<Option<awaken_session_types::SessionWorkLease>, RunError> {
+        panic!("operator reads renew no Session Work")
+    }
+    async fn release_session(
+        &self,
+        _: &awaken_session_types::SessionWorkLease,
+    ) -> Result<bool, RunError> {
+        panic!("operator reads release no Session Work")
+    }
+    async fn observe_session_work(
+        &self,
+        _: &str,
+        _: &awaken_session_types::SessionId,
+    ) -> Result<awaken_session_types::SessionWorkRowState, RunError> {
+        panic!("operator reads observe no Session Work")
+    }
+    async fn release_owner(&self, _: &str) -> Result<usize, RunError> {
+        panic!("operator reads release no Session Work")
+    }
+    async fn acquire_preparation_session(
+        &self,
+        _: &str,
+        _: &awaken_session_types::SessionId,
+        _: &str,
+    ) -> Result<Option<awaken_session_types::SessionWorkLease>, RunError> {
+        panic!("operator reads prepare no Session Work")
+    }
+    async fn release_preparation_session(
+        &self,
+        _: &str,
+        _: &awaken_session_types::SessionId,
+        _: &str,
+    ) -> Result<bool, RunError> {
+        panic!("operator reads prepare no Session Work")
+    }
+}
+impl awaken_session_application_contract::SessionPersistenceSource for RootOnlySessions {
+    fn prepare_session_persistence(
+        &self,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<awaken_session_application_contract::ClaimedSessionPersistence, RunError> {
+        assert!(
+            resource.is_none(),
+            "a conditional claim retains no resource"
+        );
+        Ok(
+            awaken_session_application_contract::ClaimedSessionPersistence::session(
+                self.0.clone(),
+                Arc::new(NoWorkLeases),
+            ),
+        )
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_object_runtime_persistence_reads_operator_input_through_the_conditional_claim() {
+    // Same rows as the PostgreSQL owner, on the object engine's conditional
+    // authority: P1 unauthenticated / P2 foreign Worker refused before reads;
+    // P3 a bound physical slot is required; P4 Work identity must match; P5
+    // the exact claim, complete snapshot and accepted Root inputs join to a
+    // recovery; P6 a superseded claim is stale; P7 expiry before publication.
+    use awaken_dispatch_contract::{
+        DispatchClaims as _, DispatchCommitAuthority as _, DispatchExecution as _, Inbox as _,
+        SessionRunAdmissionReads as _,
+    };
+    use awaken_dispatch_testkit::worker_http::fixed_identity;
+    let clock = Arc::new(awaken_lease_testkit::ManualClock::new(1_786_000_000_000));
+    let engine = awaken_store_s3::test_support::storage("operator-reads", clock.clone());
+    let pair = crate::object_agent_persistence(engine.clone(), "tenant").unwrap();
+    // The Root accepts exactly one operator input for the claimed Run.
+    let session_id = awaken_session_types::SessionId::from("session");
+    let mut accepted_batch = awaken_session_contract::SessionEventBatch::compile(
+        &session_id,
+        awaken_session_contract::session_event_batch_id(
+            &session_id,
+            awaken_session_types::SessionRevision(1),
+        )
+        .unwrap(),
+        vec![awaken_session_contract::SessionEventInput::RunOperator {
+            run_id: RunId("run".into()),
+            input: awaken_agent_contract::agent::operator_input::OperatorInput::Guidance {
+                text: "accepted guidance".into(),
+            },
+        }],
+    )
+    .unwrap();
+    accepted_batch.admitted_revision = awaken_session_types::SessionRevision(1);
+    accepted_batch.admission_projection_anchor =
+        Some(awaken_session_contract::SessionEventProjectionAnchor {
+            source_commit_cursor: 1,
+        });
+    let mut root = awaken_store_conformance::session_store::session("session", "native");
+    root.event_batches.push(accepted_batch.clone());
+    let accepted = awaken_session_contract::accepted_session_operator_inputs(
+        &session_id,
+        &RunId("run".into()),
+        &[accepted_batch],
+    )
+    .unwrap()
+    .into_iter()
+    .map(|source| source.into_input())
+    .collect::<Vec<_>>();
+    assert_eq!(accepted.len(), 1, "fixture accepts one input");
+    pair.sessions()
+        .create(
+            "tenant",
+            root,
+            awaken_session_contract::IdempotencyRecord {
+                key: "create".into(),
+                payload_hash: "create-hash".into(),
+            },
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let authority = pair.runtime_authority();
+    let queue = authority.dispatch_store();
+    let durable = RunDispatch::new(request().activation)
+        .for_session(ThreadId("session".into()))
+        .with_placement(awaken_worker_contract::PlacementRequirements::remote_required())
+        .with_worker_codec_requirements()
+        .with_durable_operator_requirements()
+        .with_session_activity_epoch(1);
+    assert_ne!(
+        durable.durable_operator_boundary(),
+        awaken_agent_contract::agent::operator_input::DurableInput::Unsupported,
+        "fixture requires a durable operator boundary"
+    );
+    queue.enqueue(durable.clone()).await.unwrap();
+    let identity = fixed_identity("worker");
+    let mut manifest = awaken_dispatch_testkit::worker_http::current_dispatch_codec_manifest();
+    manifest
+        .capabilities
+        .extend(durable.placement.required_capabilities.iter().cloned());
+    let worker = awaken_worker_contract::WorkerSnapshot {
+        identity: identity.clone(),
+        capability_fingerprint: manifest.fingerprint().unwrap(),
+        manifest,
+        state: awaken_worker_contract::WorkerState::Ready,
+        in_flight: 0,
+        warm_environment_shapes: Default::default(),
+        credential_observations: Default::default(),
+        acp_capability_observations: Default::default(),
+        expires_at_ms: u64::MAX,
+    };
+    let lease = queue
+        .claim_run_compatible(durable.run_id(), &worker, 60_000)
+        .await
+        .unwrap()
+        .unwrap()
+        .lease;
+    let claim = awaken_worker_contract::RunClaim::from(&lease);
+    let sessions: Arc<dyn awaken_session_contract::SessionRepository> = pair.sessions();
+    let persistence = awaken_dispatch_erasure::runtime_persistence_transport(
+        authority.clone(),
+        Arc::new(Live::default()),
+        Arc::new(RootOnlySessions(sessions)),
+        Arc::new(CurrentWork(
+            awaken_session_application_contract::SessionWorkGrant::from_transfer(
+                awaken_session_types::SessionWorkLease::from_persisted(
+                    "work",
+                    "env",
+                    awaken_session_types::SessionId::from("session"),
+                    claim.owner.clone(),
+                    2,
+                    u64::MAX,
+                )
+                .unwrap(),
+            ),
+        )),
+        clock.clone(),
+    );
+    let receipt = |generation: awaken_lease_contract::fence::Epoch| -> awaken_session_application_contract::SessionWorkAuthorityReceipt {
+        serde_json::from_value(serde_json::json!({
+            "session_id": "session",
+            "worker_owner": claim.owner,
+            "authority": {"kind": "leased", "work_id": "work", "environment_id": "env", "epoch": generation.get()},
+        }))
+        .unwrap()
+    };
+    let work = receipt(awaken_lease_contract::fence::Epoch::FIRST.next().unwrap());
+    let stale_work = receipt(awaken_lease_contract::fence::Epoch::FIRST);
+    let read = |work, worker| {
+        persistence
+            .checkpoints
+            .load_operator_input(&claim, work, worker)
+    };
+    let refused = |result: Result<_, awaken_dispatch_contract::DispatchError>, cause: &str| {
+        let Err(error) = result else {
+            panic!("{cause}: operator read is refused");
+        };
+        let error = error.to_string();
+        assert!(error.contains(cause), "{cause}: {error}");
+    };
+    refused(read(Some(&work), None).await, "authenticated Worker");
+    let foreign = fixed_identity("foreign");
+    refused(read(Some(&work), Some(&foreign)).await, "does not own");
+    // P3 the conditional authority's own physical read observes no slot.
+    assert!(read(Some(&work), Some(&identity)).await.is_err(), "P3");
+    let binding = awaken_dispatch_contract::dispatch::AttemptExecutionBinding::new(
+        identity.clone(),
+        "test-provider",
+        "object-physical",
+    )
+    .unwrap();
+    assert!(matches!(
+        queue.begin_attempt(&claim, Some(&binding)).await.unwrap(),
+        awaken_dispatch_contract::AttemptAdmission::Applied
+    ));
+    refused(
+        read(None, Some(&identity)).await,
+        "requires exact Session Work authority",
+    );
+    // P4b the same owner presenting an older Work receipt is stale.
+    refused(
+        read(Some(&stale_work), Some(&identity)).await,
+        "Work authority is stale",
+    );
+    // The claimed Run is committed Running through the selected claimed
+    // writer, so its complete snapshot holds the exact Run the input targets.
+    {
+        use awaken_agent_contract::thread::commit::{
+            RunDisposition,
+            operation::{CommitOperation, CommitOperationId, commit_payload_hash},
+            staged::ThreadCommit,
+        };
+        let commit = ThreadCommit::assemble(
+            durable.thread_id().clone(),
+            RunDisposition::running(durable.run_id().clone()),
+            true,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        authority
+            .clone()
+            .run_commits()
+            .commit_operation(awaken_dispatch_contract::ClaimedCommitCommand {
+                claim: claim.clone(),
+                operation: CommitOperation {
+                    operation_id: CommitOperationId {
+                        run_id: durable.run_id().clone(),
+                        ordinal: 0,
+                    },
+                    expected_thread_version: 0,
+                    payload_hash: commit_payload_hash(&commit).unwrap(),
+                    commit,
+                },
+            })
+            .await
+            .unwrap();
+    }
+    // The accepted input is materialized in the queue; a second operator for
+    // the same Run is queued but was never accepted on the Root.
+    let queued = |message_id: &str, ordinal, input| awaken_dispatch_contract::PendingInput {
+        message_id: message_id.into(),
+        run_id: durable.run_id().clone(),
+        thread_id: durable.thread_id().clone(),
+        available_at_ms: None,
+        payload: awaken_dispatch_contract::PendingInputPayload::Operator {
+            position: awaken_agent_contract::agent::operator_input::OperatorInputPosition {
+                admitted_revision: 1,
+                event_ordinal: ordinal,
+            },
+            input,
+        },
+    };
+    let delivered = queued(
+        &accepted[0].operation_id,
+        accepted[0].position.event_ordinal,
+        accepted[0].input.clone(),
+    );
+    let unaccepted = queued(
+        "never-accepted-operator",
+        1,
+        awaken_agent_contract::agent::operator_input::OperatorInput::Pause {},
+    );
+    assert!(queue.append(delivered.clone()).await.unwrap());
+    assert!(queue.append(unaccepted.clone()).await.unwrap());
+    let recovery = read(Some(&work), Some(&identity)).await.unwrap();
+    assert_eq!(recovery.snapshot.claimed_run_id, *durable.run_id(), "P5");
+    assert_eq!(recovery.snapshot.thread_id, *durable.thread_id(), "P5");
+    // P5 the backend-neutral evidence every adapter builds for this setup:
+    // the exact accepted Root input joined to its queue location.
+    assert_eq!(recovery.accepted, accepted, "P5 exact accepted Root input");
+    assert!(recovery.staged.is_empty(), "P5 nothing staged");
+    assert_eq!(recovery.materialized, vec![delivered], "P5 queue join");
+    let expected = awaken_dispatch_contract::OperatorInputRecovery::from_observations(
+        &durable,
+        recovery.snapshot.clone(),
+        accepted.clone(),
+        vec![
+            queue
+                .observe_session_operator_input(durable.run_id(), &accepted[0].operation_id)
+                .await
+                .unwrap(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&recovery).unwrap(),
+        serde_json::to_value(&expected).unwrap(),
+        "P5 same wire evidence as the shared join"
+    );
+    recovery
+        .prefix(durable.run_id(), durable.thread_id())
+        .expect("P5 shared decoder accepts the joined prefix");
+    // N1 a queued input the Root never accepted is never returned.
+    assert!(
+        !recovery
+            .materialized
+            .iter()
+            .chain(&recovery.staged)
+            .any(|input| input.message_id == unaccepted.message_id),
+        "N1 unaccepted queue input is not evidence"
+    );
+    // P7 the claim expires before publication.
+    clock.advance(120_000);
+    refused(read(Some(&work), Some(&identity)).await, "expired");
+    // P6 an authority acquired for the original claim, then a real takeover by
+    // another Worker: every later read re-observes the exact claim and is
+    // refused with Conflict, never served from the superseded observation.
+    let original = queue
+        .acquire_commit_authority(&claim)
+        .await
+        .unwrap()
+        .unwrap();
+    let successor_identity = fixed_identity("successor");
+    let mut successor = worker.clone();
+    successor.identity = successor_identity.clone();
+    let taken = queue
+        .claim_run_compatible(durable.run_id(), &successor, 60_000)
+        .await
+        .unwrap()
+        .expect("the expired claim is taken over by another Worker");
+    assert_ne!(taken.lease.owner(), claim.owner, "P6 real takeover");
+    for result in [
+        original
+            .observe_operator_input(&accepted[0].operation_id)
+            .await
+            .map(|_| ()),
+        original
+            .require_operator_input_attempt(&claim)
+            .await
+            .map(|_| ()),
+    ] {
+        assert!(
+            matches!(
+                result,
+                Err(awaken_dispatch_contract::DispatchError::Conflict(_))
+            ),
+            "P6 per-read exact re-check refuses: {result:?}"
+        );
+    }
+    original.release().await.unwrap();
+    refused(
+        read(Some(&work), Some(&identity)).await,
+        "stale operator read claim",
+    );
+}
+
+struct CurrentWork(awaken_session_application_contract::SessionWorkGrant);
+#[async_trait::async_trait]
+impl awaken_session_application_contract::SessionWorkerLeaseAuthority for CurrentWork {
+    async fn acquire_session_work(
+        &self,
+        _: &awaken_session_types::SessionId,
+        _: &str,
+        _: awaken_session_application_contract::SessionWorkAcquisition,
+    ) -> Result<awaken_session_application_contract::SessionWorkOwnership, RunError> {
+        panic!("operator reads observe Work only through the selected sources")
+    }
+    async fn acquire_claimed_session_work(
+        &self,
+        _: &awaken_session_application_contract::ClaimedSessionPersistence,
+        session: &awaken_session_types::SessionId,
+        owner: &str,
+        _: awaken_session_application_contract::SessionWorkAcquisition,
+    ) -> Result<awaken_session_application_contract::SessionWorkOwnership, RunError> {
+        assert_eq!((session.as_str(), owner), ("session", self.0.owner()));
+        Ok(awaken_session_application_contract::SessionWorkOwnership::Leased(self.0.clone()))
+    }
+    async fn release_session_work(
+        &self,
+        _: &awaken_session_application_contract::SessionWorkGrant,
+    ) -> Result<bool, RunError> {
+        panic!("operator reads release no Session Work")
+    }
+    async fn release_worker_session_work(&self, _: &str) -> Result<usize, RunError> {
+        panic!("operator reads release no Session Work")
+    }
 }

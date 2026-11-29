@@ -34,6 +34,9 @@ async fn async_main() -> ExitCode {
 
 async fn run(command: Command) -> Result<(), String> {
     match command {
+        Command::Console(args) => {
+            awaken_process_startup::local_console::open(args, awaken_time::system_clock()).await
+        }
         Command::Help => {
             console::print_help();
             Ok(())

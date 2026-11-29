@@ -42,7 +42,9 @@ pub(crate) fn database_url(storage: &CoordinatorStorage) -> Result<Option<&str>,
 
 /// The process owns one authority pool and one dependent-read pool. Both use
 /// the same primary URL, search path and checkout policy, with an independent
-/// bounded quota. Migration-only composition continues to use one pool.
+/// bounded quota. Cold committed Session-archive reads use that existing read
+/// role; claim-fenced same-transaction reads still use their authority connection.
+/// Migration-only composition continues to use one pool.
 pub(crate) async fn open_postgres_pools(
     storage: &CoordinatorStorage,
 ) -> Result<(Option<sqlx::PgPool>, Option<sqlx::PgPool>), String> {

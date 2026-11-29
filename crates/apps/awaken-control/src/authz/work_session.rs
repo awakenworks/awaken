@@ -47,6 +47,10 @@ mod tests {
                 "/v1/sessions/sesn_1",
                 axum::routing::get(|| async { StatusCode::OK }),
             )
+            .route(
+                "/v1/awaken/sessions/sesn_1/execution-evidence",
+                axum::routing::get(|| async { StatusCode::OK }),
+            )
             .layer(axum::middleware::from_fn_with_state(iam, management_guard));
 
         let make_request = |work: bool, workspace: bool| {
@@ -83,6 +87,17 @@ mod tests {
                 .status(),
             StatusCode::OK,
             "WB1"
+        );
+        // WB3 complete Work proof does not imply the additional operator grant
+        // for current-review opt-in, even if composition accidentally reaches it.
+        let mut review = make_request(true, true);
+        *review.uri_mut() =
+            "/v1/awaken/sessions/sesn_1/execution-evidence?include_tool_review=true"
+                .parse()
+                .unwrap();
+        assert_eq!(
+            app.clone().oneshot(review).await.unwrap().status(),
+            StatusCode::FORBIDDEN
         );
         for request in [make_request(true, false), make_request(false, true)] {
             assert_eq!(

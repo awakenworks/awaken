@@ -294,6 +294,12 @@ pub(crate) fn derive_standard_manifest(inputs: StandardManifestInputs<'_>) -> Wo
         capabilities.extend(profile.cli_ids().map(|cli| format!("acp:{cli}")));
     }
     capabilities.extend(inputs.config.extra_capabilities.iter().cloned());
+    // This concrete WorkerNode installs the original signed recovery transport
+    // and claim/physical-bound reader plus Runtime and its configured ACP
+    // executor in lib.rs. Free application/extra labels cannot supply these
+    // roles, so replace only their reserved namespace with this actual source.
+    capabilities.retain(|capability| !reserved_durable_operator_capability(capability));
+    capabilities.extend(installed_durable_operator_capabilities(inputs.deployment));
     if inputs
         .credential_materializer
         .as_ref()
@@ -391,6 +397,38 @@ pub(crate) fn derive_standard_manifest(inputs: StandardManifestInputs<'_>) -> Wo
     }
 }
 
+pub(crate) fn reserved_durable_operator_capability(capability: &str) -> bool {
+    capability == awaken_worker_contract::DURABLE_OPERATOR_INPUT_READER_CAPABILITY
+        || awaken_runtime_contract::resolved::is_durable_operator_capability(capability)
+}
+
+/// Installation facts of this canonical WorkerNode, not a backend-shape or
+/// online probe. Its original build path always wires HttpDispatchQueue and
+/// Native Runtime; with_acp_from_deployment installs the configured ACP leaves.
+pub(crate) fn installed_durable_operator_capabilities(
+    deployment: &awaken_deployment_config::DeploymentConfig,
+) -> BTreeSet<String> {
+    let mut capabilities = BTreeSet::from([
+        awaken_worker_contract::DURABLE_OPERATOR_INPUT_READER_CAPABILITY.to_owned(),
+    ]);
+    let native = awaken_runtime_contract::resolved::durable_operator_requirement("native")
+        .expect("compiled Native boundary has one canonical capability");
+    capabilities.insert(native.capability);
+    if let Some(profile) = &deployment.acp {
+        capabilities.extend(
+            profile
+                .cli_ids()
+                .filter_map(|cli| {
+                    awaken_runtime_contract::resolved::durable_operator_requirement(&format!(
+                        "acp:{cli}"
+                    ))
+                })
+                .map(|requirement| requirement.capability),
+        );
+    }
+    capabilities
+}
+
 /// The local Session tier this Worker proved before registration, and the
 /// probe it re-runs on every heartbeat (ADR-0092 decision 5).
 #[derive(Clone)]
@@ -463,6 +501,56 @@ pub(crate) fn ensure_registered_local_provider(
 mod capacity_tests {
     use super::*;
     use awaken_deployment_config::SandboxTier;
+
+    #[test]
+    fn durable_operator_tags_come_from_installed_composition_and_cannot_be_forged_by_extra_labels()
+    {
+        // W1 this canonical Worker installs signed reader+Native leaf -> both
+        // exact demands. W2 no configured ACP installation + forged extra tag
+        // -> absent. W3 explicit manifest with that unsupported declaration ->
+        // refused by the original startup validator, before registration.
+        let deployment = awaken_deployment_config::DeploymentConfig::ephemeral();
+        let fake =
+            awaken_runtime_contract::resolved::durable_operator_requirement("acp:not-installed")
+                .unwrap()
+                .capability;
+        let config = StandardManifestConfig::default().with_extra_capabilities([fake.clone()]);
+        let manifest = derive_standard_manifest(StandardManifestInputs {
+            deployment: &deployment,
+            inference_schemes: &Default::default(),
+            inference_credentials: &Default::default(),
+            credential_materializer: None,
+            brokered_acp_credentials: &Default::default(),
+            worker_local_credential_resolver_installed: false,
+            remote_credential_realization: None,
+            sandbox_override: None,
+            checkpoint_formats: Default::default(),
+            resource_support: ResourceManifestSupport::None,
+            application_capabilities: Default::default(),
+            config: &config,
+        });
+        assert!(
+            manifest
+                .capabilities
+                .contains(awaken_worker_contract::DURABLE_OPERATOR_INPUT_READER_CAPABILITY)
+        );
+        assert!(
+            manifest.capabilities.contains(
+                &awaken_runtime_contract::resolved::durable_operator_requirement("native")
+                    .unwrap()
+                    .capability
+            )
+        );
+        assert!(!manifest.capabilities.contains(&fake));
+        let mut explicit = manifest;
+        explicit.capabilities.insert(fake);
+        assert!(
+            crate::validate_worker_manifest(&explicit, &deployment)
+                .unwrap_err()
+                .to_string()
+                .contains("durable operator boundary")
+        );
+    }
 
     #[test]
     fn kubernetes_capacity_must_be_explicit_and_host_backends_keep_the_default() {

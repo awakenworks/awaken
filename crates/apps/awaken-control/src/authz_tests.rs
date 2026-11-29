@@ -341,6 +341,8 @@ fn resource_pep_maps_only_resource_routes_and_is_total_by_method() {
     for (path, read, write) in [
         ("/v1/files", FILE_READ, FILE_WRITE),
         ("/v1/files/file_1/content", FILE_READ, FILE_WRITE),
+        // Console preview keeps the existing File PEP; it is no public bypass.
+        ("/v1/awaken/files/file_1/preview", FILE_READ, FILE_WRITE),
         ("/v1/skills", SKILL_READ, SKILL_WRITE),
         ("/v1/skills/skill_1/versions/1", SKILL_READ, SKILL_WRITE),
         ("/v1/memory_stores", WORKSPACE_READ, WORKSPACE_WRITE),
@@ -414,6 +416,8 @@ fn runtime_protocol_adapters_use_the_existing_hosted_run_namespace() {
         "/v1/awaken/sessions/session-1/runs",
         "/v1/awaken/sessions/session-1/runs/run-1/events",
         "/v1/awaken/sessions/session-1/runs/run-1/resume",
+        "/v1/awaken/sessions/session-1/runs/run-1/cancel",
+        "/v1/awaken/sessions/session-1/runs/run-1/inputs",
         "/v1/application-access-tokens/token-1",
     ] {
         for method in [Method::GET, Method::HEAD] {
@@ -558,7 +562,7 @@ fn admin_token(dir: &Path) -> String {
 /// The full guarded management app: the token routes + a mapped-route echo
 /// fallback, wrapped by [`management_guard`] exactly as `control_router` wires
 /// it. The echo answers 200 for any *mapped* route the guard admits.
-fn guarded_app(iam: Arc<ManagementAuthz>) -> Router {
+pub(super) fn guarded_app(iam: Arc<ManagementAuthz>) -> Router {
     async fn echo() -> Response {
         (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
     }
@@ -695,7 +699,7 @@ fn unguarded_token_app(iam: Arc<ManagementAuthz>) -> Router {
     token_router(iam)
 }
 
-async fn call(
+pub(super) async fn call(
     app: &Router,
     method: &str,
     uri: &str,
@@ -734,7 +738,7 @@ async fn resp_parts(resp: Response) -> (StatusCode, Value) {
 }
 
 /// Mint a token through the embedding handle (the test controls its id).
-fn mint(iam: &ManagementAuthz, id: &str, workspace: &str, role: &str) -> String {
+pub(super) fn mint(iam: &ManagementAuthz, id: &str, workspace: &str, role: &str) -> String {
     iam.mint_service_token(TokenSpec {
         token_id: id.to_string(),
         service_id: format!("svc-{id}"),

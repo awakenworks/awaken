@@ -87,6 +87,7 @@ pub fn coordinator_execution(
         SessionApplications::Local {
             coordination: sessions.coordination(),
             background_runs: background,
+            persistence: sessions.clone(),
         },
     )
     .map_err(|error| match error {
@@ -98,9 +99,13 @@ pub fn coordinator_execution(
         }
         error => CoordinatorExecutionError::Binding(error),
     })?;
-    let worker_claim_persistence = awaken_session_executor::coordinator_persistence_transport(host)
-        .map(awaken_coordinator::WorkerClaimPersistence::Object)
-        .unwrap_or(worker_claim_persistence);
+    let worker_claim_persistence = awaken_session_executor::coordinator_persistence_transport(
+        host,
+        sessions.clone(),
+        sessions.work_assignments(),
+    )
+    .map(awaken_coordinator::WorkerClaimPersistence::Object)
+    .unwrap_or(worker_claim_persistence);
     Ok(awaken_coordinator::ExecutionPorts {
         session_runs,
         durable_runs: host.session_runs().clone(),

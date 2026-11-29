@@ -17,8 +17,8 @@ use awaken_credential_vault::repo::{
     CredentialRepo, InMemoryCredentialRepo, token_publication_state,
 };
 use awaken_credential_vault::{
-    CredentialCreateParams, CredentialKind, CredentialSource, InMemorySecretStore,
-    OAUTH_CLIENT_SECRET_SLOT, OAUTH_REFRESH_TOKEN_SLOT, SecretStore,
+    CredentialCreateParams, CredentialKind, CredentialSource, CredentialSourceRead,
+    InMemorySecretStore, OAUTH_CLIENT_SECRET_SLOT, OAUTH_REFRESH_TOKEN_SLOT, SecretRead,
 };
 use axum::{Json, Router, body::Bytes, extract::State, http::HeaderMap, routing::post};
 use serde_json::{Value, json};

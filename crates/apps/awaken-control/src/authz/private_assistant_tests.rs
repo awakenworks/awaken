@@ -154,6 +154,8 @@ fn addressed_private_read_requires_current_account_binding_and_decision_before_t
                     sub: "agent".into(),
                     subject_kind: AccessTokenSubjectKind::Service,
                 }),
+                auth_time: None,
+                amr: Vec::new(),
             })
             .await
             .unwrap();

@@ -229,7 +229,11 @@ async fn dispatch(State(ingress): State<Ingress>, request: Request) -> Response 
     .await
     {
         Ok(Ok(AuthorizationDecision::Allow)) => {}
-        Ok(Ok(AuthorizationDecision::Deny | AuthorizationDecision::RequireApproval)) => {
+        Ok(Ok(
+            AuthorizationDecision::Deny
+            | AuthorizationDecision::RequireApproval
+            | AuthorizationDecision::ReauthenticationRequired,
+        )) => {
             return forbidden("private operation is not authorized");
         }
         Ok(Err(_)) | Err(_) => return iam_unavailable(),

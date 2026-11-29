@@ -1043,6 +1043,16 @@ fn validate_worker_manifest(
     manifest: &WorkerManifest,
     deployment: &awaken_deployment_config::DeploymentConfig,
 ) -> Result<(), WorkerNodeBuildError> {
+    let installed_operator = manifest::installed_durable_operator_capabilities(deployment);
+    if manifest.capabilities.iter().any(|capability| {
+        manifest::reserved_durable_operator_capability(capability)
+            && !installed_operator.contains(capability)
+    }) {
+        return Err(WorkerNodeBuildError(
+            "Worker manifest claims a durable operator boundary that this source does not install"
+                .into(),
+        ));
+    }
     if manifest.build_digest.trim().is_empty() {
         return Err(WorkerNodeBuildError(
             "Worker manifest build_digest must not be empty".to_string(),

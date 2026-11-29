@@ -293,6 +293,8 @@ fn remote_management_never_drops_a_verified_actor_before_pdp() {
                             sub: format!("unadmitted-{actor_name}"),
                             subject_kind: actor_kind,
                         }),
+                        auth_time: None,
+                        amr: Vec::new(),
                     })
                     .await
                     .unwrap();

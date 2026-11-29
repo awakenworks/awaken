@@ -403,6 +403,7 @@ mod tests {
                 &awaken_session_types::SessionId::from(&session.id),
                 *active_epochs.iter().next().expect("L1 activity epoch"),
                 None,
+                None,
             )
             .await
             .expect("L1 production-equivalent settlement observation");

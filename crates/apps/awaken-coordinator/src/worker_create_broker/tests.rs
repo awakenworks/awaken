@@ -274,12 +274,13 @@ fn original_readback_field_view_keeps_exact_uid_and_json_compatibility() {
 fn broker_stamps_identity_on_every_kind_and_guards_only_pod() {
     // Causes: C1 one of six brokered Kind paths has won the durable CAS;
     // C2 its ticket has a provider nonce or a historical missing nonce;
-    // C3 the Worker supplies ordinary metadata and no protected markers.
+    // C3 the admitted bytes carry well-formed metadata and no protected markers.
     // Effects: E1 C1+C2(valid)+C3 adds the exact nonce/digest without
     // changing the Worker projection; E2 only Pod gains the guard its
     // existing disposal owner can release; E3 C2(missing) refuses
     // forwarding before an API call. Decision rules B1=valid+C3->E1,
-    // B2=B1+Pod->E2, B3=missing->E3.
+    // B2=B1+Pod->E2, B3=missing->E3. B4 each malformed encoding or shape
+    // fails before the POST with its original internal-error detail.
     let body = serde_json::to_vec(&json!({
         "metadata":{"name":"target","annotations":{"awaken.dev/realization-digest":"a".repeat(64)}},
         "spec":{"keep":"worker"}
@@ -294,7 +295,7 @@ fn broker_stamps_identity_on_every_kind_and_guards_only_pod() {
         "daemonsets",
     ] {
         let stamped = stamp_admitted_create(
-            body.clone(),
+            &body,
             resource,
             "0123456789abcdef0123456789abcdef",
             &"b".repeat(64),
@@ -321,9 +322,28 @@ fn broker_stamps_identity_on_every_kind_and_guards_only_pod() {
             },
             "B2 {resource}"
         );
-        assert!(
-            stamp_admitted_create(body.clone(), resource, "", &"b".repeat(64)).is_err(),
+        assert_eq!(
+            stamp_admitted_create(&body, resource, "", &"b".repeat(64)),
+            Err(AdmittedCreateStampError::MissingIsolationIdentity),
             "B3 {resource}"
+        );
+    }
+    for (body, message) in [
+        ("{", "admitted Create bytes are invalid"),
+        ("{}", "admitted Create metadata is missing"),
+        (
+            r#"{"metadata":{"annotations":[]}}"#,
+            "admitted Create annotations are invalid",
+        ),
+        (
+            r#"{"metadata":{"finalizers":{}}}"#,
+            "admitted Create finalizers are invalid",
+        ),
+    ] {
+        assert_eq!(
+            stamp_admitted_create(body.as_bytes(), "pods", "nonce", &"b".repeat(64)),
+            Err(AdmittedCreateStampError::Invalid(message)),
+            "B4 {body}"
         );
     }
 }
@@ -494,14 +514,14 @@ async fn private_create_route_requires_transport_and_current_registry_identity()
     let fixture::NoApiRouteFixture {
         router, api_calls, ..
     } = fixture::no_api_route_fixture();
-    let wire = json!({
-        "wire_version": K8S_CREATE_WIRE_VERSION,
-        "identity": WorkerIdentity::new("k8s:sandbox-ns:worker:pod-uid", "pod-uid", 1),
-        "create": {
-            "path":"/api/v1/namespaces/sandbox-ns/pods",
-            "object":{"metadata":{"name":"pod","namespace":"sandbox-ns"}}
-        }
-    });
+    let wire = K8sCreateWire {
+        wire_version: K8S_CREATE_WIRE_VERSION,
+        identity: WorkerIdentity::new("k8s:sandbox-ns:worker:pod-uid", "pod-uid", 1),
+        create: K8sCreateRequest {
+            path: "/api/v1/namespaces/sandbox-ns/pods".into(),
+            object: json!({"metadata":{"name":"pod","namespace":"sandbox-ns"}}),
+        },
+    };
     let body = serde_json::to_vec(&wire).unwrap();
     let request = |header: Option<&str>| fixture::route_request(PATH, body.clone(), header);
     assert_eq!(

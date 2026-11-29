@@ -10,18 +10,20 @@
 //! therefore Unknown rather than manufacturing a cleanup witness.
 
 use awaken_container_contract::{
-    CreateReplyProfile, CreateTicketRequest, ISOLATION_ID_ANNOTATION, ISOLATION_LABEL,
-    K8S_CREATE_WIRE_VERSION, K8sCreateBrokerEffects, K8sLedgerBinding, ORIGINAL_GUARD_FINALIZER,
-    REQUEST_DIGEST_ANNOTATION, RawCreateFailurePhase, RequestJoin, TicketAdmission, TicketResult,
-    original_request_metadata_matches,
+    AdmittedCreateStampError, CreateReplyProfile, CreateTicketRequest, ISOLATION_ID_ANNOTATION,
+    ISOLATION_LABEL, K8S_CREATE_WIRE_VERSION, K8sCreateBrokerEffects, K8sLedgerBinding,
+    ORIGINAL_GUARD_FINALIZER, REALIZATION_DIGEST_ANNOTATION, REQUEST_DIGEST_ANNOTATION,
+    RawCreateFailurePhase, RequestJoin, TicketAdmission, TicketResult, create_request_digest,
+    original_request_metadata_matches, stamp_admitted_create,
 };
-use awaken_container_contract::{K8sCreateRequest, K8sCreateResponse};
+use awaken_container_contract::{
+    K8S_CREATE_PATH as PATH, K8S_CREATE_SEAL_PATH as SEAL_PATH, K8sCreateRequest,
+    K8sCreateResponse, K8sCreateWire, K8sSealWire,
+};
 use awaken_session_execution_contract::ApplicationError;
 use std::sync::Arc;
 
-use awaken_agent_contract::{
-    collision_resistant_fingerprint, collision_resistant_fingerprint_digest,
-};
+use awaken_agent_contract::collision_resistant_fingerprint;
 use awaken_dispatch::{
     RegisteredWorker, WorkerCreateLedger, WorkerDirectory, WorkerIdentity, WorkerState,
 };
@@ -37,15 +39,10 @@ use axum::extract::{Extension, State};
 use axum::response::{IntoResponse, Response as AxumResponse};
 use axum::routing::post;
 use axum::{Json, Router};
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 mod response;
 use response::BrokerCreateReply;
-
-const PATH: &str = "/v1/worker/k8s/create";
-const SEAL_PATH: &str = "/v1/worker/k8s/create/seal";
-const REALIZATION_DIGEST: &str = "awaken.dev/realization-digest";
 
 #[derive(Clone)]
 pub struct K8sCreateBroker {
@@ -71,24 +68,6 @@ struct CreateState {
     broker: Arc<K8sCreateBroker>,
     directory: Arc<dyn WorkerDirectory>,
     clock: Arc<dyn WallClock>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateWire {
-    wire_version: u8,
-    identity: WorkerIdentity,
-    create: K8sCreateRequest,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SealWire {
-    wire_version: u8,
-    identity: WorkerIdentity,
-    scope: String,
-    predecessor: SandboxEffectFence,
-    expected_pod_name: String,
 }
 
 fn status_response(code: u16, reason: &str) -> K8sCreateResponse {
@@ -208,7 +187,7 @@ fn validate_create(
     }
     let realization_digest = metadata
         .get("annotations")
-        .and_then(|annotations| annotations.get(REALIZATION_DIGEST))
+        .and_then(|annotations| annotations.get(REALIZATION_DIGEST_ANNOTATION))
         .and_then(Value::as_str)
         .ok_or_else(|| {
             ApplicationError::invalid(
@@ -252,10 +231,7 @@ fn validate_create(
     }
     let body = serde_json::to_vec(&create.object)
         .map_err(|_| ApplicationError::invalid("Kubernetes Create object cannot be encoded"))?;
-    let fingerprint =
-        collision_resistant_fingerprint("k8s-create-request-v1", &[create.path.as_bytes(), &body]);
-    let digest = collision_resistant_fingerprint_digest(&fingerprint)
-        .expect("canonical fingerprint has a digest");
+    let digest = create_request_digest(&create.path, &body);
     let ticket = CreateTicketRequest::new(group_for(worker), resource, namespace, name, digest)
         .map_err(|_| ApplicationError::invalid("Kubernetes Create ticket identity is invalid"))?;
     Ok(ValidatedCreate {
@@ -263,44 +239,6 @@ fn validate_create(
         body,
         ticket,
     })
-}
-
-fn stamp_admitted_create(
-    body: Vec<u8>,
-    resource: &str,
-    isolation_id: &str,
-    request_digest: &str,
-) -> Result<Vec<u8>, ApplicationError> {
-    if isolation_id.is_empty() {
-        return Err(ApplicationError::unavailable(
-            "historical Create has no provider-owned isolation identity",
-        ));
-    }
-    let mut object: Value = serde_json::from_slice(&body)
-        .map_err(|_| ApplicationError::internal("admitted Create bytes are invalid"))?;
-    let metadata = object
-        .get_mut("metadata")
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| ApplicationError::internal("admitted Create metadata is missing"))?;
-    let annotations = metadata.entry("annotations").or_insert_with(|| json!({}));
-    let annotations = annotations
-        .as_object_mut()
-        .ok_or_else(|| ApplicationError::internal("admitted Create annotations are invalid"))?;
-    annotations.insert(ISOLATION_ID_ANNOTATION.into(), isolation_id.into());
-    annotations.insert(REQUEST_DIGEST_ANNOTATION.into(), request_digest.into());
-    // Only the Pod disposal owner currently releases the original-result
-    // guard. Other Kinds retain exact identity annotations but cannot gain a
-    // finalizer that their ordinary lifecycle has no authority to remove.
-    if resource == "pods" {
-        let finalizers = metadata
-            .entry("finalizers")
-            .or_insert_with(|| json!([]))
-            .as_array_mut()
-            .ok_or_else(|| ApplicationError::internal("admitted Create finalizers are invalid"))?;
-        finalizers.push(ORIGINAL_GUARD_FINALIZER.into());
-    }
-    serde_json::to_vec(&object)
-        .map_err(|_| ApplicationError::internal("admitted Create cannot be encoded"))
 }
 
 fn binding<'a>(
@@ -406,7 +344,7 @@ impl K8sCreateBroker {
         async fn create(
             State(state): State<CreateState>,
             Extension(worker): Extension<VerifiedWorkerContext>,
-            Json(request): Json<CreateWire>,
+            Json(request): Json<K8sCreateWire<WorkerIdentity>>,
         ) -> AxumResponse {
             let result = async {
                 if request.wire_version != K8S_CREATE_WIRE_VERSION {
@@ -438,7 +376,7 @@ impl K8sCreateBroker {
         async fn seal(
             State(state): State<CreateState>,
             Extension(worker): Extension<VerifiedWorkerContext>,
-            Json(request): Json<SealWire>,
+            Json(request): Json<K8sSealWire<WorkerIdentity>>,
         ) -> AxumResponse {
             let result = async {
                 if request.wire_version != K8S_CREATE_WIRE_VERSION {
@@ -771,11 +709,17 @@ impl K8sCreateBroker {
             .map_err(|_| ApplicationError::unavailable("admitted Create ticket is unavailable"))?
             .ok_or_else(|| ApplicationError::unavailable("admitted Create ticket is missing"))?;
         let body = stamp_admitted_create(
-            create.body,
+            &create.body,
             &create.ticket.resource,
             &admitted.isolation_id,
             &create.ticket.digest,
-        )?;
+        )
+        .map_err(|error| match error {
+            AdmittedCreateStampError::MissingIsolationIdentity => {
+                ApplicationError::unavailable(error.to_string())
+            }
+            AdmittedCreateStampError::Invalid(message) => ApplicationError::internal(message),
+        })?;
         let (status, bytes) = self
             .ledger
             .post_create(&create.path, body, profile)

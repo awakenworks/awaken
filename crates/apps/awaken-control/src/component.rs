@@ -118,6 +118,8 @@ pub struct ControlDependencies {
     pub platform_plugins: Vec<PluginConfigurationSource>,
     pub runtimes: Arc<dyn RuntimeCapabilitySource>,
     pub resource_inventory: Option<Arc<dyn ResourceInventory>>,
+    /// Read-only Resources preparation; no Skill publication/store capability.
+    pub skill_bundle_preparer: Arc<dyn awaken_resource_contract::SkillBundlePreparer>,
     pub environment_author: Arc<dyn EnvironmentAuthor>,
     /// The canonical Environment application is also the Environment half of
     /// the shared static-registration recovery supervisor.
@@ -210,6 +212,7 @@ pub async fn build_control_component(dependencies: ControlDependencies) -> Contr
         platform_plugins,
         runtimes,
         resource_inventory,
+        skill_bundle_preparer,
         environment_author,
         environment_application,
         environment_router,
@@ -355,6 +358,7 @@ pub async fn build_control_component(dependencies: ControlDependencies) -> Contr
         draft_store,
         environment_author,
         Arc::new(awaken_admin_assistant::TracingAuditSink),
+        skill_bundle_preparer,
     );
     let agent_repository: Arc<dyn ManagedAgentRepository> =
         Arc::new(if request_scoped_execution_workspace {

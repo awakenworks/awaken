@@ -261,7 +261,12 @@ impl CatalogModelPublicationResolver {
                         },
                         self.credential_material_delivery
                             .as_ref()
-                            .map(|(secrets, delivery)| (secrets.as_ref(), delivery)),
+                            .map(|(secrets, delivery)| {
+                                (
+                                    secrets.as_ref() as &dyn awaken_credential_vault::SecretRead,
+                                    delivery,
+                                )
+                            }),
                     )
                     .await
                     .map_err(|error| unavailable(error.to_string()))?,

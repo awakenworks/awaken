@@ -12,8 +12,8 @@ use awaken_agent_contract::thread::commit::staged::ThreadCommit;
 use awaken_agent_contract::thread::read::lifecycle::RunLifecycleEventKind;
 use awaken_agent_contract::thread::read::transcript::TranscriptView;
 use awaken_dispatch_contract::{
-    DispatchClaims, DispatchEnqueue, DispatchExecution, DispatchSettlement, RunDispatch,
-    SettleOutcome,
+    DispatchClaims, DispatchCommitAuthority, DispatchEnqueue, DispatchExecution,
+    DispatchSettlement, RunDispatch, SettleOutcome,
 };
 use awaken_dispatch_erasure::DispatchBinding;
 use awaken_runtime_contract::runs::RunErrorKind;
@@ -73,7 +73,8 @@ async fn initial_claim(authority: &DurableRuntimeAuthority) -> ClaimedCommitComm
 }
 
 #[tokio::test]
-async fn postgres_session_replay_keeps_a_child_before_the_parent_receipt_across_takeover() {
+async fn selected_postgres_session_replay_keeps_a_child_before_the_parent_receipt_across_takeover()
+{
     use awaken_agent_contract::{ExecutionScopeRef, ScopeId};
     use awaken_session_configuration_contract::{SessionBaseline, SessionBaselineInputs};
     use awaken_session_contract::{
@@ -413,15 +414,37 @@ async fn postgres_session_replay_keeps_a_child_before_the_parent_receipt_across_
     else {
         panic!("settled child retains completion evidence")
     };
-    let activation = authority
-        .archived_run_activation(session.as_str(), &child_thread, &child_run)
+    // A3: the original parent remains live while the child is terminal. Its
+    // real guard fills this fixture's authority cap=1; the existing read cap=1
+    // must still return the actual child archive within the original 5s bound.
+    // This parent fence is occupancy evidence, not permission for a child read.
+    let parent_guard = dispatch
+        .lock_commit_epoch(&parent.claim)
         .await
         .unwrap()
-        .unwrap();
+        .expect("A3 original parent claim remains current");
+    assert!(
+        parent_guard.is_live_at(awaken_time::WallClockExt::now_ms(authority.clock.as_ref())),
+        "A3 original parent lease remains live"
+    );
+    assert_eq!(
+        pool.num_idle(),
+        0,
+        "A3 original authority allocation is occupied"
+    );
+    let activation = tokio::time::timeout(
+        Duration::from_secs(5),
+        authority.archived_run_activation(session.as_str(), &child_thread, &child_run),
+    )
+    .await
+    .expect("A3 archive uses the existing dependency-read allocation")
+    .unwrap()
+    .unwrap();
     assert_eq!(
         completion.request_fingerprint,
         Some(activation.admission_fingerprint)
     );
+    parent_guard.release().await.unwrap();
     let after_child = service.capture_for(scope, &session).await.unwrap();
     let before_receipt = service
         .load_for(scope, &session, &after_child.id)
@@ -734,10 +757,24 @@ async fn claim_dispatch(
     authority: &DurableRuntimeAuthority,
     request: RunDispatch,
 ) -> ClaimedCommitCommand {
-    let run_id = request.run_id().clone();
+    let operation = commit_operation_for(&request);
+    let dispatch = authority.dispatch_store();
+    dispatch.enqueue(request).await.unwrap();
+    let claimed = dispatch
+        .claim("previous-worker", 60_000, &Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    ClaimedCommitCommand {
+        claim: RunClaim::from(&claimed.lease),
+        operation,
+    }
+}
+
+fn commit_operation_for(request: &RunDispatch) -> CommitOperation {
     let commit = ThreadCommit::assemble(
         request.thread_id().clone(),
-        RunDisposition::running(run_id.clone()),
+        RunDisposition::running(request.run_id().clone()),
         true,
         vec![Message::text(
             MessageId("atomic-message".into()),
@@ -752,21 +789,14 @@ async fn claim_dispatch(
         )],
         Vec::new(),
     );
-    let dispatch = authority.dispatch_store();
-    dispatch.enqueue(request).await.unwrap();
-    let claimed = dispatch
-        .claim("previous-worker", 60_000, &Default::default())
-        .await
-        .unwrap()
-        .unwrap();
-    ClaimedCommitCommand {
-        claim: RunClaim::from(&claimed.lease),
-        operation: CommitOperation {
-            operation_id: CommitOperationId { run_id, ordinal: 0 },
-            expected_thread_version: 0,
-            payload_hash: commit_payload_hash(&commit).unwrap(),
-            commit,
+    CommitOperation {
+        operation_id: CommitOperationId {
+            run_id: request.run_id().clone(),
+            ordinal: 0,
         },
+        expected_thread_version: 0,
+        payload_hash: commit_payload_hash(&commit).unwrap(),
+        commit,
     }
 }
 
@@ -1022,6 +1052,9 @@ async fn selected_postgres_cold_reads_freeze_pages_and_resume_lifecycle_after_ta
     let persistence = awaken_dispatch_erasure::runtime_persistence_transport(
         authority.clone(),
         Arc::new(RecoveryOnlySink),
+        Arc::new(awaken_session_application_contract::OrdinarySessionPersistence),
+        Arc::new(awaken_dispatch_testkit::worker_dispatch::UnconfiguredCollaborators),
+        awaken_time::system_clock(),
     );
     let LoadedRunRecovery::Full {
         prefix: Some(prefix),
@@ -1377,7 +1410,7 @@ async fn selected_local_writers_commit_child_history_in_the_parent_session() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn postgres_process_dependency_reads_keep_the_original_claim_authority() {
+async fn selected_postgres_process_dependency_reads_keep_the_original_claim_authority() {
     use awaken_agent_contract::thread::commit::coordinator::Coordinator as _;
     use awaken_dispatch_contract::{DispatchClaimOwnership as _, DispatchCommitAuthority as _};
     use awaken_time::WallClockExt as _;
@@ -1676,3 +1709,339 @@ async fn selected_postgres_shares_s3_control_checkpoint_preservation_law() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn selected_postgres_writer_factory_binds_actual_store_and_rejects_equal_url_foreign_pool() {
+    // P1 actual Dispatch plus cloned process pool writer -> accepted, one-slot
+    // operation progresses. P2 independently connected equal-URL commit writer
+    // -> misconfigured before effects. Equal options/DB content are not source
+    // identity. P3 erasure retains that same Dispatch/checkpoint after binding.
+    let Some((url, authority, pool)) = fixture().await else {
+        return;
+    };
+    let dispatch = awaken_dispatch::PostgresDispatchStore::with_existing_pool(pool.clone())
+        .await
+        .unwrap();
+    let commit = authority.postgres_commit.clone().unwrap();
+    assert!(commit.uses_pool(&pool.clone()), "P1 clone identity");
+    let writer = postgres_claimed_run_commits(&dispatch, commit.clone()).unwrap();
+    let command = initial_claim(&authority).await;
+    let receipt = tokio::time::timeout(
+        Duration::from_secs(5),
+        writer.commit_operation(command.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(receipt.thread_version, 1, "P1 one-slot progress");
+
+    let foreign_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    assert!(
+        !commit.uses_pool(&foreign_pool),
+        "P2 same URL is another pool"
+    );
+    let foreign_commit = Arc::new(
+        PostgresCommitCoordinator::with_existing_pool(foreign_pool)
+            .await
+            .unwrap(),
+    );
+    assert!(
+        matches!(
+            postgres_claimed_run_commits(&dispatch, foreign_commit),
+            Err(RuntimeAuthorityError::Misconfigured(_))
+        ),
+        "P2"
+    );
+    // P2b even the exact cloned connection options and equal capacity/timeout
+    // create a distinct pool allocation. Settings equality cannot attest the
+    // one process connection/transaction authority.
+    let same_options_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    assert!(
+        !commit.uses_pool(&same_options_pool),
+        "P2b distinct allocation"
+    );
+    let same_options_commit = Arc::new(
+        PostgresCommitCoordinator::with_existing_pool(same_options_pool)
+            .await
+            .unwrap(),
+    );
+    assert!(
+        matches!(
+            postgres_claimed_run_commits(&dispatch, same_options_commit),
+            Err(RuntimeAuthorityError::Misconfigured(_))
+        ),
+        "P2b identical settings do not grant the source pair"
+    );
+    let erased = awaken_dispatch::erase_postgres_dispatch_store(dispatch);
+    assert!(
+        erased.stream_checkpoint_source().is_some(),
+        "P3 paired checkpoint"
+    );
+    use awaken_dispatch_contract::SessionRunAdmissionReads as _;
+    assert!(
+        matches!(
+            erased
+                .observe_session_run_admission(&command.claim.run_id)
+                .await
+                .unwrap(),
+            awaken_dispatch_contract::SessionRunAdmissionObservation::Live(_)
+        ),
+        "P3 original dispatch"
+    );
+    assert_commit_rows(&pool, 1).await;
+}
+
+#[tokio::test]
+async fn selected_postgres_claimed_recovery_reads_share_the_original_process_connection() {
+    use awaken_coordinator_client::HttpDispatchQueue;
+    use awaken_dispatch_contract::ClaimedCheckpointTransport as _;
+    use awaken_dispatch_http::{
+        RegisteredDispatchDependencies, WorkerDispatchService,
+        dispatch_transport_router_with_service,
+    };
+    use awaken_dispatch_testkit::worker_dispatch::worker_dispatch_dependencies;
+    use awaken_dispatch_testkit::worker_http::{current_dispatch_codec_manifest, ready_worker};
+
+    // R1 an ordinary exact claim, the real one-slot PostgreSQL Dispatch/commit
+    // source and the original authenticated HTTP recovery edge -> prefix zero,
+    // without a nested checkout waiting on its own claim guard. R2 the original
+    // writer commits once -> concurrent recovery reads preserve exact target,
+    // messages/state/version and publish no extra rows. The testkit's current
+    // Header-authenticated Worker is not cryptographic or PG Registry evidence;
+    // this ordinary Run requires no Session Work, Root CAS or provider effect.
+    let Some((_, authority, pool)) = fixture().await else {
+        return;
+    };
+    let (directory, identity) = ready_worker("claimed-recovery-worker").await;
+    let request = RunDispatch::new(awaken_dispatch_testkit::worker_http::activation(
+        "claimed-recovery",
+    ))
+    .with_placement(awaken_dispatch::PlacementRequirements::remote_preferred())
+    .with_worker_codec_requirements();
+    assert!(!request.requires_session_work_authority());
+    let operation = commit_operation_for(&request);
+    authority.dispatch_store().enqueue(request).await.unwrap();
+    let service = Arc::new(WorkerDispatchService::new(RegisteredDispatchDependencies {
+        // Construction-only ABI migration: reuse the same original PG query
+        // policy and the exact shared store Arc, without cold Thread hydration.
+        // Pool/claim/prefix assertions and all five-second budgets are unchanged.
+        recovery: Arc::new(LocalCommitAdapter::with_queries(
+            authority.postgres_commit.clone().unwrap(),
+            PostgresQueries::Ordinary,
+        )),
+        checkpoint: authority
+            .dispatch_store()
+            .stream_checkpoint_source()
+            .expect("same original PG checkpoint source")
+            .store(),
+        ..worker_dispatch_dependencies(
+            authority.dispatch_store(),
+            directory,
+            authority.clock.clone(),
+        )
+    }));
+    let router = dispatch_transport_router_with_service(service);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    // Keep the original listener's cleanup outside a child assertion task:
+    // a failed causal baseline must not leave its owned HTTP service alive.
+    let exercise = tokio::spawn(async move {
+        let client = HttpDispatchQueue::new(format!("http://{address}"), identity.clone())
+            .with_worker_manifest(current_dispatch_codec_manifest());
+        let claimed = client
+            .claim(&identity.lease_owner(), 60_000, &Default::default())
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = RunClaim::from(&claimed.lease);
+        let initial = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.load_recovery_snapshot(&claim, None),
+        )
+        .await
+        .expect("R1 original one-slot claimed recovery must not wait for its own guard")
+        .unwrap();
+        assert_eq!(initial.thread_id, operation.commit.thread_id, "R1");
+        assert_eq!(initial.claimed_run_id, claim.run_id, "R1");
+        assert_eq!(initial.thread_version, 0, "R1");
+        assert!(initial.messages.is_empty(), "R1");
+        assert!(initial.state.is_empty(), "R1");
+        assert_commit_rows(&pool, 0).await;
+        let command = ClaimedCommitCommand { claim, operation };
+        authority
+            .clone()
+            .run_commits()
+            .commit_operation(command.clone())
+            .await
+            .unwrap();
+        let (first, second) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                client.load_recovery_snapshot(&command.claim, None),
+                client.load_recovery_snapshot(&command.claim, None),
+            )
+        })
+        .await
+        .expect("R2 concurrent original claimed reads must progress on one connection")
+        .unwrap();
+        for snapshot in [first, second] {
+            assert_eq!(snapshot.thread_id, command.operation.commit.thread_id, "R2");
+            assert_eq!(snapshot.claimed_run_id, command.claim.run_id, "R2");
+            assert_eq!(snapshot.thread_version, 1, "R2");
+            assert_eq!(snapshot.next_commit_ordinal, 1, "R2");
+            assert_eq!(snapshot.messages, command.operation.commit.messages, "R2");
+            assert_eq!(snapshot.state, command.operation.commit.state, "R2");
+        }
+        assert_commit_rows(&pool, 1).await;
+    })
+    .await;
+    server.abort();
+    let _ = server.await;
+    exercise.unwrap();
+}
+
+#[tokio::test]
+async fn selected_postgres_checkpoint_source_rejects_closed_foreign_unknown_and_aborted_scopes() {
+    use awaken_agent_contract::observation::{Observed, UnknownCause};
+    use awaken_agent_contract::stream::checkpoint::StreamCheckpoint;
+    use awaken_dispatch_contract::CommitEpochGuard;
+    use awaken_dispatch_erasure::CheckpointSource;
+
+    // C1 actual paired PG allocation / equal-URL independent allocation /
+    // unknown resource; C2 real guard open / completed / dropped before finish.
+    // R1 paired+open completes the original write and exposes it only after
+    // release; R2 retained view after completion is Unknown/error, never pool
+    // fallback; R3 foreign/unknown selection refuses synchronously before SDK
+    // I/O; R4 real write then caller abort rolls back, closes cloned views and
+    // lets the original max1 pool progress. All positive work uses real claim
+    // guards. The unknown-resource wrapper is only a negative source test: it
+    // keeps the original guard held and delegates its exact completion.
+    let Some((url, authority, _pool)) = fixture().await else {
+        return;
+    };
+    let command = initial_claim(&authority).await;
+    let dispatch = authority.dispatch_store();
+    let paired = dispatch.stream_checkpoint_source().unwrap();
+    let raw = paired.store();
+    let frame = |text: &str| StreamCheckpoint {
+        run_id: command.claim.run_id.0.clone(),
+        thread_id: command.operation.commit.thread_id.0.clone(),
+        model: "checkpoint-source-probe".into(),
+        partial_text: text.into(),
+        partial_tools: Vec::new(),
+        retry_count: 0,
+    };
+
+    let guard = dispatch
+        .lock_commit_epoch(&command.claim)
+        .await
+        .unwrap()
+        .unwrap();
+    let selected = paired.prepare(&guard).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), selected.put(frame("committed")))
+        .await
+        .expect("R1 original max1 write progress")
+        .unwrap();
+    guard.release().await.unwrap();
+    assert_eq!(
+        raw.get(&command.claim.run_id.0).await,
+        Observed::Present(frame("committed"))
+    );
+    assert!(
+        matches!(
+            selected.get(&command.claim.run_id.0).await,
+            Observed::Unknown(UnknownCause::Storage(_))
+        ),
+        "R2 closed read never means absent"
+    );
+    assert!(
+        selected.put(frame("closed")).await.is_err(),
+        "R2 cannot reopen closed resource"
+    );
+
+    // Same URL is deliberately not the original process pool allocation.
+    let foreign_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    let foreign = CheckpointSource::with_preparation(Arc::new(
+        awaken_dispatch::PostgresStreamCheckpointStore::with_existing_pool(foreign_pool)
+            .await
+            .unwrap(),
+    ));
+    let guard = dispatch
+        .lock_commit_epoch(&command.claim)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        foreign.prepare(&guard).is_err(),
+        "R3 equal URL grants no borrowing"
+    );
+    guard.release().await.unwrap();
+
+    let guard = dispatch
+        .lock_commit_epoch(&command.claim)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(guard.permits_settlement());
+    let observation = guard.observation().clone();
+    let unknown = CommitEpochGuard::new_releasing_with_resource(
+        Arc::new(()),
+        async move { guard.release().await },
+        observation,
+    );
+    assert!(
+        paired.prepare(&unknown).is_err(),
+        "R3 unknown is not independent"
+    );
+    unknown.release().await.unwrap();
+    assert_eq!(
+        raw.get(&command.claim.run_id.0).await,
+        Observed::Present(frame("committed")),
+        "R2/R3 no mutation"
+    );
+
+    let guard = dispatch
+        .lock_commit_epoch(&command.claim)
+        .await
+        .unwrap()
+        .unwrap();
+    let aborted = paired.prepare(&guard).unwrap();
+    aborted.put(frame("must-rollback")).await.unwrap();
+    drop(guard);
+    assert!(
+        matches!(
+            aborted.get(&command.claim.run_id.0).await,
+            Observed::Unknown(UnknownCause::Storage(_))
+        ),
+        "R4 cloned view closes with its owner"
+    );
+    assert!(
+        aborted.delete(&command.claim.run_id.0).await.is_err(),
+        "R4 cannot mutate after abort"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), raw.get(&command.claim.run_id.0))
+            .await
+            .expect("R4 original pool is usable after abort"),
+        Observed::Present(frame("committed")),
+        "R4 completed inner SQL is not an outer commit acknowledgement",
+    );
+}
+
+#[path = "claimed_file_effects.rs"]
+mod selected_postgres_claimed_file_effects;

@@ -619,7 +619,48 @@ impl ManagementAuditRepository for HttpControlServiceClient {
 }
 
 #[async_trait::async_trait]
+impl awaken_credential_contract::SessionCredentialPinSource for HttpControlServiceClient {
+    async fn credential_access_for_source(
+        &self,
+        source_id: &CredentialSourceId,
+        workspace_id: &str,
+        request: SessionCredentialAccessRequest,
+    ) -> Result<awaken_agent_contract::credential::CredentialAccess, String> {
+        let SessionCredentialAccessRequest {
+            target,
+            usage,
+            policy,
+            selected_holder,
+            binding,
+        } = request;
+        self.post(
+            CREDENTIAL_ACCESS_PATH,
+            &CredentialAccessCommand {
+                source_id: source_id.clone(),
+                workspace_id: workspace_id.to_owned(),
+                target,
+                usage,
+                policy,
+                selected_holder,
+                binding,
+            },
+        )
+        .await
+    }
+}
+
+#[async_trait::async_trait]
 impl SessionCredentialSource for HttpControlServiceClient {
+    fn prepare_pin_source(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn awaken_credential_contract::SessionCredentialPinSource>, String>
+    {
+        let _ = awaken_sql_storage::PgTransactionResource::from_optional(resource)
+            .map_err(|error| error.to_string())?;
+        Ok(self)
+    }
+
     async fn has_vault(&self, workspace_id: &str, id: &str) -> Result<bool, String> {
         self.post(
             VAULT_EXISTS_PATH,
@@ -679,34 +720,6 @@ impl SessionCredentialSource for HttpControlServiceClient {
             &RefreshSuccessorCommand {
                 workspace_id: workspace_id.to_owned(),
                 pinned: pinned.clone(),
-            },
-        )
-        .await
-    }
-
-    async fn credential_access_for_source(
-        &self,
-        source_id: &CredentialSourceId,
-        workspace_id: &str,
-        request: SessionCredentialAccessRequest,
-    ) -> Result<awaken_agent_contract::credential::CredentialAccess, String> {
-        let SessionCredentialAccessRequest {
-            target,
-            usage,
-            policy,
-            selected_holder,
-            binding,
-        } = request;
-        self.post(
-            CREDENTIAL_ACCESS_PATH,
-            &CredentialAccessCommand {
-                source_id: source_id.clone(),
-                workspace_id: workspace_id.to_owned(),
-                target,
-                usage,
-                policy,
-                selected_holder,
-                binding,
             },
         )
         .await
@@ -857,6 +870,7 @@ impl awaken_data_governance_contract::OrganizationPrivacyResolver for HttpContro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use awaken_credential_vault::CredentialSourceRead as _;
     use std::sync::{Mutex, RwLock};
 
     struct RotatingTokenSource(RwLock<Arc<str>>);

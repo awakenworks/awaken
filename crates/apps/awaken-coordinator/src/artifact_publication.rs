@@ -229,8 +229,35 @@ impl ClaimFencedArtifactPublisher {
     }
 }
 
+async fn complete_guarded_artifact<T>(
+    guard: Option<awaken_dispatch::CommitEpochGuard>,
+    result: Result<T, ArtifactPublicationError>,
+) -> Result<T, ArtifactPublicationError> {
+    match guard {
+        Some(guard) => guard
+            .release_after(result)
+            .await
+            .map_err(|detail| ArtifactPublicationError::Indeterminate { detail })?,
+        None => result,
+    }
+}
+
 #[async_trait::async_trait]
 impl ArtifactPublisher<ResourceOperationFence> for ClaimFencedArtifactPublisher {
+    fn prepare_artifact_effects(
+        self: Arc<Self>,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Arc<dyn ArtifactPublisher<ResourceOperationFence>>, ArtifactPublicationError> {
+        if resource.is_some() {
+            return Err(ArtifactPublicationError::AuthorityUnavailable {
+                detail:
+                    "a claim-fencing publisher cannot be nested under another retained resource"
+                        .into(),
+            });
+        }
+        Ok(self)
+    }
+
     async fn capture(
         &self,
         workspace_id: &str,
@@ -241,10 +268,15 @@ impl ArtifactPublisher<ResourceOperationFence> for ClaimFencedArtifactPublisher 
             Some(ResourceOperationFence::Terminal(effect)) => Some(effect.operation_id()),
             _ => None,
         };
-        let _guard = self
+        let guard = self
             .authorize_effect(fence, workspace_id, session_id, scope)
             .await?;
-        self.inner.capture(workspace_id, session_id, fence).await
+        let resource = guard
+            .as_ref()
+            .and_then(|guard| guard.resource_handle().clone());
+        let source = self.inner.clone().prepare_artifact_effects(resource);
+        let result = async { source?.capture(workspace_id, session_id, fence).await }.await;
+        complete_guarded_artifact(guard, result).await
     }
 
     async fn replace_capture(
@@ -257,18 +289,26 @@ impl ArtifactPublisher<ResourceOperationFence> for ClaimFencedArtifactPublisher 
             Some(ResourceOperationFence::Terminal(effect)) => Some(effect.operation_id()),
             _ => None,
         };
-        let _guard = self
+        let guard = self
             .authorize_effect(fence, &request.workspace_id, &request.session_id, scope)
             .await?;
-        request.bind_run_origin(fence.and_then(ResourceOperationFence::run_claim_identity))?;
-        self.inner.replace_capture(request, fence).await
+        let resource = guard
+            .as_ref()
+            .and_then(|guard| guard.resource_handle().clone());
+        let source = self.inner.clone().prepare_artifact_effects(resource);
+        let result = async {
+            request.bind_run_origin(fence.and_then(ResourceOperationFence::run_claim_identity))?;
+            source?.replace_capture(request, fence).await
+        }
+        .await;
+        complete_guarded_artifact(guard, result).await
     }
 
     async fn publish(
         &self,
         publication: ArtifactPublication<ResourceOperationFence>,
     ) -> Result<ArtifactPublicationReceipt, ArtifactPublicationError> {
-        let _guard = self
+        let guard = self
             .authorize_effect(
                 publication.fence.as_ref(),
                 &publication.workspace_id,
@@ -276,7 +316,12 @@ impl ArtifactPublisher<ResourceOperationFence> for ClaimFencedArtifactPublisher 
                 publication.idempotency_scope.as_deref(),
             )
             .await?;
-        self.inner.publish(publication).await
+        let resource = guard
+            .as_ref()
+            .and_then(|guard| guard.resource_handle().clone());
+        let source = self.inner.clone().prepare_artifact_effects(resource);
+        let result = async { source?.publish(publication).await }.await;
+        complete_guarded_artifact(guard, result).await
     }
 
     async fn recover(
@@ -336,6 +381,23 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ArtifactPublisher<ResourceOperationFence> for RecordingPublisher {
+        fn prepare_artifact_effects(
+            self: std::sync::Arc<Self>,
+            resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+        ) -> Result<
+            std::sync::Arc<dyn awaken_resource_contract::ArtifactPublisher<ResourceOperationFence>>,
+            awaken_resource_contract::ArtifactPublicationError,
+        > {
+            if resource.is_some() {
+                return Err(
+                    awaken_resource_contract::ArtifactPublicationError::AuthorityUnavailable {
+                        detail: "this fixture does not support retained File effects".into(),
+                    },
+                );
+            }
+            Ok(self)
+        }
+
         async fn capture(
             &self,
             _workspace: &str,

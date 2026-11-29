@@ -40,6 +40,7 @@ mod session_credential_rollout;
 #[cfg(test)]
 mod session_credential_rollout_tests;
 mod session_dispatch_reads;
+pub use session_dispatch_reads::session_run_dispatch_reads;
 mod session_routes;
 #[cfg(test)]
 mod test_session_fixture;
@@ -91,13 +92,17 @@ pub use coordinator_persistence::{
     migrate_postgres_schema_with_pool as migrate_postgres_coordinator_schema_with_pool,
     object_agent_persistence, open as open_coordinator_persistence,
     open_existing as open_existing_coordinator_persistence, open_object_coordinator_persistence,
+    postgres_migration_profiles as postgres_coordinator_migration_profiles,
 };
 pub use execution_ports::{
     ColocatedExecution, ColocatedExecutionInputs, ExecutionPorts, InferenceSelection,
     PreparedColocatedExecution,
 };
 pub use extraction_references::ReferenceIndexedMemoryExtractions;
-pub use runtime_authority::postgres_local_commit;
+pub use runtime_authority::{
+    postgres_claimed_queries_source, postgres_claimed_recovery_source,
+    postgres_claimed_run_commits, postgres_local_commit,
+};
 
 use awaken_protocol_managed::awaken_extensions;
 use std::sync::Arc;
@@ -850,8 +855,8 @@ async fn worker_checkpoint_authority(
     Arc<dyn awaken_agent_contract::stream::checkpoint::StreamCheckpointStore>,
     WorkerTransportBuildError,
 > {
-    if let Some(checkpoint) = dispatch.stream_checkpoint_store() {
-        return Ok(checkpoint);
+    if let Some(checkpoint) = dispatch.stream_checkpoint_source() {
+        return Ok(checkpoint.store());
     }
     if let Some(root) = store_dir {
         let path = root.join("worker-stream-checkpoints");
@@ -966,6 +971,30 @@ pub async fn mount_with_managed_application_access_models_and_dreams(
 }
 
 #[cfg(feature = "test-support")]
+struct ScenarioProcessExecutionBinding;
+
+#[cfg(feature = "test-support")]
+#[async_trait::async_trait]
+impl awaken_dispatch::WorkerExecutionBindingSource for ScenarioProcessExecutionBinding {
+    async fn binding_for(
+        &self,
+        worker: &awaken_dispatch::WorkerIdentity,
+    ) -> Result<
+        awaken_dispatch::AttemptExecutionBinding,
+        awaken_session_execution_contract::ApplicationError,
+    > {
+        awaken_dispatch::AttemptExecutionBinding::new(
+            worker.clone(),
+            "scenario-process",
+            format!("pid-{}-{}", std::process::id(), worker.incarnation_id),
+        )
+        .map_err(|error| {
+            awaken_session_execution_contract::ApplicationError::internal(error.to_string())
+        })
+    }
+}
+
+#[cfg(feature = "test-support")]
 async fn mount_with_managed_over(
     managed_state: ScenarioManagedState,
     resources: awaken_resource_application::ResourcesApplication,
@@ -1015,7 +1044,12 @@ async fn mount_with_managed_over(
                     awaken_worker_transport_security::HeaderWorkerAuthenticator,
                 ),
                 worker_placement_policy: None,
-                worker_execution_bindings: None,
+                worker_execution_bindings: std::env::var_os("AWAKEN_SCENARIO_EXECUTION_BINDING")
+                    .filter(|value| !value.is_empty() && value != "0")
+                    .map(|_| {
+                        Arc::new(ScenarioProcessExecutionBinding)
+                            as Arc<dyn awaken_dispatch::WorkerExecutionBindingSource>
+                    }),
                 worker_execution_stops: None,
                 worker_create_broker_router: None,
                 credential_grants: Default::default(),
@@ -1288,6 +1322,8 @@ async fn mount_with_managed_over_and_models(
         managed_state.clone(),
         session_application.clone(),
         execution.coordinator_dispatch.clone(),
+        worker_directory.clone(),
+        worker_clock.clone(),
     )?;
     let managed = router(managed_state.clone())
         .merge(
@@ -1367,6 +1403,7 @@ async fn mount_with_managed_over_and_models(
             coordination: session_application.coordination(),
             session_work: session_application.work_assignments(),
             worker_work_release: execution.worker_work_release.clone(),
+            persistence: session_application.clone(),
             authenticator: worker_authenticator.clone(),
             recovery: execution.worker_recovery.clone(),
             completion: execution.worker_completion.clone(),
@@ -1386,10 +1423,8 @@ async fn mount_with_managed_over_and_models(
         &execution.worker_claim_persistence,
         awaken_dispatch_http::WorkerClaimPersistence::Object(_)
     ) {
-        worker_dispatch = worker_dispatch.with_session_publication(
-            session_application.coordination(),
-            session_application.realizations(),
-        );
+        worker_dispatch =
+            worker_dispatch.with_session_publication(session_application.realizations());
     }
     let dispatch_router =
         awaken_dispatch_http::dispatch_transport_router_with_service(Arc::new(worker_dispatch));

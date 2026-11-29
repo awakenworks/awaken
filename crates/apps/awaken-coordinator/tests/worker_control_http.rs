@@ -829,6 +829,22 @@ mod environment_renewal {
         ) -> Result<SessionWorkOwnership, awaken_runtime_contract::runs::RunError> {
             Ok(self.0.clone())
         }
+        async fn acquire_claimed_session_work(
+            &self,
+            _sources: &awaken_session_application_contract::ClaimedSessionPersistence,
+            session_id: &awaken_session_types::SessionId,
+            worker_owner: &str,
+            acquisition: awaken_session_application_contract::SessionWorkAcquisition,
+        ) -> Result<
+            awaken_session_application_contract::SessionWorkOwnership,
+            awaken_runtime_contract::runs::RunError,
+        > {
+            // This protocol double returns its existing scripted observation.
+            // Real same-pool participation is tested through SessionWorkAssignments.
+            self.acquire_session_work(session_id, worker_owner, acquisition)
+                .await
+        }
+
         async fn release_session_work(
             &self,
             _lease: &SessionWorkGrant,

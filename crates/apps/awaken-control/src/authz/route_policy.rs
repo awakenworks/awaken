@@ -3,6 +3,31 @@
 #[cfg_attr(not(test), expect(clippy::wildcard_imports))]
 use super::*;
 
+/// A2A v1 discovery is intentionally anonymous: peers need the standard card
+/// before they can learn which authenticated runtime interface to call. Keep
+/// this exception exact and read-only; every `/v1/a2a` operation still enters
+/// the normal management/runtime authorization table.
+pub(super) fn is_public_protocol_discovery(method: &Method, path: &str) -> bool {
+    method == Method::GET && path == "/.well-known/agent-card.json"
+}
+
+pub(super) fn in_family(path: &str, prefix: &str) -> bool {
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|suffix| suffix.starts_with('/'))
+}
+
+/// Resolve the concrete IAM target from one centrally classified resource
+/// family. Runtime authorization intentionally stops at Workspace.
+pub(super) fn target_scope(class: ScopeClass, workspace: &str, _path: &str) -> Option<ScopeRef> {
+    match class {
+        ScopeClass::Workspace => Some(ScopeRef::Workspace {
+            workspace_id: WorkspaceId(workspace.to_string()),
+        }),
+    }
+}
+
 pub(super) const ROUTE_POLICIES: &[RoutePolicyDescriptor] = &[
     RoutePolicyDescriptor::hosted_runtime("/v1/sessions", HOSTED_RUN_POLICY),
     // Fleet readiness is an internal Flow-to-Coordinator read of a
@@ -70,6 +95,10 @@ pub(super) const ROUTE_POLICIES: &[RoutePolicyDescriptor] = &[
     ),
     RoutePolicyDescriptor::hosted_runtime("/v1/awaken/sessions", HOSTED_RUN_POLICY),
     RoutePolicyDescriptor::control("/v1/config/iam/tokens", RouteFamilyPolicy::TokenAdmin),
+    RoutePolicyDescriptor::control(
+        "/v1/config/iam/local-browser-handoff",
+        RouteFamilyPolicy::TokenAdmin,
+    ),
     RoutePolicyDescriptor::hosted_runtime("/v1/application-access-tokens", HOSTED_RUN_POLICY),
     RoutePolicyDescriptor::control(
         "/v1/config/credentials",

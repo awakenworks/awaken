@@ -9,7 +9,7 @@ use awaken_credential_contract::{
 use awaken_credential_vault::repo::{
     CredentialRepo, InMemoryCredentialRepo, ManagedCredentialRepository, ManagedCredentialRollout,
 };
-use awaken_credential_vault::{InMemorySecretStore, SecretStore};
+use awaken_credential_vault::{CredentialSourceRead, InMemorySecretStore, SecretRead, SecretStore};
 use awaken_protocol_managed::VaultState;
 use awaken_runtime_contract::runs::scope::WorkspaceScope;
 use axum::body::Body;

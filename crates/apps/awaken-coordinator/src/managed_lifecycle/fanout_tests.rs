@@ -180,6 +180,7 @@ async fn open_sse_is_woken_only_by_the_managed_fanout_and_never_duplicates_a_fra
             &awaken_session_types::SessionId::from(&session.id),
             *active_epochs.iter().next().expect("one activity epoch"),
             None,
+            None,
         )
         .await
         .expect("production-equivalent settlement observation");

@@ -13,6 +13,51 @@ use axum::http::header::COOKIE;
 
 use super::{ManagementAuthz, qualify_role, rfc3339_at};
 
+/// Mounted only inside the original embedded-IAM management guard.
+pub(crate) fn handoff_router(iam: Arc<ManagementAuthz>, browser: LocalBrowserAuth) -> axum::Router {
+    axum::Router::new()
+        .route(
+            "/v1/config/iam/local-browser-handoff",
+            axum::routing::post(renew_handoff),
+        )
+        .with_state((iam, browser))
+}
+
+async fn renew_handoff(
+    axum::extract::State((iam, browser)): axum::extract::State<(
+        Arc<ManagementAuthz>,
+        LocalBrowserAuth,
+    )>,
+    principal: Option<axum::Extension<super::AuthedPrincipal>>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let Some(principal) = super::stamped_principal(principal.as_deref()) else {
+        return super::missing_guard_stamp();
+    };
+    if let Some(refusal) = super::authorize_at_target(
+        &iam,
+        principal,
+        super::APIKEY_WRITE,
+        ScopeRef::Org {
+            org_id: iam.org_id.clone(),
+        },
+    ) {
+        return refusal;
+    }
+    if let Err(error) = awaken_iam_host::require_same_origin(&headers) {
+        return error.into_response();
+    }
+    match browser.renew_handoff() {
+        Ok(handoff) => (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            axum::Json(handoff),
+        )
+            .into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
 impl ManagementAuthz {
     /// Start the local browser handoff over this installation's existing,
     /// migrated IAM identity store and attach it to the canonical gate.

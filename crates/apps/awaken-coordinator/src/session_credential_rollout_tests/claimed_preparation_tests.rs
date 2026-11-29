@@ -16,7 +16,38 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 struct ExpiringSource;
 
 #[async_trait::async_trait]
+impl awaken_credential_contract::SessionCredentialPinSource for ExpiringSource {
+    async fn credential_access_for_source(
+        &self,
+        id: &awaken_credential_contract::CredentialSourceId,
+        workspace: &str,
+        request: awaken_credential_contract::SessionCredentialAccessRequest,
+    ) -> Result<awaken_agent_contract::credential::CredentialAccess, String> {
+        awaken_credential_contract::SessionCredentialPinSource::credential_access_for_source(
+            &RolloutCredentialSource,
+            id,
+            workspace,
+            request,
+        )
+        .await
+    }
+}
+
+#[async_trait::async_trait]
 impl awaken_credential_contract::SessionCredentialSource for ExpiringSource {
+    fn prepare_pin_source(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn awaken_credential_contract::SessionCredentialPinSource>, String>
+    {
+        // Pin-only access was always the canonical inert rollout role. Its
+        // existing selector rejects retained input; ordinary MCP selection
+        // below keeps this fixture's unchanged 40_000ms expiry decorator.
+        awaken_credential_contract::SessionCredentialSource::prepare_pin_source(
+            std::sync::Arc::new(RolloutCredentialSource),
+            resource,
+        )
+    }
     async fn has_vault(&self, workspace: &str, id: &str) -> Result<bool, String> {
         RolloutCredentialSource.has_vault(workspace, id).await
     }
@@ -42,16 +73,6 @@ impl awaken_credential_contract::SessionCredentialSource for ExpiringSource {
             .mcp_access_for_source(id, workspace, target, holder, binding)
             .await?
             .with_expiry(40_000))
-    }
-    async fn credential_access_for_source(
-        &self,
-        id: &awaken_credential_contract::CredentialSourceId,
-        workspace: &str,
-        request: awaken_credential_contract::SessionCredentialAccessRequest,
-    ) -> Result<awaken_agent_contract::credential::CredentialAccess, String> {
-        RolloutCredentialSource
-            .credential_access_for_source(id, workspace, request)
-            .await
     }
 }
 

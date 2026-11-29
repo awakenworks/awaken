@@ -140,26 +140,26 @@ pub(super) fn seal_body(identity: &WorkerIdentity) -> Vec<u8> {
     let predecessor =
         SandboxEffectFence::new("old-effect", &old.worker_id, old.lease_owner(), 1, u64::MAX)
             .unwrap();
-    serde_json::to_vec(&json!({
-        "wire_version": K8S_CREATE_WIRE_VERSION,
-        "identity": identity,
-        "scope": "scope",
-        "predecessor": predecessor,
-        "expected_pod_name": "awaken-scope"
-    }))
+    serde_json::to_vec(&K8sSealWire {
+        wire_version: K8S_CREATE_WIRE_VERSION,
+        identity,
+        scope: "scope".into(),
+        predecessor,
+        expected_pod_name: "awaken-scope".into(),
+    })
     .unwrap()
 }
 
 pub(super) fn create_body(identity: &WorkerIdentity) -> Vec<u8> {
-    serde_json::to_vec(&json!({
-        "wire_version": K8S_CREATE_WIRE_VERSION,
-        "identity": identity,
-        "create": {
-            "path":"/api/v1/namespaces/sandbox-ns/pods",
-            "object":{"metadata":{"name":"pod","namespace":"sandbox-ns",
-                "annotations":{"awaken.dev/realization-digest":"a".repeat(64)}}}
-        }
-    }))
+    serde_json::to_vec(&K8sCreateWire {
+        wire_version: K8S_CREATE_WIRE_VERSION,
+        identity,
+        create: K8sCreateRequest {
+            path: "/api/v1/namespaces/sandbox-ns/pods".into(),
+            object: json!({"metadata":{"name":"pod","namespace":"sandbox-ns",
+                "annotations":{"awaken.dev/realization-digest":"a".repeat(64)}}}),
+        },
+    })
     .unwrap()
 }
 

@@ -177,6 +177,7 @@ async fn create_preview(
                 error.to_string(),
             ),
         ),
+        Err(error @ PublishError::Store(_)) => publish_error_response(error),
         Err(error) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": error.to_string() })),
@@ -709,6 +710,11 @@ fn only_same_source_dependency_drift_enters_reconciliation() {
 
 fn publish_error_response(error: PublishError) -> (StatusCode, Json<Value>) {
     let (status, code, title) = match &error {
+        PublishError::Store(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "agent_publication_unavailable",
+            "Agent publication storage is unavailable",
+        ),
         PublishError::Unresolvable(_) => (
             StatusCode::CONFLICT,
             "agent_publication_unresolvable",
@@ -756,9 +762,16 @@ fn publication_failures_keep_distinct_operator_actions() {
     // R1 stale author source -> refresh source; R2 stale Resource -> refresh
     // bindings; R3 unresolvable dependency -> repair the named dependency;
     // R4 registration storage unavailable -> 503 retry; R5 identity conflict ->
-    // 409 inspect/quarantine. Every effect is RFC-9457-shaped and retains the
+    // 409 inspect/quarantine; R6 publication read/write unavailable -> 503,
+    // retry the same command instead of editing a valid Agent definition.
+    // Every effect is RFC-9457-shaped and retains the
     // exact resolver/registrar detail for correlation with server logs.
     let cases = [
+        (
+            PublishError::Store("publication directory unavailable".into()),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "agent_publication_unavailable",
+        ),
         (
             PublishError::StaleRevision(Some(7)),
             StatusCode::CONFLICT,

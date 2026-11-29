@@ -618,6 +618,9 @@ pub fn control_router(input: ControlRouterInput) -> Router {
     }
     if let Some(iam) = iam.as_ref() {
         mgmt = mgmt.merge(crate::authz::token_router(iam.clone()));
+        if let Some(browser) = local_browser_auth.as_ref() {
+            mgmt = mgmt.merge(crate::authz::handoff_router(iam.clone(), browser.clone()));
+        }
     }
     let definition_stores = agent_governance.clone();
     let definition_iam = remote_iam.clone();

@@ -12,6 +12,10 @@ use super::postgres_pools::{database_url, open_postgres_pools, postgres_componen
 use super::runtime_authority::SchemaAccess;
 use super::worker_registry::WorkerDirectoryHandle;
 use awaken_deployment_config::CoordinatorStorage;
+use awaken_scoped_migration::{
+    Dialect, MigrationError, MigrationReleaseBaseline, MigrationReleaseProfile,
+    current_release_profiles,
+};
 
 #[derive(Clone)]
 pub struct CoordinatorPersistence {
@@ -32,6 +36,45 @@ pub struct CoordinatorPersistence {
     pub run_lifecycle: Option<
         std::sync::Arc<dyn awaken_agent_contract::thread::read::lifecycle::RunLifecycleFeed>,
     >,
+}
+
+/// Describe the configured PostgreSQL Coordinator authorities without opening them.
+pub fn postgres_migration_profiles(
+    storage: &CoordinatorStorage,
+    baseline: Option<&MigrationReleaseBaseline>,
+) -> Result<Vec<MigrationReleaseProfile>, MigrationError> {
+    let dialect = Dialect::Postgres;
+    let components = postgres_components(storage);
+    let mut profiles = Vec::new();
+    if components.dispatch {
+        let registry =
+            awaken_worker_registry::PostgresWorkerDirectory::postgres_migration_profiles(baseline)?;
+        let dispatch =
+            awaken_dispatch::PostgresDispatchStore::postgres_migration_profiles(baseline)?;
+        profiles.extend(registry);
+        profiles.extend(dispatch);
+    }
+    if components.commit {
+        use awaken_store_postgres::{
+            COMMIT_PG_COMPATIBLE_VERSIONS, COMMIT_PG_MIGRATION_TARGET, commit_bundle,
+            commit_pg_bundle,
+        };
+        profiles.extend(current_release_profiles(
+            &[commit_bundle()?],
+            dialect,
+            baseline,
+        )?);
+        let postgres = commit_pg_bundle()?;
+        if let Some(baseline) = baseline {
+            baseline.validate_bundle_knowledge(&postgres, dialect)?;
+        }
+        profiles.push(postgres.release_profile(
+            dialect,
+            COMMIT_PG_MIGRATION_TARGET,
+            COMMIT_PG_COMPATIBLE_VERSIONS,
+        )?);
+    }
+    Ok(profiles)
 }
 
 /// Apply every configured Coordinator-owned Postgres bundle without starting
@@ -270,6 +313,17 @@ mod tests {
         // | R2 | yes | no | E1 pair | E0 none |
         // | R3 | no | yes | E1 pair | E2 pair |
         // | R4 | yes | yes | E1 pair | E2 pair |
+        // E3: the same component decision projects the exact schema contexts
+        // offline, even when no database URL is available to open a pool.
+        let contexts = |storage: &CoordinatorStorage| {
+            let mut contexts = postgres_migration_profiles(storage, None)
+                .unwrap()
+                .into_iter()
+                .map(|profile| profile.context().to_owned())
+                .collect::<Vec<_>>();
+            contexts.sort_unstable();
+            contexts
+        };
         let mut storage = test_storage();
         assert_eq!(
             postgres_components(&storage),
@@ -285,6 +339,8 @@ mod tests {
             "R1"
         );
 
+        assert_eq!(contexts(&storage), Vec::<String>::new(), "R1/E3");
+
         storage.dispatch_backend = DispatchBackend::Postgres;
         assert_eq!(
             postgres_components(&storage),
@@ -298,6 +354,17 @@ mod tests {
         assert!(
             !postgres_components(&storage).exposes_committed_run_feeds(),
             "R2"
+        );
+
+        assert_eq!(
+            contexts(&storage),
+            [
+                "awaken.run_dispatch",
+                "awaken.run_dispatch.converged",
+                "awaken.worker_registry",
+                "awaken.worker_registry.converged"
+            ],
+            "R2/E3"
         );
 
         storage.dispatch_backend = DispatchBackend::Sqlite;
@@ -316,6 +383,12 @@ mod tests {
             "R3"
         );
 
+        assert_eq!(
+            contexts(&storage),
+            ["awaken.runtime_commit", "awaken.runtime_commit_pg"],
+            "R3/E3"
+        );
+
         storage.dispatch_backend = DispatchBackend::Postgres;
         assert_eq!(
             postgres_components(&storage),
@@ -329,6 +402,18 @@ mod tests {
         assert!(
             postgres_components(&storage).exposes_committed_run_feeds(),
             "R4"
+        );
+        assert_eq!(
+            contexts(&storage),
+            [
+                "awaken.run_dispatch",
+                "awaken.run_dispatch.converged",
+                "awaken.runtime_commit",
+                "awaken.runtime_commit_pg",
+                "awaken.worker_registry",
+                "awaken.worker_registry.converged"
+            ],
+            "R4/E3"
         );
     }
 

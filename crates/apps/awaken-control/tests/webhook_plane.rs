@@ -9,6 +9,7 @@
 //! disclosure), secret sealing (minted once, never echoed), and the seal-failure /
 //! missing-url faults.
 
+use awaken_credential_vault::SecretRead;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -199,16 +200,33 @@ impl MemSecrets {
 }
 
 #[async_trait]
+impl awaken_credential_vault::SecretRead for MemSecrets {
+    async fn get(&self, r: &SecretRef) -> Result<RedactedString, CredentialError> {
+        self.inner.get(r).await
+    }
+}
+
+#[async_trait]
 impl SecretStore for MemSecrets {
+    fn prepare_secret_read(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<
+        std::sync::Arc<dyn awaken_credential_vault::SecretRead>,
+        awaken_credential_vault::CredentialError,
+    > {
+        Ok(awaken_credential_vault::prepare_fixture_read(
+            self, resource,
+        )?)
+    }
+
     async fn put(&self, r: &SecretRef, secret: RedactedString) -> Result<(), CredentialError> {
         if self.failing {
             return Err(CredentialError::Storage("seal failed".into()));
         }
         self.inner.put(r, secret).await
     }
-    async fn get(&self, r: &SecretRef) -> Result<RedactedString, CredentialError> {
-        self.inner.get(r).await
-    }
+
     async fn delete(&self, r: &SecretRef) -> Result<(), CredentialError> {
         if self.fail_delete.load(Ordering::SeqCst) {
             return Err(CredentialError::Storage("delete failed".into()));

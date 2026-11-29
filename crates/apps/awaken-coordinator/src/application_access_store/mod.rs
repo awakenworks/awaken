@@ -22,6 +22,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use uuid::{Uuid, Version};
 
+mod migration_profiles;
 mod postgres;
 mod schema;
 mod sqlite;
