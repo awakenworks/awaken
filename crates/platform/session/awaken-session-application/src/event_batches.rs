@@ -35,8 +35,10 @@ use std::sync::Arc;
 
 use super::{SessionMutationError, mutation::repository_failure};
 
+mod operator_input;
 mod refused_run;
 mod selection;
+mod terminal_resolution;
 
 use selection::{adjacent_system_input, preceding_event_runtime_target, select_session_event};
 
@@ -283,16 +285,22 @@ pub(crate) struct EventBatchReconciliation {
     pub quarantined: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum EventObservation {
     InputCommitted(SessionEventProjectionAnchor),
     Processed(SessionEventProjectionAnchor),
+    OperatorResolved(awaken_agent_contract::agent::operator_input::OperatorInputResolution),
 }
 
 impl EventObservation {
-    fn anchor(self) -> SessionEventProjectionAnchor {
+    fn anchor(&self) -> SessionEventProjectionAnchor {
         match self {
-            Self::InputCommitted(anchor) | Self::Processed(anchor) => anchor,
+            Self::InputCommitted(anchor) | Self::Processed(anchor) => *anchor,
+            Self::OperatorResolved(resolution) => SessionEventProjectionAnchor {
+                source_commit_cursor: resolution
+                    .resolved_source_commit_cursor()
+                    .expect("only positive resolutions reach Root processing"),
+            },
         }
     }
 }
@@ -528,7 +536,7 @@ impl SessionEventBatchCommands {
         let thread_reads = self.thread_reads.as_ref();
 
         let snapshot = thread_reads
-            .session_thread_run_recovery_snapshot(session_id, thread_id, run_id)
+            .session_thread_run_recovery_snapshot(session_id, thread_id, run_id, None)
             .await?
             .ok_or_else(|| {
                 RunError::unavailable(
@@ -552,7 +560,7 @@ impl SessionEventBatchCommands {
         let thread_reads = self.thread_reads.as_ref();
 
         let snapshot = thread_reads
-            .session_thread_run_recovery_snapshot(session_id, thread_id, run_id)
+            .session_thread_run_recovery_snapshot(session_id, thread_id, run_id, None)
             .await?;
         match snapshot {
             Some(snapshot)
@@ -994,6 +1002,7 @@ impl SessionEventBatchCommands {
                     }
                     // The shared Thread law applies to every internal/protocol
                     // caller before either retaining a batch or acknowledging no-op.
+                    self.admit_operator_inputs(session_id, inputs).await?;
                     admit_event_batch_topology(coordination, thread_reads, session_id, inputs)
                         .await?;
                     let interrupts = self
@@ -1281,11 +1290,28 @@ impl SessionEventBatchCommands {
                 if session.is_terminal() {
                     return self.resolve_terminal_event_batches(session_id).await;
                 }
-                let selected = select_session_event(
-                    &session,
-                    SessionEventSelection::Normal { preferred_batch_id },
-                );
+                let priority =
+                    selection::select_reconciliation_priority(&session, preferred_batch_id);
+                let selected = match priority {
+                    Some(selected) => Some(selected),
+                    None => {
+                        let frontier = self.operator_frontier(&session).await?;
+                        select_session_event(
+                            &session,
+                            SessionEventSelection::Normal { preferred_batch_id },
+                            frontier.as_ref(),
+                        )
+                    }
+                };
                 let Some(selected) = selected else {
+                    if awaken_session_contract::SessionEventHistory::from(&session)
+                        .has_settled_interval_to_close()
+                    {
+                        self.lifecycle
+                            .close_settled_event_interval(session_id)
+                            .await
+                            .map_err(crate::SessionActivityError::run_error)?;
+                    }
                     return Ok(true);
                 };
                 let failed_tool_reply = match &selected.event {
@@ -1324,6 +1350,7 @@ impl SessionEventBatchCommands {
                                 batch_id: &batch_id,
                                 operation_id: &operation_id,
                             },
+                            None,
                         ) else {
                             return Err(reply_error);
                         };
@@ -1344,58 +1371,6 @@ impl SessionEventBatchCommands {
                 }
             }
             Ok(false)
-        })
-    }
-
-    /// Close only the legacy race in which an old writer terminalized a root
-    /// after accepting, but before anchoring, an Event batch. The canonical
-    /// supervisor marks those receipts resolved under root CAS and never calls
-    /// any Runtime effect after terminal state.
-    fn resolve_terminal_event_batches<'a>(
-        &'a self,
-        session_id: &'a awaken_session_types::SessionId,
-    ) -> futures_util::future::BoxFuture<'a, Result<bool, RunError>> {
-        Box::pin(async move {
-            let mutations = &self.mutations;
-            for attempt in 0..ROOT_CAS_ATTEMPTS {
-                let (owner_scope, mut session) = self.load_event_root(session_id).await?;
-                if !session.is_terminal() {
-                    return Ok(false);
-                }
-                let terminal_cleanup = session
-                    .verified_terminal_cleanup()
-                    .map_err(|error| RunError::internal(error.to_string()))?;
-                if !terminal_cleanup.is_requested() && !terminal_cleanup.is_completed() {
-                    // The fence has not yet joined every root/child Runtime
-                    // writer. Resolving now would misclassify a current row as
-                    // legacy and could place accepted input before an unstable
-                    // terminal high-water.
-                    return Ok(false);
-                }
-                let resolved = session
-                    .events()
-                    .resolve_terminally(self.clock.now_ms())
-                    .map_err(|error| RunError::internal(error.to_string()))?;
-                if resolved == 0 {
-                    return Ok(true);
-                }
-                match mutations
-                    .commit_session_snapshot_with_outcome(
-                        &owner_scope,
-                        session,
-                        "resolve-terminal-event-batches",
-                        Vec::new(),
-                    )
-                    .await
-                {
-                    Ok(_) => return Ok(true),
-                    Err(SessionMutationError::Conflict) if attempt + 1 < ROOT_CAS_ATTEMPTS => {}
-                    Err(error) => return Err(mutation_run_error(error)),
-                }
-            }
-            Err(RunError::unavailable(
-                "terminal Session Event-batch resolution conflicted repeatedly",
-            ))
         })
     }
 
@@ -1449,6 +1424,14 @@ impl SessionEventBatchCommands {
             });
         }
         match event {
+            SessionEventCommand::RunOperator {
+                operation_id,
+                run_id,
+                ..
+            } => Box::pin(async move {
+                self.materialize_operator_input(session, &operation_id, &run_id)
+                    .await
+            }),
             SessionEventCommand::UserMessage {
                 operation_id,
                 run_id,
@@ -1792,6 +1775,7 @@ impl SessionEventBatchCommands {
                         &session.session_id,
                         session.session_id.as_str(),
                         run_id,
+                        None,
                     )
                     .await?;
                 match snapshot
@@ -1851,18 +1835,29 @@ impl SessionEventBatchCommands {
         let projection_anchor = observation.anchor();
         for attempt in 0..ROOT_CAS_ATTEMPTS {
             let (owner, mut session) = self.load_event_root(session_id).await?;
-            let changed = session
-                .events()
-                .observe(
+            let changed = if let EventObservation::OperatorResolved(resolution) = &observation {
+                if resolution.input().operation_id != operation_id {
+                    return Err(RunError::unavailable(
+                        "operator resolution has another original member",
+                    ));
+                }
+                session.events().record_operator_resolution(
+                    batch_id,
+                    resolution,
+                    self.clock.now_ms(),
+                )
+            } else {
+                session.events().observe(
                     batch_id,
                     operation_id,
                     projection_anchor,
-                    matches!(observation, EventObservation::Processed(_)),
+                    matches!(&observation, EventObservation::Processed(_)),
                     self.clock.now_ms(),
                     superseded_tool_reply
                         .map(|failed| (failed.batch_id.as_str(), failed.operation_id.as_str())),
                 )
-                .map_err(|error| RunError::internal(error.to_string()))?;
+            }
+            .map_err(|error| RunError::internal(error.to_string()))?;
             if !changed {
                 return Ok(session.into_snapshot());
             }
@@ -1870,9 +1865,10 @@ impl SessionEventBatchCommands {
                 .commit_session_snapshot_with_outcome(
                     &owner,
                     session,
-                    match observation {
+                    match &observation {
                         EventObservation::InputCommitted(_) => "anchor-event-input",
                         EventObservation::Processed(_) => "mark-event-processed",
+                        EventObservation::OperatorResolved(_) => "mark-event-processed",
                     },
                     Vec::new(),
                 )
@@ -1959,6 +1955,7 @@ impl SessionEventBatchCommands {
                         observation.clone(),
                         &latest.id,
                         awaken_session_contract::SessionAgentRunBoundary::Awaiting,
+                        Some(&snapshot),
                     )
                     .await
                     .map_err(crate::SessionActivityError::run_error)?;
@@ -2010,6 +2007,20 @@ impl crate::SessionEventBatches for SessionEventBatchCommands {
             session_id,
             key,
             request_fingerprint,
+        )
+        .await
+    }
+
+    async fn submit_profiled_run_operator(
+        &self,
+        access: &crate::SessionAccess,
+        run_id: &awaken_agent_contract::RunId,
+        message_id: &str,
+        input: awaken_agent_contract::agent::operator_input::OperatorInput,
+    ) -> Result<awaken_session_contract::SessionEventAdmission, crate::SessionProjectionRecoveryError>
+    {
+        SessionEventBatchCommands::submit_profiled_run_operator(
+            self, access, run_id, message_id, input,
         )
         .await
     }

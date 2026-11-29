@@ -62,12 +62,12 @@ fn check_replacement(renewed: bool, reverse: bool, removed: bool, acknowledged: 
     let new_generation = set.attachments[1].generation.clone();
     assert_ne!(old_generation, new_generation);
     set.claim_realization(&new_generation, claim("b")).unwrap();
-    let old_receipt = projection::mcp_generation_ref(
+    let old_receipt = awaken_session_execution_contract::realization_mcp_generation_ref(
         &awaken_session_types::SessionId::from("a"),
         &set.attachments[0],
     )
     .unwrap();
-    let new_receipt = projection::mcp_generation_ref(
+    let new_receipt = awaken_session_execution_contract::realization_mcp_generation_ref(
         &awaken_session_types::SessionId::from("a"),
         &set.attachments[1],
     )

@@ -168,7 +168,8 @@ pub struct SessionMutations {
     conditional_publication:
         Option<Arc<dyn awaken_session_contract::SessionConditionalPublication>>,
     clock: Arc<dyn awaken_time::WallClock>,
-    mutation_sequence: AtomicU64,
+    mutation_sequence: Arc<AtomicU64>,
+    observe_commits: bool,
 }
 
 impl SessionMutations {
@@ -180,7 +181,25 @@ impl SessionMutations {
             repository,
             conditional_publication: None,
             clock,
-            mutation_sequence: AtomicU64::new(0),
+            mutation_sequence: Arc::new(AtomicU64::new(0)),
+            observe_commits: true,
+        }
+    }
+
+    pub(crate) fn with_repository(
+        &self,
+        repository: Arc<dyn SessionRepository>,
+        observe_commits: bool,
+    ) -> Self {
+        Self {
+            repository,
+            // A conditional claim retains no backend resource, so its selected
+            // source is the unshared original repository; the publication role
+            // selected with that repository is the one its Root CAS consumes.
+            conditional_publication: self.conditional_publication.clone(),
+            clock: self.clock.clone(),
+            mutation_sequence: self.mutation_sequence.clone(),
+            observe_commits: self.observe_commits && observe_commits,
         }
     }
 
@@ -211,6 +230,7 @@ impl SessionMutations {
             |mutation| repository.commit(owner_scope, mutation),
             session.compile_mutation(owner_scope, idempotency, lifecycle_facts, now),
             now,
+            true,
         )
         .await
     }
@@ -219,12 +239,15 @@ impl SessionMutations {
         commit: F,
         mutation: SessionMutation,
         now: u64,
+        observe_commits: bool,
     ) -> Result<SessionMutationResult, E>
     where
         F: FnOnce(SessionMutation) -> Fut + Send,
         Fut: std::future::Future<Output = Result<SessionMutationResult, E>> + Send,
     {
-        let observation = crate::sandbox_observation::prepare(&mutation.payload, now);
+        let observation = observe_commits
+            .then(|| crate::sandbox_observation::prepare(&mutation.payload, now))
+            .flatten();
         let result = commit(mutation).await;
         crate::sandbox_observation::committed(observation, result.as_ref().ok());
         result
@@ -623,6 +646,7 @@ impl SessionMutations {
             },
             session.compile_mutation(owner_scope, idempotency, lifecycle_facts, now),
             now,
+            self.observe_commits,
         )
         .await?;
         let (committed_revision, transitioned) = snapshot_commit_receipt(result)?;
@@ -655,6 +679,7 @@ impl SessionMutations {
             |mutation| self.repository.commit(owner_scope, mutation),
             mutation,
             self.clock.now_ms(),
+            self.observe_commits,
         )
         .await
         .map_err(repository_failure)

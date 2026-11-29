@@ -69,7 +69,11 @@ async fn retained_claim_selects_active_resources_without_consuming_pending_gener
                             &SessionId::from(id),
                             ReplaceSessionResourceManifest {
                                 resources: desired.clone(),
-                                expected_resource_revision: Some(1),
+                                expected_resource_version: Some(
+                                    SessionResourceState::from_active(active.clone())
+                                        .mutation_fingerprint()
+                                        .unwrap(),
+                                ),
                                 idempotency_key: Some("replace-context".into()),
                                 request_fingerprint: "context-inputs".into(),
                             },

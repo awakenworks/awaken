@@ -984,7 +984,11 @@ impl SessionCreationCommands {
                         )
                         .await
                     {
-                        Ok(Some(session)) => return validated_create_replay(session, completion),
+                        Ok(Some(session)) => {
+                            return self
+                                .finish_create_replay(session, completion, &idempotency)
+                                .await;
+                        }
                         Ok(None) => {
                             self.repository_participants.compensate(
                             &session_id,
@@ -1028,7 +1032,9 @@ impl SessionCreationCommands {
                     // truth. Returning here prevents duplicate installation,
                     // activation, Work dispatch, or cleanup from an uncommitted
                     // newly lowered candidate.
-                    return validated_create_replay(persisted, completion);
+                    return self
+                        .finish_create_replay(persisted, completion, &idempotency)
+                        .await;
                 }
                 SessionCreateEffectPlan::AcceptAppliedRoot => {
                     // The root contains the frozen baseline, initial Event plan,
@@ -1115,7 +1121,8 @@ impl SessionCreationCommands {
                         else {
                             return Err(SessionCreationError::Conflict);
                         };
-                        validated_create_replay(session, completion)?
+                        self.finish_create_replay(session, completion, &idempotency)
+                            .await?
                     }
                     Err(error) => return Err(SessionCreationError::mutation(error)),
                 };
@@ -1170,9 +1177,21 @@ impl crate::SessionCreation for SessionCreationCommands {
         session_id: &awaken_session_types::SessionId,
         idempotency: &awaken_session_contract::IdempotencyRecord,
     ) -> Result<Option<PersistedSession>, SessionCreationError> {
-        self.mutations
+        let replay = self
+            .mutations
             .replay_session_create(owner_scope, session_id, idempotency)
-            .await
+            .await?;
+        match replay {
+            Some(session) => self
+                .finish_create_replay(
+                    session,
+                    SessionCreationCompletion::AwaitRealization,
+                    idempotency,
+                )
+                .await
+                .map(Some),
+            None => Ok(None),
+        }
     }
 
     async fn replay_accepted_session_create(
@@ -1181,9 +1200,21 @@ impl crate::SessionCreation for SessionCreationCommands {
         session_id: &awaken_session_types::SessionId,
         idempotency: &awaken_session_contract::IdempotencyRecord,
     ) -> Result<Option<PersistedSession>, SessionCreationError> {
-        self.mutations
+        let replay = self
+            .mutations
             .replay_accepted_session_create(owner_scope, session_id, idempotency)
-            .await
+            .await?;
+        match replay {
+            Some(session) => self
+                .finish_create_replay(
+                    session,
+                    SessionCreationCompletion::AcceptDurableRoot,
+                    idempotency,
+                )
+                .await
+                .map(Some),
+            None => Ok(None),
+        }
     }
 
     async fn replay_private_session_create(
@@ -1237,3 +1268,5 @@ impl crate::DeploymentSessionEnvironment for SessionCreationCommands {
         self.queries.unavailable_delegate(workspace_id, agent_id)
     }
 }
+
+mod replay_preparation;

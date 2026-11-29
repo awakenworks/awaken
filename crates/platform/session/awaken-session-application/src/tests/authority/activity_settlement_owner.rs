@@ -65,7 +65,7 @@ async fn activity_settlement_owner_survives_app_drop_and_root_cas_faults() {
         }
         clock.set(500);
         let first = owner
-            .settle_activity_observed(&id, active.activity_epoch, None)
+            .settle_activity_observed(&id, active.activity_epoch, None, None)
             .await;
         let closed = if fault == "before" {
             let error = first.expect_err("L1 original precommit refusal");
@@ -88,7 +88,7 @@ async fn activity_settlement_owner_survives_app_drop_and_root_cas_faults() {
                 "L1/E2 no durable fact before successful CAS"
             );
             owner
-                .settle_activity_observed(&id, active.activity_epoch, None)
+                .settle_activity_observed(&id, active.activity_epoch, None, None)
                 .await
                 .expect("L1 exact retry")
         } else {
@@ -128,7 +128,7 @@ async fn activity_settlement_owner_survives_app_drop_and_root_cas_faults() {
         clock.set(900);
         assert_eq!(
             owner
-                .settle_activity_observed(&id, active.activity_epoch, None)
+                .settle_activity_observed(&id, active.activity_epoch, None, None)
                 .await
                 .unwrap(),
             closed,
@@ -148,11 +148,13 @@ async fn activity_settlement_owner_survives_app_drop_and_root_cas_faults() {
     clippy::disallowed_methods,
     reason = "the benchmark needs its explicitly prepared namespace"
 )]
-async fn postgres_activity_application_latency() {
+async fn activity_application_latency_with_compact_history() {
     // P1 history size changes, current active membership and operation inputs
     // stay fixed. P2 each admitted operation is settled through the Lifecycle
     // with the exact epoch and emits one interval. P3 no provider/model timing
     // is included. An old revision can run this identical measurement source.
+    // P4 the dedicated latency fixture selects this ignored case by name.
+    // The required `postgres_` selection uses its own gate fixture.
     use awaken_session_contract::SessionRuntimeInterval;
     use awaken_session_types::SessionRevision;
     use std::time::{Duration, Instant};
@@ -204,7 +206,7 @@ async fn postgres_activity_application_latency() {
             let start = Instant::now();
             let closed = app
                 .lifecycle()
-                .settle_activity_observed(&id, epoch, None)
+                .settle_activity_observed(&id, epoch, None, None)
                 .await
                 .unwrap();
             let settle = start.elapsed();
@@ -228,6 +230,111 @@ async fn postgres_activity_application_latency() {
             percentile(&mut admits, 95),
             percentile(&mut settles, 50),
             percentile(&mut settles, 95),
+        );
+    }
+}
+
+#[tokio::test]
+async fn staged_reply_requires_the_original_operation_activity_receipt_and_epoch() {
+    // SRA1 Runtime reports a complete stage but Root has no original operation
+    // receipt -> Unavailable, zero delivery/CAS. SRA2 actual Root receipt exists
+    // but retained Dispatch epoch differs -> same refusal. SRA3 exact original
+    // receipt/epoch -> accepted read replay, no activity transfer or settlement.
+    // Runtime's observation is scripted only to isolate this App guard; the Host
+    // integration case independently proves the real queue/audit/Root sequence.
+    // Neither refusal is BadRequest: an accepted input must remain repairable.
+    use crate::tests::{
+        RecordingEnvironmentSource, RecordingReplyRuntime, ReplyRuntimeOutcome,
+        application_with_runtime,
+    };
+    use awaken_agent_contract::{RunId, ThreadId};
+    use awaken_session_contract::{
+        SessionThreadTarget, SessionThreadToolReply, SessionThreadToolReplyActivity,
+        SessionThreadToolReplyCommand, SessionThreadToolReplyFence,
+        SessionThreadToolReplyObservation,
+    };
+    use awaken_session_execution_contract::SessionAgentCoordination as _;
+
+    for (rule, has_receipt, mismatched_epoch) in [
+        ("SRA1", false, false),
+        ("SRA2", true, true),
+        ("SRA3", true, false),
+    ] {
+        let repo = Arc::new(
+            awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
+                .await
+                .unwrap(),
+        );
+        let id = SessionId::from(format!("stage-root-proof-{rule}"));
+        create(repo.as_ref(), persisted(id.as_str(), false, "idle")).await;
+        let runtime = Arc::new(RecordingReplyRuntime::new(ReplyRuntimeOutcome::Accepted));
+        let app = application_with_runtime(
+            runtime.clone(),
+            repo.clone(),
+            Arc::new(RecordingEnvironmentSource::default()),
+        );
+        let command = SessionThreadToolReplyCommand {
+            session_id: id.clone(),
+            tool_request_event_id: Some("original-reply".into()),
+            expected_thread_version: Some(17),
+            target: SessionThreadTarget::Primary,
+            expected_run_id: RunId("reply-run".into()),
+            expected_correlation_id: "reply-correlation".into(),
+            tool_use_id: "reply-tool".into(),
+            reply: SessionThreadToolReply::Confirm(
+                awaken_agent_contract::agent::awaiting::PermissionDecision::Allow { note: None },
+            ),
+            accompanying_system: None,
+        };
+        let epoch = if has_receipt {
+            app.activities
+                .transfer_committed_activity_for_operation(
+                    &id,
+                    &command.activity_operation_id(),
+                    None,
+                    (&ThreadId(id.to_string()), &command.expected_run_id),
+                )
+                .await
+                .unwrap()
+                .1
+        } else {
+            77
+        };
+        let observed_epoch = if mismatched_epoch {
+            awaken_lease_contract::fence::Epoch::successor_of_granted(Some(epoch))
+                .unwrap()
+                .get()
+        } else {
+            epoch
+        };
+        *runtime.fence_override.lock().unwrap() = Some(SessionThreadToolReplyFence {
+            activity: SessionThreadToolReplyActivity::Session {
+                prior_epoch: Some(observed_epoch),
+            },
+            observation: SessionThreadToolReplyObservation::Staged,
+        });
+        let before = repo.get(&id).await.unwrap();
+        let result = app.coordination.reply_session_thread_tool(command).await;
+        if rule == "SRA3" {
+            result.expect("SRA3 original stage activity proof");
+            let deliveries = runtime.deliveries.lock().unwrap();
+            assert_eq!(deliveries.len(), 1, "{rule}");
+            assert_eq!(
+                deliveries[0].session_activity_epoch, None,
+                "{rule} no transfer"
+            );
+        } else {
+            assert_eq!(
+                result.unwrap_err().kind,
+                awaken_runtime_contract::runs::RunErrorKind::Unavailable,
+                "{rule}"
+            );
+            assert!(runtime.deliveries.lock().unwrap().is_empty(), "{rule}");
+        }
+        assert_eq!(
+            repo.get(&id).await.unwrap(),
+            before,
+            "{rule} no Root write/cleanup"
         );
     }
 }

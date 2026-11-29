@@ -138,11 +138,15 @@ impl SessionCredentials {
             }
             return Ok(());
         }
-        let credentials = self.credential_source().ok_or_else(|| {
+        let credentials = self.credential_source.as_ref().ok_or_else(|| {
             SessionPreparationError::Rejected(RunError::bad_request(
                 "Repository credential requires a configured credential vault",
             ))
         })?;
+        let credentials = credentials
+            .clone()
+            .prepare_pin_source(None)
+            .map_err(SessionPreparationError::Unavailable)?;
         let usage = crate::session_resource::repository_transport_credential_usage();
         let target =
             crate::session_resource::repository_transport_credential_target(&config.remote_url)

@@ -329,6 +329,7 @@ async fn resumed_user_run_dispatch_settles_each_activity_without_republishing_in
                     observation.clone(),
                     &run,
                     boundary,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -350,6 +351,7 @@ async fn resumed_user_run_dispatch_settles_each_activity_without_republishing_in
                     observation.clone(),
                     &run,
                     boundary,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -361,6 +363,7 @@ async fn resumed_user_run_dispatch_settles_each_activity_without_republishing_in
                         old_observation,
                         &run,
                         boundary,
+                        None,
                     )
                     .await
                     .unwrap();

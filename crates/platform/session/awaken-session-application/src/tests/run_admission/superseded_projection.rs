@@ -81,7 +81,7 @@ async fn a_root_settled_between_projection_and_activity_cas_is_decided_again() {
     // The prior Run settles concurrently: the root advances before the CAS.
     let settled = app
         .lifecycle()
-        .settle_activity_observed(&id, prior, None)
+        .settle_activity_observed(&id, prior, None, None)
         .await
         .expect("S1 the prior Run settles");
     assert!(settled.revision > projected, "S1 the root advanced");
@@ -155,7 +155,7 @@ async fn a_root_that_keeps_moving_stays_pending_after_bounded_attempts() {
             .await
             .expect("S2 concurrent activity");
         app.lifecycle()
-            .settle_activity_observed(&id, concurrent, None)
+            .settle_activity_observed(&id, concurrent, None, None)
             .await
             .expect("S2 concurrent settlement");
         supersessions += 1;

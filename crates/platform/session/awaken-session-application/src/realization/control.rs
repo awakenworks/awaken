@@ -6,8 +6,13 @@
 use super::*;
 use crate::mutation::ROOT_CAS_ATTEMPTS;
 use awaken_session_application_contract::ExecutableProjectionAdmission;
-use awaken_session_configuration_contract::resource::realization_lease_is_live_at;
 use awaken_session_execution_contract::SessionRealizationTarget;
+use awaken_session_execution_contract::{
+    AcknowledgeSessionRealization, ActivateSessionRealization, FailSessionRealization,
+    RenewSessionRealization, SessionRealizationControl, SessionRealizationLeaseReceipt,
+};
+use std::collections::BTreeSet;
+
 use std::sync::Arc;
 use tracing::Instrument as _;
 
@@ -253,7 +258,7 @@ impl SessionRealizations {
         Result<SessionRealizationDirective, SessionRealizationControlFailure>,
     > {
         Box::pin(async move {
-            validate_target(&command, self.clock.now_ms())?;
+            command.validate_at(self.clock.now_ms())?;
             let admission = self.refresh_executable_admission().await?;
             admission
                 .enter(|| self.begin_session_realization_after_refresh_using(command, commit))
@@ -360,23 +365,11 @@ impl SessionRealizations {
         command: RenewSessionRealization,
         commit: &dyn crate::SessionRootCommit,
     ) -> Result<SessionRealizationLease, SessionRealizationControlFailure> {
-        if command.session_id.as_str().trim().is_empty()
-            || command.asserted_lease.owner.trim().is_empty()
-            || command.asserted_lease.runtime_incarnation.trim().is_empty()
-            || command.requested_expires_at_unix_ms < command.asserted_lease.expires_at_unix_ms
-            || !realization_lease_is_live_at(
-                command.requested_expires_at_unix_ms,
-                self.clock.now_ms(),
-            )
-        {
-            return Err(SessionRealizationControlFailure::Invalid(
-                "Session id, exact asserted lease, and a monotonic future expiry are required"
-                    .into(),
-            ));
-        }
+        command.validate_with_time(|| self.clock.now_ms())?;
         for attempt in 0..ROOT_CAS_ATTEMPTS {
             let attempt_span = tracing::info_span!("session.realization.root_cas", attempt);
             let (owner_scope, session) = self
+                .queries
                 .load_realization_root(&command.session_id)
                 .instrument(attempt_span.clone())
                 .await?;
@@ -451,7 +444,7 @@ impl SessionRealizations {
         Result<SessionRealizationDirective, SessionRealizationControlFailure>,
     > {
         Box::pin(async move {
-            validate_target(&command, self.clock.now_ms())?;
+            command.validate_at(self.clock.now_ms())?;
             for attempt in 0..ROOT_CAS_ATTEMPTS {
                 let (owner_scope, mut session) = self
                     .session_for_realization_using(gate, &command.session_id, true)
@@ -782,21 +775,26 @@ impl SessionRealizations {
             let replayed_publish = command.published.iter().all(|generation| {
                 session.mcp.attachments.iter().any(|attachment| {
                     attachment.state == McpAttachmentState::Active
-                    && attachment.publication_acknowledged
-                    && projection::mcp_generation_ref(&session.session_id, attachment).is_ok_and(
-                        |current| {
+                        && attachment.publication_acknowledged
+                        && awaken_session_execution_contract::realization_mcp_generation_ref(
+                            &session.session_id,
+                            attachment,
+                        )
+                        .is_ok_and(|current| {
                             awaken_session_execution_contract::realization_generation_authorizes(
                                 &current, generation,
                             )
-                        },
-                    )
+                        })
                 })
             });
             let replayed_drain = command.drained.iter().all(|generation| {
                 session.mcp.attachments.iter().any(|attachment| {
                     attachment.state == McpAttachmentState::Removed
-                        && projection::mcp_generation_ref(&session.session_id, attachment)
-                            .is_ok_and(|current| current == *generation)
+                        && awaken_session_execution_contract::realization_mcp_generation_ref(
+                            &session.session_id,
+                            attachment,
+                        )
+                        .is_ok_and(|current| current == *generation)
                 })
             });
             if expected_publish.is_empty()
@@ -1119,6 +1117,18 @@ impl awaken_session_execution_contract::ConditionalSessionRealizationRenewal
 
 #[async_trait::async_trait]
 impl SessionRealizationControl for SessionRealizations {
+    async fn matches_remote_reattachment(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+        work: Option<&awaken_session_application_contract::SessionWorkAuthorityReceipt>,
+        activation: &awaken_runtime_contract::RunActivation,
+        workspace: Option<&str>,
+    ) -> Result<bool, SessionRealizationControlFailure> {
+        self.queries
+            .observe_remote_reattachment(session_id, work, activation, workspace)
+            .await
+    }
+
     async fn retire_session_realization(
         &self,
         command: awaken_session_execution_contract::RetireSessionRealization,
@@ -1238,7 +1248,7 @@ impl awaken_session_execution_contract::SessionPreparationControl for SessionRea
         Option<awaken_session_execution_contract::SessionPreparationAssignment>,
         SessionRealizationControlFailure,
     > {
-        validate_realization_target(&target, self.clock.now_ms())?;
+        target.validate_at(self.clock.now_ms())?;
         if target.reassign_existing_lease {
             return Err(SessionRealizationControlFailure::Invalid(
                 "initial Session preparation cannot reassign a live lease".into(),

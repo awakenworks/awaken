@@ -283,6 +283,7 @@ async fn native_run_pages_need_no_managed_input_history_and_preserve_exact_curso
             DispatchCursor(0),
             awaken_agent_contract::RunLifecycleCursor(0),
             1,
+            false,
         )
         .await
         .unwrap();
@@ -306,6 +307,7 @@ async fn native_run_pages_need_no_managed_input_history_and_preserve_exact_curso
             DispatchCursor(0),
             awaken_agent_contract::RunLifecycleCursor(0),
             1,
+            false,
         )
         .await
         .unwrap();
@@ -319,6 +321,7 @@ async fn native_run_pages_need_no_managed_input_history_and_preserve_exact_curso
             page.dispatch.next_cursor,
             page.lifecycle.next_cursor,
             1,
+            false,
         )
         .await
         .unwrap();
@@ -335,6 +338,7 @@ async fn native_run_pages_need_no_managed_input_history_and_preserve_exact_curso
             next.dispatch.next_cursor,
             next.lifecycle.next_cursor,
             0,
+            false,
         )
         .await
         .unwrap();
@@ -397,6 +401,7 @@ async fn native_run_observation_refuses_foreign_scope_source_outage_and_invalid_
                     DispatchCursor(0),
                     awaken_agent_contract::RunLifecycleCursor(0),
                     limit,
+                    false,
                 )
                 .await
         }
@@ -706,7 +711,8 @@ async fn native_run_claim_is_visible_before_the_first_commit_only_with_exact_adm
                     &run,
                     DispatchCursor(0),
                     awaken_agent_contract::RunLifecycleCursor(11),
-                    2
+                    2,
+                    false,
                 )
                 .await,
             Err(crate::SessionProjectionRecoveryError::NotFound)
@@ -730,6 +736,7 @@ async fn native_run_claim_is_visible_before_the_first_commit_only_with_exact_adm
             DispatchCursor(0),
             awaken_agent_contract::RunLifecycleCursor(11),
             2,
+            false,
         )
         .await
         .unwrap();
@@ -738,7 +745,7 @@ async fn native_run_claim_is_visible_before_the_first_commit_only_with_exact_adm
     assert_eq!(page.thread_version, None);
     assert_eq!(page.lifecycle.next_cursor.0, 11);
     assert!(page.lifecycle.events.is_empty());
-    assert!(page.resume_ticket.is_none() && page.usage.is_none() && page.response.is_empty());
+    assert!(page.current_request.is_none() && page.usage.is_none() && page.response.is_empty());
     let replay = app
         .run_admissions
         .session_run_events_after(
@@ -748,6 +755,7 @@ async fn native_run_claim_is_visible_before_the_first_commit_only_with_exact_adm
             DispatchCursor(0),
             awaken_agent_contract::RunLifecycleCursor(11),
             2,
+            false,
         )
         .await
         .unwrap();
@@ -761,7 +769,8 @@ async fn native_run_claim_is_visible_before_the_first_commit_only_with_exact_adm
                     &RunId("foreign".into()),
                     DispatchCursor(0),
                     awaken_agent_contract::RunLifecycleCursor(11),
-                    2
+                    2,
+                    false,
                 )
                 .await,
             Err(crate::SessionProjectionRecoveryError::NotFound)
@@ -810,6 +819,167 @@ fn recovery_snapshot(
         store_cursor: 9,
         next_commit_ordinal: 2,
     }
+}
+
+#[tokio::test]
+async fn current_await_cursor_is_opt_in_and_independent_of_page_and_prefix_versions() {
+    // AV1 default read + limit0 -> no added occurrence classification/failure.
+    // AV2 opt-in + original current Await -> full cursor even with no page
+    // events. AV3 rescheduled/prefix17->22 -> same cursor. AV4 later Await with
+    // reused ticket bytes -> new cursor. AV5 missing legacy facts -> None;
+    // malformed ticket -> typed error only on opt-in. All reads leave root CAS
+    // unchanged and never create a request, receipt, Session or Run.
+    use awaken_agent_contract::agent::awaiting::{AwaitTarget, PauseReason, ResumeTicket};
+    use awaken_agent_contract::thread::read::recovery::RunResumeTicket;
+    let repository = Arc::new(
+        awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
+            .await
+            .unwrap(),
+    );
+    let id = SessionId::from("await-cursor-owner");
+    create(repository.as_ref(), profiled_observed_session(id.as_str())).await;
+    let runtime = Arc::new(RecordingAgentAdmissionRuntime::new([]));
+    let run = RunId("await-cursor-run".into());
+    let thread = ThreadId(id.to_string());
+    let ticket = ResumeTicket::new(
+        "reused-correlation",
+        run.clone(),
+        thread.clone(),
+        "snapshot",
+        "catalog",
+        AwaitTarget::Pause(PauseReason::Manual),
+    );
+    let mut snapshot = recovery_snapshot(
+        id.as_str(),
+        vec![RunRecord {
+            id: run.clone(),
+            thread_id: thread.clone(),
+            state: RunState::Awaiting,
+        }],
+        Vec::new(),
+        vec![AuditRecord {
+            sequence: 7002,
+            run_id: run.clone(),
+            kind: AuditKind::RunStateChanged,
+            payload: serde_json::json!({"state":RunState::Awaiting}),
+        }],
+    );
+    snapshot.resume_tickets.push(RunResumeTicket {
+        run_id: run.clone(),
+        ticket,
+    });
+    snapshot.thread_version = 17;
+    let app = application_with_runtime(
+        runtime.clone(),
+        repository.clone(),
+        Arc::new(RecordingEnvironmentSource::default()),
+    );
+    let before = repository.get(&id).await.unwrap();
+    runtime.set_recovery_snapshot(id.as_str(), &thread, snapshot.clone());
+    let page = app
+        .run_admissions
+        .session_run_events_after(
+            "workspace",
+            &id,
+            &run,
+            Default::default(),
+            Default::default(),
+            0,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(page.current_request.is_none(), "AV1");
+    let read = || async {
+        app.run_admissions
+            .session_run_events_after(
+                "workspace",
+                &id,
+                &run,
+                Default::default(),
+                Default::default(),
+                0,
+                true,
+            )
+            .await
+    };
+    let page = read().await.unwrap();
+    assert!(page.lifecycle.events.is_empty(), "AV2 limit0");
+    assert_eq!(
+        page.current_request
+            .as_ref()
+            .map(|request| request.awaiting_cursor),
+        Some(awaken_agent_contract::RunLifecycleCursor(7002)),
+        "AV2"
+    );
+    snapshot.thread_version = 22;
+    snapshot.events.push(AuditRecord {
+        sequence: 8000,
+        run_id: run.clone(),
+        kind: AuditKind::RunRescheduled,
+        payload: serde_json::json!({"state":RunState::Awaiting,"claim_epoch":2}),
+    });
+    runtime.set_recovery_snapshot(id.as_str(), &thread, snapshot.clone());
+    assert_eq!(
+        read()
+            .await
+            .unwrap()
+            .current_request
+            .as_ref()
+            .map(|request| request.awaiting_cursor),
+        page.current_request
+            .as_ref()
+            .map(|request| request.awaiting_cursor),
+        "AV3"
+    );
+    snapshot.events.push(AuditRecord {
+        sequence: 9009,
+        run_id: run.clone(),
+        kind: AuditKind::RunStateChanged,
+        payload: serde_json::json!({"state":RunState::Awaiting}),
+    });
+    runtime.set_recovery_snapshot(id.as_str(), &thread, snapshot.clone());
+    assert_eq!(
+        read()
+            .await
+            .unwrap()
+            .current_request
+            .as_ref()
+            .map(|request| request.awaiting_cursor),
+        Some(awaken_agent_contract::RunLifecycleCursor(9009)),
+        "AV4"
+    );
+    snapshot.events.clear();
+    runtime.set_recovery_snapshot(id.as_str(), &thread, snapshot.clone());
+    assert!(
+        read()
+            .await
+            .unwrap()
+            .current_request
+            .as_ref()
+            .map(|request| request.awaiting_cursor)
+            .is_none(),
+        "AV5 legacy unknown"
+    );
+    snapshot.resume_tickets[0].ticket.thread_id = ThreadId("foreign".into());
+    runtime.set_recovery_snapshot(id.as_str(), &thread, snapshot);
+    assert!(read().await.is_err(), "AV5 malformed source");
+    assert!(
+        app.run_admissions
+            .session_run_events_after(
+                "workspace",
+                &id,
+                &run,
+                Default::default(),
+                Default::default(),
+                0,
+                false
+            )
+            .await
+            .is_ok(),
+        "AV1 old default error boundary"
+    );
+    assert_eq!(repository.get(&id).await.unwrap(), before);
 }
 
 #[tokio::test]
@@ -1272,7 +1442,11 @@ async fn execution_observation_joins_only_same_snapshot_run_and_model_facts() {
 
     let observed = application
         .observations
-        .session_execution_observation("workspace", &SessionId::from("session-observed"))
+        .session_execution_observation(
+            "workspace",
+            &SessionId::from("session-observed"),
+            Default::default(),
+        )
         .await
         .expect("R1-R4 projection");
     // R8 baseline inspection is exact; a missing immutable publication is
@@ -1434,7 +1608,11 @@ async fn execution_observation_fails_closed_on_scope_or_corrupt_committed_eviden
         matches!(
             application
                 .observations
-                .session_execution_observation("foreign", &SessionId::from("session-empty"))
+                .session_execution_observation(
+                    "foreign",
+                    &SessionId::from("session-empty"),
+                    Default::default()
+                )
                 .await,
             Err(SessionProjectionRecoveryError::NotFound)
         ),
@@ -1443,7 +1621,11 @@ async fn execution_observation_fails_closed_on_scope_or_corrupt_committed_eviden
     assert!(
         application
             .observations
-            .session_execution_observation("workspace", &SessionId::from("session-empty"))
+            .session_execution_observation(
+                "workspace",
+                &SessionId::from("session-empty"),
+                Default::default()
+            )
             .await
             .expect("R6")
             .runs
@@ -1452,7 +1634,11 @@ async fn execution_observation_fails_closed_on_scope_or_corrupt_committed_eviden
     );
     let Err(SessionProjectionRecoveryError::Rejected(error)) = application
         .observations
-        .session_execution_observation("workspace", &SessionId::from("session-corrupt"))
+        .session_execution_observation(
+            "workspace",
+            &SessionId::from("session-corrupt"),
+            Default::default(),
+        )
         .await
     else {
         panic!("R7 malformed audit must fail closed");
@@ -1464,7 +1650,11 @@ async fn execution_observation_fails_closed_on_scope_or_corrupt_committed_eviden
     );
     let Err(SessionProjectionRecoveryError::Rejected(error)) = application
         .observations
-        .session_execution_observation("workspace", &SessionId::from("session-corrupt-tool"))
+        .session_execution_observation(
+            "workspace",
+            &SessionId::from("session-corrupt-tool"),
+            Default::default(),
+        )
         .await
     else {
         panic!("R8 duplicate tool identity must fail closed");
@@ -1474,4 +1664,638 @@ async fn execution_observation_fails_closed_on_scope_or_corrupt_committed_eviden
         awaken_runtime_contract::runs::RunErrorKind::Internal,
         "R8"
     );
+}
+
+/// Scripted exact-Run control behind the original `StreamingRuns` role.
+/// Every other streaming method keeps the neutral refusal.
+#[derive(Default)]
+struct ExactCancelControl {
+    calls: Mutex<Vec<(String, String)>>,
+    error: Mutex<Option<awaken_runtime_contract::runs::RunErrorKind>>,
+    on_cancel: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+#[async_trait::async_trait]
+impl awaken_session_execution_contract::StreamingRuns for ExactCancelControl {
+    async fn cancel_session_run(
+        &self,
+        session_id: &SessionId,
+        run_id: &RunId,
+    ) -> Result<(), RunError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((session_id.to_string(), run_id.0.clone()));
+        let callback = self.on_cancel.lock().unwrap().clone();
+        if let Some(callback) = callback {
+            callback();
+        }
+        match *self.error.lock().unwrap() {
+            Some(kind) => Err(RunError {
+                kind,
+                ..RunError::bad_request("scripted control refusal")
+            }),
+            None => Ok(()),
+        }
+    }
+    async fn run_attributed(
+        &self,
+        agent: &str,
+        thread: &str,
+        content: Vec<awaken_agent_contract::agent::content::ContentBlock>,
+        data_subject_id: Option<String>,
+    ) -> Result<awaken_runtime_contract::runs::StepOutcome, RunError> {
+        awaken_session_execution_contract::StreamingRuns::run_attributed(
+            &awaken_session_execution_contract::NeutralRuntime,
+            agent,
+            thread,
+            content,
+            data_subject_id,
+        )
+        .await
+    }
+    async fn run_streaming(
+        &self,
+        agent: &str,
+        thread: &str,
+        content: Vec<awaken_agent_contract::agent::content::ContentBlock>,
+        sink: Arc<dyn awaken_agent_contract::stream::sink::Sink>,
+    ) -> Result<awaken_runtime_contract::runs::StepOutcome, RunError> {
+        awaken_session_execution_contract::StreamingRuns::run_streaming(
+            &awaken_session_execution_contract::NeutralRuntime,
+            agent,
+            thread,
+            content,
+            sink,
+        )
+        .await
+    }
+    async fn run_streaming_attributed(
+        &self,
+        agent: &str,
+        thread: &str,
+        content: Vec<awaken_agent_contract::agent::content::ContentBlock>,
+        data_subject_id: Option<String>,
+        sink: Arc<dyn awaken_agent_contract::stream::sink::Sink>,
+    ) -> Result<awaken_runtime_contract::runs::StepOutcome, RunError> {
+        awaken_session_execution_contract::StreamingRuns::run_streaming_attributed(
+            &awaken_session_execution_contract::NeutralRuntime,
+            agent,
+            thread,
+            content,
+            data_subject_id,
+            sink,
+        )
+        .await
+    }
+    async fn interrupt(&self, _: &str) -> Result<(), RunError> {
+        panic!("exact cancellation never lowers to a Thread interrupt")
+    }
+    async fn rebind_model(&self, _: &str, _: &str) -> Result<(), RunError> {
+        panic!("unexpected model rebind")
+    }
+    async fn supports_mid_conversation_system(&self, _: &str) -> Result<bool, RunError> {
+        panic!("unexpected capability probe")
+    }
+    async fn pending_tool(
+        &self,
+        _: &str,
+    ) -> Result<Option<awaken_runtime_contract::runs::Pending>, RunError> {
+        panic!("unexpected pending-tool read")
+    }
+}
+
+fn cancel_fixture(
+    repo: Arc<dyn crate::SessionStore>,
+    runtime: Arc<RecordingAgentAdmissionRuntime>,
+    control: Arc<ExactCancelControl>,
+) -> SessionApplication {
+    let mut selection =
+        (*crate::SessionExecutionRoles::colocated(runtime, Arc::new(NoopMcpRealizer))).clone();
+    selection.streaming_runs = control;
+    let probe = Arc::new(crate::ExecutionObservationProbe::default());
+    SessionApplicationBuilder::new(
+        crate::SessionExecutionRoles::from(selection),
+        SessionPersistence::new(repo, system_clock()),
+        Arc::new(RecordingEnvironmentSource::default()),
+        crate::SessionExecutionAdmission::new(probe.clone(), probe.clone(), probe),
+        Arc::new(awaken_ext_builtin_tools::WebToolConfigurationCompiler),
+    )
+    .build()
+    .expect("valid exact-cancel fixture")
+}
+
+async fn cancel_exact(
+    app: &SessionApplication,
+    scope: &str,
+    session: &str,
+    run: &str,
+) -> Result<(), crate::SessionProjectionRecoveryError> {
+    crate::ProfiledSessionReplies::cancel_profiled_session_run_for_owner(
+        app.coordination().as_ref(),
+        scope,
+        &SessionId::from(session),
+        &RunId(run.into()),
+    )
+    .await
+}
+
+fn seed_cancel_snapshot(runtime: &RecordingAgentAdmissionRuntime, session: &str, state: RunState) {
+    runtime.set_recovery_snapshot(
+        session,
+        &ThreadId(session.into()),
+        recovery_snapshot(
+            session,
+            vec![
+                RunRecord {
+                    id: RunId("target".into()),
+                    thread_id: ThreadId(session.into()),
+                    state,
+                },
+                RunRecord {
+                    id: RunId("new-current".into()),
+                    thread_id: ThreadId(session.into()),
+                    state: RunState::Running,
+                },
+            ],
+            Vec::new(),
+            Vec::new(),
+        ),
+    );
+}
+
+#[tokio::test]
+async fn operator_exact_ack_replay_rehints_original_root_and_materializes_first_gap_without_another_receipt()
+ {
+    // H1 original SQLite Root accepts one full operator/key then its process
+    // signal is lost (a cold App over the SAME repo/queue has no hint). H2 exact
+    // Profiled replay recovers the same opref/revision BEFORE mutable Thread
+    // reads (cold Runtime initially has no target), and reuses original Notify.
+    // H3 once the original read source is available, the existing reconcile
+    // owner materializes that first gap into exact Inbox without marking Apply.
+    // Thread data is this owner's controlled fixture, not physical/PG/provider
+    // execution qualification. Real Root CAS, key receipt and queue paths run.
+    use awaken_dispatch_contract::{SessionRunAdmissionReads as _, SessionRunReservations as _};
+    use futures_util::FutureExt as _;
+    let id = SessionId::from("operator-ack-recovery");
+    let repo = Arc::new(
+        awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
+            .await
+            .unwrap(),
+    );
+    create(repo.as_ref(), profiled_observed_session(id.as_str())).await;
+    let queue = Arc::new(awaken_dispatch::MemoryDispatchStore::new(system_clock()));
+    let activation = awaken_runtime_contract::RunActivation::new(
+        RunId("target".into()),
+        ThreadId(id.to_string()),
+        awaken_runtime_contract::ExecutableAgentSnapshot::builder("test-agent")
+            .model(
+                awaken_runtime_contract::ModelBinding::parse("test", "model", "native")
+                    .expect("valid native fixture binding"),
+            )
+            .build(),
+        vec![Message::text(
+            MessageId("original-task".into()),
+            Role::User,
+            "original task",
+        )],
+    );
+    let command = awaken_session_execution_contract::AdmitSessionRun {
+        session_id: id.clone(),
+        agent_id: "test-agent".into(),
+        operation_id: "original-start".into(),
+        run_id: activation.run_id.clone(),
+        messages: activation.input.clone(),
+        data_subject_id: None,
+        traceparent: None,
+        execution_requirements: Default::default(),
+        replacement: Default::default(),
+        private_task_input: None,
+    };
+    let request = awaken_dispatch_contract::RunDispatch::new(activation)
+        .for_session(ThreadId(id.to_string()))
+        .with_session_command_fingerprint(command.command_fingerprint())
+        .with_placement(awaken_worker_contract::PlacementRequirements::remote_required())
+        .with_worker_codec_requirements()
+        .with_durable_operator_requirements();
+    queue.reserve_session_run(request, 30_000).await.unwrap();
+    let assemble = |runtime: Arc<RecordingAgentAdmissionRuntime>| {
+        let probe = Arc::new(crate::ExecutionObservationProbe::default());
+        configured_application(
+            runtime,
+            SessionPersistence::new(repo.clone(), system_clock()),
+            Arc::new(RecordingEnvironmentSource::default()),
+            Default::default(),
+            None,
+            crate::SessionExecutionAdmission::new(queue.clone(), probe.clone(), probe),
+        )
+    };
+    let runtime = Arc::new(RecordingAgentAdmissionRuntime::new([]));
+    seed_cancel_snapshot(&runtime, id.as_str(), RunState::Running);
+    let app = assemble(runtime);
+    let input = awaken_agent_contract::agent::operator_input::OperatorInput::Guidance {
+        text: "preserve this exact guidance".into(),
+    };
+    let access = app.queries.authorize("workspace", &id).await.unwrap();
+    let first = app
+        .event_batches
+        .submit_profiled_run_operator(
+            &access,
+            &RunId("target".into()),
+            "client-key",
+            input.clone(),
+        )
+        .await
+        .unwrap();
+    let before = serde_json::to_value(repo.get(&id).await.unwrap()).unwrap();
+    drop(app);
+    let cold_runtime = Arc::new(RecordingAgentAdmissionRuntime::new([]));
+    let cold = assemble(cold_runtime.clone());
+    assert!(
+        cold.lifecycle().notified().now_or_never().is_none(),
+        "H1 original process signal is absent"
+    );
+    let access = cold.queries.authorize("workspace", &id).await.unwrap();
+    let replay = cold
+        .event_batches
+        .submit_profiled_run_operator(&access, &RunId("target".into()), "client-key", input)
+        .await
+        .unwrap();
+    assert_eq!(replay, first, "H2 actual immutable Root operation ref");
+    assert_eq!(
+        serde_json::to_value(repo.get(&id).await.unwrap()).unwrap(),
+        before,
+        "H2 zero Root CAS/activity"
+    );
+    assert!(
+        cold.lifecycle().notified().now_or_never().is_some(),
+        "H2 same original Notify, no new notifier"
+    );
+    seed_cancel_snapshot(&cold_runtime, id.as_str(), RunState::Running);
+    cold.event_batches
+        .drive_session_event_batches(&id, None)
+        .await
+        .unwrap();
+    let root = repo.get(&id).await.unwrap();
+    let source = awaken_session_contract::accepted_session_operator_inputs(
+        &id,
+        &RunId("target".into()),
+        &root.event_batches,
+    )
+    .unwrap()
+    .remove(0);
+    assert_eq!(source.message_id(), Some("client-key"));
+    let observed = queue
+        .observe_session_operator_input(&RunId("target".into()), &source.input().operation_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        observed.materialized.len(),
+        1,
+        "H3 exact Inbox, not only Outbox"
+    );
+    assert!(
+        !root.event_batches[0].events[0].processed,
+        "H3 materialization is not Applied"
+    );
+}
+
+#[tokio::test]
+async fn profiled_exact_cancel_targets_old_run_and_preserves_ack_and_replay_laws() {
+    // CX1 valid profiled primary membership while a newer Run is current ->
+    // only the target id reaches the original control role; ack is not terminal.
+    // CX2 exact Cancelled replay -> absorbed with no second effect. CX3 natural
+    // terminal -> refusal, never rewritten as Cancelled or success. CX4 a
+    // foreign or missing Session stops before control.
+    let repo = Arc::new(
+        awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
+            .await
+            .unwrap(),
+    );
+    create(repo.as_ref(), profiled_observed_session("cancel-owner")).await;
+    let runtime = Arc::new(RecordingAgentAdmissionRuntime::new([]));
+    let control = Arc::new(ExactCancelControl::default());
+    let app = cancel_fixture(repo.clone(), runtime.clone(), control.clone());
+    let id = SessionId::from("cancel-owner");
+    let target = RunId("target".into());
+    seed_cancel_snapshot(&runtime, id.as_str(), RunState::Running);
+    let before = repo.get(&id).await.unwrap();
+    for (scope, session) in [("foreign", "cancel-owner"), ("workspace", "missing")] {
+        assert!(
+            matches!(
+                cancel_exact(&app, scope, session, "target").await,
+                Err(crate::SessionProjectionRecoveryError::NotFound)
+            ),
+            "CX4 {scope}/{session}"
+        );
+    }
+    assert!(control.calls.lock().unwrap().is_empty(), "CX4 no effect");
+    cancel_exact(&app, "workspace", "cancel-owner", "target")
+        .await
+        .unwrap();
+    assert_eq!(
+        *control.calls.lock().unwrap(),
+        vec![(id.to_string(), "target".into())]
+    );
+    let page = app
+        .run_admissions
+        .session_run_events_after(
+            "workspace",
+            &id,
+            &target,
+            Default::default(),
+            Default::default(),
+            0,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        page.state,
+        Some(RunState::Running),
+        "CX1 ack never commits a terminal"
+    );
+    seed_cancel_snapshot(&runtime, id.as_str(), RunState::Ended(EndCause::Cancelled));
+    cancel_exact(&app, "workspace", "cancel-owner", "target")
+        .await
+        .unwrap();
+    assert_eq!(control.calls.lock().unwrap().len(), 1, "CX2");
+    seed_cancel_snapshot(&runtime, id.as_str(), RunState::Ended(EndCause::NaturalEnd));
+    assert!(
+        matches!(
+            cancel_exact(&app, "workspace", "cancel-owner", "target").await,
+            Err(crate::SessionProjectionRecoveryError::Rejected(_))
+        ),
+        "CX3"
+    );
+    assert_eq!(control.calls.lock().unwrap().len(), 1);
+    assert_eq!(
+        repo.get(&id).await.unwrap(),
+        before,
+        "no Session/receipt/Run-state side store"
+    );
+}
+
+#[tokio::test]
+async fn profiled_exact_cancel_race_absorbs_only_the_exact_cancelled_postcondition() {
+    // CX5 the target changes after the first read and control refuses: only
+    // an exact committed Cancelled postcondition acknowledges a BadRequest or
+    // Conflict refusal. A natural terminal, an unavailable reread, an absent
+    // precommit Run, or an Unavailable/Internal control fault keeps the
+    // original control error.
+    use awaken_runtime_contract::runs::RunErrorKind as Kind;
+    for (after, outage, control_error, expected) in [
+        (Some(EndCause::Cancelled), false, Kind::Conflict, None),
+        (Some(EndCause::Cancelled), false, Kind::BadRequest, None),
+        (
+            Some(EndCause::NaturalEnd),
+            false,
+            Kind::Conflict,
+            Some(Kind::Conflict),
+        ),
+        (
+            Some(EndCause::Cancelled),
+            true,
+            Kind::Conflict,
+            Some(Kind::Conflict),
+        ),
+        (None, false, Kind::BadRequest, Some(Kind::BadRequest)),
+        (
+            Some(EndCause::Cancelled),
+            false,
+            Kind::Unavailable,
+            Some(Kind::Unavailable),
+        ),
+        (
+            Some(EndCause::Cancelled),
+            false,
+            Kind::Internal,
+            Some(Kind::Internal),
+        ),
+    ] {
+        let repo = Arc::new(
+            awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
+                .await
+                .unwrap(),
+        );
+        create(repo.as_ref(), profiled_observed_session("cancel-race")).await;
+        let runtime = Arc::new(RecordingAgentAdmissionRuntime::new([]));
+        if after.is_some() {
+            seed_cancel_snapshot(&runtime, "cancel-race", RunState::Running);
+        }
+        let control = Arc::new(ExactCancelControl::default());
+        *control.error.lock().unwrap() = Some(control_error);
+        let update = runtime.clone();
+        let committed = after.clone();
+        *control.on_cancel.lock().unwrap() = Some(Arc::new(move || {
+            if let Some(after) = committed.clone() {
+                seed_cancel_snapshot(&update, "cancel-race", RunState::Ended(after));
+            }
+            update
+                .exact_recovery_unavailable
+                .store(outage, Ordering::SeqCst);
+        }));
+        let app = cancel_fixture(repo, runtime, control.clone());
+        let result = cancel_exact(&app, "workspace", "cancel-race", "target").await;
+        match expected {
+            None => assert!(result.is_ok(), "{after:?} {control_error:?}"),
+            Some(kind) => assert!(
+                matches!(
+                    &result,
+                    Err(crate::SessionProjectionRecoveryError::Rejected(error)) if error.kind == kind
+                ),
+                "{after:?} outage={outage} {control_error:?}: {result:?}"
+            ),
+        }
+        assert_eq!(
+            *control.calls.lock().unwrap(),
+            vec![("cancel-race".into(), "target".into())]
+        );
+    }
+}
+
+// New source capability is explicitly absent in this original read-only
+// fixture. Ordinary observation tests retain their exact feed/counter behavior;
+// an Operator cannot acquire materialization authority from a fake empty read.
+#[cfg(test)]
+#[async_trait::async_trait]
+impl awaken_dispatch_contract::SessionRunAdmissionReads for ObservedDispatchFeed {
+    async fn observe_session_operator_input(
+        &self,
+        _: &awaken_agent_contract::RunId,
+        _: &str,
+    ) -> Result<
+        awaken_dispatch_contract::SessionOperatorInputObservation,
+        awaken_dispatch_contract::DispatchError,
+    > {
+        Err(awaken_dispatch_contract::DispatchError::Rejected(
+            "read-only fixture has no operator source".into(),
+        ))
+    }
+    async fn observe_session_resume_input(
+        &self,
+        _: &awaken_agent_contract::RunId,
+        _: &str,
+        _: &str,
+    ) -> Result<
+        Option<awaken_dispatch_contract::SessionResumeInputObservation>,
+        awaken_dispatch_contract::DispatchError,
+    > {
+        Err(awaken_dispatch_contract::DispatchError::Rejected(
+            "read-only fixture has no delivery source".into(),
+        ))
+    }
+    async fn observe_session_run_admission(
+        &self,
+        _: &awaken_agent_contract::RunId,
+    ) -> Result<
+        awaken_dispatch_contract::SessionRunAdmissionObservation,
+        awaken_dispatch_contract::DispatchError,
+    > {
+        Err(awaken_dispatch_contract::DispatchError::Rejected(
+            "read-only fixture has no frozen Run source".into(),
+        ))
+    }
+}
+#[cfg(test)]
+#[async_trait::async_trait]
+impl awaken_dispatch_contract::Outbox for ObservedDispatchFeed {
+    async fn stage(
+        &self,
+        _: awaken_dispatch_contract::PendingInput,
+    ) -> Result<bool, awaken_dispatch_contract::DispatchError> {
+        Err(awaken_dispatch_contract::DispatchError::Rejected(
+            "read-only fixture cannot stage accepted input".into(),
+        ))
+    }
+    async fn relay(&self) -> Result<usize, awaken_dispatch_contract::DispatchError> {
+        Err(awaken_dispatch_contract::DispatchError::Rejected(
+            "read-only fixture cannot relay input".into(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn execution_observation_retains_only_an_active_named_primary_admission_before_runtime_commit()
+ {
+    // DT-PRECOMMIT: P1 exact named primary admission + active epoch + complete
+    // Root history, with no Runtime Run -> coordinate only, never Running.
+    // P2 retired epoch; P3 child Thread; P4 unrelated named operation;
+    // P5 multiple primary admissions; P6 anonymous/incomplete history;
+    // P7 legacy absent history -> no guessed coordinate. P8 foreign Workspace
+    // still fails at the original owner check. Every read leaves the Root exact.
+    let repository = Arc::new(
+        awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
+            .await
+            .unwrap(),
+    );
+    let application = application_with_runtime(
+        Arc::new(RecordingAgentAdmissionRuntime::new([])),
+        repository.clone(),
+        Arc::new(RecordingEnvironmentSource::default()),
+    );
+    for rule in [
+        "primary",
+        "retired",
+        "child",
+        "unrelated",
+        "multiple",
+        "anonymous",
+        "legacy",
+    ] {
+        let id = format!("precommit-{rule}");
+        let old = observed_session(&id);
+        let mut session = if rule == "legacy" {
+            old
+        } else {
+            PersistedSession::frozen_with_budget(
+                id.as_str(),
+                old.frozen_baseline().unwrap().clone(),
+                old.resources,
+                old.mcp,
+                old.title,
+                old.metadata,
+                old.tools,
+                old.budget,
+            )
+        };
+        let run = RunId(format!("{id}-run"));
+        let thread = ThreadId(if rule == "child" {
+            format!("{id}-child")
+        } else {
+            id.clone()
+        });
+        let operation = if rule == "unrelated" {
+            "another-activity-owner".into()
+        } else {
+            awaken_session_execution_contract::session_run_activity_operation_id(
+                &session.session_id,
+                &run,
+            )
+        };
+        let mut aggregate = crate::mutation::aggregate_from_snapshot(session).unwrap();
+        assert!(matches!(
+            aggregate
+                .activity()
+                .open(None, true, false, 1, 0, Some((&operation, &thread, &run))),
+            awaken_session_contract::SessionActivityAdmissionPlan::Open(_)
+        ));
+        if rule == "retired" {
+            assert_eq!(aggregate.activity().settle_activity_epoch(1), Some(true));
+        }
+        if rule == "multiple" || rule == "anonymous" {
+            let second = RunId(format!("{id}-second"));
+            let second_operation =
+                awaken_session_execution_contract::session_run_activity_operation_id(
+                    &aggregate.session_id,
+                    &second,
+                );
+            let source =
+                (rule == "multiple").then_some((second_operation.as_str(), &thread, &second));
+            assert!(matches!(
+                aggregate.activity().open(None, true, false, 2, 0, source),
+                awaken_session_contract::SessionActivityAdmissionPlan::Open(_)
+            ));
+        }
+        session = aggregate.into_snapshot();
+        create(repository.as_ref(), session.clone()).await;
+        let before = repository.get(&SessionId::from(id.as_str())).await.unwrap();
+        let observation = application
+            .observations
+            .session_execution_observation(
+                "workspace",
+                &SessionId::from(id.as_str()),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            observation.runs.is_empty(),
+            "{rule}: no synthetic Runtime Run"
+        );
+        assert_eq!(
+            observation.primary_activity_run_id,
+            (rule == "primary").then_some(run),
+            "{rule}"
+        );
+        assert_eq!(
+            repository.get(&SessionId::from(id.as_str())).await.unwrap(),
+            before,
+            "{rule}: read only"
+        );
+        assert!(
+            matches!(
+                application
+                    .observations
+                    .session_execution_observation(
+                        "foreign",
+                        &SessionId::from(id.as_str()),
+                        Default::default()
+                    )
+                    .await,
+                Err(SessionProjectionRecoveryError::NotFound)
+            ),
+            "{rule}: original owner authorization"
+        );
+    }
 }

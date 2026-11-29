@@ -351,6 +351,16 @@ awaken_session_execution_contract::neutral_role!(CapabilityRuntime for Recording
 // methods reuse NeutralRuntime and its authoritative role contract unchanged.
 #[async_trait::async_trait]
 impl awaken_session_execution_contract::RealizationRuntime for RecordingResourceRuntime {
+    async fn bind_run_free_realization_driver(
+        &self,
+        permit: awaken_session_execution_contract::SessionRealizationPermit,
+    ) -> Result<
+        awaken_session_execution_contract::SessionRealizationPermit,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        Ok(permit)
+    }
+
     fn observe_realization_request(
         &self,
     ) -> Result<awaken_lease_contract::authority::AuthorityProofStarted, RunError> {
@@ -778,7 +788,7 @@ async fn running_session_persists_manifest_and_applies_only_at_idle_boundary() {
             &SessionId::from("running-manifest"),
             ReplaceSessionResourceManifest {
                 resources: desired.clone(),
-                expected_resource_revision: None,
+                expected_resource_version: None,
                 idempotency_key: Some("manifest-safe-boundary".into()),
                 request_fingerprint: "manifest-safe-boundary-hash".into(),
             },
@@ -913,7 +923,7 @@ async fn assert_managed_and_frozen_resource_policy_rules(
     let command = |resources| ReplaceSessionResourceManifest {
         request_fingerprint: awaken_agent_contract::stable_fingerprint(&resources),
         resources,
-        expected_resource_revision: None,
+        expected_resource_version: None,
         idempotency_key: None,
     };
 
@@ -952,7 +962,7 @@ async fn assert_file_resource_and_credential_policy_rules(
     let command = |resources| ReplaceSessionResourceManifest {
         request_fingerprint: awaken_agent_contract::stable_fingerprint(&resources),
         resources,
-        expected_resource_revision: None,
+        expected_resource_version: None,
         idempotency_key: None,
     };
     app.resource_manifests
@@ -4953,6 +4963,7 @@ async fn realization_preserves_or_closes_the_activity_interval_by_terminal_outco
         .settle_activity_observed(
             &awaken_session_types::SessionId::from("running-realization"),
             1,
+            None,
             None,
         )
         .await

@@ -994,7 +994,7 @@ async fn repository_retirement_restart_retry_fences_same_identity_until_cleanup_
                                 &manifest
                             ),
                             resources: manifest.clone(),
-                            expected_resource_revision: None,
+                            expected_resource_version: None,
                             idempotency_key: None,
                         },
                     )
@@ -1082,7 +1082,7 @@ async fn repository_retirement_restart_retry_fences_same_identity_until_cleanup_
             ReplaceSessionResourceManifest {
                 request_fingerprint: awaken_agent_contract::stable_fingerprint(&manifest),
                 resources: manifest.clone(),
-                expected_resource_revision: None,
+                expected_resource_version: None,
                 idempotency_key: None,
             },
         )
@@ -3130,6 +3130,7 @@ async fn recovered_scalar_activity_is_settled_or_superseded_without_parallel_tru
             &awaken_session_types::SessionId::from("activity-recovered-settle"),
             7,
             None,
+            None,
         )
         .await
         .expect("A10 settle");
@@ -3156,7 +3157,8 @@ async fn recovered_scalar_activity_is_settled_or_superseded_without_parallel_tru
             .settle_activity_observed(
                 &awaken_session_types::SessionId::from("activity-recovered-successor"),
                 9,
-                None
+                None,
+                None,
             )
             .await
             .expect("A11 predecessor fenced"),
@@ -3168,6 +3170,7 @@ async fn recovered_scalar_activity_is_settled_or_superseded_without_parallel_tru
         .settle_activity_observed(
             &awaken_session_types::SessionId::from("activity-recovered-successor"),
             10,
+            None,
             None,
         )
         .await
@@ -3265,6 +3268,7 @@ async fn operation_activity_replay_uses_the_root_receipt_as_its_only_epoch_autho
         .settle_activity_observed(
             &awaken_session_types::SessionId::from("activity-operation"),
             left_epoch,
+            None,
             None,
         )
         .await
@@ -4544,6 +4548,7 @@ async fn boundary_redelivery_accepts_an_older_exact_run_without_settling_its_suc
         .settle_activity_observed(
             &awaken_session_types::SessionId::from(session_id),
             source_epoch,
+            None,
             None,
         )
         .await

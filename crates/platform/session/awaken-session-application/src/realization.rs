@@ -7,7 +7,6 @@ use crate::SessionAggregate;
 use awaken_session_configuration_contract::resource::realization_lease_is_live_at;
 
 use awaken_time::WallClockExt as _;
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use awaken_runtime_contract::runs::RunError;
@@ -21,11 +20,9 @@ use awaken_session_contract::{
 };
 use awaken_session_execution_contract::RealizationRuntime;
 use awaken_session_execution_contract::{
-    AcknowledgeSessionRealization, ActivateSessionRealization, BeginSessionRealization,
-    FailSessionRealization, RenewSessionRealization, SessionContinuationReceipt,
-    SessionRealizationAction, SessionRealizationControl, SessionRealizationControlFailure,
-    SessionRealizationDirective, SessionRealizationDriveError, SessionRealizationEffectFailure,
-    SessionRealizationLeaseReceipt,
+    BeginSessionRealization, SessionContinuationReceipt, SessionRealizationAction,
+    SessionRealizationControlFailure, SessionRealizationDirective, SessionRealizationDriveError,
+    SessionRealizationEffectFailure,
 };
 
 use super::SessionMutationError;
@@ -34,13 +31,18 @@ use crate::{creation::DurableSessionRoot, projection};
 mod authority;
 mod control;
 mod local_lock;
+#[cfg(test)]
 mod publication;
 
 #[cfg(test)]
 #[path = "tests/realization/mcp_stage_requests.rs"]
 mod stage_requests_tests;
 
-use publication::{draining_generations, publication_action, publication_generations};
+use awaken_session_execution_contract::{
+    realization_draining_generations as draining_generations,
+    realization_publication_action as publication_action,
+    realization_publication_generations as publication_generations,
+};
 
 use authority::exact_generation_key;
 pub(crate) use authority::verify_lease;
@@ -98,33 +100,6 @@ pub(crate) fn repository_control(
 
 pub(crate) fn mutation_control(error: SessionMutationError) -> SessionRealizationControlFailure {
     error.into()
-}
-
-pub(crate) fn validate_realization_target(
-    target: &awaken_session_execution_contract::SessionRealizationTarget,
-    now_ms: u64,
-) -> Result<(), SessionRealizationControlFailure> {
-    if target.owner.trim().is_empty()
-        || target.runtime_incarnation.trim().is_empty()
-        || !realization_lease_is_live_at(target.lease_expires_at_unix_ms, now_ms)
-    {
-        return Err(SessionRealizationControlFailure::Invalid(
-            "Runtime owner/incarnation and a future lease expiry are required".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_target(
-    command: &BeginSessionRealization,
-    now_ms: u64,
-) -> Result<(), SessionRealizationControlFailure> {
-    if command.session_id.as_str().trim().is_empty() {
-        return Err(SessionRealizationControlFailure::Invalid(
-            "Session id is required".into(),
-        ));
-    }
-    validate_realization_target(&command.target, now_ms)
 }
 
 /// Preserve the application-facing diagnostic prefix at its presentation
@@ -450,6 +425,14 @@ impl SessionRealizations {
                 })
                 .await
                 .map_err(SessionRealizationDriveError::Control)?;
+            // This is a Run-free application drive, not a continuation of the
+            // last Run whose disposable context the Host may still retain.
+            // Keep the original local exclusion and its Runtime phase/driver
+            // companions until this complete drive and final root read finish.
+            let permit = realization_runtime
+                .bind_run_free_realization_driver(permit)
+                .await
+                .map_err(SessionRealizationDriveError::from)?;
             self.drive_local_realization(&permit, directive, request_started, realization_runtime)
                 .await?;
             self.mutations
@@ -709,7 +692,8 @@ impl SessionRealizations {
         // projection on assignment; pending Resources independently require the
         // same idempotent synchronization before their external effects.
         let prepare_session = prepare_projection
-            || (activate_pending_resources && session.resources.pending.is_some());
+            || (activate_pending_resources && session.resources.pending.is_some())
+            || awaken_session_contract::session_needs_run_free_environment_preparation(session);
         if prepare_session || !stages.is_empty() {
             return self
                 .realization_directive(
@@ -762,27 +746,6 @@ impl SessionRealizations {
         Ok(directive)
     }
 
-    async fn load_realization_root(
-        &self,
-        session_id: &awaken_session_types::SessionId,
-    ) -> Result<(String, PersistedSession), SessionRealizationControlFailure> {
-        use tracing::Instrument as _;
-        let owner_scope = self
-            .mutations
-            .owner(session_id)
-            .instrument(tracing::info_span!("session.realization.owner_lookup"))
-            .await
-            .map_err(mutation_control)?;
-        let session = self
-            .mutations
-            .repository()
-            .get(session_id)
-            .instrument(tracing::info_span!("session.realization.root_load"))
-            .await
-            .map_err(repository_control)?;
-        Ok((owner_scope, session))
-    }
-
     fn session_for_realization<'a>(
         &'a self,
         session_id: &'a awaken_session_types::SessionId,
@@ -808,7 +771,7 @@ impl SessionRealizations {
         Result<(String, crate::SessionAggregate), SessionRealizationControlFailure>,
     > {
         Box::pin(async move {
-            let (owner_scope, session) = self.load_realization_root(session_id).await?;
+            let (owner_scope, session) = self.queries.load_realization_root(session_id).await?;
             // A failed initial realization is terminal. Treating its now-empty
             // Stage/Publish sets as `Complete` would allow a retried Run claim to
             // execute after silently dropping the failed MCP/Resource projection.
@@ -850,7 +813,7 @@ impl SessionRealizations {
 #[cfg(test)]
 pub(crate) async fn drive_test_directive(
     realizations: &SessionRealizations,
-    control: &dyn SessionRealizationControl,
+    control: &dyn awaken_session_execution_contract::SessionRealizationControl,
     session_id: &awaken_session_types::SessionId,
     projection: &dyn awaken_session_execution_contract::SessionProjectionSynchronizer,
     directive: SessionRealizationDirective,

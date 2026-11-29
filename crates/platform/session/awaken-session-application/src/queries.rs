@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 mod file_authorization;
 mod frozen_projection;
+mod remote_reattachment;
 mod root_observation;
 pub(crate) use root_observation::observe_session_root;
 #[path = "projection_evidence.rs"]

@@ -111,7 +111,7 @@ impl SessionDeleteCommand {
 /// use awaken_session_application::SessionLifecycle;
 /// use awaken_session_types::{SessionId};
 /// async fn settle(service: &SessionLifecycle, id: &SessionId, epoch: u64) {
-///     let _ = service.settle_activity_observed(id, epoch, None).await;
+///     let _ = service.settle_activity_observed(id, epoch, None, None).await;
 /// }
 /// ```
 ///
@@ -126,7 +126,7 @@ impl SessionDeleteCommand {
 /// use awaken_session_application::SessionApplication;
 /// use awaken_session_types::{SessionId};
 /// async fn old_observed_command(app: &SessionApplication, id: &SessionId) {
-///     let _ = app.settle_activity_observed(id, 1, None).await;
+///     let _ = app.settle_activity_observed(id, 1, None, None).await;
 /// }
 /// ```
 pub struct SessionLifecycle {
@@ -281,21 +281,45 @@ impl SessionLifecycle {
         operation_id: &str,
         usage: SessionUsage,
     ) -> Result<BudgetSettlementOutcome, SessionMutationError> {
-        self.reconcile_managed_budget_usage_with_commit(
+        let outcome = self
+            .reconcile_budget_usage_with_mutations(
+                &self.mutations,
+                session_id,
+                operation_id,
+                usage,
+                self.mutations.as_ref(),
+            )
+            .await?;
+        if outcome.reached_now {
+            self.notify_fact();
+        }
+        Ok(outcome)
+    }
+
+    /// The original final Root gate remains required for writes, replay and
+    /// zero-delta observations. This wrapper owns no early publication hint.
+    pub async fn reconcile_managed_budget_usage_with_commit(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+        operation_id: &str,
+        usage: SessionUsage,
+        commit: &dyn crate::SessionRootCommit,
+    ) -> Result<BudgetSettlementOutcome, SessionMutationError> {
+        self.reconcile_budget_usage_with_mutations(
+            &self.mutations,
             session_id,
             operation_id,
             usage,
-            self.mutations.as_ref(),
+            commit,
         )
         .await
     }
 
-    /// Reconcile through the supplied final root admission while keeping the
-    /// existing cold reads, aggregate budget law and bounded CAS retry owner.
-    /// A replay or no-change result must validate its observed revision too;
-    /// it cannot publish success merely because no new write was necessary.
-    pub async fn reconcile_managed_budget_usage_with_commit(
+    /// One receipt-first budget kernel on the selected original source and
+    /// final admission. Its caller owns actual completion and any wake/hint.
+    pub(crate) async fn reconcile_budget_usage_with_mutations(
         &self,
+        mutations: &SessionMutations,
         session_id: &awaken_session_types::SessionId,
         operation_id: &str,
         usage: SessionUsage,
@@ -306,7 +330,6 @@ impl SessionLifecycle {
                 "budget settlement requires its original operation identity".into(),
             ));
         }
-        let mutations = &self.mutations;
         for attempt in 0..ROOT_CAS_ATTEMPTS {
             let owner_scope = mutations.owner(session_id).await?;
             let mut session = mutations
@@ -432,9 +455,6 @@ impl SessionLifecycle {
             {
                 Ok(commit) => {
                     let reached_now = reached_now && commit.transitioned();
-                    if reached_now {
-                        self.notify_fact();
-                    }
                     return Ok(BudgetSettlementOutcome {
                         session: commit.into_session(),
                         reached_now,
@@ -488,12 +508,14 @@ impl SessionLifecycle {
         session_id: &awaken_session_types::SessionId,
         expected_epoch: u64,
         observation: Option<SessionRuntimeIntervalObservation>,
+        snapshot: Option<&awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
     ) -> Result<PersistedSession, SessionActivityError> {
         Box::pin(self.settle_activity_observed_for_event(
             session_id,
             expected_epoch,
             observation,
             None,
+            snapshot,
             None,
         ))
         .await
@@ -508,15 +530,69 @@ impl SessionLifecycle {
         observation: SessionRuntimeIntervalObservation,
         run_id: &RunId,
         boundary: awaken_session_contract::SessionAgentRunBoundary,
+        snapshot: Option<&awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
     ) -> Result<PersistedSession, SessionActivityError> {
         Box::pin(self.settle_activity_observed_for_event(
             session_id,
             expected_epoch,
             Some(observation),
             Some((run_id, boundary)),
+            snapshot,
             None,
         ))
         .await
+    }
+
+    /// Close an interval whose last activity was already removed while a
+    /// retained Event still needed its marker. The Event driver observes the
+    /// same receipt after its final marker, or during ordinary cold recovery.
+    pub(crate) async fn close_settled_event_interval(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+    ) -> Result<(), SessionActivityError> {
+        let mutations = &self.mutations;
+        for attempt in 0..ROOT_CAS_ATTEMPTS {
+            let owner = mutations
+                .owner(session_id)
+                .await
+                .map_err(SessionActivityError::mutation)?;
+            let mut session = mutations
+                .session_aggregate(session_id)
+                .await
+                .map_err(repository_failure)
+                .map_err(SessionActivityError::mutation)?;
+            if !awaken_session_contract::SessionEventHistory::from(session.snapshot())
+                .has_settled_interval_to_close()
+            {
+                return Ok(());
+            }
+            let facts = closed_runtime_facts(
+                self.clock.as_ref(),
+                &mut session,
+                SessionActivitySettlementPlan::CloseRunningInterval,
+                &owner,
+                session_id,
+            )?;
+            match mutations
+                .commit_session_snapshot_with_outcome(
+                    &owner,
+                    session,
+                    "close-settled-event-interval",
+                    facts,
+                )
+                .await
+            {
+                Ok(commit) => {
+                    if commit.transitioned() {
+                        self.notify_fact();
+                    }
+                    return Ok(());
+                }
+                Err(SessionMutationError::Conflict) if attempt + 1 < ROOT_CAS_ATTEMPTS => {}
+                Err(error) => return Err(SessionActivityError::mutation(error)),
+            }
+        }
+        Err(SessionActivityError::Conflict)
     }
 
     /// Settle an activity for internal delivery, which needs acknowledgement
@@ -547,6 +623,7 @@ impl SessionLifecycle {
             expected.get(),
             observation,
             None,
+            None,
             Some(owner),
         ))
         .await
@@ -559,6 +636,7 @@ impl SessionLifecycle {
         expected_epoch: u64,
         observation: Option<SessionRuntimeIntervalObservation>,
         event_run_id: Option<(&RunId, awaken_session_contract::SessionAgentRunBoundary)>,
+        snapshot: Option<&awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
         mut observed_owner: Option<String>,
     ) -> Result<PersistedSession, SessionActivityError> {
         let mutations = &self.mutations;
@@ -575,30 +653,94 @@ impl SessionLifecycle {
                 .await
                 .map_err(repository_failure)
                 .map_err(SessionActivityError::mutation)?;
-            if session.is_terminal() {
+            // Recompute against this CAS's CURRENT Root members using the
+            // same immutable exact Thread prefix, including a late admission
+            // after the executor's last input read. None is legal only when
+            // this target Run has no operator in the current Root.
+            let target = event_run_id
+                .map(|(run, _)| run)
+                .or_else(|| observation.as_ref().map(|observed| &observed.run_id));
+            let pending_operator_runs =
+                awaken_session_contract::SessionEventHistory::from(session.snapshot())
+                    .pending_operator_runs()
+                    .map_err(|error| SessionActivityError::Unavailable(error.to_string()))?;
+            if !session.is_terminal()
+                && target.is_none()
+                && !pending_operator_runs.is_empty()
+                && session.active_activity_epochs.len() == 1
+                && session.active_activity_epochs.contains(&expected_epoch)
+            {
+                return Err(SessionActivityError::Unavailable("last activity cannot close over unresolved operator input without its exact Thread source".into()));
+            }
+            // Existing ordinary/legacy observations retain their original
+            // semantics. Only the new operator resolution requires this extra
+            // complete-source equality; old optional/zero cursor rules stay put.
+            let has_operator = target
+                .map(|run| {
+                    awaken_session_contract::SessionEventHistory::from(session.snapshot())
+                        .retains_operator_run(run)
+                })
+                .transpose()
+                .map_err(|error| SessionActivityError::Unavailable(error.to_string()))?
+                .unwrap_or(false);
+            if let (true, Some(snapshot), Some(observed), Some(run)) =
+                (has_operator, snapshot, observation.as_ref(), target)
+            {
+                let source = snapshot
+                    .run_record(run)
+                    .map_err(|error| SessionActivityError::Unavailable(error.to_string()))?
+                    .ok_or_else(|| {
+                        SessionActivityError::Unavailable(
+                            "observed settlement has no exact Run in its full Thread source".into(),
+                        )
+                    })?;
+                let actual = SessionRuntimeIntervalObservation::from_committed_boundary(
+                    expected_epoch,
+                    &snapshot.thread_id,
+                    run,
+                    &source.state,
+                    snapshot,
+                )
+                .map_err(|error| SessionActivityError::Unavailable(error.to_string()))?;
+                if actual.as_ref() != Some(observed)
+                    || event_run_id.is_some_and(|(_, boundary)| {
+                        awaken_session_execution_contract::session_agent_run_boundary(&source.state)
+                            != Some(boundary)
+                    })
+                {
+                    return Err(SessionActivityError::Unavailable(
+                        "settlement observation differs from its exact full Thread source".into(),
+                    ));
+                }
+            }
+            let resolved_inputs = match target {
+                Some(run) => session
+                    .events()
+                    .resolve_operator_inputs(run, snapshot, self.clock.now_ms())
+                    .map_err(|error| SessionActivityError::Unavailable(error.to_string()))?,
+                None => 0,
+            };
+            let skip_settlement = session.is_terminal()
+                || observation.as_ref().is_some_and(|observation| {
+                    session.closed_runtime_intervals.iter().any(|interval| {
+                        interval
+                            .observations
+                            .iter()
+                            .any(|existing| existing == observation)
+                    }) || !(session.active_activity_epochs.contains(&expected_epoch)
+                        || (session.active_activity_epochs.is_empty()
+                            && session.execution == SessionExecutionState::Running
+                            && session.activity_epoch == expected_epoch))
+                });
+            if skip_settlement && resolved_inputs == 0 {
                 return Ok(session.into_snapshot());
             }
-            if let Some(observation) = observation.clone() {
-                if session.closed_runtime_intervals.iter().any(|interval| {
-                    interval
-                        .observations
-                        .iter()
-                        .any(|existing| existing == &observation)
-                }) {
-                    return Ok(session.into_snapshot());
-                }
+            if let Some(observation) = observation.clone().filter(|_| !skip_settlement) {
                 // A reply may transfer the activity while its predecessor's
                 // leased Worker is still closing. Fence that stale observation
                 // before comparing it with the predecessor's already-closed
                 // boundary: it belongs to neither the closed interval nor the
                 // successor and is therefore an exact no-op.
-                if !(session.active_activity_epochs.contains(&expected_epoch)
-                    || (session.active_activity_epochs.is_empty()
-                        && session.execution == SessionExecutionState::Running
-                        && session.activity_epoch == expected_epoch))
-                {
-                    return Ok(session.into_snapshot());
-                }
                 if session.closed_runtime_intervals.iter().any(|interval| {
                     interval.observations.iter().any(|existing| {
                         existing.activity_epoch == expected_epoch && existing != &observation
@@ -643,58 +785,104 @@ impl SessionLifecycle {
                     ));
                 }
             }
-            let settlement = match event_run_id {
-                Some((run_id, boundary)) => {
-                    let observation = observation.as_ref().ok_or_else(|| {
-                        SessionActivityError::Unavailable(
-                            "User Event Dispatch settlement has no commit observation".into(),
-                        )
-                    })?;
-                    match session
-                        .activity()
-                        .settle_user_event_dispatch(
-                            run_id,
-                            boundary,
-                            expected_epoch,
-                            SessionEventProjectionAnchor {
-                                source_commit_cursor: observation.source_commit_cursor,
-                            },
-                            self.clock.now_ms(),
-                        )
-                        .map_err(|error| SessionActivityError::Unavailable(error.to_string()))?
-                    {
-                        SessionEventDispatchSettlementEffect::NotEvent
-                        | SessionEventDispatchSettlementEffect::Replayed {
-                            fully_settled: false,
-                        } => return Ok(session.into_snapshot()),
-                        SessionEventDispatchSettlementEffect::Replayed {
-                            fully_settled: true,
-                        } => Some(true),
-                        SessionEventDispatchSettlementEffect::Applied { fully_settled } => {
-                            Some(fully_settled)
+            let settlement = if skip_settlement {
+                None
+            } else {
+                match event_run_id {
+                    Some((run_id, boundary)) => {
+                        let observation = observation.as_ref().ok_or_else(|| {
+                            SessionActivityError::Unavailable(
+                                "User Event Dispatch settlement has no commit observation".into(),
+                            )
+                        })?;
+                        match session
+                            .activity()
+                            .settle_user_event_dispatch(
+                                run_id,
+                                boundary,
+                                expected_epoch,
+                                SessionEventProjectionAnchor {
+                                    source_commit_cursor: observation.source_commit_cursor,
+                                },
+                                self.clock.now_ms(),
+                            )
+                            .map_err(|error| SessionActivityError::Unavailable(error.to_string()))?
+                        {
+                            SessionEventDispatchSettlementEffect::NotEvent
+                            | SessionEventDispatchSettlementEffect::Replayed {
+                                fully_settled: false,
+                            } => {
+                                if resolved_inputs == 0 {
+                                    return Ok(session.into_snapshot());
+                                }
+                                None
+                            }
+                            SessionEventDispatchSettlementEffect::Replayed {
+                                fully_settled: true,
+                            } => Some(true),
+                            SessionEventDispatchSettlementEffect::Applied { fully_settled } => {
+                                Some(fully_settled)
+                            }
                         }
                     }
+                    None => session.activity().settle_activity_epoch(expected_epoch),
                 }
-                None => session.activity().settle_activity_epoch(expected_epoch),
             };
             let settlement_plan =
                 SessionActivitySettlementPlan::from_epoch_settlement(settlement, session.execution);
-            if settlement_plan == SessionActivitySettlementPlan::Stutter {
+            if settlement_plan == SessionActivitySettlementPlan::Stutter && resolved_inputs == 0 {
                 return Ok(session.into_snapshot());
             }
+            // Ordinary/infrastructure settlement cannot close the last activity
+            // over another unresolved operator target. The existing Awaiting
+            // inert-input rule remains valid; no generic terminal/Done guess is.
+            if settlement_plan == SessionActivitySettlementPlan::CloseRunningInterval {
+                let pending =
+                    awaken_session_contract::SessionEventHistory::from(session.snapshot())
+                        .pending_operator_runs()
+                        .map_err(|error| SessionActivityError::Unavailable(error.to_string()))?;
+                if !pending.is_empty() {
+                    let boundary = event_run_id.map(|(_, boundary)| boundary).or_else(|| {
+                        snapshot
+                            .and_then(|snapshot| {
+                                target.and_then(|run| snapshot.run_record(run).ok().flatten())
+                            })
+                            .and_then(|run| {
+                                awaken_session_execution_contract::session_agent_run_boundary(
+                                    &run.state,
+                                )
+                            })
+                    });
+                    if boundary != Some(awaken_session_contract::SessionAgentRunBoundary::Awaiting)
+                        || !awaken_session_contract::session_inputs_allow_idle(
+                            &session.event_batches,
+                            awaken_session_contract::SessionAgentRunBoundary::Awaiting,
+                        )
+                    {
+                        return Err(SessionActivityError::Unavailable(
+                            "unresolved operator input has no exact closing Thread evidence".into(),
+                        ));
+                    }
+                }
+            }
+
             // Completion order does not grant inverse-transition ownership.
             // Every admitted epoch is removed exactly once; only the removal of
             // the final active epoch may close the one shared Running interval.
             // Initial Worker realization may still be preparing/activating, in
             // which case settlement records the activity completion without
             // overwriting that stronger execution phase.
-            let lifecycle_facts = closed_runtime_facts(
-                self.clock.as_ref(),
-                &mut session,
-                settlement_plan,
-                &owner_scope,
-                session_id,
-            )?;
+            let lifecycle_facts = if settlement_plan == SessionActivitySettlementPlan::Stutter {
+                Vec::new()
+            } else {
+                closed_runtime_facts(
+                    self.clock.as_ref(),
+                    &mut session,
+                    settlement_plan,
+                    &owner_scope,
+                    session_id,
+                )?
+            };
             let emitted_runtime_interval = !lifecycle_facts.is_empty();
             let receipt = crate::mutation::compile_session_snapshot_idempotency(
                 &session,

@@ -31,6 +31,7 @@ mod execution_admission;
 #[cfg(any(test, feature = "test-support"))]
 pub use execution_admission::ExecutionObservationProbe;
 pub use execution_admission::SessionExecutionAdmission;
+pub use execution_admission::SessionExecutionDispatch;
 mod agent_configuration;
 pub use agent_configuration::{SessionRecoveryPurpose, agent_configuration_from_profile};
 mod construction;
@@ -231,6 +232,7 @@ mod resource_lowering;
 mod resource_reconciliation;
 mod roles;
 mod run_admission;
+mod run_observation;
 mod runtime_commands;
 pub use awaken_session_realization_driver::{
     SessionTerminalCleanupDriveOutcome, drive_session_realization, drive_session_terminal_cleanup,

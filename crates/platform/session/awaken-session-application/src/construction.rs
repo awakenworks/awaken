@@ -168,12 +168,22 @@ impl SessionApplicationBuilder {
                 models: None,
                 prices: None,
                 refresh: None,
+                claimed_persistence: None,
             },
         }
     }
     #[must_use]
     pub fn diagnostics(mut self, reads: Arc<dyn crate::replay::SessionReplayReads>) -> Self {
         self.assembly.diagnostics = Some(reads);
+        self
+    }
+
+    #[must_use]
+    pub fn claimed_persistence_sources(
+        mut self,
+        source: Arc<dyn awaken_session_application_contract::SessionPersistenceSource>,
+    ) -> Self {
+        self.assembly.claimed_persistence = Some(source);
         self
     }
 
@@ -301,6 +311,8 @@ pub(crate) struct SessionAssembly {
     pub(crate) models: Option<Arc<dyn SessionModelPublicationResolver>>,
     pub(crate) prices: Option<Arc<dyn ManagedListPriceProvider>>,
     pub(crate) refresh: Option<Arc<ExecutableProjectionRefresh>>,
+    pub(crate) claimed_persistence:
+        Option<Arc<dyn awaken_session_application_contract::SessionPersistenceSource>>,
 }
 
 impl SessionAssembly {
@@ -350,7 +362,13 @@ impl SessionAssembly {
             continuations,
             activities,
         } = lease;
+        let claimed_persistence = self.claimed_persistence.clone().unwrap_or_else(|| {
+            Arc::new(UnsharedSessionPersistence(
+                work_assignments.original_persistence(),
+            ))
+        });
         SessionApplication {
+            claimed_persistence,
             clock,
             configuration: self.configuration.clone(),
             credentials,
@@ -753,3 +771,6 @@ pub(crate) fn reassemble(
     let kernel = kernel();
     *application = assembly.assemble(kernel);
 }
+
+mod claimed_persistence;
+use claimed_persistence::UnsharedSessionPersistence;

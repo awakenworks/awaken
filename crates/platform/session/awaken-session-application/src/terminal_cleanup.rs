@@ -23,7 +23,7 @@ use awaken_session_execution_contract::{
 };
 use awaken_time::WallClockExt as _;
 
-use crate::realization::{unavailable, validate_realization_target};
+use crate::realization::unavailable;
 
 mod claims;
 mod local_drive;
@@ -102,7 +102,7 @@ impl awaken_session_execution_contract::SessionTerminalCleanupQueue for SessionT
         target: awaken_session_execution_contract::SessionRealizationTarget,
         after_session_id: Option<&awaken_session_types::SessionId>,
     ) -> Result<Option<SessionTerminalCleanupAssignment>, SessionRealizationControlFailure> {
-        validate_realization_target(&target, self.clock.now_ms())?;
+        target.validate_at(self.clock.now_ms())?;
         if target.reassign_existing_lease {
             return Err(SessionRealizationControlFailure::Invalid(
                 "terminal cleanup recovery claims cannot reassign a live logical owner".into(),

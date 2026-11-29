@@ -399,7 +399,30 @@ fn renewal_access(
 struct RenewedMcpCredentialSource;
 
 #[async_trait::async_trait]
+impl awaken_credential_contract::SessionCredentialPinSource for RenewedMcpCredentialSource {
+    async fn credential_access_for_source(
+        &self,
+        _: &awaken_credential_contract::CredentialSourceId,
+        _: &str,
+        _: awaken_credential_contract::SessionCredentialAccessRequest,
+    ) -> Result<awaken_agent_contract::credential::CredentialAccess, String> {
+        unreachable!("MCP renewal must use its existing MCP credential role")
+    }
+}
+
+#[async_trait::async_trait]
 impl awaken_credential_contract::SessionCredentialSource for RenewedMcpCredentialSource {
+    fn prepare_pin_source(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn awaken_credential_contract::SessionCredentialPinSource>, String>
+    {
+        if resource.is_some() {
+            return Err("fixture has no retained credential source".into());
+        }
+        Ok(self)
+    }
+
     async fn has_vault(&self, _: &str, _: &str) -> Result<bool, String> {
         unreachable!("the explicit credential pin does not discover Vaults")
     }
@@ -434,15 +457,6 @@ impl awaken_credential_contract::SessionCredentialSource for RenewedMcpCredentia
             )
         );
         Ok(renewal_access(4, holder))
-    }
-
-    async fn credential_access_for_source(
-        &self,
-        _: &awaken_credential_contract::CredentialSourceId,
-        _: &str,
-        _: awaken_credential_contract::SessionCredentialAccessRequest,
-    ) -> Result<awaken_agent_contract::credential::CredentialAccess, String> {
-        unreachable!("MCP renewal must use its existing MCP credential role")
     }
 }
 
@@ -614,7 +628,32 @@ struct RefreshedMcpCredentialSource {
 }
 
 #[async_trait::async_trait]
+impl awaken_credential_contract::SessionCredentialPinSource for RefreshedMcpCredentialSource {
+    async fn credential_access_for_source(
+        &self,
+        _: &awaken_credential_contract::CredentialSourceId,
+        _: &str,
+        _: awaken_credential_contract::SessionCredentialAccessRequest,
+    ) -> Result<awaken_agent_contract::credential::CredentialAccess, String> {
+        unreachable!("MCP adoption uses the MCP credential role")
+    }
+}
+
+#[async_trait::async_trait]
 impl awaken_credential_contract::SessionCredentialSource for RefreshedMcpCredentialSource {
+    fn prepare_pin_source(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<std::sync::Arc<dyn awaken_credential_contract::SessionCredentialPinSource>, String>
+    {
+        // Same inert pin-only boundary as the existing renewal fixture: this
+        // MCP adoption recorder has no retained resource/PG qualification.
+        if resource.is_some() {
+            return Err("fixture has no retained credential source".into());
+        }
+        Ok(self)
+    }
+
     async fn has_vault(&self, _: &str, _: &str) -> Result<bool, String> {
         unreachable!("an exact pin never discovers Vaults")
     }
@@ -642,15 +681,6 @@ impl awaken_credential_contract::SessionCredentialSource for RefreshedMcpCredent
                 .expect("only an adopted successor is re-pinned"),
             holder,
         ))
-    }
-
-    async fn credential_access_for_source(
-        &self,
-        _: &awaken_credential_contract::CredentialSourceId,
-        _: &str,
-        _: awaken_credential_contract::SessionCredentialAccessRequest,
-    ) -> Result<awaken_agent_contract::credential::CredentialAccess, String> {
-        unreachable!("MCP adoption uses the MCP credential role")
     }
 
     async fn refresh_successor(

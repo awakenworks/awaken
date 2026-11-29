@@ -423,7 +423,7 @@ async fn resource_manifest_replay_uses_the_committed_receipt_without_a_late_quer
             } else {
                 skill_resources("replacement")
             },
-            expected_resource_revision: Some(before.resources.revision),
+            expected_resource_version: Some(before.resources.mutation_fingerprint().unwrap()),
             idempotency_key: keyed.then(|| "receipt-source".into()),
             request_fingerprint: "same-original-manifest".into(),
         };

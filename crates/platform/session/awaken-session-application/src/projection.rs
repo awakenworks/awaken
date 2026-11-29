@@ -5,21 +5,7 @@
 //! Existing MCP claim-to-request encoding; frozen Session reads live with Queries.
 
 use awaken_runtime_contract::runs::RunError;
-use awaken_session_configuration_contract::mcp::{
-    McpGenerationRef, SessionMcpAttachment, StageMcpAttachment,
-};
-
-pub(crate) fn mcp_generation_ref(
-    session_id: &awaken_session_types::SessionId,
-    attachment: &SessionMcpAttachment,
-) -> Result<McpGenerationRef, RunError> {
-    let claim = attachment
-        .realization
-        .as_ref()
-        .ok_or_else(|| RunError::internal("MCP generation has no durable realization claim"))?;
-    McpGenerationRef::from_claim(session_id, &attachment.generation, claim)
-        .ok_or_else(|| RunError::internal("MCP realization claim carries a zero lease epoch"))
-}
+use awaken_session_configuration_contract::mcp::{SessionMcpAttachment, StageMcpAttachment};
 
 pub(crate) fn stage_mcp_request(
     workspace_id: &str,
@@ -32,7 +18,9 @@ pub(crate) fn stage_mcp_request(
         .ok_or_else(|| RunError::internal("MCP generation has no durable realization claim"))?;
     Ok(StageMcpAttachment {
         workspace_id: workspace_id.to_string(),
-        generation: mcp_generation_ref(session_id, attachment)?,
+        generation: awaken_session_execution_contract::realization_mcp_generation_ref(
+            session_id, attachment,
+        )?,
         realization_id: claim.realization_id.clone(),
         stage_idempotency_key: claim.stage_idempotency_key.clone(),
         name: attachment.name.clone(),

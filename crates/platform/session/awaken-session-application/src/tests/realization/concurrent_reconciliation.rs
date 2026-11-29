@@ -77,6 +77,7 @@ async fn reconciliation_race(pause_at: PauseAt, winner: Winner) {
         .expect("the public detach reaches the selected real CAS");
     let prepared = durable.get(&id).await.unwrap();
     let resource_revision = prepared.resources.revision;
+    let resource_version = prepared.resources.mutation_fingerprint().unwrap();
     let desired = prepared.resources.pending.clone().unwrap();
     assert!(desired.inputs().is_empty(), "the detach intent is durable");
     assert_eq!(resource_revision, before.resources.revision + 1);
@@ -113,7 +114,7 @@ async fn reconciliation_race(pause_at: PauseAt, winner: Winner) {
                     &id,
                     ReplaceSessionResourceManifest {
                         resources: file_resources("later"),
-                        expected_resource_revision: Some(resource_revision),
+                        expected_resource_version: Some(resource_version.clone()),
                         idempotency_key: Some("later-generation".into()),
                         request_fingerprint: "later-generation".into(),
                     },
@@ -127,7 +128,7 @@ async fn reconciliation_race(pause_at: PauseAt, winner: Winner) {
                 &id,
                 ReplaceSessionResourceManifest {
                     resources: file_resources("amended"),
-                    expected_resource_revision: Some(resource_revision),
+                    expected_resource_version: Some(resource_version.clone()),
                     idempotency_key: Some("amended-generation".into()),
                     request_fingerprint: "amended-generation".into(),
                 },

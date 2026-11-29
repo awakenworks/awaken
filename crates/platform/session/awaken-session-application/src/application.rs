@@ -453,6 +453,7 @@ impl SessionPersistence {
 /// ```
 ///
 pub struct SessionApplication {
+    claimed_persistence: Arc<dyn awaken_session_application_contract::SessionPersistenceSource>,
     clock: Arc<dyn awaken_time::WallClock>,
     configuration: SessionApplicationConfiguration,
     credentials: Arc<crate::SessionCredentials>,
@@ -1073,5 +1074,20 @@ impl SessionEnvironmentBindingSink for RepositoryEnvironmentBindingSink {
                 unreachable!("Persist has no admission result")
             }
         }
+    }
+}
+
+// The application implements the existing composition calling role; this is
+// delegation to its one source factory, not another discoverable service.
+impl awaken_session_application_contract::SessionPersistenceSource for SessionApplication {
+    fn prepare_session_persistence(
+        &self,
+        resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<
+        awaken_session_application_contract::ClaimedSessionPersistence,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        self.claimed_persistence
+            .prepare_session_persistence(resource)
     }
 }

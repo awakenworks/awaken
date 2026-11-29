@@ -69,6 +69,16 @@ impl SessionWorkerLeases for PreparationWork {
         panic!("a run-free preparation claims Work through the preparation role")
     }
 
+    // This fixture models no Work row; Held never waives Work.
+    async fn observe_session_work(
+        &self,
+        _: &str,
+        _: &awaken_session_types::SessionId,
+    ) -> Result<awaken_session_types::SessionWorkRowState, awaken_runtime_contract::runs::RunError>
+    {
+        Ok(awaken_session_types::SessionWorkRowState::Held)
+    }
+
     async fn acquire_preparation_session(
         &self,
         environment: &str,

@@ -47,6 +47,9 @@ test-support = [
 ]
 
 [dev-dependencies]
+# Operator intake/replay tests exercise the canonical queue, rather than
+# granting materialization through an observation-only fake.
+awaken-dispatch = { workspace = true, features = ["test-support"] }
 awaken-ext-builtin-tools.workspace = true
 awaken-file-store = { workspace = true, features = ["test-support"] }
 awaken-lease-testkit.workspace = true

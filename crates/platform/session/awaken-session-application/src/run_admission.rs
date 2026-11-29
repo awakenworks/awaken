@@ -102,7 +102,9 @@ pub struct SessionRunAdmissions {
     realizations: Arc<crate::SessionRealizations>,
     work_assignments: Arc<crate::SessionWorkAssignments>,
     executable_projections: crate::ExecutableProjections,
-    execution_admission: Arc<crate::SessionExecutionAdmission>,
+    // Event-batch materialization and Run admission retain this same selected
+    // dispatch owner instead of constructing or storing a parallel source.
+    pub(crate) execution_admission: Arc<crate::SessionExecutionAdmission>,
     coordination: Arc<dyn awaken_session_execution_contract::ChildRunCoordination>,
     thread_reads: Arc<dyn awaken_session_execution_contract::ThreadReads>,
     streaming_runs: Arc<dyn awaken_session_execution_contract::StreamingRuns>,
@@ -408,6 +410,7 @@ impl SessionRunAdmissions {
                 reservation,
                 false,
                 None,
+                self.activities.as_ref(),
             )
             .await
         })
@@ -423,6 +426,7 @@ impl SessionRunAdmissions {
         reservation: awaken_session_execution_contract::SessionRunReservation,
         recover_only: bool,
         admitted_after_cursor: Option<u64>,
+        activities: &'a crate::SessionActivities,
     ) -> futures_util::future::BoxFuture<'a, Result<AdmittedSessionRun, RunError>> {
         Box::pin(async move {
             let RunActivityAdmission {
@@ -453,7 +457,7 @@ impl SessionRunAdmissions {
                     } else {
                         match &projection {
                             RunActivityProjection::Prepared => {
-                                self.activities
+                                activities
                                     .commit_prepared_run_activity(
                                         &session_id,
                                         &operation,
@@ -466,6 +470,7 @@ impl SessionRunAdmissions {
                             }
                             RunActivityProjection::Recovered { owner_scope } => {
                                 self.begin_run_activity_on_current_projection(
+                                    activities,
                                     owner_scope,
                                     &session_id,
                                     &operation,
@@ -522,6 +527,7 @@ impl SessionRunAdmissions {
     /// | S4 | any other | its own class, never retried here |
     fn begin_run_activity_on_current_projection<'a>(
         &'a self,
+        activities: &'a crate::SessionActivities,
         owner_scope: &'a str,
         session_id: &'a awaken_session_types::SessionId,
         operation: &'a str,
@@ -535,8 +541,7 @@ impl SessionRunAdmissions {
             let mut projected_revision = projected_revision;
             let mut attempt = 1;
             loop {
-                match self
-                    .activities
+                match activities
                     .begin_projected_run_activity(session_id, operation, projected_revision, source)
                     .await
                 {
@@ -893,29 +898,18 @@ struct PreparedRunActivity<'a> {
     projected_revision: SessionRevision,
 }
 
-#[async_trait::async_trait]
-impl awaken_session_execution_contract::SessionRunActivityAdmitter for PreparedRunActivity<'_> {
-    async fn admit(
-        &self,
-        reservation: awaken_session_execution_contract::SessionRunReservation,
-        recover_only: bool,
-        admitted_after_cursor: Option<u64>,
-    ) -> Result<AdmittedSessionRun, RunError> {
-        self.admit_conditionally(reservation, recover_only, admitted_after_cursor, None)
-            .await
-    }
-    async fn admit_conditionally(
+impl PreparedRunActivity<'_> {
+    async fn admit_with_activities(
         &self,
         reservation: awaken_session_execution_contract::SessionRunReservation,
         recover_only: bool,
         admitted_after_cursor: Option<u64>,
         publication_condition: Option<awaken_session_types::SessionPublicationCondition>,
+        activities: &crate::SessionActivities,
     ) -> Result<AdmittedSessionRun, RunError> {
         let thread = awaken_agent_contract::ThreadId(self.session_id.to_string());
         let operation = session_run_activity_operation_id(&self.session_id, &self.run_id);
-        let epoch = self
-            .admissions
-            .activities
+        let epoch = activities
             .recover_activity_epoch(&self.session_id, &operation, Some((&thread, &self.run_id)))
             .await
             .map_err(crate::SessionActivityError::run_error)?;
@@ -932,8 +926,47 @@ impl awaken_session_execution_contract::SessionRunActivityAdmitter for PreparedR
                 reservation,
                 recover_only,
                 admitted_after_cursor,
+                activities,
             )
             .await
+    }
+}
+
+#[async_trait::async_trait]
+impl awaken_session_execution_contract::SessionRunActivityAdmitter for PreparedRunActivity<'_> {
+    async fn admit(
+        &self,
+        reservation: awaken_session_execution_contract::SessionRunReservation,
+        recover_only: bool,
+        admitted_after_cursor: Option<u64>,
+    ) -> Result<AdmittedSessionRun, RunError> {
+        self.admit_with_activities(
+            reservation,
+            recover_only,
+            admitted_after_cursor,
+            None,
+            self.admissions.activities.as_ref(),
+        )
+        .await
+    }
+
+    async fn admit_claimed(
+        &self,
+        reservation: awaken_session_execution_contract::SessionRunReservation,
+        recover_only: bool,
+        admitted_after_cursor: Option<u64>,
+        condition: Option<awaken_session_types::SessionPublicationCondition>,
+        persistence: awaken_session_application_contract::PreparedSessionPersistence,
+    ) -> Result<AdmittedSessionRun, RunError> {
+        let (activities, _) = self.admissions.activities.with_repository(persistence);
+        self.admit_with_activities(
+            reservation,
+            recover_only,
+            admitted_after_cursor,
+            condition,
+            &activities,
+        )
+        .await
     }
 }
 
@@ -989,6 +1022,7 @@ impl crate::ProfiledSessionCommands for SessionRunAdmissions {
         dispatch_after: awaken_dispatch_contract::DispatchCursor,
         lifecycle_after: awaken_agent_contract::RunLifecycleCursor,
         limit: usize,
+        include_tool_review: bool,
     ) -> Result<awaken_dispatch_contract::SessionRunEventPage, SessionProjectionRecoveryError> {
         SessionRunAdmissions::session_run_events_after(
             self,
@@ -998,6 +1032,7 @@ impl crate::ProfiledSessionCommands for SessionRunAdmissions {
             dispatch_after,
             lifecycle_after,
             limit,
+            include_tool_review,
         )
         .await
     }
@@ -1316,6 +1351,48 @@ impl OwnedRuns for SessionRunApplication {
         self.coordination
             .resume_owned_session_run_streaming(&access, operation_id, tool_use_id, resume, sink)
             .await
+    }
+    async fn observe_in_flight_for_owner(
+        &self,
+        owner_scope: &str,
+        thread: &str,
+        after_message_id: Option<&str>,
+        observer: Arc<awaken_runtime_contract::runs::EventForwardingSink>,
+    ) -> Result<Option<StepOutcome>, RunError> {
+        // A Thread this owner cannot see (never created, another owner's, or
+        // private) has nothing to resume; all three answer alike, so the
+        // reconnect reveals no more than a history read does.
+        let access = match self
+            .admissions
+            .queries
+            .authorize(owner_scope, &awaken_session_types::SessionId::from(thread))
+            .await
+        {
+            Ok(access) => access,
+            Err(crate::SessionAccessError::NotFound) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let Some(observed) = self
+            .coordination
+            .observe_in_flight_owned_session_run(&access, after_message_id, observer)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let outcome = match observed.state {
+            awaken_agent_contract::agent::run::RunState::Awaiting => {
+                StepOutcome::awaiting(observed.new_messages, self.runtime.pending(thread).await?)
+            }
+            awaken_agent_contract::agent::run::RunState::Ended(cause) => {
+                StepOutcome::ended(observed.new_messages, cause)
+            }
+            awaken_agent_contract::agent::run::RunState::Running => {
+                return Err(RunError::internal(
+                    "an observed Run settled while still running",
+                ));
+            }
+        };
+        Ok(Some(outcome.with_run_id(observed.run_id)))
     }
 }
 

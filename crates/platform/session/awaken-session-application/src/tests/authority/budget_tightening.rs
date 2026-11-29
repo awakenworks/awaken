@@ -301,6 +301,11 @@ mod frozen_versus_current;
 
 #[tokio::test]
 async fn model_admission_rechecks_budget_after_a_refused_write_and_revision_move() {
+    // C/E rules: R1 a refused NotApplied write retries the same observation;
+    // R2 a moved final revision reconciles against the tightened current budget.
+    // The original bounded retry must retain one usage fact (two write calls,
+    // more than one validation). Typed refusals and finish/drop/replay hints
+    // retain their separate boundary and model_completion N1-N5 coverage.
     use crate::{SessionMutationError, SessionRootCommit};
     use awaken_session_contract::{SessionMutation, SessionMutationResult};
     use awaken_session_types::SessionRevision;

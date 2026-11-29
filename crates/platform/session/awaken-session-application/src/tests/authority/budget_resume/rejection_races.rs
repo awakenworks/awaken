@@ -206,7 +206,7 @@ async fn stale_budget_decision_replays_exact_accepted_activity_before_and_after_
                 fixture
                     .app
                     .lifecycle
-                    .settle_activity_observed(&command.session_id, epoch, None)
+                    .settle_activity_observed(&command.session_id, epoch, None, None)
                     .await
                     .unwrap();
             }

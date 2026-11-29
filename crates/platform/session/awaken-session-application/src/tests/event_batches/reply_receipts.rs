@@ -437,6 +437,7 @@ async fn legacy_raw_profiled_root_keeps_exact_run_read_reply_receipt_and_cancel(
             awaken_dispatch_contract::DispatchCursor(0),
             awaken_agent_contract::RunLifecycleCursor(0),
             16,
+            false,
         )
         .await
         .unwrap();

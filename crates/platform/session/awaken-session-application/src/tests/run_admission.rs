@@ -100,7 +100,12 @@ async fn prepared_worker_revision_and_ack_reuse_root_receipts_and_complete_activ
         );
         let delivery = runtime.deliveries.lock().unwrap().last().unwrap().clone();
         app.lifecycle()
-            .settle_activity_observed(&delivery.session_id, delivery.session_activity_epoch, None)
+            .settle_activity_observed(
+                &delivery.session_id,
+                delivery.session_activity_epoch,
+                None,
+                None,
+            )
             .await
             .unwrap();
         let settled = repository.get(&SessionId::from(id)).await.unwrap();
@@ -404,6 +409,16 @@ awaken_session_execution_contract::neutral_role!(CapabilityRuntime for Activatio
 
 #[async_trait::async_trait]
 impl awaken_session_execution_contract::RealizationRuntime for ActivationOnlySessionRunRuntime {
+    async fn bind_run_free_realization_driver(
+        &self,
+        permit: awaken_session_execution_contract::SessionRealizationPermit,
+    ) -> Result<
+        awaken_session_execution_contract::SessionRealizationPermit,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        Ok(permit)
+    }
+
     fn observe_realization_request(
         &self,
     ) -> Result<awaken_lease_contract::authority::AuthorityProofStarted, RunError> {
@@ -1820,6 +1835,16 @@ awaken_session_execution_contract::neutral_role!(CapabilityRuntime for BlockingS
 
 #[async_trait::async_trait]
 impl awaken_session_execution_contract::RealizationRuntime for BlockingSessionRunRuntime {
+    async fn bind_run_free_realization_driver(
+        &self,
+        permit: awaken_session_execution_contract::SessionRealizationPermit,
+    ) -> Result<
+        awaken_session_execution_contract::SessionRealizationPermit,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        Ok(permit)
+    }
+
     fn observe_realization_request(
         &self,
     ) -> Result<awaken_lease_contract::authority::AuthorityProofStarted, RunError> {
@@ -1962,7 +1987,12 @@ impl awaken_session_execution_contract::ChildRunCoordination for BlockingSession
             .and_then(std::sync::Weak::upgrade)
             .expect("test Session application")
             .lifecycle()
-            .settle_activity_observed(&delivery.session_id, delivery.session_activity_epoch, None)
+            .settle_activity_observed(
+                &delivery.session_id,
+                delivery.session_activity_epoch,
+                None,
+                None,
+            )
             .await
             .expect("committed Run observation settles the exact activity");
         Ok(StepOutcome::ended(

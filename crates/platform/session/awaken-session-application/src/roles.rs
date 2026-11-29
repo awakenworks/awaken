@@ -283,6 +283,16 @@ pub trait SessionProjectionReads: Send + Sync {
 /// interrupt-only batch on a budget-paused Session with nothing Awaiting.
 #[async_trait]
 pub trait SessionEventBatches: Send + Sync {
+    /// Submit one exact-Run operator through the same canonical Root admission.
+    /// The returned operation reference is intake evidence, never Applied.
+    async fn submit_profiled_run_operator(
+        &self,
+        access: &crate::SessionAccess,
+        run_id: &awaken_agent_contract::RunId,
+        message_id: &str,
+        input: awaken_agent_contract::agent::operator_input::OperatorInput,
+    ) -> Result<SessionEventAdmission, SessionProjectionRecoveryError>;
+
     /// See [`SessionApplication::append_and_drive_session_event_batch_idempotent`].
     async fn append_and_drive_session_event_batch_idempotent(
         &self,
@@ -371,6 +381,10 @@ pub trait ProfiledSessionCommands: Send + Sync {
     ) -> Result<SessionRunActivation, RunError>;
 
     /// See [`crate::SessionRunAdmissions::session_run_events_after`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The narrow role preserves the canonical read port's scope, independent cursor partitions and single opt-in without a parallel request API"
+    )]
     async fn session_run_events_after(
         &self,
         owner_scope: &str,
@@ -379,6 +393,7 @@ pub trait ProfiledSessionCommands: Send + Sync {
         dispatch_after: awaken_dispatch_contract::DispatchCursor,
         lifecycle_after: awaken_agent_contract::RunLifecycleCursor,
         limit: usize,
+        include_tool_review: bool,
     ) -> Result<awaken_dispatch_contract::SessionRunEventPage, SessionProjectionRecoveryError>;
 }
 
@@ -650,6 +665,7 @@ pub trait SessionObservation: Send + Sync {
         &self,
         workspace_id: &str,
         session_id: &SessionId,
+        selection: awaken_session_execution_contract::SessionExecutionEvidenceSelection,
     ) -> Result<SessionExecutionObservation, SessionProjectionRecoveryError>;
 
     /// See [`SessionApplication::session_usage`].

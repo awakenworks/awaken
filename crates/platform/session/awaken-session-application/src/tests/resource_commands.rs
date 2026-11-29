@@ -37,6 +37,68 @@ fn memory_input(binding: &str) -> crate::session_resource::ResolvedInput {
     }
 }
 
+#[tokio::test]
+async fn resource_commands_reject_a_stale_same_generation_selection_before_lowering() {
+    // DT-SELECTION: C1 unattempted pending generation; C2 another selection
+    // amends that same generation; C3 caller retains its earlier strong tag.
+    // R1 C1+C2+C3 -> Conflict before lowering, exact winner root unchanged.
+    // Activation generation intentionally stays equal; it is not a CAS token.
+    let id = "resource-selection-fence";
+    let session_id = SessionId::from(id);
+    let (app, repo) = fixture(id, crate::session_resource::SessionMutationPolicy::Managed).await;
+    let mut winner = repo.get(&session_id).await.unwrap();
+    let original_generation = winner.resources.revision;
+    let original_tag = winner.resources.mutation_fingerprint().unwrap();
+    winner
+        .resources
+        .revise_unattempted_pending(
+            &session_id,
+            crate::session_resource::ResolvedSessionResources::try_new(
+                vec![memory_input("session:concurrent-memory")],
+                Vec::new(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(winner.resources.revision, original_generation);
+    assert_ne!(
+        winner.resources.mutation_fingerprint().unwrap(),
+        original_tag
+    );
+    let changed = app
+        .mutations
+        .commit_session_snapshot_with_outcome(
+            "workspace",
+            awaken_session_contract::SessionAggregate::try_from(winner).unwrap(),
+            "fixture-concurrent-resource-selection",
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        changed.transitioned(),
+        "the competing selection really committed"
+    );
+    let winner = repo.get(&session_id).await.unwrap();
+    let result = app
+        .resource_manifests
+        .replace_session_resource_manifest_request(
+            &session_id,
+            SessionResourceManifestRequest {
+                inputs: Vec::new(),
+                expected_resource_version: Some(original_tag),
+                idempotency_key: None,
+                request_fingerprint: "stale-resource-selection".into(),
+            },
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(SessionResourceManifestError::Conflict)
+    ));
+    assert_eq!(repo.get(&session_id).await.unwrap(), winner);
+}
+
 async fn fixture(
     id: &str,
     policy: crate::session_resource::SessionMutationPolicy,
@@ -83,7 +145,7 @@ async fn resource_commands_refuse_before_any_lowering_or_root_change() {
     // | A1 | attach | target is a MemoryStore, not a File | rejected |
     // | D1 | detach | no input occupies the binding | NotFound |
     // | D2 | detach | the input is a MemoryStore | rejected, create-only message |
-    // | M2 | replace | expected Resource revision differs | Conflict |
+    // | M2 | replace | expected Resource selection version differs | Conflict |
     // | M3 | replace | the frozen policy is not Managed | rejected |
     // Every row leaves the exact durable root unchanged.
     let id = "resource-commands";
@@ -119,9 +181,9 @@ async fn resource_commands_refuse_before_any_lowering_or_root_change() {
         ),
         "D2"
     );
-    let request = |expected_resource_revision| SessionResourceManifestRequest {
+    let request = |expected_resource_version| SessionResourceManifestRequest {
         inputs: vec![file_request("file", "/workspace/file")],
-        expected_resource_revision,
+        expected_resource_version,
         idempotency_key: None,
         request_fingerprint: "fingerprint".into(),
     };
@@ -130,7 +192,7 @@ async fn resource_commands_refuse_before_any_lowering_or_root_change() {
             app.resource_manifests
                 .replace_session_resource_manifest_request(
                     &session_id,
-                    request(Some(before.resources.revision + 1)),
+                    request(Some("stale-selection".into())),
                 )
                 .await,
             Err(SessionResourceManifestError::Conflict)

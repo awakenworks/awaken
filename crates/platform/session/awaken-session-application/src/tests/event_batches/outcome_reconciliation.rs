@@ -97,6 +97,7 @@ async fn queued_input_before_awaiting_boundary(with_system: bool, legacy: bool) 
                 },
                 &run,
                 awaken_session_contract::SessionAgentRunBoundary::Completed,
+                None,
             )
             .await
             .expect("AQ2 old conservative settlement");

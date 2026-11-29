@@ -30,6 +30,8 @@ use awaken_session_execution_contract::ThreadReads;
 
 use super::{SessionMutationError, mutation::repository_failure};
 
+mod claimed_repository;
+
 /// Failure from a Session activity transition.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SessionActivityError {

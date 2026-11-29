@@ -104,7 +104,11 @@ fn replace(
     ReplaceSessionResourceManifest {
         request_fingerprint: awaken_agent_contract::stable_fingerprint(&(&resources, KEY)),
         resources,
-        expected_resource_revision: Some(1),
+        expected_resource_version: Some(
+            awaken_session_contract::SessionResourceState::from_active(installed())
+                .mutation_fingerprint()
+                .unwrap(),
+        ),
         idempotency_key: Some(KEY.into()),
     }
 }

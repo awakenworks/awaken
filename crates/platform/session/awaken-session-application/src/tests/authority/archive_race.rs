@@ -111,7 +111,7 @@ fn replace_manifest(key: &str) -> ReplaceSessionResourceManifest {
     ReplaceSessionResourceManifest {
         request_fingerprint: awaken_agent_contract::stable_fingerprint(&(&resources, key)),
         resources,
-        expected_resource_revision: None,
+        expected_resource_version: None,
         idempotency_key: Some(key.into()),
     }
 }

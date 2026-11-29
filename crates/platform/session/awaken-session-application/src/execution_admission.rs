@@ -9,10 +9,30 @@ use awaken_session_execution_contract::SessionPreparationPlacement;
 use awaken_worker_contract::WorkerIncarnationSource;
 use std::sync::Arc;
 
+/// Original Dispatch capabilities required by accepted-Root materialization.
+/// This bundle adds no operation or implementation; the one selected allocation
+/// owns feed, original admission reads and Outbox stage/relay together.
+pub trait SessionExecutionDispatch:
+    DispatchOperationalFeed
+    + awaken_dispatch_contract::SessionRunAdmissionReads
+    + awaken_dispatch_contract::Outbox
+{
+}
+impl<
+    T: DispatchOperationalFeed
+        + awaken_dispatch_contract::SessionRunAdmissionReads
+        + awaken_dispatch_contract::Outbox
+        + ?Sized,
+> SessionExecutionDispatch for T
+{
+}
+
 /// The dispatch feed, exact Registry reads and placement compiler used by one process.
 /// Every construction supplies the complete value before the App is shared.
-/// Test-support callers may explicitly select the existing recording Probe;
-/// this value carries read observations and a pure compiler, not execution rights.
+/// Accepted Root materialization also uses this same Dispatch allocation's
+/// original Outbox. This is an explicit input-materialization right, not an
+/// execution, application or physical-claim grant. Test probes fail closed for
+/// these operations unless their test actually supplies the canonical store.
 ///
 /// ```compile_fail,E0061
 /// use std::sync::Arc;
@@ -43,11 +63,11 @@ use std::sync::Arc;
 /// ```
 /// use std::sync::Arc;
 /// use awaken_session_application::SessionExecutionAdmission;
-/// use awaken_dispatch_contract::DispatchOperationalFeed;
+/// use awaken_session_application::SessionExecutionDispatch;
 /// use awaken_worker_contract::WorkerIncarnationSource;
 /// use awaken_session_execution_contract::SessionPreparationPlacement;
 /// fn complete(
-///     dispatch: Arc<dyn DispatchOperationalFeed>, workers: Arc<dyn WorkerIncarnationSource>,
+///     dispatch: Arc<dyn SessionExecutionDispatch>, workers: Arc<dyn WorkerIncarnationSource>,
 ///     placement: Arc<dyn SessionPreparationPlacement>,
 /// ) -> SessionExecutionAdmission {
 ///     SessionExecutionAdmission::new(dispatch, workers, placement)
@@ -55,7 +75,7 @@ use std::sync::Arc;
 /// ```
 #[cfg_attr(not(feature = "test-support"), doc = include_str!("execution_admission_production.md"))]
 pub struct SessionExecutionAdmission {
-    pub(super) dispatch: Arc<dyn DispatchOperationalFeed>,
+    pub(super) dispatch: Arc<dyn SessionExecutionDispatch>,
     pub(super) workers: Arc<dyn WorkerIncarnationSource>,
     pub(super) placement: Arc<dyn SessionPreparationPlacement>,
 }
@@ -86,9 +106,50 @@ impl SessionExecutionAdmission {
         })?;
         target.worker_from_registry_observation(workers, now)
     }
+
+    /// Exact original admission/retained completion, never current Agent or a
+    /// Worker compatibility count. This reports a frozen demand only; the
+    /// original registered eligibility/physical reader still enforce it.
+    pub(super) async fn durable_input(
+        &self,
+        session: &awaken_session_types::SessionId,
+        run: &awaken_agent_contract::RunId,
+    ) -> Result<
+        Option<awaken_agent_contract::agent::operator_input::DurableInput>,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        use awaken_dispatch_contract::SessionRunAdmissionObservation;
+        let request = match self
+            .dispatch
+            .observe_session_run_admission(run)
+            .await
+            .map_err(|error| {
+                awaken_runtime_contract::runs::RunError::unavailable(error.to_string())
+            })? {
+            SessionRunAdmissionObservation::Live(request) => Some(request),
+            SessionRunAdmissionObservation::Completed {
+                retained_request, ..
+            } => retained_request.map_err(|error| {
+                awaken_runtime_contract::runs::RunError::unavailable(error.to_string())
+            })?,
+            SessionRunAdmissionObservation::Missing => None,
+        };
+        let Some(request) = request else {
+            return Ok(None);
+        };
+        if request.run_id() != run
+            || request.thread_id().0 != session.as_str()
+            || request.session_thread_id().0 != session.as_str()
+        {
+            return Err(awaken_runtime_contract::runs::RunError::bad_request(
+                "operator observation belongs to another exact Session/Run",
+            ));
+        }
+        Ok(Some(request.durable_operator_boundary()))
+    }
     #[must_use]
     pub fn new(
-        dispatch: Arc<dyn DispatchOperationalFeed>,
+        dispatch: Arc<dyn SessionExecutionDispatch>,
         workers: Arc<dyn WorkerIncarnationSource>,
         placement: Arc<dyn SessionPreparationPlacement>,
     ) -> Self {
@@ -104,7 +165,7 @@ impl SessionExecutionAdmission {
         dispatch: &Arc<dyn DispatchOperationalFeed>,
     ) -> Result<(), &'static str> {
         require_same(
-            &self.dispatch,
+            &(self.dispatch.clone() as Arc<dyn DispatchOperationalFeed>),
             dispatch,
             "Session dispatch observation source differs from the canonical Runtime",
         )
@@ -115,15 +176,23 @@ impl SessionExecutionAdmission {
         workers: &Arc<dyn WorkerIncarnationSource>,
         placement: &Arc<dyn SessionPreparationPlacement>,
     ) -> Result<(), &'static str> {
-        require_same(
-            &self.workers,
-            workers,
-            "Session Worker observation source differs from the canonical registry",
-        )?;
+        self.verify_worker_source(workers)?;
         require_same(
             &self.placement,
             placement,
             "Session preparation compiler differs from the canonical Host",
+        )
+    }
+
+    /// Bind a read composition to the same Registry used for admission.
+    pub fn verify_worker_source(
+        &self,
+        workers: &Arc<dyn WorkerIncarnationSource>,
+    ) -> Result<(), &'static str> {
+        require_same(
+            &self.workers,
+            workers,
+            "Session Worker observation source differs from the canonical registry",
         )
     }
 }

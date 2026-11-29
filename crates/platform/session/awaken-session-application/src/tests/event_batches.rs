@@ -189,6 +189,16 @@ awaken_session_execution_contract::neutral_role!(CapabilityRuntime for EventBatc
 
 #[async_trait::async_trait]
 impl awaken_session_execution_contract::RealizationRuntime for EventBatchRuntime {
+    async fn bind_run_free_realization_driver(
+        &self,
+        permit: awaken_session_execution_contract::SessionRealizationPermit,
+    ) -> Result<
+        awaken_session_execution_contract::SessionRealizationPermit,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        Ok(permit)
+    }
+
     fn observe_realization_request(
         &self,
     ) -> Result<awaken_lease_contract::authority::AuthorityProofStarted, RunError> {
@@ -678,7 +688,7 @@ impl awaken_session_execution_contract::SessionCoordinationReads for EventBatchR
                 activity: awaken_session_contract::SessionThreadToolReplyActivity::Session {
                     prior_epoch: None,
                 },
-                already_applied: true,
+                observation: awaken_session_contract::SessionThreadToolReplyObservation::Applied,
             });
         }
         if staged.values().any(|existing| {
@@ -701,7 +711,7 @@ impl awaken_session_execution_contract::SessionCoordinationReads for EventBatchR
             activity: awaken_session_contract::SessionThreadToolReplyActivity::Session {
                 prior_epoch: Some(prior_session_activity_epoch),
             },
-            already_applied: false,
+            observation: awaken_session_contract::SessionThreadToolReplyObservation::Fresh,
         })
     }
 
@@ -1050,26 +1060,23 @@ impl awaken_session_execution_contract::ThreadReads for EventBatchRuntime {
         ))
     }
 
-    // Former `awaken_session_execution_contract::SessionRuntime` default, kept verbatim: this implementation never
-    // answered this role method with anything but the refusal below.
-    /// Read one exact committed Run through the same internally consistent
-    /// logical-Thread prefix. Settlement already owns the immutable Run id from
-    /// its guarded dispatch and must not rediscover it through a process-local
-    /// "latest Run" projection.
-    ///
-    /// The compatibility default filters the existing Thread snapshot. Shared
-    /// durable adapters override this method so a cold replica can query its
-    /// authoritative [`RunRecoverySource`](awaken_agent_contract::thread::read::recovery::RunRecoverySource)
-    /// directly by `run_id`.
+    // R0 None preserves the original fixture behavior. R1 Some refuses
+    // before any recorded-prefix read; this fake owns no transaction resource.
     async fn session_thread_run_recovery_snapshot(
         &self,
         session_id: &awaken_session_types::SessionId,
         thread_id: &str,
         run_id: &awaken_agent_contract::agent::run::Id,
+        resource: Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
     ) -> Result<
         Option<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
         awaken_runtime_contract::runs::RunError,
     > {
+        if resource.is_some() {
+            return Err(::awaken_runtime_contract::runs::RunError::unavailable(
+                "this fixture does not support retained recovery resources",
+            ));
+        }
         Ok(awaiting_ticket::with_awaited_ticket(
             awaken_session_execution_contract::select_recovery_snapshot_run(
                 self.session_thread_recovery_snapshot(session_id, thread_id)
@@ -1079,6 +1086,21 @@ impl awaken_session_execution_contract::ThreadReads for EventBatchRuntime {
             thread_id,
             run_id,
         ))
+    }
+
+    async fn session_model_request_usage(
+        &self,
+        session_id: &::awaken_session_types::SessionId,
+        current: &::awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot,
+        resource: Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
+    ) -> Result<
+        Vec<::awaken_session_contract::SessionUsage>,
+        ::awaken_runtime_contract::runs::RunError,
+    > {
+        super::no_committed_threads::recorded_model_request_usage(
+            self, session_id, current, resource,
+        )
+        .await
     }
 
     // Former `awaken_session_execution_contract::SessionRuntime` default, kept verbatim: this implementation never
@@ -1430,6 +1452,7 @@ async fn finalize_applied_user_dispatch(
             },
             run_id,
             boundary,
+            None,
         )
         .await
         .expect("simulated applied Dispatch finalizes the User Event");
@@ -1475,6 +1498,151 @@ fn running_session_with_activity(session_id: &str, epoch: u64) -> PersistedSessi
     session.activity_epoch = epoch;
     session.active_activity_epochs.insert(epoch);
     session
+}
+
+#[tokio::test]
+async fn event_recovery_closes_the_exact_settled_interval_after_late_system_progress() {
+    use awaken_session_contract::{
+        LifecycleOutbox as _, SessionEventBatch, SessionEventDispatchSettlementReceipt,
+        SessionEventProjectionAnchor, SessionRuntimeIntervalObservation,
+        SessionRuntimeIntervalStart,
+    };
+    use awaken_session_types::SessionRevision;
+
+    // Decision table: E1 the final System marker and exact last Dispatch
+    // receipt are durable => the existing Event drive closes once. E2 a
+    // pending marker, live activity, or different commit cursor preserves
+    // Running. E3 replay after restart preserves the one interval/outbox fact.
+    for (rule, processed, different_commit, active) in [
+        ("exact", true, false, false),
+        ("pending-system", false, false, false),
+        ("different-commit", true, true, false),
+        ("active-successor", true, false, true),
+    ] {
+        let id = SessionId::from(format!("event-frontier-{rule}"));
+        let mut session = persisted(id.as_str(), false, "running");
+        session.activity_epoch = 14;
+        if active {
+            session.active_activity_epochs.insert(14);
+        }
+        let input_anchor = SessionEventProjectionAnchor {
+            source_commit_cursor: 9,
+        };
+        let mut user = SessionEventBatch::compile(
+            &id,
+            "initial",
+            vec![SessionEventInput::UserMessage {
+                content: vec![ContentBlock::text("request tool")],
+            }],
+        )
+        .unwrap();
+        user.admitted_revision = SessionRevision(1);
+        user.anchor_admission_projection(input_anchor).unwrap();
+        let entry = &mut user.events[0];
+        let awaken_session_contract::SessionEventCommand::UserMessage { run_id, .. } = &entry.event
+        else {
+            panic!("original User Event");
+        };
+        let run_id = run_id.clone();
+        entry.processed = true;
+        entry.processed_at_unix_ms = Some(200);
+        entry.projection_anchor = Some(input_anchor);
+        entry.dispatch_settlement = Some(SessionEventDispatchSettlementReceipt {
+            session_activity_epoch: 14,
+            commit_observation_anchor: SessionEventProjectionAnchor {
+                source_commit_cursor: if different_commit { 11 } else { 10 },
+            },
+        });
+
+        let mut reply = SessionEventBatch::compile(
+            &id,
+            "reply",
+            vec![
+                tool_reply_input("call-1"),
+                SessionEventInput::SystemMessage {
+                    content: vec![ContentBlock::text("new context")],
+                },
+            ],
+        )
+        .unwrap();
+        reply.admitted_revision = SessionRevision(1);
+        reply.anchor_admission_projection(input_anchor).unwrap();
+        for entry in &mut reply.events[..if processed { 2 } else { 1 }] {
+            entry.processed = true;
+            entry.processed_at_unix_ms = Some(220);
+            entry.projection_anchor = Some(input_anchor);
+        }
+        session.event_batches = vec![user, reply];
+        session.running_interval = Some(SessionRuntimeIntervalStart {
+            interval_id: "original-interval".into(),
+            activity_epoch: 14,
+            started_at_unix_ms: 100,
+            opened_revision: SessionRevision(1),
+            admitted_after_commit_cursor: Some(9),
+            observations: vec![SessionRuntimeIntervalObservation {
+                activity_epoch: 14,
+                thread_id: ThreadId(id.to_string()),
+                run_id,
+                lifecycle_cursor: awaken_agent_contract::RunLifecycleCursor(10),
+                source_commit_cursor: 10,
+            }],
+        });
+
+        let repository = Arc::new(
+            awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
+                .await
+                .unwrap(),
+        );
+        create(repository.as_ref(), session).await;
+        let clock = Arc::new(awaken_lease_testkit::ManualClock::new(300));
+        let app = application_with_persistence(
+            Arc::new(NoopRuntime),
+            crate::SessionPersistence::new(repository.clone(), clock.clone()),
+        );
+        let before = repository.get(&id).await.unwrap();
+        if rule == "exact" {
+            assert!(
+                before.needs_event_reconciliation(),
+                "the cold scan retains the settled frontier"
+            );
+            let outcome = app.event_batches.reconcile_event_batches().await;
+            assert_eq!(outcome.settled, 1, "E1: {:?}", outcome.failures);
+            let closed = repository.get(&id).await.unwrap();
+            assert_eq!(closed.execution.as_str(), "idle", "E1");
+            assert_eq!(closed.closed_runtime_intervals.len(), 1, "E1");
+            assert_eq!(
+                closed.closed_runtime_intervals[0].interval_id,
+                "original-interval"
+            );
+            clock.set(500);
+            app.event_batches
+                .drive_session_event_batches(&id, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                repository.get(&id).await.unwrap(),
+                closed,
+                "E3 no second close"
+            );
+            assert_eq!(
+                repository
+                    .pending_lifecycle()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .filter(|fact| fact.runtime_interval.is_some())
+                    .count(),
+                1,
+                "E3"
+            );
+        } else {
+            app.lifecycle
+                .close_settled_event_interval(&id)
+                .await
+                .unwrap();
+            assert_eq!(repository.get(&id).await.unwrap(), before, "E2 {rule}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -5793,6 +5961,7 @@ async fn ordinary_active_active_append_is_atomic_revision_ordered_and_activity_f
     );
 }
 
+mod operator_resolution;
 mod outcome_reconciliation;
 
 mod resumed_dispatch;

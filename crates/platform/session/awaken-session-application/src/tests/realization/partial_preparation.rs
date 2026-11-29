@@ -59,12 +59,12 @@ fn replacement_manifest() -> crate::session_resource::ResolvedSessionResources {
     .unwrap()
 }
 
-fn replace(expected_resource_revision: Option<u64>, key: &str) -> ReplaceSessionResourceManifest {
+fn replace(expected_resource_version: Option<String>, key: &str) -> ReplaceSessionResourceManifest {
     let resources = replacement_manifest();
     ReplaceSessionResourceManifest {
         request_fingerprint: awaken_agent_contract::stable_fingerprint(&(&resources, key)),
         resources,
-        expected_resource_revision,
+        expected_resource_version,
         idempotency_key: Some(key.into()),
     }
 }
@@ -146,7 +146,10 @@ async fn failed_second_input_or_stale_version_keeps_the_original_manifest() {
     // P1: stale Resource version.
     let stale = app
         .resource_manifests
-        .replace_session_resource_manifest(&id, replace(Some(0), "t14-stale"))
+        .replace_session_resource_manifest(
+            &id,
+            replace(Some("stale-selection".into()), "t14-stale"),
+        )
         .await;
     assert!(
         matches!(stale, Err(SessionResourceManifestError::Conflict)),
@@ -163,7 +166,13 @@ async fn failed_second_input_or_stale_version_keeps_the_original_manifest() {
     *runtime.fail_apply_binding.lock().unwrap() = Some("second".into());
     let failed = app
         .resource_manifests
-        .replace_session_resource_manifest(&id, replace(Some(1), "t14-replace"))
+        .replace_session_resource_manifest(
+            &id,
+            replace(
+                Some(original.resources.mutation_fingerprint().unwrap()),
+                "t14-replace",
+            ),
+        )
         .await;
     let Err(SessionResourceManifestError::ProjectionAfterCommit { source, .. }) = &failed else {
         panic!("P2 preparation failure surfaces after the desired commit: {failed:?}")
@@ -218,7 +227,13 @@ async fn failed_second_input_or_stale_version_keeps_the_original_manifest() {
     *runtime.fail_apply_binding.lock().unwrap() = None;
     let installed = app
         .resource_manifests
-        .replace_session_resource_manifest(&id, replace(Some(2), "t14-retry"))
+        .replace_session_resource_manifest(
+            &id,
+            replace(
+                Some(rolled_back.resources.mutation_fingerprint().unwrap()),
+                "t14-retry",
+            ),
+        )
         .await
         .expect("P3 retry installs the replacement");
     assert!(installed.session.resources.pending.is_none(), "P3");
@@ -240,7 +255,20 @@ async fn error_only_oracle_cannot_accept_partial_or_forgotten_preparation() {
     *runtime.fail_apply_binding.lock().unwrap() = Some("second".into());
     let result = app
         .resource_manifests
-        .replace_session_resource_manifest(&id, replace(Some(1), "t14-nc"))
+        .replace_session_resource_manifest(
+            &id,
+            replace(
+                Some(
+                    repo.get(&id)
+                        .await
+                        .unwrap()
+                        .resources
+                        .mutation_fingerprint()
+                        .unwrap(),
+                ),
+                "t14-nc",
+            ),
+        )
         .await;
     let error_only_oracle = |result: &Result<_, SessionResourceManifestError>| result.is_err();
     assert!(error_only_oracle(&result), "NC the command failed");

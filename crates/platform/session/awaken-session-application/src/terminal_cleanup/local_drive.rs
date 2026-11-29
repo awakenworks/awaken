@@ -5,7 +5,7 @@
 
 use crate::mutation::ROOT_CAS_ATTEMPTS;
 use awaken_time::WallClockExt as _;
-use std::{future::Future, pin::Pin};
+use futures_util::future::BoxFuture;
 
 use awaken_runtime_contract::runs::RunError;
 use awaken_session_execution_contract::{
@@ -171,6 +171,11 @@ pub(super) fn terminal_cleanup_authorization_failure(
 
 use awaken_session_realization_driver::supervise_session_terminal_cleanup_lease as supervise_local_terminal_cleanup_lease;
 
+enum TerminalCleanupContinuation {
+    DriveLocal,
+    Finalize(Box<SessionAggregate>),
+}
+
 impl SessionTerminalCleanups {
     pub(crate) async fn authorize_terminal_cleanup_effect_from_root(
         &self,
@@ -330,13 +335,84 @@ impl SessionTerminalCleanups {
         &'a self,
         owner_scope: &'a str,
         session_id: &'a str,
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Result<Option<PersistedSession>, SessionPreparationError>>
-                + Send
-                + 'a,
-        >,
-    > {
+    ) -> BoxFuture<'a, Result<Option<PersistedSession>, SessionPreparationError>> {
+        Box::pin(async move {
+            let (session, drove_local_cleanup) = match self
+                .prepare_terminal_cleanup(owner_scope, session_id)
+                .await?
+            {
+                None => return Ok(None),
+                Some(TerminalCleanupContinuation::Finalize(session)) => (session, false),
+                Some(TerminalCleanupContinuation::DriveLocal) => {
+                    let session_id = awaken_session_types::SessionId::from(session_id);
+                    let assignment = self
+                        .claim_local_terminal_cleanup_assignment(&session_id)
+                        .await
+                        .map_err(|error| terminal_driver_failure(error.into()))?;
+                    self.drive_local_terminal_cleanup(&assignment)
+                        .await
+                        .map_err(terminal_driver_failure)?;
+                    let session = match self.mutations.session_aggregate(&session_id).await {
+                        Ok(session) => session,
+                        Err(awaken_session_contract::SessionRepositoryError::NotFound) => {
+                            return Ok(None);
+                        }
+                        Err(error) => return Err(repository_preparation(error)),
+                    };
+                    (Box::new(session), true)
+                }
+            };
+            let cleanup_completed = session
+                .verified_terminal_cleanup()
+                .map_err(internal)?
+                .is_completed();
+            if cleanup_completed
+                && !session.requires_external_environment_owner()
+                && !drove_local_cleanup
+                && let Some(lease) = session.realization.as_ref()
+            {
+                self.acknowledge_completed_cleanup(session_id, lease).await;
+            }
+            if !cleanup_completed {
+                // Pending local or remote work remains represented by this
+                // root. In particular, a hidden Delete must not compact away
+                // the aggregate that is the Work queue and receipt authority.
+                return Ok(Some(session.into_snapshot()));
+            }
+            if session.is_hidden() {
+                if session.has_incomplete_event_batches() {
+                    // The canonical Event-batch supervisor must first preserve and
+                    // resolve every accepted receipt under the same root CAS. A
+                    // compact tombstone cannot carry that provenance and resource
+                    // reconciliation never executes or cancels those commands.
+                    return Ok(Some(session.into_snapshot()));
+                }
+                // The Dispatch owner may be on another database. Retire its
+                // data after verified terminal cleanup and before discarding
+                // the Session root that lets this effect be retried.
+                if let Some(retirement) = &self.dispatch_retirement {
+                    retirement
+                        .retire_deleted_session_dispatch(owner_scope, &session.session_id)
+                        .await
+                        .map_err(SessionPreparationError::Rejected)?;
+                }
+                self.commit_delete_tombstone(owner_scope, &session)
+                    .await
+                    .map_err(mutation_failure)?;
+                return Ok(None);
+            }
+            Ok(Some(session.into_snapshot()))
+        })
+    }
+
+    // Keep the aggregate-heavy preparation poll frame off the stack while the
+    // local driver commits its own root mutations. A create-time realization
+    // failure must still await cleanup on the caller's normal stack.
+    fn prepare_terminal_cleanup<'a>(
+        &'a self,
+        owner_scope: &'a str,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<TerminalCleanupContinuation>, SessionPreparationError>> {
         let mutations = &self.mutations;
         let coordination_runtime = self.coordination.as_ref();
 
@@ -355,7 +431,6 @@ impl SessionTerminalCleanups {
                 .verified_terminal_cleanup()
                 .map_err(internal)?
                 .is_completed();
-            let mut drove_local_cleanup = false;
             if !cleanup_completed {
                 // Persist the admission fence before *any* external cleanup effect.
                 // This also upgrades legacy terminal rows that predate the explicit
@@ -446,72 +521,16 @@ impl SessionTerminalCleanups {
                         // local lifecycle owns no shadow completion loop.
                     }
                     TerminalCleanupPath::DriveLocal => {
-                        let assignment = self
-                            .claim_local_terminal_cleanup_assignment(
-                                &awaken_session_types::SessionId::from(session_id),
-                            )
-                            .await
-                            .map_err(|error| terminal_driver_failure(error.into()))?;
-                        self.drive_local_terminal_cleanup(&assignment)
-                            .await
-                            .map_err(terminal_driver_failure)?;
-                        drove_local_cleanup = true;
-                        session = match mutations
-                            .session_aggregate(&awaken_session_types::SessionId::from(session_id))
-                            .await
-                        {
-                            Ok(session) => session,
-                            Err(awaken_session_contract::SessionRepositoryError::NotFound) => {
-                                return Ok(None);
-                            }
-                            Err(error) => return Err(repository_preparation(error)),
-                        };
+                        return Ok(Some(TerminalCleanupContinuation::DriveLocal));
                     }
                     TerminalCleanupPath::Completed => {
                         unreachable!("the incomplete branch cannot classify cleanup as completed")
                     }
                 }
             }
-            let cleanup_completed = session
-                .verified_terminal_cleanup()
-                .map_err(internal)?
-                .is_completed();
-            if cleanup_completed
-                && !session.requires_external_environment_owner()
-                && !drove_local_cleanup
-                && let Some(lease) = session.realization.as_ref()
-            {
-                self.acknowledge_completed_cleanup(session_id, lease).await;
-            }
-            if !cleanup_completed {
-                // Pending local or remote work remains represented by this
-                // root. In particular, a hidden Delete must not compact away
-                // the aggregate that is the Work queue and receipt authority.
-                return Ok(Some(session.into_snapshot()));
-            }
-            if session.is_hidden() {
-                if session.has_incomplete_event_batches() {
-                    // The canonical Event-batch supervisor must first preserve and
-                    // resolve every accepted receipt under the same root CAS. A
-                    // compact tombstone cannot carry that provenance and resource
-                    // reconciliation never executes or cancels those commands.
-                    return Ok(Some(session.into_snapshot()));
-                }
-                // The Dispatch owner may be on another database. Retire its
-                // data after verified terminal cleanup and before discarding
-                // the Session root that lets this effect be retried.
-                if let Some(retirement) = &self.dispatch_retirement {
-                    retirement
-                        .retire_deleted_session_dispatch(owner_scope, &session.session_id)
-                        .await
-                        .map_err(SessionPreparationError::Rejected)?;
-                }
-                self.commit_delete_tombstone(owner_scope, &session)
-                    .await
-                    .map_err(mutation_failure)?;
-                return Ok(None);
-            }
-            Ok(Some(session.into_snapshot()))
+            Ok(Some(TerminalCleanupContinuation::Finalize(Box::new(
+                session,
+            ))))
         })
     }
 }
@@ -633,6 +652,16 @@ mod tests {
 
     #[async_trait::async_trait]
     impl awaken_session_execution_contract::RealizationRuntime for RecordingTerminalProjectionRuntime {
+        async fn bind_run_free_realization_driver(
+            &self,
+            permit: awaken_session_execution_contract::SessionRealizationPermit,
+        ) -> Result<
+            awaken_session_execution_contract::SessionRealizationPermit,
+            awaken_runtime_contract::runs::RunError,
+        > {
+            Ok(permit)
+        }
+
         fn observe_realization_request(
             &self,
         ) -> Result<awaken_lease_contract::authority::AuthorityProofStarted, RunError> {

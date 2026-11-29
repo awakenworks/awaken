@@ -22,6 +22,33 @@ use crate::{
     SessionToolUseObservation,
 };
 
+mod tool_review;
+pub(crate) use tool_review::current_run_request;
+
+/// Read the original admission identity, without promoting it to Runtime state.
+/// Unknown/retired/child activity never chooses a diagnostic Run by ordering.
+fn primary_activity_run_id(
+    session: &awaken_session_contract::PersistedSession,
+) -> Option<awaken_agent_contract::RunId> {
+    let (records, unrecorded) = session.run_activities()?;
+    if unrecorded || session.is_terminal() {
+        return None;
+    }
+    let mut primary = records.iter().filter(|record| {
+        record.thread_id().0 == session.session_id.as_str()
+            && session
+                .active_activity_epochs
+                .contains(&record.activity_epoch().get())
+            && record.operation_id()
+                == awaken_session_execution_contract::session_run_activity_operation_id(
+                    &session.session_id,
+                    record.run_id(),
+                )
+    });
+    let first = primary.next()?;
+    primary.next().is_none().then(|| first.run_id().clone())
+}
+
 /// Read-only Session observations over the Session root, the committed
 /// projection and the
 /// Thread, coordination and budget runtime roles, plus the File catalog that
@@ -100,6 +127,7 @@ impl SessionObservations {
         &self,
         workspace_id: &str,
         session_id: &awaken_session_types::SessionId,
+        selection: awaken_session_execution_contract::SessionExecutionEvidenceSelection,
     ) -> Result<SessionExecutionObservation, crate::SessionProjectionRecoveryError> {
         let thread_reads = self.thread_reads.as_ref();
 
@@ -117,11 +145,29 @@ impl SessionObservations {
             .session_thread_recovery_snapshot(session_id, session_id.as_str())
             .await
             .map_err(crate::SessionProjectionRecoveryError::Rejected)?;
+        // Borrow the original atomic root for the canonical coordinated-child
+        // membership read. Child approvals cannot be inferred from history ids.
+        let mut current_requests = Vec::new();
+        if selection.include_tool_review {
+            let (_, children) = self
+                .queries
+                .projection_coordinated_prefix(session_id, snapshot.as_ref())
+                .await
+                .map_err(crate::SessionProjectionRecoveryError::Rejected)?;
+            for prefix in snapshot.iter().chain(children.values()) {
+                for run in &prefix.runs {
+                    if let Some(review) = current_run_request(prefix, &run.id, true)? {
+                        current_requests.push(review);
+                    }
+                }
+            }
+        }
         let runs = snapshot
             .map(|snapshot| {
                 snapshot
                     .runs
-                    .into_iter()
+                    .iter()
+                    .cloned()
                     .map(|run| {
                         let idempotency_key = recovered
                             .session
@@ -205,6 +251,8 @@ impl SessionObservations {
             None
         };
         Ok(SessionExecutionObservation {
+            primary_activity_run_id: primary_activity_run_id(&recovered.session),
+            current_requests,
             configuration: Some(self.queries.inspect_configuration(workspace_id, baseline)),
             environment: (&recovered.session.environment).into(),
             artifact_capture,
@@ -341,11 +389,17 @@ impl SessionObservations {
             .session_aggregate(&awaken_session_types::SessionId::from(thread))
             .await
             .map_err(|error| RunError::unavailable(error.to_string()))?;
-        Ok(Self::project_session_usage(
-            &session,
-            thread_usages,
-            self.clock.now_ms(),
-        ))
+        Ok(self.project_observed_session_usage(&session, thread_usages))
+    }
+
+    /// Same accounting and trusted Clock as ordinary observation, applied to
+    /// already observed values from the selected claimed read owner.
+    pub(crate) fn project_observed_session_usage(
+        &self,
+        session: &awaken_session_contract::PersistedSession,
+        threads: impl IntoIterator<Item = SessionUsage>,
+    ) -> SessionUsage {
+        Self::project_session_usage(session, threads, self.clock.now_ms())
     }
 
     /// Aggregate already observed, distinct logical Threads using the same
@@ -477,8 +531,15 @@ impl crate::SessionObservation for SessionObservations {
         &self,
         workspace_id: &str,
         session_id: &awaken_session_types::SessionId,
+        selection: awaken_session_execution_contract::SessionExecutionEvidenceSelection,
     ) -> Result<SessionExecutionObservation, crate::SessionProjectionRecoveryError> {
-        SessionObservations::session_execution_observation(self, workspace_id, session_id).await
+        SessionObservations::session_execution_observation(
+            self,
+            workspace_id,
+            session_id,
+            selection,
+        )
+        .await
     }
 
     async fn session_usage(

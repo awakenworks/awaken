@@ -1,9 +1,223 @@
 use super::*;
 mod work_acquisition;
-use awaken_session_execution_contract::SessionPreparationControl;
+use awaken_session_execution_contract::{SessionPreparationControl, SessionRealizationControl};
 use futures_util::FutureExt;
 
 struct FixtureSessionPlacement;
+
+#[tokio::test]
+async fn idle_eager_preparation_recovers_the_same_empty_root_and_live_owner() {
+    // DT-EAGER-RECOVERY: C1 retained preparation opt-in; C2 Idle with no active
+    // activity; C3 eager local execution; C4 unmaterialized/non-self-hosted;
+    // C5 exact live owner. R1 all -> same-root Stage with preparation=true and
+    // no MCP or model Run. Independent cuts of C1-C4 -> no candidate. R2 C5
+    // does not mint another lease or rewind Idle; the physical sink owns proof.
+    for cut in [
+        "native",
+        "genai",
+        "acp",
+        "remote",
+        "deferred",
+        "ordinary",
+        "active",
+        "terminal",
+        "self-hosted",
+        "local",
+    ] {
+        let mut root = externally_placed(cut, "idle", cut != "ordinary");
+        let awaken_session_configuration_contract::SessionBaselineState::Frozen(baseline) =
+            &mut root.baseline
+        else {
+            unreachable!()
+        };
+        baseline.environment.sandbox_provisioning = if cut == "deferred" {
+            awaken_provisioning_contract::SandboxProvisioning::OnToolUse
+        } else {
+            awaken_provisioning_contract::SandboxProvisioning::Eager
+        };
+        baseline.runtime = Some(
+            match cut {
+                "genai" => "genai",
+                "acp" => "acp:claude",
+                "remote" => "a2a:http://remote.invalid",
+                _ => "native",
+            }
+            .into(),
+        );
+        if cut == "self-hosted" {
+            baseline.environment.self_hosted = true;
+        }
+        if cut == "local" {
+            baseline.runtime_placement = SessionRuntimePlacement::Local;
+        }
+        if cut == "active" {
+            root.active_activity_epochs.insert(1);
+        }
+        if cut == "terminal" {
+            root.execution = SessionExecutionState::Terminated;
+        }
+        let expected = matches!(cut, "native" | "genai" | "acp");
+        assert_eq!(root.is_run_free_preparation_candidate(), expected, "{cut}");
+        if cut != "native" {
+            continue;
+        }
+        root.realization = Some(crate::session_resource::SessionRealizationLease {
+            owner: "worker".into(),
+            runtime_incarnation: "worker:1:boot".into(),
+            epoch: 1,
+            expires_at_unix_ms: u64::MAX,
+        });
+        let repo = Arc::new(
+            awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
+                .await
+                .unwrap(),
+        );
+        create(repo.as_ref(), root).await;
+        let id = SessionId::from(cut);
+        let before = repo.get(&id).await.unwrap();
+        let target = awaken_session_execution_contract::SessionRealizationTarget {
+            owner: "worker".into(),
+            runtime_incarnation: "worker:1:boot".into(),
+            lease_expires_at_unix_ms: u64::MAX,
+            reassign_existing_lease: false,
+        };
+        let workers = Arc::new(RecordingWorkerObservations::default());
+        workers.replace(vec![terminal_cleanup_worker(
+            &target,
+            terminal_cleanup_manifest(),
+        )]);
+        let application = configured_application(
+            Arc::new(NoopRuntime),
+            SessionPersistence::new(repo.clone(), system_clock()),
+            Arc::new(RecordingEnvironmentSource::default()),
+            Default::default(),
+            None,
+            crate::SessionExecutionAdmission::new(
+                Arc::new(crate::ExecutionObservationProbe::default()),
+                workers,
+                Arc::new(FixtureSessionPlacement),
+            ),
+        );
+        let claim = application
+            .realizations
+            .claim_next_session_preparation(target)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.session_id, id);
+        assert_eq!(
+            claim.directive.authority.lease,
+            before.realization.clone().unwrap()
+        );
+        assert!(
+            matches!(claim.directive.action, awaken_session_execution_contract::SessionRealizationAction::Stage { prepare_session: true, ref mcp_stages } if mcp_stages.is_empty())
+        );
+        assert_eq!(
+            repo.get(&id).await.unwrap(),
+            before,
+            "same live lease and Idle root; no synthetic Run"
+        );
+    }
+}
+
+#[tokio::test]
+async fn preparation_claim_does_not_starve_later_candidates_on_a_short_page() {
+    // Cause graph: C1 one short page contains two eligible roots; C2 the first
+    // assignment reports retryable not-ready and remains unfinished;
+    // C3 the same Ready Worker polls again. R1 -> claim a. R2 C1+C2+C3 -> claim
+    // b without reclaiming a. R3 EOF -> wrap without an assignment. R4 next
+    // poll -> a remains recoverable. Cursors are disposable positions, never
+    // permission, ownership or completion evidence; no model Run is created.
+    let repo = Arc::new(
+        awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
+            .await
+            .unwrap(),
+    );
+    for id in ["a-pending", "b-pending"] {
+        create(repo.as_ref(), externally_placed(id, "preparing", true)).await;
+    }
+    let target = awaken_session_execution_contract::SessionRealizationTarget {
+        owner: "worker".into(),
+        runtime_incarnation: "worker:1:boot".into(),
+        lease_expires_at_unix_ms: u64::MAX,
+        reassign_existing_lease: false,
+    };
+    let observations = Arc::new(RecordingWorkerObservations::default());
+    observations.replace(vec![terminal_cleanup_worker(
+        &target,
+        terminal_cleanup_manifest(),
+    )]);
+    let application = configured_application(
+        Arc::new(NoopRuntime),
+        SessionPersistence::new(repo.clone(), system_clock()),
+        Arc::new(RecordingEnvironmentSource::default()),
+        Default::default(),
+        None,
+        crate::SessionExecutionAdmission::new(
+            Arc::new(crate::ExecutionObservationProbe::default()),
+            observations,
+            Arc::new(FixtureSessionPlacement),
+        ),
+    );
+    let first = application
+        .realizations
+        .claim_next_session_preparation(target.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.session_id.as_str(), "a-pending", "R1");
+    application
+        .realizations
+        .fail_session_realization(awaken_session_execution_contract::FailSessionRealization {
+            session_id: first.session_id.clone(),
+            lease: first.directive.authority.lease.clone(),
+            prepared_resource_revision: None,
+            retryable: true,
+            not_ready: true,
+            source_run_id: None,
+            reason: "fixture provider remains pending".into(),
+            code: None,
+        })
+        .await
+        .unwrap();
+    let pending = repo.get(&first.session_id).await.unwrap();
+    assert!(pending.is_run_free_preparation_candidate(), "C2");
+    let second = application
+        .realizations
+        .claim_next_session_preparation(target.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        second.session_id.as_str(),
+        "b-pending",
+        "R2: no head starvation"
+    );
+    assert_eq!(
+        repo.get(&first.session_id).await.unwrap().revision,
+        pending.revision,
+        "R2: no extra head claim"
+    );
+    assert!(
+        application
+            .realizations
+            .claim_next_session_preparation(target.clone())
+            .await
+            .unwrap()
+            .is_none(),
+        "R3: bounded end-of-page wrap"
+    );
+    let again = application
+        .realizations
+        .claim_next_session_preparation(target)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        again.session_id, first.session_id,
+        "R4: obligation retained"
+    );
+}
 
 struct SelectiveSessionPlacement;
 
@@ -184,9 +398,16 @@ fn externally_placed(id: &str, state: &str, run_free: bool) -> PersistedSession 
         panic!("frozen fixture")
     };
     baseline.runtime_placement = SessionRuntimePlacement::Worker;
+    if state == "idle" {
+        // Completed empty fixtures have no physical binding because their
+        // declared policy is deferred. Legacy missing eager bindings have an
+        // explicit recovery row below; Idle alone is no physical proof.
+        baseline.environment.sandbox_provisioning =
+            awaken_provisioning_contract::SandboxProvisioning::OnToolUse;
+    }
     if run_free {
         // W1: set the legal request through its existing assignment owner;
-        // completed Idle history still keeps the flag without gaining demand.
+        // completed deferred Idle history keeps the flag without gaining demand.
         let mut aggregate = awaken_session_contract::SessionAggregate::try_from(session)
             .expect("valid external preparation fixture");
         aggregate

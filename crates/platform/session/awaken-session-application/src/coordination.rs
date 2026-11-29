@@ -13,6 +13,8 @@
 
 mod task_attention;
 
+mod model_admission;
+
 use crate::SessionRootReads as _;
 use awaken_agent_contract::agent::run::{Id as RunId, RunState};
 use awaken_agent_contract::agent::thread::Id as ThreadId;
@@ -322,6 +324,7 @@ impl SessionCoordination {
                 &command.session_id,
                 &command.source_thread_id.0,
                 &command.source_run_id,
+                None,
             )
             .await?
             .ok_or_else(|| RunError::bad_request("settled Agent Run was not committed"))?;
@@ -500,7 +503,7 @@ impl SessionCoordination {
         let fence = coordination_reads
             .session_thread_tool_reply_fence(&command)
             .await?;
-        if !fence.already_applied
+        if fence.is_fresh()
             && let SessionThreadTarget::Child(child_thread_id) = &command.target
         {
             self.validate_coordinated_thread(&command.session_id, child_thread_id)
@@ -513,9 +516,36 @@ impl SessionCoordination {
                 return Err(RunError::bad_request("Agent Thread is archived"));
             }
         }
+        if fence.observation == awaken_session_contract::SessionThreadToolReplyObservation::Staged
+            && matches!(
+                fence.activity,
+                awaken_session_contract::SessionThreadToolReplyActivity::Session { .. }
+            )
+        {
+            let (_, original_epoch) = self
+                .activities
+                .recover_activity_for_operation(
+                    &command.session_id,
+                    &command.activity_operation_id(),
+                    Some((
+                        &command.target.thread_id(&command.session_id),
+                        &command.expected_run_id,
+                    )),
+                )
+                .await
+                .map_err(crate::SessionActivityError::run_error)?
+                .ok_or_else(|| {
+                    RunError::unavailable("original staged reply activity receipt is unavailable")
+                })?;
+            if fence.activity.prior_epoch() != Some(original_epoch) {
+                return Err(RunError::unavailable(
+                    "staged reply activity differs from its original operation receipt",
+                ));
+            }
+        }
         let operation_id = command.activity_operation_id();
         let session_id = command.session_id.clone();
-        let session_activity_epoch = if fence.already_applied {
+        let session_activity_epoch = if !fence.is_fresh() {
             None
         } else {
             match fence.activity {
@@ -601,6 +631,60 @@ impl SessionCoordination {
             tool_use_id,
             resume,
             Some(sink),
+        )
+        .await
+    }
+
+    /// Reattach a reconnecting observer to the in-flight Run of a Session its
+    /// caller owns ([`crate::run_observation`]). Nothing is admitted, activated
+    /// or cancelled; ownership was decided when `access` was minted.
+    pub(crate) async fn observe_in_flight_owned_session_run(
+        &self,
+        access: &crate::SessionAccess,
+        after_message_id: Option<&str>,
+        observer: std::sync::Arc<awaken_runtime_contract::runs::EventForwardingSink>,
+    ) -> Result<Option<crate::run_observation::ObservedRun>, RunError> {
+        let session_id = access.session_id().clone();
+        // Subscribe before the committed read: a preview published in between
+        // is in the subscription's backlog or its live tail, never lost.
+        let live = self
+            .coordination
+            .subscribe_session_thread_live(&session_id, session_id.as_str())
+            .await?;
+        let thread_reads = self.thread_reads.clone();
+        let read_session = session_id.clone();
+        let queries = self.queries.clone();
+        let admitted_session = session_id.clone();
+        crate::run_observation::observe_in_flight(
+            move || {
+                let thread_reads = thread_reads.clone();
+                let session_id = read_session.clone();
+                async move {
+                    thread_reads
+                        .session_thread_recovery_snapshot(&session_id, session_id.as_str())
+                        .await
+                }
+            },
+            // Admission commits the Session activity before the Worker's first
+            // Thread commit; the root names that Run in the meantime.
+            move || {
+                let queries = queries.clone();
+                let session_id = admitted_session.clone();
+                async move {
+                    let session = queries
+                        .session(&session_id)
+                        .await
+                        .map_err(crate::session_repository_error)?;
+                    Ok(crate::run_observation::admitted_session_run(
+                        &session,
+                        &session_id,
+                    ))
+                }
+            },
+            live,
+            after_message_id,
+            observer,
+            crate::run_observation::IN_FLIGHT_RECONCILIATION_INTERVAL,
         )
         .await
     }
@@ -741,11 +825,30 @@ impl SessionCoordination {
         preparation: awaken_session_execution_contract::PreparedSessionRunActivity,
         commit: &dyn crate::SessionRootCommit,
     ) -> Result<SessionRunActivityAdmission, RunError> {
+        self.admit_prepared_session_run_activity_using(
+            self.activities.as_ref(),
+            session_id,
+            run_id,
+            mode,
+            preparation,
+            commit,
+        )
+        .await
+    }
+
+    pub(crate) async fn admit_prepared_session_run_activity_using(
+        &self,
+        activities: &crate::SessionActivities,
+        session_id: &awaken_session_types::SessionId,
+        run_id: &RunId,
+        mode: SessionRunActivityAdmissionMode,
+        preparation: awaken_session_execution_contract::PreparedSessionRunActivity,
+        commit: &dyn crate::SessionRootCommit,
+    ) -> Result<SessionRunActivityAdmission, RunError> {
         let operation = session_run_activity_operation_id(session_id, run_id);
         let thread = ThreadId(session_id.to_string());
         let admitted = async {
-            if let Some(epoch) = self
-                .activities
+            if let Some(epoch) = activities
                 .recover_activity_epoch_using(
                     session_id,
                     &operation,
@@ -766,7 +869,7 @@ impl SessionCoordination {
                     "prepared activity has no current execution revision or receipt",
                 ))
             })?;
-            self.activities
+            activities
                 .commit_prepared_run_activity_using(
                     session_id,
                     &operation,
@@ -835,102 +938,16 @@ impl SessionCoordination {
         run_id: &RunId,
         commit: &dyn crate::SessionRootCommit,
     ) -> Result<bool, RunError> {
-        let thread_reads = self.thread_reads.as_ref();
-
-        let session = self
-            .queries
-            .session(session_id)
-            .await
-            .map_err(|error| RunError::unavailable(error.to_string()))?;
-        if session.is_terminal() {
-            return Err(RunError::bad_request(
-                "a terminal Session cannot admit model requests",
-            ));
-        }
-        let snapshot = thread_reads
-            .session_thread_recovery_snapshot(session_id, &thread_id.0)
-            .await?
-            .ok_or_else(|| {
-                RunError::bad_request(
-                    "model-request admission does not identify a committed Session Thread",
-                )
-            })?;
-        if snapshot.latest_run_id.as_ref() != Some(run_id)
-            || !snapshot
-                .run_record(run_id)
-                .map_err(|error| RunError::internal(error.to_string()))?
-                .is_some_and(|run| matches!(run.state, RunState::Running | RunState::Awaiting))
-        {
-            return Err(RunError::bad_request(
-                "model-request admission does not identify the latest live Run",
-            ));
-        }
-        // Runtime commits its input before entering this gate. Wake the sole
-        // recovery owner while inference is still running, rather than waiting
-        // for the completion observer or its scheduled recovery scan. An
-        // already anchored input needs no further publication wakeups here.
-        let needs_reconciliation = thread_id.0 == session_id.as_str()
-            && session.event_batches.iter().any(|batch| {
-                batch.events.iter().any(|entry| {
-                    !entry.processed
-                        && entry.projection_anchor.is_none()
-                        && matches!(
-                            &entry.event,
-                            awaken_session_contract::SessionEventCommand::UserMessage {
-                                run_id: pending_run, ..
-                            } if pending_run == run_id
-                        )
-                })
-            });
-        let usage = self
-            .observations
-            .session_usage_for_model_request(session_id.as_str(), &thread_id.0)
-            .await?;
-        let operation_id =
-            crate::SessionLifecycle::budget_usage_observation_id(&session, &thread_id.0, &usage)
-                .map_err(RunError::from)?;
-        let admission_error = |error| match error {
-            crate::SessionMutationError::Admission(error) => error.into(),
-            error => {
-                RunError::unavailable(format!("Session budget admission is unavailable: {error}"))
-            }
-        };
-        for attempt in 0..crate::mutation::ROOT_CAS_ATTEMPTS {
-            let outcome = match self
-                .lifecycle
-                .reconcile_managed_budget_usage_with_commit(
-                    session_id,
-                    &operation_id,
-                    usage.clone(),
-                    commit,
-                )
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(crate::SessionMutationError::NotApplied(_))
-                    if attempt + 1 < crate::mutation::ROOT_CAS_ATTEMPTS =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(admission_error(error)),
-            };
-            if !commit
-                .validate(&outcome.session.session_id, outcome.session.revision)
-                .await
-                .map_err(admission_error)?
-            {
-                // Reconcile the same observation against the new revision.
-                // Typed claim and Work refusals already leave through `?`.
-                continue;
-            }
-            // A cold observation is not permission to schedule root recovery. The
-            // same final admission must succeed before this synchronous wake.
-            if needs_reconciliation {
-                self.lifecycle.request_reconciliation();
-            }
-            return Ok(outcome.session.budget.can_admit_model_request());
-        }
-        Err(admission_error(crate::SessionMutationError::Conflict))
+        self.admit_model_request_with_mutations(
+            session_id,
+            thread_id,
+            run_id,
+            self.mutations.as_ref(),
+            commit,
+            None,
+        )
+        .await
+        .map(|completion| completion.finish())
     }
 }
 
@@ -949,25 +966,6 @@ fn activity_admission_result(
             Ok(SessionRunActivityAdmission::Rejected)
         }
         Err(error) => Err(error),
-    }
-}
-
-#[async_trait::async_trait]
-impl awaken_session_execution_contract::ConditionalSessionModelAdmission for SessionCoordination {
-    async fn admit_session_model_request_conditionally(
-        &self,
-        session_id: &awaken_session_types::SessionId,
-        thread_id: &ThreadId,
-        run_id: &RunId,
-        condition: &awaken_session_types::SessionPublicationCondition,
-    ) -> Result<bool, RunError> {
-        let commit = crate::mutation::ConditionalSessionRootCommit {
-            mutations: self.mutations.as_ref(),
-            session: session_id,
-            condition,
-        };
-        self.admit_session_model_request_with_commit(session_id, thread_id, run_id, &commit)
-            .await
     }
 }
 
@@ -1317,10 +1315,11 @@ impl SessionAgentCoordination for SessionCoordination {
                 .await?;
             if !retained_user_event {
                 self.lifecycle
-                    .acknowledge_activity_settlement(
+                    .settle_activity_observed(
                         &command.session_id,
                         command.session_activity_epoch,
                         Some(observation),
+                        Some(&snapshot),
                     )
                     .await
                     .map_err(crate::SessionActivityError::run_error)?;
@@ -1398,7 +1397,7 @@ impl SessionAgentCoordination for SessionCoordination {
         {
             return Ok(());
         }
-        let (_, state, observation) = self.committed_agent_boundary(&command).await?;
+        let (snapshot, state, observation) = self.committed_agent_boundary(&command).await?;
         let observation = observation.ok_or_else(|| {
             self.lifecycle.request_reconciliation();
             RunError::unavailable(
@@ -1414,6 +1413,7 @@ impl SessionAgentCoordination for SessionCoordination {
                 session_agent_run_boundary(&state).ok_or_else(|| {
                     RunError::bad_request("invalid committed settlement boundary")
                 })?,
+                Some(&snapshot),
             )
             .await
             .map_err(crate::SessionActivityError::run_error)?;
@@ -1506,10 +1506,55 @@ impl crate::ProfiledSessionReplies for SessionCoordination {
                 RunError::bad_request("exact Run identity is required"),
             ));
         }
-        self.streaming_runs
+        // Committed Thread truth answers a replay before dispatch control: only
+        // `Ended(Cancelled)` acknowledges it, and a natural terminal is never
+        // reported as a cancellation. Absence or an unavailable read keeps the
+        // original dispatch owner's decision.
+        let cancelled = |state: &awaken_agent_contract::agent::run::RunState| {
+            *state
+                == awaken_agent_contract::agent::run::RunState::Ended(
+                    awaken_agent_contract::agent::run::EndCause::Cancelled,
+                )
+        };
+        if let Ok(Some((_, record))) = self
+            .run_admissions
+            .require_primary_run_membership(session_id, run_id)
+            .await
+        {
+            if cancelled(&record.state) {
+                return Ok(());
+            }
+            if record.state.is_terminal() {
+                return Err(SessionProjectionRecoveryError::Rejected(
+                    RunError::bad_request("Run already ended without cancellation"),
+                ));
+            }
+        }
+        match self
+            .streaming_runs
             .cancel_session_run(session_id, run_id)
             .await
-            .map_err(SessionProjectionRecoveryError::Rejected)
+        {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // A settled-row race is success only with the same exact
+                // committed Cancelled postcondition; other terminals, absent
+                // records and read failures keep the original refusal.
+                if matches!(
+                    error.kind,
+                    awaken_runtime_contract::runs::RunErrorKind::BadRequest
+                        | awaken_runtime_contract::runs::RunErrorKind::Conflict
+                ) && self
+                    .run_admissions
+                    .require_primary_run_membership(session_id, run_id)
+                    .await
+                    .is_ok_and(|member| member.is_some_and(|(_, record)| cancelled(&record.state)))
+                {
+                    return Ok(());
+                }
+                Err(SessionProjectionRecoveryError::Rejected(error))
+            }
+        }
     }
 
     /// Authorize the native primary-Run reply, then delegate the exact command

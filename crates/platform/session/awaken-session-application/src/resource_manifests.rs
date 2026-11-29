@@ -54,10 +54,9 @@ fn resource_manifest_idempotency_record(
 #[derive(Clone, Debug)]
 pub struct ReplaceSessionResourceManifest {
     pub resources: ResolvedSessionResources,
-    /// Optimistic fence for the Resource sub-aggregate, not the Session root.
-    /// Runtime realization lease renewals advance the root revision without
-    /// changing this generation and therefore must not starve Resource writes.
-    pub expected_resource_revision: Option<u64>,
+    /// Strong desired-selection fence, not the Runtime generation or Session
+    /// lease revision. Same-generation edits conflict; lease progress does not.
+    pub expected_resource_version: Option<String>,
     pub idempotency_key: Option<String>,
     pub request_fingerprint: String,
 }
@@ -290,9 +289,11 @@ impl SessionResourceManifests {
         if session.is_terminal() {
             return Err(SessionResourceManifestError::Terminal);
         }
+        let observed_version = resource_version(&session)?;
         if command
-            .expected_resource_revision
-            .is_some_and(|expected| expected != session.resources.revision)
+            .expected_resource_version
+            .as_deref()
+            .is_some_and(|expected| expected != observed_version)
         {
             return Err(SessionResourceManifestError::Conflict);
         }
@@ -427,7 +428,7 @@ pub(crate) const MEMORY_STORE_CREATE_ONLY: &str = "memory stores can only be att
 pub struct SessionResourceManifestRequest {
     pub inputs: Vec<SessionInputRequest>,
     /// Optimistic fence for the Resource sub-aggregate.
-    pub expected_resource_revision: Option<u64>,
+    pub expected_resource_version: Option<String>,
     pub idempotency_key: Option<String>,
     pub request_fingerprint: String,
 }
@@ -461,16 +462,22 @@ async fn read_resource_root(
     Ok((owner_scope, session))
 }
 
+fn resource_version(session: &PersistedSession) -> Result<String, SessionResourceManifestError> {
+    session.resources.mutation_fingerprint().map_err(|error| {
+        SessionResourceManifestError::Rejected(RunError::internal(error.to_string()))
+    })
+}
+
 /// Item verbs replace the whole desired manifest fenced by the Resource
-/// revision they read; they configure no Repository participant.
+/// selection version they read; they configure no Repository participant.
 fn item_verb_manifest(
     desired: ResolvedSessionResources,
-    read_revision: u64,
+    read_version: String,
 ) -> ReplaceSessionResourceManifest {
     ReplaceSessionResourceManifest {
         request_fingerprint: stable_fingerprint(&desired),
         resources: desired,
-        expected_resource_revision: Some(read_revision),
+        expected_resource_version: Some(read_version),
         idempotency_key: None,
     }
 }
@@ -481,7 +488,7 @@ impl SessionResourceManifests {
     /// | Rule | Cause | Effect |
     /// |---|---|---|
     /// | M1 | exact idempotent replay | the recorded outcome; no lowering |
-    /// | M2 | expected Resource revision differs | `Conflict`; no lowering |
+    /// | M2 | expected Resource selection version differs | `Conflict`; no lowering |
     /// | M3 | profiled (non-managed) mutation policy | rejected; no lowering |
     /// | M4 | lowering or the root command fails | the configured Repository prefix is compensated; the first error |
     /// | M5 | accepted | the committed outcome |
@@ -498,9 +505,11 @@ impl SessionResourceManifests {
             return Ok(outcome);
         }
         let (owner_scope, persisted) = read_resource_root(&self.mutations, session_id).await?;
+        let observed_version = resource_version(&persisted)?;
         if request
-            .expected_resource_revision
-            .is_some_and(|expected| expected != persisted.resources.revision)
+            .expected_resource_version
+            .as_deref()
+            .is_some_and(|expected| expected != observed_version)
         {
             return Err(SessionResourceManifestError::Conflict);
         }
@@ -526,7 +535,7 @@ impl SessionResourceManifests {
             session_id,
             ReplaceSessionResourceManifest {
                 resources,
-                expected_resource_revision: request.expected_resource_revision,
+                expected_resource_version: request.expected_resource_version,
                 idempotency_key: request.idempotency_key,
                 request_fingerprint: request.request_fingerprint,
             },
@@ -568,7 +577,7 @@ impl SessionResourceManifests {
             ));
         };
         let (owner_scope, persisted) = read_resource_root(&self.mutations, session_id).await?;
-        let read_revision = persisted.resources.revision;
+        let read_version = resource_version(&persisted)?;
         let current = persisted.resources.desired().clone();
         let mount = normalized_mount(&request.mount_path);
         if let Some(existing) = current.inputs().iter().find(|input| {
@@ -585,7 +594,7 @@ impl SessionResourceManifests {
             let binding_id = existing.binding_id.clone();
             let outcome = Box::pin(self.replace_session_resource_manifest(
                 session_id,
-                item_verb_manifest(current, read_revision),
+                item_verb_manifest(current, read_version),
             ))
             .await?;
             if !outcome
@@ -635,7 +644,7 @@ impl SessionResourceManifests {
             .map_err(SessionResourceManifestError::Rejected)?;
         let outcome = Box::pin(self.replace_session_resource_manifest(
             session_id,
-            item_verb_manifest(desired, read_revision),
+            item_verb_manifest(desired, read_version),
         ))
         .await?;
         Ok(SessionResourceAttachment {
@@ -669,7 +678,7 @@ impl SessionResourceManifests {
         let (desired, _) = current.detach(binding_id).map_err(rejected)?;
         Box::pin(self.replace_session_resource_manifest(
             session_id,
-            item_verb_manifest(desired, persisted.resources.revision),
+            item_verb_manifest(desired, resource_version(&persisted)?),
         ))
         .await
     }

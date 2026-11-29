@@ -18,7 +18,7 @@ use crate::archive_intent::unattempted_profiled_archive_witness;
 use crate::mutation::ROOT_CAS_ATTEMPTS;
 use crate::realization::{
     LOCAL_SESSION_REALIZATION_LEASE_MS, begin_refusal, lease_integrity_refusal, mutation_control,
-    repository_control, unavailable, validate_realization_target,
+    repository_control, unavailable,
 };
 
 /// Selector for the one terminal-assignment claim algorithm. External Workers
@@ -530,7 +530,7 @@ impl SessionTerminalCleanups {
         target: awaken_session_execution_contract::SessionRealizationTarget,
         after_session_id: Option<&awaken_session_types::SessionId>,
     ) -> Result<Option<SessionTerminalCleanupAssignment>, SessionRealizationControlFailure> {
-        validate_realization_target(&target, self.clock.now_ms())?;
+        target.validate_at(self.clock.now_ms())?;
         if target.reassign_existing_lease {
             return Err(SessionRealizationControlFailure::Invalid(
                 "terminal cleanup recovery claims cannot reassign a live logical owner".into(),
@@ -652,7 +652,7 @@ impl SessionTerminalCleanups {
             lease_expires_at_unix_ms,
             reassign_existing_lease: false,
         };
-        validate_realization_target(&target, self.clock.now_ms())?;
+        target.validate_at(self.clock.now_ms())?;
         for attempt in 0..ROOT_CAS_ATTEMPTS {
             let owner_scope = admission
                 .enter(|| mutations.owner(session_id))

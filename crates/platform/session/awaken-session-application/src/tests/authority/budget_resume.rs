@@ -286,7 +286,7 @@ async fn raised_budget_resumes_only_the_original_run_once_with_stable_identity()
 
     // B4/O1: the continuation settles; a later replay cannot reopen it.
     app.lifecycle
-        .settle_activity_observed(&session_id, epoch, None)
+        .settle_activity_observed(&session_id, epoch, None, None)
         .await
         .expect("B4 settle continuation");
     let settled = repo.get(&session_id).await.unwrap();

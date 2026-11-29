@@ -13,6 +13,27 @@ use awaken_session_types::SessionId;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+fn one_minor_budget() -> SessionBudgetState {
+    SessionBudgetState::active(
+        1,
+        ManagedListPriceSnapshot {
+            snapshot_id: "settlement-prices-v1".into(),
+            version: 1,
+            effective_at_unix_ms: 1,
+            arithmetic_version: 1,
+            model_rates: BTreeMap::from([(
+                "model".into(),
+                ManagedTokenListRates {
+                    input_micros_per_million: 1_000_000,
+                    ..Default::default()
+                },
+            )]),
+            runtime_rates: Default::default(),
+            fingerprint: "settlement-prices-v1-fingerprint".into(),
+        },
+    )
+}
+
 #[tokio::test]
 async fn budget_settlement_keeps_failed_and_response_lost_cas_on_the_original_root() {
     // B10 cause/effect graph: C1 the existing decorator fails before commit or
@@ -36,24 +57,7 @@ async fn budget_settlement_keeps_failed_and_response_lost_cas_on_the_original_ro
         let repository = Arc::new(FaultingSessionRepository::new(store.clone()));
         let id = SessionId::from(format!("budget-settlement-{rule}"));
         let mut session = persisted(id.as_str(), false, "idle");
-        session.budget = SessionBudgetState::active(
-            1,
-            ManagedListPriceSnapshot {
-                snapshot_id: "settlement-prices-v1".into(),
-                version: 1,
-                effective_at_unix_ms: 1,
-                arithmetic_version: 1,
-                model_rates: BTreeMap::from([(
-                    "model".into(),
-                    ManagedTokenListRates {
-                        input_micros_per_million: 1_000_000,
-                        ..Default::default()
-                    },
-                )]),
-                runtime_rates: Default::default(),
-                fingerprint: "settlement-prices-v1-fingerprint".into(),
-            },
-        );
+        session.budget = one_minor_budget();
         create(store.as_ref(), session).await;
         // The same decorator enters the existing constructor before sharing;
         // only its original one-shot fault flag is armed after construction.
@@ -138,4 +142,5 @@ async fn budget_settlement_keeps_failed_and_response_lost_cas_on_the_original_ro
     }
 }
 
+mod model_completion;
 mod operation_identity;

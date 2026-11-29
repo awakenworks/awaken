@@ -74,6 +74,16 @@ awaken_session_execution_contract::neutral_role!(CapabilityRuntime for Recording
 
 #[async_trait::async_trait]
 impl awaken_session_execution_contract::RealizationRuntime for RecordingCreateRuntime {
+    async fn bind_run_free_realization_driver(
+        &self,
+        permit: awaken_session_execution_contract::SessionRealizationPermit,
+    ) -> Result<
+        awaken_session_execution_contract::SessionRealizationPermit,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        Ok(permit)
+    }
+
     fn observe_realization_request(
         &self,
     ) -> Result<awaken_lease_contract::authority::AuthorityProofStarted, RunError> {
@@ -659,6 +669,16 @@ impl awaken_session_application_contract::SessionWorkerLeases for AdmissionEnvir
         awaken_runtime_contract::runs::RunError,
     > {
         Ok(None)
+    }
+
+    // This fixture models no Work row; Held never waives Work.
+    async fn observe_session_work(
+        &self,
+        _: &str,
+        _: &awaken_session_types::SessionId,
+    ) -> Result<awaken_session_types::SessionWorkRowState, awaken_runtime_contract::runs::RunError>
+    {
+        Ok(awaken_session_types::SessionWorkRowState::Held)
     }
 
     async fn release_session(
@@ -3018,3 +3038,6 @@ impl awaken_resource_contract::MemoryInvalidator for RecordingMemoryInvalidator 
 }
 
 mod selected_profile_port;
+
+#[path = "creation/replay_preparation.rs"]
+mod replay_preparation;

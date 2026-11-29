@@ -381,6 +381,7 @@ async fn late_boundary_settles_activity_without_claiming_a_pre_admission_commit(
                 &SessionId::from(id.as_str()),
                 epoch,
                 Some(observation.clone()),
+                None,
             )
             .await
             .expect("R1/R2 exact admitted epoch settles");
@@ -397,7 +398,12 @@ async fn late_boundary_settles_activity_without_claiming_a_pre_admission_commit(
         );
         let replay = app
             .lifecycle()
-            .settle_activity_observed(&SessionId::from(id.as_str()), epoch, Some(observation))
+            .settle_activity_observed(
+                &SessionId::from(id.as_str()),
+                epoch,
+                Some(observation),
+                None,
+            )
             .await
             .expect("R3 exact replay stutters");
         assert_eq!(
@@ -461,6 +467,7 @@ async fn user_event_boundary_before_admission_refuses_without_settlement() {
                 observation,
                 &run,
                 awaken_session_contract::SessionAgentRunBoundary::Awaiting,
+                None,
             )
             .await
             .expect_err("R1/R2 cannot claim a pre-admission User Event commit");
@@ -511,6 +518,7 @@ async fn transferred_activity_fences_a_late_distinct_boundary_before_conflict_va
             &SessionId::from(session_id),
             first_epoch,
             Some(observation(10)),
+            None,
         )
         .await
         .expect("A1 closes with X");
@@ -528,6 +536,7 @@ async fn transferred_activity_fences_a_late_distinct_boundary_before_conflict_va
             &SessionId::from(session_id),
             first_epoch,
             Some(observation(20)),
+            None,
         )
         .await
         .expect("A3/E1 stale distinct boundary is fenced");
@@ -593,7 +602,7 @@ async fn cancellation_before_external_realization_settles_without_a_runtime_inte
 
     let settled = app
         .lifecycle()
-        .settle_activity_observed(&SessionId::from(session_id), epoch, Some(observation))
+        .settle_activity_observed(&SessionId::from(session_id), epoch, Some(observation), None)
         .await
         .expect("P1 cancellation boundary settles the admitted activity");
     assert!(settled.active_activity_epochs.is_empty(), "P1/E1");
@@ -694,6 +703,7 @@ async fn run_activity_fence_decision_table() {
                 &awaken_session_types::SessionId::from("activity-oldest-first"),
                 epochs[0],
                 None,
+                None,
             )
             .await
             .expect("A2 oldest completion");
@@ -715,6 +725,7 @@ async fn run_activity_fence_decision_table() {
             .settle_activity_observed(
                 &awaken_session_types::SessionId::from("activity-oldest-first"),
                 epochs[1],
+                None,
                 None,
             )
             .await
@@ -749,6 +760,7 @@ async fn run_activity_fence_decision_table() {
                 &awaken_session_types::SessionId::from("activity-newest-first"),
                 reverse_epochs[1],
                 None,
+                None,
             )
             .await
             .expect("A4 newest completion");
@@ -768,6 +780,7 @@ async fn run_activity_fence_decision_table() {
                 &awaken_session_types::SessionId::from("activity-newest-first"),
                 reverse_epochs[1],
                 None,
+                None,
             )
             .await
             .expect("A6 duplicate completion");
@@ -778,6 +791,7 @@ async fn run_activity_fence_decision_table() {
                 &awaken_session_types::SessionId::from("activity-newest-first"),
                 u64::MAX,
                 None,
+                None,
             )
             .await
             .expect("A6 unknown completion");
@@ -787,6 +801,7 @@ async fn run_activity_fence_decision_table() {
             .settle_activity_observed(
                 &awaken_session_types::SessionId::from("activity-newest-first"),
                 reverse_epochs[0],
+                None,
                 None,
             )
             .await
@@ -840,6 +855,7 @@ async fn run_activity_fence_decision_table() {
             .settle_activity_observed(
                 &awaken_session_types::SessionId::from("activity-oldest-first"),
                 running.activity_epoch,
+                None,
                 None,
             )
             .await
@@ -948,7 +964,8 @@ async fn run_activity_fence_decision_table() {
                 .settle_activity_observed(
                     &awaken_session_types::SessionId::from("activity-preparing"),
                     0,
-                    None
+                    None,
+                    None,
                 )
                 .await
                 .expect("A7 stale settlement"),

@@ -60,6 +60,11 @@ fn grammar_only_accepts(inputs: &[SessionEventInput]) -> bool {
             .iter()
             .all(|block| matches!(block, ContentBlock::Text { .. })),
         SessionEventInput::DefineOutcome { .. } => true,
+        // Closed data grammar is not installed operator execution authority;
+        // production admission must still prove its frozen Run/source contract.
+        SessionEventInput::RunOperator { run_id, input } => {
+            !run_id.0.trim().is_empty() && input.validate().is_ok()
+        }
         SessionEventInput::ToolReply(reply) => !reply.runtime_tool_use_id.is_empty(),
         SessionEventInput::Interrupt(interrupt) => interrupt
             .targets

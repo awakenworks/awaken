@@ -1,5 +1,6 @@
 // @formal entrypoint session_creation.work_projection_is_disposable_repairable_and_non_authoritative
 // @formal entrypoint session_work.only_a_claimed_nonterminal_run_may_revive_stopped_work
+// @formal entrypoint session_work.terminal_control_waives_only_unacquirable_work_of_a_terminal_session
 //! Session Work: the durable Session's projection into the Environment's
 //! WorkQueue and the Session-owned permission to lease that Work.
 //!
@@ -63,6 +64,59 @@ impl SessionWorkAssignments {
             roots: self.repository.clone(),
             leases: self.leases.clone(),
         }
+    }
+
+    pub(crate) fn original_persistence(
+        &self,
+    ) -> awaken_session_application_contract::ClaimedSessionPersistence {
+        awaken_session_application_contract::ClaimedSessionPersistence::session(
+            self.repository.clone(),
+            self.leases.clone(),
+        )
+    }
+
+    async fn acquire_session_work_from(
+        &self,
+        repository: &dyn SessionRepository,
+        leases: &dyn SessionWorkerLeases,
+        session_id: &SessionId,
+        worker_owner: &str,
+        acquisition: SessionWorkAcquisition,
+    ) -> Result<SessionWorkOwnership, RunError> {
+        let renewal = awaken_session_application_contract::acquire_session_work_without_wake(
+            repository,
+            leases,
+            session_id,
+            worker_owner,
+            acquisition,
+        )
+        .await?;
+        let Some((environment_id, terminal)) = renewal.environment else {
+            return Ok(renewal.ownership);
+        };
+        // A live Session's cancelled row revives its stopped Work exactly as
+        // the claimed Run it resolves to; a terminal Session never revives.
+        if !awaken_session_application_contract::session_work_revival_is_authorized(
+            acquisition.for_session(terminal),
+            terminal,
+            !matches!(renewal.ownership, SessionWorkOwnership::Unowned),
+        ) {
+            return Ok(renewal.ownership);
+        }
+        // A predecessor may retire the stable Session Work item after a
+        // successor admission already attempted to wake it. The authenticated,
+        // claimed successor Run is itself a durable wake intent: revive through
+        // the one WorkQueue path and retry acquisition exactly once. Terminal
+        // Sessions are excluded above and can never be resurrected here.
+        self.assignment
+            .wake_session(&environment_id, session_id)
+            .await?;
+        Ok(leases
+            .acquire_session(&environment_id, session_id, worker_owner)
+            .await?
+            .map(SessionWorkGrant::from_transfer)
+            .map(SessionWorkOwnership::Leased)
+            .unwrap_or(SessionWorkOwnership::Unowned))
     }
 
     /// Project one durable Session into its WorkQueue item. Returns whether a
@@ -190,28 +244,9 @@ impl SessionWorkAssignments {
                 ))
             })
     }
-
-    async fn self_hosted_work_environment(
-        &self,
-        session_id: &SessionId,
-    ) -> Result<Option<(String, bool)>, RunError> {
-        let session = match self.repository.get(session_id).await {
-            Ok(session) => session,
-            Err(SessionRepositoryError::NotFound) => return Ok(None),
-            Err(error) => return Err(RunError::unavailable(error.to_string())),
-        };
-        Ok(session_work_environment(&session))
-    }
 }
 
-/// The existing Session-owned Work topology projection, reused by composed persistence.
-#[must_use]
-pub fn session_work_environment(session: &PersistedSession) -> Option<(String, bool)> {
-    session
-        .baseline
-        .work_environment_id()
-        .map(|environment| (environment.to_owned(), session.is_terminal()))
-}
+pub use awaken_session_application_contract::session_work_environment_of as session_work_environment;
 
 pub(crate) async fn dispatch_session_work(
     assignments: &dyn SessionWorkerAssignment,
@@ -335,79 +370,38 @@ impl awaken_session_application_contract::SessionWorkerLeaseAuthority for Sessio
         worker_owner: &str,
         acquisition: SessionWorkAcquisition,
     ) -> Result<SessionWorkOwnership, RunError> {
-        let session = match self.repository.get(session_id).await {
-            Ok(session) => session,
-            Err(SessionRepositoryError::NotFound) => {
-                return Ok(SessionWorkOwnership::NotRequired);
-            }
-            Err(error) => return Err(RunError::unavailable(error.to_string())),
-        };
-        let Some((environment_id, terminal)) = session_work_environment(&session) else {
-            return Ok(SessionWorkOwnership::NotRequired);
-        };
-        if !acquisition.may_take_dispatched_work() {
-            return Ok(
-                match self
-                    .leases
-                    .renew_session(&environment_id, session_id, worker_owner)
-                    .await?
-                {
-                    Some(lease) => {
-                        SessionWorkOwnership::Leased(SessionWorkGrant::from_transfer(lease))
-                    }
-                    // The lease renewal alone is no Environment effect: an
-                    // idle source keeps its exact generation alive for its
-                    // own checkpoint while its stopped Work stays stopped.
-                    None if acquisition.renews_lease_only()
-                        && awaken_session_contract::idle_source_lease_outlives_session_work(
-                            &session,
-                        ) =>
-                    {
-                        SessionWorkOwnership::NotRequired
-                    }
-                    None => SessionWorkOwnership::Unowned,
-                },
-            );
-        }
-        let acquired = if acquisition == SessionWorkAcquisition::ClaimedPreparation {
-            self.leases
-                .acquire_preparation_session(&environment_id, session_id, worker_owner)
-                .await?
-        } else {
-            self.leases
-                .acquire_session(&environment_id, session_id, worker_owner)
-                .await?
-        };
-        if !awaken_session_application_contract::session_work_revival_is_authorized(
+        self.acquire_session_work_from(
+            self.repository.as_ref(),
+            self.leases.as_ref(),
+            session_id,
+            worker_owner,
             acquisition,
-            terminal,
-            acquired.is_some(),
-        ) {
-            return Ok(acquired
-                .map(SessionWorkGrant::from_transfer)
-                .map(SessionWorkOwnership::Leased)
-                .unwrap_or(SessionWorkOwnership::Unowned));
-        }
-        // A predecessor may retire the stable Session Work item after a
-        // successor admission already attempted to wake it. The authenticated,
-        // claimed successor Run is itself a durable wake intent: revive through
-        // the one WorkQueue path and retry acquisition exactly once. Terminal
-        // Sessions are excluded above and can never be resurrected here.
-        self.assignment
-            .wake_session(&environment_id, session_id)
-            .await?;
-        Ok(self
-            .leases
-            .acquire_session(&environment_id, session_id, worker_owner)
-            .await?
-            .map(SessionWorkGrant::from_transfer)
-            .map(SessionWorkOwnership::Leased)
-            .unwrap_or(SessionWorkOwnership::Unowned))
+        )
+        .await
+    }
+
+    async fn acquire_claimed_session_work(
+        &self,
+        sources: &awaken_session_application_contract::ClaimedSessionPersistence,
+        session_id: &SessionId,
+        worker_owner: &str,
+        acquisition: SessionWorkAcquisition,
+    ) -> Result<SessionWorkOwnership, RunError> {
+        awaken_session_application_contract::renew_claimed_session_work(
+            sources,
+            session_id,
+            worker_owner,
+            acquisition,
+        )
+        .await
     }
 
     async fn release_session_work(&self, lease: &SessionWorkGrant) -> Result<bool, RunError> {
-        let Some((environment_id, _terminal)) = self
-            .self_hosted_work_environment(lease.session_id())
+        let Some((environment_id, _terminal)) =
+            awaken_session_application_contract::session_work_environment(
+                self.repository.as_ref(),
+                lease.session_id(),
+            )
             .await?
         else {
             return Ok(true);

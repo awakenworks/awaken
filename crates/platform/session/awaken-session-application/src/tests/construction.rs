@@ -273,7 +273,7 @@ async fn builder_freezes_execution_services_and_mount_checks_reject_foreign_inst
     ] {
         let probe = Arc::new(ExecutionObservationProbe::default());
         let foreign = Arc::new(ExecutionObservationProbe::default());
-        let dispatch: Arc<dyn awaken_dispatch_contract::DispatchOperationalFeed> = probe.clone();
+        let dispatch: Arc<dyn crate::SessionExecutionDispatch> = probe.clone();
         let workers: Arc<dyn awaken_worker_contract::WorkerIncarnationSource> = probe.clone();
         let placement: Arc<dyn awaken_session_execution_contract::SessionPreparationPlacement> =
             probe.clone();
@@ -305,7 +305,14 @@ async fn builder_freezes_execution_services_and_mount_checks_reject_foreign_inst
         .build()
         .unwrap();
         assert_eq!(clock.0.load(Ordering::SeqCst), 1);
-        assert!(app.execution_admission().verify_dispatch(&dispatch).is_ok());
+        assert!(
+            app.execution_admission()
+                .verify_dispatch(
+                    &(dispatch.clone()
+                        as Arc<dyn awaken_dispatch_contract::DispatchOperationalFeed>)
+                )
+                .is_ok()
+        );
         assert!(
             app.execution_admission()
                 .verify_dispatch(&foreign_dispatch)
@@ -324,7 +331,14 @@ async fn builder_freezes_execution_services_and_mount_checks_reject_foreign_inst
                 accepted
             );
         }
-        assert!(app.execution_admission().verify_dispatch(&dispatch).is_ok());
+        assert!(
+            app.execution_admission()
+                .verify_dispatch(
+                    &(dispatch.clone()
+                        as Arc<dyn awaken_dispatch_contract::DispatchOperationalFeed>)
+                )
+                .is_ok()
+        );
         assert!(
             app.execution_admission()
                 .verify_worker_admission(&workers, &placement)
@@ -551,3 +565,64 @@ fn required_tool_compiler_postgres_preserves_the_frozen_configuration_fixture_ad
 mod frozen_tools;
 mod instance_lifecycle;
 mod rejection_precedence;
+
+// New source capability is explicitly absent in this original read-only
+// fixture. Ordinary observation tests retain their exact feed/counter behavior;
+// an Operator cannot acquire materialization authority from a fake empty read.
+#[cfg(test)]
+#[async_trait::async_trait]
+impl awaken_dispatch_contract::SessionRunAdmissionReads for ExecutionObservationProbe {
+    async fn observe_session_operator_input(
+        &self,
+        _: &awaken_agent_contract::RunId,
+        _: &str,
+    ) -> Result<
+        awaken_dispatch_contract::SessionOperatorInputObservation,
+        awaken_dispatch_contract::DispatchError,
+    > {
+        Err(awaken_dispatch_contract::DispatchError::Rejected(
+            "read-only fixture has no operator source".into(),
+        ))
+    }
+    async fn observe_session_resume_input(
+        &self,
+        _: &awaken_agent_contract::RunId,
+        _: &str,
+        _: &str,
+    ) -> Result<
+        Option<awaken_dispatch_contract::SessionResumeInputObservation>,
+        awaken_dispatch_contract::DispatchError,
+    > {
+        Err(awaken_dispatch_contract::DispatchError::Rejected(
+            "read-only fixture has no delivery source".into(),
+        ))
+    }
+    async fn observe_session_run_admission(
+        &self,
+        _: &awaken_agent_contract::RunId,
+    ) -> Result<
+        awaken_dispatch_contract::SessionRunAdmissionObservation,
+        awaken_dispatch_contract::DispatchError,
+    > {
+        Err(awaken_dispatch_contract::DispatchError::Rejected(
+            "read-only fixture has no frozen Run source".into(),
+        ))
+    }
+}
+#[cfg(test)]
+#[async_trait::async_trait]
+impl awaken_dispatch_contract::Outbox for ExecutionObservationProbe {
+    async fn stage(
+        &self,
+        _: awaken_dispatch_contract::PendingInput,
+    ) -> Result<bool, awaken_dispatch_contract::DispatchError> {
+        Err(awaken_dispatch_contract::DispatchError::Rejected(
+            "read-only fixture cannot stage accepted input".into(),
+        ))
+    }
+    async fn relay(&self) -> Result<usize, awaken_dispatch_contract::DispatchError> {
+        Err(awaken_dispatch_contract::DispatchError::Rejected(
+            "read-only fixture cannot relay input".into(),
+        ))
+    }
+}

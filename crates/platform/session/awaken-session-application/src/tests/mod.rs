@@ -151,6 +151,7 @@ enum ReplyRuntimeOutcome {
 
 struct RecordingReplyRuntime {
     activity: awaken_session_contract::SessionThreadToolReplyActivity,
+    fence_override: Mutex<Option<awaken_session_contract::SessionThreadToolReplyFence>>,
     outcome: ReplyRuntimeOutcome,
     observed_sinks: AtomicUsize,
     deliveries: Mutex<Vec<awaken_session_contract::SessionThreadToolReplyDelivery>>,
@@ -203,6 +204,7 @@ struct RecordingAgentAdmissionRuntime {
     interruptions: Mutex<Vec<(String, awaken_agent_contract::agent::thread::Id)>>,
     boundaries: RecordingBoundaries,
     generic_recovery_available: AtomicBool,
+    exact_recovery_unavailable: AtomicBool,
     lifecycle_visible: AtomicBool,
     source_valid: AtomicBool,
     installed_projections: Mutex<Vec<awaken_session_execution_contract::FrozenSessionProjection>>,
@@ -350,6 +352,7 @@ impl RecordingAgentAdmissionRuntime {
             interruptions: Mutex::new(Vec::new()),
             boundaries: RecordingBoundaries::default(),
             generic_recovery_available: AtomicBool::new(true),
+            exact_recovery_unavailable: AtomicBool::new(false),
             lifecycle_visible: AtomicBool::new(true),
             source_valid: AtomicBool::new(true),
             installed_projections: Mutex::new(Vec::new()),
@@ -581,6 +584,7 @@ impl RecordingReplyRuntime {
             activity: awaken_session_contract::SessionThreadToolReplyActivity::Session {
                 prior_epoch: Some(1),
             },
+            fence_override: Mutex::new(None),
             outcome,
             observed_sinks: AtomicUsize::new(0),
             deliveries: Mutex::new(Vec::new()),
@@ -624,6 +628,23 @@ pub(crate) struct RecordingReferenceIndex {
 
 #[async_trait::async_trait]
 impl awaken_resource_contract::ResourceReferenceIndex for RecordingReferenceIndex {
+    fn prepare_reference_index(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<
+        std::sync::Arc<dyn awaken_resource_contract::ResourceReferenceIndex>,
+        awaken_resource_contract::ResourcePurgeError,
+    > {
+        if resource.is_some() {
+            return Err(
+                awaken_resource_contract::ResourcePurgeError::Indeterminate {
+                    detail: "this fixture does not support retained File effects".into(),
+                },
+            );
+        }
+        Ok(self)
+    }
+
     async fn add_reference(
         &self,
         record: awaken_resource_contract::ResourceReferenceRecord,
@@ -700,6 +721,23 @@ pub(crate) struct UnusedFileCatalog;
 
 #[async_trait::async_trait]
 impl awaken_resource_contract::FileCatalog for UnusedFileCatalog {
+    fn prepare_file_catalog(
+        self: std::sync::Arc<Self>,
+        resource: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<
+        std::sync::Arc<dyn awaken_resource_contract::FileCatalog>,
+        awaken_resource_contract::FileCatalogError,
+    > {
+        if resource.is_some() {
+            return Err(
+                awaken_resource_contract::FileCatalogError::AuthorityUnavailable {
+                    detail: "this fixture does not support retained File effects".into(),
+                },
+            );
+        }
+        Ok(self)
+    }
+
     async fn artifact_capture(
         &self,
         _workspace_id: &str,
@@ -829,6 +867,16 @@ awaken_session_execution_contract::neutral_role!(CapabilityRuntime for NoopRunti
 
 #[async_trait::async_trait]
 impl awaken_session_execution_contract::RealizationRuntime for NoopRuntime {
+    async fn bind_run_free_realization_driver(
+        &self,
+        permit: awaken_session_execution_contract::SessionRealizationPermit,
+    ) -> Result<
+        awaken_session_execution_contract::SessionRealizationPermit,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        Ok(permit)
+    }
+
     fn observe_realization_request(
         &self,
     ) -> Result<awaken_lease_contract::authority::AuthorityProofStarted, RunError> {
@@ -1246,6 +1294,16 @@ awaken_session_execution_contract::neutral_role!(CapabilityRuntime for Recording
 
 #[async_trait::async_trait]
 impl awaken_session_execution_contract::RealizationRuntime for RecordingReplyRuntime {
+    async fn bind_run_free_realization_driver(
+        &self,
+        permit: awaken_session_execution_contract::SessionRealizationPermit,
+    ) -> Result<
+        awaken_session_execution_contract::SessionRealizationPermit,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        Ok(permit)
+    }
+
     fn observe_realization_request(
         &self,
     ) -> Result<awaken_lease_contract::authority::AuthorityProofStarted, RunError> {
@@ -1603,6 +1661,9 @@ impl awaken_session_execution_contract::SessionCoordinationReads for RecordingRe
         &self,
         command: &awaken_session_contract::SessionThreadToolReplyCommand,
     ) -> Result<awaken_session_contract::SessionThreadToolReplyFence, RunError> {
+        if let Some(fence) = self.fence_override.lock().unwrap().clone() {
+            return Ok(fence);
+        }
         if command.tool_use_id != "reply-tool"
             || command.expected_run_id.0 != "reply-run"
             || command.expected_correlation_id != "reply-correlation"
@@ -1612,8 +1673,8 @@ impl awaken_session_execution_contract::SessionCoordinationReads for RecordingRe
             ));
         }
         Ok(awaken_session_contract::SessionThreadToolReplyFence {
-            activity: self.activity.clone(),
-            already_applied: false,
+            activity: self.activity,
+            observation: awaken_session_contract::SessionThreadToolReplyObservation::Fresh,
         })
     }
 
@@ -1795,31 +1856,46 @@ impl awaken_session_execution_contract::ThreadReads for RecordingReplyRuntime {
         Ok(snapshot)
     }
 
-    // Former `awaken_session_execution_contract::SessionRuntime` default, kept verbatim: this implementation never
-    // answered this role method with anything but the refusal below.
-    /// Read one exact committed Run through the same internally consistent
-    /// logical-Thread prefix. Settlement already owns the immutable Run id from
-    /// its guarded dispatch and must not rediscover it through a process-local
-    /// "latest Run" projection.
-    ///
-    /// The compatibility default filters the existing Thread snapshot. Shared
-    /// durable adapters override this method so a cold replica can query its
-    /// authoritative [`RunRecoverySource`](awaken_agent_contract::thread::read::recovery::RunRecoverySource)
-    /// directly by `run_id`.
+    // R0 None preserves the original fixture behavior. R1 Some refuses
+    // before any recorded-prefix read; this fake owns no transaction resource.
     async fn session_thread_run_recovery_snapshot(
         &self,
         session_id: &awaken_session_types::SessionId,
         thread_id: &str,
         run_id: &awaken_agent_contract::agent::run::Id,
+        resource: Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
     ) -> Result<
         Option<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
         awaken_runtime_contract::runs::RunError,
     > {
+        if resource.is_some() {
+            return Err(::awaken_runtime_contract::runs::RunError::unavailable(
+                "this fixture does not support retained recovery resources",
+            ));
+        }
         awaken_session_execution_contract::select_recovery_snapshot_run(
             self.session_thread_recovery_snapshot(session_id, thread_id)
                 .await?,
             run_id,
         )
+    }
+
+    async fn session_model_request_usage(
+        &self,
+        session_id: &::awaken_session_types::SessionId,
+        current: &::awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot,
+        resource: Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
+    ) -> Result<
+        Vec<::awaken_session_contract::SessionUsage>,
+        ::awaken_runtime_contract::runs::RunError,
+    > {
+        ::awaken_session_execution_contract::ThreadReads::session_model_request_usage(
+            &::awaken_session_execution_contract::NeutralRuntime,
+            session_id,
+            current,
+            resource,
+        )
+        .await
     }
 
     // Former `awaken_session_execution_contract::SessionRuntime` default, kept verbatim: this implementation never
@@ -1962,6 +2038,16 @@ awaken_session_execution_contract::neutral_role!(CapabilityRuntime for Recording
 
 #[async_trait::async_trait]
 impl awaken_session_execution_contract::RealizationRuntime for RecordingAgentAdmissionRuntime {
+    async fn bind_run_free_realization_driver(
+        &self,
+        permit: awaken_session_execution_contract::SessionRealizationPermit,
+    ) -> Result<
+        awaken_session_execution_contract::SessionRealizationPermit,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        Ok(permit)
+    }
+
     fn observe_realization_request(
         &self,
     ) -> Result<awaken_lease_contract::authority::AuthorityProofStarted, RunError> {
@@ -2570,17 +2656,46 @@ impl awaken_session_execution_contract::ThreadReads for RecordingAgentAdmissionR
         Ok(self.observed_snapshot(session_id.as_str(), thread_id))
     }
 
+    // R0 None preserves the original fixture behavior. R1 Some refuses
+    // before any recorded-prefix read; this fake owns no transaction resource.
     async fn session_thread_run_recovery_snapshot(
         &self,
         session_id: &SessionId,
         thread_id: &str,
         run_id: &awaken_agent_contract::agent::run::Id,
+        resource: Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
     ) -> Result<Option<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>, RunError>
     {
+        if resource.is_some() {
+            return Err(::awaken_runtime_contract::runs::RunError::unavailable(
+                "this fixture does not support retained recovery resources",
+            ));
+        }
+        if self.exact_recovery_unavailable.load(Ordering::SeqCst) {
+            return Err(RunError::unavailable("scripted exact recovery outage"));
+        }
         awaken_session_execution_contract::select_recovery_snapshot_run(
             self.observed_snapshot(session_id.as_str(), thread_id),
             run_id,
         )
+    }
+
+    async fn session_model_request_usage(
+        &self,
+        session_id: &::awaken_session_types::SessionId,
+        current: &::awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot,
+        resource: Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
+    ) -> Result<
+        Vec<::awaken_session_contract::SessionUsage>,
+        ::awaken_runtime_contract::runs::RunError,
+    > {
+        ::awaken_session_execution_contract::ThreadReads::session_model_request_usage(
+            &::awaken_session_execution_contract::NeutralRuntime,
+            session_id,
+            current,
+            resource,
+        )
+        .await
     }
 
     async fn session_thread_disposition(
@@ -2724,6 +2839,16 @@ awaken_session_execution_contract::neutral_role!(CapabilityRuntime for Recording
 
 #[async_trait::async_trait]
 impl awaken_session_execution_contract::RealizationRuntime for RecordingBoundaryBudgetRuntime {
+    async fn bind_run_free_realization_driver(
+        &self,
+        permit: awaken_session_execution_contract::SessionRealizationPermit,
+    ) -> Result<
+        awaken_session_execution_contract::SessionRealizationPermit,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        Ok(permit)
+    }
+
     fn observe_realization_request(
         &self,
     ) -> Result<awaken_lease_contract::authority::AuthorityProofStarted, RunError> {
@@ -3305,31 +3430,41 @@ impl awaken_session_execution_contract::ThreadReads for RecordingBoundaryBudgetR
         Ok(self.boundaries.snapshot(session_id.as_str(), thread_id))
     }
 
-    // Former `awaken_session_execution_contract::SessionRuntime` default, kept verbatim: this implementation never
-    // answered this role method with anything but the refusal below.
-    /// Read one exact committed Run through the same internally consistent
-    /// logical-Thread prefix. Settlement already owns the immutable Run id from
-    /// its guarded dispatch and must not rediscover it through a process-local
-    /// "latest Run" projection.
-    ///
-    /// The compatibility default filters the existing Thread snapshot. Shared
-    /// durable adapters override this method so a cold replica can query its
-    /// authoritative [`RunRecoverySource`](awaken_agent_contract::thread::read::recovery::RunRecoverySource)
-    /// directly by `run_id`.
+    // R0 None preserves the original fixture behavior. R1 Some refuses
+    // before any recorded-prefix read; this fake owns no transaction resource.
     async fn session_thread_run_recovery_snapshot(
         &self,
         session_id: &awaken_session_types::SessionId,
         thread_id: &str,
         run_id: &awaken_agent_contract::agent::run::Id,
+        resource: Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
     ) -> Result<
         Option<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
         awaken_runtime_contract::runs::RunError,
     > {
+        if resource.is_some() {
+            return Err(::awaken_runtime_contract::runs::RunError::unavailable(
+                "this fixture does not support retained recovery resources",
+            ));
+        }
         awaken_session_execution_contract::select_recovery_snapshot_run(
             self.session_thread_recovery_snapshot(session_id, thread_id)
                 .await?,
             run_id,
         )
+    }
+
+    async fn session_model_request_usage(
+        &self,
+        session_id: &::awaken_session_types::SessionId,
+        current: &::awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot,
+        resource: Option<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>>,
+    ) -> Result<
+        Vec<::awaken_session_contract::SessionUsage>,
+        ::awaken_runtime_contract::runs::RunError,
+    > {
+        no_committed_threads::recorded_model_request_usage(self, session_id, current, resource)
+            .await
     }
 
     // Former `awaken_session_execution_contract::SessionRuntime` default, kept verbatim: this implementation never
@@ -3468,6 +3603,16 @@ awaken_session_execution_contract::neutral_role!(CapabilityRuntime for Recording
 
 #[async_trait::async_trait]
 impl awaken_session_execution_contract::RealizationRuntime for RecordingCleanupRuntime {
+    async fn bind_run_free_realization_driver(
+        &self,
+        permit: awaken_session_execution_contract::SessionRealizationPermit,
+    ) -> Result<
+        awaken_session_execution_contract::SessionRealizationPermit,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        Ok(permit)
+    }
+
     fn observe_realization_request(
         &self,
     ) -> Result<awaken_lease_contract::authority::AuthorityProofStarted, RunError> {
@@ -4897,6 +5042,9 @@ impl McpAttachmentRealizer for NoopMcpRealizer {
 
 #[derive(Default)]
 pub(crate) struct RecordingEnvironmentSource {
+    /// Work rows a test pins; otherwise an awakened Session's row is held and
+    /// any other row reads as retired (stopped).
+    work_rows: Mutex<std::collections::BTreeMap<String, awaken_session_types::SessionWorkRowState>>,
     dispatched: Mutex<BTreeSet<String>>,
     dispatch_calls: AtomicUsize,
     awakened: Mutex<BTreeSet<String>>,
@@ -5173,6 +5321,23 @@ impl awaken_session_application_contract::SessionWorkerLeases for RecordingEnvir
         self.released_leases.lock().unwrap().push(lease.clone());
         Ok(false)
     }
+    async fn observe_session_work(
+        &self,
+        _environment_id: &str,
+        session_id: &awaken_session_types::SessionId,
+    ) -> Result<awaken_session_types::SessionWorkRowState, awaken_runtime_contract::runs::RunError>
+    {
+        if let Some(row) = self.work_rows.lock().unwrap().get(session_id.as_str()) {
+            return Ok(*row);
+        }
+        Ok(
+            if self.awakened.lock().unwrap().contains(session_id.as_str()) {
+                awaken_session_types::SessionWorkRowState::Held
+            } else {
+                awaken_session_types::SessionWorkRowState::Retired
+            },
+        )
+    }
     async fn release_owner(
         &self,
         _worker_owner: &str,
@@ -5429,6 +5594,7 @@ mod creation;
 mod event_batch_cutover_validation;
 mod event_batches;
 mod execution_observation;
+mod operator_input_admission;
 pub(crate) mod realization;
 mod recovery;
 mod recovery_scan;
@@ -5436,4 +5602,5 @@ mod recovery_sweep;
 mod resource_commands;
 mod resource_resume;
 mod run_admission;
+mod run_observation_application;
 mod stack_boundaries;
