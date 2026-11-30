@@ -29,6 +29,7 @@ import {
   retryableReadStatus,
   waitForPort,
   waitForSessionEventReceipt,
+  waitForValue,
 } from './harness.mjs';
 import { cargoExecutable } from './cargo_binary.mjs';
 
@@ -749,8 +750,47 @@ async function main() {
     );
     assert.equal(memorySeed.stdout, 'CONTAINER-MEMORY-SEED');
 
+    // Live File rules: a Resource mutation records desired state. The next
+    // admitted Run applies it through the registered Worker. L1 attach yields
+    // bytes at the original path, L2 move clears that path and sets the new
+    // one, and L3 detach clears both. Observe the same resident container.
+    const originalMount = '/mnt/session/uploads/workspace/live.txt';
+    const renamedMount = '/mnt/session/uploads/workspace/renamed.txt';
+    const readLiveInput = (mount) => {
+      const result = spawnSync(ENGINE, [
+        'exec', container, 'sh', '-c', 'if test -e "$1"; then cat "$1"; else exit 44; fi',
+        'awaken-live-file-check', mount,
+      ], { encoding: 'utf8', timeout: ENGINE_TIMEOUT_MS });
+      if (result.error) throw result.error;
+      if (result.status === 44) return null;
+      assert.equal(result.status, 0, `read ${mount} on the original container: ${result.stderr}`);
+      return result.stdout;
+    };
+    const observeLiveInputs = () => [readLiveInput(originalMount), readLiveInput(renamedMount)];
+    const liveBytes = 'CONTAINER-LIVE-FILE-OK';
+    const runWithChangedInputs = async (text) => {
+      const receipt = await client.beta.sessions.events.send(session.id, {
+        events: [{ type: 'user.message', content: [{ type: 'text', text }] }],
+        betas: BETAS,
+      });
+      const receiptId = receipt.data[0]?.id;
+      assert.equal(typeof receiptId, 'string', 'the File activation Run has an exact receipt');
+      await waitForSessionEventReceipt(
+        client,
+        session.id,
+        receiptId,
+        BETAS,
+        ({ delta }) => delta.some((event) => event.type === 'agent.message'
+          && (event.content ?? []).some((content) => String(content.text ?? '').includes(MARKER)))
+          && delta.some((event) => event.type === 'session.status_idle'
+            && event.stop_reason?.type === 'end_turn'),
+        text,
+        COMMITTED_EVENT_WAIT,
+      );
+      assert.deepEqual(testContainers(), [container], 'File activation uses the resident container');
+    };
     const liveFile = await client.beta.files.upload({
-      file: await toFile(Buffer.from('CONTAINER-LIVE-FILE-OK'), 'live.txt'),
+      file: await toFile(Buffer.from(liveBytes), 'live.txt'),
       betas: BETAS,
     });
     const fileResource = await afterPendingActivation(() => client.beta.sessions.resources.add(session.id, {
@@ -759,12 +799,12 @@ async function main() {
       mount_path: '/workspace/live.txt',
       betas: BETAS,
     }));
-    assert.equal(
-      execFileSync(ENGINE, ['exec', container, 'cat', '/mnt/session/uploads/workspace/live.txt'], {
-        encoding: 'utf8',
-      }),
-      'CONTAINER-LIVE-FILE-OK',
+    await runWithChangedInputs('activate the attached File');
+    await waitForValue(
+      observeLiveInputs,
+      ([original, renamed]) => original === liveBytes && renamed === null,
       'a live file attach must update the resident container workspace',
+      { timeoutMs: 30_000, pollMs: 100 },
     );
     await afterPendingActivation(() => client.beta.sessions.resources.delete(fileResource.id, {
       session_id: session.id,
@@ -777,32 +817,25 @@ async function main() {
         mount_path: '/workspace/renamed.txt',
         betas: BETAS,
       }));
-    execFileSync(ENGINE, [
-      'exec',
-      container,
-      'sh',
-      '-c',
-      'test ! -e /mnt/session/uploads/workspace/live.txt',
-    ]);
-    assert.equal(
-      execFileSync(ENGINE, ['exec', container, 'cat', '/mnt/session/uploads/workspace/renamed.txt'], {
-        encoding: 'utf8',
-      }),
-      'CONTAINER-LIVE-FILE-OK',
+    await runWithChangedInputs('activate the renamed File');
+    await waitForValue(
+      observeLiveInputs,
+      ([original, renamed]) => original === null && renamed === liveBytes,
       'delete + add moves a live File through the official subresource operations',
+      { timeoutMs: 30_000, pollMs: 100 },
     );
 
     await afterPendingActivation(() => client.beta.sessions.resources.delete(renamedFileResource.id, {
       session_id: session.id,
       betas: BETAS,
     }));
-    execFileSync(ENGINE, [
-      'exec',
-      container,
-      'sh',
-      '-c',
-      'test ! -e /mnt/session/uploads/workspace/live.txt && test ! -e /mnt/session/uploads/workspace/renamed.txt',
-    ]);
+    await runWithChangedInputs('apply the File deletion');
+    await waitForValue(
+      observeLiveInputs,
+      ([original, renamed]) => original === null && renamed === null,
+      'the deleted File leaves both mount paths absent on the original container',
+      { timeoutMs: 30_000, pollMs: 100 },
+    );
 
     // A hard brain crash must retain the Session-owned environment. The replacement
     // process restores the durable binding, adopts the exact same container, renews

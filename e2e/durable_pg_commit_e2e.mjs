@@ -69,6 +69,10 @@ async function waitForAssistant(minCount, timeoutMs = 30_000) {
 
 async function main() {
   const failures = [];
+  // R1 a mounted Worker uses the original Postgres Registry/Dispatch pool
+  // while fixture Session and Work sources remain independent. The first
+  // Run must commit its reply using those exact sources.
+  // R2 a second process with a fresh local directory reads the same reply.
   // 1. First process: history committed to Postgres.
   let { server } = spawnServer('echo', PORT, env(mkdtempSync(path.join(E2E_HOME_ROOT, 'awaken-pgcommit-a-'))));
   try {

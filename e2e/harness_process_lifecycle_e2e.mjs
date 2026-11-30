@@ -5,6 +5,7 @@ import net from 'node:net';
 import { once } from 'node:events';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import {
   allowManagedToolBoundaries,
@@ -746,9 +747,9 @@ async function main() {
     assert.deepEqual(observed.delta, [reply, done]);
   }
 
-  // W10b process-local broadcast table: C1 the accepted receipt is pending in
-  // one API replica's open stream; C2 another replica commits it in durable
-  // history without closing or writing to this stream. E1 a bounded read
+  // W10b stalled stream table: C1 the accepted receipt is pending in
+  // the open stream; C2 the receipt commits in durable history while the
+  // transport stalls without closing or delivering the update. E1 a bounded read
   // window reconciles C2 before the overall deadline; E2 exact receipt occurs
   // once and the command is never resent. A stream that never ends kills an
   // implementation that backfills only after disconnect or final timeout.
@@ -783,6 +784,89 @@ async function main() {
   assert.equal(silentObserved.receiptEvent?.processed_at, 't1');
   assert.equal(silentObserved.events.filter((event) => event.id === 'receipt').length, 1);
   assert.deepEqual(silentObserved.delta, [reply, done]);
+
+  // W10c a fresh stream needs a refresh tick plus delivery. W10e adds HTTP
+  // setup, and W10f keeps delivering frames over several ticks. If each read
+  // progresses and the overall deadline permits, keep one stream and zero
+  // history requests even when the total exceeds the silence limit. W10d and
+  // W10g hit a short overall deadline, so a pending final list fails and an
+  // already complete final list settles. W10h drops the stream and stalls in
+  // list I/O. The same deadline bounds it through the official SDK options.
+  const streamTimingRules = [
+    { rule: 'W10c', timeoutMs: 5_000, expectedHistoryReads: 0 },
+    { rule: 'W10d', timeoutMs: 100, expectedHistoryReads: 1, shouldTimeout: true },
+    { rule: 'W10e', timeoutMs: 8_000, expectedHistoryReads: 0, setupMs: 1_500 },
+    { rule: 'W10f', timeoutMs: 8_000, expectedHistoryReads: 0,
+      progressIds: ['progress-start', 'progress-middle', 'progress-tail'] },
+    { rule: 'W10g', timeoutMs: 100, expectedHistoryReads: 1, history: 'committed' },
+    { rule: 'W10h', timeoutMs: 100, expectedHistoryReads: 1, history: 'stalled', shouldTimeout: true },
+  ];
+  for (const {
+    rule, timeoutMs, expectedHistoryReads, shouldTimeout,
+    setupMs = 0, progressIds = [], history = 'pending',
+  } of streamTimingRules) {
+    let streams = 0;
+    let histories = 0;
+    const client = { beta: { sessions: { events: {
+      async stream(_session, _params, { signal }) {
+        streams += 1;
+        // awaken-allow(wait): model slow HTTP setup before a fresh server subscription can begin its refresh.
+        if (setupMs) await delay(setupMs, undefined, { signal });
+        return (async function* events() {
+          yield pendingReceipt;
+          if (history === 'stalled') return;
+          if (progressIds.length) {
+            for (const id of progressIds) {
+              // awaken-allow(wait): cross the silence limit with regular stream progress, then deliver exactly one terminal occurrence.
+              await delay(950, undefined, { signal });
+              yield { id, type: 'session.usage' };
+            }
+          } else {
+            // awaken-allow(wait): model the server's first periodic refresh and delivery after opening the connection.
+            await delay(1_250, undefined, { signal });
+          }
+          yield committedReceipt;
+          yield reply;
+          yield done;
+        })();
+      },
+      list: async function* list(_session, _params, { signal }) {
+        histories += 1;
+        if (history === 'stalled') {
+          assert.ok(signal instanceof AbortSignal, 'W10h SDK list receives the remaining budget');
+          // awaken-allow(wait): stalled history ignores progress but honors the SDK request signal.
+          await delay(10_000, undefined, { signal });
+        }
+        if (history === 'committed') {
+          yield committedReceipt;
+          yield reply;
+          yield done;
+          return;
+        }
+        yield pendingReceipt;
+      },
+    } } } };
+    const started = performance.now();
+    const read = waitForSessionEventReceipt(
+      client, 'session', 'receipt', undefined,
+      ({ delta }) => delta.some((event) => event.id === 'done'),
+      `${rule} first durable refresh`,
+      { timeoutMs, pollMs: 10, preferStream: true },
+    );
+    if (shouldTimeout) {
+      await assert.rejects(read, new RegExp(`${rule} first durable refresh`));
+    } else {
+      const observed = await read;
+      assert.equal(observed.receiptEvent?.processed_at, 't1');
+      assert.deepEqual(observed.delta.slice(-2), [reply, done]);
+    }
+    assert.equal(streams, 1, `${rule} original subscription`);
+    assert.equal(histories, expectedHistoryReads, `${rule} history reads`);
+    if (history === 'stalled') {
+      assert.ok(performance.now() - started < 1_000,
+        'W10h a 100ms budget ends well before the 2.5s silence limit');
+    }
+  }
 
   // Receipt-read failure table: C1 the unkeyed send already returned its exact
   // receipt; C2 the next idempotent history read may fail with a classified

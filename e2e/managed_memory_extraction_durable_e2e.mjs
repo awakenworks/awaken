@@ -21,7 +21,7 @@ import path from 'node:path';
 import { extractionRows } from './fixtures/memory_extraction_fixture.mjs';
 import Anthropic from '@anthropic-ai/sdk';
 import {
-  assertPendingReceiptHasNoRuntimeEffects,
+  assertPermanentRunAdmissionRefusal,
   cleanupFixtureTree,
   spawnServer,
   stopServer,
@@ -123,15 +123,11 @@ async function main() {
     const readOnlyMarker = 'fact-readonly-must-not-extract';
     const modelRequestsBeforeReadOnly = upstream.requests.length;
     // Read-only capability decision table: C1=the User batch is durably
-    // admitted; C2=the local backend cannot enforce the frozen read-only mount;
-    // C3=no committed projection anchor exists; C4=one bounded reconciliation
-    // window elapses. E1=return the exact unprocessed receipt from admission;
-    // E2=expose that receipt exactly once as pending list history; E3=keep
-    // the Session idle/nonterminal; E4=publish no model/tool/terminal effect;
-    // E5=enqueue no extraction or store mutation. K: the Session root retains
-    // retryable command provenance and events.list projects its pending suffix;
-    // this fixture must not invent a second pending-event surface.
-    // Decision RO1 C1+C2=>E1; RO2 C1+C2+C3+C4=>E2+E3+E4+E5.
+    // admitted; C2=Workdir cannot enforce the frozen read-only mount;
+    // C3=the Unsupported preparation becomes a committed permanent refusal.
+    // RO1=C1 before C3: admission returns the exact unprocessed receipt.
+    // RO2=C1+C2+C3: that receipt is processed by a terminal refusal, with
+    // no model/tool effects, extraction work, or MemoryStore mutation.
     const readOnlyReceipt = await client.beta.sessions.events.send(readOnly.id, {
       betas: BETAS,
       events: [{
@@ -139,41 +135,15 @@ async function main() {
         content: [{ type: 'text', text: `remember ${readOnlyMarker}` }],
       }],
     });
-    const acceptedReadOnly = readOnlyReceipt.data[0];
-    assert.equal(acceptedReadOnly?.type, 'user.message', 'RO1 exact User Event receipt family');
-    assert.equal(
-      acceptedReadOnly?.processed_at,
-      null,
-      'RO1 capability failure is not falsely processed',
-    );
-    await sleep(750);
-    const readOnlyEvents = [];
-    for await (const event of client.beta.sessions.events.list(readOnly.id, { betas: BETAS })) {
-      readOnlyEvents.push(event);
-    }
-    assertPendingReceiptHasNoRuntimeEffects({
-      history: readOnlyEvents,
-      receiptId: acceptedReadOnly.id,
-      forbiddenEventTypes: new Set([
-        'agent.message',
-        'agent.mcp_tool_use',
-        'agent.mcp_tool_result',
-        'agent.tool_use',
-        'agent.tool_result',
-        'session.error',
-        'session.status_idle',
-        'session.thread_status_idle',
-        'session.usage',
-        'span.model_request_start',
-        'span.model_request_end',
-      ]),
-      description: 'RO2 denied read-only extraction',
+    assert.equal(readOnly.resources[0]?.access, 'read_only', 'RO2 frozen access');
+    await assertPermanentRunAdmissionRefusal({
+      client,
+      sessionId: readOnly.id,
+      receipt: readOnlyReceipt.data[0],
+      betas: BETAS,
+      expectedReason: /read-only mount .* requested but backend does not enforce read-only/u,
+      description: 'RO2 read-only mount refusal settles the original User Event',
     });
-    assert.equal(
-      (await client.beta.sessions.retrieve(readOnly.id, { betas: BETAS })).status,
-      'idle',
-      'RO2 capability failure remains idle and nonterminal',
-    );
     assert.equal(upstream.requests.length, modelRequestsBeforeReadOnly, 'RO2 no Provider request');
     assert.deepEqual(
       extractionIntents(readOnly.id),

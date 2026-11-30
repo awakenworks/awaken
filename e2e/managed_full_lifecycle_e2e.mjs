@@ -21,7 +21,7 @@
 import assert from 'node:assert/strict';
 import Anthropic, { toFile } from '@anthropic-ai/sdk';
 import {
-  assertPendingReceiptHasNoRuntimeEffects,
+  assertPermanentRunAdmissionRefusal,
   pass,
   waitForSessionEventReceipt,
   withScenarioServer,
@@ -47,10 +47,6 @@ async function drain(pageIter) {
   const out = [];
   for await (const item of pageIter) out.push(item);
   return out;
-}
-
-async function listEvents(client, sid) {
-  return drain(client.beta.sessions.events.list(sid, { betas: BETAS }));
 }
 
 async function send(client, sid, text) {
@@ -84,13 +80,13 @@ async function main() {
   // C3=an unmounted Session
   // binds the same Agent/vault; C4=the model requests MCP calc.add; C5=a later
   // plain User message reuses the Session. Effects: E1=resources freeze/read back;
-  // E2=the exact receipt remains retained/unprocessed with no execution effect;
+  // E2=the exact receipt settles through permanent refusal with no execution effect;
   // E3=the MCP result and vault bearer commit;
   // E4=the later Run echoes. Decision rules: R1 C1 => E1; R2 C1 && C2 => E2;
   // R3 C1 && C3 && C4 => E3; R4 R3 && C5 => E4.
   // Constraints/invariants: accepted Session/Event roots remain the only
-  // durable authorities; a capability failure retains the exact command for
-  // retry without fabricating model, tool, terminal, or deletion effects.
+  // durable authorities. The permanent capability refusal commits its terminal
+  // boundary before any model, tool or deletion effect.
   const fixture = await startCalcFixture(CALC_TOKEN);
   try {
     await withScenarioServer('management', 'mcp', PORT, async (baseUrl, upstream) => {
@@ -235,32 +231,13 @@ async function main() {
       const modelRequestsBeforeMount = upstream.requests.length;
       const toolCallsBeforeMount = fixture.calls.filter((call) => call.method === 'tools/call').length;
       const mountReceipt = await send(client, resourceSession.id, 'must fail closed');
-      const acceptedMount = mountReceipt.data[0];
-      assert.equal(acceptedMount?.type, 'user.message', 'R2 exact User Event receipt family');
-      assert.equal(acceptedMount?.processed_at, null, 'R2 effect failure is not falsely processed');
-      // The request/CAS is already durable, so a later capability repair retries
-      // this same command. Observe one bounded reconciliation window: the
-      // pending receipt must remain visible but unprocessed, and the runtime
-      // must not invent model/tool/terminal effects.
-      await new Promise((resolve) => setTimeout(resolve, 750));
-      const pendingMount = await listEvents(client, resourceSession.id);
-      assertPendingReceiptHasNoRuntimeEffects({
-        history: pendingMount,
-        receiptId: acceptedMount.id,
-        forbiddenEventTypes: new Set([
-          'agent.message',
-          'agent.mcp_tool_use',
-          'agent.mcp_tool_result',
-          'agent.tool_use',
-          'agent.tool_result',
-          'session.error',
-          'session.status_idle',
-          'session.thread_status_idle',
-          'session.usage',
-          'span.model_request_start',
-          'span.model_request_end',
-        ]),
-        description: 'R2 local read-only capability failure',
+      await assertPermanentRunAdmissionRefusal({
+        client,
+        sessionId: resourceSession.id,
+        receipt: mountReceipt.data[0],
+        betas: BETAS,
+        expectedReason: /backend isolation is weaker than requested/u,
+        description: 'R2 local isolation capability refusal',
       });
       assert.equal(upstream.requests.length, modelRequestsBeforeMount, 'R2 no Provider request');
       assert.equal(
@@ -268,7 +245,7 @@ async function main() {
         toolCallsBeforeMount,
         'R2 no MCP tool execution',
       );
-      pass('local read-only capability failure keeps retryable root custody without effects');
+      pass('local isolation refusal settles the accepted User Event without execution effects');
 
       // The execution half of this broad API lifecycle has no mount requirement;
       // dedicated sandbox provisioning tests exercise actual resource mounts on

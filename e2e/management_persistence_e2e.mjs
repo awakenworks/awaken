@@ -18,7 +18,7 @@
 //   T5    Y   -   -   -   -   Y   E9 (Deployment/Run and linked Session survive)
 //
 // Restart-persistence e2e for the durable management plane (ADR-0043): spawn
-// awaken-server in `management` mode with a fixed typed data_dir + seal key,
+// awaken-server in `management-providers` mode with a fixed typed data_dir + seal key,
 // author config through `/v1/config/*` AND enter an
 // `mcp_oauth` credential through the official Anthropic SDK's vault front door
 // (`beta.vaults.*`), kill the process, respawn it over the same dir/key, and
@@ -48,15 +48,16 @@ import {
   pass,
   startUpstream,
   realServerEnv,
-  FAKE_KEY,
+  configureModelUpstream,
+  publishedProviderModel,
 } from './harness.mjs';
 import { startCalcFixture } from './fixtures/mcp_calc_fixture.mjs';
 
 const BETAS = ['managed-agents-2026-04-01'];
 const PORT = await availablePort(Number(process.env.E2E_PORT));
 const CALC_TOKEN = 'calc-persist-bearer-token'; // awaken-allow(secret):
-// The management scenario's own host model, which every publication pins.
-const HOST_MODEL = 'management';
+const MODE = 'management-providers';
+const PUBLIC_MODEL = 'fake-haiku';
 // 64 hex chars = the 32-byte AEAD key typed control_seal_key requires.
 const SEAL_KEY = '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff';
 
@@ -86,11 +87,15 @@ async function main() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'awaken-mgmt-e2e-'));
   const env = deploymentEnv(dir, { identityMode: 'self-managed', controlSealKey: SEAL_KEY });
   const fixture = await startCalcFixture(CALC_TOKEN);
-  const upstream = await startUpstream('mcp', { models: ['fake-haiku'] });
+  const upstream = await startUpstream('mcp', { models: [PUBLIC_MODEL] });
+  const serverEnvironment = {
+    ...env,
+    ...realServerEnv('mcp', upstream, { mode: MODE, modelUpstream: null }),
+  };
   let server = null;
   try {
     // ---- lifetime A: author everything ------------------------------------
-    let { server: a, baseUrl: base } = spawnServer('management', PORT, { ...env, ...realServerEnv('mcp', upstream, { mode: 'management', modelUpstream: { authTokenFile: path.join(dir, 'admin-token') } }) });
+    let { server: a, baseUrl: base } = spawnServer(MODE, PORT, serverEnvironment);
     server = a;
     await waitForPort(PORT);
     const adminTokenPath = path.join(dir, 'admin-token');
@@ -99,24 +104,21 @@ async function main() {
     const request = (method, uri, body) => req(base, method, uri, body, adminToken);
     const client = new Anthropic({ apiKey: null, authToken: adminToken, baseURL: base });
 
-    // The canonical connection command persists catalog and credential facts.
-    let r = await request('POST', '/v1/config/provider-connections', {
-      idempotency_key: 'management-persistence-provider-connection',
-      workspace_id: workspace,
-      provider_id: 'anthropic',
-      display_name: 'Anthropic',
-      dialect: 'anthropic_messages',
-      base_url: `${upstream.url}/v1/`,
-      timeout_secs: 300,
-      secret: FAKE_KEY,
+    // Author the Provider connection once. The second process must rebuild
+    // the public directory from durable facts without provisioning again.
+    const connection = await configureModelUpstream(base, {
+      upstream,
+      authTokenFile: adminTokenPath,
+      workspaceId: workspace,
+      model: PUBLIC_MODEL,
+      idempotencyKey: 'management-persistence-provider-connection',
     });
-    assert.equal(r.status, 201);
     // Causes: P1 the connection is authored inside a Workspace; P2 the
     // process restarts over the same durable root. Effect: E1 the exact
     // Workspace-qualified endpoint returned by the authoring command is still
     // in the catalog afterward. Rule P1+P2=>E1; a former global endpoint ID
     // is not the identity whose persistence this case can prove.
-    const connectionEndpointId = r.json.endpoint.id;
+    const connectionEndpointId = connection.endpointId;
     assert.ok(connectionEndpointId, 'the connection exposes its persisted endpoint ID');
     pass('connected provider under the typed data_dir');
 
@@ -143,7 +145,7 @@ async function main() {
 
     // The domain row the SDK entry created. The wire vault id is only a container
     // id; the durable row is owned by the platform-resolved local workspace.
-    r = await request('GET', `/v1/config/credentials?workspace_id=${workspace}`);
+    let r = await request('GET', `/v1/config/credentials?workspace_id=${workspace}`);
     assert.equal(r.status, 200);
     const mcpCredentials = r.json.filter((credential) => credential.descriptor?.targets?.some(
       ({ target }) => target?.purpose?.type === 'mcp_authorization',
@@ -181,9 +183,9 @@ async function main() {
       system: 'Use the calculator tool and report its result.',
       model: {
         mode: 'pinned',
-        provider_identity_ref: 'default',
-        model_ref: HOST_MODEL,
-        backend_ref: 'default',
+        provider_identity_ref: 'anthropic',
+        model_ref: PUBLIC_MODEL,
+        backend_ref: 'genai',
       },
       mcp_servers: [{
         name: 'calc',
@@ -202,6 +204,9 @@ async function main() {
     assert.equal(r.status, 200);
     r = await request('POST', '/v1/config/agents/calc-agent/publish');
     assert.equal(r.status, 200, JSON.stringify(r.json));
+    const publishedModels = [];
+    for await (const model of client.beta.models.list({ betas: BETAS })) publishedModels.push(model);
+    const modelBeforeRestart = publishedProviderModel(publishedModels, PUBLIC_MODEL, connectionEndpointId);
     pass('authored pool + profile + published typed Agent MCP binding');
 
     // Test design: deployment_run_survives_process_replacement
@@ -249,7 +254,7 @@ async function main() {
     // ---- restart: kill the process, respawn over the same dir + key -------
     await stopServer(server);
     server = null;
-    ({ server, baseUrl: base } = spawnServer('management', PORT, { ...env, ...realServerEnv('mcp', upstream, { mode: 'management', modelUpstream: { authTokenFile: path.join(dir, 'admin-token') } }) }));
+    ({ server, baseUrl: base } = spawnServer(MODE, PORT, serverEnvironment));
     await waitForPort(PORT);
     assert.equal(fs.readFileSync(adminTokenPath, 'utf8').trim(), adminToken, 'admin identity persisted');
     const client2 = new Anthropic({ apiKey: null, authToken: adminToken, baseURL: base });
@@ -270,8 +275,10 @@ async function main() {
     // composition -> Agent/UserProfile/Models protocol adapters -> official SDK
     // typed projections. No internal config GET is accepted as substitute
     // evidence for the public compatibility surface.
-    // Decision table: same data root+seal key => stable ids/metadata/model;
-    // empty cache or alternate store => missing SDK row and test failure.
+    // T4 decision rule: a Provider-backed model is observed before shutdown;
+    // a fresh process opens the same root and seal key with no model setup.
+    // The official paginator must contain the same published Model and its
+    // metadata. A lost publication or synthetic restore fails this comparison.
     const restoredAgent = await client2.beta.agents.retrieve('calc-agent', { betas: BETAS });
     assert.equal(restoredAgent.id, 'calc-agent');
     assert.equal(restoredAgent.name, 'Calculator');
@@ -284,8 +291,11 @@ async function main() {
     for await (const profile of client2.beta.userProfiles.list()) restoredProfiles.push(profile.id);
     assert.ok(restoredProfiles.includes(userProfile.id));
     const restoredModels = [];
-    for await (const model of client2.beta.models.list()) restoredModels.push(model.id);
-    assert.ok(restoredModels.includes(HOST_MODEL));
+    for await (const model of client2.beta.models.list({ betas: BETAS })) restoredModels.push(model);
+    assert.deepEqual(
+      restoredModels.find((model) => model.id === modelBeforeRestart.id),
+      modelBeforeRestart,
+    );
     pass('official SDK Agent/UserProfile/Models projections survive process replacement');
 
     const restoredDeploymentEnvironment = await client2.beta.environments.retrieve(
@@ -362,7 +372,6 @@ async function main() {
           },
         }],
       },
-      environment_id: 'env_local',
       betas: BETAS,
     });
     // P1: C1=restarted config/credential materialize; C2=exact User receipt;

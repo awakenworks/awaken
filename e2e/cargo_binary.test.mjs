@@ -6,6 +6,8 @@ import os from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
+  AWAKEN_BIN_ENV,
+  CargoAdmissionRefusal,
   cargoArguments,
   cargoExecutable,
   cargoExecutionBundle,
@@ -51,6 +53,8 @@ test('keeps every E2E Cargo build inside its invoking checkout', () => {
 // disabled, C4 exact features are requested. Effects: E1 select exactly one
 // target flag, E2 preserve the feature floor, E3 never invent an ambient target.
 // R1 C1+!C3+!C4 -> --bin; R2 C2+C3+C4 -> --example plus both feature controls.
+// R3 a caller explicitly requires the delivery profile and lockfile -> add
+// both flags with the original target and features. R1/R2 leave them optional.
 test('derives every Cargo target and feature argument through one decision path', () => {
   assert.deepEqual(
     cargoArguments({ packageName: 'app', targetName: 'server' }),
@@ -70,6 +74,13 @@ test('derives every Cargo target and feature argument through one decision path'
       '--no-default-features', '--features', 'container,memoryd',
     ],
     'R2',
+  );
+  assert.deepEqual(
+    cargoArguments({ packageName: 'app', targetName: 'server',
+      release: true, locked: true, features: ['container-k8s'] }),
+    ['build', '--quiet', '--message-format=json', '-p', 'app', '--bin', 'server',
+      '--release', '--locked', '--features', 'container-k8s'],
+    'R3',
   );
 });
 
@@ -219,13 +230,14 @@ if (process.env.MODE === 'failed') {
       const env = { ...process.env, PATH: `${temp}:${process.env.PATH}`, CALLS: calls, MODE: mode, CARGO_TARGET_DIR: path.join(temp, 'target'), RUSTUP_TOOLCHAIN: 'fixture-toolchain' };
       const options = { cwd: temp, env, encoding: 'utf8' };
       const result = mode === 'k3d'
-        ? spawnSync('bash', ['-c', 'source "$1"; resolve_cargo_executable app server --features container-k8s,nats --no-default-features', 'test', harness], options)
+        ? spawnSync('bash', ['-c', 'source "$1"; resolve_cargo_executable app server --release --locked --features container-k8s,nats --no-default-features', 'test', harness], options)
         : spawnSync(process.execPath, [resolver, 'app', 'server', ...(mode === 'invalid' ? ['--unknown'] : ['--features', 'container-k8s,nats', '--no-default-features'])], options);
       const builds = fs.readFileSync(calls, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
       assert.equal(builds.length, mode === 'invalid' ? 0 : 1, mode);
       if (builds.length) {
         assert.deepEqual(builds[0], {
-          args: cargoArguments({ packageName: 'app', targetName: 'server', features: ['container-k8s,nats'], noDefaultFeatures: true }),
+          args: cargoArguments({ packageName: 'app', targetName: 'server', features: ['container-k8s,nats'],
+            noDefaultFeatures: true, release: mode === 'k3d', locked: mode === 'k3d' }),
           target: env.CARGO_TARGET_DIR,
           toolchain: 'fixture-toolchain',
         }, mode);
@@ -253,6 +265,7 @@ if (process.env.MODE === 'failed') {
       { features: ['container-docker'] },
       { noDefaultFeatures: true },
       { release: true },
+      { locked: true },
       { targetKind: 'example' },
     ]) {
       fs.writeFileSync(calls, '');
@@ -303,6 +316,42 @@ test('prebuilt snapshot bundle is independent and refuses missing companions', (
   } finally { fs.rmSync(temp, { recursive: true, force: true }); }
 });
 
+test('the production bundle CLI publishes one path for a colocated, owned pair', () => {
+  // C1 explicit qualified CLI + Hand -> P1 one immutable snapshot path.
+  // C2 missing Hand or conflicting build arguments -> P2 no output receipt.
+  // This fake prebuilt pair exercises the shell contract without starting Cargo.
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'production-bundle-cli-'));
+  try {
+    const suffix = process.platform === 'win32' ? '.exe' : '';
+    const source = path.join(temp, `awaken${suffix}`);
+    const hand = path.join(temp, `awaken-sandbox${suffix}`);
+    const destination = path.join(temp, 'browser bundle 快照');
+    const resolver = fileURLToPath(new URL('./cargo_binary.mjs', import.meta.url));
+    const run = (...args) => spawnSync(process.execPath, [resolver, '--production-bundle', destination, ...args],
+      { cwd: temp, encoding: 'utf8', env: { ...process.env, [AWAKEN_BIN_ENV]: source } });
+    fs.writeFileSync(source, 'prebuilt CLI');
+    const incomplete = run();
+    assert.equal(incomplete.status, 1);
+    assert.equal(incomplete.stdout, '');
+    assert.match(incomplete.stderr, /requires sibling execution companion/);
+    fs.writeFileSync(hand, 'prebuilt Hand');
+    const invalid = run('--release');
+    assert.equal(invalid.status, 1);
+    assert.equal(invalid.stdout, '');
+    assert.equal(fs.existsSync(destination), false);
+    const result = run();
+    const executable = path.join(destination, path.basename(source));
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, executable + '\n');
+    fs.writeFileSync(source, 'replaced CLI');
+    fs.writeFileSync(hand, 'replaced Hand');
+    assert.equal(fs.readFileSync(executable, 'utf8'), 'prebuilt CLI');
+    assert.equal(fs.readFileSync(path.join(destination, path.basename(hand)), 'utf8'), 'prebuilt Hand');
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
 test('real concurrent Cargo builds pin feature bytes before exposing snapshots', async () => {
   // P3 also crosses debug/release profiles: the release staging caller shares
   // the same metadata, private-output and exact-byte ownership as debug E2Es.
@@ -326,17 +375,28 @@ test('real concurrent Cargo builds pin feature bytes before exposing snapshots',
       process.platform === 'win32' ? 'fixture.exe' : 'fixture'));
     const results = await Promise.all(destinations.map((destination, i) => new Promise((resolve) => {
       const child = spawn(process.execPath, ['--input-type=module', '-e',
-        `import {cargoExecutable} from ${JSON.stringify(resolver)};
-        cargoExecutable(${JSON.stringify({ cwd: temp, packageName: options.packageName,
-          targetName: options.targetName, snapshotDestination: destination,
-          features: i % 2 ? ['second'] : [], release: i === 0 })});`], { env: environment, stdio: ['ignore', 'pipe', 'pipe'] });
+        `import {CargoAdmissionRefusal, cargoExecutable} from ${JSON.stringify(resolver)};
+        try {
+          cargoExecutable(${JSON.stringify({ cwd: temp, packageName: options.packageName,
+            targetName: options.targetName, snapshotDestination: destination,
+            features: i % 2 ? ['second'] : [], release: i === 0 })});
+        } catch (error) {
+          if (!(error instanceof CargoAdmissionRefusal)) throw error;
+          console.error(error.message);
+          process.exitCode = CargoAdmissionRefusal.exitStatus;
+        }`], { env: environment, stdio: ['ignore', 'pipe', 'pipe'] });
       children.push(child);
       let stderr = '';
       child.stderr.on('data', (data) => { stderr += data; });
       child.on('error', (error) => resolve({ error }));
       child.on('close', (code, signal) => resolve({ code, signal, stderr }));
     })));
+    let refusal;
     for (const [i, result] of results.entries()) {
+      if (result.code === CargoAdmissionRefusal.exitStatus && !result.signal) {
+        refusal ??= new CargoAdmissionRefusal(result.stderr);
+        continue;
+      }
       assert.equal(result.code, 0, JSON.stringify(result));
       const run = spawnSync(destinations[i], [], { encoding: 'utf8' });
       assert.equal(run.status, 0, run.stderr);
@@ -345,14 +405,21 @@ test('real concurrent Cargo builds pin feature bytes before exposing snapshots',
     }
     assert.deepEqual(fs.readFileSync(shared), sharedBytes, 'P3: shared final output was not republished');
     assert.ok(fs.existsSync(cache), 'P3: selected intermediate cache reused');
+    // An unavailable build does not excuse an ordinary child or a broken
+    // artifact from any child that completed. Staging probes depend on P3.
+    if (refusal) throw refusal;
+    const buildOrStagingError = (error) => {
+      if (error instanceof CargoAdmissionRefusal) throw error;
+      return /cargo build failed/.test(error.message);
+    };
     const failed = path.join(temp, 'failed', 'snapshot');
     assert.throws(() => cargoExecutable({ ...options, features: ['nonexistent'], snapshotDestination: failed }),
-      /cargo build failed/, 'P4');
+      buildOrStagingError, 'P4');
     assert.deepEqual(fs.readdirSync(path.dirname(failed)), [], 'P4: no failed snapshot or abandoned staging');
     assert.deepEqual(fs.readFileSync(shared), sharedBytes, 'P4: unrelated output survives failure');
     fs.mkdirSync(failed);
     fs.writeFileSync(path.join(failed, 'occupant'), 'preserve');
-    assert.throws(() => cargoExecutable({ ...options, snapshotDestination: failed }), /cargo build failed/, 'P5');
+    assert.throws(() => cargoExecutable({ ...options, snapshotDestination: failed }), buildOrStagingError, 'P5');
     assert.deepEqual(fs.readdirSync(path.dirname(failed)), ['snapshot'], 'P5: staging removed');
     assert.equal(fs.readFileSync(path.join(failed, 'occupant'), 'utf8'), 'preserve', 'P5');
   } finally {
@@ -366,19 +433,38 @@ test('real concurrent Cargo builds pin feature bytes before exposing snapshots',
 // Metadata authority refusal: M1 malformed JSON, M2 missing directory,
 // M3 relative directory => all fail before build/staging. No guessed cache
 // location or alternate Cargo build may conceal an incompatible toolchain.
+// M4 locked metadata refuses => send --locked to the original metadata owner
+// and terminate with its error before allocating or invoking a build.
 test('snapshot builds reject missing or invalid Cargo directory authority', { skip: process.platform === 'win32' }, () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cargo-metadata-'));
   try {
+    const calls = path.join(temp, 'calls');
     fs.writeFileSync(path.join(temp, 'cargo'), `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.appendFileSync(process.env.CALLS, JSON.stringify(process.argv.slice(2))+'\\n');
 if (process.argv[2] !== 'metadata') throw new Error('unexpected build after invalid metadata');
+if (process.env.REFUSE_METADATA === '1') {
+  console.error('fixture locked metadata refused');
+  process.exit(7);
+}
 console.log(process.env.METADATA);
 `, { mode: 0o755 });
+    const environment = { ...withoutAmbientProviderKeys(process.env), PATH: `${temp}:${process.env.PATH}`, CALLS: calls };
+    const options = { cwd: temp, packageName: 'fixture', targetName: 'fixture',
+      snapshotDestination: path.join(temp, 'snapshot', 'fixture') };
     for (const metadata of ['invalid', '{}', '{"build_directory":"relative"}']) {
-      assert.throws(() => cargoExecutable({ cwd: temp, packageName: 'fixture', targetName: 'fixture',
-        environment: { ...withoutAmbientProviderKeys(process.env), PATH: `${temp}:${process.env.PATH}`, METADATA: metadata },
-        snapshotDestination: path.join(temp, 'snapshot', 'fixture') }), /cargo build failed/);
+      fs.writeFileSync(calls, '');
+      assert.throws(() => cargoExecutable({ ...options, environment: { ...environment, METADATA: metadata } }),
+        /cargo build failed/u);
+      assert.deepEqual(JSON.parse(fs.readFileSync(calls, 'utf8')), ['metadata', '--no-deps', '--format-version=1']);
       assert.equal(fs.existsSync(path.join(temp, 'snapshot')), false, metadata);
     }
+    fs.writeFileSync(calls, '');
+    assert.throws(() => cargoExecutable({ ...options, locked: true, release: true,
+      environment: { ...environment, REFUSE_METADATA: '1' } }), /fixture locked metadata refused/u);
+    assert.deepEqual(JSON.parse(fs.readFileSync(calls, 'utf8')),
+      ['metadata', '--no-deps', '--format-version=1', '--locked'], 'M4 metadata was the only Cargo invocation');
+    assert.equal(fs.existsSync(path.join(temp, 'snapshot')), false, 'M4 no snapshot publication');
   } finally { fs.rmSync(temp, { recursive: true, force: true }); }
 });
 
@@ -469,5 +555,72 @@ test('production fixtures prepare the complete execution bundle on a cold checko
     assert.deepEqual(cargoExecutionBundle(prebuilt), bundle, 'B5');
     fs.unlinkSync(bundle.handCompanion);
     assert.throws(() => cargoExecutionBundle(prebuilt), /requires sibling execution companion/, 'B4');
+  } finally { fs.rmSync(temp, { recursive: true, force: true }); }
+});
+
+test('Cargo admission exits stay distinct across the artifact CLI', { skip: process.platform === 'win32' }, () => {
+  // C1 the invoked Cargo returns 75; C2 stderr contains a host-looking line.
+  // A1 C1 -> typed refusal and shell 75. A2 !C1+C2 -> ordinary error and 1.
+  // The original single artifact and the browser's bundle CLI share this
+  // translation. A refusal or source failure publishes no executable path.
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cargo-exit-status-'));
+  try {
+    fs.writeFileSync(path.join(temp, 'cargo'), `#!/usr/bin/env node
+if (process.argv[2] === 'metadata') {
+  console.log(JSON.stringify({build_directory: process.cwd()}));
+} else {
+  console.error('Cargo admission: fixture diagnostic');
+  process.exit(Number(process.env.FIXTURE_CARGO_STATUS));
+}
+`, { mode: 0o755 });
+    const artifactCli = fileURLToPath(new URL('./cargo_binary.mjs', import.meta.url));
+    const exitStatus = CargoAdmissionRefusal.exitStatus;
+    for (const [status, expected] of [[exitStatus, exitStatus], [23, 1]]) {
+      const environment = { ...process.env, PATH: `${temp}${path.delimiter}${process.env.PATH}`,
+        FIXTURE_CARGO_STATUS: String(status) };
+      delete environment[AWAKEN_BIN_ENV];
+      assert.throws(() => cargoExecutable({ cwd: temp, environment,
+        packageName: 'fixture', targetName: 'fixture' }),
+      (error) => error.cause.status === status
+        && (error instanceof CargoAdmissionRefusal) === (status === exitStatus));
+      const directory = path.join(temp, 'owned bundle');
+      for (const args of [['fixture', 'fixture'], ['--production-bundle', directory]]) {
+        const cli = spawnSync(process.execPath, [artifactCli, ...args],
+          { cwd: temp, env: environment, encoding: 'utf8' });
+        assert.equal(cli.status, expected, cli.stderr);
+        assert.equal(cli.stdout, '');
+      }
+      assert.deepEqual(fs.readdirSync(directory), [], 'failed bundle leaves no native artifacts');
+    }
+  } finally { fs.rmSync(temp, { recursive: true, force: true }); }
+});
+
+test('runner test reporter preserves refusal and independent failure', () => {
+  // C1 one or more typed Cargo refusals; C2 an ordinary failure.
+  // T1 none -> 0; T2 C1 only -> 75; T3 C1+C2 or C2 alone -> 1.
+  // A test printing host-looking text still owns its actual failure status.
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'runner-reporter-'));
+  try {
+    const reporter = fileURLToPath(new URL('./runner_test_reporter.mjs', import.meta.url));
+    const resolver = new URL('./cargo_binary.mjs', import.meta.url).href;
+    const fixture = path.join(temp, 'reporter.test.mjs');
+    // Start a separate Node test runner, rather than inherit this test worker's IPC mode.
+    const environment = { ...process.env };
+    delete environment.NODE_TEST_CONTEXT;
+    const unavailable = 'throw new CargoAdmissionRefusal("fixture Cargo admission");';
+    const ordinary = 'throw new Error("Cargo admission: unrelated assertion");';
+    for (const [bodies, expected] of [
+      [[''], 0], [[unavailable, unavailable], CargoAdmissionRefusal.exitStatus],
+      [[unavailable, ordinary], 1], [[ordinary], 1],
+    ]) {
+      fs.writeFileSync(fixture, `import { test } from 'node:test';
+        import { CargoAdmissionRefusal } from ${JSON.stringify(resolver)};
+        ${bodies.map((body, index) => `test('fixture ${index}', () => { ${body} });`).join('\n')}`);
+      const run = spawnSync(process.execPath, ['--test', `--test-reporter=${reporter}`, fixture],
+        { cwd: temp, env: environment, encoding: 'utf8', timeout: 10_000 });
+      assert.equal(run.status, expected, run.stdout + run.stderr);
+      assert.match(run.stdout, /^TAP version 13/m);
+      assert.match(run.stdout, new RegExp(`^# fail ${expected ? bodies.length : 0}$`, 'm'));
+    }
   } finally { fs.rmSync(temp, { recursive: true, force: true }); }
 });

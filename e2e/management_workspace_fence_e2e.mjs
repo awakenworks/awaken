@@ -41,7 +41,7 @@ async function req(base, method, uri, token, body) {
   return { status: res.status, json, text, headers: res.headers };
 }
 
-function assertForbidden(r, where) {
+function assertForbidden(r, where, expectedWorkspace) {
   assert.equal(r.status, 403, `${where}: cross-workspace naming -> 403 (got ${r.status}: ${r.text.slice(0, 200)})`);
   assert.equal(r.json?.type, 'error', `${where}: Managed error envelope`);
   assert.equal(r.json?.error?.type, 'permission_error', `${where}: permission_error (got ${r.json?.error?.type})`);
@@ -50,9 +50,10 @@ function assertForbidden(r, where) {
     /^req_[0-9a-f]{32}$/u,
     `${where}: authenticated rejection retains request identity`,
   );
-  assert.ok(
+  assert.equal(
     r.headers.get('anthropic-workspace-id'),
-    `${where}: authenticated rejection retains trusted workspace identity`,
+    expectedWorkspace,
+    `${where}: Workspace response context`,
   );
 }
 
@@ -67,10 +68,10 @@ async function main() {
     assert.ok(token.startsWith('sk-awaken-'), 'bootstrap admin token present');
     assert.ok(own.startsWith('workspace_local_'), 'platform-owned local workspace present');
 
-    // Response-context decision rule: once the token has authenticated its own
-    // Workspace, every path/query/body rejection retains that trusted response
-    // coordinate plus a fresh request-id. Missing/invalid credentials remain a
-    // different partition and cannot disclose a Workspace.
+    // W1 a valid Key and a rejected query/body claim returns its resolved
+    // Workspace with a request id. W2 a conflicting path on either Config or
+    // Files fails at selector reconciliation with a request id and unscoped
+    // 403. W3 a matching path on either surface resolves to the Key's Workspace.
 
     // ---- Query-string fence -----------------------------------------------
     const okQuery = await req(base, 'GET', `/v1/config/credentials?workspace_id=${own}`, token);
@@ -78,7 +79,7 @@ async function main() {
     pass('query workspace_id == token workspace -> passes the fence');
 
     const evilQuery = await req(base, 'GET', `/v1/config/credentials?workspace_id=${EVIL}`, token);
-    assertForbidden(evilQuery, 'query fence');
+    assertForbidden(evilQuery, 'query fence', own);
     pass('query workspace_id != token workspace -> 403 permission_error');
 
     // ---- Body fence -------------------------------------------------------
@@ -89,7 +90,7 @@ async function main() {
       env_key: 'ANTHROPIC_API_KEY',
       secret: 'sk-fence-e2e', // awaken-allow(secret):
     });
-    assertForbidden(evilBody, 'body fence');
+    assertForbidden(evilBody, 'body fence', own);
     // A matching body workspace passes the fence (whatever the handler then does,
     // it is NOT a 403 from the guard).
     const okBody = await req(base, 'POST', '/v1/config/credentials', token, {
@@ -103,11 +104,14 @@ async function main() {
     pass('body workspace_id fence: mismatch -> 403, match -> passes');
 
     // ---- Path-addressing fence --------------------------------------------
-    const okPath = await req(base, 'GET', `/v1/workspaces/${own}/config/catalog`, token);
-    assert.ok(okPath.status !== 401 && okPath.status !== 403, `own-workspace path passes the fence (got ${okPath.status})`);
-    const evilPath = await req(base, 'GET', `/v1/workspaces/${EVIL}/config/catalog`, token);
-    assertForbidden(evilPath, 'path fence');
-    pass('path /v1/workspaces/{ws}/… fence: own -> passes, foreign -> 403');
+    for (const route of ['config/catalog', 'files']) {
+      const okPath = await req(base, 'GET', `/v1/workspaces/${own}/${route}`, token);
+      assert.equal(okPath.status, 200, `${route}: own-Workspace path passes the fence`);
+      assert.equal(okPath.headers.get('anthropic-workspace-id'), own, `${route}: matching path uses the Key Workspace`);
+      const evilPath = await req(base, 'GET', `/v1/workspaces/${EVIL}/${route}`, token);
+      assertForbidden(evilPath, `${route} path fence`, null);
+    }
+    pass('Config and Files Workspace paths: own passes, foreign returns unscoped 403');
 
     // ---- The fence is authorization, not authentication: the token is valid.
     const stillValid = await req(base, 'GET', '/v1/config/catalog', token);

@@ -37,6 +37,41 @@ async function listEvents(client, sessionId) {
   return events;
 }
 
+async function currentCapturedWrite(session, tool) {
+  // RV1 actual ACP Host export -> Requested -> Awaiting -> one canonical
+  // Message/Event source and captured frozen schema projection. RV2 default
+  // progress omits the optional review collection (its real serializer), not
+  // the profiled Page's separate always-null key. No history raw input supplies
+  // this read or the later decision; parsing here compares only this fixture's
+  // known string fields and never constructs effect arguments from display.
+  const read = async (includeReview) => {
+    const response = await fetch(`${BASE}/v1/awaken/sessions/${encodeURIComponent(session.id)}/execution-evidence${includeReview ? '?include_tool_review=true' : ''}`,
+      { headers: { 'anthropic-beta': BETAS.join(','), connection: 'close' } });
+    assert.equal(response.status, 200, await response.clone().text());
+    return response.json();
+  };
+  const basic = await read(false);
+  assert.ok(!Object.hasOwn(basic, 'current_requests'), 'default progress has no privileged current-review field');
+  const evidence = await read(true);
+  assert.equal(evidence.session_id, session.id);
+  assert.equal(evidence.current_requests.length, 1, 'the real primary Run has exactly one current Await');
+  const { request, tool_use_id: toolUseId } = evidence.current_requests[0];
+  assert.equal(toolUseId, tool.id, 'Managed encodes the exact original Message source once');
+  assert.equal(request.thread_id, session.id);
+  assert.equal(request.reason, 'ToolPermission');
+  assert.equal(request.tool_id, BUILTIN_WRITE);
+  assert.match(request.awaiting_cursor, /^[1-9][0-9]*$/, 'complete opaque occurrence reaches JSON as exact decimal text');
+  assert.equal(typeof request.source_message_id, 'string');
+  assert.ok(request.source_message_id.length > 0);
+  assert.equal(request.review.kind, 'arguments', 'Host continuation uses its actual schema, not opaque ACP operation details');
+  assert.equal(typeof request.review.arguments_json, 'string');
+  assert.deepEqual(JSON.parse(request.review.arguments_json), tool.input, 'the actual frozen Hand descriptor captures the exact normalized fixture write');
+  for (const privateField of ['snapshot_id', 'catalog_fingerprint', 'pending_tool', 'inherited_toolsets', 'data_subject_id']) {
+    assert.ok(!Object.hasOwn(request, privateField), `${privateField} is execution-only metadata`);
+  }
+  return request;
+}
+
 async function begin(client) {
   const session = await client.beta.sessions.create({
     agent: 'acp-agent',
@@ -90,7 +125,7 @@ async function begin(client) {
     'the ACP awaiting dispatch to retire its physical attempt',
     { timeoutMs: 30_000, pollMs: 20 },
   );
-  return { session, tool };
+  return { session, tool, review: await currentCapturedWrite(session, tool) };
 }
 
 async function decide(client, sessionId, toolId, result) {
@@ -144,6 +179,14 @@ async function main() {
     client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: BASE, maxRetries: 0, defaultHeaders: { connection: 'close' } });
     const recovered = await listEvents(client, allowed.session.id);
     assert.ok(recovered.some((event) => event.id === allowed.tool.id), 'restart retains the exact pending tool');
+    const recoveredReview = await currentCapturedWrite(allowed.session, allowed.tool);
+    // RV3 process restart and prefix advance cannot recapture from a mutable
+    // descriptor or borrow another Await's display. Thread version is the
+    // response fence, not occurrence identity, so it is deliberately excluded.
+    for (const field of ['thread_id', 'run_id', 'awaiting_cursor', 'correlation_id', 'call_id', 'tool_id', 'source_message_id']) {
+      assert.equal(recoveredReview[field], allowed.review[field], `restart keeps original ${field}`);
+    }
+    assert.deepEqual(recoveredReview.review, allowed.review.review, 'restart retains exact captured public bytes');
 
     const allowReceipt = await decide(client, allowed.session.id, allowed.tool.id, 'allow');
     assert.equal(typeof allowReceipt, 'string');

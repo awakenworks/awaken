@@ -2,12 +2,9 @@
 //
 // Faithful to the Managed Agents self-hosted model (docs: "the self_hosted
 // environment acts as a work queue: when a session is assigned to it, Anthropic
-// enqueues the session as a work item"): a session created on a self-hosted
-// environment is dispatched as a `session` work item. This e2e IS a worker — it
-// polls the environment's queue, claims the session work, drives the session,
-// and — the way a self-hosted worker executes the session's tool calls — RUNS the
-// agent's awaiting `submit_answer` tool and posts the result back. Full lifecycle:
-// poll -> ack -> heartbeat -> run tool call -> stop, over real HTTP.
+// enqueues the session as a work item"). One custom worker drains the seeded
+// healthcheck and three Sessions through the raw SDK methods. It owns each
+// lease, answers its own `submit_answer` call, and confirms completion.
 //
 // Run: (from e2e/)  node management_self_hosted_worker_e2e.mjs
 
@@ -31,14 +28,11 @@ async function drain(pagePromise) {
 }
 
 async function main() {
-  // Test design (self-hosted worker lifecycle). Causes: C1=a Session is assigned
-  // to one self-hosted Environment; C2=the worker polls/acks/heartbeats its lease;
-  // C3=the Session parks on a qualified custom tool; C4=the worker posts the
-  // matching result and stops work. Effects: E1=healthcheck+Session enqueue;
-  // E2=one active lease; E3=the exact Run resumes/ends; E4=later Session Events
-  // do not enqueue duplicate Session work. Constraints/invariant: queue lease
-  // custody and public Event id are independent single authorities.
-  // Decision rules: H1=C1=>E1; H2=C1+C2=>E2; H3=H2+C3+C4=>E3+E4.
+  // Lifecycle rules: H1 three Sessions assigned to one Environment create
+  // three original items and one seeded healthcheck. H2 claiming one item
+  // makes exactly one lease pending. H3 answering each exact tool Event
+  // yields only that Session's result and creates no additional Work. H4/H5
+  // one terminal receipt releases each original lease, leaving depth zero.
   const { server, baseUrl } = spawnServer('worker', PORT);
   try {
     await waitForPort(PORT);
@@ -52,61 +46,70 @@ async function main() {
         betas: BETAS,
       });
       assert.equal(env.config.type, 'self_hosted');
+      const completeWork = async (work) => {
+        const stopped = await client.beta.environments.work.stop(work.id, {
+          environment_id: env.id,
+          force: true,
+          betas: BETAS,
+        });
+        assert.equal(stopped.id, work.id, 'completion returns the original Work item');
+        assert.equal(stopped.state, 'stopped', 'the worker releases the original Work lease');
+        assert.ok(stopped.stopped_at, 'completion records the terminal time');
+      };
 
-      // Assigning a session to the environment enqueues it as `session` work,
-      // alongside the environment's seeded healthcheck.
-      const session = await client.beta.sessions.create({
-        agent: 'assistant',
-        environment_id: env.id,
-        betas: BETAS,
-      });
+      const sessionIds = [];
+      for (let index = 0; index < 3; index += 1) {
+        const session = await client.beta.sessions.create({
+          agent: 'assistant',
+          environment_id: env.id,
+          betas: BETAS,
+        });
+        sessionIds.push(session.id);
+      }
       const queued = await drain(client.beta.environments.work.list(env.id, { betas: BETAS }));
-      const kinds = queued.map((w) => w.data.type).sort();
-      assert.deepEqual(kinds, ['healthcheck', 'session'], `queue has healthcheck + session, got ${kinds}`);
-      const sessionWork = queued.find((w) => w.data.type === 'session');
-      assert.equal(sessionWork.data.id, session.id, 'the session work references the session id');
-      pass('a session on a self-hosted environment is enqueued as `session` work');
+      assert.deepEqual(queued.map((item) => item.data.type).sort(), ['healthcheck', 'session', 'session', 'session']);
+      assert.deepEqual(
+        queued.filter((item) => item.data.type === 'session').map((item) => item.data.id).sort(),
+        sessionIds.sort(),
+      );
+      const originalIds = queued.map((item) => item.id).sort();
+      const initial = await client.beta.environments.work.stats(env.id, { betas: BETAS });
+      assert.equal(initial.depth, queued.length);
+      assert.equal(initial.pending, 0);
+      pass('three assigned Sessions enqueue their own Work beside one healthcheck');
 
       // -- Act as the worker: poll the queue and handle each item ------------
       // Single active lease per environment (the open-tier single-worker cap), so
       // claim → handle → stop one at a time until the session work is done.
-      let handledSession = false;
-      for (let i = 0; i < 5 && !handledSession; i += 1) {
-        const work = await client.beta.environments.work.poll(env.id, { betas: BETAS });
+      const claimedIds = new Set();
+      const handledSessions = new Set();
+      const poll = () => client.beta.environments.work.poll(env.id, { block_ms: null, betas: BETAS });
+      for (const _ of queued) {
+        const work = await poll();
         assert.ok(work, 'poll leases a queued item');
         assert.equal(work.state, 'active', 'a claimed item is active');
+        assert.ok(!claimedIds.has(work.id), 'the worker claims each original item once');
+        claimedIds.add(work.id);
+        const stats = await client.beta.environments.work.stats(env.id, { betas: BETAS });
+        assert.equal(stats.pending, 1, 'one lease is in flight');
 
         if (work.data.type === 'healthcheck') {
-          // Drain the seeded healthcheck so the next poll reaches the session work,
-          // exercising the `force` stop variant (SDK WorkStopParams.force) end-to-end:
-          // the managed API accepts `force: true` and stops the item. (The graceful-
-          // vs-force distinction — immediate vs drain — is a worker-executor concern;
-          // the server contract asserted here is that the force parameter round-trips
-          // and the item leaves the active lease.)
-          const stopped = await client.beta.environments.work.stop(work.id, {
-            environment_id: env.id,
-            force: true,
-            betas: BETAS,
-          });
-          assert.equal(stopped.id, work.id, 'force-stop is accepted and returns the stopped item');
-          assert.notEqual(stopped.state, 'active', 'force-stop moves the item off the active lease');
+          // H4: the owned healthcheck has no Session execution. Completing it
+          // releases its lease so the next poll can claim the queued Session.
+          await completeWork(work);
           continue;
         }
 
         // The session work: this is the real payload. Claim it and run the session.
         assert.equal(work.data.type, 'session');
-        assert.equal(work.data.id, session.id);
+        const sessionId = work.data.id;
+        assert.ok(sessionIds.includes(sessionId), 'the lease refers to an assigned Session');
+        assert.ok(!handledSessions.has(sessionId), 'each Session is driven once');
         const acked = await client.beta.environments.work.ack(work.id, {
           environment_id: env.id,
           betas: BETAS,
         });
         assert.ok(acked.acknowledged_at, 'the worker acked the session work');
-
-        // Snapshot the queue before driving the session: work is a session-lifecycle
-        // signal (create / dormant wake), so the Session Events below must NOT add new
-        // work items (that is dispatch's job, not the work queue's).
-        const beforeDrive = await drain(client.beta.environments.work.list(env.id, { betas: BETAS }));
-        const sessionWorkBefore = beforeDrive.filter((w) => w.data.type === 'session').length;
 
         const hb = await client.beta.environments.work.heartbeat(work.id, {
           environment_id: env.id,
@@ -119,16 +122,17 @@ async function main() {
         // `agent.custom_tool_use`; C3 the worker answers the exact public Event
         // id with its matching custom-result family. Effects: E1 the Run parks at
         // requires_action; E2 one result resumes it; E3 one terminal Agent Message
-        // contains 42; E4 no additional environment work is enqueued.
+        // contains only its own Session-specific answer; E4 no additional
+        // environment Work is enqueued.
         // Decision table: W1=C1+C2 -> E1; W2=C1+C2+C3 -> E2+E3+E4. A generic
         // `user.tool_result` is excluded because it answers only `agent.tool_use`.
-        const taskReceipt = await client.beta.sessions.events.send(session.id, {
+        const taskReceipt = await client.beta.sessions.events.send(sessionId, {
           betas: BETAS,
           events: [{ type: 'user.message', content: [{ type: 'text', text: 'run the task' }] }],
         });
         const { delta: events } = await waitForSessionEventReceipt(
           client,
-          session.id,
+          sessionId,
           taskReceipt.data[0]?.id,
           BETAS,
           ({ delta }) => delta.some((event) => event.type === 'agent.custom_tool_use')
@@ -143,50 +147,49 @@ async function main() {
         assert.equal(idle.stop_reason.type, 'requires_action', 'the session awaits the worker to run the tool');
 
         // The worker RUNS the tool call locally and posts the result back.
-        const resultReceipt = await client.beta.sessions.events.send(session.id, {
+        const answer = `handled-${sessionId}`;
+        const resultReceipt = await client.beta.sessions.events.send(sessionId, {
           betas: BETAS,
           events: [
-            { type: 'user.custom_tool_result', custom_tool_use_id: toolUse.id, content: [{ type: 'text', text: '42' }] },
+            { type: 'user.custom_tool_result', custom_tool_use_id: toolUse.id, content: [{ type: 'text', text: answer }] },
           ],
         });
         const { delta } = await waitForSessionEventReceipt(
           client,
-          session.id,
+          sessionId,
           resultReceipt.data[0]?.id,
           BETAS,
           ({ delta: current }) => current.some((message) => message.type === 'agent.message'
-            && (message.content ?? []).some((content) => (content.text ?? '').includes('42'))),
-          'W2 exact custom result reaches the terminal Agent Message',
+            && (message.content ?? []).some((content) => (content.text ?? '').includes(answer)))
+            && current.some((event) => event.type === 'session.status_idle'
+              && event.stop_reason?.type === 'end_turn'),
+          'W2 exact custom result reaches the Agent reply and end_turn',
         );
-        const replies = delta.filter((event) => event.type === 'agent.message');
-        assert.ok(
-          replies.some((m) => (m.content ?? []).some((c) => (c.text ?? '').includes('42'))),
-          `the worker's tool result reached the model, replies: ${JSON.stringify(replies)}`,
-        );
-        pass('worker runs the awaiting tool call and posts the result back');
+        const replies = delta.filter((event) => event.type === 'agent.message')
+          .flatMap((event) => event.content ?? []).map((content) => content.text ?? '').join('\n');
+        assert.ok(sessionIds.every((id) => id === sessionId || !replies.includes(`handled-${id}`)),
+          'the reply does not contain another Session result');
 
-        // The two Events above (user.message + user.custom_tool_result) drove the Session
-        // through the events API — they must NOT have enqueued any new work: the queue
-        // still holds exactly the one `session` work item it had before the Run.
         const afterDrive = await drain(client.beta.environments.work.list(env.id, { betas: BETAS }));
-        const sessionWorkAfter = afterDrive.filter((w) => w.data.type === 'session').length;
-        assert.equal(
-          sessionWorkAfter,
-          sessionWorkBefore,
+        assert.deepEqual(
+          afterDrive.map((item) => item.id).sort(),
+          originalIds,
           'driving the session with messages must not enqueue new work (work != dispatch)',
         );
-        pass('Session Events do not re-enqueue work (work is a per-Session-creation signal)');
 
-        // Finish: stop the work item (the worker releases the session).
-        const stopped = await client.beta.environments.work.stop(work.id, {
-          environment_id: env.id,
-          betas: BETAS,
-        });
-        assert.equal(stopped.state, 'stopped', 'the worker stopped the session work');
-        handledSession = true;
+        // H5: the same lease is owned and the client-tool Run reached end_turn.
+        // The worker confirms completion with force:true and gets its terminal
+        // Work receipt. The official Worker scenario owns graceful shutdown.
+        await completeWork(work);
+        handledSessions.add(sessionId);
       }
-      assert.ok(handledSession, 'the worker claimed and ran the session work');
-      pass('worker poll -> ack -> heartbeat -> run tool -> stop (full lifecycle)');
+      assert.deepEqual([...claimedIds].sort(), originalIds);
+      assert.deepEqual([...handledSessions].sort(), sessionIds);
+      const drained = await client.beta.environments.work.stats(env.id, { betas: BETAS });
+      assert.equal(drained.depth, 0, 'the worker drained the queue');
+      assert.equal(drained.pending, 0, 'no lease remains in flight');
+      assert.equal(await poll(), null, 'the drained queue grants no further work');
+      pass('the worker completes all three tool Runs with isolated results and drains their original Work');
     }
 
     console.log('E2E PASS: self-hosted worker claims a session, runs its tool calls, and stops the work.');

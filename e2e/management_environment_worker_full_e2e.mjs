@@ -629,6 +629,10 @@ if (process.env.AWAKEN_WORKER_MANAGED_MOUNT_NAMESPACE === '1') {
     cwd: process.cwd(),
     env: {
       ...process.env,
+      // W1-W8 use bwrap's private writable /tmp for fixture allocations.
+      // A caller's TMPDIR on the read-only root would fail before any SDK
+      // case runs. The namespace owns its own short temporary root.
+      TMPDIR: '/tmp',
       [AWAKEN_BIN_ENV]: awaken,
       AWAKEN_WORKER_MANAGED_MOUNT_NAMESPACE: '1',
       [SCENARIO_HOST_BIN_ENV]: bundle.scenarioHost,

@@ -133,6 +133,9 @@ input.on('line', async (line) => {
         finishPrompt(request.id, 'ACP-BRIDGE-ALLOWED-READBACK-OK');
       } else {
         try {
+          if (process.env.AWAKEN_ACP_AUTO_BARRIER_URL) {
+            await fetch(process.env.AWAKEN_ACP_AUTO_BARRIER_URL);
+          }
           // The MCP arrival remains pending while Runtime stops this opaque
           // Step, executes the read and supplies its receipt on the next Step.
           await readAwakenOutput();

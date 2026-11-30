@@ -24,6 +24,8 @@ async function main() {
   // budget), one stable model_overloaded_error/exhausted, available Session, no reply.
   // F4/F5 interrupted 503 + either C3 => one request, no reply, one stable
   // unknown_error/terminal before logical Thread idle; physical slot retained.
+  // These Native turns request no tool, so their occupancy witness is the
+  // Dispatch attempt even when the Sandbox is deferred.
   // Their input remains unprocessed: the canonical retained-unknown oracle
   // owns that distinction AND checks the real Dispatch slot, not elapsed time.
   // A status line and hypothetical later success cannot prove remote termination.

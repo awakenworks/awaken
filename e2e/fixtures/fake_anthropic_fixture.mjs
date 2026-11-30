@@ -928,7 +928,7 @@ export function startFakeAnthropic(apiKey, opts = {}) {
       const model = parsed.model ?? 'fake-model';
 
       if (parsed.stream) {
-        emitStream(res, { id, model, reply });
+        await emitStream(res, { id, model, reply });
         return;
       }
       emitJson(res, { id, model, reply });
@@ -1027,8 +1027,12 @@ function chunkString(s, n) {
 
 // The Anthropic streaming wire: the fixed event ladder around one text block or
 // an ordered tool_use batch, so streaming and non-streaming infer assemble the
-// same response.
-function emitStream(res, { id, model, reply }) {
+// same response. A text reply may carry `pauseAfterText: { chars, until,
+// onPaused }`: the first `chars` characters are written, `onPaused()` is
+// called, and the rest follows once `until` settles, so a test can act while a
+// response is visibly half-streamed. A caller that hangs up during the pause
+// receives nothing further.
+async function emitStream(res, { id, model, reply }) {
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   const ev = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
   ev('message_start', {
@@ -1086,8 +1090,18 @@ function emitStream(res, { id, model, reply }) {
     // Anthropic streams incremental text, so the live channel carries true
     // token-level deltas (not one whole-text frame). Every text consumer
     // concatenates the deltas, so the assembled message is identical.
-    for (const part of chunkString(reply.text, 4)) {
+    const pause = reply.pauseAfterText;
+    const head = pause ? reply.text.slice(0, pause.chars) : reply.text;
+    for (const part of chunkString(head, 4)) {
       ev('content_block_delta', { type: 'content_block_delta', index: textIndex, delta: { type: 'text_delta', text: part } });
+    }
+    if (pause) {
+      pause.onPaused?.();
+      await pause.until;
+      if (res.destroyed) return;
+      for (const part of chunkString(reply.text.slice(pause.chars), 4)) {
+        ev('content_block_delta', { type: 'content_block_delta', index: textIndex, delta: { type: 'text_delta', text: part } });
+      }
     }
     ev('content_block_stop', { type: 'content_block_stop', index: textIndex });
     ev('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: FAKE_USAGE.output_tokens } });

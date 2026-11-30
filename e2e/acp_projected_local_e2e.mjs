@@ -116,10 +116,19 @@ lines.on('line', (line) => {
 
 function installCodexAdapterFixture() {
   const prefix = path.join(STORAGE, 'acp-wrappers', 'codex');
-  const executable = path.join(prefix, 'node_modules', '.bin', 'codex-acp');
-  fs.mkdirSync(path.dirname(executable), { recursive: true });
+  const packageName = '@agentclientprotocol/codex-acp';
+  const version = '1.10.0';
+  const bin = 'adapter.cjs';
+  const packageRoot = path.join(prefix, 'node_modules', packageName);
+  const executable = path.join(packageRoot, bin);
+  fs.mkdirSync(packageRoot, { recursive: true });
+  // L5: the prepared package must name the exact pinned entry. A shim alone
+  // cannot select the fixture. M1's SECURE_MCP marker proves this entry ran.
   fs.writeFileSync(path.join(prefix, 'package.json'), JSON.stringify({
-    dependencies: { '@agentclientprotocol/codex-acp': '1.10.0' },
+    dependencies: { [packageName]: version },
+  }));
+  fs.writeFileSync(path.join(packageRoot, 'package.json'), JSON.stringify({
+    name: packageName, version, bin: { 'codex-acp': bin },
   }));
   fs.writeFileSync(executable, `#!/usr/bin/env node
 const readline = require('node:readline');

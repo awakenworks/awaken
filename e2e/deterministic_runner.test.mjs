@@ -9,6 +9,8 @@ import {
   assignShard,
   expandSuites,
   fileDigest,
+  orderForConcurrency,
+  parseJobs,
   parseShard,
   prebuiltDirectory,
   prebuildFingerprint,
@@ -290,4 +292,34 @@ test('reuses only a complete explicit prebuilt artifact set', () => {
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test('bounds E2E worker concurrency and schedules heavy orchestrators first', () => {
+  const defaultJobs = parseJobs(undefined);
+  assert.ok(Number.isInteger(defaultJobs) && defaultJobs >= 2 && defaultJobs <= 4);
+  assert.equal(parseJobs('1'), 1);
+  assert.equal(parseJobs('6'), 6);
+  assert.throws(() => parseJobs('0'), /invalid --jobs/);
+  assert.throws(() => parseJobs('17'), /maximum is 16/);
+  assert.throws(() => parseJobs('abc'), /invalid --jobs/);
+
+  const entries = [
+    { command: 'node a.mjs', owner: 'suite' },
+    { command: 'npx tsx stage_change_coverage_e2e.ts', owner: 'suite' },
+    { command: 'node b.mjs', owner: 'suite' },
+    { command: 'node conformance/run_managed_sdk_anchor_behavior_owners.mjs', owner: 'suite' },
+  ];
+  assert.deepEqual(
+    orderForConcurrency(entries, 1).map((entry) => entry.command),
+    entries.map((entry) => entry.command),
+  );
+  assert.deepEqual(
+    orderForConcurrency(entries, 4).map((entry) => entry.command),
+    [
+      'npx tsx stage_change_coverage_e2e.ts',
+      'node conformance/run_managed_sdk_anchor_behavior_owners.mjs',
+      'node a.mjs',
+      'node b.mjs',
+    ],
+  );
 });

@@ -42,6 +42,7 @@ type DispatchRow = {
 const PORT = Number(process.env.E2E_PORT ?? 39661);
 const BASE = `http://127.0.0.1:${PORT}`;
 const BETAS = ['managed-agents-2026-04-01'];
+const REPORT_RUN_PREFIX = 'coord-report-run-';
 
 function filesUnder(root: string): string[] {
   const pending = [root];
@@ -86,6 +87,13 @@ function committedMessages(database: string, threadId: string): any[] {
       'SELECT data FROM runtime_message WHERE thread_id = ? ORDER BY id',
     ).all(threadId) as unknown as Array<{ data: string }>
   ).map((row) => JSON.parse(row.data)));
+}
+
+function committedRun(database: string, runId: string) {
+  return withSqlite(database, true, (connection) => (
+    connection.prepare('SELECT thread_id, phase FROM runtime_run_record WHERE run_id = ?')
+      .get(runId) as { thread_id?: string; phase?: string } | undefined
+  ));
 }
 
 function committedModelOperations(database: string, threadId: string, runId: string): any[] {
@@ -158,14 +166,6 @@ function inspectBoundChild(root: string): BoundChildObservation {
   return { observed, files: allFiles(root) };
 }
 
-function boundChild(root: string): BoundChild {
-  const snapshot = inspectBoundChild(root);
-  if (snapshot.bound) return snapshot.bound;
-  throw new Error(
-    `crashed child was not durably sandbox-bound; rows=${JSON.stringify(dispatchCoordinates(snapshot.observed))} files=${JSON.stringify(snapshot.files)}`,
-  );
-}
-
 async function waitForBoundChild(root: string, timeoutMs = 20_000): Promise<BoundChild> {
   const snapshot = await waitForValue(
     async () => inspectBoundChild(root),
@@ -235,11 +235,11 @@ async function main(): Promise<void> {
       environment_id: 'env_local',
       betas: BETAS,
     });
-    // Settlement-gap decision table: C1 a child model response and Run terminal
-    // commit are complete; C2 only the child Dispatch Done is rejected. C1+C2
-    // => the committed child result remains authoritative while its exact
-    // dispatch row stays repairable. An unreturned model response cannot satisfy
-    // C1 and is covered by the in-flight crash rule below.
+    // Settlement-gap decision table: C1 child reply and terminal commit exist;
+    // C2 the fault holds child Dispatch Done; C3 the report is accepted but the
+    // fault prevents its physical admission. C1+C2+C3 creates a repairable
+    // child and one unstarted report. The in-flight crash below owns the
+    // distinct case where the provider was entered before SIGKILL.
     const [dispatchDatabase] = await waitForValue(
       async () => dispatchDbs(storage),
       (databases: string[]) => databases.length === 1,
@@ -249,7 +249,16 @@ async function main(): Promise<void> {
     withSqlite(dispatchDatabase, false, (connection) => connection.exec(`
       CREATE TRIGGER hold_child_terminal_settle BEFORE DELETE ON runtime_dispatch
       WHEN OLD.thread_id <> json_extract(OLD.request, '$.session_thread_id')
+        AND NOT EXISTS (
+          SELECT 1 FROM runtime_dispatch_completion
+          WHERE thread_id = json_extract(OLD.request, '$.session_thread_id')
+            AND run_id LIKE '${REPORT_RUN_PREFIX}%'
+        )
       BEGIN SELECT RAISE(ABORT, 'test-owned child settlement gap'); END;
+      CREATE TRIGGER hold_report_physical_admission
+      BEFORE UPDATE OF active_attempt_epoch ON runtime_dispatch
+      WHEN OLD.run_id LIKE '${REPORT_RUN_PREFIX}%' AND NEW.active_attempt_epoch IS NOT NULL
+      BEGIN SELECT RAISE(ABORT, 'test-owned report admission gap'); END;
     `));
     // Root-ingress decision row I1: this is a Managed Session aggregate, so the
     // official Session event command owns admission and its Run reservation.
@@ -266,10 +275,9 @@ async function main(): Promise<void> {
     // Crash-window decision table: C1 the exact child dispatch and parent
     // sandbox are durable; C2 the child has committed Ended and its model result;
     // C3 its physical attempt slot is empty; C4 Dispatch Done is held by the
-    // test trigger. B1 C1+!C2 or !C3 => keep waiting, never infer completion
-    // from the provider's arrival count. B2 C1+C2+C3+C4 => crash after the
-    // committed result and before dispatch settlement. Recovery may repair the
-    // one exact row without re-entering the provider.
+    // test trigger; C5 the original report exists but has no physical slot.
+    // B1 a missing commit or an occupied slot keeps waiting. B2 all five
+    // predicates allow the hard crash and exact receipt replay.
     console.log('[child-recovery] waiting for durable child dispatch');
     const before = await waitForBoundChild(storage);
     const childRunId = before.child.run_id;
@@ -295,24 +303,29 @@ async function main(): Promise<void> {
       'the exact child Thread to commit its first Message',
       { timeoutMs: 30_000, pollMs: 20 },
     ) as string;
-    await waitForValue(
+    const crashBoundary = await waitForValue(
       async () => {
-        const child = rows(before.database).find((row) => row.run_id === childRunId);
-        const phase = withSqlite(childMessageDatabase, true, (connection) => (
-          connection.prepare('SELECT phase FROM runtime_run_record WHERE run_id = ?')
-            .get(childRunId) as { phase?: string } | undefined
-        ))?.phase;
+        const retained = rows(before.database);
+        const child = retained.find((row) => row.run_id === childRunId);
+        const report = retained.find((row) => row.thread_id === before.parent.thread_id
+          && row.run_id.startsWith(REPORT_RUN_PREFIX));
+        const phase = committedRun(childMessageDatabase, childRunId)?.phase;
         const result = committedMessages(childMessageDatabase, childThreadId)
           .some(isResearchedAnswer);
-        return { child, terminal: String(phase).includes('Ended'), result };
+        return { child, report, terminal: String(phase).includes('Ended'), result };
       },
-      (observed: { child?: DispatchRow; terminal: boolean; result: boolean }) =>
-        observed.child?.active_attempt_epoch === null && observed.terminal && observed.result,
-      'the committed child result and empty physical slot behind held Dispatch Done',
+      (observed: { child?: DispatchRow; report?: DispatchRow; terminal: boolean; result: boolean }) =>
+        observed.child?.active_attempt_epoch === null && observed.terminal && observed.result
+        && observed.report?.active_attempt_epoch === null,
+      'the committed child result and accepted report with neither attempt in flight',
       { timeoutMs: 30_000, pollMs: 20 },
-    );
+    ) as { report: DispatchRow };
     assert.equal(requestsFor(upstream.receivedRequests, 'do the research'), 1,
       'one child model request produced the committed result');
+    const reportArrivals = upstream.receivedRequests.filter(
+      (request: { lastUserText?: string }) => request.lastUserText?.startsWith('Message from agent researcher ('),
+    ).length;
+    assert.equal(reportArrivals, 0, 'the report provider has not run at the crash boundary');
 
     // The terminal Run is committed while the exact Dispatch row remains.
     // SIGKILL cannot manufacture a missing model receipt or duplicate its seed.
@@ -321,13 +334,12 @@ async function main(): Promise<void> {
     await crashed;
     console.log('[child-recovery] initial server crashed');
 
-    // Exact repair rule P1: committed Ended + empty physical slot + expired
-    // claim allows the existing terminal reconciler to apply Done. Drop the
-    // test-owned settle fault before restart; otherwise the scanner correctly
-    // retains its failed claim until another lease expires.
+    // P1: release the report's physical admission after the crash. Keep the
+    // child Done fault until report Done, so child recovery must acknowledge
+    // the original completed report before settling its own dispatch.
     withSqlite(before.database, false, (connection) => {
       connection.exec(`
-        DROP TRIGGER hold_child_terminal_settle;
+        DROP TRIGGER hold_report_physical_admission;
         UPDATE runtime_dispatch SET lease_until = 0 WHERE status = 'running';
       `);
     });
@@ -356,6 +368,18 @@ async function main(): Promise<void> {
       );
     }
     assert.equal(reply, 'coordination completed from child report');
+    const retainedReport = crashBoundary.report;
+    const reportDatabase = sqliteDatabaseForThread(storage, retainedReport.thread_id, 'runtime_message');
+    const reportRun = committedRun(reportDatabase, retainedReport.run_id);
+    assert.equal(reportRun?.thread_id, retainedReport.thread_id, 'recovery uses the exact accepted report Run');
+    assert.match(String(reportRun?.phase), /Ended/u);
+    const reportMessageId = JSON.parse(retainedReport.request).activation.input[0].id;
+    assert.equal(
+      committedMessages(reportDatabase, retainedReport.thread_id)
+        .filter((message) => message.id === reportMessageId).length,
+      1,
+      'the exact report input is committed once',
+    );
     console.log('[child-recovery] parent result committed');
     assert.equal(requestsFor(upstream.receivedRequests, 'do the research'), childReceivedBeforeRestart,
       'committed child model result was not replayed after restart');
@@ -371,10 +395,7 @@ async function main(): Promise<void> {
     // truth, so inspect that throwaway SQLite boundary directly and prove the
     // replacement neither duplicated its seed nor lost its terminal result.
     const childMessages = committedMessages(childMessageDatabase, childThreadId);
-    const committedChildRun = withSqlite(childMessageDatabase, true, (connection) => (
-      connection.prepare('SELECT thread_id, phase FROM runtime_run_record WHERE run_id = ?')
-        .get(childRunId) as { thread_id?: string; phase?: string } | undefined
-    ));
+    const committedChildRun = committedRun(childMessageDatabase, childRunId);
     assert.equal(committedChildRun?.thread_id, childThreadId,
       'the recovered committed Run retains the exact child identity');
     assert.match(String(committedChildRun?.phase), /Ended/u,
@@ -402,13 +423,19 @@ async function main(): Promise<void> {
     // queue settle but is not atomic with it; K2 this read-only observer uses the
     // same exact dispatch DB and cannot drive settlement. Rules Q1=C1+C2=>E1;
     // Q2=C1+C3=>E2.
+    // Startup terminal reconciliation can claim the child row before the 1.5s
+    // report completes, hitting hold_child_terminal_settle and retaining the
+    // default 30s lease until the next scan settles it.
     const settledDispatches = await waitForValue(
       async () => rows(before.database),
       (dispatches: DispatchRow[]) => dispatches.length === 0,
       'the recovered parent and child dispatches to settle exactly once',
-      { timeoutMs: 10_000, pollMs: 20 },
+      { timeoutMs: 45_000, pollMs: 20 },
     ) as DispatchRow[];
     assert.equal(settledDispatches.length, 0, 'parent and child dispatches settled exactly once');
+    withSqlite(before.database, false, (connection) => {
+      connection.exec('DROP TRIGGER hold_child_terminal_settle');
+    });
     // In-flight crash decision table. C1 a distinct child request reached the
     // HTTP provider, but its committed ModelOperation is Entered/Unknown; C2
     // the Worker dies before a complete response; C3 a replacement reclaims
@@ -425,52 +452,56 @@ async function main(): Promise<void> {
       }],
       betas: BETAS,
     });
-    await waitForBoundChild(storage);
-    await waitForValue(
-      async () => requestsFor(upstream.receivedRequests, 'do the research'),
-      (count: number) => count === priorChildArrivals + 1,
-      'the distinct child provider request to arrive before the hard crash',
-      { timeoutMs: 10_000, pollMs: 20 },
-    );
-    const unknownBefore = boundChild(storage);
-    assert.notEqual(unknownBefore.child.active_attempt_epoch, null,
-      'C1 the in-flight child owns its physical attempt before SIGKILL');
+    // C1 observes this Session's child slot and its provider arrival together.
+    // The initial parent need not have a concurrently bound Dispatch row.
+    const { child: unknownChild } = await waitForValue(
+      async () => ({
+        child: rows(before.database).find((row) => row.thread_id !== unknownSession.id
+          && JSON.parse(row.request).session_thread_id === unknownSession.id),
+        arrivals: requestsFor(upstream.receivedRequests, 'do the research'),
+      }),
+      (observed: { child?: DispatchRow; arrivals: number }) =>
+        observed.child?.status === 'running' && observed.child.active_attempt_epoch !== null
+        && observed.arrivals === priorChildArrivals + 1,
+      'the exact Session child slot and in-flight provider request before SIGKILL',
+      { timeoutMs: 15_000, pollMs: 20 },
+    ) as { child: DispatchRow };
     const unknownStateDatabase = sqliteDatabaseForThread(
-      storage, unknownBefore.child.thread_id, 'runtime_state_command',
+      storage, unknownChild.thread_id, 'runtime_state_command',
     );
     const unknownOperation = committedModelOperations(
-      unknownStateDatabase, unknownBefore.child.thread_id, unknownBefore.child.run_id,
+      unknownStateDatabase, unknownChild.thread_id, unknownChild.run_id,
     ).at(-1);
     assert.equal(unknownOperation?.phase, 'Entered', 'C1 incomplete model invocation');
     assert.equal(unknownOperation?.execution, 'Unknown', 'C1 has no sealed terminal receipt');
     const unknownCrash = new Promise<void>((resolve) => server.once('exit', () => resolve()));
     server.kill('SIGKILL');
     await unknownCrash;
-    withSqlite(unknownBefore.database, false, (connection) => {
+    withSqlite(before.database, false, (connection) => {
       connection.exec("UPDATE runtime_dispatch SET lease_until = 0 WHERE status = 'running'");
     });
     server = spawnServer('delegate', PORT, environment).server;
     await waitForPort(PORT);
     const fencedChild = await waitForValue(
-      async () => rows(unknownBefore.database).find(
-        (row) => row.run_id === unknownBefore.child.run_id,
+      async () => rows(before.database).find(
+        (row) => row.run_id === unknownChild.run_id,
       ),
       (row: DispatchRow | undefined) => row !== undefined
-        && row.lease_epoch > unknownBefore.child.lease_epoch
-        && row.active_attempt_epoch === unknownBefore.child.active_attempt_epoch,
+        && row.lease_epoch > unknownChild.lease_epoch
+        && row.active_attempt_epoch === unknownChild.active_attempt_epoch,
       'the replacement claim to retain the exact unconfirmed child attempt',
       { timeoutMs: 10_000, pollMs: 20 },
     ) as DispatchRow;
-    assert.equal(fencedChild.thread_id, unknownBefore.child.thread_id,
+    assert.equal(fencedChild.thread_id, unknownChild.thread_id,
       'the unknown child keeps its stable Run/thread identity');
     assert.equal(requestsFor(upstream.receivedRequests, 'do the research'), priorChildArrivals + 1,
       'C3 no second child model request crossed the provider boundary');
     assert.equal(committedModelOperations(
-      unknownStateDatabase, unknownBefore.child.thread_id, unknownBefore.child.run_id,
+      unknownStateDatabase, unknownChild.thread_id, unknownChild.run_id,
     ).at(-1)?.execution, 'Unknown', 'C3 committed uncertainty remains authoritative');
     const unknownChildMessages = committedMessages(
-      sqliteDatabaseForThread(storage, unknownBefore.child.thread_id, 'runtime_message'),
-      unknownBefore.child.thread_id,
+      sqliteDatabaseForThread(storage, unknownChild.thread_id, 'runtime_message'),
+      unknownChild.thread_id,
     );
     assert.equal(unknownChildMessages.filter((message: any) => message.role === 'User').length, 1,
       'C3 replacement did not duplicate the child seed');

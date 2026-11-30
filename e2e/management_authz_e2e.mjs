@@ -259,14 +259,10 @@ async function main() {
     r = await req(base, 'GET', '/v1/files', undefined, 'sk-ant-bogus.bogus');
     assert.equal(r.status, 401, 'invalid credentials fail closed at the resource PEP');
     recordUnauthenticatedContext(unauthenticatedRequestIDs, r, 'invalid resource token');
-    r = await req(base, 'GET', '/v1/workspaces/not-the-token-workspace/files', undefined, opToken);
-    assert.equal(r.status, 403, 'a resource path cannot select a workspace outside token scope');
-    assertRequestIdentity(r, 'authenticated foreign Workspace rejection');
-    assert.equal(
-      r.headers.get('anthropic-workspace-id'),
-      workspace,
-      'authenticated rejection projects the token Workspace, never the requested foreign one',
-    );
+    // T3: rotation invalidates only the old credential. The minted successor
+    // still authenticates on the same resource surface after revocation.
+    r = await req(base, 'GET', '/v1/files', undefined, opToken);
+    assert.equal(r.status, 200, 'the successor token authenticates at the resource PEP');
     pass('bootstrap token revoked over HTTP: old 401s, minted successor still passes');
 
     // An expiring token: valid before its expiry, refused after (the expired

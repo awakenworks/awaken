@@ -7,9 +7,12 @@
 
 import assert from 'node:assert/strict';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import { join } from 'node:path';
 import Anthropic from '@anthropic-ai/sdk';
 import {
+  E2E_HOME_ROOT,
   agentCardSecurityFingerprint,
+  listManagedSessionEvents,
   pass,
   realServerEnv,
   spawnServer,
@@ -20,9 +23,13 @@ import {
   waitForValue,
 } from './harness.mjs';
 import { closeHttpServer } from './http_server.mjs';
+import { sqliteDatabaseForThread, sqliteRows } from './sqlite.mjs';
 
 const PORT = Number(process.env.E2E_PORT ?? 38214);
 const BETAS = ['managed-agents-2026-04-01'];
+const STORAGE = join(E2E_HOME_ROOT, 'delegated-remote');
+const DISPATCH_DATABASE = join(STORAGE, 'dispatch.db');
+const CANCEL_WAITING_PROMPT = 'delegate lifecycle: interrupt quiesced';
 // SDK boundary decision table: operation settles before 30s -> preserve its
 // result/error; operation remains unresolved after transport/process loss ->
 // fail the owning lifecycle rule with its phase label. No test rule may retain
@@ -43,9 +50,11 @@ async function within<T>(promise: Promise<T>, label: string, timeoutMs = 30_000)
 
 type PeerState = {
   freshMessages: number;
+  messageSends: number;
   failedSends: number;
   polls: string[];
   cancels: string[];
+  sawCanceledTask: boolean;
   resumes: Array<{ contextId?: string; text: string }>;
 };
 
@@ -82,12 +91,16 @@ function json(response: ServerResponse, status: number, value?: unknown): void {
   response.end(value === undefined ? undefined : JSON.stringify(value));
 }
 
-async function startPeer(): Promise<{ endpoint: string; state: PeerState; close: () => Promise<void> }> {
-  const state: PeerState = { freshMessages: 0, failedSends: 0, polls: [], cancels: [], resumes: [] };
+async function startPeer() {
+  const state: PeerState = {
+    freshMessages: 0, messageSends: 0, failedSends: 0, polls: [], cancels: [], sawCanceledTask: false, resumes: [],
+  };
   const sequenceByContext = new Map<string, number>();
+  let releaseActivePoll: (() => void) | undefined;
   const server = http.createServer(async (request, response) => {
     const route = request.url ?? '';
     if (request.method === 'POST' && route === '/v1/a2a/message:send') {
+      state.messageSends += 1;
       const requestBody = await body(request);
       const message = requestBody.message ?? {};
       const text = (message.parts ?? []).map((part: any) => String(part.text ?? '')).join('');
@@ -102,6 +115,12 @@ async function startPeer(): Promise<{ endpoint: string; state: PeerState; close:
       if (text.includes('delegate lifecycle: poll failure')) {
         json(response, 200, {
           task: task('delegated-poll-failure', 'delegated-poll-failure-context', 'working'),
+        });
+        return;
+      }
+      if (text.includes(CANCEL_WAITING_PROMPT)) {
+        json(response, 200, {
+          task: task('delegated-awaiting-cancel', 'delegated-awaiting-cancel-context', 'input-required'),
         });
         return;
       }
@@ -158,7 +177,20 @@ async function startPeer(): Promise<{ endpoint: string; state: PeerState; close:
       if (get[1] === 'delegated-polled') {
         json(response, 200, task('delegated-polled', 'delegated-poll-context', 'completed', 'REMOTE-CHILD-POLLED'));
       } else if (get[1] === 'delegated-cancel') {
-        json(response, 200, task('delegated-cancel', 'delegated-cancel-context', 'working'));
+        const respondWorking = () => {
+          if (!response.destroyed) json(response, 200, task(get[1], 'delegated-cancel-context', 'working'));
+        };
+        if (releaseActivePoll) {
+          respondWorking();
+        } else {
+          releaseActivePoll = respondWorking;
+        }
+      } else if (get[1] === 'delegated-awaiting-cancel') {
+        const canceled = state.cancels.includes(get[1]);
+        if (canceled) state.sawCanceledTask = true;
+        json(response, 200, task(
+          get[1], 'delegated-awaiting-cancel-context', canceled ? 'canceled' : 'input-required',
+        ));
       } else if (get[1] === 'delegated-poll-failure') {
         json(response, 503, { error: { message: 'delegated poll unavailable' } });
       } else {
@@ -198,16 +230,16 @@ async function startPeer(): Promise<{ endpoint: string; state: PeerState; close:
   return {
     endpoint: `http://127.0.0.1:${address.port}`,
     state,
+    releaseActivePoll: () => {
+      assert.ok(releaseActivePoll, 'the active child GET is held by the peer');
+      releaseActivePoll();
+    },
     close: () => closeHttpServer(server),
   };
 }
 
 async function listEvents(client: Anthropic, sessionId: string): Promise<any[]> {
-  return within((async () => {
-    const events: any[] = [];
-    for await (const event of client.beta.sessions.events.list(sessionId, { betas: BETAS })) events.push(event);
-    return events;
-  })(), `events for ${sessionId}`);
+  return within(listManagedSessionEvents(client, sessionId, BETAS), `events for ${sessionId}`);
 }
 
 async function createSession(client: Anthropic): Promise<any> {
@@ -227,6 +259,33 @@ async function sendText(client: Anthropic, sessionId: string, text: string): Pro
   );
 }
 
+async function interrupt(client: Anthropic, sessionId: string): Promise<string> {
+  const response = await within(client.beta.sessions.events.send(sessionId, {
+    events: [{ type: 'user.interrupt' }],
+    betas: BETAS,
+  }), 'parent interrupt');
+  const receipt = response.data?.[0];
+  assert.ok(receipt?.id, 'parent interrupt returns an exact receipt');
+  return receipt.id;
+}
+
+function childDispatch(threadId: string) {
+  const rows = sqliteRows(
+    DISPATCH_DATABASE,
+    `SELECT run_id, status, lease_epoch, cancel_requested,
+            active_attempt_owner, active_attempt_epoch, active_attempt_closing
+       FROM runtime_dispatch WHERE thread_id = ?`,
+    threadId,
+  );
+  assert.ok(rows.length <= 1, 'one durable Run owns this child Thread');
+  return rows[0];
+}
+
+function childRunPhase(database: string, runId: string) {
+  return JSON.parse(sqliteRows(database,
+    'SELECT phase FROM runtime_run_record WHERE run_id = ?', runId)[0].phase);
+}
+
 async function main(): Promise<void> {
   const peer = await startPeer();
   const upstream = await startUpstream('delegating');
@@ -241,6 +300,7 @@ async function main(): Promise<void> {
     server = spawnServer('delegate-remote', PORT, {
       AWAKEN_REMOTE_AGENT_URL: peer.endpoint,
       AWAKEN_REMOTE_AGENT_SECURITY_FINGERPRINT: securityFingerprint,
+      SESSION_DEPLOYMENT_STORAGE_DIR: STORAGE,
       ...realServerEnv('delegating', upstream, { mode: 'delegate-remote' }),
     });
     const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: `http://127.0.0.1:${PORT}` });
@@ -342,61 +402,113 @@ async function main(): Promise<void> {
     assert.ok(peer.state.polls.includes('delegated-polled'));
     pass('remote coordinated child polls a working task to its terminal result');
 
-    // Interrupt the parent while its child is polling. Cancellation must cross
-    // the same token into A2A and address the pinned child task once.
-    const cancelled = await createSession(client);
-    const activeRun = sendText(client, cancelled.id, 'delegate then interrupt remote child');
-    await waitForValue(
-      () => [...peer.state.polls],
-      (polls: string[]) => polls.includes('delegated-cancel'),
-      'remote child poll',
-    );
-    const interruptResponse = await within(client.beta.sessions.events.send(cancelled.id, {
-      events: [{ type: 'user.interrupt' }],
-      betas: BETAS,
-    }), 'parent interrupt');
-    const interruptReceipt = interruptResponse?.data?.[0];
-    assert.ok(interruptReceipt, 'parent interrupt returns an exact receipt');
-    const activeResponse = await within(activeRun, 'interrupted parent Run');
-    const activeReceipt = activeResponse?.data?.[0];
-    assert.equal(activeReceipt?.type, 'user.message', 'parent Run returns its exact User receipt');
-    try {
-      await waitForValue(
-        () => [...peer.state.cancels],
-        (cancels: string[]) => cancels.includes('delegated-cancel'),
-        'remote child cancellation',
-      );
-    } catch (error) {
-      const committed = await listEvents(client, cancelled.id);
-      throw new Error(
-        `${String(error)}; peer=${JSON.stringify(peer.state)}; committed=${JSON.stringify(committed)}`,
-        { cause: error },
-      );
-    }
-    // Interrupt rule I1: C1 exact parent User receipt, C2 exact interrupt receipt,
-    // and C3 peer cancel delivery; E1 both receipts process plus the pinned remote
-    // cancellation. K1 peer state is the external side-effect oracle; canonical
-    // history owns only C1/C2 completion. D1=C1+C2+C3=>E1.
-    await waitForSessionEventReceipt(
+    // D7-A11, parent interrupt of an already accepted child task (ADR-0065).
+    // C1 exact parent interrupt; C2 child slot occupied by a Working poll or
+    // quiesced at an Awaiting input boundary. Rule I1 (occupied) processes C1,
+    // commits the exact child as Indeterminate, retains the original slot, and
+    // sends zero cancel requests or duplicate messages. Hold the peer's GET
+    // until durable cancellation fences the old claim, then return Working.
+    const sendsBeforeActive = peer.state.messageSends;
+    const active = await createSession(client);
+    const activeReceipt = (await sendText(
       client,
-      cancelled.id,
-      interruptReceipt.id,
-      BETAS,
-      () => true,
-      'parent interrupt receipt to process after peer cancellation',
-      { timeoutMs: 30_000 },
-    );
-    await waitForSessionEventReceipt(
+      active.id,
+      'delegate then interrupt remote child',
+    )).data[0];
+    const { delta: activeEvents } = await waitForSessionEventReceipt(
       client,
-      cancelled.id,
+      active.id,
       activeReceipt.id,
       BETAS,
-      () => true,
-      'interrupted parent User receipt to process after peer cancellation',
+      ({ delta }: { delta: any[] }) => peer.state.polls.includes('delegated-cancel')
+        && delta.some((event) => event.type === 'session.thread_created' && event.agent_name === 'researcher'),
+      'remote child to enter polling under the accepted parent receipt',
       { timeoutMs: 30_000 },
     );
-    assert.deepEqual(peer.state.cancels, ['delegated-cancel']);
-    pass('parent interrupt cancels the pinned remote child task exactly once');
+    const activeChild = activeEvents.find((event: any) => event.type === 'session.thread_created'
+      && event.agent_name === 'researcher').session_thread_id;
+    const occupied = childDispatch(activeChild);
+    assert.ok(occupied?.status === 'running' && typeof occupied.active_attempt_epoch === 'number',
+      'the held poll occupies the exact child attempt');
+    const activeInterruptId = await interrupt(client, active.id);
+    await waitForValue(
+      () => childDispatch(activeChild),
+      (row) => row?.run_id === occupied.run_id && row.cancel_requested === 1
+        && row.lease_epoch > occupied.active_attempt_epoch,
+      'parent interrupt to durably fence the held child poll',
+    );
+    peer.releaseActivePoll();
+    await waitForSessionEventReceipt(
+      client,
+      active.id,
+      activeInterruptId,
+      BETAS,
+      ({ delta }: { delta: any[] }) => delta.some((event) => event.type === 'session.thread_status_terminated'
+        && event.session_thread_id === activeChild)
+        && delta.some((event) => event.type === 'session.error'
+          && event.error.type === 'unknown_error' && event.error.retry_status?.type === 'terminal'
+          && /execution result is unknown/iu.test(event.error.message)),
+      'parent interrupt to commit the occupied child’s unknown outcome',
+      { timeoutMs: 30_000 },
+    );
+    const activeRunDb = sqliteDatabaseForThread(STORAGE, activeChild, 'runtime_run_record');
+    const retained = await waitForValue(
+      () => ({
+        dispatch: childDispatch(activeChild),
+        phase: childRunPhase(activeRunDb, occupied.run_id),
+      }),
+      ({ dispatch, phase }) => phase.Ended === 'Indeterminate'
+        && dispatch?.active_attempt_epoch === occupied.active_attempt_epoch
+        && dispatch.active_attempt_owner === occupied.active_attempt_owner
+        && dispatch.active_attempt_closing === 1,
+      'Indeterminate child to retain its original physical attempt',
+    );
+    assert.equal(retained.dispatch.run_id, occupied.run_id);
+    assert.equal(peer.state.messageSends - sendsBeforeActive, 1, 'the active child message was sent once');
+    assert.deepEqual(peer.state.cancels, []);
+    pass('parent interrupt preserves unknown execution for an occupied remote child without a cancel send');
+
+    // Rule I2 (quiesced) processes C1 and cancels the pinned task exactly
+    // once. Awaiting must be settled in Dispatch before interruption. The
+    // 204 is only delivery evidence, so the peer separately returns Canceled
+    // for that exact task/context on GET before the Dispatch can settle.
+    const waiting = await createSession(client);
+    const waitingReceipt = (await sendText(
+      client,
+      waiting.id,
+      CANCEL_WAITING_PROMPT,
+    )).data[0];
+    const awaitingChild = (event: any) => event.type === 'session.thread_status_idle'
+      && event.agent_name === 'researcher' && event.stop_reason?.type === 'requires_action';
+    const { delta: waitingEvents } = await waitForSessionEventReceipt(
+      client, waiting.id, waitingReceipt.id, BETAS,
+      ({ delta }: { delta: any[] }) => delta.some(awaitingChild),
+      'remote child to publish its input boundary', { timeoutMs: 30_000 },
+    );
+    const waitingThread = waitingEvents.find(awaitingChild).session_thread_id;
+    const settled = await waitForValue(
+      () => childDispatch(waitingThread),
+      (row) => row?.status === 'awaiting' && row.active_attempt_epoch === null,
+      'remote child Dispatch to settle at Awaiting',
+      { timeoutMs: 20_000 },
+    );
+    const waitingRunDb = sqliteDatabaseForThread(STORAGE, waitingThread, 'runtime_run_record');
+    const waitingInterruptId = await interrupt(client, waiting.id);
+    await waitForSessionEventReceipt(
+      client, waiting.id, waitingInterruptId, BETAS, () => true,
+      'parent interrupt of the quiesced child to process', { timeoutMs: 30_000 },
+    );
+    await waitForValue(
+      () => childDispatch(waitingThread) ?? null,
+      (row) => row === null || (row.run_id === settled.run_id && row.status === 'done'
+        && row.active_attempt_epoch === null),
+      'canceled child Run to leave Dispatch',
+      { timeoutMs: 20_000 },
+    );
+    assert.deepEqual(peer.state.cancels, ['delegated-awaiting-cancel']);
+    assert.ok(peer.state.sawCanceledTask, 'the peer returned Canceled for the pinned task and context');
+    assert.equal(childRunPhase(waitingRunDb, settled.run_id).Ended, 'Cancelled');
+    pass('parent interrupt cancels the quiesced remote child by its pinned task exactly once');
 
     // Failure decision rules: C1 a committed working task's poll returns 5xx;
     // C2 the initial send returns 5xx without an Accepted task; C3 the remote

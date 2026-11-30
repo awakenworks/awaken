@@ -332,3 +332,44 @@ test('Memory selector response is scoped to its canonical role prefix', async (t
     });
   }
 });
+
+test('a paused text reply streams its head, waits, then streams the rest', { timeout:10_000 }, async () => {
+  // P1 the first `chars` characters arrive before the pause is released and
+  // nothing after them does; P2 `onPaused` fires once the head is written;
+  // P3 the release delivers the tail and the stream ends normally; the
+  // assembled text equals the whole reply. Without `pauseAfterText` the
+  // existing one-burst behavior is unchanged (covered by the other tests).
+  let release;
+  const until = new Promise((resolve) => { release = resolve; });
+  let paused;
+  const reached = new Promise((resolve) => { paused = resolve; });
+  const upstream = await startFakeAnthropic('fixture-key', {
+    behavior:() => ({ text:'Hello paused world', pauseAfterText:{ chars:5, until, onPaused:paused } }),
+  });
+  try {
+    const response = await fetch(`${upstream.url}/v1/messages`, {
+      method:'POST', headers:{'x-api-key':'fixture-key', 'content-type':'application/json'}, // awaken-allow(secret): -- synthetic local fixture credential
+      body:JSON.stringify({model:'fixture-model', stream:true, messages:[{role:'user', content:'hi'}]}),
+    });
+    assert.equal(response.status, 200);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let wire = '';
+    const textOf = () => [...wire.matchAll(/"text_delta","text":"([^"]*)"/gu)].map((match) => match[1]).join('');
+    await reached;
+    while (textOf() !== 'Hello') {
+      const chunk = await reader.read();
+      assert.ok(!chunk.done, 'the head arrives before the release');
+      wire += decoder.decode(chunk.value, { stream:true });
+    }
+    assert.ok(!wire.includes('message_stop'), 'P1 nothing past the head before the release');
+    release();
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      wire += decoder.decode(chunk.value, { stream:true });
+    }
+    assert.equal(textOf(), 'Hello paused world', 'P3 the tail follows the release');
+    assert.ok(wire.includes('message_stop'), 'P3 the stream ends normally');
+  } finally { await upstream.close(); }
+});

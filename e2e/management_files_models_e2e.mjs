@@ -23,7 +23,10 @@
 
 import assert from 'node:assert/strict';
 import Anthropic, { toFile } from '@anthropic-ai/sdk';
-import { FAKE_KEY, withScenarioServer, pass, provisionProviderTestModel, publishManagementAgent } from './harness.mjs';
+import {
+  FAKE_KEY, withScenarioServer, pass, provisionProviderTestModel,
+  publishManagementAgent, publishedProviderModel,
+} from './harness.mjs';
 import { verifyGeneratedFileDownload } from './fixtures/generated_file_download.mjs';
 
 const BETAS = ['managed-agents-2026-04-01'];
@@ -90,7 +93,9 @@ async function main() {
       // owns inference and discovery, avoiding a second model-server implementation.
       // M2 requires the trusted edge Workspace, not a invented default. Reuse
       // the canonical provisioning/publication helpers; M3 below observes the
-      // resulting executable inventory through both official SDK roots.
+      // resulting executable inventory through both official SDK roots. M3's
+      // public id includes the frozen endpoint, so both roots use the id from
+      // the directory and preserve that exact identity across replay.
       assert.deepEqual(await drain(client.models.list()), [], 'M1 no fixture model publication');
       const context = await fetch(`${baseUrl}/v1/config/workspace-context`);
       assert.equal(context.status, 200, 'trusted Workspace context');
@@ -109,13 +114,10 @@ async function main() {
       });
       const firstPublicationCompletedAt = Date.now();
       const models = await drain(client.beta.models.list({ betas: BETAS }));
-      assert.ok(models.length >= 1, 'models list is non-empty');
-      assert.ok(
-        models.every((m) => m.type === 'model' && typeof m.display_name === 'string'),
-        'every entry decodes as BetaModelInfo',
-      );
-      assert.ok(models.some((m) => m.id === 'claude-opus-4-8'), 'the configured model is listed');
-      const publishedModel = models.find((model) => model.id === 'claude-opus-4-8');
+      const publishedModel = publishedProviderModel(models, selected.offering.model_id, selected.endpoint.id);
+      const modelId = publishedModel.id;
+      assert.equal(publishedModel.type, 'model');
+      assert.equal(typeof publishedModel.display_name, 'string');
       const firstPublishedAt = Date.parse(publishedModel.created_at);
       assert.ok(
         Number.isFinite(firstPublishedAt)
@@ -131,29 +133,28 @@ async function main() {
       // page is empty instead of replaying the inventory; E2 both absent-value
       // spellings select the same page; E3 unknown cursors fail closed. These
       // assertions run through the official SDK paginator, not raw fetch alone.
-      const firstModel = models[0];
       const beforeFirst = await client.beta.models.list({
-        before_id: firstModel.id,
+        before_id: modelId,
         limit: 1,
         betas: BETAS,
       });
       assert.deepEqual(beforeFirst.data, [], 'E1 exclusive before_id');
       const nullLimit = await client.beta.models.list({ limit: null, betas: BETAS });
-      assert.ok(nullLimit.data.some((model) => model.id === firstModel.id), 'E2 TS null');
+      assert.ok(nullLimit.data.some((model) => model.id === modelId), 'E2 TS null');
       await assert.rejects(
         () => client.beta.models.list({ after_id: 'model_missing', betas: BETAS }),
         (error) => error.status === 400,
       );
       pass('Beta Models PageParams boundaries/null/error semantics');
 
-      const one = await client.beta.models.retrieve('claude-opus-4-8', { betas: BETAS });
-      assert.equal(one.id, 'claude-opus-4-8');
+      const one = await client.beta.models.retrieve(modelId, { betas: BETAS });
+      assert.equal(one.id, modelId);
       assert.equal(one.type, 'model');
       assert.equal(one.created_at, publishedModel.created_at, 'R5/E5 list/retrieve time');
       pass('beta.models.retrieve -> BetaModelInfo');
 
       const gaModels = await drain(client.models.list());
-      assert.ok(gaModels.some((model) => model.id === 'claude-opus-4-8'), 'R3 GA model list');
+      assert.deepEqual(gaModels.map((model) => model.id), [modelId], 'R3 GA model list');
       assert.ok(
         gaModels.every((model) => model.type === 'model' && typeof model.display_name === 'string'),
         'R3/E1 every GA entry decodes as ModelInfo',
@@ -162,13 +163,13 @@ async function main() {
         gaModels.every((model) => !Object.hasOwn(model, 'allowed_fallback_models')),
         'R3 GA ModelInfo omits the Beta-only fallback field',
       );
-      const gaModel = await client.models.retrieve('claude-opus-4-8');
-      assert.equal(gaModel.id, 'claude-opus-4-8', 'R3 GA retrieve');
+      const gaModel = await client.models.retrieve(modelId);
+      assert.equal(gaModel.id, modelId, 'R3 GA retrieve');
       assert.equal(gaModel.type, 'model');
       assert.equal(gaModel.created_at, publishedModel.created_at, 'R5/E5 GA/Beta time');
       const replay = await fetch(`${baseUrl}/v1/config/agents/files-models-agent/publish`, { method: 'POST' });
       assert.equal(replay.status, 200, 'R5 exact publication replay');
-      const afterReplay = await client.models.retrieve('claude-opus-4-8');
+      const afterReplay = await client.models.retrieve(modelId);
       assert.equal(afterReplay.created_at, publishedModel.created_at, 'R5/E5 replay preserves first time');
       assert.equal(Object.hasOwn(gaModel, 'allowed_fallback_models'), false, 'R3 GA projection');
       const gaBeforeFirst = await client.models.list({ before_id: gaModels[0].id, limit: 1 });

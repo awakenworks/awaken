@@ -12,9 +12,10 @@
 // | L1 | present/live | missing | fake exact installer | route + real ACP turn |
 // | L2 | present/live | present | unavailable | same route/turn, no install |
 // | L3 | present/live | missing | unavailable | ProbeFailed, no route |
-// | L4 | absent | any | any | supported diagnostic row, not detected |
-// | L5 | present, not executable | any | any | version probe failed |
-// | L6 | present, times out | any | any | version probe failed |
+// | L4a | absent | any | any | supported diagnostic row, not detected |
+// | L4b | present without executable permission | any | any | no usable CLI, not detected |
+// | L5 | executable, version command exits with an error | any | any | version probe failed |
+// | L6 | executable, version command outlives the probe deadline | any | any | version probe failed |
 // | L7 | present, below minimum | any | any | unsupported before login/route |
 //
 // Identity constraint: C8=the fixture selects platform `self-managed`; E8=the
@@ -341,7 +342,7 @@ async function main() {
   writeConfig(CONFIG, DATA);
   writeConfig(FAILURE_CONFIG, FAILURE_DATA, ['codex']);
 
-  // L4 plus discovery/acquisition separation: doctor sees the CLI login without
+  // L4a plus discovery/acquisition separation: doctor sees the CLI login without
   // consulting npm. Temporarily hide the installer before any wrapper exists.
   fs.renameSync(path.join(BIN_DIR, 'npm'), path.join(BIN_DIR, 'npm.hidden'));
   const opencodePath = path.join(BIN_DIR, 'opencode');
@@ -350,24 +351,33 @@ async function main() {
   const missingDoctor = runDoctor(binary);
   assert.equal(missingDoctor.status, 0, missingDoctor.stderr);
   const missingDiagnostic = JSON.parse(missingDoctor.stdout);
-  assert.equal(missingDiagnostic.acp.find((row) => row.id === 'opencode').detected, false, 'L4');
+  assert.equal(missingDiagnostic.acp.find((row) => row.id === 'opencode').detected, false, 'L4a');
   assert.equal(
     missingDiagnostic.acp.find((row) => row.id === 'opencode').reason_code,
     'acp_agent_missing',
-    'L4',
+    'L4a',
   );
 
   fs.renameSync(`${opencodePath}.hidden`, opencodePath);
   fs.chmodSync(opencodePath, 0o644);
   const unexecutableDoctor = runDoctor(binary);
   assert.equal(unexecutableDoctor.status, 0, unexecutableDoctor.stderr);
+  const unexecutable = JSON.parse(unexecutableDoctor.stdout).acp.find((row) => row.id === 'opencode');
+  assert.equal(unexecutable.detected, false, 'L4b');
+  assert.equal(unexecutable.reason_code, 'acp_agent_missing', 'L4b');
+
+  executable('opencode', '#!/bin/sh\nexit 9\n');
+  const failedDoctor = runDoctor(binary);
+  assert.equal(failedDoctor.status, 0, failedDoctor.stderr);
   assert.equal(
-    JSON.parse(unexecutableDoctor.stdout).acp.find((row) => row.id === 'opencode').reason_code,
+    JSON.parse(failedDoctor.stdout).acp.find((row) => row.id === 'opencode').reason_code,
     'acp_version_probe_failed',
     'L5',
   );
 
-  executable('opencode', '#!/bin/sh\n/bin/sleep 10\n');
+  // Keep the fake process alive beyond the existing doctor deadline and let
+  // the process owner terminate it directly.
+  executable('opencode', '#!/bin/sh\nexec /bin/sleep 30\n');
   const timeoutDoctor = runDoctor(binary);
   assert.equal(timeoutDoctor.status, 0, timeoutDoctor.stderr);
   assert.equal(
@@ -416,12 +426,12 @@ esac
 
   // Doctor command-selection rules: D1=bare/config-only doctor belongs to
   // deployment readiness (covered by the console/report tests); D2=an unknown
-  // deployment option fails in the config parser; D3=an unknown ACP option
-  // fails in the ACP parser. This fixture owns D2/D3, not a second bare-doctor
-  // meaning. Rules D2=>config error and D3=>ACP error.
+  // deployment option is rejected; D3=an unknown option after `doctor acp`
+  // is rejected by the same config parser after processing ACP-only switches.
+  // D2 and D3 each report their offending argument before running diagnostics.
   for (const [args, expected] of [
     [['doctor', 'models'], 'unexpected config argument "models"'],
-    [['doctor', 'acp', '--bogus'], 'unexpected doctor acp argument'],
+    [['doctor', 'acp', '--bogus'], 'unexpected config argument "--bogus"'],
   ]) {
     const rejected = spawnSync(binary, args, { env: localEnvironment(), encoding: 'utf8' });
     assert.notEqual(rejected.status, 0, `${args.join(' ')} unexpectedly succeeded`);

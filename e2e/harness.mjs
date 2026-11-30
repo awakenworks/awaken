@@ -4,6 +4,7 @@
 // `vision` (reports the media it received), `probe` (writes/reads a file so the
 // HITL approval path parks).
 
+import assert from 'node:assert/strict';
 import net from 'node:net';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -15,10 +16,9 @@ import Anthropic from '@anthropic-ai/sdk';
 import { startFakeAnthropic } from './fixtures/fake_anthropic_fixture.mjs';
 import { automatedAllInOneArgs } from './awaken_cli_args.mjs';
 import {
-  AWAKEN_BIN_ENV,
   SCENARIO_HOST_BIN_ENV,
   cargoExecutable,
-  cargoExecutionBundle,
+  cargoProductionBundle,
   cargoScenarioHostBundle,
 } from './cargo_binary.mjs';
 import { sqliteRows, stringifyDurableJson } from './sqlite.mjs';
@@ -306,12 +306,7 @@ function ensureBuilt() {
 export function ensureProductionBuilt() {
   if (productionBin) return productionBin;
   // Cold production fixtures require the same hand companion as release bundles.
-  ({ executable: productionBin } = cargoExecutionBundle({
-    cwd: REPO_ROOT,
-    packageName: 'awaken-cli',
-    targetName: 'awaken',
-    prebuiltEnvironmentName: AWAKEN_BIN_ENV,
-  }));
+  ({ executable: productionBin } = cargoProductionBundle({ cwd: REPO_ROOT }));
   return productionBin;
 }
 
@@ -548,12 +543,12 @@ export async function waitForValue(
 // one SDK page is the whole history. The server's bounded maximum is 500;
 // requesting it here avoids rebuilding the same committed projection once per
 // 50-event default page, while preserving explicit caller pagination choices.
-export async function listManagedSessionEvents(client, sessionId, betas, listParams = {}) {
+export async function listManagedSessionEvents(client, sessionId, betas, listParams = {}, requestOptions) {
   const params = { ...listParams };
   params.limit ??= 500;
   if (betas !== undefined) params.betas = betas;
   const events = [];
-  for await (const event of client.beta.sessions.events.list(sessionId, params)) {
+  for await (const event of client.beta.sessions.events.list(sessionId, params, requestOptions)) {
     events.push(event);
   }
   return events;
@@ -638,19 +633,30 @@ async function waitForSessionEventReceiptStream(
 
   while (performance.now() < deadline) {
     const controller = new AbortController();
-    const remaining = Math.max(1, deadline - performance.now());
-    // The committed broadcast is process-local. Another API replica can
-    // accept and commit the receipt while this SSE connection stays silently
-    // open, so reconcile durable history at a bounded cadence even without a
-    // disconnect. Keep the same receipt and never replay its Event send.
-    const timer = setTimeout(() => controller.abort(), Math.min(remaining, 1_000));
+    let timer;
+    const armReadWatchdog = () => {
+      clearTimeout(timer);
+      const remaining = Math.ceil(deadline - performance.now());
+      if (remaining <= 0) {
+        controller.abort();
+        return;
+      }
+      // SessionSseRefresh starts its one-second durable refresh after
+      // subscription. Bound HTTP setup and subsequent silence separately so
+      // an open, progressing stream can deliver that refresh and its tail.
+      timer = setTimeout(() => controller.abort(), Math.min(remaining, 2_500));
+    };
+    armReadWatchdog();
     try {
       const stream = await client.beta.sessions.events.stream(
         sessionId,
         streamRequest,
         { signal: controller.signal },
       );
+      armReadWatchdog();
       for await (const event of stream) {
+        armReadWatchdog();
+        if (controller.signal.aborted) break;
         mergeManagedSessionEvent(events, positions, event);
         if (await accept()) return lastObservation;
       }
@@ -667,21 +673,49 @@ async function waitForSessionEventReceiptStream(
     // Streams are turn-bounded and preview delivery is best effort. Reconcile
     // every closed/dropped connection with the persisted record, replacing
     // same-id pending receipts with their committed forms before reconnecting.
+    // A last immediate backfill can still reconcile the exact receipt when
+    // the stream used the budget. Bound actual SDK IO, including pagination.
+    const signal = AbortSignal.timeout(Math.max(1, Math.ceil(deadline - performance.now())));
     try {
-      const history = await listManagedSessionEvents(client, sessionId, betas, listParams);
+      const history = await listManagedSessionEvents(client, sessionId, betas, listParams, { signal });
       reconcileManagedSessionHistory(events, positions, history);
       lastRetryableReadError = undefined;
       if (await accept()) return lastObservation;
     } catch (error) {
+      if (signal.aborted) break;
       if (retryReadError?.(error) !== true || performance.now() >= deadline) throw error;
       lastRetryableReadError = error;
     }
-    if (performance.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, pollMs));
+    const delay = Math.min(pollMs, deadline - performance.now());
+    if (delay > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delay));
     }
   }
   if (lastRetryableReadError !== undefined) throw lastRetryableReadError;
   throw new Error(`${description}; last observed value: ${stringifyDurableJson(lastObservation)}`);
+}
+
+export function readActiveDispatchAttempt(dispatchDatabase, sessionId) {
+  try {
+    const [dispatch] = sqliteRows(
+      dispatchDatabase,
+      `SELECT status, cancel_requested, active_attempt_owner, active_attempt_epoch, sandbox
+         FROM runtime_dispatch
+        WHERE thread_id = ?
+        ORDER BY created_at DESC
+        LIMIT 1`,
+      sessionId,
+    );
+    // ADR-0024 D5 defines occupancy by this exact owner/epoch slot. A
+    // deferred Environment can have an active attempt before Sandbox use.
+    return dispatch?.status === 'running'
+      && typeof dispatch.active_attempt_owner === 'string'
+      && dispatch.active_attempt_owner.length > 0
+      && Number(dispatch.active_attempt_epoch) > 0 ? dispatch : null;
+  } catch {
+    // The row may be between admission and its first physical claim.
+    return null;
+  }
 }
 
 export async function waitForRetainedUnknownExecution(
@@ -691,16 +725,16 @@ export async function waitForRetainedUnknownExecution(
   betas,
   dispatchDatabase,
   description,
-  { cancellationRequested = false } = {},
+  { cancellationRequested = false, expectedAttempt } = {},
 ) {
   // Shared retained-unknown oracle for Native and ACP durable attempts.
   // Causes: C1=accepted input has no applied Dispatch settlement; C2=committed
   // Indeterminate Thread boundary; C3=occupied physical slot; C4=optional
-  // explicit cancellation intent. Effects: E1=input stays accepted/unprocessed;
+  // explicit cancellation intent; C5=an earlier attempt was observed. Effects:
+  // E1=input stays accepted/unprocessed;
   // E2=terminal unknown is public but aggregate Idle is withheld; E3=the exact
-  // slot remains fenced; E4=C4 remains durable. Rules U1=C1+C2+C3=>E1-E3 and
-  // U2=U1+C4=>E4. One helper prevents Native/ACP tests from inventing different
-  // interpretations of the same Dispatch authority.
+  // slot remains fenced; E4=C4 remains durable; E5=C5 retains the exact owner,
+  // epoch and optional Sandbox binding. U1=C1+C2+C3, U2=U1+C4, U3=U2+C5.
   return waitForValue(
     async () => {
       const [session, events] = await Promise.all([
@@ -713,20 +747,7 @@ export async function waitForRetainedUnknownExecution(
           return listed;
         })(),
       ]);
-      let dispatch = null;
-      try {
-        [dispatch] = sqliteRows(
-          dispatchDatabase,
-          `SELECT cancel_requested, active_attempt_owner, active_attempt_epoch, sandbox
-             FROM runtime_dispatch
-            WHERE thread_id = ?
-            ORDER BY created_at DESC
-            LIMIT 1`,
-          sessionId,
-        );
-      } catch {
-        // The row may be between admission and its first physical claim.
-      }
+      const dispatch = readActiveDispatchAttempt(dispatchDatabase, sessionId);
       return { session, events, dispatch };
     },
     ({ session, events, dispatch }) => {
@@ -739,9 +760,11 @@ export async function waitForRetainedUnknownExecution(
           && /execution result is unknown/iu.test(event.error?.message ?? ''))
         && suffix.some((event) => event.type === 'session.thread_status_idle')
         && !suffix.some((event) => event.type === 'session.status_idle')
-        && typeof dispatch?.active_attempt_owner === 'string'
-        && dispatch.active_attempt_epoch !== null
-        && dispatch.sandbox !== null
+        && dispatch !== null
+        && (expectedAttempt === undefined
+          || (dispatch.active_attempt_owner === expectedAttempt.active_attempt_owner
+            && dispatch.active_attempt_epoch === expectedAttempt.active_attempt_epoch
+            && dispatch.sandbox === expectedAttempt.sandbox))
         && (!cancellationRequested || Number(dispatch.cancel_requested) === 1);
     },
     description,
@@ -804,6 +827,32 @@ export async function waitForSessionEventReceipt(
     description,
     waitOptions,
   );
+}
+
+// The permanent pre-Run refusal consumes the exact accepted User Event.
+// The only admissible later effects are the reason and the ordered Thread
+// and Session terminal boundaries. The callers own their resource assertions.
+export async function assertPermanentRunAdmissionRefusal({
+  client, sessionId, receipt, betas, expectedReason, description,
+}) {
+  assert.equal(receipt?.type, 'user.message', description);
+  assert.equal(receipt.processed_at, null, description);
+  const refusal = await waitForSessionEventReceipt(
+    client, sessionId, receipt.id, betas,
+    ({ delta }) => delta.some((event) => event.type === 'session.status_terminated'),
+    description,
+  );
+  assert.equal(refusal.events.filter((event) => event.id === receipt.id).length, 1, description);
+  assert.deepEqual(refusal.delta.map((event) => event.type), [
+    'session.error',
+    'session.thread_status_terminated',
+    'session.status_terminated',
+  ], description);
+  const { error } = refusal.delta[0];
+  assert.equal(error.type, 'model_request_failed_error', description);
+  assert.equal(error.retry_status.type, 'terminal', description);
+  assert.match(error.message, expectedReason, description);
+  assert.equal((await client.beta.sessions.retrieve(sessionId, { betas })).status, 'terminated', description);
 }
 
 // Canonical oracle for a retryable command that failed before it acquired a
@@ -975,6 +1024,13 @@ export async function provisionProviderTestModel(base, workspace, item, profileI
     model = { mode: 'profile', profile_id: profileId };
   }
   return { offering, endpoint: connection.endpoint, discoveredModels: connection.sync.discovered, model };
+}
+
+export function publishedProviderModel(models, modelId, endpointId) {
+  const matching = models.filter((model) => model.id.startsWith(`${modelId};`)
+    && model.id.endsWith(`;endpoint=${endpointId}`));
+  assert.equal(matching.length, 1, `the directory includes one ${modelId} publication for ${endpointId}`);
+  return matching[0];
 }
 
 // Fixture owner for binding one immutable Sandbox execution policy. Endpoint

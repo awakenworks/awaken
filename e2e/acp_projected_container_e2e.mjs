@@ -23,6 +23,7 @@ import { AWAKEN_BIN_ENV, cargoExecutable } from './cargo_binary.mjs';
 import {
   FILES_BETA,
   initializeE2EInstallation,
+  listManagedSessionEvents,
   waitForSessionEventReceipt,
   waitForValue,
 } from './harness.mjs';
@@ -345,7 +346,7 @@ async function main() {
     });
     // Cause/effect graph / decision table for the built-in Docker provider:
     // C1=credential selected; C2=substitution; C3=no-bypass network enforcement;
-    // C4=a driving event wakes the registered Worker realization;
+    // C4=create retains the initial User Event and selects Run-driven realization;
     // C5=the failed realization records its exact claimed source Run.
     // C1 + !(C2 && C3) + C4 -> D1 durably admit the exact command, then mark it
     //                              processed at the failed Run's durable terminal
@@ -354,12 +355,16 @@ async function main() {
     //                              C5 pins the sole public error to that Run.
     // !C1              -> D2 inject the anonymous MCP endpoint normally.
     //
-    // | Rule | credential | substitution + no-bypass | driving event | result             |
-    // | D1   | yes        | no                       | yes           | claimed Run; exact receipt; terminal-processed; one error + terminal; no launch |
-    // | D2   | no         | n/a                      | yes           | launch + MCP config |
+    // | Rule | credential | substitution + no-bypass | input at create | result             |
+    // | D1   | yes        | no                       | yes             | claimed Run; exact receipt; terminal-processed; one error + terminal; no launch |
+    // | D2   | no         | n/a                      | later input     | launch + MCP config |
     // FMECA: rolling D1 back into an HTTP error erases the committed Session
     // command. The accepted receipt plus permanent terminal projection proves
     // no container was launched without adding another activation path.
+    // Empty public creation can schedule Run-free preparation (ADR-0075).
+    // Create with the input already retained to fix D1's Run-driven precondition.
+    const secureInput = 'must fail before container launch';
+    const beforeRejectedRealization = fixtureContainerIds();
     secureSession = await client.beta.sessions.create({
       agent: agentWithMcpServer({
         name: 'container-fixture-secure',
@@ -368,19 +373,18 @@ async function main() {
       }),
       environment_id: environmentResource.id,
       vault_ids: [vault.id],
+      initial_events: [{ type: 'user.message', content: [{ type: 'text', text: secureInput }] }],
       betas: BETAS,
     });
-    const beforeRejectedRealization = fixtureContainerIds();
-    const secureReceipt = await client.beta.sessions.events.send(secureSession.id, {
-      events: [{
-        type: 'user.message',
-        content: [{ type: 'text', text: 'must fail before container launch' }],
-      }],
-      betas: BETAS,
-    });
-    const acceptedSecure = secureReceipt.data[0];
-    assert.equal(acceptedSecure?.type, 'user.message', 'D1 exact User Event receipt family');
-    assert.equal(acceptedSecure?.processed_at, null, 'D1 effect failure is not falsely processed');
+    // History may first observe this receipt after processing. Use the same
+    // receipt's committed Run failure and terminal suffix to prove settlement.
+    const isSecureInitialEvent = (event) => event.type === 'user.message'
+      && event.content?.some((block) => block.type === 'text' && block.text === secureInput);
+    const acceptedSecure = await waitForValue(
+      async () => (await listManagedSessionEvents(client, secureSession.id, BETAS)).find(isSecureInitialEvent),
+      (event) => typeof event?.id === 'string',
+      'D1 exact initial User Event in the Session history',
+    );
     const secureObservation = await waitForSessionEventReceipt(
       client,
       secureSession.id,
@@ -394,6 +398,7 @@ async function main() {
     );
     const secureEvents = secureObservation.events;
     const retainedSecure = secureObservation.receiptEvent;
+    assert.equal(secureEvents.filter(isSecureInitialEvent).length, 1, 'D1 retains one initial User Event');
     assert.equal(
       typeof retainedSecure?.processed_at,
       'string',
@@ -494,9 +499,9 @@ async function main() {
       betas: BETAS,
     });
     beforeProjected = fixtureContainerIds();
-    // D2 receipt rule: C4 exact anonymous projected command receipt; E2 the
+    // D2 receipt rule: C6 exact anonymous projected command receipt; E2 the
     // processed delta contains CONTAINER_PROJECTED; K1 no prior Session history
-    // can satisfy the container/resource oracle. Decision D2+C4=>launch+E2.
+    // can satisfy the container/resource oracle. Decision D2+C6=>launch+E2.
     const projectedReceipt = (await client.beta.sessions.events.send(session.id, {
       events: [{
         type: 'user.message',

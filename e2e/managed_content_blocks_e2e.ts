@@ -158,11 +158,11 @@ async function main() {
     const resultReceiptId = resultReceipt.data?.[0]?.id;
     assert.equal(typeof resultReceiptId, 'string', 'R2 returns an exact receipt id');
 
-    // R2 receipt/effect decision table: C1=the exact custom-result receipt is
-    // processed and still names the awaited tool use; C2=its later delta carries
-    // the Agent reply, while the neutral typed ToolResult reaches the provider;
-    // C3=that same resumed Run reaches final end_turn idle. E1=C1+C2+C3
-    // authorizes the rich history and provider-shape assertions below.
+    // R2: the exact tool-result receipt resumes the same Run after it settled
+    // Awaiting. The registered Worker claims a new epoch, so reading either
+    // File with the first epoch is refused before provider dispatch. Both Files
+    // must materialize under the resumed claim, the provider must see the typed
+    // ToolResult, and its reply must settle the Run with end_turn.
     // Constraint K: the canonical observer excludes the receipt itself from
     // delta, and the public history must not duplicate it as agent.tool_result.
     observation = await waitForSessionEventReceipt(

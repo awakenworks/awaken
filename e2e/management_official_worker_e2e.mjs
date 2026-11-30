@@ -1,14 +1,6 @@
-// EnvironmentWorker differential: drive awaken's self-hosted work queue with the
-// OFFICIAL SDK worker helper, not hand-rolled poll/ack/stop calls. The reference
-// baseline the matrix said was "missing" ships inside @anthropic-ai/sdk as
-// `client.beta.environments.work.poller` (WorkPoller) / `.worker` (EnvironmentWorker).
-// If awaken's work-queue API is compatible with the official worker, the official
-// poller claims, acks, yields, and stops awaken's queued items unmodified —
-// which is exactly the "vs the official EnvironmentWorker" conformance check.
-//
-// This uses the control-plane WorkPoller (poll -> ack -> yield -> stop) as the
-// reference; the full EnvironmentWorker.run() additionally downloads skills + runs
-// the agent toolset in a workdir (Node-only tool imports) and is a heavier follow-up.
+// Drive Awaken's self-hosted queue with the installed SDK's WorkPoller and
+// EnvironmentWorker. The poller covers the control-plane handshake and the
+// worker adds heartbeat, cancellation, and shutdown confirmation.
 //
 // Run: (from e2e/)  node management_official_worker_e2e.mjs
 
@@ -17,6 +9,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Anthropic from '@anthropic-ai/sdk';
+import { WorkPoller } from '@anthropic-ai/sdk/helpers/beta/environments';
 import { spawnServer, stopServer, waitForPort, waitForValue, pass } from './harness.mjs';
 
 const BETAS = ['managed-agents-2026-04-01'];
@@ -79,41 +72,47 @@ async function main() {
     );
     pass('self-hosted env enqueues healthcheck + session work');
 
-    // Drive the queue with the OFFICIAL WorkPoller (the reference worker's control
-    // plane): non-blocking drain — claim each item, ack it, yield it, stop it,
-    // and return when the queue empties. If awaken's poll/ack/stop wire matches what
-    // the official worker expects, this iterates awaken's items unmodified.
-    const seen = [];
-    const seenIds = [];
-    for await (const work of client.beta.environments.work.poller({
+    // Poller decision rules: both items must be claimed with the Environment
+    // key and Worker ID. The installed SDK uses the key alone for ack and its
+    // ordinary auto-stop, including when the consumer breaks. R1: healthcheck
+    // has no execution, so it is acknowledged and immediately stopped. R2:
+    // Session work is acknowledged and stays stopping until shutdown is
+    // confirmed. Verify the original IDs and both stop receipts with no test
+    // mutations. The EnvironmentWorker cases below verify forced completion.
+    const seen = new Map();
+    for await (const work of new WorkPoller({
+      client,
       environmentId: env.id,
       environmentKey: 'e2e-env-key',
       drain: true,
       blockMs: null,
+      requestOptions: { betas: BETAS },
     })) {
       assert.equal(work.state, 'active', 'the official poller claims each item into the active lease');
-      seen.push(work.data.type);
-      seenIds.push(work.id);
+      assert.ok(!seen.has(work.id), 'the poller yields each claimed item once');
+      seen.set(work.id, work.data.type);
       if (work.data.type === 'session') {
         assert.equal(work.data.id, session.id, 'the session work item references the session');
       }
+      if (seen.size === queued.length) break;
     }
-    assert.ok(
-      seen.includes('healthcheck') && seen.includes('session'),
-      `the official WorkPoller claimed awaken's queued items (saw: ${seen.join(',')})`,
-    );
-    for (const id of seenIds) {
-      assert.deepEqual(stopCalls.get(id), [undefined], 'WorkPoller releases completed work with ordinary stop');
-    }
-    pass('the official SDK WorkPoller drives awaken’s work queue unmodified (poll→ack→stop)');
-
-    // After the reference worker drained it, the queue is empty (every item stopped).
+    assert.deepEqual(seen, new Map(queued.map((work) => [work.id, work.data.type])));
     const after = await drain(client.beta.environments.work.list(env.id, { betas: BETAS }));
-    assert.ok(
-      after.every((w) => w.state !== 'queued' && w.state !== 'active'),
-      `no item is left queued/active after the official worker drained (states: ${after.map((w) => w.state)})`,
-    );
-    pass('the queue is fully drained after the official worker runs');
+    assert.equal(after.length, seen.size);
+    assert.deepEqual(new Map(after.map((work) => [work.id, work.data.type])), seen);
+    for (const work of after) {
+      assert.deepEqual(stopCalls.get(work.id), [undefined], 'WorkPoller sends ordinary stop once per item');
+      assert.ok(work.acknowledged_at, 'WorkPoller acknowledged the original lease');
+      assert.ok(work.stop_requested_at, 'ordinary stop records the request');
+      if (work.data.type === 'healthcheck') {
+        assert.equal(work.state, 'stopped');
+        assert.ok(work.stopped_at, 'healthcheck stop settled immediately');
+      } else {
+        assert.equal(work.state, 'stopping');
+        assert.equal(work.stopped_at, null);
+      }
+    }
+    pass('the official SDK WorkPoller acknowledges both leases and requests stop on iterator exit');
 
     // Portable EnvironmentWorker decision rule: C1 a fresh self-hosted
     // Environment has one healthcheck; C2 the official WorkPoller drains it;
@@ -130,14 +129,13 @@ async function main() {
       config: { type: 'self_hosted' },
       betas: BETAS,
     });
-    for await (const _ of client.beta.environments.work.poller({
+    const healthchecks = await drain(client.beta.environments.work.poller({
       environmentId: workerEnvironment.id,
       environmentKey: 'e2e-env-key',
       drain: true,
       blockMs: null,
-    })) {
-      // The poller owns acknowledgement and ordinary stop for the healthcheck.
-    }
+    }));
+    assert.deepEqual(healthchecks.map((work) => work.data.type), ['healthcheck']);
     const workerSession = await client.beta.sessions.create({
       agent: 'assistant',
       environment_id: workerEnvironment.id,

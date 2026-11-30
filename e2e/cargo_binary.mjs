@@ -14,6 +14,14 @@ export const AWAKEN_BIN_ENV = 'AWAKEN_E2E_AWAKEN_BIN';
 export const SCENARIO_HOST_BIN_ENV = 'AWAKEN_E2E_SCENARIO_HOST_BIN';
 export const WORKER_BIN_ENV = 'AWAKEN_E2E_WORKER_BIN';
 
+// The host Cargo wrapper owns admission and its exit status. The error code
+// survives Node's test-worker serialization, including the ordinary Error cause.
+export class CargoAdmissionRefusal extends Error {
+  static exitStatus = 75;
+  static errorCode = 'AWAKEN_CARGO_ADMISSION_REFUSED';
+  code = CargoAdmissionRefusal.errorCode;
+}
+
 export function checkoutLocalCargoEnvironment(cwd, environment = process.env) {
   return {
     ...environment,
@@ -77,6 +85,7 @@ export function requirePrebuiltExecutable(environmentName, environment = process
  *   features?: string[],
  *   noDefaultFeatures?: boolean,
  *   release?: boolean,
+ *   locked?: boolean,
  * }} options
  */
 export function cargoArguments({
@@ -86,6 +95,7 @@ export function cargoArguments({
   features = [],
   noDefaultFeatures = false,
   release = false,
+  locked = false,
 }) {
   const targetFlag = targetKind === 'example' ? '--example' : '--bin';
   const args = [
@@ -98,6 +108,7 @@ export function cargoArguments({
     targetName,
   ];
   if (release) args.push('--release');
+  if (locked) args.push('--locked');
   if (noDefaultFeatures) args.push('--no-default-features');
   if (features.length > 0) args.push('--features', features.join(','));
   return args;
@@ -112,6 +123,7 @@ export function cargoArguments({
  *   features?: string[],
  *   noDefaultFeatures?: boolean,
  *   release?: boolean,
+ *   locked?: boolean,
  *   environment?: NodeJS.ProcessEnv,
  *   prebuiltEnvironmentName?: string,
  *   snapshotDestination?: string,
@@ -126,6 +138,7 @@ export function cargoExecutable({
   features = [],
   noDefaultFeatures = false,
   release = false,
+  locked = false,
   environment = process.env,
   prebuiltEnvironmentName,
   snapshotDestination,
@@ -137,7 +150,7 @@ export function cargoExecutable({
   // A feature, profile, or target-kind request changes its executable bytes;
   // resolve that request through the same Cargo artifact path below.
   if (prebuilt && targetKind === 'bin' && features.length === 0
-      && !noDefaultFeatures && !release) {
+      && !noDefaultFeatures && !release && !locked) {
     return snapshotDestination
       ? snapshotExecutable(prebuilt, snapshotDestination) : prebuilt;
   }
@@ -149,6 +162,7 @@ export function cargoExecutable({
     features,
     noDefaultFeatures,
     release,
+    locked,
   });
 
   const buildEnvironment = checkoutLocalCargoEnvironment(cwd, environment);
@@ -160,9 +174,10 @@ export function cargoExecutable({
       // exclusive final-output directory. A copy AFTER a shared-target build
       // can otherwise see ENOENT or another feature set. No path inference,
       // second lock, or retry of a possibly replaced artifact is safe here.
-      const metadata = JSON.parse(execFileSync('cargo', [
-        'metadata', '--no-deps', '--format-version=1',
-      ], { cwd, env: buildEnvironment, encoding: 'utf8', maxBuffer: 128 * 1024 * 1024 }));
+      const metadataArgs = ['metadata', '--no-deps', '--format-version=1'];
+      if (locked) metadataArgs.push('--locked');
+      const metadata = JSON.parse(execFileSync('cargo', metadataArgs,
+        { cwd, env: buildEnvironment, encoding: 'utf8', maxBuffer: 128 * 1024 * 1024 }));
       if (typeof metadata.build_directory !== 'string' || !path.isAbsolute(metadata.build_directory)) {
         throw new Error('cargo metadata did not return an absolute build_directory');
       }
@@ -180,7 +195,9 @@ export function cargoExecutable({
     const executable = parseCargoExecutable(output, targetName, targetKind);
     return snapshotDestination ? snapshotExecutable(executable, snapshotDestination) : executable;
   } catch (error) {
-    throw new Error(
+    const Failure = error.status === CargoAdmissionRefusal.exitStatus && !error.signal
+      ? CargoAdmissionRefusal : Error;
+    throw new Failure(
       `cargo build failed for ${packageName}/${targetName}\n${renderedCargoDiagnostics(error) || error.message}`,
       { cause: error },
     );
@@ -260,6 +277,15 @@ export function cargoScenarioHostBundle(options) {
   return { scenarioHost: executable, handCompanion };
 }
 
+export function cargoProductionBundle(options) {
+  return cargoExecutionBundle({
+    ...options,
+    packageName: 'awaken-cli',
+    targetName: 'awaken',
+    prebuiltEnvironmentName: AWAKEN_BIN_ENV,
+  });
+}
+
 // Shell scenarios share the same target parser, build invocation and failure
 // contract as JS E2E. Only this process adapter translates shell arguments.
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -270,21 +296,35 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
         features: { type: 'string', multiple: true },
         'no-default-features': { type: 'boolean' },
         release: { type: 'boolean' },
+        locked: { type: 'boolean' },
         'snapshot-destination': { type: 'string' },
+        'production-bundle': { type: 'string' },
       },
     });
-    if (positionals.length !== 2) throw new Error('expected package and binary names');
-    process.stdout.write(`${cargoExecutable({
-      cwd: process.cwd(),
-      packageName: positionals[0],
-      targetName: positionals[1],
-      features: values.features ?? [],
-      noDefaultFeatures: values['no-default-features'] ?? false,
-      release: values.release ?? false,
-      snapshotDestination: values['snapshot-destination'],
-    })}\n`);
+    const cwd = process.cwd();
+    let executable;
+    if (values['production-bundle'] !== undefined) {
+      if (!values['production-bundle'] || positionals.length || Object.keys(values).length !== 1) {
+        throw new Error('--production-bundle requires a destination directory and no package or build arguments');
+      }
+      ({ executable } = cargoProductionBundle({ cwd, snapshotDirectory: path.resolve(values['production-bundle']) }));
+    } else {
+      if (positionals.length !== 2) throw new Error('expected package and binary names');
+      executable = cargoExecutable({
+        cwd,
+        packageName: positionals[0],
+        targetName: positionals[1],
+        features: values.features ?? [],
+        noDefaultFeatures: values['no-default-features'] ?? false,
+        release: values.release ?? false,
+        locked: values.locked ?? false,
+        snapshotDestination: values['snapshot-destination'],
+      });
+    }
+    process.stdout.write(executable + '\n');
   } catch (error) {
     process.stderr.write(`${error.message}\n`);
-    process.exitCode = 1;
+    process.exitCode = error instanceof CargoAdmissionRefusal
+      ? CargoAdmissionRefusal.exitStatus : 1;
   }
 }

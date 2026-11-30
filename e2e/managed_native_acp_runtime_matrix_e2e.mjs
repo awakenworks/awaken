@@ -20,6 +20,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import {
   cleanupFixtureTree,
   pass,
+  readActiveDispatchAttempt,
   realServerEnv,
   spawnServer,
   startUpstream,
@@ -31,7 +32,6 @@ import {
   withServer,
 } from './harness.mjs';
 import { ACP_RUNTIME_IDS } from './acp_runtime_profiles.mjs';
-import { sqliteRows } from './sqlite.mjs';
 
 const BETAS = ['managed-agents-2026-04-01'];
 const MEMORY_HEADERS = { 'anthropic-beta': 'agent-memory-2026-07-22' };
@@ -425,8 +425,8 @@ async function exerciseDirectMatrix() {
     // receipt from the opaque predecessor. Effects: E1=the Interrupt receipt is
     // processed while the accepted User receipt remains unprocessed; E2=the Run
     // reports terminal unknown and emits no late reply; E3=the aggregate remains
-    // running and the exact cancelled physical slot is retained, so no later
-    // turn can overlap or replay the uncertain operation.
+    // running and the same owner, attempt epoch and Sandbox binding survive,
+    // so no later turn can overlap or replay the uncertain operation.
     // Constraint: the canonical dispatch row is the readiness and occupancy
     // witness. A subprocess reap without a provider/attempt terminal receipt is
     // not physical-quiescence authority. Direct cooperative cancellation has a
@@ -442,28 +442,11 @@ async function exerciseDirectMatrix() {
         }],
         betas: BETAS,
       });
-      const [activeReceipt] = await Promise.all([
+      const [activeReceipt, activeAttempt] = await Promise.all([
         active.then((receipt) => receipt.data[0]),
         waitForValue(
-          () => {
-            try {
-              return sqliteRows(
-                DISPATCH_DATABASE,
-                `SELECT status, active_attempt_owner, active_attempt_epoch, sandbox
-                   FROM runtime_dispatch
-                  WHERE thread_id = ?
-                  ORDER BY created_at DESC
-                  LIMIT 1`,
-                sessionId,
-              )[0] ?? null;
-            } catch {
-              return null;
-            }
-          },
-          (row) => row?.status === 'running'
-            && typeof row.active_attempt_owner === 'string'
-            && row.active_attempt_epoch !== null
-            && row.sandbox !== null,
+          () => readActiveDispatchAttempt(DISPATCH_DATABASE, sessionId),
+          (row) => typeof row?.sandbox === 'string',
           `${runtime}: exact sandboxed ACP physical attempt to become active`,
           { timeoutMs: 10_000, pollMs: 10 },
         ),
@@ -485,7 +468,7 @@ async function exerciseDirectMatrix() {
         BETAS,
         DISPATCH_DATABASE,
         `${runtime}: retained unknown ACP attempt`,
-        { cancellationRequested: true },
+        { cancellationRequested: true, expectedAttempt: activeAttempt },
       );
       const afterActive = retained.events.slice(before.length);
       assert.ok(

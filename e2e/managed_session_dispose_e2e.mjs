@@ -20,12 +20,6 @@ import { withServer, pass, waitForSessionEventReceipt } from './harness.mjs';
 const BETAS = ['managed-agents-2026-04-01'];
 const PORT = Number(process.env.E2E_PORT ?? 38207);
 
-async function drain(pageIter) {
-  const out = [];
-  for await (const item of pageIter) out.push(item);
-  return out;
-}
-
 async function send(client, sid, text) {
   // C1=exact provisioning User receipt; C2=reply+idle. E1=post-C1 history
   // proves the sandbox was exercised before disposal. K: delete/archive owns
@@ -63,9 +57,12 @@ async function main() {
         environment_id: 'env_local',
         betas: BETAS,
       });
-      assert.equal(s1.status, 'idle', 'a fresh session is idle');
+      // Create accepts the empty Session before Worker preparation completes.
+      // D1: idle or rescheduling accepts the Session, then the first User
+      // receipt's reply and idle suffix establish the boundary before delete.
+      assert.ok(['idle', 'rescheduling'].includes(s1.status), `accepted empty Session status: ${s1.status}`);
 
-      // First turn lazily provisions the session's sandbox (ctx_for -> create_sandbox).
+      // Exercise the sandbox and observe the committed idle boundary.
       const e1 = await send(client, s1.id, 'hello');
       assert.ok(
         agentTexts(e1).some((t) => t.startsWith('Echo:')),
@@ -119,8 +116,7 @@ async function main() {
           environment_id: 'env_local',
           betas: BETAS,
         });
-        await send(client, s.id, `cycle ${i}`);
-        const ev = await drain(client.beta.sessions.events.list(s.id, { betas: BETAS }));
+        const ev = await send(client, s.id, `cycle ${i}`);
         assert.ok(agentTexts(ev).some((t) => t.startsWith('Echo:')), `cycle ${i} ran`);
         const d = await client.beta.sessions.delete(s.id, { betas: BETAS });
         assert.equal(d.type, 'session_deleted', `cycle ${i} deleted`);

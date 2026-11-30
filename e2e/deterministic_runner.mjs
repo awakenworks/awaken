@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   AWAKEN_BIN_ENV,
@@ -396,7 +396,51 @@ function argumentValue(name) {
   return process.argv[index + 1];
 }
 
-export function runMain() {
+export function parseJobs(value, defaultJobs = Math.min(3, Math.max(2, Math.floor((os.availableParallelism?.() ?? 4) / 8)))) {
+  if (value === undefined || value === null || String(value).trim() === '') return defaultJobs;
+  const trimmed = String(value).trim();
+  if (!/^[1-9]\d*$/u.test(trimmed)) {
+    throw new Error(`invalid --jobs/AWAKEN_E2E_JOBS value ${JSON.stringify(value)}; expected a positive integer`);
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (parsed > 16) {
+    throw new Error(`invalid --jobs/AWAKEN_E2E_JOBS value ${parsed}; maximum is 16`);
+  }
+  return parsed;
+}
+
+const HEAVY_ORCHESTRATOR_PATTERN = /(?:stage_change_coverage_e2e\.ts|run_managed_sdk_anchor_behavior_owners\.mjs)/u;
+
+export function orderForConcurrency(entries, jobs) {
+  if (jobs <= 1) return entries;
+  const heavy = [];
+  const regular = [];
+  for (const entry of entries) {
+    if (HEAVY_ORCHESTRATOR_PATTERN.test(entry.command)) heavy.push(entry);
+    else regular.push(entry);
+  }
+  return [...heavy, ...regular];
+}
+
+function runLeafCommand(command, env, buffered) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, {
+      cwd: E2E_ROOT,
+      env,
+      shell: true,
+      stdio: buffered ? ['ignore', 'pipe', 'pipe'] : 'inherit',
+    });
+    let output = '';
+    if (buffered) {
+      child.stdout?.on('data', (chunk) => { output += chunk.toString('utf8'); });
+      child.stderr?.on('data', (chunk) => { output += chunk.toString('utf8'); });
+    }
+    child.once('error', reject);
+    child.once('close', (status, signal) => resolve({ status, signal, output }));
+  });
+}
+
+export async function runMain() {
   const packageDocument = loadPackage();
   verifyInstalledDependencies(
     packageDocument,
@@ -454,30 +498,80 @@ export function runMain() {
     return;
   }
 
-  console.log(`deterministic E2E shard ${shardLabel}: ${selected.length}/${commands.length} commands`);
-  for (const [index, entry] of selected.entries()) {
-    console.log(`\n[e2e ${index + 1}/${selected.length}] ${entry.command}`);
-    const started = performance.now();
-    const result = spawnSync(entry.command, {
-      cwd: E2E_ROOT,
-      env: environment,
-      shell: true,
-      stdio: 'inherit',
-    });
-    const timing = {
-      command: entry.command,
-      owner: entry.owner,
-      durationMs: Math.round(performance.now() - started),
-      status: result.status,
-      signal: result.signal,
-    };
-    report.commands.push(timing);
-    writeTimings(timingFile, report);
-    if (result.error) throw result.error;
-    if (result.status !== 0) {
-      throw new Error(`${entry.command} failed with status ${result.status ?? result.signal}`);
+  const jobs = parseJobs(argumentValue('--jobs') ?? process.env.AWAKEN_E2E_JOBS);
+  const scheduled = orderForConcurrency(selected, jobs);
+  const buffered = jobs > 1;
+  console.log(`deterministic E2E shard ${shardLabel}: ${scheduled.length}/${commands.length} commands (jobs=${jobs})`);
+
+  let nextIndex = 0;
+  let firstError = null;
+  const baseTmp = environment.TMPDIR || os.tmpdir();
+  const workerCount = Math.min(jobs, Math.max(1, scheduled.length));
+  // Keep worker port blocks disjoint inside 24000..29999 (below Linux's
+  // 32768..60999 ephemeral range and away from harness_process_lifecycle's
+  // 20000 / 23117 fixtures) so concurrent leaves and nested SDK anchors never
+  // race on harness.mjs's 100-slot pid%100 fallback.
+  const workerPortStride = workerCount <= 6 ? 1_000 : Math.floor(6_000 / workerCount);
+  const runWorker = async (workerId) => {
+    const workerPortBase = 24_000 + workerId * workerPortStride;
+    while (firstError === null) {
+      const index = nextIndex;
+      if (index >= scheduled.length) return;
+      nextIndex += 1;
+      const entry = scheduled[index];
+      const header = `[e2e ${index + 1}/${scheduled.length}] ${entry.command}`;
+      if (!buffered) console.log(`\n${header}`);
+      const started = performance.now();
+      let leafTmp = null;
+      let leafEnv = environment;
+      if (buffered) {
+        leafEnv = {
+          ...environment,
+          E2E_PORT: String(workerPortBase),
+          E2E_WORKER_PORT: String(workerPortBase + 50),
+          // Bound nested concurrency inside heavy orchestrators so total
+          // simultaneous Rust/Postgres servers stay well below CPU-starvation
+          // thresholds for timing-sensitive recovery assertions.
+          AWAKEN_STAGE_E2E_JOBS: environment.AWAKEN_STAGE_E2E_JOBS ?? '2',
+          AWAKEN_SDK_ANCHOR_JOBS: environment.AWAKEN_SDK_ANCHOR_JOBS ?? '2',
+        };
+        if (process.platform !== 'win32') {
+          leafTmp = fs.mkdtempSync(path.join(baseTmp, `awaken-e2e-w${workerId}-`));
+          leafEnv.TMPDIR = leafTmp;
+        }
+      }
+      try {
+        const result = await runLeafCommand(entry.command, leafEnv, buffered);
+        const timing = {
+          command: entry.command,
+          owner: entry.owner,
+          durationMs: Math.round(performance.now() - started),
+          status: result.status,
+          signal: result.signal,
+        };
+        report.commands.push(timing);
+        writeTimings(timingFile, report);
+        if (buffered) {
+          process.stdout.write(`\n${header} (${(timing.durationMs / 1000).toFixed(1)}s)\n${result.output}`);
+        }
+        if (result.status !== 0) {
+          throw new Error(`${entry.command} failed with status ${result.status ?? result.signal}`);
+        }
+      } catch (error) {
+        if (firstError === null) {
+          firstError = error instanceof Error ? error : new Error(String(error));
+        }
+        return;
+      } finally {
+        if (leafTmp) {
+          fs.rmSync(leafTmp, { recursive: true, force: true });
+        }
+      }
     }
-  }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, (_unused, workerId) => runWorker(workerId)));
+  if (firstError) throw firstError;
   report.completedAt = new Date().toISOString();
   writeTimings(timingFile, report);
   console.log(`deterministic E2E timings: ${timingFile}`);
@@ -485,7 +579,7 @@ export function runMain() {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    runMain();
+    await runMain();
   } catch (error) {
     console.error(`deterministic E2E runner failed: ${error.stack ?? error}`);
     process.exitCode = 1;
