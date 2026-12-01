@@ -4,6 +4,36 @@ This document is the deployment and operator entry point. Local evaluation is
 owned by the repository [quickstart](../README.md#try-awaken); k3d scenarios are
 distributed verification fixtures rather than a second installation path.
 
+## Release artifacts
+
+Every protected semver release tag (`vMAJOR.MINOR.PATCH`) publishes two artifact
+classes from `.github/workflows/release.yml`, bound to one proof-carrying
+verification manifest and GitHub build-provenance attestation:
+
+| Artifact | Targets / Registry | Contents & compiled features | Intended use |
+|---|---|---|---|
+| Binary archives (`awaken-v<VER>-<target>.tar.gz` / `.zip`) | `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc` | `awaken` + `awaken-sandbox` (`hand`), `README.md`, `LICENSE`, `deploy/compose.yaml`, plus `.sha256` and `.verification.json` (default features: embedded Console, Local/Namespace execution; no `container-*` or `nats`) | Local `all-in-one`, single-node `control` / `coordinator`, CLI tooling (`doctor`, `config`, `database migrate`) |
+| Platform installers (`install.sh`, `install.ps1` + `.sha256`) | Linux `x86_64`, macOS `arm64`/`x86_64`, Windows `x86_64` | Downloads, verifies SHA-256, checks `awaken --version` and `awaken-sandbox hand --check`, installs atomically companion-first | Reproducible binary installation & upgrades |
+| Management image | `ghcr.io/awakenworks/awaken:<tag>` (`linux/amd64`, Cosign-signed) | `awaken`, `/usr/share/awaken/verification.json`, `/etc/awaken/config.toml`, entrypoint | Docker Compose / single-node containerized AllInOne |
+| Runtime role images | `ghcr.io/awakenworks/awaken-control:<tag>`, `ghcr.io/awakenworks/awaken-coordinator:<tag>`, `ghcr.io/awakenworks/awaken-worker:<tag>` (`linux/amd64`, Cosign-signed) | Role-dedicated binaries built with `--features container-k8s`, plus `control-image.json` / `coordinator-image.json` / `worker-image.json` digests on the GitHub Release | Distributed Kubernetes Control, Coordinator & database-free Workers |
+| Sandbox image | `ghcr.io/awakenworks/awaken-sandbox:<tag>` (`linux/amd64`, Cosign-signed + provenance attestation) | Isolated container sandbox workload image | Container / Kubernetes sandbox execution tiers |
+| Kubernetes Helm chart | `oci://ghcr.io/awakenworks/charts/awaken` (and `awaken-<VER>.tgz` + `.sha256` on GitHub Release) | Official chart ([deploy/charts/awaken](charts/awaken/README.md)) supporting `topology=all-in-one` and `topology=split` with RBAC, PDB, NetworkPolicy, and pre-upgrade migrate Jobs | Production Kubernetes installation & upgrades |
+
+Linux `aarch64` binary archives are not yet part of the tag release matrix;
+build from source on Linux `arm64` or when you need optional features
+(`container-docker`, `container-podman`, `container-k8s`, `nats`) or a
+workstation-native `awaken-worker` binary (`cargo build --release --locked -p awaken-worker --bin awaken-worker`).
+
+Verify an archive's checksum and proof manifest before installing:
+
+```sh
+sha256sum -c awaken-v1.0.0-x86_64-unknown-linux-gnu.tar.gz.sha256
+python3 scripts/release/verification_manifest.py validate \
+  --artifact awaken-v1.0.0-x86_64-unknown-linux-gnu.tar.gz \
+  --manifest awaken-v1.0.0-x86_64-unknown-linux-gnu.tar.gz.verification.json \
+  --expected-profile standard --require-proof-execution
+```
+
 ## Process modes
 
 ```console
@@ -13,14 +43,28 @@ awaken coordinator --config /etc/awaken/coordinator.toml
 awaken-worker --config /etc/awaken/worker.toml
 awaken database migrate --config /etc/awaken/control.toml
 awaken config --json                 # redacted effective configuration
+awaken doctor --json                 # check config, storage, and listener readiness
 ```
 
 `awaken` owns AllInOne, Control, and Coordinator composition. Execution-only
 Worker deployment uses the separate `awaken-worker` binary; there is no
 overlapping `awaken worker` compatibility command.
 
-The root Compose quickstart intentionally selects `sandbox_tier = "local"` for
-single-user evaluation, with the non-root Management container as the outer
+## Docker Compose quickstart
+
+The Compose quickstart ([deploy/compose.yaml](compose.yaml)) runs the signed
+Management image (`ghcr.io/awakenworks/awaken:${AWAKEN_VERSION:-v1.0.0}`) with a
+named persistent volume (`awaken-data:/var/lib/awaken`):
+
+```sh
+AWAKEN_VERSION=v1.0.0 docker compose -f deploy/compose.yaml up -d
+docker compose -f deploy/compose.yaml logs awaken
+curl -fsS http://127.0.0.1:8080/v1/capabilities
+```
+
+Open `http://127.0.0.1:8080` and enter the one-time Setup token printed in the
+container logs. The Compose preset intentionally selects `sandbox_tier = "local"`
+for single-user evaluation, with the non-root Management container as the outer
 boundary. Shared or multi-tenant deployments must select an isolated Namespace
 or Kubernetes sandbox and provide its required runtime policy instead of
 reusing that evaluation preset.
@@ -228,6 +272,7 @@ Ingress and restrict callers with NetworkPolicy.
 ```toml
 # Control configuration
 role = "control"
+mode = "server"
 bind = "0.0.0.0:8080"
 internal_bind = "0.0.0.0:8081"
 coordinator_internal_url = "http://awaken-coordinator-private:8081"
@@ -235,6 +280,7 @@ executable_agent_registration_token_file = "/var/run/secrets/awaken/agent-regist
 
 # Coordinator configuration; keep this in a separate file.
 role = "coordinator"
+mode = "server"
 bind = "0.0.0.0:8080"
 internal_bind = "0.0.0.0:8081"
 control_internal_url = "http://awaken-control-private:8081"
@@ -243,8 +289,33 @@ executable_agent_registration_token_file = "/var/run/secrets/awaken/agent-regist
 ```
 
 Split roles fail startup when `internal_bind` is absent, malformed, or equal to
-`bind`; AllInOne may select it for external Workers, while Worker rejects it.
-Token values are loaded from files and
-never appear in `awaken config`. `awaken database migrate` also prepares the
+`bind`, or when `mode = "server"` is omitted; AllInOne may select `internal_bind`
+for external Workers, while Worker rejects it. Token values are loaded from files
+and never appear in `awaken config`. `awaken database migrate` also prepares the
 Coordinator-owned executable Agent command log when `runtime_database_url` is
 configured.
+
+## Upgrades, migrations, and legacy adoption
+
+1. **Back up persistent state first.** Back up `data_dir` (including
+   `control-seal.key`) for local/single-node deployments, or take a consistent
+   PostgreSQL + object-store snapshot for shared deployments.
+2. **First installation vs. ordinary upgrade:**
+   - A local `all-in-one` starting against an empty `data_dir` initializes its
+     installation identity automatically.
+   - For scripted provisioning or shared PostgreSQL deployments, initialize once
+     with an explicit operator reference:
+     ```console
+     awaken database migrate --config /etc/awaken/config.toml \
+       --initialize-installation --initialization-reference <operator-ticket-id>
+     ```
+   - For upgrades of an existing installation, replace the `awaken` and
+     `awaken-sandbox` binaries together (for example via `install.sh` /
+     `install.ps1`), then run `awaken database migrate --config <PATH>` before
+     restarting shared server processes.
+   - When adopting an existing pre-binding database without installation metadata,
+     pass `--adopt-unbound-existing --adoption-reference <operator-ticket-id>`
+     once during `awaken database migrate`.
+3. **Verify readiness after restart:** run `awaken doctor --json`,
+   `awaken config --json` (confirming secrets and database URLs stay redacted),
+   and `curl -fsS http://127.0.0.1:8080/v1/capabilities`.

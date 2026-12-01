@@ -33,6 +33,8 @@ jobs:
       contents: read
       actions: read
     uses: ./.github/workflows/quality.yml
+    with:
+      require_sdk_drift: true
 
   binary_packages:
     needs: quality
@@ -518,6 +520,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - role: control
+            package: awaken-control-process
           - role: coordinator
             package: awaken-coordinator-process
           - role: worker
@@ -566,8 +570,59 @@ jobs:
           path: ${{ runner.temp }}/${{ matrix.role }}-image.json
           if-no-files-found: error
 
+  helm_chart:
+    needs: quality
+    if: github.repository == 'awakenworks/awaken' && github.ref_protected == true
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - name: Check out the exact protected tag
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Lint, package, and publish the official Helm chart
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF_TYPE" = "tag"
+          test "$GITHUB_REF_PROTECTED" = "true"
+          expected_version="${GITHUB_REF_NAME#v}"
+          chart_version="$(sed -n 's/^version:[[:space:]]*//p' deploy/charts/awaken/Chart.yaml | tr -d '"' | head -n 1)"
+          chart_app_version="$(sed -n 's/^appVersion:[[:space:]]*//p' deploy/charts/awaken/Chart.yaml | tr -d '"' | head -n 1)"
+          test "$chart_version" = "$expected_version"
+          test "$chart_app_version" = "$expected_version"
+          helm lint --strict deploy/charts/awaken
+          helm lint --strict deploy/charts/awaken \
+            --set topology=split \
+            --set control.existingConfigSecret=awaken-control-config \
+            --set control.existingAuthSecret=awaken-control-auth \
+            --set coordinator.existingConfigSecret=awaken-coordinator-config \
+            --set coordinator.existingAuthSecret=awaken-coordinator-auth \
+            --set worker.existingConfigSecret=awaken-worker-config \
+            --set networkPolicy.enabled=true \
+            --set ingress.enabled=true
+          mkdir -p chart-dist
+          helm package deploy/charts/awaken --destination chart-dist
+          archive="awaken-${expected_version}.tgz"
+          test -s "chart-dist/$archive"
+          (cd chart-dist && sha256sum "$archive" > "${archive}.sha256")
+          printf '%s' "$GHCR_TOKEN" | helm registry login ghcr.io --username "$GHCR_USER" --password-stdin
+          helm push "chart-dist/$archive" "oci://ghcr.io/${GITHUB_REPOSITORY_OWNER}/charts"
+      - name: Upload the packaged Helm chart
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: helm-chart
+          path: chart-dist/*
+          if-no-files-found: error
+
   github_release:
-    needs: [binary_packages, sandbox_image, management_image, runtime_image]
+    needs: [binary_packages, sandbox_image, management_image, runtime_image, helm_chart]
     if: github.repository == 'awakenworks/awaken' && github.ref_protected == true
     runs-on: ubuntu-24.04
     permissions:
@@ -588,12 +643,17 @@ jobs:
           path: dist
           pattern: awaken-*
           merge-multiple: true
-      - name: Download the Coordinator and Worker digests
+      - name: Download the Control, Coordinator, and Worker digests
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dfdb5c8093 # v4.3.0
         with:
           path: dist
           pattern: runtime-image-*
           merge-multiple: true
+      - name: Download the packaged Helm chart
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dfdb5c8093 # v4.3.0
+        with:
+          path: dist
+          name: helm-chart
       - name: Stage the verified platform installers
         shell: bash
         run: |
@@ -629,8 +689,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          test -s dist/control-image.json
           test -s dist/coordinator-image.json
           test -s dist/worker-image.json
+          test -s "dist/awaken-${GITHUB_REF_NAME#v}.tgz"
+          test -s "dist/awaken-${GITHUB_REF_NAME#v}.tgz.sha256"
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" dist/* --clobber
           else

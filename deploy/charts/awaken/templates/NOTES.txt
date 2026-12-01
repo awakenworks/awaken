@@ -1,0 +1,25 @@
+Awaken Agents {{ .Chart.AppVersion }} has been deployed (topology={{ .Values.topology }}).
+
+{{- if eq .Values.topology "all-in-one" }}
+
+1. Retrieve the one-time Setup token (first install with embedded IAM):
+   kubectl logs -n {{ .Release.Namespace }} deploy/{{ include "awaken.fullname" . }}
+
+2. Forward the Console & API locally to verify:
+   kubectl port-forward -n {{ .Release.Namespace }} svc/{{ include "awaken.fullname" . }} 8080:{{ .Values.allInOne.service.port }}
+   curl -fsS http://127.0.0.1:8080/v1/capabilities
+{{- else }}
+
+Split topology services created:
+- Control (public):      {{ include "awaken.fullname" . }}-control:{{ .Values.control.service.publicPort }}
+- Control (internal):    {{ include "awaken.fullname" . }}-control-internal:{{ .Values.control.service.internalPort }}
+- Coordinator (public):  {{ include "awaken.fullname" . }}-coordinator:{{ .Values.coordinator.service.publicPort }}
+- Coordinator (internal):{{ include "awaken.fullname" . }}-coordinator-internal:{{ .Values.coordinator.service.internalPort }}
+- Worker (admin):        {{ include "awaken.fullname" . }}-worker-admin:{{ .Values.worker.adminPort }}
+- Sandbox image ref:     {{ include "awaken.image" (dict "root" . "image" .Values.sandbox.image) }}
+
+Before the first start against empty PostgreSQL databases, run one-time installation
+initialization for Control and Coordinator with `--initialize-installation
+--initialization-reference <ticket-id>`. Subsequent `helm upgrade` runs execute the
+exact-only `control-migrate` and `coordinator-migrate` pre-upgrade hook Jobs.
+{{- end }}

@@ -131,9 +131,10 @@ stringData:
     control_internal_url = "http://control:3001"
     control_service_token_file = "/etc/awaken-auth/control-service-token"
     sandbox_tier = "namespace"
+    k8s_namespace = "__AWAKEN_RUNTIME_NAMESPACE__"
     dispatch_owner = "adr71-coordinator"
     [worker_kubernetes]
-    namespace = "awaken-adr71"
+    namespace = "__AWAKEN_RUNTIME_NAMESPACE__"
     service_account = "worker-runtime"
     audience = "awaken-worker"
     provider_id = "k3d-adr71"
@@ -150,7 +151,7 @@ stringData:
     worker_drain_grace_secs = 15
     worker_max_concurrent = 8
     sandbox_tier = "k8s"
-    k8s_namespace = "awaken-adr71"
+    k8s_namespace = "__AWAKEN_RUNTIME_NAMESPACE__"
     k8s_continuation_volume = { storage_class_name = "local-path", size = "1Gi" }
     container_image = "__AWAKEN_SANDBOX_IMAGE__"
     sandbox_dir = "/var/lib/awaken/sandboxes"

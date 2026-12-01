@@ -1,0 +1,134 @@
+{{- if and (eq .Values.topology "split") .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "awaken.fullname" . }}-control
+  labels:
+    {{- include "awaken.labels" . | nindent 4 }}
+    app.kubernetes.io/component: control
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "awaken.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: control
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.control.service.publicPort }}
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "awaken.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: coordinator
+      ports:
+        - protocol: TCP
+          port: {{ .Values.control.service.internalPort }}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.dnsNamespaceLabels | nindent 14 }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "awaken.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: coordinator
+      ports:
+        - protocol: TCP
+          port: {{ .Values.coordinator.service.internalPort }}
+    {{- with .Values.networkPolicy.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "awaken.fullname" . }}-coordinator
+  labels:
+    {{- include "awaken.labels" . | nindent 4 }}
+    app.kubernetes.io/component: coordinator
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "awaken.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: coordinator
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.coordinator.service.publicPort }}
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "awaken.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: control
+        - podSelector:
+            matchLabels:
+              {{- include "awaken.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: worker
+      ports:
+        - protocol: TCP
+          port: {{ .Values.coordinator.service.internalPort }}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.dnsNamespaceLabels | nindent 14 }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "awaken.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: control
+      ports:
+        - protocol: TCP
+          port: {{ .Values.control.service.internalPort }}
+    {{- with .Values.networkPolicy.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "awaken.fullname" . }}-worker
+  labels:
+    {{- include "awaken.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "awaken.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: worker
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.dnsNamespaceLabels | nindent 14 }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "awaken.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: coordinator
+      ports:
+        - protocol: TCP
+          port: {{ .Values.coordinator.service.internalPort }}
+    {{- with .Values.networkPolicy.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}

@@ -1,0 +1,113 @@
+{{- if and (eq .Values.topology "split") .Values.control.migrate.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "awaken.fullname" . }}-control-migrate
+  labels:
+    {{- include "awaken.labels" . | nindent 4 }}
+    app.kubernetes.io/component: control-migrate
+  annotations:
+    "helm.sh/hook": pre-upgrade
+    "helm.sh/hook-weight": "-10"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: {{ .Values.control.migrate.backoffLimit }}
+  template:
+    metadata:
+      labels:
+        {{- include "awaken.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: control-migrate
+    spec:
+      serviceAccountName: {{ include "awaken.fullname" . }}-control
+      restartPolicy: OnFailure
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: migrate
+          image: {{ include "awaken.image" (dict "root" . "image" .Values.control.image) | quote }}
+          imagePullPolicy: {{ .Values.control.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          args:
+            - database
+            - migrate
+            - --config
+            - /etc/awaken/control.toml
+          volumeMounts:
+            - name: config
+              mountPath: /etc/awaken/control.toml
+              subPath: {{ .Values.control.configKey }}
+              readOnly: true
+            - name: auth
+              mountPath: /etc/awaken-auth
+              readOnly: true
+      volumes:
+        - name: config
+          secret:
+            secretName: {{ .Values.control.existingConfigSecret }}
+        - name: auth
+          secret:
+            secretName: {{ .Values.control.existingAuthSecret }}
+            defaultMode: 0400
+{{- end }}
+{{- if and (eq .Values.topology "split") .Values.coordinator.migrate.enabled }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "awaken.fullname" . }}-coordinator-migrate
+  labels:
+    {{- include "awaken.labels" . | nindent 4 }}
+    app.kubernetes.io/component: coordinator-migrate
+  annotations:
+    "helm.sh/hook": pre-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: {{ .Values.coordinator.migrate.backoffLimit }}
+  template:
+    metadata:
+      labels:
+        {{- include "awaken.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: coordinator-migrate
+    spec:
+      serviceAccountName: {{ include "awaken.fullname" . }}-coordinator
+      restartPolicy: OnFailure
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: migrate
+          image: {{ include "awaken.image" (dict "root" . "image" .Values.coordinator.image) | quote }}
+          imagePullPolicy: {{ .Values.coordinator.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          args:
+            - database
+            - migrate
+            - --config
+            - /etc/awaken/coordinator.toml
+          volumeMounts:
+            - name: config
+              mountPath: /etc/awaken/coordinator.toml
+              subPath: {{ .Values.coordinator.configKey }}
+              readOnly: true
+            - name: auth
+              mountPath: /etc/awaken-auth
+              readOnly: true
+      volumes:
+        - name: config
+          secret:
+            secretName: {{ .Values.coordinator.existingConfigSecret }}
+        - name: auth
+          secret:
+            secretName: {{ .Values.coordinator.existingAuthSecret }}
+            defaultMode: 0400
+{{- end }}

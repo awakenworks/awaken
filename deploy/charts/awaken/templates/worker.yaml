@@ -1,0 +1,132 @@
+{{- if eq .Values.topology "split" }}
+{{- $configSecret := required "worker.existingConfigSecret is required when topology=split" .Values.worker.existingConfigSecret }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "awaken.fullname" . }}-worker-admin
+  labels:
+    {{- include "awaken.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  type: ClusterIP
+  ports:
+    - name: admin
+      port: {{ .Values.worker.adminPort }}
+      targetPort: admin
+      protocol: TCP
+  selector:
+    {{- include "awaken.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "awaken.fullname" . }}-worker
+  labels:
+    {{- include "awaken.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  replicas: {{ .Values.worker.replicas }}
+  selector:
+    matchLabels:
+      {{- include "awaken.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels:
+        {{- include "awaken.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: worker
+    spec:
+      serviceAccountName: {{ include "awaken.fullname" . }}-worker
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: worker
+          image: {{ include "awaken.image" (dict "root" . "image" .Values.worker.image) | quote }}
+          imagePullPolicy: {{ .Values.worker.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          args:
+            - --config
+            - /etc/awaken/worker.toml
+            - --server
+            - {{ include "awaken.coordinatorInternalUrl" . | quote }}
+          ports:
+            - name: admin
+              containerPort: {{ .Values.worker.adminPort }}
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.worker.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/awaken/worker.toml
+              subPath: {{ .Values.worker.configKey }}
+              readOnly: true
+            {{- if .Values.worker.kubernetesIdentity.enabled }}
+            - name: worker-identity
+              mountPath: /var/run/awaken/identity
+              readOnly: true
+            {{- end }}
+            {{- if .Values.worker.existingTlsSecret }}
+            - name: worker-tls
+              mountPath: /etc/awaken-worker-tls
+              readOnly: true
+            {{- end }}
+            {{- if .Values.worker.existingCredentialSecret }}
+            - name: worker-credentials
+              mountPath: /var/run/awaken/credentials
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: config
+          secret:
+            secretName: {{ $configSecret }}
+        {{- if .Values.worker.kubernetesIdentity.enabled }}
+        - name: worker-identity
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: {{ .Values.worker.kubernetesIdentity.audience | quote }}
+                  expirationSeconds: {{ .Values.worker.kubernetesIdentity.expirationSeconds }}
+        {{- end }}
+        {{- if .Values.worker.existingTlsSecret }}
+        - name: worker-tls
+          secret:
+            secretName: {{ .Values.worker.existingTlsSecret }}
+        {{- end }}
+        {{- if .Values.worker.existingCredentialSecret }}
+        - name: worker-credentials
+          secret:
+            secretName: {{ .Values.worker.existingCredentialSecret }}
+            defaultMode: 0400
+        {{- end }}
+      {{- with .Values.worker.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.worker.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.worker.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

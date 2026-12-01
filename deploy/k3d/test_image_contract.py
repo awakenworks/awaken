@@ -27,10 +27,28 @@ def main() -> None:
     assert "@sha256:" in runtime_base
     assert runtime_base == management_base, "K3D must use the production Ubuntu base"
     server_image_path = Path(__file__).parent / "Dockerfile.server"
-    for image in (dockerfile, server_image_path.read_text(encoding="utf-8")):
+    server_image = server_image_path.read_text(encoding="utf-8")
+    for image in (dockerfile, server_image):
         assert "ARG RUNTIME_BASE=runtime_dependencies" in image
         assert f"FROM {management_base} AS runtime_dependencies" in image
         assert "FROM ${RUNTIME_BASE}" in image
+    # I9 one runtime base and Scenario entrypoint serve both targets. A test
+    # requiring the Hand must get the executable sibling; the default target
+    # inherits the base and can still build with only the Scenario binary.
+    without_hand, with_hand = server_image.split("FROM scenario-server AS scenario-with-hand\n")
+    assert "COPY --chmod=0755 awaken-server /usr/local/bin/awaken-server" in without_hand
+    assert "awaken-sandbox" not in without_hand
+    assert with_hand.strip() == (
+        "COPY --chmod=0755 awaken-sandbox /usr/local/bin/awaken-sandbox\n\n"
+        "FROM scenario-server AS default-server"
+    )
+    # I10 the durable Scenario fixtures use one packaging owner. Every entry
+    # that runs a local Worker selects the paired image through that owner.
+    scenario_scripts = server_image_path.parents[2] / "e2e" / "k3d"
+    for name in ("cold_start_race", "failover", "worker_failover", "nats_wake"):
+        script = (scenario_scripts / f"{name}_e2e.sh").read_text(encoding="utf-8")
+        assert 'k3d_build_scenario_image "$REPO_ROOT" "$IMAGE"' in script
+        assert "Dockerfile.server" not in script
     install = dockerfile.split("COPY --chmod=0755 awaken-server", 1)[0]
     for package in ("bubblewrap", "ca-certificates", "libssl3", "python3"):
         assert package in install, f"K3D product image is missing runtime package: {package}"

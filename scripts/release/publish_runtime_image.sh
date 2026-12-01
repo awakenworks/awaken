@@ -2,8 +2,8 @@
 # Run by the protected tag workflow after building the Linux role binary.
 set -euo pipefail
 
-usage() { echo 'usage: bash scripts/release/publish_runtime_image.sh {coordinator|worker}' >&2; }
-if [[ $# != 1 || ! "$1" =~ ^(coordinator|worker)$ ]]; then
+usage() { echo 'usage: bash scripts/release/publish_runtime_image.sh {control|coordinator|worker}' >&2; }
+if [[ $# != 1 || ! "$1" =~ ^(control|coordinator|worker)$ ]]; then
   usage
   exit 2
 fi

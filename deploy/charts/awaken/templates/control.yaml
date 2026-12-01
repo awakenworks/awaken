@@ -1,0 +1,140 @@
+{{- if eq .Values.topology "split" }}
+{{- $configSecret := required "control.existingConfigSecret is required when topology=split" .Values.control.existingConfigSecret }}
+{{- $authSecret := required "control.existingAuthSecret is required when topology=split" .Values.control.existingAuthSecret }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "awaken.fullname" . }}-control
+  labels:
+    {{- include "awaken.labels" . | nindent 4 }}
+    app.kubernetes.io/component: control
+spec:
+  type: {{ .Values.control.service.type }}
+  ports:
+    - name: public
+      port: {{ .Values.control.service.publicPort }}
+      targetPort: public
+      protocol: TCP
+  selector:
+    {{- include "awaken.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: control
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "awaken.fullname" . }}-control-internal
+  labels:
+    {{- include "awaken.labels" . | nindent 4 }}
+    app.kubernetes.io/component: control
+spec:
+  type: ClusterIP
+  ports:
+    - name: internal
+      port: {{ .Values.control.service.internalPort }}
+      targetPort: internal
+      protocol: TCP
+  selector:
+    {{- include "awaken.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: control
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "awaken.fullname" . }}-control
+  labels:
+    {{- include "awaken.labels" . | nindent 4 }}
+    app.kubernetes.io/component: control
+spec:
+  replicas: {{ .Values.control.replicas }}
+  selector:
+    matchLabels:
+      {{- include "awaken.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: control
+  template:
+    metadata:
+      labels:
+        {{- include "awaken.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: control
+    spec:
+      serviceAccountName: {{ include "awaken.fullname" . }}-control
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: control
+          image: {{ include "awaken.image" (dict "root" . "image" .Values.control.image) | quote }}
+          imagePullPolicy: {{ .Values.control.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          args:
+            - --config
+            - /etc/awaken/control.toml
+          ports:
+            - name: public
+              containerPort: {{ .Values.control.service.publicPort }}
+              protocol: TCP
+            - name: internal
+              containerPort: {{ .Values.control.service.internalPort }}
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: public
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: public
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.control.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/awaken/control.toml
+              subPath: {{ .Values.control.configKey }}
+              readOnly: true
+            - name: auth
+              mountPath: /etc/awaken-auth
+              readOnly: true
+      volumes:
+        - name: config
+          secret:
+            secretName: {{ $configSecret }}
+        - name: auth
+          secret:
+            secretName: {{ $authSecret }}
+            defaultMode: 0400
+      {{- with .Values.control.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.control.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.control.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- if .Values.control.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "awaken.fullname" . }}-control
+  labels:
+    {{- include "awaken.labels" . | nindent 4 }}
+    app.kubernetes.io/component: control
+spec:
+  minAvailable: {{ .Values.control.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "awaken.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: control
+{{- end }}
+{{- end }}

@@ -1,0 +1,21 @@
+apiVersion: v2
+name: awaken
+description: Official Helm chart for Awaken Agents (All-in-One and distributed Control / Coordinator / Worker topologies on Kubernetes)
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+home: https://awakenworks.com
+sources:
+  - https://github.com/awakenworks/awaken
+keywords:
+  - ai-agents
+  - awaken
+  - managed-agents
+  - mcp
+  - a2a
+  - kubernetes
+maintainers:
+  - name: AwakenWorks
+    url: https://awakenworks.com
+annotations:
+  artifacthub.io/license: Apache-2.0

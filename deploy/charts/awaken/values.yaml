@@ -1,0 +1,202 @@
+# Default values for Awaken Agents.
+#
+# Supported topologies:
+#   - "all-in-one": single management/runtime Deployment with persistent volume.
+#   - "split": independently scaled Control, Coordinator, and database-free Workers.
+#
+# Secrets (database URLs, seal keys, inter-service tokens, TLS CAs) must be
+# supplied via pre-created Kubernetes Secrets or external secret managers.
+# Never commit plaintext secrets into values files.
+
+topology: all-in-one
+
+nameOverride: ""
+fullnameOverride: ""
+
+imagePullSecrets: []
+
+# Common pod/container security baseline aligned with the official non-root images (uid 10001).
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: false
+  capabilities:
+    drop:
+      - ALL
+
+# ---------------------------------------------------------------------------
+# All-in-One topology (topology: "all-in-one")
+# ---------------------------------------------------------------------------
+allInOne:
+  image:
+    repository: ghcr.io/awakenworks/awaken
+    tag: "" # Defaults to "v" + Chart.appVersion (e.g. v1.0.0)
+    pullPolicy: IfNotPresent
+  service:
+    type: ClusterIP
+    port: 8080
+  # Optional pre-created Secret containing config.toml mounted at /etc/awaken/config.toml.
+  # When empty, the container's built-in /etc/awaken/config.toml is used.
+  existingConfigSecret: ""
+  configKey: config.toml
+  # Optional pre-created Secret mounted read-only at /etc/awaken-auth (e.g. control-seal.key, DB URL file).
+  existingAuthSecret: ""
+  persistence:
+    enabled: true
+    storageClassName: ""
+    accessModes:
+      - ReadWriteOnce
+    size: 10Gi
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# ---------------------------------------------------------------------------
+# Split distributed topology (topology: "split")
+# ---------------------------------------------------------------------------
+control:
+  replicas: 2
+  image:
+    repository: ghcr.io/awakenworks/awaken-control
+    tag: "" # Defaults to "v" + Chart.appVersion
+    pullPolicy: IfNotPresent
+  service:
+    type: ClusterIP
+    publicPort: 8080
+    internalPort: 8081
+  # Required for split topology: Secret containing control.toml (mode = "server", role = "control").
+  existingConfigSecret: ""
+  configKey: control.toml
+  # Required for split topology: Secret mounted at /etc/awaken-auth (seal-key, registration-token, control-service-token).
+  existingAuthSecret: ""
+  migrate:
+    enabled: true
+    backoffLimit: 6
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+  pdb:
+    enabled: true
+    minAvailable: 1
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+coordinator:
+  replicas: 2
+  image:
+    repository: ghcr.io/awakenworks/awaken-coordinator
+    tag: "" # Defaults to "v" + Chart.appVersion
+    pullPolicy: IfNotPresent
+  service:
+    type: ClusterIP
+    publicPort: 8080
+    internalPort: 8081
+  # Required for split topology: Secret containing coordinator.toml (mode = "server", role = "coordinator").
+  existingConfigSecret: ""
+  configKey: coordinator.toml
+  # Required for split topology: Secret mounted at /etc/awaken-auth (registration-token, control-service-token).
+  existingAuthSecret: ""
+  migrate:
+    enabled: true
+    backoffLimit: 6
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+  pdb:
+    enabled: true
+    minAvailable: 1
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+worker:
+  replicas: 2
+  image:
+    repository: ghcr.io/awakenworks/awaken-worker
+    tag: "" # Defaults to "v" + Chart.appVersion
+    pullPolicy: IfNotPresent
+  # Coordinator URL passed to --server (defaults to the release's internal Coordinator Service).
+  serverUrl: ""
+  adminPort: 9090
+  # Required for split topology: Secret containing worker.toml (mode = "server", role = "worker").
+  existingConfigSecret: ""
+  configKey: worker.toml
+  # Optional Secret mounted at /etc/awaken-worker-tls (e.g. ca.crt for Coordinator TLS verification).
+  existingTlsSecret: ""
+  # Optional Secret or CSI volume providing worker credential material at /var/run/awaken/credentials.
+  existingCredentialSecret: ""
+  # Projected Kubernetes ServiceAccount token for Worker registration authentication.
+  kubernetesIdentity:
+    enabled: true
+    audience: awaken-worker
+    expirationSeconds: 3600
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: "4"
+      memory: 4Gi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# Sandbox workload image reference (used in worker.toml container_image & documentation).
+sandbox:
+  image:
+    repository: ghcr.io/awakenworks/awaken-sandbox
+    tag: "" # Defaults to "v" + Chart.appVersion
+
+# Least-privilege RBAC for Coordinator / Worker K8s sandbox orchestration (split topology).
+rbac:
+  create: true
+  # Grant pods/configmaps/pvcs/secrets/jobs create permission directly to Worker SA.
+  # Set false when delegating Pod creation to an external Create-Control service.
+  workerCreateAccess: true
+
+# Optional Ingress (SSE-safe proxy defaults).
+ingress:
+  enabled: false
+  className: ""
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+  hosts:
+    - host: awaken.local
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+# Optional least-connectivity NetworkPolicies for split topology.
+networkPolicy:
+  enabled: false
+  # Namespace selector for kube-dns egress.
+  dnsNamespaceLabels:
+    kubernetes.io/metadata.name: kube-system
+  # Additional egress CIDR/selectors (e.g. external PostgreSQL, LLM providers, K8s API).
+  extraEgress: []

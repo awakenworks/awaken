@@ -1,0 +1,82 @@
+{{- if and (eq .Values.topology "split") .Values.rbac.create }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "awaken.fullname" . }}-runtime-read-dispose
+  labels:
+    {{- include "awaken.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "configmaps"]
+    verbs: ["get", "list", "update", "delete"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/exec", "pods/portforward"]
+    verbs: ["create", "get"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "delete"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["daemonsets"]
+    verbs: ["get", "list", "delete"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "awaken.fullname" . }}-runtime-read-dispose
+  labels:
+    {{- include "awaken.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "awaken.fullname" . }}-runtime-read-dispose
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "awaken.fullname" . }}-coordinator
+    namespace: {{ .Release.Namespace }}
+  - kind: ServiceAccount
+    name: {{ include "awaken.fullname" . }}-worker
+    namespace: {{ .Release.Namespace }}
+{{- if .Values.rbac.workerCreateAccess }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "awaken.fullname" . }}-create-executor
+  labels:
+    {{- include "awaken.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "configmaps", "persistentvolumeclaims", "secrets"]
+    verbs: ["create"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create"]
+  - apiGroups: ["apps"]
+    resources: ["daemonsets"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "awaken.fullname" . }}-create-executor
+  labels:
+    {{- include "awaken.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "awaken.fullname" . }}-create-executor
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "awaken.fullname" . }}-worker
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- end }}

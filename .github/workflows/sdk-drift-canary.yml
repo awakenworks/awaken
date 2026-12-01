@@ -1,17 +1,13 @@
-# Scheduled official-SDK drift canary. The release gate already fails closed
-# once a newer @anthropic-ai/sdk (npm) or anthropic (PyPI) release leaves the
-# pnpm-workspace.yaml minimumReleaseAge quarantine, but the gate only runs when
-# a release is cut, so the drift used to be discovered late. This workflow runs
-# the same two canaries nightly: a release still inside quarantine is reported
-# in the job summary without failing; a release past quarantine (promotion
-# required) fails the job exactly as the release gate would. It is not a
-# quality gate and never invokes the canonical full gate.
+# The nightly and protected-tag release drift check uses the same npm and
+# PyPI canaries. A qualified SDK inside its release-age window is reported in
+# the summary. Missing candidate evidence or required promotion fails this job.
 name: awaken-sdk-drift-canary
 
 on:
   schedule:
     - cron: '17 3 * * *'
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -77,7 +73,7 @@ jobs:
           pnpm --filter @awaken/managed-sdk-oracle check:python:online 2>&1 \
             | tee target/sdk-drift-canary/python.log
           echo "status=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
-      - name: Report registry drift and fail only on required promotion
+      - name: Report registry drift and fail on an unqualified result
         shell: bash
         env:
           TYPESCRIPT_STATUS: ${{ steps.typescript.outputs.status }}
@@ -119,7 +115,7 @@ jobs:
                   verdict = f"FAIL (exit {status}): promotion required or canary broken"
                   failures.append(f"{label}: exit {status}")
               elif quarantined:
-                  verdict = "newer release quarantined; no action until it leaves quarantine"
+                  verdict = "candidate qualified; promotion deferred until the window ends"
               else:
                   verdict = "registry matches the reviewed oracle"
               lines.append(f"| {label} | {verdict} | `{registry_value}` | `{quarantined_value}` |")

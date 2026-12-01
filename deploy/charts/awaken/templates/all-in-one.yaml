@@ -1,0 +1,139 @@
+{{- if eq .Values.topology "all-in-one" }}
+{{- if .Values.allInOne.persistence.enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "awaken.fullname" . }}-data
+  labels:
+    {{- include "awaken.labels" . | nindent 4 }}
+    app.kubernetes.io/component: all-in-one
+spec:
+  accessModes:
+    {{- toYaml .Values.allInOne.persistence.accessModes | nindent 4 }}
+  {{- if .Values.allInOne.persistence.storageClassName }}
+  storageClassName: {{ .Values.allInOne.persistence.storageClassName | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.allInOne.persistence.size }}
+{{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "awaken.fullname" . }}
+  labels:
+    {{- include "awaken.labels" . | nindent 4 }}
+    app.kubernetes.io/component: all-in-one
+spec:
+  type: {{ .Values.allInOne.service.type }}
+  ports:
+    - name: http
+      port: {{ .Values.allInOne.service.port }}
+      targetPort: http
+      protocol: TCP
+  selector:
+    {{- include "awaken.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: all-in-one
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "awaken.fullname" . }}
+  labels:
+    {{- include "awaken.labels" . | nindent 4 }}
+    app.kubernetes.io/component: all-in-one
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "awaken.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: all-in-one
+  template:
+    metadata:
+      labels:
+        {{- include "awaken.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: all-in-one
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: awaken
+          image: {{ include "awaken.image" (dict "root" . "image" .Values.allInOne.image) | quote }}
+          imagePullPolicy: {{ .Values.allInOne.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          args:
+            - all-in-one
+            - --config
+            - /etc/awaken/config.toml
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            {{- toYaml .Values.allInOne.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/awaken
+            {{- if .Values.allInOne.existingConfigSecret }}
+            - name: config
+              mountPath: /etc/awaken/config.toml
+              subPath: {{ .Values.allInOne.configKey }}
+              readOnly: true
+            {{- end }}
+            {{- if .Values.allInOne.existingAuthSecret }}
+            - name: auth
+              mountPath: /etc/awaken-auth
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: data
+          {{- if .Values.allInOne.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "awaken.fullname" . }}-data
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- if .Values.allInOne.existingConfigSecret }}
+        - name: config
+          secret:
+            secretName: {{ .Values.allInOne.existingConfigSecret }}
+        {{- end }}
+        {{- if .Values.allInOne.existingAuthSecret }}
+        - name: auth
+          secret:
+            secretName: {{ .Values.allInOne.existingAuthSecret }}
+            defaultMode: 0400
+        {{- end }}
+      {{- with .Values.allInOne.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.allInOne.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.allInOne.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}
