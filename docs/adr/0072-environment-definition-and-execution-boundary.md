@@ -410,6 +410,35 @@ whether authoring committed. Clients needing safe create retries supply a stable
 `Idempotency-Key` for the operation and reuse it with the same payload. A new
 unkeyed request intentionally names a new command.
 
+## Amendment 2026-11-12: one HTTP command-receipt projection
+
+The Awaken Environment create endpoint and the Managed Environment command
+endpoints use one pure protocol presentation owner,
+`awaken-environment-command-headers`. It accepts only the already committed
+Environment identity and optional original `u64` revision and projects the four
+existing commitment/retry headers. It owns no application error, status, body,
+command identity, registration retry, persistence or recovery state. Success
+ETags remain at the existing versioned-response owner. Both adapters retain
+their original status/body contracts; neither adapter depends on its sibling.
+The Application and Environment contracts stay independent of HTTP. This is
+HTTP presentation infrastructure in the protocols bounded context,
+not a new domain contract or port: it consumes no application type and implements
+no state transition. Its infrastructure layer keeps HTTP out of domain/application
+consumers. The existing two interface adapters are its only production callers.
+`awaken-protocol-awaken` is correspondingly classified as `protocol/interface`:
+its former `coordinator` plane label did not match its `/v1/awaken` wire-adapter
+responsibility. Its existing Coordinator/process-startup/scenario-host consumers
+remain bootstrap/tooling composition roots, with unchanged mounting and paths.
+This correction adds no shared-domain ownership or dependency-rule exemption.
+
+Console creation publishes an independently owned exact Sandbox policy first,
+then sends that reference and one stable command id to the existing atomic
+Environment create application. An uncertain response freezes that intent;
+replay uses the same id and payload. Known commitment is shown as an Environment
+receipt, separate from executable registration acknowledgement. Unkeyed update
+and archive uncertainty permits a read of current state, not an automatic write
+retry. URL presentation state and drafts do not become command-result authority.
+
 ## Kubernetes executor replacement (2026-11-13)
 
 `awaken-package-image` replaces its Kubernetes rootless BuildKit executor with

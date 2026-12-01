@@ -216,5 +216,357 @@
     "review": "re-recorded on the rebased integration head b01755764b after the leftovers batch, per the integration-flow rule; supersedes B265's pre-rebase witness",
     "limitation": null,
     "id": "B266"
+  },
+  {
+    "name": "a_frozen_revision_keeps_its_admitted_image_after_the_base_tag_moves",
+    "source_locations": [
+      {
+        "path": "crates/platform/environment/awaken-environment-image-build/src/application/frozen_identity_tests.rs",
+        "function": "a_frozen_revision_keeps_its_admitted_image_after_the_base_tag_moves",
+        "file_sha256": "11dcce01e590810db28e1dba9b9002def6bf4d14db944c67b46a71f6381cc977"
+      }
+    ],
+    "assertion_locations": [
+      {
+        "path": "crates/platform/environment/awaken-environment-image-build/src/application/frozen_identity_tests.rs",
+        "function": "a_frozen_revision_keeps_its_admitted_image_after_the_base_tag_moves",
+        "assertion_sha256": "c53b9cef14b3b5a6ce4316940e10b868c9a7abc932d9addea34c828f28f48f58"
+      },
+      {
+        "path": "crates/platform/environment/awaken-environment-image-build/src/application/frozen_identity_tests.rs",
+        "function": "a_frozen_revision_keeps_its_admitted_image_after_the_base_tag_moves",
+        "assertion_sha256": "992509d78151d7b232bcf333e1d2579176061ddcda6b980651a9b8b431452eef"
+      },
+      {
+        "path": "crates/platform/environment/awaken-environment-image-build/src/application/frozen_identity_tests.rs",
+        "function": "a_frozen_revision_keeps_its_admitted_image_after_the_base_tag_moves",
+        "assertion_sha256": "467febdf1201ac69fc83d356dd2f3dbe6dd98486d089fc634677734e539ea70b"
+      },
+      {
+        "path": "crates/platform/environment/awaken-environment-image-build/src/application/frozen_identity_tests.rs",
+        "function": "a_frozen_revision_keeps_its_admitted_image_after_the_base_tag_moves",
+        "assertion_sha256": "140b4aeecf9607e7ce1b9e7082612b7ebc0dafd2f931f5e61c96b76b15d8f49c"
+      },
+      {
+        "path": "crates/platform/environment/awaken-environment-image-build/src/application/frozen_identity_tests.rs",
+        "function": "a_frozen_revision_keeps_its_admitted_image_after_the_base_tag_moves",
+        "assertion_sha256": "d1cb3370683ef894b6d3d6943066c2dc27fbd64ba60741ffeee1ee960fa4fe19"
+      },
+      {
+        "path": "crates/platform/environment/awaken-environment-image-build/src/application/frozen_identity_tests.rs",
+        "function": "a_frozen_revision_keeps_its_admitted_image_after_the_base_tag_moves",
+        "assertion_sha256": "de077c5784793245bfba763c16ad77c1a0460229545a5be0afafd5c41af18327"
+      },
+      {
+        "path": "crates/platform/environment/awaken-environment-image-build/src/application/frozen_identity_tests.rs",
+        "function": "a_frozen_revision_keeps_its_admitted_image_after_the_base_tag_moves",
+        "assertion_sha256": "ee5e9de0d3232ce725f385ab4c7f5648f67702a3703ff5d0223cf181fc3e6656"
+      },
+      {
+        "path": "crates/platform/environment/awaken-environment-image-build/src/application/frozen_identity_tests.rs",
+        "function": "a_frozen_revision_keeps_its_admitted_image_after_the_base_tag_moves",
+        "assertion_sha256": "fd2e31b135237f310519b22911ff70051df35b5d4c416a62014f8b29e0bbd086"
+      }
+    ],
+    "execution_witnesses": [
+      {
+        "evidence": "E-TEST-EFFECTIVENESS-20261128",
+        "case": "awaken-environment-image-build application::frozen_identity_tests::a_frozen_revision_keeps_its_admitted_image_after_the_base_tag_moves",
+        "package": "awaken-environment-image-build",
+        "target": "nextest",
+        "result": "passed",
+        "skipped": false,
+        "source_head": "3a5af641307e1a0f4633b0691b9f24d1a23e668f",
+        "historical": false,
+        "log_sha256": "6762562c82c0e3d65011965b8b3ac3f031da77cb5f993849dcc50149b2ac3f8c"
+      }
+    ],
+    "relation": "covers_case_clauses",
+    "covers": {
+      "T39-C01": {
+        "oracles": [
+          2
+        ],
+        "negative_control": false
+      }
+    },
+    "review": "F1-F4: the production coordinator pins one immutable recipe; moving the authored base tag and repeated readiness preserve the admitted image, with one resolution/build; a tampered fingerprint refuses before resolver effects.",
+    "limitation": "Linux L1 with the existing in-memory build store and controlled builder. This binding covers frozen recipe identity only, not physical image construction, all SQL backends or process recovery.",
+    "id": "B-TEST-FROZEN-20261128"
+  },
+  {
+    "name": "disabled_platform_credential_is_refused_before_a_mediated_route",
+    "source_locations": [
+      {
+        "path": "crates/platform/execution/awaken-session-executor/src/host/tests/mcp_plaintext_boundary.rs",
+        "function": "disabled_platform_credential_is_refused_before_a_mediated_route",
+        "file_sha256": "39a19e3308512322251291b4f746e521c135e1adf385dd0533d98205ea702321"
+      }
+    ],
+    "assertion_locations": [
+      {
+        "path": "crates/platform/execution/awaken-session-executor/src/host/tests/mcp_plaintext_boundary.rs",
+        "function": "disabled_platform_credential_is_refused_before_a_mediated_route",
+        "assertion_sha256": "f996daa5f7c1c5141f9101135456eb07bf3c5a6065055ad6a9ed568dc2dc6bcc"
+      },
+      {
+        "path": "crates/platform/execution/awaken-session-executor/src/host/tests/mcp_plaintext_boundary.rs",
+        "function": "disabled_platform_credential_is_refused_before_a_mediated_route",
+        "assertion_sha256": "01f9206bea52937225bbe72fc397864dad5cfa5662de39bbf183f8ddd3032a81"
+      },
+      {
+        "path": "crates/platform/execution/awaken-session-executor/src/host/tests/mcp_plaintext_boundary.rs",
+        "function": "disabled_platform_credential_is_refused_before_a_mediated_route",
+        "assertion_sha256": "17a5112b50a8ee94681cd2de45ed875bf10b0d293ad81946c98e0ac1ccbf92e5"
+      }
+    ],
+    "execution_witnesses": [
+      {
+        "evidence": "E-TEST-EFFECTIVENESS-20261128",
+        "case": "awaken-session-executor host::tests::mcp_plaintext_boundary::disabled_platform_credential_is_refused_before_a_mediated_route",
+        "package": "awaken-session-executor",
+        "target": "nextest",
+        "result": "passed",
+        "skipped": false,
+        "source_head": "3a5af641307e1a0f4633b0691b9f24d1a23e668f",
+        "historical": false,
+        "log_sha256": "6762562c82c0e3d65011965b8b3ac3f031da77cb5f993849dcc50149b2ac3f8c"
+      }
+    ],
+    "relation": "covers_case_clauses",
+    "covers": {
+      "T15-C01": {
+        "oracles": [
+          0,
+          2
+        ],
+        "negative_control": false
+      }
+    },
+    "review": "D1: a stored disabled Vault credential is refused through the production staging entrance before mediator preparation; the mediator count stays zero and no usable server projection appears. No secret resolution is used as a validity probe.",
+    "limitation": "Linux L1 Vault and injected Platform mediator scope. This test does not assert stable error classification, every credential coordinate, real hosted mediation or all executor modes.",
+    "id": "B-TEST-DISABLED-20261128"
+  },
+  {
+    "name": "server_payload_text_cannot_select_the_authentication_class",
+    "source_locations": [
+      {
+        "path": "crates/platform/execution/awaken-session-mcp/src/mcp/classification_tests.rs",
+        "function": "server_payload_text_cannot_select_the_authentication_class",
+        "file_sha256": "5b34a456b7f30efbefa59344c712f7086e1528d19d95856a67cfa8795207d552"
+      }
+    ],
+    "assertion_locations": [
+      {
+        "path": "crates/platform/execution/awaken-session-mcp/src/mcp/classification_tests.rs",
+        "function": "server_payload_text_cannot_select_the_authentication_class",
+        "assertion_sha256": "71e2bc675257f01a8af4d1f14eb8b3ee7e7745b50fe8249dc67c2330f3948ccc"
+      },
+      {
+        "path": "crates/platform/execution/awaken-session-mcp/src/mcp/classification_tests.rs",
+        "function": "server_payload_text_cannot_select_the_authentication_class",
+        "assertion_sha256": "709038be65e01d26aee23ecc8f521b0c1671205d141760e7fe3524573d774755"
+      }
+    ],
+    "execution_witnesses": [
+      {
+        "evidence": "E-TEST-EFFECTIVENESS-20261128",
+        "case": "awaken-session-mcp mcp::classification_tests::server_payload_text_cannot_select_the_authentication_class",
+        "package": "awaken-session-mcp",
+        "target": "nextest",
+        "result": "passed",
+        "skipped": false,
+        "source_head": "3a5af641307e1a0f4633b0691b9f24d1a23e668f",
+        "historical": false,
+        "log_sha256": "6762562c82c0e3d65011965b8b3ac3f031da77cb5f993849dcc50149b2ac3f8c"
+      }
+    ],
+    "relation": "covers_case_clauses",
+    "covers": {
+      "T33-C01": {
+        "oracles": [
+          0
+        ],
+        "negative_control": true
+      }
+    },
+    "review": "A1: untrusted ServerError text spoofing an auth challenge remains mcp_protocol_failed. A2: transport-authored AuthenticationRequired with unrelated wording is mcp_authentication_failed. The paired counterexamples reject classification by message text.",
+    "limitation": "Linux L1 classifier only. No HTTP cross-adapter, real transport authentication exchange, retry behavior or live-provider qualification is inferred.",
+    "id": "B-TEST-AUTH-20261128"
+  },
+  {
+    "name": "each_runs_output_is_bound_to_the_run_that_produced_it",
+    "source_locations": [
+      {
+        "path": "crates/platform/execution/awaken-session-realization/src/artifact_harvest/provenance_tests.rs",
+        "function": "each_runs_output_is_bound_to_the_run_that_produced_it",
+        "file_sha256": "d63e975e3b53a4eeca6c07cf068f00378b7cc928cf710db6fc1ac93a76de8c5a"
+      }
+    ],
+    "assertion_locations": [
+      {
+        "path": "crates/platform/execution/awaken-session-realization/src/artifact_harvest/provenance_tests.rs",
+        "function": "each_runs_output_is_bound_to_the_run_that_produced_it",
+        "assertion_sha256": "d9b0e8b24000b9a88dd706cbff56144a4ef3f6a8c58068ac3c435b6e90185df1"
+      },
+      {
+        "path": "crates/platform/execution/awaken-session-realization/src/artifact_harvest/provenance_tests.rs",
+        "function": "each_runs_output_is_bound_to_the_run_that_produced_it",
+        "assertion_sha256": "aabd4dfb357b157f03081b45e0918ecaefbef60be4035c943eb834533d2b8366"
+      },
+      {
+        "path": "crates/platform/execution/awaken-session-realization/src/artifact_harvest/provenance_tests.rs",
+        "function": "each_runs_output_is_bound_to_the_run_that_produced_it",
+        "assertion_sha256": "ce35ac75a5692e580297cbe7741d6d8804681a3854d725e14569646554b2c173"
+      },
+      {
+        "path": "crates/platform/execution/awaken-session-realization/src/artifact_harvest/provenance_tests.rs",
+        "function": "each_runs_output_is_bound_to_the_run_that_produced_it",
+        "assertion_sha256": "c067fdcc681717a2e45a2eb1a71d9282f478964cb1c27552d83c21dd242e855e"
+      },
+      {
+        "path": "crates/platform/execution/awaken-session-realization/src/artifact_harvest/provenance_tests.rs",
+        "function": "each_runs_output_is_bound_to_the_run_that_produced_it",
+        "assertion_sha256": "b233049d1f0ee18d21a5761c4c456ffbc558c424ee43e2a3d1853f047bb84af9"
+      },
+      {
+        "path": "crates/platform/execution/awaken-session-realization/src/artifact_harvest/provenance_tests.rs",
+        "function": "each_runs_output_is_bound_to_the_run_that_produced_it",
+        "assertion_sha256": "0ee551a1df1ed2062bb6fc63a29c1e99357da0d8a60924a0c2dc0c590c4ab2b1"
+      },
+      {
+        "path": "crates/platform/execution/awaken-session-realization/src/artifact_harvest/provenance_tests.rs",
+        "function": "each_runs_output_is_bound_to_the_run_that_produced_it",
+        "assertion_sha256": "b76137bff57ac8bbd94923250474306c33220263492a115c08be59fd06ccca8c"
+      },
+      {
+        "path": "crates/platform/execution/awaken-session-realization/src/artifact_harvest/provenance_tests.rs",
+        "function": "each_runs_output_is_bound_to_the_run_that_produced_it",
+        "assertion_sha256": "d83c49a59d6bb027dc6fac3728fe542e50c4fb006fb712682a20a0386fdf6fa9"
+      },
+      {
+        "path": "crates/platform/execution/awaken-session-realization/src/artifact_harvest/provenance_tests.rs",
+        "function": "each_runs_output_is_bound_to_the_run_that_produced_it",
+        "assertion_sha256": "b4eda2bf2fbde302fc7adc1540b0a9368500f69f3d8157b0facc102e29a05586"
+      },
+      {
+        "path": "crates/platform/execution/awaken-session-realization/src/artifact_harvest/provenance_tests.rs",
+        "function": "each_runs_output_is_bound_to_the_run_that_produced_it",
+        "assertion_sha256": "251f6a160579a6cc1de43e7fd40026afa229918c2a0ddac3580645527beaaf80"
+      },
+      {
+        "path": "crates/platform/execution/awaken-session-realization/src/artifact_harvest/provenance_tests.rs",
+        "function": "each_runs_output_is_bound_to_the_run_that_produced_it",
+        "assertion_sha256": "38d518e09f19a238fdf843131bfd42ae9cff86e7c2f0a0dff22e5da81962ec13"
+      },
+      {
+        "path": "crates/platform/execution/awaken-session-realization/src/artifact_harvest/provenance_tests.rs",
+        "function": "each_runs_output_is_bound_to_the_run_that_produced_it",
+        "assertion_sha256": "4e23a00ebabd1a628e7bd25fdf4461192789f8c2a7aa5b21cc4351f0f450f634"
+      },
+      {
+        "path": "crates/platform/execution/awaken-session-realization/src/artifact_harvest/provenance_tests.rs",
+        "function": "each_runs_output_is_bound_to_the_run_that_produced_it",
+        "assertion_sha256": "a852db8b3b8affc62d7f2b188e698e62551469a879f41e871989a8ba3f22ae55"
+      }
+    ],
+    "execution_witnesses": [
+      {
+        "evidence": "E-TEST-EFFECTIVENESS-20261128",
+        "case": "awaken-session-realization artifact_harvest::provenance_tests::each_runs_output_is_bound_to_the_run_that_produced_it",
+        "package": "awaken-session-realization",
+        "target": "nextest",
+        "result": "passed",
+        "skipped": false,
+        "source_head": "3a5af641307e1a0f4633b0691b9f24d1a23e668f",
+        "historical": false,
+        "log_sha256": "6762562c82c0e3d65011965b8b3ac3f031da77cb5f993849dcc50149b2ac3f8c"
+      }
+    ],
+    "relation": "covers_case_clauses",
+    "covers": {
+      "T29-C03": {
+        "oracles": [
+          1
+        ],
+        "negative_control": false
+      }
+    },
+    "review": "G1-G5 use the production capture compiler and canonical reducer: identical content may share File ids while capture revision and Run origin remain distinct; serialization retains origin, foreign or erased origin receipts refuse, no Run fence invents no provenance, and zero epoch is invalid.",
+    "limitation": "Linux L1 capture/provenance scope. This test does not qualify actual path containment, physical output harvesting, complete material cleanup or secret-free production logs.",
+    "id": "B-TEST-ORIGIN-20261128"
+  },
+  {
+    "name": "revoked_platform_preparation",
+    "source_locations": [
+      {
+        "path": "crates/platform/execution/awaken-session-executor/src/host/tests/mcp_plaintext_boundary.rs",
+        "function": "revoked_platform_preparation",
+        "file_sha256": "39a19e3308512322251291b4f746e521c135e1adf385dd0533d98205ea702321"
+      }
+    ],
+    "assertion_locations": [
+      {
+        "path": "crates/platform/execution/awaken-session-executor/src/host/tests/mcp_plaintext_boundary.rs",
+        "function": "revoked_platform_preparation",
+        "assertion_sha256": "251ac829ecd04d8cbaa66387d87ca8576f199e6f095d58798e43e04c9ee37e07"
+      },
+      {
+        "path": "crates/platform/execution/awaken-session-executor/src/host/tests/mcp_plaintext_boundary.rs",
+        "function": "revoked_platform_preparation",
+        "assertion_sha256": "a35cfbc7414468ab7008af60dafc4850db817e1af1663db412f678ceb2bc891c"
+      },
+      {
+        "path": "crates/platform/execution/awaken-session-executor/src/host/tests/mcp_plaintext_boundary.rs",
+        "function": "revoked_platform_preparation",
+        "assertion_sha256": "95fb88e960fed5749bb4fc981dd96f7a6f5920b70f5a2cb6d6b29f96ebb5c43f"
+      },
+      {
+        "path": "crates/platform/execution/awaken-session-executor/src/host/tests/mcp_plaintext_boundary.rs",
+        "function": "revoked_platform_preparation",
+        "assertion_sha256": "dbc75a1f1128bf8920b52ae91be8d3721e594f352db8256a7c2e910874f72564"
+      },
+      {
+        "path": "crates/platform/execution/awaken-session-executor/src/host/tests/mcp_plaintext_boundary.rs",
+        "function": "revoked_platform_preparation",
+        "assertion_sha256": "4ec0506b5c285bbdb99dd916b1cae73e10a075f2e6e478992fcb423dd62f6b79"
+      },
+      {
+        "path": "crates/platform/execution/awaken-session-executor/src/host/tests/mcp_plaintext_boundary.rs",
+        "function": "revoked_platform_preparation",
+        "assertion_sha256": "cec8131a5c4f05538cef34386e1d2f750903e145d97161e73086c85286798004"
+      },
+      {
+        "path": "crates/platform/execution/awaken-session-executor/src/host/tests/mcp_plaintext_boundary.rs",
+        "function": "revoked_platform_preparation",
+        "assertion_sha256": "0d0363ca5e3bec392916dea7a6365693e3a4e14a842bb5ac9f7bf1a3edbf25c7"
+      }
+    ],
+    "execution_witnesses": [
+      {
+        "evidence": "E-TEST-EFFECTIVENESS-20261128",
+        "case": "awaken-session-executor host::tests::mcp_plaintext_boundary::platform_credential_revoked_during_initialize_is_drained_without_publication",
+        "package": "awaken-session-executor",
+        "target": "nextest",
+        "result": "passed",
+        "skipped": false,
+        "source_head": "3a5af641307e1a0f4633b0691b9f24d1a23e668f",
+        "historical": false,
+        "log_sha256": "6762562c82c0e3d65011965b8b3ac3f031da77cb5f993849dcc50149b2ac3f8c"
+      }
+    ],
+    "relation": "covers_case_clauses",
+    "covers": {
+      "T15-C02": {
+        "oracles": [
+          0,
+          1
+        ],
+        "negative_control": false
+      }
+    },
+    "review": "The executed initialize test calls this existing shared assertion helper with Some(gate). D3 commits Vault revocation during real loopback initialization after provision; stale metadata yields no receipt, server or wiring publication, and the original injected allocation remains owned until drain acknowledges revocation. The provision-only wrapper was not selected by this receipt.",
+    "limitation": "Controlled Linux L1 Vault, loopback MCP initialization and injected mediator allocation. No real hosted gateway, process-death recovery, other refresh/provision modes or all-executor acceptance is inferred.",
+    "id": "B-TEST-INITIALIZE-20261128"
   }
 ]

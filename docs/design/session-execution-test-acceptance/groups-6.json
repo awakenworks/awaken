@@ -642,7 +642,8 @@
         },
         "binding_ids": [
           "B035",
-          "B008"
+          "B008",
+          "B-TEST-FROZEN-20261128"
         ],
         "evidence_state": "current_subset",
         "acceptance_state": "pending",
@@ -654,7 +655,16 @@
           "负控/非法输入/故障注入按本场景实际执行并记录",
           "T00/T34/T35/T36 对应公共门禁满足",
           "原始源码、命令、日志和清理身份保留"
-        ]
+        ],
+        "slices": {
+          "executed": [
+            "E-TEST-EFFECTIVENESS-20261128: native Linux L1 frozen registration/base binding through the production coordinator; mutable-tag movement and repeated readiness preserve the original immutable image (oracle 2 only)."
+          ],
+          "unaccepted": [
+            "The new receipt does not requalify all executable recipe fields, physical image construction, live SQL persistence or process recovery.",
+            "Real provider artifacts and complete common-gate closure require their own exact-source execution."
+          ]
+        }
       },
       {
         "id": "T39-C02",

@@ -2,22 +2,29 @@
 
 All notable changes to Awaken are documented in this file.
 
-## [1.0.0] - 2026-08-15
+## [1.0.0] - Unreleased
 
 ### Added
 
-- Ship one `awaken` executable with an embedded web console and local
-  `all-in-one` startup, plus role-specific Control and Coordinator commands.
+- Ship one `awaken` executable with an embedded web console, `awaken-sandbox`
+  hand companion, and local `all-in-one` startup with automatic first-install
+  initialization and one-time Setup token browser handoff, plus role-specific
+  Control and Coordinator commands.
 - Add durable managed Agents, Environments, Sessions, Deployments, native agent
-  execution, ACP execution, and transcript-prefix continuation.
+  execution, ACP execution (Codex / Claude with split-worker local credential
+  projection), and transcript-prefix continuation.
 - Add independently deployable Control, Coordinator, and Worker services with
   PostgreSQL-backed recovery, worker failover, and claim-fenced sandbox state.
 - Add local, container, and Kubernetes sandbox execution with exact capability
-  and resource publication.
+  and resource publication, plus browser AI SDK origin admission.
 - Add workspace-scoped IAM, credential vaulting, brokered model access, and
   least-authority service boundaries.
-- Publish verified Linux, macOS, and Windows archives with SHA-256 checksums and
-  GitHub build-provenance attestations.
+- Publish verified Linux, macOS, and Windows archives (`install.sh` /
+  `install.ps1`) with SHA-256 checksums, proof-carrying `.verification.json`
+  manifests, Cosign-signed GHCR images (`awaken`, `awaken-control`,
+  `awaken-coordinator`, `awaken-worker`, `awaken-sandbox`), official Kubernetes
+  Helm chart (`oci://ghcr.io/awakenworks/charts/awaken`), and GitHub
+  build-provenance attestations.
 
 ### Changed
 

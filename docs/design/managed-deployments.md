@@ -92,6 +92,13 @@ business identity, not a new aggregate. The Coordinator handler records or reads
 the one Session associated with that identity before returning. A retry after an
 ambiguous transport failure returns the original `session_id`.
 
+The same in-process launch projects the admitted Deployment's human name into
+the ordinary Session's initial title. This display-only projection is skipped
+by launch serialization, like the committed trigger and timezone, and therefore
+does not change historical launch fingerprints. Deserialization cannot supply
+it. A replay returns the original Session and retains its existing title;
+renaming a Deployment does not rewrite prior Session history.
+
 The Agent input boundary accepts a bare id or `{type:"agent", id, version?}`.
 A bare id or omitted version resolves through the same Agent repository used by
 `/v1/agents`, and the resulting concrete version is stored. Deployment rejects

@@ -2,32 +2,23 @@
 // Trusted backend example. Keep the service API key out of browser code.
 import Anthropic from '@anthropic-ai/sdk';
 // Run inside examples/application; support.mjs handles CLI options and observation.
-import { readCommand, observe } from './support.mjs';
+import { readCommand, openManagedSession, managedConsolePath, observe } from './support.mjs';
 
 try {
   const { values, positionals, timeoutMs } = readCommand();
-  const client = new Anthropic({
-    apiKey: process.env.AWAKEN_API_KEY ?? 'local',
-    baseURL: process.env.AWAKEN_BASE_URL ?? 'http://127.0.0.1:8080',
-    maxRetries: 0, // A lost response does not make a mutation safe to repeat.
-    timeout: timeoutMs,
+  const baseURL = process.env.AWAKEN_BASE_URL ?? 'http://127.0.0.1:8080';
+  const serviceKey = process.env.AWAKEN_API_KEY ?? 'local';
+  const { client, session, scope } = await openManagedSession(Anthropic, {
+    sessionId: values.session,
+    agent: process.env.AWAKEN_AGENT_ID,
+    environmentId: process.env.AWAKEN_ENVIRONMENT_ID,
+    workspaceId: process.env.AWAKEN_WORKSPACE_ID,
+    title: process.env.AWAKEN_SESSION_TITLE,
+    apiKey: serviceKey, baseURL,
+    timeoutMs,
   });
-  const scope = {
-    betas: ['managed-agents-2026-04-01'],
-    ...(process.env.AWAKEN_WORKSPACE_ID ? { workspace_id: process.env.AWAKEN_WORKSPACE_ID } : {}),
-  };
-  if (!values.session && (!process.env.AWAKEN_AGENT_ID || !process.env.AWAKEN_ENVIRONMENT_ID)) {
-    throw new Error('Set AWAKEN_AGENT_ID and AWAKEN_ENVIRONMENT_ID from the published Agent and Environment');
-  }
-  const session = values.session
-    ? await client.beta.sessions.retrieve(values.session, scope)
-    : await client.beta.sessions.create({
-      agent: process.env.AWAKEN_AGENT_ID,
-      environment_id: process.env.AWAKEN_ENVIRONMENT_ID,
-      ...scope,
-    });
   console.log(`session=${session.id}`);
-  console.log(`Open in Console: /w/${encodeURIComponent(process.env.AWAKEN_WORKSPACE_ID ?? 'default')}/sessions/${session.id}`);
+  console.log(`Open in Console: ${new URL(managedConsolePath(session.id, process.env.AWAKEN_WORKSPACE_ID), baseURL).href}`);
 
   if (values.history) {
     for await (const event of client.beta.sessions.events.list(session.id, scope)) {

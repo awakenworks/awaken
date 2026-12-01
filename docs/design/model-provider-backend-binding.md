@@ -208,7 +208,7 @@ once at startup from `~/.awaken/config.toml`, with explicit CLI overrides:
 
 ```toml
 # "no-login" | "self-managed" | "awaken-cloud"
-identity_mode = "awaken-cloud" # interactive all-in-one default
+identity_mode = "awaken-cloud" # explicit optional Cloud identity
 
 # "disabled" | "enabled" (interactive all-in-one default)
 cloud_models = "enabled"

@@ -818,3 +818,17 @@ This registration outcome classifies the current call only. It does not claim
 durable pre-root responsibility or solve response-loss attribution. Those
 obligations require the separate Session preparation/participant receipt work;
 the complete-root creation invariant and the original cleanup authority remain.
+
+
+### 2026-11-05 amendment: strong Resource selection preconditions
+
+The Resource watermark cannot by itself fence an authored selection because
+unattempted pending generations can be amended. Conditional Resource commands
+now use a derived SHA-256 version over the watermark and exact desired manifest,
+shared by item adapters and complete-manifest replacement. No counter, queue or
+Resource authority is added. Lease/activation progress does not alter this tag;
+Runtime generation and retry semantics remain unchanged. The private Awaken
+Resource observation exposes the opaque ETag for clients to forward verbatim;
+a quoted numeric generation no longer qualifies as a current Resource tag.
+[File Lifecycle](../design/file-lifecycle.md#resource-selection-preconditions-2026-11-05)
+owns the command and compatibility details.

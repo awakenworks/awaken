@@ -11,6 +11,7 @@ code or long-form design.
 - [Architecture overview](../design/architecture-overview.md) - bounded contexts and vocabulary
 - [Configuration-to-response flow](../design/config-to-run-execution-flow.md) - Control publication, Coordinator registration, Deployment/Session creation, dispatch, materialization, execution, commit, and response
 - [Key design decisions](../design/key-design-decisions.md) - load-bearing architecture decisions
+- [Attempt-bound Session capabilities](../adr/0108-attempt-bound-session-capabilities.md) - exact claim binding and the single Session tool projection
 - [Runtime behavior](../design/runtime-behavior.md) - run lifecycle, live state apply, durable commit, effects, and events
 - [Runtime scenario validation](../design/runtime-scenario-validation.md) - GWT scenario ids, test mapping, and scenario organization
 - [Recoverable remote Worker protocol](../design/remote-worker-protocol.md) - current gaps and the P0/P1/P2 coordinator, recovery, commit, Worker assembly, and active-active contract

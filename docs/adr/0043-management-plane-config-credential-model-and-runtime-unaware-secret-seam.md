@@ -597,3 +597,24 @@ the marker to the existing Credential migration stream. Closed markers remain
 retained, and mixed old/new material writers cannot claim closure. Detailed
 semantics live in the existing
 [credential model](../design/credentials-and-vaults.md#material-reference-closure).
+
+## Amendment 2026-11-10: claimed credential reads retain their original owners
+
+Session realization may migrate an existing Repository credential pin while its
+exact Dispatch claim retains the process PostgreSQL transaction. Credential
+metadata and sealed material can share that actual pool allocation. Their read
+methods therefore belong to narrow source/material/blob roles, inherited by
+the existing full roles; the full owners explicitly prepare these read views.
+The Session pin consumer receives only the exact-pin read role. It never gains
+Vault CRUD, keys, SQL or another credential lifecycle service.
+
+The concrete adapters recognize the one neutral storage transaction resource,
+reject unknown or closed resources before I/O, and select by actual allocation.
+Same-allocation reads borrow its connection through the original SQL cores and
+release that borrow before admission, material delivery or another source call.
+Independent sources retain their original Arcs. The split remote Control client
+validates that same technical lifetime before RPC but remains an independent
+authority; this adds no distributed atomicity guarantee. AEAD opening, exact
+access admission, clocks, target/Workspace checks and delivery remain single
+implementations. No delivery means no secret-read preparation. Already complete
+Session pins retain their local validation fast path.

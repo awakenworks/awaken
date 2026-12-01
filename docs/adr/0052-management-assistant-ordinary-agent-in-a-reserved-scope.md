@@ -435,3 +435,41 @@ resolution, the reconciler) is unchanged.
   (`crates/platform/config/awaken-model-catalog/src/lib.rs:645`).
 - The reserved scope is `RESERVED_ADMIN_SCOPE = "__admin"`
   (`crates/platform/config/awaken-config-service/src/tool_catalog.rs:23`).
+
+## Amendment 2026-11-03: read-only Skill bundle proposals
+
+The same ordinary Assistant gains `admin_draft_skill` as a seventh bounded tool.
+It returns a complete candidate bundle through the existing committed tool result;
+it does not create a Skill, append a version, activate a Session or publish an Agent.
+The Resources-owned `SkillBundlePreparer` port delegates to the same canonical
+ingestion used by multipart imports. Control consumes that port, never a concrete
+resource store or a second validator. Candidates may contain unexecuted text files
+and bundle-relative paths; the D4 prohibition still applies to host paths, arbitrary
+network access and execution by the management tools.
+
+The operator describes or adjusts the Skill in the same conversation, reviews its
+files in the existing Skill editor, then explicitly saves an immutable version
+through the original Skills API. Existing-version edits retain `If-Match`.
+Testing binds that saved version to an ordinary Agent/Environment test; drafting
+alone is not execution evidence. A failed preparation returns a concrete bundle
+error and changes no catalog state. A failed/unknown save keeps the candidate for
+review and uses the existing version/CAS result; no model tool retries publication.
+
+The proposal receipt is the Runtime-owned tool-call/result pair. Browser state is
+an ephemeral editing projection, not a mutable Skill Draft repository. Workspace
+selection, reserved tool visibility, model binding, authorization, resource
+publication and durable Session history keep their existing owners.
+
+## Amendment 2026-11-04: first-use recovery binds the current publication
+
+A registry point-read proves presence, not that an old Assistant publication
+contains the installed management tools or current model access. Before a new
+Assistant Session, the Console invokes the existing trusted-Workspace `ensure`
+command, reads its ordinary publication, and freezes that exact Agent version,
+Environment, title and Session-create identity. An unknown create retries that
+request without another ensure or publication read. Existing Sessions keep their
+immutable configuration and history; they are never upgraded by this operation.
+Preparation failures preserve the unsent request. The help corpus describes the
+current owning pages and the read-only Skill proposal, while save, publication
+and execution retain their original authorities. This adds no launch endpoint,
+publication path, Session registry or model-selection policy.

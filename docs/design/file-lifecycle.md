@@ -100,7 +100,37 @@ A shared blob survives removal of one Workspace's ownership edge.
 
 Session File item create/delete is an item-shaped adapter over the canonical
 complete-manifest command. The adapter reads the Session root once, derives the
-new complete desired manifest, and submits that read revision as the exact root
+new complete desired manifest, and submits that observed desired-selection version as the exact
 precondition. It never retries by rebasing on a concurrent winner. Therefore one
 racing item mutation commits, the loser returns HTTP `409`, and the winner's
 File set cannot be silently overwritten.
+
+
+### Workspace input inspection (2026-11-05)
+
+The Console may inspect a Workspace-uploaded input through the Awaken-only
+`GET /v1/awaken/files/{id}/preview` projection. This reuses the existing
+`/v1/awaken/files` FILE_READ policy, RequiredWorkspaceScope and the original
+FileApplication get/bytes calls; it does not add another File store, grant or
+ownership edge. Only unscoped input Files up to 1,000,000 bytes are eligible.
+Session-scoped outputs keep their original publication/download policy. Deleted,
+foreign, expired and oversized inputs are refused before content is returned;
+metadata is checked before blob IO and again on the returned original record.
+The bytes are unchanged and served as octet-stream with nosniff; the Console
+renders supported text escaped, never as active HTML. The standard Files content
+endpoint still enforces downloadable, including false for normal uploads.
+
+
+### Resource selection preconditions (2026-11-05)
+
+A Resource activation generation may be amended before any external realization
+attempt. Its numeric watermark alone is therefore not a complete optimistic
+concurrency condition for a whole-manifest or item command. The original Session
+Resource state derives a strong version from SHA-256 of `(watermark, desired
+manifest)`. This is a read value, not a new stored counter or authority. It excludes
+activation attempts and lease progress, so those updates cannot starve user edits.
+The Awaken observation and HTTP ETag carry that same opaque version; If-Match
+for Resource writes forwards the observed tag. A stale same-generation selection
+is rejected before lowering and on every original root-CAS retry. Item adapters
+pin the same version from the root they read. Numeric activation generations
+retain their Runtime/Worker meaning and no unsafe numeric-tag fallback is kept.

@@ -46,7 +46,8 @@ commands and their flags by `check_gate_arguments.py`).
   `reference-transaction`), so it also guards worktrees checked out at older
   commits. Receiving runs in `GIT_DIR`, so it must not rely on finding a
   worktree's Lefthook configuration. The guard also refuses any change of main
-  outside `git config awaken.mainWriter` (the integration worktree). The guard
+  outside `git config awaken.mainWriter` (the integration worktree), and inside
+  it any change that is not `land.py`'s own fast-forward (`L15`). The guard
   works for bare repositories and shared linked worktrees, preserves stdin and
   incoming Git object visibility, and rejects rewinds, merges and deletion of
   main. Re-install it after the guard changes; other hooks stay with Lefthook.
@@ -269,9 +270,10 @@ diagnostics. Source selection, parsing and evidence-anchor errors still fail.
 
 ## Landing lanes
 
-`main` moves only by fast-forward from the worktree named by
-`git config awaken.mainWriter`, on branch `integration`. Land finished lanes
-there as one batch:
+`main` moves only through `land.py`, by fast-forward from the worktree named by
+`git config awaken.mainWriter`, on branch `integration`. The main guard refuses
+every other update there (`fetch . <branch>:main`, `update-ref`), because those
+reached main without the gate groups. Land finished lanes there as one batch:
 
     scripts/ci/land.py --dry-run lane-a lane-b lane-c   # the batch and the groups it selects
     scripts/ci/land.py lane-a lane-b lane-c             # verify once, then fast-forward main
@@ -290,6 +292,14 @@ changed paths (the table is in the script's docstring); `--group <name>`
 (repeatable) runs exactly the named groups instead, and `--max-rounds` (default
 3) bounds the verifications. Logs and `summary.json` go to `target/land/<time>/`.
 An ejected lane is rebased and fixed in its own worktree, then landed again.
+Only one `land.py` runs at a time: a second waits on `<git common dir>/awaken-land.lock`
+and starts from the main the first one left.
+
+From another host, `scripts/ci/publish_main.py [remote]` sends the clean
+checked-out commit to the writer's repository and queues `land.py` for it there
+as a systemd --user unit (`land-candidate-<sha>`), printing how to follow it.
+It no longer moves main itself; land.py replays the commits, so main holds new
+commit ids for them.
 
 ## Known false reds
 

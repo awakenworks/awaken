@@ -438,8 +438,10 @@ count at zero.
    lane overwrites another's integration. The standalone `reference-transaction`
    hook installed by `scripts/ci/install_receive_hooks.py --install` runs
    `scripts/ci/check_main_linear.py`, which refuses a deletion (`L3`), a
-   non-fast-forward (`L4`), a merge commit (`L5`) and any change of main
-   outside the worktree named by `git config awaken.mainWriter` (`L12`).
+   non-fast-forward (`L4`), a merge commit (`L5`), any change of main
+   outside the worktree named by `git config awaken.mainWriter` (`L12`), and
+   inside it any change other than `scripts/ci/land.py`'s fast-forward to the
+   tip its gate groups passed on (`L15`).
    Baseline growth in any guard needs the complete review record
    `{reason, approved_by, date, remove_when}` of D8, admitted by
    `scripts/ci/_architecture_ratchet.py` `baseline_cli`.

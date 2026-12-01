@@ -213,3 +213,4 @@ implementation. Meta, coverage, status, and wiki documents link to those owners.
 | `adr/0105-native-private-session-ownership.md` | Immutable native personal Session ownership and complete ingress qualification boundary | Not required | n/a |
 | `adr/0106-claimed-mcp-credential-preparation.md` | Role owner | Required | self |
 | `adr/0107-exact-run-command-recovery.md` | Role owner | Required | self |
+| `adr/0108-attempt-bound-session-capabilities.md` | Decision record; exact attempt binding and canonical Session tool projection | Not required | n/a |

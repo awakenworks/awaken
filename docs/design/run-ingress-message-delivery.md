@@ -157,6 +157,14 @@ Embedded durable Run publication uses the immutable publication already held by
 component's durable control over the same Outbox and hint. Pool startup and
 standalone inline cancellation retain their existing owners.
 
+The Session executor's `DurableRunOperations::cancel` is the application's
+intent-only role: it first requires the existing typed durable capability, then
+uses that same `CoordinatedThreads` control for the caller's exact Run. It does
+not require or start a local pool. Its acknowledgement records Dispatch intent,
+never a Thread terminal. The standalone `SessionRuns::cancel_durable` and MCP
+inline cancellation retain their existing local-claimer admission and resident
+attempt accelerator; they are not the application role's fallback.
+
 ## Durable Ingress Component Catalog
 
 This catalog names the stable durable-ingress boundary roles by authority. Do

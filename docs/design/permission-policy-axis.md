@@ -30,6 +30,13 @@ explicit `ToolPermissionVerdict`. Only `Allow` reaches execution;
 gate-only `SetResult` and `Schedule` outcomes do not enlarge the policy verdict
 vocabulary.
 
+The original approval ticket remains consumed on recovery. The Run's current
+restriction is checked before preparing the tool domain and again before a
+foreground invocation, after acquiring any concurrency permit. A refusal at
+the latter boundary makes no external call and supplies no successful result
+for an earlier uncertain attempt. Ownership fencing still applies immediately
+before entry. External services own authorization at their own effect boundary.
+
 ## Decision Types
 
 | Policy verdict | Gate outcome | Runtime behavior |

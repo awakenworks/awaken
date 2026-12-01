@@ -81,3 +81,18 @@ Owner: [packaging-enforcement-matrix.md](../design/packaging-enforcement-matrix.
 - Fact: fallback, routing, weighting, health inputs, and downgrade rules belong in `ModelPoolSpec` or pre-activation adapter input, not in the runtime execution loop.
 - Links: [D22](../design/key-design-decisions.md#d22---config-graph-is-explicit-before-runtime); guardrail G22
 - Verification: fallback policy tests, no-runtime-provider-search dependency checks, and replay/debug metadata tests.
+
+## FACT-EXPLICIT-012: Durable input format is not application proof
+
+- Status: active
+- Owner: [ADR-0010](../adr/0010-idempotent-pending-consumption.md#amendment-closed-delivery-and-operator-input)
+- Fact: the one pending codec separates resume delivery from immutable operator input. Original Inbox materialization, committed application and Dispatch completion are different facts; neither queue presence nor protocol compatibility installs an operator executor. Operator order comes from the complete accepted Root sequence; numeric revision/ordinal gaps do not imply a missing command.
+- Links: [Closed input owner](../adr/0010-idempotent-pending-consumption.md#amendment-closed-delivery-and-operator-input).
+- Verification: original codec, migration, backend intake/eligibility/mutation/relay conformance cases. Boundary application requires its separate owning executor qualification.
+
+- Primary control projection: the original exact-Run page maps each accepted
+  operation to its optional Root caller key and Pending/Applied/NotApplied
+  evidence. Applied means atomically incorporated at the boundary, not model
+  consumption or business acceptance; a committed terminal absence is distinct.
+  A positive frozen requirement describes this Run's common Native step or
+  opaque host-turn guarantee, never all children or current Worker health.

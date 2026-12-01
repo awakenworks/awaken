@@ -15,7 +15,7 @@ const directory = resolve(fileURLToPath(new URL('./dist/', import.meta.url)));
 const server = createServer(async (request, response) => {
   const controller = new AbortController();
   response.on('close', () => controller.abort());
-  const pathname = new URL(request.url, 'http://example.invalid').pathname;
+  const { pathname, search } = new URL(request.url, 'http://example.invalid');
   try {
     const host = new URL(`http://${request.headers.host}`);
     if (!['127.0.0.1', 'localhost'].includes(host.hostname) || Number(host.port) !== server.address().port) {
@@ -47,18 +47,21 @@ const server = createServer(async (request, response) => {
       return;
     }
     // A narrow same-origin proxy carries only the browser's application token,
-    // never the backend service key. It preserves streaming and Stop's receipt.
+    // never the backend service key. It preserves streaming, Stop's receipt and
+    // the AI SDK reconnect (`GET …/stream?after=<message>`, 204 when idle).
     const prefix = `/awaken/v1/ai-sdk/threads/${threadId}/`;
     if (pathname.startsWith(prefix)) {
       const resource = pathname.slice(prefix.length);
-      if (!((resource === 'messages' && request.method === 'GET')
+      if (!((['messages', 'stream'].includes(resource) && request.method === 'GET')
         || (resource === 'runs' && ['POST', 'DELETE'].includes(request.method)))) {
         response.writeHead(404).end(); return;
       }
       const headers = { accept: request.headers.accept ?? 'application/json' };
       if (request.headers.authorization) headers.authorization = request.headers.authorization;
       if (request.headers['content-type']) headers['content-type'] = request.headers['content-type'];
-      const result = await fetch(new URL(pathname.slice('/awaken'.length), upstream), {
+      const target = new URL(pathname.slice('/awaken'.length), upstream);
+      if (resource === 'stream') target.search = new URLSearchParams({ after: new URLSearchParams(search).get('after') ?? '' }).toString();
+      const result = await fetch(target, {
         method: request.method, headers, signal: controller.signal,
         ...(request.method === 'POST' ? { body: Readable.toWeb(request), duplex: 'half' } : {}),
       });

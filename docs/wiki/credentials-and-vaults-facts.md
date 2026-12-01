@@ -46,9 +46,11 @@ Owner: [credentials-and-vaults.md](../design/credentials-and-vaults.md).
 
 - Status: accepted target landing in verified slices; whole G42 is not yet promoted
 - Owner: [ADR-0066 mutation authority](../adr/0066-session-service-binding-and-realization.md#2026-08-27-amendment-immutable-post-create-mutation-authority)
-- Fact: one immutable baseline policy preserves ordinary Managed authoring while profiled modes fail closed at canonical Agent, Resource, and Repository-credential commands; typed Vault lifecycle adoption is the only cross-policy MCP exception.
+- Fact: one immutable baseline policy preserves ordinary Managed authoring while profiled modes fail closed at canonical Agent, Resource, and Repository-credential commands; typed Vault lifecycle adoption is the only cross-policy MCP exception. Preparation and recovery share the retirement rule for a claimed predecessor and a viable same-name, same-source successor with a newer revision. Ordinary replacement and failed successors retain the required Active Stage receipt.
 - Links: [architecture invariants](../INVARIANTS.md); [complete profiled creation](../adr/0075-unified-managed-session-worker-execution.md#amendment-2026-08-27-profiled-creation-is-one-complete-insert); [credential lifecycle](../design/credentials-and-vaults.md#front-door-wire-alignment-managed-agents)
-- Verification: policy/fingerprint, complete-create, Resource replacement, Repository credential, public MCP replacement, and typed credential-lifecycle decision tests.
+- Verification: policy/fingerprint, complete-create, Resource replacement, Repository credential, public MCP replacement and typed credential-lifecycle decisions; eager preparation without MCP, same-root recovery, startup index repair and lease-only no-effect cases. Local library checks do not qualify PostgreSQL or actual Worker recovery.
+
+Run-free eager local preparation requires the original durable Environment receipt even without MCP or a model Run. A retained Idle request missing that receipt stays pending through the same root and repaired index. Lease-only renewal never creates an Environment. See [ADR-0066](../adr/0066-session-service-binding-and-realization.md#2026-10-30-correction-eager-preparation-without-mcp).
 
 ## FACT-CRED-006: Plaintext boundary and model exposure are separate
 

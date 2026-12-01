@@ -931,13 +931,18 @@ pre-execution failure, not instructions-only degradation.
 Every custom-Skill authoring surface produces one complete immutable bundle;
 there is no mutable file store beside `SkillStore`. Multipart individual files,
 a ZIP import, and the browser's ephemeral editor draft all enter the same
-canonical ingestion path owned by `awaken-skill-store::canonicalize_skill_bundle`;
+canonical ingestion path owned by `awaken-resource-application::canonicalize_skill_bundle`;
 the HTTP layer only collects transport fields. That path rejects traversal, links and special archive
 entries, mixed ZIP/file input, multiple transport roots, duplicate normalized
 paths, missing or non-UTF-8 root `SKILL.md`, and expanded size/count violations.
 It strips one common transport directory before persisting normalized relative
 paths, preserving binary references/assets and a constrained executable bit for
 regular scripts rather than arbitrary archive permissions.
+The Resources contract's read-only `SkillBundlePreparer` port exposes that same
+preparation to the reserved Assistant. Its candidate remains a committed
+conversation result until the operator explicitly submits the ordinary Skills
+API. There is no assistant-owned Skill catalog, mutable draft store, validator,
+filesystem writer or publication command.
 Browser publication preserves that bit through a bounded `executable_paths`
 multipart field; it may only name files present in the same complete upload and
 cannot override ZIP metadata.

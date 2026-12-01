@@ -5,10 +5,11 @@ application without first learning the Runtime's internal architecture.
 
 | Your task | Start here | First result |
 |---|---|---|
-| Build an assistant or Agent-backed application | [Run Awaken locally](../README.md#try-awaken), then [connect your application](../README.md#build-with-awaken) | One published Agent, its Session and a result you can inspect |
-| Embed execution inside a Rust application | [Runtime SDK](../crates/sdk/runtime/awaken-runtime/README.md) and [independent consumer](../examples/sdk-consumer/README.md) | A runnable application using public SDK imports |
-| Operate a deployment | [Deployment guide](../deploy/README.md) | An explicit configuration, data location and execution boundary |
-| Change Awaken itself | [Contributing](../CONTRIBUTING.md), then the design reading path below | The owning component, invariant and relevant checks |
+| **Self-Hosted Platform:** run an Agent-backed application (TS / Python / Go / Rust) | [Run Awaken locally](../README.md#try-awaken), then [connect your application](../README.md#build-with-awaken) | One published Agent, its durable Session, and a result you can inspect |
+| **Embedded Rust SDK:** embed execution inside a Rust process (no separate server daemon) | [Runtime SDK](../crates/sdk/runtime/awaken-runtime/README.md) and [independent consumer](../examples/sdk-consumer/README.md) | A runnable Rust application using `awaken-runtime` public imports |
+| **Operations / Kubernetes:** deploy locally, via Docker Compose, or with Helm | [Deployment guide](../deploy/README.md) and [Helm chart](../deploy/charts/awaken/README.md) | An explicit topology, data location, and execution boundary |
+| **AI coding agents / LLMs:** inspect schemas and repository rules | [AGENTS.md](../AGENTS.md), [OpenAPI](../contracts/openapi.generated.json), [Managed coverage](../contracts/anthropic-managed/operation-coverage.generated.json) | Machine-readable contracts and repo validation rules |
+| **Contributors:** change Awaken itself | [Contributing](../CONTRIBUTING.md), then the design reading path below | The owning component, invariant, and relevant checks |
 
 For complete runnable backend/browser examples and the Rust paths, use the
 [example index](../examples/README.md). Source code, Console snippets and the
@@ -205,3 +206,20 @@ are checked separately by the OKF/wiki hooks.
 | `error-taxonomy.md` | Neutral error ownership and public adapter error mapping |
 | `packaging-enforcement-matrix.md` | Package/import/license/vocabulary enforcement matrix |
 | `requirements-coverage.md` | Whole runtime coverage and out-of-runtime boundary coverage |
+
+## Conceptual Deep Dive & Interactive Labs (Non-Normative)
+
+The companion books (*Agent Engineering* and *Agent Applications*) and
+interactive fault labs at [awakenworks.com/book](https://awakenworks.com/book)
+([source](https://github.com/awakenworks/agent-systems-book)) explain the first
+principles behind these subsystems. They are non-normative educational reading;
+this repository's ADRs, design docs, and code remain the sole normative
+authority.
+
+| Awaken doc area | Companion reading & interactive labs |
+|---|---|
+| Loop & state machines ([runtime-behavior.md](design/runtime-behavior.md), [tool-state-machine.md](design/tool-state-machine.md)) | *Agent Engineering* — model-to-agent loop, stop reasons, and state-machine guards ([awakenworks.com/book](https://awakenworks.com/book)) |
+| Tool pipeline, authz, credentials & sandbox ([tool-and-capability.md](design/tool-and-capability.md), [permission-policy-axis.md](design/permission-policy-axis.md), [credentials-and-vaults.md](design/credentials-and-vaults.md), [sandbox-provider-contract.md](design/sandbox-provider-contract.md)) | *Agent Engineering* — controlled effects, permission intersection, credential isolation, SSRF/revocation fences, and task sandboxes ([awakenworks.com/book](https://awakenworks.com/book)) |
+| Persistence, leases, outbox & recovery ([runtime-persistence.md](design/runtime-persistence.md), [remote-worker-protocol.md](design/remote-worker-protocol.md), [run-ingress-message-delivery.md](design/run-ingress-message-delivery.md)) | *Agent Engineering* — durable sessions, idempotent crash recovery, single-writer CAS, lease epochs, and outbox delivery ([awakenworks.com/book](https://awakenworks.com/book)) |
+| Formal verification boundaries ([formal/README.md](../formal/README.md), [formal/VERIFICATION_BOUNDARIES.md](../formal/VERIFICATION_BOUNDARIES.md)) | *Agent Engineering* — layered evidence, proof boundaries, and state-transition testing ([awakenworks.com/book](https://awakenworks.com/book)) |
+| End-to-end application patterns ([examples/README.md](../examples/README.md)) | *Agent Applications* — task fit, human-in-the-loop workflows, delivery UX, evaluation, and end-to-end case studies ([awakenworks.com/book](https://awakenworks.com/book)) |

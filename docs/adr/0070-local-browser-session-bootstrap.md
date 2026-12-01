@@ -116,3 +116,77 @@ Failure to bind the registered loopback address, authenticate, refresh, discover
 models, or satisfy entitlement fails closed with a typed startup/readiness
 error. Choosing an explicit local identity bypasses this network flow and reuses
 the existing embedded/no-login behavior unchanged.
+
+## Amendment — 2026-11-04: independent local first use
+
+The unconfigured interactive Cloud-connected preset above is superseded.
+An unconfigured AllInOne resolves `self-managed` identity and disabled Cloud
+models. Explicit Cloud identity/supply still use the existing independent axes;
+no failed Cloud request falls back to local authorization. Embedded IAM, Vault,
+publications, Session and Worker keep their original authorities.
+
+The local installation still uses the explicit installation-initialization
+command and operator reference before ordinary startup. Startup does not adopt
+an unbound existing database or create another installation authority.
+
+For a local AllInOne browser opening, the existing five-minute single-use setup
+challenge may travel in a dedicated `#local-setup=` URL fragment. The Console
+consumes and removes that fragment before its asynchronous initialization;
+only a discovered standalone deployment may exchange it at the existing local
+IAM endpoint. It is never placed in a query, browser storage, model context,
+query/mutation cache, screenshot, trace or the public Console address log.
+Manual one-time token entry remains the same fallback when browser opening is
+disabled or unavailable. This is a handoff adapter, not another token issuer.
+
+The dynamic sequence is installation initialization -> local startup -> IAM
+session observation -> optional single-use exchange -> original Workspace read
+-> BYOK and ordinary authoring. A confirmed exchange clears private input
+before Workspace reads; a failed Workspace read retries those reads, never the
+exchange. An uncertain exchange offers a browser-session observation before
+accepting fresh input, and double activation cannot dispatch twice. Existing
+HttpOnly session persistence and logout/revocation remain IAM-owned.
+
+Validation follows the owning resolver and browser tests: absent/explicit
+identity and supply combinations; unrelated fragments; consumed/expired/replayed
+handoffs; pending or lost acknowledgements; post-exchange read failure; restart
+and persisted logout. Live standalone acceptance uses the real local IAM and
+provider, with Cloud requests observed as absent.
+
+The standalone account menu exposes the existing `DELETE /v1/session` revocation. Only its acknowledgement returns the browser to the setup gate; failed revocation remains visible and retryable. The gate clears scoped product queries and observes IAM again. No menu-local identity store is introduced.
+
+## Amendment — 2026-11-06: reopen a running local console
+
+Objective: an operator can authorize a new browser after the startup handoff has
+expired, without restarting the service or abandoning the target page.
+
+| Scope | Authoritative owner and decision |
+|---|---|
+| Reuse unchanged | IAM's session repository, cookie, exchange, PDP, current-session and logout; Native's original operator API credential and browser launcher |
+| Modify | IAM's original challenge rotates in place; Native's guarded credential-management router and CLI parser expose recovery; the existing setup gate explains it in all supported languages |
+| Add | `awaken console` and one privileged `POST /v1/config/iam/local-browser-handoff` adapter; no new credential type, login store, anonymous issuer or fallback policy |
+
+Static boundary: CLI reads the installation's existing operator credential and
+calls the original loopback Control endpoint through the canonical internal HTTP
+client. The route authenticates via `management_guard`, requires `apikey.write`
+at the installation Org through the existing PDP, checks the same-origin rule,
+and rotates the same IAM challenge attached at startup. Workspace-only authority
+cannot issue an Org-admin browser session. Cloud and no-login composition do not
+mount this route. Responses are not cached; raw credentials are not logged.
+
+Dynamic boundary: an existing cookie enters the console immediately. Otherwise
+`awaken console` requests a fresh handoff and opens the existing fragment exchange
+at the requested local path. `--no-browser` explicitly reveals the one-time link
+to the operator for headless use. A renewed token invalidates the previous token,
+but leaves existing sessions and their 30-day fixed expiry intact. The setup gate
+retains its URL and offers the command plus manual entry. An uncertain exchange
+continues to read the canonical session before allowing new input. A refused or
+lost handoff request never falls back to anonymous issuance or restarts services;
+the operator can explicitly retry with the same authorized credential.
+
+An already authenticated administrator can request that same handoff from the
+existing account menu. The private link carries the current path and query in
+the URL and the token only in its fragment; it is copied only on explicit user
+action, never rendered as text, persisted or put in a query cache. Closing the
+menu aborts the pending request and clears the ephemeral result; expiry removes
+the copy action. Unknown issuance has no automatic retry: a deliberate new
+request rotates the original challenge and invalidates the earlier unused link.

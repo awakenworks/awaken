@@ -159,18 +159,31 @@ only the external thread id, short-lived `access_token` and `expires_at` from
 its [example backend](../examples/application/server.mjs). That backend fixes
 one existing Session binding and calls the canonical token issuer. Its narrow
 same-origin proxy forwards only the application's token to the AI SDK run,
-history and Stop endpoints. Follow the [application guide](../examples/application/README.md)
+history, reconnect and Stop endpoints. Follow the [application guide](../examples/application/README.md)
 for installation, execution and refresh/readback checks; the Console shows this
 same frontend source instead of another handwritten snippet.
 
 Keep the application token in memory. Never put a service API key in browser
 source, browser storage, a mobile bundle, or a public environment variable.
 For a deliberate Stop, send `DELETE /v1/ai-sdk/threads/{thread_id}/runs` with
-that same application token and wait for `204` before calling `chat.stop()`.
+that same application token and wait for `202` with its Stop receipt (`id`,
+`thread_id`) before calling `chat.stop()`.
 Aborting the response by itself only detaches from an owner-scoped durable
 Run. A refused Stop must leave the stream attached and report the refusal.
 The existing `thread.run` grant and exact Thread binding authorize this
 command; no separate browser cancellation credential exists.
+
+To reattach after a reload or a dropped stream, use the AI SDK `resumeStream`
+convention with `prepareReconnectToStreamRequest` pointing at
+`GET /v1/ai-sdk/threads/{thread_id}/stream?after={last-committed-message-id}`
+(the transport's default `${api}/${chatId}/stream` addresses the wrong path).
+The same `thread.run` grant and Thread binding authorize it. The answer is
+`204` when no Run is in flight; otherwise one UI Message Stream that replays
+the committed messages after `after`, the current step's retained preview and
+the live tail, then the committed `finish`. Reload committed history once that
+stream finishes. An AI SDK `regenerate()` of an already answered message is a
+new Run on the same input (committed history keeps both answers); resending the
+same `sendMessage` input is an exact replay that reattaches instead.
 
 ## Frontend AG-UI
 

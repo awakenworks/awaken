@@ -8,7 +8,9 @@
   },
   "exports": {
     "./managed.mjs": "./managed.mjs",
-    "./Chat.tsx": "./src/Chat.tsx"
+    "./support.mjs": "./support.mjs",
+    "./Chat.tsx": "./src/Chat.tsx",
+    "./browser-access.ts": "./src/browser-access.ts"
   },
   "scripts": {
     "managed": "node managed.mjs",

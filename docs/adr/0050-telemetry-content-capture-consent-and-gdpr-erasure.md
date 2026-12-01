@@ -585,3 +585,19 @@ Not implemented:
 - `RegexPiiRedactor` → `PiiRedactor`; `DataSubjectErasure` → `ContentEraser`
   (`crates/platform/governance/awaken-data-governance-contract/src/lib.rs:114`);
   `foundation/awaken-runtime-contract` → `crates/sdk/contracts/awaken-runtime-contract`.
+
+## Amendment 2026-11-09: one schema-sensitive projection owner
+
+The existing three-marker kernel, its tests and its monotonic eight-combination
+obligation now live in `awaken-tool-contract::sensitive`. The original MCP
+public API directly re-exports that implementation. Runtime's first Requested
+batch and ACP's frozen Host/client export continuation capture public review
+through that same kernel without changing raw execution arguments. No Runtime
+dependency on the higher MCP extension is introduced.
+
+This is the schema-sensitive display projection, not a new content-capture
+policy, PII classifier or read grant. Current-request review requires its
+existing read and response grants; telemetry consent cannot authorize it. The
+established Managed/AI SDK history and SSE contracts retain their existing
+authorized ToolUse inputs. Captured current review never falls back to those
+inputs, and this change does not claim universal historical secret redaction.

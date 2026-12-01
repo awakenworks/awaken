@@ -24,7 +24,7 @@ const baseURL = `http://127.0.0.1:${port}`;
 const live = process.env.AWAKEN_EXAMPLE_LIVE === '1';
 if (live && !process.env.DEEPSEEK_API_KEY) throw new Error('Live acceptance requires DEEPSEEK_API_KEY');
 const environment = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.endsWith('_API_KEY')));
-const sourcePaths = ['managed.mjs', 'support.mjs', 'awaken.toml', 'server.mjs', 'src/Chat.tsx', 'src/main.tsx', 'src/style.css', 'production.test.mjs'];
+const sourcePaths = ['managed.mjs', 'support.mjs', 'awaken.toml', 'server.mjs', 'src/Chat.tsx', 'src/browser-access.ts', 'src/main.tsx', 'src/style.css', 'production.test.mjs'];
 const fingerprint = () => Object.fromEntries(sourcePaths.map(path => [path,
   createHash('sha256').update(readFileSync(resolve(import.meta.dirname, path))).digest('hex')]));
 const sourceBefore = fingerprint();
@@ -54,23 +54,49 @@ async function stopApplication(child) {
 }
 
 async function verifyStopUI(browser) {
-  // S1 browser streaming + refused DELETE -> retained stream and visible error;
-  // S2 same stream + acknowledged 204 -> client stops, prior refusal clears.
-  // This controlled protocol fixture isolates the UI's causal branch. It is
-  // explicitly separate from the real production/provider checks below.
-  let stops = 0;
+  // B1 default demo + history401 -> same fixed binding/token renewal, no new
+  // Session. U1 submit503 -> full original user message/id retained; a newer
+  // draft cannot replace it, Send/reconnect cannot discard it. U2 explicit
+  // recovery reads history before the official SDK retries that same input.
+  // S1 streaming + refused DELETE -> retained stream and visible error;
+  // S2 same stream + 202 receipt -> local stream stops and refusal clears,
+  // but the original unknown request/draft remain (not physical completion).
+  // S3 clean EOF with no finish frame -> still unknown; S4 explicit successful
+  // SDK finish -> only then allow new work, retaining the later unsent draft.
+  // These controlled protocol observations are not provider execution evidence.
+  let stops = 0, authorizations = 0, historyReads = 0;
+  let releaseRecoveryHistory;
+  const recoveryHistory = new Promise(resolve => { releaseRecoveryHistory = resolve; });
+  const submitted = [], order = [];
   const fixture = createServer(async (request, response) => {
-    for await (const _chunk of request) { /* consume the official client body */ }
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
     if (request.url === '/v1/application-access-tokens') {
+      authorizations++;
       response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ access_token: 'fixture-application', expires_at: '2099-01-01T00:00:00Z' })); // awaken-allow(secret): deterministic HTTP fixture value
+    } else if (request.method === 'GET' && request.url.startsWith('/v1/ai-sdk/threads/example-chat/stream')) {
+      // An idle reconnect neither consumes a history read nor submits a Run.
+      response.writeHead(204).end();
     } else if (request.method === 'GET') {
+      order.push('history');
+      if (++historyReads === 1) { response.writeHead(401).end(); return; }
+      if (historyReads === 3) await recoveryHistory;
       response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ items: [] }));
     } else if (request.method === 'DELETE') {
-      response.writeHead(++stops === 1 ? 403 : 204).end();
+      if (++stops === 1) response.writeHead(403).end();
+      else response.writeHead(202, { 'content-type': 'application/json' }).end(JSON.stringify({ id: 'stop_fixture', thread_id: 'sesn_stop_fixture' }));
     } else {
+      order.push('run');
+      submitted.push(JSON.parse(Buffer.concat(chunks).toString()));
+      if (submitted.length === 1) { response.writeHead(503).end('Controlled uncertain write'); return; }
       response.writeHead(200, { 'content-type': 'text/event-stream', 'x-vercel-ai-ui-message-stream': 'v1' });
       for (const event of [{ type: 'start', messageId: 'stop-fixture' }, { type: 'text-start', id: 'text' }, { type: 'text-delta', id: 'text', delta: 'Working' }]) {
         response.write(`data: ${JSON.stringify(event)}\n\n`);
+      }
+      if (submitted.length >= 3) {
+        response.write(`data: ${JSON.stringify({ type: 'text-end', id: 'text' })}\n\n`);
+        if (submitted.length >= 4) response.write(`data: ${JSON.stringify({ type: 'finish', finishReason: 'stop' })}\n\n`);
+        response.end();
       }
     }
   });
@@ -86,16 +112,63 @@ async function verifyStopUI(browser) {
     while (!output.includes('http://') && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 30));
     const url = output.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0]; assert.ok(url);
     await page.goto(url);
-    await page.getByRole('textbox', { name: 'Message' }).fill('work');
+    const message = page.getByRole('textbox', { name: 'Message' });
+    await expect(message).toBeEnabled();
+    assert.equal(authorizations, 2, 'history401 renewed the same fixed Session');
+    await message.fill('work');
     await page.getByRole('button', { name: 'Send', exact: true }).click();
+    await expect(page.getByRole('alert')).toBeVisible();
+    await expect(message).toHaveValue('work');
+    await message.fill('keep this later draft');
+    await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Reconnect and read history' })).toBeDisabled();
+    await page.getByRole('button', { name: 'Inspect history and retry original request' }).click();
+    // S0 history is actually pending -> Stop stays disabled, original draft
+    // retained. Once the SAME retry enters SDK streaming, Stop is enabled;
+    // recovery still freezes the original full message/id until known finish.
+    await expect.poll(() => historyReads).toBe(3);
+    await expect(page.getByRole('button', { name: 'Stop', exact: true })).toBeDisabled();
+    await expect(message).toHaveValue('keep this later draft');
+    releaseRecoveryHistory();
     await expect(page.locator('[data-testid=status]')).toHaveText('streaming');
+    await expect(page.getByRole('button', { name: 'Stop', exact: true })).toBeEnabled();
+    assert.equal(submitted.length, 2);
+    const original = submitted[0].messages.at(-1), retried = submitted[1].messages.at(-1);
+    // The SDK may add its edit/retry envelope field; the complete authored
+    // UIMessage identity/content stays original, never the newly typed draft.
+    for (const field of ['id', 'role', 'parts', 'metadata']) assert.deepEqual(retried[field], original[field]);
+    assert.equal(original.role, 'user'); assert.ok(original.id);
+    assert.deepEqual(original.parts, [{ type: 'text', text: 'work' }]);
+    assert.deepEqual(order, ['history', 'history', 'run', 'history', 'run']);
     await page.getByRole('button', { name: 'Stop', exact: true }).click();
     await expect(page.getByRole('alert')).toContainText('HTTP 403');
     await expect(page.locator('[data-testid=status]')).toHaveText('streaming');
     await page.getByRole('button', { name: 'Stop', exact: true }).click();
     await expect(page.locator('[data-testid=status]')).toHaveText('ready');
     await expect(page.getByRole('alert')).toHaveCount(0);
+    await expect(message).toHaveValue('keep this later draft');
+    await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Inspect history and retry original request' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Reconnect and read history' })).toBeDisabled();
+    assert.equal(submitted.length, 2, 'Stop ACK cannot invent or resend a user input');
+    await page.getByRole('button', { name: 'Inspect history and retry original request' }).click();
+    await expect.poll(() => submitted.length).toBe(3);
+    await expect(page.getByRole('button', { name: 'Inspect history and retry original request' })).toBeEnabled();
+    await expect(page.locator('[data-testid=status]')).toHaveText('ready');
+    await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeDisabled();
+    assert.equal(submitted.length, 3, 'clean EOF cannot manufacture a successful SDK finish');
+    await page.getByRole('button', { name: 'Inspect history and retry original request' }).click();
+    await expect(page.locator('[data-testid=status]')).toHaveText('ready');
+    await expect(page.getByRole('button', { name: 'Inspect history and retry original request' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeEnabled();
+    await expect(message).toHaveValue('keep this later draft');
+    assert.equal(submitted.length, 4);
+    for (const body of submitted.slice(2)) {
+      const message = body.messages.at(-1);
+      for (const field of ['id', 'role', 'parts', 'metadata']) assert.deepEqual(message[field], original[field]);
+    }
   } finally {
+    releaseRecoveryHistory();
     await page.close(); await stopApplication(sample);
     fixture.closeAllConnections(); await new Promise(resolve => fixture.close(resolve));
   }
@@ -177,6 +250,13 @@ try {
   await page.getByRole('button', { name: 'Send', exact: true }).click();
   await expect(page.locator('[data-testid=status]')).toHaveText('ready', { timeout: 60_000 });
   await expect(page.locator('li').filter({ hasText: 'assistant' }).last()).toContainText('BROWSER-APPLICATION-EXAMPLE');
+  // P5a a real SDK finish (not abort/disconnect) releases the original input.
+  // Reconnect reads the same history while preserving a new unsent draft.
+  await page.getByRole('textbox', { name: 'Message' }).fill('Unsent follow-up');
+  await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeEnabled();
+  await page.getByRole('button', { name: 'Reconnect and read history' }).click();
+  await expect(page.getByRole('textbox', { name: 'Message' })).toHaveValue('Unsent follow-up');
+  await expect(page.getByRole('list', { name: 'Conversation' })).toContainText('BROWSER-APPLICATION-EXAMPLE');
   await page.reload();
   await expect(page.getByRole('list', { name: 'Conversation' })).toContainText('BROWSER-APPLICATION-EXAMPLE');
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
@@ -186,7 +266,7 @@ try {
   assert.equal(persisted.filter(event => event.type === 'user.message').length, 3);
   evidence.checks.push('P4 mobile browser AI SDK', 'P5 reload with same Session');
   await verifyStopUI(browser);
-  evidence.fixture_checks = ['S1 refused Stop retains stream', 'S2 acknowledged Stop clears refusal'];
+  evidence.fixture_checks = ['B1 same-binding history401 renewal', 'U1 retained original input and draft after uncertain submit', 'U2 explicit history-before-original SDK retry', 'S1 refused Stop retains stream', 'S2 acknowledged Stop clears refusal without resolving unknown input', 'S3 clean EOF retains unknown', 'S4 known SDK finish releases original input'];
   if (live) {
     // P6 a normal first-use task, beyond the causal echo markers above, supplies
     // the screenshot. The output is a model answer to inspect, not customer proof.

@@ -129,3 +129,11 @@ Owner: [resources-memory-files-skills.md](../design/resources-memory-files-skill
 - Fact: container Sandboxes project one pre-create-known `/run/awaken/control/repository-git-credential.sock` coordinate and persist exact realized topology for adoption. Session Repository activation publishes one exact-target, expiring response only around each in-Sandbox Git operation, then closes it. No provider path generates persistent Git configuration or decides the Repository binding. Runtime Host has no network-Git or bundle-transfer path, and credentialed Workdir/legacy Namespace realization fails closed.
 - Links: [ADR-0041 Amendment 7](../adr/0041-sandbox-execution-environment-provider.md#amendment-7-2026-08-29-dormant-provider-neutral-sandbox-control-transport); [credential boundary fact](credentials-and-vaults-facts.md#fact-cred-011-repository-git-uses-one-sandbox-credential-transport)
 - Verification: exact-demand/adoption matrix, provider generation/inode/UID fencing, helper protocol/deadline/zeroize tests, exact-target/redaction tests, Sandbox clone/push/CAS tests, and the architecture gate rejecting host Git and credentialed non-container paths.
+
+## FACT-RES-015: Conversational Skill proposals reuse canonical bundle ingestion
+
+- Status: active
+- Owner: [Skill bundles](../design/resources-memory-files-skills.md) and [management Assistant](../adr/0052-management-assistant-ordinary-agent-in-a-reserved-scope.md)
+- Fact: the reserved Assistant prepares complete text-file proposals through the Resources ingestion port. Preparation cannot publish, attach or execute a Skill; explicit save and exact-version tests retain their existing application boundaries.
+- Links: ADR-0036; ADR-0052
+- Verification: canonical ingestion, malformed argument, proposal receipt and reserved catalog composition tests. Composed live-model authoring remains separate evidence.

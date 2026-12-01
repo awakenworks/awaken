@@ -127,6 +127,20 @@ reserve, activate, reject, enqueue or lease authority. Missing and legacy facts
 remain unknown; the query cannot mint a replay or recovery admission. Existing
 reservation writers inherit this read role and keep their command semantics.
 
+The same role observes an accepted Session reply from its original Run request
+and Outbox/Inbox in one store snapshot. Equal relay copies are one fact;
+different payloads, invalid Run/Thread/Session affinity, or unreadable original
+identity are failures, never an absent receipt. The read grants no stage,
+consume, activity transfer, current Workspace lookup or Worker HTTP authority.
+Session delivery combines this fact with the original committed ResumeApplied
+audit as described in [ADR-0010](../adr/0010-idempotent-pending-consumption.md).
+The original per-drive claimed proof retains that just-installed immutable
+prefix for Worker ticket and applied-operation selection together. Parent,
+cancel and cold child construction use the existing Session Worker factory and
+already selected independent-child SessionCommit; they do not choose another
+reader or create another remote child projection. Bare terminal-only readers
+cannot authorize physical execution without an installed prefix.
+
 Physical Install and Replace retain an `AttemptAdmitted` operation in the same
 Dispatch transaction as their slot mutation. The existing operational feed
 returns this original entry identity; exact retry and refusal add no entry.

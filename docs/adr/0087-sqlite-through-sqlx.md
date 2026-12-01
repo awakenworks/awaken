@@ -123,6 +123,67 @@ lockfile already resolves rusqlite 0.32.1, and awaken-cloud pins
     closes the connection. Read-only inspections of a file, such as the Session
     store's existing-database probe, settle first.
 
+## Guarded admission on one SQLite database (2026-11-09)
+
+Two existing stores may use distinct embedded pools on the same database. A
+Worker Registry `BEGIN IMMEDIATE` guard cannot remain held while Dispatch opens
+a second write transaction on that database: the second writer waits for the
+guard whose release itself waits for that writer. Pool admission and the SQLite
+busy wait then expire without making progress. The exclusion must not be released
+early to avoid this cycle.
+
+Reuse remains bounded to the original owners:
+
+- `awaken-sqlite-pool` owns a minimal Same/Different/Unknown relationship over its
+  existing handles. Opening observes SQLite's actual main database filename once
+  and retains a `same-file` handle for a file database. This reuses the existing
+  cross-platform file-identity primitive, without another pool registry or public
+  filename/id. File comparisons, including clones of one pool, recheck the
+  current canonical filename against the retained native handle. Independent private
+  `:memory:` pools are different; URI memory with no reliable cross-pool identity
+  remains Unknown, including named/shared-cache forms.
+- The existing `WorkerIncarnationGuard::new_resource`/`take_resource` mechanism
+  carries SQLite's original `EmbeddedTransaction` and pool, as it already carries
+  the PostgreSQL transaction. Registry, generation/history, and schema stay put.
+- SQLite Dispatch owns one physical-slot SQL core. Same-database admission runs
+  that core on the carried Registry transaction; different-database admission
+  keeps the Registry transaction held around its original Dispatch transaction.
+  Unknown relationships refuse rather than opening a potentially conflicting
+  second writer. All paths keep the existing standing/claim/binding decisions.
+
+The identity owner is `identity.rs`; `EmbeddedPool::database_relation` is its
+only public relationship projection. It returns a typed Same/Different/Unknown
+observation or a source error, without acquiring a database connection. A removed
+or replaced filename, including a same-pool comparison, fails closed. Equal
+native handles under different canonical journal names also fail closed; native
+file equality alone does not admit a hard-link WAL topology. Valid relative,
+absolute, lexical and symbolic aliases retain the same canonical identity.
+Same original memory-pool handles remain usable even when URI memory cannot be
+identified across independent pools. This bounded observation does not promise
+continued SQLite IO through arbitrary concurrent rename or replacement.
+
+The dynamic boundary is Registry exclusion, database relationship, Dispatch
+authority, one physical-slot decision/write, then commit or rollback before
+release. The store's original clock is read after transaction admission and the
+carried transaction retains its original clock hold. Concurrent Worker closure
+cannot pass the exclusion before the slot operation settles; no DDL, copied
+Registry, new transaction executor, deadline extension, or retry policy is added.
+This is a storage refinement of the existing transition law, not a new lifecycle
+decision or a claim of formal verification of SQL.
+
+Dispatch's process authority remains required for its multi-statement and
+commit-epoch consistency. A same-database guarded admission never waits for that
+authority while holding Registry's SQLite writer: an existing Dispatch mutation may already
+hold the authority while waiting for that writer. Failed nonblocking acquisition
+rolls back the original Registry transaction and returns the existing transient
+source `Unavailable` before any slot write. HTTP preserves 503 and the Worker
+uses its existing `FaultDeferred` shared error gate. An actual claim `Conflict`
+remains HTTP 409 and request-local `ClaimDeferred`. Both already use
+`ClaimRelease::Defer` and the original `defer_claim`, without spending a failed
+attempt; no pool fault classifier, backoff or retry budget changes.
+Different databases retain the original authority wait while holding Registry;
+Unknown refuses deterministically even when Dispatch's authority is occupied.
+
 ## Consequences of moving off the bridge
 
 - Cancelling a write before `COMMIT` now rolls it back. The bridge's detached
@@ -196,8 +257,20 @@ control.
 | The Dispatch fenced-commit exclusion is busy | Return unavailable with zero effects, release the Registry transaction, then accept a fresh current attempt | `shared_database_busy_dispatch_exclusion_rolls_back_without_waiting_or_effects` |
 | The slot update fails after staging its operation | Roll back both records and release the original Registry transaction | `shared_database_slot_failure_rolls_back_operation_and_releases_original_registry` |
 | A successful acknowledgement is lost and the original claim repeats | Recover the original slot without another operation | The busy/replay regression above |
-| Opened file identities, journal aliases, or private memory databases differ | Do not infer transaction provenance from a filename label; replacement and aliases fail closed | `awaken-sqlite-pool` identity tests |
+| Valid files differ, or private memory pools are independent | Preserve Different and the original independent-source path | `awaken-sqlite-pool` identity tests |
+| URI-memory pools actually share contents but lack file provenance | Return Unknown and refuse before opening another writer, even when Dispatch authority is busy | `shared_uri_memory_is_unknown_across_pools_not_guessed_different` and `sqlite_shared_uri_memory_refuses_unknown_pairing_without_a_second_writer` |
+| A retained file's path is replaced/removed, including its own pool clone, or another journal name aliases its inode | Return a typed source error instead of inferring transaction provenance from allocation or inode alone | `awaken-sqlite-pool` identity tests |
+| An existing Dispatch writer waits behind Registry while holding its process authority | Fail bounded with Unavailable, roll Registry back, let the original writer finish, then admit the unchanged claim | `same_file_authority_contention_refuses_before_inverting_database_order` |
+| Registry exclusion remains held while peer closure or generation replacement competes | Settle one slot before closure and preserve history rejection | `sqlite_same_file_guard_keeps_concurrent_closure_and_generation_history` |
 | The HTTP caller drops while admission is in progress | Retain the existing completion-owner cancellation contract | Existing Dispatch HTTP completion/cancellation suite |
+
+The main shared-file full standing matrix retains its original five-second
+wrapper; the unique single-slot progress case retains its separate five-second
+bound. The full matrix runs once. Unique contention, rollback, shared-memory and
+generation-history leaves share the one canonical native Fixture and existing
+`current_dispatch_codec_manifest`; they do not copy registration or capability
+algorithms. The two file databases also retain their own standing transcript,
+separate from the private-memory/file control.
 
 Run the unchanged-adapter regression before the repair, retain the failure,
 and require exact source restoration after controlled regressions. Verify the
@@ -205,3 +278,38 @@ same-file and independent-database controls, affected native suites, PostgreSQL
 controls, API checks, and normal hooks. A composing Flow Studio source gate
 separately qualifies its application and Worker lifecycle; a native owner
 result is not that product qualification.
+
+## Amendment 2026-11-09: explicit PostgreSQL transaction participation
+
+The SQL storage owner may retain one neutral, explicitly passed PostgreSQL
+transaction resource. It contains the actual pool allocation, connection and
+technical completion state; it contains no Run, Session, claim, receipt or
+domain policy. Pool clones share allocation identity; separately constructed
+pools remain independent even with equal connection options or URLs.
+
+Only the original transaction owner may complete or abort the resource.
+Borrowed storage views cannot close it, acquire another connection after it
+closes, or keep its transaction alive after owner cancellation. A completed
+storage write requests the real outer commit; read-only completion rolls back
+and releases its connection. Completion never reports success before SQLx's
+actual commit or rollback returns. Commit uncertainty remains an error, not
+proof of rollback. An aborted owner rolls back tentative writes even if a view
+is still retained.
+
+This is storage-owner connection access, not an SQL routing service, ambient
+transaction, task-local executor, new pool, registry or store. Original stores
+keep their SQL, decision kernels, clocks and postcommit effects. Integration
+with a domain authority must separately preserve its completion/receipt laws;
+the resource alone grants no domain authority. The original claimed-recovery
+composition in ADR-0065 explicitly selects participation; unrelated callers
+retain their existing transaction and completion owners.
+### Claimed checkpoint participation
+
+The original PostgreSQL checkpoint owner uses the neutral retained transaction
+resource for its existing get/put/delete SQL cores. Its typed preparation pairs
+the same actual checkpoint store with its source capability before erasure;
+unknown, closed and foreign allocation resources fail before I/O. Each inner
+operation releases its connection borrow and savepoint before outer completion.
+Completed writes request the sole real outer commit; actual no-row deletion
+remains an idempotent success without inventing a write. Get preserves
+Present/Absent/Unknown, and an unknown read cannot become row absence.

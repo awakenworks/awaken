@@ -74,6 +74,26 @@ no independent Environment wall-clock implementation or timestamp store.
 
 ## Complete projection ordering
 
+### 2026-10-30 correction: eager preparation without MCP
+
+The existing Worker projection synchronizer must honor the frozen eager
+Environment even when the Session has no Resources, MCP servers or model Run.
+It uses the existing substrate realization and durable binding sink, after the
+same exact publication and lease checks. A purely remote publication remains
+without a local Environment, and `on_tool_use` keeps its deferred behavior.
+Preparation creates no model Run or parent Agent plugin context. Successful
+physical preparation is witnessed by the original Session binding receipt;
+an Idle lifecycle value alone cannot stand in for that receipt.
+
+The original opt-in also remains pending for a historical Idle root whose eager
+local Environment is still unmaterialized. Eligibility and the existing Stage
+preparation bit derive from that same root, without rewinding lifecycle or
+starting a Run. Frozen and published candidate sets share one backend-locality
+predicate in the configuration contract. Store startup already rebuilds the
+reconciliation index from each root; that same repair makes old missing bindings
+discoverable without editing stored business facts. Deferred, remote-only,
+self-hosted, active and terminal roots keep their existing boundaries.
+
 The Runtime slot retains the last installed Session root revision and an equality
 digest of mutable aggregate coordinates. It validates both before Resource I/O
 and under the final publication lock. Older roots and conflicting equal revisions
@@ -999,6 +1019,43 @@ repository, route, lifecycle, generation, or realization mechanism.
 MCP desired set used by creation, typed updates, comparison, and realization.
 Public replacement and credential lifecycle commands do not maintain another
 filtered view or choose current MCP truth independently.
+
+### 2026-10-30 correction: obsolete credential pins are not recovery inputs
+
+The existing `SessionMcpAttachmentSet` owns a read-only staging selector alongside
+its desired and visible selectors. The application only lowers the selected
+attachments into the original stage requests; it does not decide membership.
+Preparation still recovers unacknowledged Active clients required by ordinary
+atomic MCP replacement, including clients that will drain after the switch.
+The staging selector uses the recovery credential-retirement rule above. A
+viable successor for the same attachment name and credential source at a
+strictly newer revision excludes a predecessor with a known claim. A failed
+successor preserves the existing Active generation's required Stage receipt.
+
+Session, Vault, generation claims, material admission, publication and drain
+owners are unchanged. This corrects the existing preparation projection; it
+adds no recovery path, store, credential fallback or physical effect. History
+remains durable. The regression cases beside the MCP aggregate cover current
+recovery, newer realizing/failed pins, unchanged or unrelated credentials,
+anonymous replacement and an independent connection.
+Source tests and actual Worker recovery remain separate qualification evidence.
+
+### 2026-10-30 correction: preparation checkpoints examined candidates
+
+The existing per-Worker-incarnation scan cursor records the last examined
+Session when returning an assignment, not the unread tail of the selected
+repository page. A short page must not reset immediately to its unfinished
+first Session and starve later preparations or idle MCP updates. Completing a
+scan without an assignment keeps the repository's original next-page/wrap
+position. Cursor access stays serialized per incarnation; the global map is
+released before repository or root IO.
+
+The existing repository index, current-root eligibility, Worker capability
+checks, root lease CAS and phase driver remain unchanged. The cursor is still
+a disposable position, not ownership, completion, a persisted queue or new
+scheduler. Tests cover an unfinished short-page head, later progress, bounded
+EOF wrap and retained retry demand, alongside the existing large-page and
+independent-incarnation cases. Live credential adoption is a separate gate.
 
 ### Credential lifecycle is not public re-authoring
 

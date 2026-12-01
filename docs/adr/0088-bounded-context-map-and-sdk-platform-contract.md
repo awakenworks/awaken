@@ -1095,3 +1095,36 @@ SealedCredentialEnvelopeRef}` → `awaken_agent_contract::credential::…`;
 `awaken_agent_contract::{ScopeId, ExecutionScopeRef}`;
 `awaken_dispatch_contract::{RunClaim, ExecutionLocation}` →
 `awaken_worker_contract::{RunClaim, ExecutionLocation}`.
+
+## Amendment 2026-11-15: checkpoint source binding belongs to Execution
+
+`CheckpointSource` and `CheckpointSourcePreparation` have one definition in
+`awaken-dispatch-erasure`, beside the existing erased Dispatch role bindings.
+They bind the original SDK checkpoint store allocation to its source preparation
+capability before erasure. Carrying that engine SPI is an Execution composition
+responsibility; the Dispatch contract retains the claim-fenced transport and
+serialized checkpoint request values.
+
+Backend adapters consume the same types through the existing
+`awaken-dispatch-execution` published binding entrypoint. This adds no second
+Dispatch-backend dependency on Execution infrastructure. The HTTP interface
+keeps its existing SDK checkpoint store port. Higher-level composition projects
+that exact Arc from the selected source binding; it does not move the Execution
+bundle or an upward infrastructure dependency into Dispatch HTTP or its test
+composition. PostgreSQL HTTP operations use the existing typed claim-persistence
+port selected at startup. Independent HTTP operations require an unshared guard
+before SDK I/O and retain actual guard completion. The retired contract paths
+have no compatibility export.
+The current Flow consumer migrates its explicit source-type fields to that same
+defining owner. Cloud composes returned process handles without a direct import
+of these types; both products still require their normal consumer compilation.
+
+The SDK source definition and its consumers move; the redundant HTTP retained
+preparer path is retired in favor of the existing process-selected owner. The
+store/preparer still come from
+one actual allocation, ordinary consumers receive the same SDK Arc, and a
+retained guard requires the selected source capability. Closed, unknown or
+foreign retained sources keep their original refusal. No SDK checkpoint data,
+SQL core, pool, claim policy, mutable state or retry owner is introduced. The
+original source-selection case moves with its defining owner and must execute
+there; a successful compile is not its execution evidence.

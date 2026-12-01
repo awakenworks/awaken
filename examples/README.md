@@ -37,6 +37,10 @@ release/case page. The [existing recording system](../web/record/README.md) owns
 product-story recordings; its catalogue is not evidence that every current
 chapter has been executed or published.
 
+For non-normative conceptual case studies—Design Studio, Enterprise Digital
+Employees, Customer Service, Autonomous Software Delivery, Procurement, and IoT
+Multi-Robot—see the *Agent Applications* book at [awakenworks.com/book](https://awakenworks.com/book) ([source](https://github.com/awakenworks/agent-systems-book)).
+
 ## Validation
 
 Each example README owns its preparation and executable checks. Keep causal

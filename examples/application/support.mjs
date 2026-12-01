@@ -2,6 +2,12 @@
 import { parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 
+function requestTimeout(value = process.env.AWAKEN_TIMEOUT_MS ?? 120_000) {
+  const timeoutMs = Number(value);
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error('AWAKEN_TIMEOUT_MS must be positive');
+  return timeoutMs;
+}
+
 export function readCommand() {
   const argv = process.argv.slice(2);
   if (argv[0] === '--') argv.shift(); // pnpm forwards its script separator.
@@ -26,9 +32,46 @@ export function readCommand() {
       || ((observationOnly || values.approve || values.deny) && positionals.length)) {
     throw new Error('Choose one of a message, --history, --receipt, --approve or --deny');
   }
-  const timeoutMs = Number(process.env.AWAKEN_TIMEOUT_MS ?? 120_000);
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error('AWAKEN_TIMEOUT_MS must be positive');
+  const timeoutMs = requestTimeout();
   return { values, positionals, timeoutMs };
+}
+
+/** One SDK Client/Session setup for the runnable Managed and application examples.
+ * The caller supplies its backend coordinates/credential; no browser token or
+ * current publication lookup substitutes for that exact Agent reference.
+ */
+export async function openManagedSession(Anthropic, {
+  sessionId, agent, environmentId, workspaceId, apiKey, baseURL, timeoutMs, title,
+}) {
+  if (agent != null && typeof agent === 'object'
+      && (typeof agent.id !== 'string' || !agent.id.trim() || agent.type !== 'agent'
+        || !Number.isSafeInteger(agent.version) || agent.version <= 0)) {
+    throw new Error('Choose an exact published Agent version');
+  }
+  if (!baseURL) throw new Error('Set AWAKEN_BASE_URL');
+  if (!apiKey) throw new Error('Set AWAKEN_API_KEY on the backend only');
+  const client = new Anthropic({
+    apiKey, baseURL,
+    maxRetries: 0, // A lost response does not make a mutation safe to repeat.
+    timeout: requestTimeout(timeoutMs),
+  });
+  const scope = {
+    betas: ['managed-agents-2026-04-01'],
+    ...(workspaceId ? { workspace_id: workspaceId } : {}),
+  };
+  if (!sessionId && (!agent || !environmentId)) {
+    throw new Error('Set AWAKEN_AGENT_ID and AWAKEN_ENVIRONMENT_ID from the published Agent and Environment');
+  }
+  const session = sessionId
+    ? await client.beta.sessions.retrieve(sessionId, scope)
+    : await client.beta.sessions.create({ agent, environment_id: environmentId,
+      title: title || 'SDK integration task', ...scope });
+  return { client, session, scope };
+}
+
+/** A confirmed Session coordinate only; printing it never confirms an input. */
+export function managedConsolePath(sessionId, workspaceId = 'default') {
+  return `/w/${encodeURIComponent(workspaceId || 'default')}/sessions/${encodeURIComponent(sessionId)}`;
 }
 
 export async function observe(client, sessionId, receiptId, scope, timeoutMs) {

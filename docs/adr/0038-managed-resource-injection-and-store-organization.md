@@ -967,3 +967,14 @@ bundle hashes. These fields come from the selected manifest, not current Agent
 drafts or mutable catalog defaults. The projection deliberately excludes
 Repository credential material and execution capabilities; configuration pins
 do not claim immutable Memory content or a Git branch head.
+
+
+### 2026-11-05 clarification: Console inspection of uploaded inputs
+
+The standard Files download contract remains unchanged. The Console's bounded
+Workspace-input preview is an Awaken-only read projection over the same
+FileApplication, FILE_READ route family and Workspace ownership check. It may
+read only unscoped uploaded inputs, never use this route to bypass a scoped
+Artifact's publication/download policy. Limits and transport details belong to
+[File Lifecycle](../design/file-lifecycle.md#workspace-input-inspection-2026-11-05).
+No new File lifecycle or browser content store is introduced.

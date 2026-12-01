@@ -468,6 +468,18 @@ Sandbox for one Git operation. Clone, observation, and push all run inside that
 Sandbox; Runtime Host has no external Git path. Transport selection is
 deployment policy and is never inferred from a failed hosted route.
 
+The Models credential table exposes the existing write-only scalar-material
+rotation command, fenced by the observed source version. Structured material
+continues to use its consuming application's form; a generic API-key field must
+not overwrite it. After an unconfirmed response the browser retains the original
+CAS payload, reads the exact source and permits the same request only while its
+expected revision remains current. A changed revision is not proof of the
+original writer; replacing it requires explicit review and a fresh key entry.
+The current route guard and modal protect the unfinished command. The table
+shows source ids directly and invalidates the original model-availability queries
+after an acknowledged rotation, without claiming existing publications have
+adopted the new material. A connection probe remains a separate explicit action.
+
 An HTTP success for update/archive/delete acknowledges the durable credential
 fence and outbox commit; it is not a claim that every online Session has already
 converged. Busy Sessions keep their old generation and leave the event pending

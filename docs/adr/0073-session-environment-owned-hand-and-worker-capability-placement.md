@@ -130,6 +130,28 @@ the Environment, so it can never lazily recreate a Hand. Full Pod/container
 suspension is disabled while the workspace is backed by ephemeral storage;
 reclaiming it would violate continuity.
 
+### 2026-11-09: explain the original pending placement without issuing authority
+
+The original Worker eligibility kernel returns a typed rejection; its existing
+boolean `accepts` view delegates to that result. There is no separate diagnostic
+eligibility implementation. Dispatch's original execution observation also reads
+the admitted request's frozen placement requirements, after exact Run/Thread
+checks. It never reconstructs requirements from current Agent configuration.
+
+The existing Coordinator Session/Run observation composes that read with its
+original Registry and clock, after original Session membership authorization.
+It emits only bounded reason codes, public missing capability names and an
+eligible count; Worker identities, credential references, frozen configuration
+and provider details are not exposed. A changed phase or request during the
+read discards the placement explanation. Registry failure remains unknown,
+never a claim that zero Workers exist. Matching Workers do not prove admission.
+
+Both the resident Native route and composed consumers reuse this same scoped
+read composition. Placement, ranking, claims, retries and terminal truth remain
+unchanged. No status, diagnostic aggregate, cache, scheduler or alternate claim
+path is added. Tests cover every eligibility axis, exact scope before physical
+reads, unknown/changed evidence, safe projection and unchanged claim authority.
+
 ## Consequences
 
 - Protocol availability is independent of Worker placement: external clients

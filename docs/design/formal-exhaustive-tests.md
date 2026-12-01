@@ -124,7 +124,7 @@ The harness had the test's name unless the Harness column says otherwise.
 | `awaken-ext-background-task` | `model.rs::never_replay_recovery_requires_a_durable_remote_continuation` | `ToolRecoveryMode(4) x bool(2) x bool(2) = 16` | same |
 | `awaken-ext-goal` | `outcome.rs::applying_a_grade_obeys_decision_and_budget` | `(max_iterations in 1..=20, iteration < max_iterations)(210) x GradeDecision(3) = 630` | same |
 | `awaken-ext-goal` | `outcome.rs::terminal_outcomes_are_absorbing` | `EvaluationResult(5) = 5` | same |
-| `awaken-ext-mcp` | `sensitive.rs::sensitive_marker_never_projects_payload_publicly` | `bool(2) x bool(2) x bool(2) = 8` | same |
+| `awaken-tool-contract` | `sensitive.rs::sensitive_marker_never_projects_payload_publicly` | `bool(2) x bool(2) x bool(2) = 8` | same; single kernel moved from MCP, original public API re-exports it |
 | `awaken-ext-mcp` | `transport.rs::mcp_call_admission_requires_both_accepting_observations` | `bool(2) x bool(2) = 4` | same |
 | `awaken-ext-memory` | `plugin.rs::memory_recall_contribution_is_exact_and_disabled_is_inert` | `bool(2) = 2` | same |
 | `awaken-ext-permission` | `lib.rs::retired_mode_compiles_into_one_exact_unmatched_default` | `LegacyMode(4) x ToolPermissionBehavior(3) = 12` | same |

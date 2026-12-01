@@ -3,12 +3,15 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
 import { test } from 'node:test';
+import Anthropic from '@anthropic-ai/sdk';
+import { openManagedSession, managedConsolePath } from './support.mjs';
 
 const processed_at = '2026-01-01T00:00:00Z';
 async function fixture(run, options = {}) {
   let sends = 0, reads = 0;
-  const bodies = [];
+  const bodies = [], requests = [];
   const server = createServer(async (request, response) => {
+    requests.push({ method: request.method, path: request.url, headers: request.headers });
     const chunks = []; for await (const chunk of request) chunks.push(chunk);
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks)) : null;
     if (request.method === 'POST') { sends++; bodies.push(body); }
@@ -35,7 +38,7 @@ async function fixture(run, options = {}) {
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   try {
-    await run({ baseURL: `http://127.0.0.1:${server.address().port}`, stats: () => ({ sends, reads, bodies }) });
+    await run({ baseURL: `http://127.0.0.1:${server.address().port}`, stats: () => ({ sends, reads, bodies, requests }) });
   } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
 }
 
@@ -59,6 +62,55 @@ async function execute(baseURL, args = [], env = {}) {
 // -> E1; M3 action/budget -> E2; M4 refusal/error -> E3; M5 C5/C6 -> E3+E4;
 // M6 retained receipt/history -> read only. HTTP fixtures prove client behavior;
 // the separate production E2E proves Awaken execution with these same sources.
+test('M0 missing Awaken connection fields refuse before SDK construction', async () => {
+  // C1 missing URL, including no-login; C2 absent service key even with an
+  // ambient supplier credential -> no SDK construction/provider fallback.
+  // The real CLI supplies its documented local defaults; copied integrations
+  // must pass their explicit Awaken URL and backend key to this same owner.
+  let constructed = 0;
+  class ForbiddenSDK { constructor() { constructed++; throw new Error('Unexpected client construction'); } }
+  for (const [input, missing] of [
+    [{ apiKey: 'local-no-login' }, 'AWAKEN_BASE_URL'], // awaken-allow(secret): explicit no-login SDK placeholder, not a credential
+    [{ baseURL: 'https://agents.example.test' }, 'AWAKEN_API_KEY'],
+  ]) {
+    await assert.rejects(openManagedSession(ForbiddenSDK, input), new RegExp(`Set ${missing}`));
+  }
+  assert.equal(constructed, 0);
+  assert.equal(managedConsolePath('session/one', 'team space'), '/w/team%20space/sessions/session%2Fone');
+});
+
+test('M0 shared setup preserves exact version, scope and create/retrieve without sending a message', async () => fixture(async ({ baseURL, stats }) => {
+  // C1 exact publication + environment + Workspace -> one official-SDK create,
+  // with the original Managed beta; C2 retained Session -> retrieve, no second
+  // create/message. C3 malformed exact version -> refuse before any HTTP.
+  // Existing M1-M6 below still execute the real CLI module and own receipts,
+  // observation/error behavior; this test adds no facade or budget algorithm.
+  const input = { agent: { id: 'assistant', type: 'agent', version: 7 },
+    environmentId: 'env_example', workspaceId: 'workspace', apiKey: 'fixture-credential', baseURL, timeoutMs: 3000 }; // awaken-allow(secret): deterministic HTTP fixture value
+  const created = await openManagedSession(Anthropic, input);
+  assert.equal(created.session.id, 'sesn_example');
+  assert.equal(stats().sends, 1);
+  assert.deepEqual(stats().bodies[0].agent, input.agent);
+  assert.equal(stats().bodies[0].environment_id, input.environmentId);
+  assert.equal(stats().bodies[0].title, 'SDK integration task');
+  assert.equal(created.scope.workspace_id, input.workspaceId);
+  assert.match(stats().requests[0].headers['anthropic-beta'], /managed-agents-2026-04-01/);
+  await openManagedSession(Anthropic, { ...input, sessionId: created.session.id, title: 'Do not rename retained history' });
+  assert.equal(stats().sends, 1);
+  assert.equal(stats().requests[1].method, 'GET');
+  assert.match(stats().requests[1].path, /\/sessions\/sesn_example/);
+  const count = stats().requests.length;
+  for (const version of [0, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(openManagedSession(Anthropic, { ...input, agent: { ...input.agent, version } }), /exact published/);
+  }
+  assert.equal(stats().requests.length, count);
+  // Title is separate creation metadata, never inferred from a task or applied
+  // to a retained Session. Explicit caller text reaches the same SDK verb.
+  await openManagedSession(Anthropic, { ...input, title: 'Hotel expense policy check' });
+  assert.equal(stats().bodies[1].title, 'Hotel expense policy check');
+  assert.equal(stats().sends, 2);
+}));
+
 test('M1/M2 follows the exact new receipt, retaining one reused Session', async () => fixture(async ({ baseURL, stats }) => {
   const result = await execute(baseURL, ['--session', 'sesn_example', 'hello']);
   assert.equal(result.code, 0, result.stderr);

@@ -20,6 +20,7 @@ test('B1-B4 keep token issuance and protocol credentials separate', async () => 
     if (request.url === '/v1/application-access-tokens') {
       response.end(JSON.stringify({ access_token: 'browser-capability', expires_at: '2099-01-01T00:00:00Z' })); // awaken-allow(secret): deterministic HTTP fixture value
     } else if (request.method === 'DELETE') response.writeHead(403).end('{}');
+    else if (request.url.startsWith('/v1/ai-sdk/threads/example-chat/stream')) response.writeHead(204).end();
     else response.end(JSON.stringify({ items: [] }));
   });
   upstream.listen(0, '127.0.0.1'); await once(upstream, 'listening');
@@ -44,6 +45,11 @@ test('B1-B4 keep token issuance and protocol credentials separate', async () => 
     assert.ok(calls.every(call => call.body.thread_bindings[0].managed_session_id === 'sesn_existing'));
     const history = await fetch(`${base}/awaken/v1/ai-sdk/threads/example-chat/messages`, { headers: { Authorization: 'Bearer browser-capability' } });
     assert.equal(history.status, 200); assert.equal(calls.at(-1).authorization, 'Bearer browser-capability');
+    // The AI SDK reconnect keeps only its cursor and the upstream's 204.
+    const reconnect = await fetch(`${base}/awaken/v1/ai-sdk/threads/example-chat/stream?after=m%201&debug=1`, { headers: { Authorization: 'Bearer browser-capability' } });
+    assert.equal(reconnect.status, 204); assert.equal(calls.at(-1).url, '/v1/ai-sdk/threads/example-chat/stream?after=m+1');
+    assert.equal(calls.at(-1).authorization, 'Bearer browser-capability');
+    assert.equal((await fetch(`${base}/awaken/v1/ai-sdk/threads/example-chat/stream`, { method: 'POST' })).status, 404);
     const stop = await fetch(`${base}/awaken/v1/ai-sdk/threads/example-chat/runs`, { method: 'DELETE', headers: { Authorization: 'Bearer browser-capability' } });
     assert.equal(stop.status, 403);
     const count = calls.length;

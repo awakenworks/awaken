@@ -91,6 +91,22 @@ publication may exist while registration is temporarily unavailable; that call
 returns an availability failure and an idempotent retry registers the same
 publication.
 
+Unversioned named delegates authored in the native configuration plane are
+resolved from that same scope's durable publications before validation, Preview,
+or publication compilation. One Config Service resolver pins the highest
+published source revision for the trusted execution Workspace; a newer unsaved
+or unpublished draft is not a candidate. Explicit versions and the self/advisor
+entries retain their existing meaning. Managed wire save-time normalization
+still authors an explicit version before this compilation boundary.
+
+The existing scope-bound registry exposes its publication collection through a
+read adapter; it adds no table, cache, registration path or Runtime lookup.
+Compilation stores the selected version in the ordinary executable snapshot,
+then uses the original source CAS, durable receipt and registrar. Later delegate
+publications cannot rewrite that snapshot or an existing Session. Missing,
+disabled or foreign-Workspace unversioned targets fail before compilation;
+publication-read failure is an unavailable dependency, never an empty catalog.
+
 Control startup does not make process liveness depend on Coordinator
 availability. The one `StaticRegistrationSupervisor` concurrently recovers Agent
 and Environment registrations from their durable Control authorities, marks

@@ -57,7 +57,11 @@ pnpm --filter @awaken/application-example start
 Open `http://127.0.0.1:4317`. Earlier messages appear. Send another message,
 then refresh or select **Reconnect and read history**: the same conversation
 returns. **Stop** waits for Awaken to acknowledge cancellation. Review pending
-tool approvals in Console.
+tool approvals in Console. A Stop acknowledgment ends this browser's stream
+reading; it does not prove the model has physically finished. A disconnect or
+uncertain write retains the original message ID and your draft. Use **Inspect
+history and retry original request** to recover that same input; sending a new
+message and reconnecting cannot silently discard it.
 
 ## Change the example
 
@@ -65,6 +69,7 @@ tool approvals in Console.
 |---|---|
 | [managed.mjs](managed.mjs) | Change the message or see the official SDK's create → send → read flow |
 | [src/Chat.tsx](src/Chat.tsx) | Change the React UI and AI SDK transport |
+| [src/browser-access.ts](src/browser-access.ts) | Inspect same-binding token renewal, history and acknowledged Stop |
 | [server.mjs](server.mjs) | Inspect the backend token exchange and narrow protocol proxy |
 | [support.mjs](support.mjs) | Inspect CLI options and bounded observation of the accepted input |
 
@@ -76,6 +81,15 @@ The browser receives a short-lived application token, held in memory. Keep the
 service key on the backend. This sample has one operator and one configured
 Session. For multiple users, authorize each user and map their conversation to
 a Session before the same [token exchange](../../docs/application-authentication.md).
+
+The Console browser guide copies these same `Chat.tsx` and `browser-access.ts`
+files. Keep both files at their shown paths in your React/TypeScript application.
+Render `App` with explicit `connectionOptions` for your authenticated
+`/api/awaken-token` endpoint, same-origin `/v1/ai-sdk` proxy and an already
+authorized `conversationId`. The backend rechecks that relation on every token
+renewal. Default `App` still uses this demo's `/api/connection` and `/awaken`
+proxy. Changing options while a request is mounted blocks new effects and
+retains its original context; the host app owns navigation and recovery.
 
 ## Common problems
 

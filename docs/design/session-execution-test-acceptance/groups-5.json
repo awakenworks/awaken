@@ -257,7 +257,8 @@
         },
         "binding_ids": [
           "B037",
-          "B087"
+          "B087",
+          "B-TEST-ORIGIN-20261128"
         ],
         "evidence_state": "current_subset",
         "acceptance_state": "pending",
@@ -269,7 +270,16 @@
           "负控/非法输入/故障注入按本场景实际执行并记录",
           "T00/T34/T35/T36 对应公共门禁满足",
           "原始源码、命令、日志和清理身份保留"
-        ]
+        ],
+        "slices": {
+          "executed": [
+            "E-TEST-EFFECTIVENESS-20261128: native Linux L1 production capture compiler and canonical reducer; shared File identity with exact Run provenance across serialization and refused foreign or erased origin (oracle 1 only)."
+          ],
+          "unaccepted": [
+            "Path containment, complete output cleanup and secret-free production logs remain outside this new receipt.",
+            "Real filesystem/provider/process boundaries and common-gate closure require separate qualification."
+          ]
+        }
       }
     ],
     "risk": "P0",
@@ -775,9 +785,10 @@
           "scope": "组件语义；若用真实 adapter，其属性另按 L2 签收；不代表进程崩溃"
         },
         "binding_ids": [
-          "B040"
+          "B040",
+          "B-TEST-AUTH-20261128"
         ],
-        "evidence_state": "source_binding_only",
+        "evidence_state": "current_subset",
         "acceptance_state": "pending",
         "acceptance_scope": null,
         "full_group_acceptance_implied": false,
@@ -787,7 +798,16 @@
           "负控/非法输入/故障注入按本场景实际执行并记录",
           "T00/T34/T35/T36 对应公共门禁满足",
           "原始源码、命令、日志和清理身份保留"
-        ]
+        ],
+        "slices": {
+          "executed": [
+            "E-TEST-EFFECTIVENESS-20261128: native Linux L1 typed-origin classifier; server message spoof and arbitrary typed-auth wording execute oracle 0 and its text-classification counterexamples."
+          ],
+          "unaccepted": [
+            "HTTP versus Run boundary/retry semantics and cross-adapter oracle 1 are not qualified by this classifier test.",
+            "Full T00/T34/T35/T36 closure and live transport/provider qualification remain pending."
+          ]
+        }
       },
       {
         "id": "T33-C02",

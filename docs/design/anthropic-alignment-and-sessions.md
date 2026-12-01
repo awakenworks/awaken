@@ -299,10 +299,14 @@ ambient pathname again, so a later projection-path swap can neither redirect
 bytes nor disclose the provider's physical host path.
 
 Multiagent authoring and execution continue through the one `AgentConfig` roster
-and Session thread/event authority. The Managed roster admits only Agent
-references and the official self reference. Internal advisor targets remain a
-native control-plane capability and are neither accepted nor projected as a
-private Managed union member.
+and Session thread/event authority. The implemented Managed wire accepts Agent
+ids/references, the self entry and the closed `{type: "advisor", model}` entry.
+The [wire owner](../../crates/platform/protocols/awaken-protocol-managed/src/types/agent.rs)
+owns supported executor/advisor pairings; unknown tags fail before repository
+access. Native unversioned named references freeze through the existing
+[publication boundary](../adr/0071-distributed-service-boundaries-and-executable-agent-registration.md),
+while Managed save-time pins keep their existing meaning. A source conformance
+test is not evidence of an executed Advisor model or a qualified marketing film.
 
 Public Session status is restricted to the official
 `rescheduling | running | idle | terminated` union. Provisioning and internal

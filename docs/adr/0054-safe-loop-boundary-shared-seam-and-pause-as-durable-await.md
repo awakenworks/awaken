@@ -183,6 +183,19 @@ still exposes a symmetric `pause` / `resume` verb pair; `LiveRunControlService`
 re-drive, otherwise fail-closed — the same live-vs-durable routing it already does
 for cancel.
 
+The exact Session reply also has an explicit message-free `Continue`. It lowers
+to the existing `ResumeResult::Continue` for the same committed manual-pause
+ticket, through the same admission, pending input and `ResumeApplied` receipt.
+Neither a synthetic user message nor an empty text reply represents this action.
+Native and ACP consume the ticket before the next external step without adding
+user or tool content to the canonical Thread. An external adapter still owns
+its provider protocol; these source tests do not qualify a real CLI's
+message-free continuation. A public `Continue` cannot answer a tool/remote-input wait
+or resume a budget pause: the existing Session budget controller alone admits
+the latter. Explicit text resume retains its original meaning. These changes
+require the matching executor/source cohort; an older executor is not silently
+substituted with a text continuation.
+
 ### D5: Neutrality
 
 Everything here is mechanical: the boundary folds input, awaits, or continues; a
@@ -448,3 +461,79 @@ validated resume commits Running first, then obtains its current model capabilit
 opens ACP, and commits the next ordinary tool/wait/terminal boundary. The
 source tests attach the cause/effect table to these entry and receipt cases;
 real hosted SDK execution remains a separate required acceptance witness.
+
+
+## Amendment: durable accepted input uses the same boundary policy
+
+Durable Guidance/Pause inputs use the original Session-root admission and
+Inbox/Outbox of [ADR-0010](0010-idempotent-pending-consumption.md#amendment-accepted-operator-prefix-and-atomic-application).
+Their frozen Root order and full identity are distinct from the process-local
+LiveInbox. They never pass through its best-effort id replacement or acquire a
+new in-memory acknowledgement, counter, queue, or receipt owner.
+
+One shared preparation consumes only the proven contiguous accepted prefix.
+Contiguity means membership in that original Root sequence, not adjacent numeric
+ordinals/revisions. It may contain several guidance inputs and a pause. The one
+existing priority selector still decides Pause, Input, or Idle; a pause includes
+every eligible guidance Message and its application audit in the same original
+ThreadCommit. Native and ACP must make that commit succeed before entering the
+next inference/CLI Step, and a frozen in-flight tool/permission is never edited.
+
+Application evidence comes from the closed audit and its same-source message or
+manual-Await commit coordinates, not from queue disappearance or narration.
+Committed application suppresses replay; unavailable/malformed evidence remains
+unknown. Pure preparation grants no capability: ordinary/direct SDK or remote
+execution without the exact per-attempt durable reader remains unsupported.
+
+The per-attempt async input port carries only the prefix produced by the existing
+claim-bound recovery/read owner. It is not another query service, immutable
+activation field, store or authority. The ordinary synchronous committed Thread
+view remains a process-local view. Child/retry ingress clears the input handle
+and installs it only for the actual current physical claim. A frozen Run that
+requires this support may not execute with an absent reader.
+
+A derived prefix status distinguishes positively observed NoPending from a
+BlockedGap; absent/failed source reads never fabricate either success or an empty
+input batch. Native observes durable input before the next inference, after
+committing completed steps. ACP uses its existing owned commit/accumulator
+retirement before reopening the next CLI step. This explicit observation scope
+does not advance the old LiveInbox/PauseSignal completion boundary. Both scopes
+use the one Pause > Input > Idle selector. Ready guidance before a gap may commit
+once; the gap then defers through existing dispatch recovery rather than opening
+another inference or a second scheduling loop.
+
+Pending/unavailable reads with positively current ownership retain a typed
+RuntimeDiagnostic and use the original claim deferral without spending retry
+budget. Lost ownership uses the existing abandoned-attempt cause, not a defer or
+terminal write against a replacement owner. Failed ownership observation also
+abandons without claiming Run termination. Application Messages and audits still
+share the original versioned ThreadCommit; an unfinished read never fabricates
+OperatorInputApplied.
+
+The capability vocabulary distinguishes Native's before-inference model-step
+boundary from ACP's quiescent host-observed turn/handoff boundary. The latter
+cannot promise observation before an opaque CLI's internal inference. Frozen
+fallback candidates retain only their common guarantee; an unsupported candidate
+makes operator intake unsupported. Neither a backend name, codec floor nor a
+live CLI advertises an implementation. The actual ACP leaf declares only the
+host-observed opaque Step guarantee; a canonical Worker advertises it together
+with its installed claim-bound reader. Custom Native-shaped executors retain
+the default Unsupported declaration. Exact activation capability reads follow
+the original executor registry's frozen dispatch, never its Native default.
+
+Before a durable ACP attempt opens a CLI, it folds the original accepted prefix
+and commits through the same entry/ThreadCommit owner. Its first request uses
+the original committed Thread plus fresh activation input through the shared
+ID-partition/normalized-input owner. A Manual Continue or gap restart can thus
+retain the initial task and already-applied guidance even before a CLI session
+was ever created. This is request material, never another Thread append or a
+delivery watermark. Unopted-in ACP requests retain their original prompt rule.
+After an opaque turn is actually quiescent, or the original owned-tool recovery
+has committed its result, the same boundary runs before a new CLI turn opens.
+Ready messages/audit and usage buffers retire only on the original commit ACK;
+unknown source defers after retaining completed work, without replaying an owned
+tool or manufacturing a terminal outcome. It does not promise observation inside
+an opaque CLI's inference loop or general exactly-once opaque tool execution.
+
+Controlled SDK/protocol tests qualify these host seams separately from real
+Claude/provider execution, which requires its own acceptance evidence.

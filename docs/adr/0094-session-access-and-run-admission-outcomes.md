@@ -151,3 +151,70 @@ supported deployment because old writers do not use the canonical Event key.
 
 The acceptance ledger binds the executed tests of T06-C01, T07-C01, T11-C02 and
 T13-C03 in `docs/design/session-execution-test-acceptance/`.
+
+## Profiled exact-Run cancellation acknowledgement
+
+[ADR-0107](0107-exact-run-command-recovery.md) owns
+`POST /v1/awaken/sessions/{id}/runs/{run}/cancel`: `SessionCoordination` checks
+the original Workspace/private ownership and the `StreamingRuns` dispatch owner
+verifies the row's immutable primary Session affinity. Before and after that
+owner, the same Session/primary-Thread membership read used by native Run event
+pages classifies committed Thread truth:
+
+- an exact `Ended(Cancelled)` for the addressed Run acknowledges a replay
+  without a second dispatch effect;
+- a natural terminal is refused and never reported as a cancellation;
+- a dispatch BadRequest or Conflict refusal becomes success only when a reread
+  positively observes that same `Ended(Cancelled)` postcondition;
+- absence, a precommit activity receipt or an unavailable read keeps the
+  dispatch owner's original decision and error class.
+
+The acknowledgement is not a terminal observation. It targets the addressed Run
+even when another Run becomes current, never lowers to a Thread interrupt and
+adds no queue, receipt table, durable schema or Run lifecycle transition. The
+application decision table and the Coordinator route test cover these rows.
+
+## Current approval review and access
+
+`SessionAccess` proves durable Session ownership only. It does not prove the
+caller's read or response policy grant. The opt-in `include_tool_review=true`
+on existing Session execution and exact Run evidence reads therefore requires
+both the original read action and that same route family's existing write/Run
+create action. The original authenticated principal, acting chain and scope
+feed the existing PDP; handlers do not re-authorize a reconstructed account.
+Ordinary progress reads retain their permissions. A Work lease cannot
+borrow this opt-in through the management guard's capability bypass.
+
+The review is selected from the same committed prefix as its current ticket.
+Only the original Runtime batch or ACP attempt-owned presentation may supply
+it. Historical transcripts do not supply current approval identity or arguments.
+The platform read contract deliberately breaks its former raw-ticket wire.
+`SessionRunEventPage` always emits a single nullable `current_request` key and
+never an executable `ResumeTicket`, private execution context, snapshot/catalog identity or
+duplicate current-cursor/review fields. Closed old/new Page readers reject each
+other; consumers upgrade as one pinned family without a raw fallback. Default
+reads return null. The explicit selector returns current waiting metadata and
+its optional captured safe presentation, all from that same committed prefix.
+Text/manual-pause waits contain metadata only. Exact decimal Awaiting cursor
+text preserves the original u64 coordinate before browser decoding; thread
+version remains the numeric response fence and unsafe browser values refuse
+response. Canonical Thread execution readers retain the complete effect ticket.
+Opaque operation review may contain the exact normalized input already
+published by its original ToolUse, captured once and explicitly labelled
+Agent-reported. It is not a schema mask, private-ticket dump or later history
+fallback; empty non-null values remain complete reported values. The original
+source is retained independently of display availability for safe refusal.
+
+The existing Session execution-evidence read wraps this same request for its
+root and real coordinated children. Only Managed's existing codec derives the
+public tool Event id from a proven original Message source. Default progress
+does not add child-prefix IO. Native UI keeps its original basic progress query
+and makes the privileged selection through that same query owner; denial or
+read failure withdraws current controls without hiding ordinary viewer progress.
+Old batch/ticket codecs that omit review can only lose presentation, never gain
+execution or reconstruct it from mutable configuration.
+
+The established Managed history/SSE projection remains governed by its original
+Session history permissions and capture contract. Its historical tool events
+are not current-approval authority. This amendment makes the two current read
+surfaces safe; it does not assert that all historical tool inputs are scrubbed.

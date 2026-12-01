@@ -1,6 +1,7 @@
 # ADR-0075: Unified Managed Session Worker Execution
 
 - Status: Accepted
+- Amended by: [ADR-0108](0108-attempt-bound-session-capabilities.md) (exact attempt claim and one Session tool projection)
 - Date: 2026-08-12
 - Amended: 2026-08-28 — terminal Repository publication uses the same Worker realization owner
 - Amended: 2026-08-29 — pre-realization cancellation does not fabricate a Runtime interval
@@ -10,6 +11,7 @@
 - Amended: 2026-09-06 — committed terminal Dispatch settlement survives Work retirement
 - Amended: 2026-09-11 — recovery and realization bind the exact Session Work epoch
 - Amended: 2026-10-01 — registered Worker preparation of a complete Session needs no model Run
+- Amended: 2026-11-27 — matched public create replay restores missing preparation intent
 - Amended by: ADR-0078 (terminal assignment reuses the root's frozen desired
   projection; only a verified cleanup receipt releases)
 - Amended by: ADR-0083 (a local Cloud Managed create returns after the durable root
@@ -1197,9 +1199,15 @@ inside existing realization progress. An ordinary public Managed create with
 an empty initial Event list installs this intent in the create transaction
 when the frozen placement is a non-self-hosted registered Worker. The API
 continues to report `rescheduling` until preparation commits. Creates with an
-initial Event plan use its existing Run-driven path. Historical roots retain
-their original intent, and profiled callers can explicitly request preparation
-with the idempotent Session command. The registered Worker may claim an
+initial Event plan use its existing Run-driven path. An exact public
+client-create replay can restore missing preparation intent on the same empty,
+nonterminal Worker root after an upgrade. Receipt and Workspace matching happen
+first; private roots, product receipts, self-hosted placement and roots with
+input or active Runs retain their existing paths. The existing idempotent
+Session preparation command owns the root CAS, and repeated replay changes
+neither identity nor revision once demand is recorded. Historical roots are
+not blanket-updated. Profiled callers continue to request preparation explicitly
+through that same command. The registered Worker may claim an
 initial-preparation directive only for such a root-owned obligation, under its
 authenticated Ready incarnation and an exact
 Session realization lease. The Coordinator checks the frozen Environment,

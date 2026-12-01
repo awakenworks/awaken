@@ -229,6 +229,25 @@ every incomplete/mismatched operation keeps the fail-closed quiescence rule.
 Control still owns the slot, claim, and transaction; the Worker contributes only
 the executor-specific proof.
 
+When a crashed attempt still occupies its slot, ordinary Session resume
+cannot begin credential preparation. The existing authenticated resume command
+can instead observe eligibility for remote reattachment on that exact claim
+and Work receipt. The Session publication query compares the pinned Agent
+identity and selected remote candidate, and admits only a root with an
+unmaterialized Environment, no Resources to materialize and no MCP attachments.
+This observation grants no realization. The claiming Worker uses the shared
+commit boundary to recover its exact Running attempt and still requires the
+A2A adapter's committed `Accepted` proof before the existing slot handoff.
+Reattachment cannot fall through to a fresh remote send, and consumes no
+unrelated pending input. Ordinary Session and credential preparation still
+require an empty slot.
+
+Reattachment only reads the accepted task. A cancellation may send a new
+remote command, so its predecessor slot must first be empty even when the
+stored task reference is exact. An occupied uncertain predecessor retains
+the slot and the cancellation records Indeterminate. Cancellation of an
+already-quiesced Awaiting task still addresses its exact committed identity.
+
 ## 2026-08-12 amendment
 
 The former late Worker-authored Session-input design is superseded. Managed
@@ -353,6 +372,13 @@ bypasses that deadline through the existing queue predicate. A later retry must
 freshly claim and cross the same exact admission check; this prevents an
 unprovable historical Run from consuming global model/tool/Sandbox concurrency
 without weakening its no-replay fence or inventing a stop receipt.
+
+Only a successfully closed local entry can park its Session Environment
+Work. For an outbound A2A root, the exact committed Accepted task and frozen
+remote-only Session publication prove the remaining uncertainty has no local
+Environment effects. The original conditional Work release still compares the
+observed occupied slot and current claim. Parking frees the Environment's Work
+for another Session and retains the original physical attempt and Run outcome.
 
 The Worker heartbeat's `in_flight` value crosses zero-to-one at that same
 physical-admission boundary, immediately before Runtime can execute model, tool,
@@ -638,9 +664,26 @@ PostgreSQL passes the Registry's original advisory-lock transaction into the
 paired Dispatch adapter, verifies their process-pool identity, and commits the
 physical slot using that one connection. A single-connection process pool must
 admit normally; two adapters cannot nest pool acquisition while holding an
-incarnation lock. Different pools fail closed. Memory and SQLite retain their
-original exclusion through the narrow Dispatch completion task; HTTP receipt
-loss cannot drop it ahead of a still-running SQLite transaction.
+incarnation lock. Different PostgreSQL pools fail closed. Memory and SQLite
+retain their original exclusion through the narrow Dispatch completion task;
+HTTP receipt loss cannot drop it ahead of a still-running SQLite transaction.
+The [ADR-0087 same-database refinement](0087-sqlite-through-sqlx.md#guarded-admission-on-one-sqlite-database-2026-11-09)
+passes the original SQLite Registry transaction into the one Dispatch slot core
+when both stores observe the same database. Different files retain the original
+two-transaction exclusion; unknown database relationships refuse. No Registry
+history, slot rule or schema is copied or migrated.
+
+Authenticated PostgreSQL Worker commits select the original Coordinator
+`PostgresClaimedRunCommit` through one source-bound factory. The factory takes
+the actual concrete Dispatch store and original commit writer, derives the
+process pool only from Dispatch, and verifies that the commit writer shares
+that same SQLx pool allocation. Equal URLs or connection options are not this
+proof. External composition reuses this factory before erasing that same
+Dispatch with its paired checkpoint; it cannot pass an unrelated pool or copy
+the private writer. The original claim lock, Dispatch binding validation and
+Thread history/version/receipt publication remain one PostgreSQL transaction.
+Local files retain their original guarded commit path. Factory construction
+adds no write, schema, service, receipt store or permission authority.
 
 Guarded server admission is a required port on the existing
 `ControlDispatchQueue` capability rung. Worker transport implements only the
@@ -848,3 +891,243 @@ with no stop source, blocked its Run and Thread indefinitely. Every Dispatch ada
 fences the guarded incarnation by `standing(now).holds_authority()` on its own clock,
 so a Ready incarnation whose lease ended (`expires_at_ms == now`) is fenced at the store,
 not only at the HTTP boundary.
+
+## 2026-11-04 amendment — public observation streams cannot hold surface stop open
+
+The existing Worker-before-HTTP shutdown order is unchanged. Once that owner
+releases the HTTP surfaces, the same surface-stop watch also ends admitted
+public SSE response bodies. The existing active-response wrapper observes a
+borrowed request extension; there is no second shutdown trigger, cancellation
+controller or durable state. Ordinary finite responses still drain normally.
+
+`/admin/drain` alone retains its original admission/readiness semantics and
+does not end an admitted stream. Only final surface shutdown closes observation
+transport, after Worker cleanup/return receipts. The response wrapper invokes no
+Run stop or settlement command: durable execution and resumable event history
+remain under their existing owners (ADR-0059). This applies to public-only and
+co-located public/private deployments through the same surface lifecycle.
+
+
+### Claimed PostgreSQL recovery participation (2026-11-09)
+
+A claimed recovery read keeps the original signature/current-incarnation,
+exact Dispatch claim and physical fence. It must also make progress when the
+original composition shares one process pool with maximum one connection.
+The guard retains the neutral transaction resource from
+[ADR-0087](0087-sqlite-through-sqlx.md#amendment-2026-11-09-explicit-postgresql-transaction-participation),
+with repeatable-read selected before the first claim query. The original
+RuntimeAuthority/AuthorityCommits source selects the original committed store
+before cold execution-view hydration. Snapshot SQL remains one implementation;
+read views borrow the held connection only for the actual same pool allocation.
+An independently allocated source keeps its original transaction, even at an
+equal URL. Closed or missing required source evidence is an error, never an
+unfenced pool fallback.
+
+The original Session Repository and Work lease owners provide narrow scoped
+views from their concrete openers before erasure. Required Session calls must
+select the complete source pair before participant I/O; ordinary Runs may omit
+Session participants. Prepared activity receives only a purpose-bound selected
+repository value, with private fields and no CRUD methods on the transported
+value. Lower Execution observers never name or invoke the repository port;
+the one Session activity owner consumes it and reuses the original mutation
+sequence and clock. Ordinary admission retains its original calling role;
+claimed admission requires this nonoptional value and invokes the same core,
+without a missing-source fallback. The application implements the existing
+persistence-source calling role rather than exposing another service getter.
+Session Work validates the root and renews the lease through its original ports,
+clock and transition law. No database resource enters SDK models, transport
+bodies or Session domain policy. No ambient transaction, new pool, registry,
+Session service, queue, scheduler or receipt authority is introduced.
+
+The process composition exposes `postgres_session_persistence_sources` for
+embedders that already hold the selected concrete PostgreSQL Session repository
+and Work queue Arcs. It combines the same two participant factories used by the
+native process openers; it opens no store or pool and compares no URLs. The
+original complete-pair selection, unknown/closed-resource refusal, actual pool
+relation and guarded observation policy remain unchanged. Ordinary and claimed
+calls still cross the same owner commit/release boundary below.
+
+Original prepared activity still performs at most one successful root
+replacement (positive activity or canonical budget refusal), and its lifecycle
+facts remain empty. A scoped tentative root view suppresses only the existing
+lossy Sandbox debug observation; it never says committed before real outer
+commit. This conservative diagnostic suppression is selected by the concrete
+source factory for a validated retained resource, including an independently
+committing Root source in that guarded call. It is not inferred from a Thread
+cursor or lifecycle state, and a consumer can only narrow it further. Normal
+unguarded observations remain unchanged. Authoritative root,
+receipt and lifecycle persistence is never suppressed. Other active observers
+or wakes require their own real postcommit boundary and cannot be generalized
+from this diagnostic exception.
+
+Completed owner writes request actual outer commit independently of the
+outward application Result. In particular, a completed negative receipt or a
+root write followed by claim expiry remains recoverable through the original
+receipt. Read-only completion rolls back and releases. No success, activation
+or publication escapes before observable completion. Commit uncertainty returns
+an error; cancellation drops tentative writes and closes all borrowed views.
+Repeatable-read conflicts leave through the original typed defer path, without
+an inner retry pretending to read a newer transaction prefix. Original prepared
+callers share this boundary rather than adding another adoption authority.
+
+Authenticated PostgreSQL Session realization uses the process-selected
+`WorkerClaimPersistence` and existing `SessionRootCommit` gate. Cold executable
+and credential preparation does not retain the Dispatch connection. Each Root
+mutation and final result re-enters the original exact claim/Work/physical
+boundary, validates the selected Root revision, and retains typed stale or
+not-ready failures. Receipt replay and zero-delta results still validate that
+same gate. Ordinary adoption of a credential refresh successor remains in the
+existing Session realization owner; no selected read source can adopt a newer
+pin or reinterpret claim permission.
+
+Independent Dispatch backends keep the original `SessionRealizationControl`
+calling role and exact guarded `begin_claimed_session_realization` boundary.
+There is no separate retained-realization plan, calling rung or completion
+protocol: every registered PostgreSQL HTTP resume selects the typed process
+owner before that independent path. The retired experimental rung has no
+independent production caller. Its ownership-only completion law belongs to
+the existing `SessionModelAdmissionCompletion`; actual application and
+PostgreSQL participant cases retain lazy/drop/error and known-completion
+notification oracles.
+
+SDK/in-process selected reads and prepared activity admission remain real,
+independent callers. The original source pair prepares the existing activity
+owner and the same selected `SessionRootCommit` capability on one mutation
+allocation. `RetainedSessionAgentCoordination` carries this selected activity
+operation, while ordinary and remote callers retain the base four-argument
+activity role. Both call the same activity policy kernel. No missing or failed
+selected source can fall back to the ordinary repository. Model admission
+likewise validates the original gate before returning its non-Clone completion;
+both reconciliation wakeups and lifecycle hints wait for known outer
+completion, without retaining a transaction or choosing a newer Root.
+
+Cold committed Session-archive reads reuse the process's already selected,
+bounded dependency-read allocation (same primary/schema/checkout policy),
+independently of an unrelated live claim holding the authority allocation.
+The archive query is not a retained same-transaction prefix or permission to
+execute: its caller still verifies the original complete dispatch, epoch and
+admission fingerprint. Writer/claim operations and actual retained reads keep
+the original authority connection; no read-pool selection can recover from a
+closed, unknown or foreign retained source.
+
+Checkpoint access retains that same boundary before SDK erasure. The original
+Coordinator checkpoint binding (`CheckpointSource` and
+`CheckpointSourcePreparation`) is defined by `awaken-dispatch-erasure` in the
+Execution context, beside its existing erased roles. Dispatch keeps the
+claim-fenced transport and checkpoint wire values. The binding carries its one
+SDK Arc and synchronous source preparation; its ordinary getter projects that
+same allocation. Backend callers use the existing Execution published binding
+entrypoint. Higher-level composition projects that same SDK Arc into the
+original HTTP checkpoint port. PostgreSQL HTTP operations use the existing
+typed claim-persistence owner; Independent HTTP operations reject a retained
+resource before SDK I/O rather than importing a second preparer path. The
+existing Coordinator DispatchBinding and selected versioned writer remain
+unchanged.
+Worker lowering keeps this value alongside the original local claim authority,
+and matches it against the Context's actual SDK Arc. An unmatched custom Context
+is explicitly unshared and cannot silently use a retained PostgreSQL resource.
+The SDK Context gains no guard, SQL or source-discovery API.
+
+Local checkpoint operations retain their selected source. Authenticated HTTP
+get/put/delete use the existing typed PostgreSQL owner or the original
+Independent SDK port. Both reuse the original checkpoint SQL cores and observe
+actual completion before returning. A stale claim is missing current authorization, not evidence
+that the checkpoint row is absent; HTTP get fails through its existing invalid
+request error, and the remote SDK adapter retains Unknown. Authorized absence
+still returns null, while stale writes retain their existing fenced outcome.
+No new checkpoint data model, receipt, queue, pool or runtime authority is added.
+
+Run-fenced File artifact effects use that same resource before returning from
+the original Local or authenticated HTTP owner. Capture reads, capture
+replacement and per-File publication keep the claim guard throughout the
+original FileApplication algorithm. Its metadata catalog, blob source and
+reference-index writes select their original concrete sources before I/O;
+actual same-pool PostgreSQL views borrow the retained connection, while
+ordinary and independently allocated sources keep their existing behavior.
+An unknown or closed resource is an error, never an ordinary-pool fallback.
+
+The FileApplication's existing capture/create validation, quota, content-id,
+idempotency, reference ordering and compensation rules remain one kernel.
+Each original explicit SQL transaction completes its savepoint before
+reporting a completed write to the existing outer owner. File and reference
+writes therefore require real guard completion before a receipt or HTTP
+success; dropping an open guard cannot roll them back after a reported 200.
+Read-only completion rolls back, abort closes the views, and uncertain
+completion returns the existing typed failure. No independent-source or
+external blob operation gains a distributed transaction guarantee. Terminal
+and checkpoint-release artifact effects retain their original Session-root
+authorization and ordinary-source paths; they do not mint a Run guard.
+
+
+Model-request admission uses that same owned query boundary. The existing
+`LocalCommitAdapter::with_queries` and PostgreSQL query policy serve the six
+authoritative queries plus recovery from the original claimed read source;
+there is no second execution projection or LocalCommit implementation. Ordinary
+openers retain their parent Session partition and published transcript error
+classification. A retained-source opener rejects unknown, closed or unsupported
+resources before nested pool I/O. Its snapshot and query SQL remain single
+implementations in their original PostgreSQL store owner.
+
+The existing exact-run ThreadReads method first returns the current prefix
+through its owned-resource argument. The Session validates it and preserves the
+original already-committed input wake before requesting the separate purpose
+usage observation. A usage read failure must not suppress that earlier wake.
+The same read owner derives relationship IDs with the existing pure
+committed-coordination projection, without lifecycle enrichment or a new
+relationship cache. Root usage, child de-duplication and original Clock remain
+the existing Session accounting rule. A non-model boundary caller keeps its
+original usage observation and is not turned into latest-live model admission.
+
+Ordinary and claimed model admission share the original receipt-first budget
+CAS core and immutable observation identity. The result retains both the
+admission boolean and `reached_now`; the original budget fact hint occurs only
+after known real outer completion, even when the resulting budget denies the
+next request. A non-clone completion value captures no scoped repository or
+resource. Drop, rollback or uncertain completion emits no false committed hint.
+The original recovery wake for already committed input remains at its existing
+causal point and is not deferred with the new budget write.
+
+
+The registered server obtains the required
+`RetainedSessionAgentCoordination: SessionAgentCoordination` rung from its one
+existing coordination allocation and field. Ordinary and outbound consumers
+retain the original role. Its claimed model method selects the original Root
+mutation owner, Clock and sequence and invokes the same admission/budget core
+as ordinary admission. There is no second coordination getter, service, source
+registry or full LocalCommit implementation. The purpose usage result contains
+only the existing observed per-Thread usage values; it cannot decide budget,
+mutate Root or emit the original application wake.
+
+
+Memory terminal settlement follows the existing local release-before-callback
+law only after exact committed Ended truth and an empty physical slot. HTTP
+and local callers retain one owned authoritative recovery snapshot and frozen
+RunDispatch across observable guard release; observers share its immutable Arc.
+MemoryTerminalObserver uses that snapshot's existing CommittedThreadView
+implementation. Neither a later current projection nor another recovery read
+may replace its transcript after release.
+
+The one published Memory configuration/binding selection runs first. Absent,
+disabled, readonly or proposal-producing extraction needs no commit opener and
+no prefix. Enabled extraction requires the exact Run/Thread/state prefix or
+returns a typed observer failure; missing proof never opens an ordinary reader
+as fallback. The existing Memory binding, extractor/publication selection and
+observer builder remain shared with ordinary Host execution. Only after
+release may the original commit opener, bind_recovery, enqueue_terminal and
+recovery trigger perform their existing I/O. Worker placement reuses the supplied
+snapshot and removes its former second recovery read entirely.
+
+The original extraction controller persists its stable terminal intent before
+triggering recovery. Observer failure withholds Dispatch settlement. Claim
+replacement still fences the final original epoch CAS, and redelivery retains
+the original intent and first execution context. after_settle still means the
+Dispatch CAS, not transaction commit. No additional intent, queue, background
+registry, lifecycle or receipt authority is introduced.
+
+Worker construction retains its original recovery source before erasure: direct
+SDK construction is explicitly unshared, while the canonical bound Session
+constructor retains its existing ClaimedRunRecoverySource capability. This is
+one private source selection, not another SDK reader or projection. A remote
+Worker supplies no local committed authority. Missing source on the bare
+terminal-only path cannot manufacture a Memory prefix; disabled Memory may
+still no-op and enabled Memory must refuse.

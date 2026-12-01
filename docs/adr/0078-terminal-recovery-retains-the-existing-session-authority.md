@@ -1330,3 +1330,30 @@ Evidence: `container_instance_identity_decides_alive_exact_exit_lost_and_new_inc
 (S4 Superseded without DELETE; S4b lost; S5/S5b quarantined),
 `process_exit_rows_decode_their_end_and_historical_rows_are_exact_exits`, and
 `superseded_worker_closes_the_occupied_attempt_like_an_exact_exit`.
+
+## Amendment 2026-11-29 Guarded source handoff for Retained Rebuild
+
+A Session may already hold a complete original Kubernetes Pod/PVC binding
+when a provider DELETE closes the Sandbox processes. The original
+Create-result guard still holds that Pod UID and name. Recovery and Rebuild
+use the same retained-source observation for this exact terminal Pod. Rebuild
+also requires complete real termination of every container in the original
+Never-restarting Pod, its original V3 projection with no external members,
+and the same independently owned, live Bound PVC.
+
+The admitted Session Rebuild supplies the current effect fence. The provider
+first seals and joins the closed predecessor's original Create ledger. The
+joined Pod/PVC UIDs, Pod nonce and request digest bind the retained source.
+The existing Pod metadata CAS rechecks the original UID, the current effect
+and the source evidence at the original guard release. A competing terminal
+disposal retains control of its guard after its cleanup provenance wins that
+CAS. Unknown joins, changed objects and incomplete container evidence leave
+the original resources untouched.
+
+The authorized Rebuild releases the original Pod guard, waits for that UID
+to leave, then follows the existing creation path with the same retained
+claim. This handoff issues no PVC writes and leaves terminal disposition with
+its existing owner. The brokered provider regression exercises successful
+handoff, unknown old requests, claim and Pod drift, a competing disposal CAS
+and response loss. The distributed Q3/Q4 scenario exercises the real
+guarded source, retained claim, original Run and original Repository.

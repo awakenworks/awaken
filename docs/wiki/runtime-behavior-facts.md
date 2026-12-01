@@ -89,3 +89,11 @@ Owner: [runtime-behavior.md](../design/runtime-behavior.md).
 - Fact: applying a `MutationBatch` advances the active run's live `StateStore` projection, but durable runtime truth appears only after `ThreadCommit` succeeds through `CommitCoordinator`.
 - Links: [commit taxonomy](../design/commit-fact-projection-taxonomy.md#runtime-call-staging-and-commit-layers); guardrails G1 and G13
 - Verification: live-state revision tests, checkpoint atomicity tests, resume snapshot rebuild tests, and projection ordering tests.
+
+## FACT-RUNTIME-011: pending placement uses original execution evidence
+
+- Status: active
+- Owner: [ADR-0073](../adr/0073-session-environment-owned-hand-and-worker-capability-placement.md)
+- Fact: Session-authorized pending-Run explanations use frozen Dispatch requirements and the original Worker eligibility result; absent, failed or changing evidence remains unknown. This read grants no execution or retry authority.
+- Links: [Worker eligibility](../../crates/platform/dispatch/awaken-worker-contract/src/registry.rs), [scoped Session reads](../../crates/apps/awaken-coordinator/src/session_dispatch_reads.rs).
+- Verification: Worker eligibility/readiness decision tables, scoped Coordinator reads and original Dispatch adapter conformance via `scripts/ci/test.sh` for their owning packages.

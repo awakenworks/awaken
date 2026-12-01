@@ -605,5 +605,43 @@
     "log_sha256": "c9126ace4c0632a5384d872d1c011eb63a94eef6fa186f2376582e002db52d53",
     "historical": false,
     "entry_sha256": "24e14cd399904dd745d59795e19a4cdfaa00158b836cae0b7d77ba22bddbd4b6"
+  },
+  {
+    "id": "E-TEST-EFFECTIVENESS-20261128",
+    "receipt": "target/session-acceptance-evidence/E-TEST-EFFECTIVENESS-20261128/receipt.json",
+    "receipt_sha256": "bc8e57e45a0c9677d688db1a89add79ae1471081c9a27bd20884a6a81cc74c4c",
+    "source": {
+      "head": "3a5af641307e1a0f4633b0691b9f24d1a23e668f",
+      "dirty_digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "platform": "native-Linux x86_64",
+    "passed": true,
+    "files_changed_during_run": [],
+    "scope": "Linux L1: four audit regressions, initialize revocation, and 16-cell recovery-policy oracle; no full-product acceptance",
+    "argv": [
+      "cargo",
+      "nextest",
+      "run",
+      "--workspace",
+      "--locked",
+      "--features",
+      "awaken-cli/container-k8s,awaken-sandbox/hand",
+      "-E",
+      "test(=application::frozen_identity_tests::a_frozen_revision_keeps_its_admitted_image_after_the_base_tag_moves) | test(=host::tests::mcp_plaintext_boundary::disabled_platform_credential_is_refused_before_a_mediated_route) | test(=mcp::classification_tests::server_payload_text_cannot_select_the_authentication_class) | test(=artifact_harvest::provenance_tests::each_runs_output_is_bound_to_the_run_that_produced_it) | test(=host::tests::mcp_plaintext_boundary::platform_credential_revoked_during_initialize_is_drained_without_publication) | test(=tool::recovery_tests::configuration_can_only_match_or_reduce_capability)"
+    ],
+    "environment_names": [
+      "CARGO_BUILD_BUILD_DIR",
+      "CARGO_BUILD_JOBS",
+      "CARGO_TARGET_DIR",
+      "TMPDIR"
+    ],
+    "exit": 0,
+    "seconds": 701.3,
+    "executed_count": 6,
+    "failed_count": 0,
+    "skipped_count": 0,
+    "log_sha256": "6762562c82c0e3d65011965b8b3ac3f031da77cb5f993849dcc50149b2ac3f8c",
+    "historical": false,
+    "entry_sha256": "545320d930b019f46060cc392e9da85d93b8464f573641499fee435a24a4fe17"
   }
 ]

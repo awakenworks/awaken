@@ -1,14 +1,15 @@
 # Awaken Agents
 
-Build and run AI agent applications on your own infrastructure.
+**Self-hosted durable AI agent platform & embedded Rust SDK.**
 
-Awaken Agents combines a local Console, Agent publishing, persistent Sessions
-and tool permissions. Connect your frontend or backend through supported APIs,
-or embed its Rust Runtime. Your application keeps its UI, business rules and
-result checks.
+Run persistent, crash-recoverable AI Agents on your own infrastructure — with
+immutable Agent publications, human-in-the-loop tool approvals, isolated
+Sandboxes, and multi-protocol APIs — **or** embed the same Rust execution core
+directly inside your own Rust process without a separate server daemon.
 
-[Quickstart](#try-awaken) · [Runnable examples](examples/README.md) ·
-[Rust SDK](crates/sdk/runtime/awaken-runtime/README.md) · [Documentation](docs/README.md)
+[Quickstart](#try-awaken) · [Embed Rust SDK](#embed-the-rust-sdk) ·
+[Self-Hosting & Helm](deploy/README.md) · [Runnable Examples](examples/README.md) ·
+[Documentation](docs/README.md) · [llms.txt](https://awakenworks.com/llms.txt)
 
 ## Why Awaken
 
@@ -19,46 +20,134 @@ result checks.
 - **Choose your application stack and execution.** Use Managed Agents, AI SDK,
   AG-UI, A2A or MCP interfaces, and select Native, supported ACP or remote A2A
   execution according to their documented capabilities.
+- **One execution core, two adoption modes.** Start with the self-hosted platform
+  (single binary, Docker Compose, or Kubernetes Helm chart) or embed `awaken-runtime`
+  directly in Rust with identical commit, policy, and Skill semantics.
+
+## Choose your integration path
+
+| Path | Best when | What you deploy | What Awaken owns | Start here |
+|---|---|---|---|---|
+| **Self-Hosted Platform** | Building an AI product or internal platform in TypeScript, Python, Go, or Rust and wanting durable Sessions, Console UI, approvals, sandboxes, and multi-Worker scaling | Single binary (`awaken`), Docker Compose, or Kubernetes Helm chart (`oci://ghcr.io/awakenworks/charts/awaken`) | Agent publication, durable Sessions, Run ingress, Worker placement, Sandboxes, IAM/service keys, and protocol adapters | [Try Awaken](#try-awaken) · [Self-hosting guide](deploy/README.md) |
+| **Embedded Rust SDK** | Building a Rust CLI, TUI, desktop app, or backend service that owns its own process, storage, and IO without running a separate platform daemon | Your own Rust binary linking `awaken-runtime` (zero extra daemon process) | Immutable `ExecutableAgentSnapshot`, Skill discovery, model/tool loop, permission/approval tickets, hooks, and atomic step commit | [Embed the Rust SDK](#embed-the-rust-sdk) · [SDK reference](crates/sdk/runtime/awaken-runtime/README.md) |
+
+## Protocol & ecosystem compatibility
+
+| Surface | Protocol / SDK | Primary use |
+|---|---|---|
+| Backend apps | **Managed Agents** (`@anthropic-ai/sdk` TS, `anthropic` Python) | Durable Sessions, resumable tool approvals, event replay |
+| Web frontends | **Vercel AI SDK** / **AG-UI** (CopilotKit) | Streaming chat UI with shared durable Session history |
+| Tool integration | **MCP** (Model Context Protocol) + built-in sandboxed Hands | Connect external tool servers or isolated local/remote file & shell tools |
+| Agent-to-Agent | **A2A** (Agent2Agent) + **ACP** (Codex / Claude Code) | Delegate across remote Agents or run external ACP coding harnesses |
 
 ## Try Awaken
+
+### Option A: Install the Self-Hosted Platform
+
+Tagged releases publish checksum-verified archives (`awaken` + `awaken-sandbox`
+companion, `README.md`, `LICENSE`, `deploy/compose.yaml`, `.sha256`, and
+`.verification.json`) for Linux (`x86_64`), macOS (`arm64` / `x86_64`), and
+Windows (`x86_64`), Cosign-signed container images on GHCR (`awaken`,
+`awaken-control`, `awaken-coordinator`, `awaken-worker`, `awaken-sandbox`), and
+the official OCI Helm chart (`oci://ghcr.io/awakenworks/charts/awaken`). See
+[release artifacts and verification](deploy/README.md#release-artifacts) for the
+complete matrix.
+
+**Linux / macOS:**
+
+```sh
+curl -fsSL https://github.com/awakenworks/awaken/releases/download/v1.0.0/install.sh -o install.sh
+sh install.sh v1.0.0
+awaken --no-browser
+```
+
+**Windows (PowerShell):**
+
+```powershell
+Invoke-WebRequest https://github.com/awakenworks/awaken/releases/download/v1.0.0/install.ps1 -OutFile install.ps1
+.\install.ps1 -Version v1.0.0
+awaken --no-browser
+```
+
+**Docker Compose (local evaluation):**
+
+```sh
+docker compose -f deploy/compose.yaml up -d
+docker compose -f deploy/compose.yaml logs awaken
+```
+
+**Kubernetes (Helm chart — AllInOne or split Control + Coordinator + Worker):**
+
+```sh
+helm install awaken oci://ghcr.io/awakenworks/charts/awaken --version 1.0.0 \
+  --namespace awaken --create-namespace
+```
+
+See the [Helm chart reference](deploy/charts/awaken/README.md) for split
+PostgreSQL + NATS production deployments.
+
+### Option B: Build from source
 
 Use this source checkout and its matching dependencies: Rust from
 [rust-toolchain.toml](rust-toolchain.toml), Node.js 22+ and pnpm from
 [package.json](package.json). Public packages can describe an older release
 line; choose documentation matching the version you install.
 
-From the repository root:
+From the repository root, build the matching binaries, then start the service:
 
 ```sh
 pnpm install --frozen-lockfile
 cargo build --locked -p awaken-cli --bin awaken -p awaken-sandbox --bin awaken-sandbox --features awaken-sandbox/hand
-./target/debug/awaken all-in-one --config examples/application/awaken.toml --no-browser
+./target/debug/awaken --no-browser
 ```
 
-The supplied configuration is for one developer on loopback, in explicit
-no-login mode. It retains data in `target/application-data`: the first start
-initializes that directory and prints its path and new Workspace ID, and
-deleting the directory starts over with a new installation. Linux Namespace
-execution requires usable `bwrap`; other execution tiers and shared deployment
-are covered by the [deployment guide](deploy/README.md#local-execution-tiers).
-The built executable contains Console and needs no Node.js at runtime.
+For a release-optimized binary, add `--release` and run `./target/release/awaken --no-browser`
+(run `pnpm build` beforehand if you modified Console sources).
 
-Open `http://127.0.0.1:8080`. Connect a model provider or supported ACP runtime,
-choose **Task assistant** in **Quickstart**, then review, publish and run it.
+The first start initializes an empty local data directory and prints its path
+and new Workspace ID. Later starts reuse that installation; it must not be
+initialized or adopted again, and deleting the directory starts over with a new
+installation. Once installed on your PATH, `awaken` starts the same mode.
+
+Local startup uses embedded IAM and your provider access (BYOK); it requires no
+Cloud account. Open the printed Console address, normally
+<http://127.0.0.1:8080>, and enter the one-time Setup token from that terminal.
+Without `--no-browser`, the opened browser consumes a single-use local
+authorization handoff.
+
+The server rejects exported API-key variables and names them in its startup
+message. Unset those variables for the Awaken process and configure BYOK through
+the Models form. Keep SDK service keys in the calling application's environment.
+
+AllInOne starts the API, embedded Console and local Worker together, and keeps
+local state under `~/.awaken`. Use `--port` for an occupied port or `--data-dir`
+for a dedicated evaluation directory. The binary contains the complete Console
+and needs no external web directory or Node.js at runtime. Linux Namespace
+execution requires usable `bwrap`; other tiers and shared deployment are
+covered by the [deployment guide](deploy/README.md#local-execution-tiers).
+
+The supplied [application demo configuration](examples/application/awaken.toml)
+explicitly selects loopback no-login mode and `target/application-data`; using
+that configuration is an explicit choice rather than the startup default.
+
+In **Models & credentials**, connect a model provider or supported ACP runtime.
+Choose **Task assistant** in **Quickstart**, then review, publish and run it.
 Copy the published Agent and Environment IDs from **Integrate**.
 
-In another terminal at the repository root:
+Create a dedicated Workspace service API key under **Access** and keep it in the backend terminal.
+The browser IAM session is not an SDK credential. In another terminal at the
+repository root:
 
 ```sh
 export AWAKEN_AGENT_ID=your-published-agent-id
 export AWAKEN_ENVIRONMENT_ID=your-environment-id
+export AWAKEN_API_KEY=your-workspace-service-api-key
 pnpm --filter @awaken/application-example managed -- "Reply with a two-item API review checklist."
 ```
 
 You should see a Session ID, the exact accepted input receipt, the reply and
 `status=end_turn`. The [application guide](examples/application/README.md)
-shows a second message, history readback, approvals and timeout recovery. For a
-protected deployment, keep its Workspace service API key in the backend terminal.
+shows a second message, history readback, approvals and timeout recovery.
 
 <!-- managed-example:start -->
 <details>
@@ -72,32 +161,23 @@ This entry is shared with Console. Run it using the commands above; keep
 // Trusted backend example. Keep the service API key out of browser code.
 import Anthropic from '@anthropic-ai/sdk';
 // Run inside examples/application; support.mjs handles CLI options and observation.
-import { readCommand, observe } from './support.mjs';
+import { readCommand, openManagedSession, managedConsolePath, observe } from './support.mjs';
 
 try {
   const { values, positionals, timeoutMs } = readCommand();
-  const client = new Anthropic({
-    apiKey: process.env.AWAKEN_API_KEY ?? 'local',
-    baseURL: process.env.AWAKEN_BASE_URL ?? 'http://127.0.0.1:8080',
-    maxRetries: 0, // A lost response does not make a mutation safe to repeat.
-    timeout: timeoutMs,
+  const baseURL = process.env.AWAKEN_BASE_URL ?? 'http://127.0.0.1:8080';
+  const serviceKey = process.env.AWAKEN_API_KEY ?? 'local';
+  const { client, session, scope } = await openManagedSession(Anthropic, {
+    sessionId: values.session,
+    agent: process.env.AWAKEN_AGENT_ID,
+    environmentId: process.env.AWAKEN_ENVIRONMENT_ID,
+    workspaceId: process.env.AWAKEN_WORKSPACE_ID,
+    title: process.env.AWAKEN_SESSION_TITLE,
+    apiKey: serviceKey, baseURL,
+    timeoutMs,
   });
-  const scope = {
-    betas: ['managed-agents-2026-04-01'],
-    ...(process.env.AWAKEN_WORKSPACE_ID ? { workspace_id: process.env.AWAKEN_WORKSPACE_ID } : {}),
-  };
-  if (!values.session && (!process.env.AWAKEN_AGENT_ID || !process.env.AWAKEN_ENVIRONMENT_ID)) {
-    throw new Error('Set AWAKEN_AGENT_ID and AWAKEN_ENVIRONMENT_ID from the published Agent and Environment');
-  }
-  const session = values.session
-    ? await client.beta.sessions.retrieve(values.session, scope)
-    : await client.beta.sessions.create({
-      agent: process.env.AWAKEN_AGENT_ID,
-      environment_id: process.env.AWAKEN_ENVIRONMENT_ID,
-      ...scope,
-    });
   console.log(`session=${session.id}`);
-  console.log(`Open in Console: /w/${encodeURIComponent(process.env.AWAKEN_WORKSPACE_ID ?? 'default')}/sessions/${session.id}`);
+  console.log(`Open in Console: ${new URL(managedConsolePath(session.id, process.env.AWAKEN_WORKSPACE_ID), baseURL).href}`);
 
   if (values.history) {
     for await (const event of client.beta.sessions.events.list(session.id, scope)) {
@@ -124,6 +204,36 @@ try {
 ```
 </details>
 <!-- managed-example:end -->
+
+## Embed the Rust SDK
+
+If you are building a Rust CLI, desktop app, TUI, or backend service and do not
+want a separate platform daemon, embed `awaken-runtime` directly in your process
+with your own model, tools, and commit store:
+
+```rust
+use std::sync::Arc;
+use awaken_runtime::{ExecutableAgentSnapshot, ModelBinding, Runtime, RuntimeRunContext};
+use awaken_store_inmem::MemoryCommitCoordinator;
+
+let clock = awaken_time::system_clock();
+let store = Arc::new(MemoryCommitCoordinator::new(clock.clone()));
+let runtime = Runtime::new().with_clock(clock).with_llm(Arc::new(my_llm));
+let agent = ExecutableAgentSnapshot::builder("assistant")
+    .instructions("Answer from cited sources.")
+    .model(ModelBinding::parse("demo", "stub", "stub")?)
+    .build();
+
+let conversation = runtime.conversation(&agent, "conversation", RuntimeRunContext::new().with_store(store))?;
+let outcome = conversation.run("Summarize the release notes.").await?;
+```
+
+See the [Rust SDK guide](crates/sdk/runtime/awaken-runtime/README.md) for typed
+tools, async human-in-the-loop approvals, cancellation, and crash recovery, and
+[independent SDK consumer](examples/sdk-consumer/README.md) for runnable offline
+examples. Standalone crates.io publishing follows stabilization of external
+pre-release git dependencies; consume via workspace or pinned git dependency in
+the meantime.
 
 ## Build with Awaken
 
@@ -155,6 +265,30 @@ Recovery follows committed facts and configured policy. Reconcile uncertain
 external outcomes before retrying; budget admission does not cap every task
 cost. Runtime, provider and Environment determine which features are available.
 A short prompt or trusted one-off script may need less infrastructure.
+
+## Conceptual Guide & Interactive Labs
+
+To study the first principles behind agent loops, tool governance, crash
+recovery, distributed leases, and application design, read the companion books
+(*Agent Engineering* and *Agent Applications*) and try the interactive fault
+labs at [awakenworks.com/book](https://awakenworks.com/book) (source on
+[GitHub](https://github.com/awakenworks/agent-systems-book)). These materials
+are non-normative; this repository remains the sole normative specification.
+
+## For AI coding agents & LLMs
+
+Machine-readable specifications, repository rules, and docs indexes for coding
+agents (Claude Code, Codex, Cursor, Windsurf, Copilot):
+
+| Resource | Path / URL | Use for |
+|---|---|---|
+| Agent & validation rules | [AGENTS.md](AGENTS.md) | Platform validation rules and repository workflow constraints |
+| Documentation site index | [awakenworks.com/llms.txt](https://awakenworks.com/llms.txt) · [docs/llms.txt](https://awakenworks.com/docs/llms.txt) | Compact LLM-ready sitemap of platform and embedded SDK docs |
+| Management & protocol OpenAPI | [contracts/openapi.generated.json](contracts/openapi.generated.json) | Exact HTTP routes, request/response schemas, and error shapes |
+| Managed Agents coverage | [contracts/anthropic-managed/operation-coverage.generated.json](contracts/anthropic-managed/operation-coverage.generated.json) | Supported Managed Agents API operations and SDK compatibility |
+| Model & provider schemas | [contracts/model-schemas.generated.json](contracts/model-schemas.generated.json) | Valid provider, model binding, and capability fields |
+| Helm deployment values | [deploy/charts/awaken/values.yaml](deploy/charts/awaken/values.yaml) | All Kubernetes AllInOne and split Control/Coordinator/Worker knobs |
+| Architecture & invariants | [docs/README.md](docs/README.md) · [docs/INVARIANTS.md](docs/INVARIANTS.md) | Bounded contexts, ADRs, and mechanical guardrails |
 
 ## Documentation and contribution
 

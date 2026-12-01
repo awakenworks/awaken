@@ -178,3 +178,83 @@ verdicts continue to own ordinary authorization; a declared ceiling cannot grant
   (`crates/platform/session/awaken-session-configuration-contract/src/agent_config.rs:75`).
   ADR-0079 governs how authored policies compile; this ADR keeps only the gate,
   the confirmation wait, and the audit.
+
+## Amendment 2026-11-09: current tool review is a committed presentation
+
+The existing schema-sensitive projection kernel lives in
+`awaken-tool-contract::sensitive`. MCP's original public paths directly
+re-export it. Runtime, MCP, logs and UI therefore share the same three-marker
+rule; this is not a general PII detector or a second permission policy.
+
+At the original Requested ToolBatch boundary, Runtime captures a public review
+of each uniquely resolved executable descriptor's arguments, after static and
+dynamic descriptors have converged. The original raw call remains unchanged.
+Review values are immutable children of that same batch, not another catalog,
+ledger or execution snapshot. Missing legacy metadata remains unavailable;
+current tool configuration cannot reconstruct an older proposal.
+The single captured argument representation is pretty-encoded JSON text after
+the canonical schema redaction. Browser display does not parse and re-encode
+that text, so integers outside JavaScript's exact range remain inspectable.
+ACP's Runtime-owned Host/client continuation captures through the same helper
+using its actual frozen export descriptors, not a new catalog or an inferred
+operation kind. Re-entering an existing batch retains its original capture,
+including explicit absence on legacy rows.
+
+ACP's attempt executor instead retains the typed permission request's
+human-facing operation, content, locations and offered decision scope in its
+original committed ticket. It also captures the same non-null normalized input
+already published by the original ToolUse, as exact `reported_input_json` text.
+Every explicit non-null value, including `{}`, `[]` and `""`, is retained.
+The existing JSON codec sorts object keys recursively before that one capture;
+an input key-order change cannot become a different operation under
+`preserve_order`. Arrays, numeric values and text remain unchanged.
+This is labelled Agent-reported input; it is not schema-redacted or a claim of
+execution-schema validation. Private snapshot/catalog/context, raw output and
+transport extension metadata are excluded. Agent-authored titles are labelled
+as such; paths and terminal references are inert display data. The original ACP
+option selector and exact call/argument resume fence still own the decision.
+The resumed bool decision cannot select a different remembered scope. Its
+original chosen option id, name and once/always scope must match the new
+protocol offer. Changed or absent details produce wire cancellation, not base
+auto-Allow or a remembered rejection. This is a narrowing of the original
+executor decision; the neutral three-valued policy lattice is unchanged.
+Opaque ACP may omit raw input while supplying a typed Diff or path. Equality
+of two raw Null values cannot identify that operation. The existing resumed
+decision retains one complete captured Operation, rather than a parallel
+selected-option copy, and requires equality of its typed content, locations,
+kind, title and offered choices. A regenerated wire call id is allowed; a
+changed visible operation requires a new decision. The original ticket and
+command identities remain unchanged, and no display fingerprint is introduced.
+The original wire option selector refuses an ambiguous chosen option id, even
+when duplicate rows are equal. Captured offered choices reuse that selector.
+An immediate authored-policy Allow audit/observer records the policy decision;
+it is not evidence that the protocol selected an offered choice. A resumed
+human decision with changed, missing or ambiguous presentation cancels before
+its grant observer. This amendment does not change the policy kernel or move
+observer authority into a second option-selection service.
+
+Both sources join only through the current committed Run/Thread/call/correlation
+and the original ToolBatch wait validator. Review is display data, never a
+reply capability. Native's explicit review selector requires the original read
+and response/write grants through the existing request policy/PDP chain. Flow
+independently enforces its original `run.steer` chain at its selected public
+projection. CapturePolicy remains the telemetry/evaluation recording policy.
+An unavailable review cannot authorize Approve; an explicit refusal still uses
+the original current ticket and command. No new permission, queue or store is
+introduced.
+The actual Message source is retained even when review is unavailable, so a
+positively identified current request can still be refused. Normalized Null
+without typed details remains unknown. Legacy missing capture is never filled
+from later history or configuration. The ticket codec checks reported input
+against its original call; the current-prefix selector checks that same call
+against its actual committed ToolUse. Existing read permissions already expose
+that ToolUse input; current review additionally requires the response grant.
+
+The review's original Message source is explicit. Runtime's retained-only
+operation-source proof requires aligned Message/state commit coordinates and a
+unique retained batch; its existing legacy transcript-coordinate fallback is
+not review evidence. ACP retains the actual Message selected by its original
+pending-tool producer in the same ticket commit. Managed alone encodes those
+coordinates as its public tool Event id. The original Awaiting lifecycle cursor
+distinguishes later requests even if a Run reuses call/correlation strings;
+Thread version remains a response fence rather than a UI request identity.

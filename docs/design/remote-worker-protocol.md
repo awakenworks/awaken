@@ -118,7 +118,11 @@ refresh token or Cloud identity.
 An externally placed, complete `Preparing` Session has an initial-realization
 obligation in the Session repository's reconciliation index. Only a Session
 whose caller has committed the idempotent `run_free_initial_preparation`
-request in that root is offered to the registered Worker's authenticated endpoint;
+request in that root is offered to the registered Worker's authenticated endpoint.
+An exact public client-create replay may commit missing demand on the original
+empty root after an upgrade, through the existing Session command and CAS. It
+preserves the original receipt, identity and first input, while private/product
+receipts, self-hosted placement, active or terminal roots retain their boundaries;
 ordinary interactive and WorkUnit Sessions keep their Run-claimed path.
 Control re-reads that root, checks the Worker's exact incarnation and the
 Runtime Host's canonical physical Sandbox/Resource capability vector, and

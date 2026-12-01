@@ -50,6 +50,46 @@ prompts, metadata, filesystem paths and credentials are excluded. Capacity
 collectors join these observations to infrastructure counters by the existing
 Sandbox scope annotation and exact Pod UID; missing evidence stays unknown.
 
+### Console inspection projection
+
+The Console's Session workbench consumes the existing Managed Session, Thread,
+event, resource and usage contracts. Chat, Activity and Artifacts are views of
+that work; configuration, inputs, integrations and usage open on demand. The
+existing Drawer and event inspector provide details without another execution
+model. The same activity renderer serves parent and selected child history.
+
+The existing SessionLog owns committed-event reconciliation, stream overlap,
+command identity and admission. A history read follows every opaque cursor
+before publishing its complete ascending observation. Failed or cyclic
+continuation never becomes a successful prefix; retry repeats the read, not
+the work. Cancellation and query keys retain the original scoped resource.
+The existing cache health coordinate remains unread until a full observation;
+a live frame cannot certify a missing prefix or clear an immutable conflict.
+Visual disclosure of older activity bounds DOM size without truncating that
+complete projection; an inspected old event stays reachable after closing its
+inspector. Switching views retains the mounted conversation and unsent input.
+The existing global Assistant has one entry in the top chrome, outside task
+controls. It retains the same non-modal conversation and route-context owner.
+
+Model requests group by exact start/end identity. Their public `processed_at`
+values observe Thread commits, not provider start/end clocks; even a paired
+request has unknown latency unless the owning contract records it explicitly.
+Tool timing is the recorded call-to-result interval from the existing exact
+pairing, including commit and approval waits, not isolated tool execution time.
+Inter-event commit gaps remain separately labeled. Equal tool names from different
+tool families or MCP servers do not share statistics. Missing timing or usage stays unknown; recorded zero stays
+zero. Session cost remains the Session-owned figure, never a guessed sum of
+child figures. Idle and terminated are lifecycle facts, not business verdicts.
+
+URL selection keeps the Session, optional Thread and Event coordinates. Existing
+Trace and collaboration links resolve into the same Activity view. An absent
+child is not replaced by another thread, and inspection cannot invent retry or
+delegation commands. Stop and approval continue through their existing owners.
+Editing the current Agent draft does not rewrite this execution's frozen version.
+The projection and browser decision tables cover paging, read recovery, selection,
+scope, retained input and missing evidence; they are not provider or deployment
+acceptance evidence.
+
 ## Eval Rules
 
 Session renewal diagnostics reuse the existing observability SDK, HTTP root
@@ -93,6 +133,46 @@ Dataset capture must name:
 
 If a dataset row cannot be traced to committed runtime facts or an explicit
 projection source, it is not admissible as a runtime-derived dataset.
+
+### Recording trajectories and UI replay
+
+Recording archives are fixture datasets derived from the existing authorized
+Session/Run/Files projections. The original recording harness owns collection,
+source/asset hashes and publication classification. SessionLog and the shared
+Managed Session projection remain the only browser event reconciliation and
+rendering path. A replay transport is a recording/test adapter, with no product
+command, authentication, execution or recovery authority.
+
+| Concern | Existing owner | Recording change |
+|---|---|---|
+| committed messages, tools and Run facts | Runtime and Session repositories | retain their original identities and lineage |
+| full model-content policy and redaction | CapturePolicy/CaptureDecision and its sink | reuse unchanged; an archive cannot widen capture |
+| visible HTTP/SSE observations | recording harness | retain permitted response bodies, actual chunks and relative timing in a private versioned trajectory |
+| current UI rendering | SessionLog and Managed projection | feed original protocol frames through the same transport seam |
+| film acceptance | original catalog, recorder and publisher | distinguish live operation from historical UI replay |
+
+Collection records its API contract fingerprint, original product/recording
+revision, source story, Session/Run coordinates and completeness. Authorization
+headers, cookies, credential forms and secret-bearing responses are excluded.
+Archives stay outside public media. Diagnostic text-length samples alone are
+not a full streaming transcript. Original upstream model requests are included
+only when the existing content-capture decision and sink actually retained them;
+missing material remains missing and is never reconstructed as exact evidence.
+
+The sequence is: real operation commits facts and emits its normal public
+stream -> the recorder observes permitted projections -> the archive is sealed
+-> a compatible current UI consumes historical responses and frames -> the same
+media and manual-review owners qualify a visibly labelled replay. The replay
+adapter admits only the recorded read observations and explicitly matched local
+playback ingress. Unknown requests, incompatible contracts, incomplete data or
+attempted external effects stop playback; they never fall through to a live
+model, email, repository or other business system. It does not implement a second
+business state machine or synthesize new Runtime commits.
+
+UI-only layout and style work may reuse a compatible archive. Prompt, model,
+tool, permission, protocol or business behavior changes need a fresh real run.
+A replay proves historical-content rendering, not current model quality,
+credential validity, external-operation success or production recovery.
 
 ## First Vertical Slice
 
