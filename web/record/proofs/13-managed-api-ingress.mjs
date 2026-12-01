@@ -22,8 +22,7 @@ export async function run({ page, goto, checkpoint, expect }) {
     metadata: { source: "managed-api-proof" },
   }, MANAGED_HEADERS);
   await goto(`/w/default/sessions/${session.id}`);
-  const technicalId = page.locator("details.technical-id").filter({ hasText: session.id });
-  await technicalId.getByText(/Technical ID|技术 ID/, { exact: true }).click();
+  const technicalId = page.locator("span.technical-id").filter({ hasText: session.id });
   await checkpoint("the console observes the exact API-created Session", async () => {
     await expect(technicalId.getByText(session.id, { exact: true })).toBeVisible();
     await expect(page.getByText("Created through Managed Agents API", { exact: true })).toBeVisible();

@@ -1,6 +1,7 @@
 // Tool-governance proof: give a release Agent one controlled capability, then prove
 // runtime pauses the exact request until a person decides whether it may execute.
-import { LIVE_MODEL_ID, configureLiveModel } from "../support/models.mjs";
+import { openAgentConfiguration, selectAgentModel } from "../../e2e/agent-editor-journey.ts";
+import { LIVE_MODEL_ID, LIVE_MODEL_PROVIDER, configureLiveModel } from "../support/models.mjs";
 import { MANAGED_HEADERS } from "../support/betas.mjs";
 import { BACKEND, requireOk } from "../support/control-plane.mjs";
 
@@ -13,15 +14,15 @@ export async function prepare({ page }) {
 }
 
 export async function run({ page, goto, say, clearCaption, intro, checkpoint, runtimeCheckpoint, aha, expect, click, type, wait, cursorTo, tap }) {
-  await goto("/w/default/agents/new");
+  await goto("/w/default/agents/new?view=design");
   await intro(
     "The release reviewer needs shell access, while a person must retain execution authority.",
     "Publish one controlled typed ToolSet, then deny the real model's pending call.",
   );
+  await openAgentConfiguration(page, "instructions", undefined, click);
+  await expect(page.getByPlaceholder("coding-agent")).toBeVisible();
   await type(page.getByPlaceholder("coding-agent"), AGENT_ID);
-  await page.getByLabel(/^Model$|^模型$/).selectOption({ label: MODEL_ID });
-  await click(page.getByRole("tab", { name: /Build|构建/, exact: true }));
-  await click(page.getByRole("tab", { name: /Instructions|提示词/, exact: true }));
+  await selectAgentModel(page, MODEL_ID, { providerId: LIVE_MODEL_PROVIDER, dialect: LIVE_MODEL_PROVIDER === "vertex" ? "vertex_gemini" : "open_ai_chat", backendRef: "genai" });
   await type(page.getByLabel(/System instructions|系统指令/), SYSTEM, { delay: 12 });
 
   // Tools section.
@@ -67,10 +68,10 @@ export async function run({ page, goto, say, clearCaption, intro, checkpoint, ru
   await say("The reviewed approval policy now travels with every run of this Agent.", 3000);
   await click(page.getByRole("button", { name: /Review & publish|审阅并发布/, exact: true }));
   await wait(900);
-  await click(page.locator(".modal").getByRole("button", { name: /Publish/ }));
+  await click(page.getByRole("dialog", { name: /Publish changes|发布改动/ }).getByRole("button", { name: /Publish/ }));
   await wait(1200);
   await say("The test now asks the model to use bash; the person still owns execution.", 3000);
-  await click(page.getByRole("button", { name: /Try draft|试运行草稿/ }));
+  await click(page.getByRole("button", { name: /Test Agent|测试 Agent/, exact: true }));
   const previewSessionResponse = page.waitForResponse((response) =>
     new URL(response.url()).pathname.endsWith("/sessions") && response.request().method() === "POST",
   );

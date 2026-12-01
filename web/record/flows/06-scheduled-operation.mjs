@@ -1,24 +1,23 @@
-// Convert a live repository snapshot into repeatable, exception-only maintenance
-// work. Each manual or scheduled firing owns a separate inspectable Session.
-import { execFileSync } from "node:child_process";
-import { basename, resolve } from "node:path";
+// Schedule a useful feedback brief. The input is an explicitly fixed sample,
+// not an automatically refreshed customer-system connection.
 import { typedAgentTools } from "../../test-support/agent-tools.mjs";
+import { closeAgentDrawers, openAgentConfiguration } from "../../e2e/agent-editor-journey.ts";
+import { customerFeedbackCsv, weeklyFeedbackMatches } from "../support/customer-feedback.mjs";
 import { LIVE_MODEL_ID, configureLiveModel } from "../support/models.mjs";
 import { MANAGED_HEADERS } from "../support/betas.mjs";
 import {
   BACKEND,
-  publishAgent,
   putAgent,
   putAgentResources,
+  requireJson,
   requireOk,
-  uploadAgentFile,
 } from "../support/control-plane.mjs";
 
-const AGENT_ID = "repository-maintenance-agent";
+const AGENT_ID = "customer-feedback-agent";
 const MODEL_ID = LIVE_MODEL_ID;
 const ENVIRONMENT_ID = "env_local";
-const DEPLOYMENT_NAME = "Repository maintenance brief";
-const SNAPSHOT_PATH = "/mnt/files/repository-maintenance-snapshot.txt";
+const DEPLOYMENT_NAME = "Weekly customer feedback";
+const SNAPSHOT_PATH = "/mnt/files/customer-feedback.csv";
 const TOOL_PATH = `/mnt/session/uploads${SNAPSHOT_PATH}`;
 const RECORDING_FIXTURE_NAMES = new Set([
   DEPLOYMENT_NAME,
@@ -27,76 +26,61 @@ const RECORDING_FIXTURE_NAMES = new Set([
 ]);
 
 export const story = {
-  job: "Recurring repository maintenance",
-  stakes: "A repository can drift between reviews; the next maintenance pass must start from a fresh, attributable snapshot instead of remembered status.",
-  handoff: "The completed Session keeps the repository revision, control checks, exceptions, and the next human decision together.",
-  promise: "Convert a verified repository snapshot into an exception-only maintenance brief that can run again on a schedule.",
-  effect: "Run once starts a real Session, reads the mounted snapshot, and reports the exact revision and tracked-change count without changing the repository.",
-  aha: "Every scheduled run keeps the exact repository snapshot behind its exception brief.",
-  loyalty: "The maintenance check becomes repeatable work while every result remains independently inspectable.",
-  satisfaction: "The schedule, source snapshot, Agent read trace, and finished brief stay linked through one Session.",
-  advocacy: "A reviewer can verify the facts behind each maintenance brief before deciding what to change.",
+  next_step: "Attach your feedback sample and test the saved schedule.",
+  job: "Schedule a weekly customer feedback brief",
+  stakes: "Counting requests is not enough: the team needs to see which problem blocks customers and what to investigate first.",
+  handoff: "A scheduled run keeps the supplied feedback snapshot, its counts, the top customer problem and a proposed next action together.",
+  promise: "Read a customer feedback sample and prepare a short prioritised brief on a saved schedule.",
+  effect: "Run once reads the bound CSV, reports all 18 mentions and prioritises the sign-in problem without changing customer records.",
+  aha: "Eighteen mentions become one clear customer problem to investigate first.",
+  loyalty: "Reuse the saved review; replace its input when fresh feedback is ready.",
+  satisfaction: "The team receives a short brief with counts, customer impact and a useful next action.",
+  advocacy: "Compare the brief with the supplied feedback rather than trusting an unexplained priority.",
 };
-
-let snapshot;
-
-function collectRepositorySnapshot() {
-  const repository = resolve(process.env.AWAKEN_RECORD_SOURCE_REPO ?? resolve(import.meta.dirname, "../../.."));
-  const git = (...args) => execFileSync("git", ["-C", repository, ...args], { encoding: "utf8", timeout: 10_000 }).trim();
-  const revision = git("rev-parse", "HEAD");
-  const branch = git("branch", "--show-current") || "detached";
-  const trackedChanges = git("status", "--porcelain", "--untracked-files=no").split("\n").filter(Boolean).length;
-  const trackedFiles = git("ls-files").split("\n").filter(Boolean);
-  const cargoManifests = trackedFiles.filter((path) => path === "Cargo.toml" || path.endsWith("/Cargo.toml")).length;
-  const workflows = trackedFiles.filter((path) => path.startsWith(".github/workflows/") && path.endsWith(".yml"));
-  const present = (path) => trackedFiles.includes(path) ? "PRESENT" : "MISSING";
-  const content = `REPOSITORY MAINTENANCE SNAPSHOT
-
-SOURCE
-- Repository: ${basename(repository)}
-- Revision: ${revision}
-- Branch: ${branch}
-- Tracked files: ${trackedFiles.length}
-- Tracked modifications: ${trackedChanges}
-- Cargo manifests: ${cargoManifests}
-- CI workflows: ${workflows.length}
-
-CONTROLS
-- Cargo.lock: ${present("Cargo.lock")}
-- Security workflow: ${present(".github/workflows/security.yml")}
-- Test workflow: ${present(".github/workflows/test.yml")}
-
-REVIEW POLICY
-- Report the exact revision and tracked modification count.
-- List only missing controls or non-zero tracked modifications as maintenance exceptions.
-- Do not infer file contents, owners, deadlines, or customer impact.
-- Recommend a human review when an exception exists. Do not modify, commit, or deploy anything.`;
-  return { repository, revision, branch, trackedChanges, content };
-}
 
 export async function prepare({ page }) {
   await configureLiveModel(page);
-  snapshot = collectRepositorySnapshot();
-}
-
-export async function run({ page, goto, intro, say, clearCaption, checkpoint, runtimeCheckpoint, aha, expect, click, type, wait }) {
-  if (!snapshot) snapshot = collectRepositorySnapshot();
-  const file = await uploadAgentFile(page, {
-    name: "repository-maintenance-snapshot.txt",
-    content: snapshot.content,
-  });
   await putAgent(page, AGENT_ID, {
-      id: AGENT_ID, name: "Repository maintenance agent", model: { id: MODEL_ID },
-      system: `First call read exactly once on ${TOOL_PATH}. Use only that snapshot. Write exactly these headings: Snapshot, Maintenance exceptions, Controls present, Next action. Under Snapshot, include the exact Revision and Tracked modifications values. If no exception exists, write None. Do not invent an owner or consequence, and do not claim to modify the repository. Stay under 120 words.`,
+      id: AGENT_ID, name: "Customer feedback reviewer", model: { id: MODEL_ID },
+      system: `First call read exactly once on ${TOOL_PATH}. Use only that CSV. Write under 100 words with headings Feedback, Top priority, Next action. Count total mentions and state the top issue's count and supplied customer impact. Rank a problem that blocks sign-in before a preference. Propose investigating it, never claim a fix or invent an owner. This bound sample is not refreshed automatically.`,
       // Snapshot decision rule: C1 the maintenance source is mounted read-only;
       // E1 exactly one typed Agent ToolSet enables the sole required `read` call.
       tools: typedAgentTools(["read"]), mcp_servers: [], skills: [],
       plugins: [], plugin_config: {}, context_policy: { kind: "keep_all" }, max_steps: 4,
   });
-  await putAgentResources(page, AGENT_ID, [
-    { binding_id: "repository-snapshot", target: { kind: "file", id: file.id }, mount_path: SNAPSHOT_PATH, access: "read_only" },
-  ]);
-  await publishAgent(page, AGENT_ID);
+  await putAgentResources(page, AGENT_ID, []);
+}
+
+export async function run({ page, goto, intro, say, beat, clearCaption, checkpoint, runtimeCheckpoint, aha, expect, click, type, wait }) {
+  await goto(`/w/default/agents/${AGENT_ID}`);
+  await intro(
+    "Prepare a weekly customer feedback brief with a clear priority.",
+    "Attach feedback, save a schedule and inspect the brief.",
+  );
+  await say("Controlled test data; the CSV read and model result are live.", 3200);
+  await openAgentConfiguration(page, "knowledge", undefined, click);
+  await click(page.getByRole("button", { name: /attach a file/, exact: false }));
+  const chooser = page.waitForEvent("filechooser");
+  await click(page.getByRole("button", { name: "Upload…", exact: true }));
+  const uploaded = page.waitForResponse(response => response.request().method() === "POST"
+    && /^\/v1\/(?:workspaces\/[^/]+\/)?files$/.test(new URL(response.url()).pathname));
+  await (await chooser).setFiles({ name: "customer-feedback.csv", mimeType: "text/csv", buffer: Buffer.from(customerFeedbackCsv) });
+  const file = await requireJson(await uploaded, "visible feedback File upload");
+  expect(file.filename).toBe("customer-feedback.csv");
+  await expect(page.getByRole("button", { name: "customer-feedback.csv", exact: true })).toBeVisible();
+  await expect(page.getByLabel("Mount path", { exact: true })).toHaveValue(SNAPSHOT_PATH);
+  await page.getByLabel("Access", { exact: true }).selectOption("read_only");
+  await beat("This feedback file is the sample used by every scheduled run.", page.getByRole("button", { name: "customer-feedback.csv", exact: true }), 4000);
+  await closeAgentDrawers(page, undefined, click);
+  await click(page.locator(".agent-editor-header").getByRole("button", { name: /^Publish$|^发布$/ }));
+  const publication = page.waitForResponse(response => response.request().method() === "POST"
+    && new URL(response.url()).pathname.endsWith(`/config/agents/${AGENT_ID}/publish`));
+  await click(page.getByRole("dialog", { name: /Publish changes|发布改动/ }).getByRole("button", { name: /^Publish$|^发布$/ }));
+  await checkpoint("the visible upload becomes the exact read-only default input", async () => {
+    await requireJson(await publication, "feedback Agent publication");
+    const resources = await requireJson(await page.request.get(`${BACKEND}/v1/config/agents/${AGENT_ID}/resources`), "feedback Agent inputs");
+    expect(resources.inputs).toEqual([expect.objectContaining({ target: { kind: "file", id: file.id }, mount_path: SNAPSHOT_PATH, access: "read_only" })]);
+  });
   const existing = await page.request.get(`${BACKEND}/v1/deployments`, { headers: MANAGED_HEADERS });
   await requireOk(existing, "Deployment fixture inventory");
   for (const deployment of (await existing.json()).data ?? []) {
@@ -109,20 +93,16 @@ export async function run({ page, goto, intro, say, clearCaption, checkpoint, ru
     }
   }
   await goto("/w/default/deployments");
-  await intro(
-    "Repository maintenance should use the current revision and controls, not last week's remembered status.",
-    "A Deployment creates a separate Session and inspectable exception brief for each fresh snapshot.",
-  );
-  await say("This snapshot comes from the shown checkout. The Agent runs live.", 3200);
+  await say("One feedback sample is attached. Fresh data needs a new input.", 3000);
   await click(page.getByRole("button", { name: /New deployment|新建部署/ }));
-  const modal = page.locator(".modal");
+  const modal = page.getByRole("dialog", { name: /New deployment|新建部署/ });
   await type(modal.getByPlaceholder("nightly-report"), DEPLOYMENT_NAME);
-  await modal.locator("select").nth(0).selectOption(AGENT_ID);
-  await modal.locator("select").nth(1).selectOption(ENVIRONMENT_ID);
+  await modal.getByLabel("Agent", { exact: true }).selectOption(AGENT_ID);
+  await modal.getByLabel(/^Environment$|^运行环境$/, { exact: true }).selectOption(ENVIRONMENT_ID);
   await type(modal.getByPlaceholder("0 20 * * 5"), "0 9 * * 1");
   await type(modal.getByPlaceholder("UTC"), "Asia/Shanghai");
-  await say("Each run reports its revision, controls, and reviewable exceptions.", 3000);
-  await type(modal.locator("textarea"), "Read the mounted repository maintenance snapshot and prepare the exception-only brief. Preserve the exact revision and tracked modification count.", { delay: 2 });
+  await say("The brief will show the biggest problem and what to investigate.", 3000);
+  await type(modal.locator("textarea"), "Read the attached customer-feedback.csv. Count the mentions, identify the top customer problem and propose a next action. Do not change records.", { sequentialLimit: 240, delay: 24 });
   await click(modal.getByRole("button", { name: /Create|创建/, exact: true }));
 
   const row = page.locator("tr").filter({ hasText: DEPLOYMENT_NAME });
@@ -162,27 +142,36 @@ export async function run({ page, goto, intro, say, clearCaption, checkpoint, ru
     await requireOk(session, "Deployment Session readback");
     const sessionBody = await session.json();
     expect(sessionBody.deployment_id).toBe(deploymentRun.deployment_id);
+    expect(sessionBody.title).toBe(DEPLOYMENT_NAME);
     await expect.poll(async () => {
       const events = await page.request.get(`${BACKEND}/v1/sessions/${deploymentRun.session_id}/events`, { headers: MANAGED_HEADERS });
       await requireOk(events, "Deployment Session events readback");
       const eventBody = await events.json();
       const terminalError = eventBody.data.find((event) => event.type === "session.error");
       if (terminalError) throw new Error(`Deployment Session failed: ${JSON.stringify(terminalError)}`);
-      return eventBody.data.some((event) =>
-        event.type === "agent.message" &&
-        (event.content ?? []).some((content) =>
-          new RegExp(`Snapshot[\\s\\S]*${snapshot.revision.slice(0, 12)}[\\s\\S]*Tracked modifications[\\s\\S]*${snapshot.trackedChanges}[\\s\\S]*Maintenance exceptions[\\s\\S]*Next action`, "i").test(content.text ?? ""))
-      );
+      const sourceRead = eventBody.data.some(event => event.type === "agent.tool_use"
+        && event.name === "read" && event.input?.file_path === TOOL_PATH);
+      return sourceRead && eventBody.data.some(event => event.type === "agent.message"
+        && weeklyFeedbackMatches((event.content ?? []).map(part => part.text ?? "").join("\n")));
     }, { timeout: 300_000 }).toBe(true);
   });
   await click(runRow.getByRole("link", { name: /Open Session|打开 Session/ }));
-  await expect(page.getByText(/Read the mounted repository maintenance snapshot/i)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByRole("heading", { name: DEPLOYMENT_NAME, exact: true })).toBeVisible();
+  await expect(page.getByText(/Read the attached customer-feedback.csv/i)).toBeVisible({ timeout: 15_000 });
   const brief = page.locator('[data-role="assistant"]').last();
-  await expect(brief).toContainText(/Snapshot/i, { timeout: 15_000 });
-  await expect(brief).toContainText(snapshot.revision.slice(0, 12));
-  await expect(brief).toContainText(new RegExp(`Tracked modifications[^0-9]*${snapshot.trackedChanges}`, "i"));
-  await expect(brief).toContainText(/Maintenance exceptions/i);
+  await expect(brief).toContainText(/Feedback/i, { timeout: 15_000 });
+  expect(weeklyFeedbackMatches(await brief.innerText())).toBe(true);
   await expect(brief).toContainText(/Next action/i);
+  // The article includes margins and earlier message chrome. Frame the actual
+  // semantic paragraphs, not that oversized box; each claimed fact must fit.
+  const counts = brief.locator("p,li").filter({ hasText: /18/ }).first();
+  await counts.scrollIntoViewIfNeeded();
+  await expect(counts).toBeInViewport({ ratio: 0.99 });
+  await beat("The brief counts 18 mentions across the three customer requests.", counts, 3600);
+  const action = brief.locator("p,li").filter({ hasText: /investigat|diagnos|reproduc|inspect/i }).last();
+  await action.scrollIntoViewIfNeeded();
+  await expect(action).toBeInViewport({ ratio: 0.99 });
+  await beat("Investigate the sign-in problem before lower-impact requests.", action, 4000);
   await clearCaption();
   await aha(story.aha);
   await wait(900);

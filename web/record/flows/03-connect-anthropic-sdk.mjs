@@ -1,3 +1,4 @@
+import { responseBody } from "../support/ui-locators.mjs";
 // Connect a trusted backend with the official Anthropic SDK, send one useful
 // developer handoff, and inspect the exact same durable Session in Console.
 
@@ -5,6 +6,7 @@ import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { LIVE_MODEL_ID, configureLiveModel } from "../support/models.mjs";
+import { customerCall, customerEmailProcedure, customerEmailTextMatches } from "../support/customer-follow-up.mjs";
 import { MANAGED_HEADERS } from "../support/betas.mjs";
 import { BACKEND, publishAgent, putAgent, requireOk } from "../support/control-plane.mjs";
 
@@ -12,22 +14,17 @@ const requireFromE2e = createRequire(resolve(import.meta.dirname, "../../../e2e/
 const Anthropic = requireFromE2e("@anthropic-ai/sdk").default;
 
 const AGENT_ID = "sdk-integration-handoff";
-const SESSION_TITLE = "Official SDK integration handoff";
-const TASK = `Prepare a developer handoff from these accepted facts:
-- The trusted backend uses @anthropic-ai/sdk with its baseURL pointed at Awaken.
-- The client created this Session through beta.sessions.create.
-- The client sent this user.message through beta.sessions.events.send.
-- The request marker is SDK-HANDOFF-27.
-
-Use exactly these headings: Result, Integration boundary, Next step. Include SDK-HANDOFF-27. Do not claim facts beyond this message.`;
+const SESSION_TITLE = "Customer follow-up from the SDK";
+const TASK = "Draft a customer follow-up email from these confirmed notes. " + customerCall.confirmedBrief;
 
 export const story = {
-  job: "Connect an existing backend",
+  next_step: "Submit a customer email task from your backend, then inspect its draft.",
+  job: "Inspect a customer follow-up started by a backend",
   stakes: "An integration is incomplete if SDK work is split across histories that developers cannot hand off or inspect together.",
   handoff: "The official Anthropic SDK creates and runs one Session; Console opens that same identity, request, and committed result.",
-  promise: "Point the official Anthropic SDK at Awaken and keep application work visible in the Console.",
-  effect: "One backend request becomes a durable Session with a developer handoff and inspectable history.",
-  aha: "The official SDK starts the work, and the same Session is ready to inspect or hand off in the Console.",
+  promise: "Inspect a task already submitted through the official Anthropic SDK, including its original request, result and durable Session.",
+  effect: "The backend provides confirmed customer notes; the Agent drafts an unsent email in the same addressable Session.",
+  aha: "One SDK request produces a customer email draft in the same Session.",
   loyalty: "Existing backend code can keep its SDK while Awaken adds one durable operational record.",
   satisfaction: "The integration returns a committed result and the HTTP receipt that accepted it.",
   advocacy: "A developer can show the exact request and result without reconstructing them from logs.",
@@ -45,10 +42,10 @@ export async function prepare({ page }) {
   await configureLiveModel(page);
   await putAgent(page, AGENT_ID, {
     id: AGENT_ID,
-    name: "SDK integration handoff",
-    description: "Converts a trusted backend request into a concise, inspectable developer handoff.",
+    name: "Customer follow-up assistant",
+    description: "Drafts a customer email from a trusted backend request.",
     model: { id: LIVE_MODEL_ID },
-    system: "Use only the supplied facts. Follow the requested headings exactly. Keep the handoff under 100 words. Never call tools or invent implementation state.",
+    system: customerEmailProcedure,
     tools: [],
     tool_overrides: [],
     mcp_servers: [],
@@ -90,13 +87,17 @@ export async function prepare({ page }) {
     const answer = events.find((event) => event.type === "agent.message"
       && (event.content ?? []).some((content) => {
         const text = content.text ?? "";
-        return /Result[\s\S]*Integration boundary[\s\S]*Next step/i.test(text)
-          && /SDK-HANDOFF-27/i.test(text);
+        return customerEmailTextMatches(text);
       }));
-    const idle = events.some((event) => event.type === "session.status_idle");
+    const current = await page.request.get(`${BACKEND}/v1/sessions/${session.id}`, { headers: MANAGED_HEADERS });
+    await requireOk(current, "official SDK terminal Session readback");
+    const idle = (await current.json()).status === "idle";
     if (answer && idle) {
       prepared = { session, acceptedEventId, events };
       return;
+    }
+    if (idle && events.some(event => event.type === "agent.message")) {
+      throw new Error(`The completed SDK email does not meet the requested customer facts. Inspect the retained Session ${session.id}; no request is replayed.`);
     }
     await delay(1_000);
   }
@@ -109,25 +110,26 @@ export async function run({ page, goto, intro, beat, say, clearCaption, checkpoi
 
   await goto("/w/default/protocols");
   await intro(
-    "An existing backend needs durable Agent work without creating a second, disconnected history.",
-    "Point the official Anthropic SDK at Awaken, then open the same Session in the Console.",
+    "Inspect a customer email task your backend sent through the SDK.",
+    "Open the original request, its result, and the same Session history.",
   );
-  await say("Fixed test data. The official SDK call and Agent run are live.", 3000);
+  await say("An official SDK request has already created this Session.", 3000);
+  await say("Controlled test data. The SDK request and model run are real.", 4000);
 
-  const managedCard = page.locator(".card").filter({ has: page.getByRole("heading", { name: "Managed Agents", exact: true }) });
+  const managedCard = page.getByRole("region", { name: "Managed Agents", exact: true });
   await beat(
     "Managed Agents is for trusted backends that need durable work.",
     managedCard.getByText(/A trusted backend must start durable Agent work/),
     2600,
   );
-  const managedHelp = managedCard.locator("details.protocol-help");
+  const managedHelp = managedCard.locator("details.protocol-key-setup");
   if (!(await managedHelp.evaluate((element) => element.open))) {
-    await click(managedHelp.getByText("How to connect Managed Agents", { exact: true }));
+    await click(managedHelp.locator("summary").first());
   }
-  const sdkExample = managedHelp.locator("pre.code-block");
+  const sdkExample = managedCard.locator("section.protocol-example pre.code-block");
   await checkpoint("the Console documents the official SDK and its service-key boundary", async () => {
     await expect(sdkExample).toContainText('@anthropic-ai/sdk');
-    await expect(sdkExample).toContainText("beta.sessions.create");
+    await expect(sdkExample).toContainText(/openManagedSession|beta\.sessions\.create/);
     await expect(sdkExample).toContainText("beta.sessions.events.send");
     const accessLink = managedCard.getByRole("link", { name: /Create or manage service API keys/ });
     if (await accessLink.isVisible().catch(() => false)) {
@@ -140,11 +142,10 @@ export async function run({ page, goto, intro, beat, say, clearCaption, checkpoi
       "https://awakenworks.com/docs/agents/protocols/managed-agents/",
     );
   });
-  await beat("The trusted backend creates a Session and sends its task. The service key never enters browser code.", sdkExample, 3400);
+  await beat("Service keys belong in the backend; this local sample needs none.", sdkExample, 3400);
 
   await goto(`/w/default/sessions/${session.id}`);
-  const technicalId = page.locator("details.technical-id").filter({ hasText: session.id });
-  await click(technicalId.getByText(/Technical ID|技术 ID/, { exact: true }));
+  const technicalId = page.locator("span.technical-id").filter({ hasText: session.id });
   await checkpoint("the API-created Session keeps the exact official-SDK identity and request", async () => {
     await expect(page.getByText(SESSION_TITLE, { exact: true })).toBeVisible({ timeout: 15_000 });
     await expect(technicalId.getByText(session.id, { exact: true })).toBeVisible({ timeout: 15_000 });
@@ -159,12 +160,14 @@ export async function run({ page, goto, intro, beat, say, clearCaption, checkpoi
   });
   await beat("The Console opens the exact Session created by the SDK.", technicalId, 2800);
 
-  const answer = page.locator('[data-role="assistant"]').last();
-  await checkpoint("the backend request ends in one committed developer handoff", async () => {
-    await expect(answer).toContainText(/Result[\s\S]*Integration boundary[\s\S]*Next step/i, { timeout: 15_000 });
-    await expect(answer).toContainText("SDK-HANDOFF-27", { timeout: 15_000 });
+  const answer = responseBody(page.locator('[data-role="assistant"]').last());
+  await checkpoint("the backend request ends in the requested customer email draft", async () => {
+    await expect(answer).toBeVisible({ timeout: 15_000 });
+    expect(customerEmailTextMatches(await answer.innerText())).toBe(true);
+    await answer.scrollIntoViewIfNeeded();
+    await expect(answer).toBeInViewport({ ratio: 0.99 });
   });
-  await beat("The committed handoff keeps the request marker, integration boundary, and next step together.", answer, 3400);
+  await beat("Review the email: confirmed dates, requested assets, and no send.", answer, 3400);
   await say("Share this Session instead of reconstructing work from application logs.", 3000);
 
   await clearCaption();

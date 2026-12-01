@@ -1,5 +1,6 @@
 // Tool-presentation proof: native and deferred MCP tools keep their canonical
 // identity while the model receives an operator-selected alias and description.
+import { openAgentConfiguration, selectAgentModel } from "../../e2e/agent-editor-journey.ts";
 import { configureSyntheticModel } from "../support/models.mjs";
 import { BACKEND, requireOk } from "../support/control-plane.mjs";
 import { typedAgentTools } from "../../test-support/agent-tools.mjs";
@@ -9,10 +10,11 @@ const MODEL_ID = "tool-presentation-proof-model";
 
 export async function run({ page, goto, checkpoint, expect, click, type }) {
   await configureSyntheticModel(page, MODEL_ID);
-  await goto("/w/default/agents/new");
+  await goto("/w/default/agents/new?view=design");
+  await openAgentConfiguration(page, "instructions", undefined, click);
+  await expect(page.getByPlaceholder("coding-agent")).toBeVisible();
   await type(page.getByPlaceholder("coding-agent"), AGENT_ID);
-  await page.getByLabel(/^Model$|^模型$/).selectOption({ label: MODEL_ID });
-  await click(page.getByRole("tab", { name: /Build|构建/, exact: true }));
+  await selectAgentModel(page, MODEL_ID, { providerId: "anthropic", dialect: "anthropic_messages", backendRef: "genai" });
   await click(page.getByRole("tab", { name: /Tools & permissions|工具与权限/ }));
 
   const readRow = page.locator("label.check-row").filter({ hasText: "read" }).first();

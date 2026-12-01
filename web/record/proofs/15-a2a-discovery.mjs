@@ -1,9 +1,10 @@
 // A2A proof: inspect the genuine public Agent Card served by this deployment.
 import { BACKEND, requireOk } from "../support/control-plane.mjs";
+import { cardWithHeading } from "../support/ui-locators.mjs";
 
 export async function run({ page, goto, checkpoint, expect, click }) {
   await goto("/w/default/a2a-servers");
-  const inbound = page.locator(".card").filter({ hasText: /deployment is an A2A Agent|部署是 A2A Agent/ });
+  const inbound = cardWithHeading(page, /deployment is an A2A Agent|部署是 A2A Agent/);
   await expect(inbound).toBeVisible();
   await checkpoint("the production server publishes a valid well-known Agent Card", async () => {
     const response = await page.request.get(`${BACKEND}/.well-known/agent-card.json`);

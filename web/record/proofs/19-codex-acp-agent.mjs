@@ -61,7 +61,7 @@ export async function run({ page, goto, checkpoint, runtimeCheckpoint, expect, c
   const newSession = page.getByRole("button", { name: /New session|新建会话/ });
   await expect(newSession).toBeVisible();
   await click(newSession);
-  const modal = page.locator(".modal");
+  const modal = page.getByRole("dialog", { name: /New session|新建会话/ });
   await modal.locator("select").nth(0).selectOption(AGENT_ID);
   await modal.locator("select").nth(1).selectOption(environment.id);
   await click(modal.getByRole("button", { name: /Create|创建/, exact: true }));

@@ -1,3 +1,4 @@
+import { openSessionDetails } from "../support/ui-locators.mjs";
 // Resource-provenance proof: one Session exposes every mounted input and its stable origin.
 import { configureSyntheticModel } from "../support/models.mjs";
 import { FILES_HEADERS, MANAGED_HEADERS, MEMORY_HEADERS } from "../support/betas.mjs";
@@ -52,7 +53,7 @@ export async function run({ page, goto, intro, say, clearCaption, checkpoint, ah
     await requireOk(response, "Session Resource realization receipt");
     return (await response.json()).data.map((item) => item.mount_path).sort();
   }, { timeout: 30_000 }).toEqual(inputs.map((item) => item.mount_path).sort());
-  await click(page.getByRole("button", { name: /Inputs|输入/, exact: true }));
+  await openSessionDetails(page, /Inputs|输入/, click);
   await say("Inputs exposes both sources before anyone approves the recommendation.", 3200);
   await checkpoint("the Session visibly receives both configured Resources", async () => {
     for (const path of inputs.map((resource) => resource.mount_path)) {

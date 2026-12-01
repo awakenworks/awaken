@@ -30,8 +30,9 @@ export async function run({ page, goto, checkpoint, runtimeCheckpoint, expect, c
   const workspaceQuery = encodeURIComponent(workspace.workspace_id);
   await goto("/w/default/models");
 
-  const connectionCard = page.locator(".card").filter({ hasText: /Provider connections|供应商连接/ });
-  await click(connectionCard.getByRole("button", { name: new RegExp(PROVIDER_LABEL) }));
+  await click(page.getByRole("button", { name: /Add model access|添加模型访问/, exact: true }));
+  const connectionCard = page.getByRole("dialog", { name: /Configure model access|配置模型访问/, exact: true });
+  await connectionCard.getByRole("combobox", { name: /Provider|供应商/, exact: true }).selectOption(PROVIDER);
   if (PROVIDER === "vertex") {
     await type(connectionCard.getByLabel("Google Cloud project"), PROJECT);
     await type(connectionCard.getByLabel("Location"), LOCATION);
@@ -42,9 +43,11 @@ export async function run({ page, goto, checkpoint, runtimeCheckpoint, expect, c
     await click(connectionCard.getByRole("button", { name: /New API key|新 API Key/, exact: true }));
     await type(connectionCard.getByLabel(/API key \(write-only\)|API Key（仅写入）/), API_KEY, { delay: 1 });
   }
+  await click(connectionCard.getByText(/Advanced connection settings|高级连接设置/, { exact: true }));
+  const selectedDialect = await connectionCard.getByRole("combobox", { name: /API format|API 格式/, exact: true }).inputValue();
   await click(connectionCard.getByRole("button", { name: /Verify & import models|验证并导入模型/ }));
   await checkpoint(`one Provider Connection is Ready with ${AUTH}`, async () => {
-    await expect(connectionCard.getByText(/Credential verified and models imported|凭证已验证，模型已导入/)).toBeVisible();
+    await expect(connectionCard.getByRole("button", { name: /View models|查看模型/, exact: true })).toBeVisible();
     const credentials = await requireJson(
       await page.request.get(`${BACKEND}/v1/config/credentials?workspace_id=${workspaceQuery}`),
       `${PROVIDER_LABEL} credential readback`,
@@ -67,10 +70,11 @@ export async function run({ page, goto, checkpoint, runtimeCheckpoint, expect, c
     expect(catalog.offerings.some((offering) => offering.model_id === MODEL && offering.provider_id === PROVIDER)).toBe(true);
   });
 
-  const row = page.getByRole("row").filter({
-    has: page.getByRole("cell", { name: MODEL, exact: true }),
-  });
-  await click(row.getByRole("button", { name: /Test|测试/ }));
+  await click(connectionCard.getByRole("button", { name: /View models|查看模型/, exact: true }));
+  await click(page.getByRole("button", { name: MODEL, exact: true }));
+  const detail = page.getByRole("dialog", { name: MODEL, exact: true });
+  await click(detail.getByRole("radio", { name: new RegExp(`${PROVIDER_LABEL}.*Native Awaken.*${selectedDialect}`) }));
+  await click(detail.getByRole("button", { name: /Test|测试/, exact: true }));
   await runtimeCheckpoint(`${PROVIDER_LABEL} returns a visible response through ${AUTH}`, async () => {
     await expect(
       page.locator('.model-test-modal [data-role="assistant"]').getByText("MODEL READY", { exact: true }),

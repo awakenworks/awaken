@@ -74,8 +74,7 @@ export async function run({ page, goto, intro, say, clearCaption, checkpoint, ah
   await goto(`/w/default/sessions/${session.id}`);
   await checkpoint("Console opens the exact Session created by the official SDK", async () => {
     await expect(page.getByText("Service key SDK proof", { exact: true })).toBeVisible();
-    const technicalId = page.locator("details.technical-id").filter({ hasText: session.id });
-    await technicalId.locator("summary").click();
+    const technicalId = page.locator("span.technical-id").filter({ hasText: session.id });
     await expect(technicalId.getByText(session.id, { exact: true })).toBeVisible();
   });
 
