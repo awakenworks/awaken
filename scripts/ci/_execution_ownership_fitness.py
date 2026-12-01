@@ -109,6 +109,8 @@ ROUTE_OWNER_FILES = (
     "crates/sdk/protocols/awaken-protocol-mcp/src/http.rs",
     "crates/apps/awaken-coordinator/src/application_access.rs",
     "crates/apps/awaken-coordinator/src/worker_fleet.rs",
+    "crates/platform/protocols/awaken-protocol-managed/src/awaken_extensions/file_previews.rs",
+    "crates/apps/awaken-control/src/authz/local_browser.rs",
 )
 
 # Discover public ingress so new routers cannot escape the ownership inventory.

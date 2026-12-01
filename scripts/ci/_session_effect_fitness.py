@@ -31,6 +31,7 @@ from _session_effect_sources import (
     APPLICATION_CLEANUP,
     APPLICATION_PUBLICATION_CONTROL,
     APPLICATION_EVENT_BATCHES,
+    APPLICATION_EVENT_TERMINAL_RESOLUTION,
     APPLICATION_TERMINAL,
     APPLICATION_LIFECYCLE,
     APPLICATION_WORK_DISPATCH,
@@ -137,6 +138,27 @@ def session_effect_violations(sources: dict[str, str]) -> list[str]:
 
     if _rust_function(sources.get(APPLICATION_TERMINAL, ""), "commit_delete_intent"):
         errors.append(f"{APPLICATION_TERMINAL}: Delete intent has a retired App owner")
+    if _rust_function(
+        sources.get(APPLICATION_EVENT_BATCHES, ""), "resolve_terminal_event_batches"
+    ):
+        errors.append(
+            f"{APPLICATION_EVENT_BATCHES}: terminal Event resolution has a retired parent owner"
+        )
+
+    errors.extend(
+        _require_ordered_function(
+            sources,
+            APPLICATION_EVENT_TERMINAL_RESOLUTION,
+            "resolve_terminal_event_batches",
+            (
+                ".load_event_root(",
+                ".verified_terminal_cleanup()",
+                ".resolve_terminally(",
+                ".commit_session_snapshot_with_outcome(",
+            ),
+            "terminal Event bound Root cleanup",
+        )
+    )
 
     errors.extend(
         _require_ordered_function(
@@ -647,6 +669,7 @@ def session_effect_violations(sources: dict[str, str]) -> list[str]:
         APPLICATION_CLEANUP,
         APPLICATION_TERMINAL_RECORDS,
         APPLICATION_EVENT_BATCHES,
+        APPLICATION_EVENT_TERMINAL_RESOLUTION,
     ):
         if "session.terminal_cleanup.is_completed()" in sources.get(relative, ""):
             errors.append(
@@ -1066,7 +1089,14 @@ async fn authorize_terminal_memory_intent() {
     SessionTerminalMemoryTarget::from_authorized_root(workspace_id, intent);
 }
 """
-    canonical[APPLICATION_EVENT_BATCHES] = "session.verified_terminal_cleanup();"
+    canonical[APPLICATION_EVENT_TERMINAL_RESOLUTION] = """
+fn resolve_terminal_event_batches() {
+    self.load_event_root(session_id);
+    session.verified_terminal_cleanup();
+    session.events().resolve_terminally(now);
+    mutations.commit_session_snapshot_with_outcome(owner, session);
+}
+"""
     canonical[APPLICATION_TERMINAL] = """
 fn archive_with_repository_publication() {
     durable.terminal_cleanup.repository_publication_rejection(&command.session_id);
@@ -1219,6 +1249,27 @@ fn recover_terminal_receipts() {
     # owner graph; R2 any missing source -> reject instead of accepting stale
     # parent markers or a duplicate compatibility definition.
     assert session_effect_violations(canonical) == [], "canonical effect paths"
+    # T-E1 the real component owns Root load -> aggregate binding -> cleanup
+    # -> CAS; T-E2 moving/copying it to the parent cannot satisfy ownership.
+    # T-E3 a comment with the old marker cannot replace the actual function.
+    terminal_event = _rust_function(
+        canonical[APPLICATION_EVENT_TERMINAL_RESOLUTION], "resolve_terminal_event_batches"
+    )
+    assert terminal_event is not None
+    for keep_component in (False, True):
+        mutant = dict(canonical)
+        if not keep_component:
+            mutant[APPLICATION_EVENT_TERMINAL_RESOLUTION] = "// session.verified_terminal_cleanup();"
+        mutant[APPLICATION_EVENT_BATCHES] += "\n" + terminal_event
+        assert session_effect_violations(mutant), (
+            "terminal Event owner move/copy", keep_component
+        )
+    comment_only = dict(canonical)
+    comment_only[APPLICATION_EVENT_TERMINAL_RESOLUTION] = "// session.verified_terminal_cleanup();"
+    assert any(
+        "missing terminal Event bound Root cleanup owner function" in error
+        for error in session_effect_violations(comment_only)
+    ), "T-E3 comment is not the actual owner"
     # Resource-effect authorization ownership. RA1 the canonical component
     # passes above. RA2 an application role body retained in Control beside
     # an intact component, RA3 a second live-lease gate in a retired owner and
@@ -1356,7 +1407,7 @@ fn recover_terminal_receipts() {
         ),
         (
             "terminal Event completed binding",
-            APPLICATION_EVENT_BATCHES,
+            APPLICATION_EVENT_TERMINAL_RESOLUTION,
             ".verified_terminal_cleanup()",
         ),
         (

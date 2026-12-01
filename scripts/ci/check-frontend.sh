@@ -99,17 +99,51 @@ run_first_optional() {
   echo "SKIP - package.json has no $label script."
 }
 
+run_parallel_scripts() {
+  local -a scripts=("$@") pids=() logs=() names=()
+  local tmpdir script idx code failed=0
+  tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/awaken-frontend-checks.XXXXXX")"
+  trap 'rm -rf "$tmpdir"' RETURN
+  for script in "${scripts[@]}"; do
+    local kind="${script%%:*}" name="${script#*:}"
+    if [ "$kind" = optional ] && ! script_exists "$name"; then
+      echo "SKIP - package.json has no '$name' script."
+      continue
+    fi
+    if [ "$kind" = required ] && ! script_exists "$name"; then
+      echo "ERROR: package.json must define a '$name' script." >&2
+      return 1
+    fi
+    local log="$tmpdir/${#names[@]}.log"
+    names+=("$name")
+    logs+=("$log")
+    (
+      set +e
+      "$pm" run "$name" > "$log" 2>&1
+      exit "$?"
+    ) &
+    pids+=("$!")
+  done
+  for idx in "${!pids[@]}"; do
+    code=0
+    wait "${pids[$idx]}" || code=$?
+    echo "-> $pm run ${names[$idx]}"
+    cat "${logs[$idx]}" 2>/dev/null || true
+    if [ "$code" -ne 0 ] && [ "$failed" -eq 0 ]; then
+      failed="$code"
+    fi
+  done
+  return "$failed"
+}
+
 case "$mode" in
   --quick)
     run_first_optional "format check" format:check fmt:check check:format
-    run_required lint
-    run_required typecheck
+    run_parallel_scripts required:lint required:typecheck
     ;;
   --full)
     run_first_optional "format check" format:check fmt:check check:format
-    run_required lint
-    run_required typecheck
-    run_optional test
+    run_parallel_scripts required:lint required:typecheck optional:test
     run_required build
     ;;
   *)

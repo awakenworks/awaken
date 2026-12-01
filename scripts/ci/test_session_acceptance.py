@@ -958,6 +958,27 @@ class CompleteSymbolMigrationTests(unittest.TestCase):
         parsed = check_session_acceptance._javascript_index('throw new Error("must not execute"); assert.ok(true);')
         self.assertEqual(len(parsed["assertions"]), 1)
 
+    def test_a_parser_that_outlives_its_bound_is_a_host_refusal_not_a_ledger_error(self):
+        # 2026-11-19: under host load the parse passed its bound and the ledger
+        # reported L02 for sources that parse in a second. A timeout is the host
+        # refusing (75 at the CLI, named by _environment_failure.py), never L02.
+        import contextlib
+        import io
+        from unittest import mock
+        import _environment_failure
+        slow = subprocess.TimeoutExpired(["node"], check_session_acceptance.JAVASCRIPT_PARSE_BOUND_SECONDS)
+        with mock.patch.object(check_session_acceptance.subprocess, "run", side_effect=slow):
+            with self.assertRaises(check_session_acceptance.HostRefused) as raised:
+                check_session_acceptance._javascript_index('// slow parser fixture\nassert.ok(true);')
+            with mock.patch.object(check_session_acceptance, "_load", return_value={}), \
+                    mock.patch.object(check_session_acceptance, "committed_registry", return_value={}), \
+                    mock.patch.object(check_session_acceptance, "ledger_errors", side_effect=raised.exception), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(check_session_acceptance.main([]), 75)
+        self.assertNotIsInstance(raised.exception, check_session_acceptance.Refused)
+        self.assertIsNotNone(_environment_failure.classify(f"Traceback\nHostRefused: {raised.exception}\n"))
+        self.assertGreaterEqual(check_session_acceptance.JAVASCRIPT_PARSE_BOUND_SECONDS, 300)
+
 
 if __name__ == "__main__":
     unittest.main()

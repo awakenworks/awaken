@@ -20,6 +20,59 @@ valid_lsn() {
   [[ "$1" =~ ^[0-9A-F]+/[0-9A-F]+$ ]]
 }
 
+# Every oracle comparison names itself: a bare `test` under `set -e` ends the
+# drill with status 1 and no cause, which hides which recovery rule broke.
+expect_equal() {
+  local label=$1 expected=$2 actual=$3
+  [ "$actual" = "$expected" ] && return 0
+  echo "recovery drill: $label: expected '$expected', got '$actual'" >&2
+  if [ -n "${RESTORE_CONTAINER:-}" ] \
+    && docker inspect "$RESTORE_CONTAINER" >/dev/null 2>&1; then
+    docker logs "$RESTORE_CONTAINER" >&2 2>&1 || true
+  fi
+  return 1
+}
+
+wait_for_restore_promotion() {
+  local container=$1 recovering
+  # Hot standby can serve read-only queries before reaching the recovery target.
+  for _ in $(seq 1 120); do
+    if recovering=$(docker exec "$container" psql -U postgres -d awaken -tAc \
+      'SELECT pg_is_in_recovery()' 2>/dev/null | tr -d '[:space:]') \
+      && [ "$recovering" = f ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+self_test_promotion() (
+  local attempt=0 promote=1
+  docker() {
+    case "$attempt:$promote" in
+      0:*) printf ' f\n'; return 73 ;;
+      2:*) printf '\n' ;;
+      3:1) printf ' f\n' ;;
+      *) printf ' t\n' ;;
+    esac
+  }
+  sleep() { attempt=$((attempt + 1)); }
+
+  # C1 probe exits successfully, C2 exact normalized false, C3 budget remains.
+  # R1 C1+C2 => ready. R2 nonzero with false, true or empty => keep polling.
+  # R3 no successful false within the budget => refuse before recovery reads.
+  wait_for_restore_promotion fixture
+  expect_equal 'first successful promotion probe' 3 "$attempt"
+  attempt=0
+  promote=0
+  if wait_for_restore_promotion fixture; then
+    echo 'recovery drill: an unpromoted fixture was admitted' >&2
+    return 1
+  fi
+  expect_equal 'exhausted promotion budget' 120 "$attempt"
+)
+
 self_test() {
   # Cause/effect graph: C1 a syntactically valid PostgreSQL LSN is supplied;
   # C2 a malformed/empty/shell-shaped value is supplied. Effects: E1 only C1
@@ -30,6 +83,12 @@ self_test() {
   ! valid_lsn ''
   ! valid_lsn '0/16b6c50'
   ! valid_lsn "0/1'\nshared_preload_libraries='bad"
+  # C3 equal values pass silently; C4 a mismatch fails and names the rule.
+  expect_equal self-test same same
+  local refused
+  refused=$(expect_equal self-test-rule want got 2>&1) && return 1
+  [[ "$refused" == *"self-test-rule: expected 'want', got 'got'"* ]]
+  self_test_promotion
   python3 "$(dirname "${BASH_SOURCE[0]}")/test_postgres_recovery_root.py"
 }
 
@@ -168,11 +227,13 @@ docker run --rm --network "container:$OBJECT_CONTAINER" \
     mc cp source/awaken-recovery/awaken-recovery.tgz \
       /recovery/downloaded-awaken-recovery.tgz >/dev/null
   '
-test "$(sha256sum "$DOWNLOADED" | awk '{print $1}')" = "$BUNDLE_SHA256"
+expect_equal "downloaded bundle digest" "$BUNDLE_SHA256" \
+  "$(sha256sum "$DOWNLOADED" | awk '{print $1}')"
 
 mkdir -p "$RECOVERY_ROOT/restore"
 tar -C "$RECOVERY_ROOT/restore" -xzf "$DOWNLOADED"
-test "$(sed -n 's/^recovery_target_lsn=//p' "$RECOVERY_ROOT/restore/backup-manifest.txt")" = "$TARGET_LSN"
+expect_equal "manifest recovery target" "$TARGET_LSN" \
+  "$(sed -n 's/^recovery_target_lsn=//p' "$RECOVERY_ROOT/restore/backup-manifest.txt")"
 docker run --rm --user 0 \
   -v "$RECOVERY_MOUNT_ROOT/restore/base:/data" \
   -v "$RECOVERY_MOUNT_ROOT/restore/wal:/wal-archive" \
@@ -188,17 +249,10 @@ docker run -d --name "$RESTORE_CONTAINER" \
   -v "$RECOVERY_MOUNT_ROOT/restore/base:/var/lib/postgresql/data" \
   -v "$RECOVERY_MOUNT_ROOT/restore/wal:/wal-archive:ro" \
   "$POSTGRES_IMAGE" >/dev/null
-ready=0
-for _ in $(seq 1 120); do
-  if docker exec "$RESTORE_CONTAINER" pg_isready -U postgres -d awaken >/dev/null 2>&1; then
-    ready=1
-    break
-  fi
-  sleep 1
-done
-if [ "$ready" -ne 1 ]; then
+# Read only after the restore reaches its target and promotes.
+if ! wait_for_restore_promotion "$RESTORE_CONTAINER"; then
   docker logs "$RESTORE_CONTAINER" >&2
-  echo "restored PostgreSQL did not become ready" >&2
+  echo "restored PostgreSQL did not reach the recovery target and promote" >&2
   exit 1
 fi
 
@@ -209,19 +263,20 @@ fi
 ROWS=$(docker exec "$RESTORE_CONTAINER" psql -U postgres -d awaken -tAc \
   "SELECT string_agg(operation_id, ',' ORDER BY operation_id) FROM reliability_recovery_probe" \
   | tr -d '[:space:]')
-test "$ROWS" = "at-target,base"
+expect_equal "R1/R2 restored operations" "at-target,base" "$ROWS"
 RESTORED_KEY=$(docker exec "$RESTORE_CONTAINER" psql -U postgres -d awaken -tAc \
   "SELECT object_key FROM reliability_recovery_probe WHERE operation_id = 'at-target'" \
   | tr -d '[:space:]')
 RESTORED_SHA256=$(docker exec "$RESTORE_CONTAINER" psql -U postgres -d awaken -tAc \
   "SELECT object_sha256 FROM reliability_recovery_probe WHERE operation_id = 'at-target'" \
   | tr -d '[:space:]')
-test "$RESTORED_KEY" = "$CONTENT_KEY"
-test "$RESTORED_SHA256" = "$CONTENT_SHA256"
+expect_equal "R1 restored object key" "$CONTENT_KEY" "$RESTORED_KEY"
+expect_equal "R1 restored object digest" "$CONTENT_SHA256" "$RESTORED_SHA256"
 docker run --rm --network "container:$OBJECT_CONTAINER" \
   -v "$RECOVERY_MOUNT_ROOT:/recovery" --entrypoint /bin/sh "$MC_IMAGE" -ec \
   "mc alias set restored http://127.0.0.1:9000 minioadmin minioadmin >/dev/null
    mc cp restored/awaken-blobs-restored/$CONTENT_KEY /recovery/restored-content.txt >/dev/null"
-test "$(sha256sum "$RESTORED_CONTENT" | awk '{print $1}')" = "$RESTORED_SHA256"
+expect_equal "R3 restored object content" "$RESTORED_SHA256" \
+  "$(sha256sum "$RESTORED_CONTENT" | awk '{print $1}')"
 
 echo "✓ PostgreSQL PITR restored the target prefix and exact immutable object"

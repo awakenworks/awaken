@@ -681,487 +681,658 @@ if [ -n "$tlapm_bin" ] && [ -x "$tlapm_bin" ]; then
     echo "unexpected TLAPM version: $actual_tlapm_version" >&2
     exit 1
   fi
-  run_admitted_phase "$formal_phase_budget" "$tlapm_bin" -I formal/tla formal/tla/RuntimeSystemProof.tla
-  run_admitted_phase "$formal_phase_budget" "$tlapm_bin" -I formal/tla formal/tla/RuntimeImplementationProof.tla
-  run_admitted_phase "$formal_phase_budget" "$tlapm_bin" -I formal/tla formal/tla/ThreadCommitProjectionProof.tla
-  run_admitted_phase "$formal_phase_budget" "$tlapm_bin" -I formal/tla formal/tla/WorkQueueProof.tla
-  run_admitted_phase "$formal_phase_budget" "$tlapm_bin" -I formal/tla formal/tla/SessionActivityProof.tla
-  run_admitted_phase "$formal_phase_budget" "$tlapm_bin" -I formal/tla formal/tla/SessionRootProof.tla
-  run_admitted_phase "$formal_phase_budget" "$tlapm_bin" -I formal/tla formal/tla/SessionStartRootProof.tla
-  run_admitted_phase "$formal_phase_budget" "$tlapm_bin" -I formal/tla formal/tla/SessionOwnershipProof.tla
-  run_admitted_phase "$formal_phase_budget" "$tlapm_bin" -I formal/tla formal/tla/SessionNetworkPolicyProof.tla
-  run_admitted_phase "$formal_phase_budget" "$tlapm_bin" -I formal/tla formal/tla/LiveInboxProof.tla
-  run_admitted_phase "$formal_phase_budget" "$tlapm_bin" -I formal/tla formal/tla/ServiceLifecycleProof.tla
-  run_admitted_phase "$formal_phase_budget" "$tlapm_bin" -I formal/tla formal/tla/ObservationReconcileProof.tla
-  run_admitted_phase "$formal_phase_budget" "$tlapm_bin" -I formal/tla formal/tla/ExecutableProjectionRefreshProof.tla
+  tlaps_modules=(
+    formal/tla/RuntimeSystemProof.tla
+    formal/tla/RuntimeImplementationProof.tla
+    formal/tla/ThreadCommitProjectionProof.tla
+    formal/tla/WorkQueueProof.tla
+    formal/tla/SessionActivityProof.tla
+    formal/tla/SessionRootProof.tla
+    formal/tla/SessionStartRootProof.tla
+    formal/tla/SessionOwnershipProof.tla
+    formal/tla/SessionNetworkPolicyProof.tla
+    formal/tla/LiveInboxProof.tla
+    formal/tla/ServiceLifecycleProof.tla
+    formal/tla/ObservationReconcileProof.tla
+    formal/tla/ExecutableProjectionRefreshProof.tla
+  )
+  tlaps_jobs="${AWAKEN_TLAPS_JOBS:-4}"
+  [[ "$tlaps_jobs" =~ ^[1-9][0-9]*$ ]] || { echo "AWAKEN_TLAPS_JOBS must be a positive integer, got $tlaps_jobs" >&2; exit 2; }
+  if [ "$tlaps_jobs" -eq 1 ]; then
+    for tlaps_module in "${tlaps_modules[@]}"; do
+      run_admitted_phase "$formal_phase_budget" "$tlapm_bin" -I formal/tla "$tlaps_module"
+    done
+  else
+    tlaps_dir="$formal_tmp_root/tlaps-proofs"
+    mkdir -p "$tlaps_dir"
+    tlaps_pids=()
+    tlaps_first=0
+    for tlaps_idx in "${!tlaps_modules[@]}"; do
+      while [ "${#tlaps_pids[@]}" -ge "$tlaps_jobs" ]; do
+        tlaps_alive=()
+        for tlaps_pid in "${tlaps_pids[@]}"; do
+          if kill -0 "$tlaps_pid" 2>/dev/null; then
+            tlaps_alive+=("$tlaps_pid")
+          fi
+        done
+        tlaps_pids=("${tlaps_alive[@]}")
+        [ "${#tlaps_pids[@]}" -lt "$tlaps_jobs" ] || sleep 0.1
+      done
+      tlaps_module="${tlaps_modules[$tlaps_idx]}"
+      (
+        set +e
+        run_admitted_phase "$formal_phase_budget" "$tlapm_bin" -I formal/tla "$tlaps_module" \
+          > "$tlaps_dir/$tlaps_idx.log" 2>&1
+        printf '%s\n' "$?" > "$tlaps_dir/$tlaps_idx.status"
+      ) &
+      tlaps_pids+=("$!")
+    done
+    for tlaps_pid in "${tlaps_pids[@]}"; do
+      wait "$tlaps_pid" || true
+    done
+    for tlaps_idx in "${!tlaps_modules[@]}"; do
+      tlaps_module="${tlaps_modules[$tlaps_idx]}"
+      tlaps_code="$(cat "$tlaps_dir/$tlaps_idx.status" 2>/dev/null || echo 1)"
+      echo "-> TLAPS $tlaps_module (exit $tlaps_code)"
+      cat "$tlaps_dir/$tlaps_idx.log" 2>/dev/null || true
+      if [ "$tlaps_code" -ne 0 ] && [ "$tlaps_first" -eq 0 ]; then
+        tlaps_first="$tlaps_code"
+      fi
+    done
+    if [ "$tlaps_first" -ne 0 ]; then
+      exit "$tlaps_first"
+    fi
+  fi
 else
   echo "skipped TLAPS: set TLAPM_BIN or install tlapm"
   missing=1
 fi
 
+# TLC models are independent: each owns its -metadir and reads only its own
+# module and configuration. Run serially they took 6177 s of a 9527 s formal
+# group (2026-11-19), most of it 153 one-worker JVMs waiting on each other.
+# tlc_model queues one model's exact command; tlc_run_queue runs the queue.
+# A model under run_with_deadline was qualified against its budget running
+# alone, so those run first, one at a time, exactly as before. Then two lanes
+# run together: the models authored with -workers -- the long, multi-threaded,
+# large-heap ones -- one at a time, so at most one big JVM heap exists at any
+# moment as before; and every other model on AWAKEN_TLC_JOBS-1 concurrent JVMs
+# (most finish in under 10 s). Each JVM still enters host admission through the
+# phase java adapter. Every model's output is replayed in authored order and
+# the first failing model's own status fails the gate. Coverage is unchanged;
+# AWAKEN_TLC_JOBS=1 reproduces the serial run.
+# A pr-tier run also skips a model whose every input -- its .tla/.cfg and the
+# modules they reach, the jar, the JVM, its arguments -- matches a recorded
+# pass (scripts/ci/tlc_verdicts.py): that is the same proof, so the batch pays
+# only for the models it changed. A model that runs and passes records its key.
+# The full tier and AWAKEN_TLC_VERDICTS=0 never read the store, and a plan that
+# cannot be made runs every model.
+tlc_queue=()
+tlc_model() {
+  local command
+  printf -v command '%q ' "$@"
+  tlc_queue+=("$command")
+}
+tlc_run_queue() {
+  local default_tlc_jobs=4 detected_cpus
+  if command -v nproc >/dev/null 2>&1; then
+    detected_cpus="$(nproc 2>/dev/null || echo 16)"
+    if [[ "$detected_cpus" =~ ^[0-9]+$ ]] && [ "$detected_cpus" -gt 0 ]; then
+      default_tlc_jobs=$(( detected_cpus / 4 ))
+      [ "$default_tlc_jobs" -ge 4 ] || default_tlc_jobs=4
+      [ "$default_tlc_jobs" -le 6 ] || default_tlc_jobs=6
+    fi
+  fi
+  local jobs="${AWAKEN_TLC_JOBS:-$default_tlc_jobs}" directory="$formal_tmp_root/tlc-models" index status first=0 failed="" key config
+  local -a heavy=() order=() running=() alive=() verdict=() passed=()
+  local -A reused=()
+  [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || { echo "AWAKEN_TLC_JOBS must be a positive integer, got $jobs" >&2; exit 2; }
+  mkdir -p "$directory"
+  if [ "$formal_tier" = pr ] && [ "${AWAKEN_TLC_VERDICTS:-1}" != 0 ]; then
+    mapfile -t verdict < <(printf '%s\n' "${tlc_queue[@]}" | python3 scripts/ci/tlc_verdicts.py plan \
+      --state-root "$tlc_state_root" --java "${original_java:-$(command -v java)}" || true)
+    [ "${#verdict[@]}" -eq "${#tlc_queue[@]}" ] || verdict=()
+  fi
+  for index in "${!verdict[@]}"; do
+    read -r key status config <<< "${verdict[$index]}"
+    if [ "$status" = hit ]; then
+      reused[$index]=1
+      echo "TLC verdict reused: $config passed before with identical inputs (key ${key:0:16})" > "$directory/$index.log"
+      echo 0 > "$directory/$index.status"
+    fi
+  done
+  for index in "${!tlc_queue[@]}"; do
+    if [ -n "${reused[$index]:-}" ]; then
+      continue
+    elif [[ "${tlc_queue[$index]}" == "run_with_deadline "* ]]; then
+      (
+        set +e
+        eval "${tlc_queue[$index]}" > "$directory/$index.log" 2>&1
+        printf '%s\n' "$?" > "$directory/$index.status"
+      )
+    elif [[ "${tlc_queue[$index]}" == *" -workers "* ]]; then
+      heavy+=("$index")
+    fi
+  done
+  for index in "${!tlc_queue[@]}"; do
+    [[ -n "${reused[$index]:-}" || "${tlc_queue[$index]}" == "run_with_deadline "* \
+      || "${tlc_queue[$index]}" == *" -workers "* ]] || order+=("$index")
+  done
+  # One lane for the large-heap models; with one job they simply run first.
+  if [ "$jobs" -eq 1 ]; then
+    order=("${heavy[@]}" "${order[@]}")
+  elif [ "${#heavy[@]}" -gt 0 ]; then
+    (
+      set +e
+      for index in "${heavy[@]}"; do
+        eval "${tlc_queue[$index]}" > "$directory/$index.log" 2>&1
+        printf '%s\n' "$?" > "$directory/$index.status"
+      done
+    ) &
+    jobs=$((jobs - 1))
+  fi
+  for index in "${order[@]}"; do
+    while [ "${#running[@]}" -ge "$jobs" ]; do
+      wait -n "${running[@]}" || true
+      alive=()
+      for status in "${running[@]}"; do kill -0 "$status" 2>/dev/null && alive+=("$status"); done
+      running=("${alive[@]}")
+    done
+    (
+      set +e
+      eval "${tlc_queue[$index]}" > "$directory/$index.log" 2>&1
+      printf '%s\n' "$?" > "$directory/$index.status"
+    ) &
+    running+=("$!")
+  done
+  wait
+  for index in "${!tlc_queue[@]}"; do
+    cat "$directory/$index.log"
+    status="$(cat "$directory/$index.status" 2>/dev/null || echo 1)"
+    if [ "$status" != 0 ] && [ "$first" = 0 ]; then
+      first="$status"; failed="${tlc_queue[$index]}"
+    elif [ "$status" = 0 ] && [ -z "${reused[$index]:-}" ] && [ -n "${verdict[$index]:-}" ]; then
+      read -r key status config <<< "${verdict[$index]}"
+      [ "$key" = - ] || passed+=("$key $config")
+    fi
+  done
+  if [ "${#verdict[@]}" -gt 0 ]; then
+    echo "TLC: ${#tlc_queue[@]} models, ${#reused[@]} reused from recorded passes, $((${#tlc_queue[@]} - ${#reused[@]})) checked"
+    [ "${#passed[@]}" -eq 0 ] || printf '%s\n' "${passed[@]}" | python3 scripts/ci/tlc_verdicts.py record || true
+  fi
+  tlc_queue=()
+  if [ "$first" != 0 ]; then
+    formal_failure_kind="execution-failed"
+    formal_failure_stage="tlc"
+    formal_failure_subject="$(printf '%s' "$failed" | grep -oE 'formal/tla/[A-Za-z0-9]+\.cfg' | head -1 || true)"
+    echo "TLC model failed (exit $first): $failed" >&2
+    exit "$first"
+  fi
+}
 if [ "$tlc_available" -eq 1 ]; then
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-run-budget-admission" \
     -config formal/tla/SessionRunBudgetAdmission.cfg formal/tla/SessionRunBudgetAdmission.tla
   # The standalone instance loads the canonical transition owner from
   # formal/tla/RunIngressKernel.tla; TLC checks that composition through this
   # one configuration rather than maintaining a second kernel configuration.
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/run-ingress" \
     -config formal/tla/RunIngress.cfg formal/tla/RunIngress.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/commit-epoch-guard" \
     -config formal/tla/CommitEpochGuard.cfg formal/tla/CommitEpochGuard.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/dream-cleanup-boundary" \
     -config formal/tla/DreamCleanupBoundary.cfg \
     formal/tla/DreamCleanupBoundary.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/thread-state" \
     -config formal/tla/ThreadState.cfg formal/tla/ThreadState.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" -workers 8 \
     -metadir "$tlc_state_root/store-history" \
     -config formal/tla/StoreHistory.cfg formal/tla/StoreHistory.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/S3Publication" \
     -config formal/tla/S3Publication.cfg formal/tla/S3Publication.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/S3Reachability" \
     -config formal/tla/S3Reachability.cfg formal/tla/S3Reachability.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/S3DispatchDiscovery" \
     -config formal/tla/S3DispatchDiscovery.cfg formal/tla/S3DispatchDiscovery.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/S3ClaimRouteRetention" \
     -config formal/tla/S3ClaimRouteRetention.cfg formal/tla/S3ClaimRouteRetention.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/work-queue" \
     -config formal/tla/WorkQueue.cfg formal/tla/WorkQueue.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-activity" \
     -config formal/tla/SessionActivity.cfg formal/tla/SessionActivity.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-history-storage" \
     -config formal/tla/SessionHistoryStorage.cfg formal/tla/SessionHistoryStorage.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-root" \
     -config formal/tla/SessionRoot.cfg formal/tla/SessionRoot.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-event-protocol" \
     -config formal/tla/SessionEventProtocol.cfg \
     formal/tla/SessionEventProtocol.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/delegation" \
     -config formal/tla/Delegation.cfg formal/tla/Delegation.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/tool-batch" \
     -config formal/tla/ToolBatch.cfg formal/tla/ToolBatch.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/tool-schedule" \
     -config formal/tla/ToolSchedule.cfg formal/tla/ToolSchedule.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/runtime-system" \
     -config formal/tla/RuntimeSystem.cfg formal/tla/RuntimeSystem.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/runtime-implementation" \
     -config formal/tla/RuntimeImplementation.cfg formal/tla/RuntimeImplementation.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/thread-commit-projection" \
     -config formal/tla/ThreadCommitProjection.cfg formal/tla/ThreadCommitProjection.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/remote-tool" \
     -config formal/tla/RemoteTool.cfg formal/tla/RemoteTool.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/remote-attempt" \
     -config formal/tla/RemoteAttempt.cfg formal/tla/RemoteAttempt.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/authz-kernel" \
     -config formal/tla/AuthzKernel.cfg formal/tla/AuthzKernel.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-ownership" \
     -config formal/tla/SessionOwnership.cfg formal/tla/SessionOwnership.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-deletion" \
     -config formal/tla/SessionDeletion.cfg formal/tla/SessionDeletion.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-deletion-unconfirmed" \
     -config formal/tla/SessionDeletionUnconfirmed.cfg formal/tla/SessionDeletion.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/workspace-path-projection" \
     -config formal/tla/WorkspacePathProjection.cfg \
     formal/tla/WorkspacePathProjection.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-runtime-projection" \
     -config formal/tla/SessionRuntimeProjection.cfg \
     formal/tla/SessionRuntimeProjection.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-runtime-projection-opening" \
     -config formal/tla/SessionRuntimeProjectionOpening.cfg \
     formal/tla/SessionRuntimeProjection.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-environment-projection" \
     -config formal/tla/SessionEnvironmentProjection.cfg \
     formal/tla/SessionEnvironmentProjection.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-environment-convergence" \
     -config formal/tla/SessionEnvironmentConvergence.cfg \
     formal/tla/SessionEnvironmentProjection.tla
-  java -Djava.io.tmpdir="$tlc_state_root" -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -Djava.io.tmpdir="$tlc_state_root" -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-environment-terminal-owner" \
     -config formal/tla/SessionEnvironmentTerminalOwner.cfg \
     formal/tla/SessionEnvironmentProjection.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" -workers 8 \
     -metadir "$tlc_state_root/managed-projection-publish" \
     -config formal/tla/ManagedProjectionPublish.cfg \
     formal/tla/ManagedProjectionPublish.tla
-  java -Djava.io.tmpdir="$tlc_state_root" -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -Djava.io.tmpdir="$tlc_state_root" -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/managed-projection-inputs" \
     -config formal/tla/ManagedProjectionPublishInputs.cfg \
     formal/tla/ManagedProjectionPublish.tla
-  java -Djava.io.tmpdir="$tlc_state_root" -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -Djava.io.tmpdir="$tlc_state_root" -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/managed-projection-topology" \
     -config formal/tla/ManagedProjectionPublishTopology.cfg \
     formal/tla/ManagedProjectionPublish.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/agent-message-protocol" \
     -config formal/tla/AgentMessageProtocol.cfg \
     formal/tla/AgentMessageProtocol.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/agent-message-protocol-early-receipt" \
     -config formal/tla/AgentMessageProtocolEarlyReceipt.cfg \
     formal/tla/AgentMessageProtocol.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/agent-message-protocol-late-receipt-recovery" \
     -config formal/tla/AgentMessageProtocolLateReceiptRecovery.cfg \
     formal/tla/AgentMessageProtocol.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/tool-permission-policy" \
     -config formal/tla/ToolPermissionPolicy.cfg \
     formal/tla/ToolPermissionPolicy.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-network-policy" \
     -config formal/tla/SessionNetworkPolicy.cfg formal/tla/SessionNetworkPolicy.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/circuit-breaker" \
     -config formal/tla/CircuitBreaker.cfg formal/tla/CircuitBreaker.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/config-cas" \
     -config formal/tla/AggregateCAS.cfg formal/tla/AggregateCAS.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/deployment-cas" \
     -config formal/tla/DeploymentCAS.cfg formal/tla/DeploymentCAS.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/live-inbox" \
     -config formal/tla/LiveInbox.cfg formal/tla/LiveInbox.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/service-lifecycle" \
     -config formal/tla/ServiceLifecycle.cfg formal/tla/ServiceLifecycle.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/observation-reconcile" \
     -config formal/tla/ObservationReconcile.cfg formal/tla/ObservationReconcile.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/executable-projection-refresh" \
     -config formal/tla/ExecutableProjectionRefresh.cfg \
     formal/tla/ExecutableProjectionRefresh.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/checkpoint-recovery" \
     -config formal/tla/CheckpointRecovery.cfg formal/tla/CheckpointRecovery.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/background-task" \
     -config formal/tla/BackgroundTask.cfg formal/tla/BackgroundTask.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/sandbox-control-publication" \
     -config formal/tla/SandboxControlPublication.cfg \
     formal/tla/SandboxControlPublication.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/memory-invalidation-lifecycle" \
     -config formal/tla/MemoryInvalidationLifecycle.cfg \
     formal/tla/MemoryInvalidationLifecycle.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/memory-participant-ownership" \
     -config formal/tla/MemoryParticipantOwnership.cfg \
     formal/tla/MemoryParticipantOwnership.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/memory-extraction" \
     -config formal/tla/MemoryExtraction.cfg \
     formal/tla/MemoryExtraction.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/eval-evidence" \
     -config formal/tla/EvalEvidence.cfg formal/tla/EvalEvidence.tla
   run_required_rust_tests -p awaken-eval --lib \
     outcome_judge::tests::eval_evidence_decision_table_cross_checks_frozen_complete_model --locked -- --exact
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/webhook-outbox" \
     -config formal/tla/WebhookOutbox.cfg formal/tla/WebhookOutbox.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/webhook-subscription" \
     -config formal/tla/WebhookSubscription.cfg formal/tla/WebhookSubscription.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/registration-intent" \
     -config formal/tla/RegistrationIntent.cfg formal/tla/RegistrationIntent.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/erasure-saga" \
     -config formal/tla/ErasureSaga.cfg formal/tla/ErasureSaga.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/credential-creation" \
     -config formal/tla/CredentialCreation.cfg formal/tla/CredentialCreation.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/memory-cas" \
     -config formal/tla/MemoryCAS.cfg formal/tla/MemoryCAS.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/memory-cas-copy" \
     -config formal/tla/MemoryCASCopy.cfg formal/tla/MemoryCAS.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/memory-retention" \
     -config formal/tla/MemoryCASRetention.cfg formal/tla/MemoryCAS.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/local-process-lifecycle" \
     -config formal/tla/LocalProcessLifecycle.cfg formal/tla/LocalProcessLifecycle.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/local-process-scope" \
     -config formal/tla/LocalProcessScope.cfg formal/tla/LocalProcessLifecycle.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/local-process-boundary" \
     -config formal/tla/LocalProcessBoundary.cfg formal/tla/LocalProcessLifecycle.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/local-process-renewal" \
     -config formal/tla/LocalProcessRenewal.cfg formal/tla/LocalProcessLifecycle.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/local-process-recovery" \
     -config formal/tla/LocalProcessRecovery.cfg formal/tla/LocalProcessRecovery.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/local-process-refresh" \
     -config formal/tla/LocalProcessRefresh.cfg formal/tla/LocalProcessRefresh.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/local-repository-effect" \
     -config formal/tla/LocalRepositoryEffect.cfg formal/tla/LocalRepositoryEffect.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/local-process-deadline" \
     -config formal/tla/LocalProcessDeadline.cfg formal/tla/LocalProcessDeadline.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" -workers 8 \
     -metadir "$tlc_state_root/session-execution-binding" \
     -config formal/tla/SessionExecutionBinding.cfg formal/tla/SessionExecutionBinding.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-execution-replacement" \
     -config formal/tla/SessionExecutionReplacement.cfg formal/tla/SessionExecutionReplacement.tla
   # The same complete four-generation baseline is first qualified by the
   # mutation runner at this budget. A deadline exit is a failed formal gate,
   # never evidence that the model was fully explored.
-  run_with_deadline 1800 java -Djava.io.tmpdir="$tlc_state_root" -Xmx4096m -XX:+UseParallelGC \
+  tlc_model run_with_deadline 1800 java -Djava.io.tmpdir="$tlc_state_root" -Xmx4096m -XX:+UseParallelGC \
     -jar "$tla_jar" -workers 8 \
     -metadir "$tlc_state_root/session-execution-replacement-chain" \
     -config formal/tla/SessionExecutionReplacementChain.cfg formal/tla/SessionExecutionReplacement.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/skill-version-pin" \
     -config formal/tla/SkillVersionPin.cfg formal/tla/SkillVersionPin.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/tool-result-protocol" \
     -config formal/tla/ToolResultProtocol.cfg formal/tla/ToolResultProtocol.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/worker-drain" \
     -config formal/tla/WorkerDrain.cfg formal/tla/WorkerDrain.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/worker-authority-evidence" \
     -config formal/tla/WorkerAuthorityEvidence.cfg formal/tla/WorkerAuthorityEvidence.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/worker-credential-liveness" \
     -config formal/tla/WorkerCredentialLiveness.cfg \
     formal/tla/WorkerCredentialLiveness.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/acp-local-binding-batch" \
     -config formal/tla/AcpLocalBindingBatch.cfg formal/tla/AcpLocalBindingBatch.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/acp-observation-refresh" \
     -config formal/tla/AcpObservationRefresh.cfg formal/tla/AcpObservationRefresh.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/acp-projected-binding-use" \
     -config formal/tla/AcpProjectedBindingUse.cfg formal/tla/AcpProjectedBindingUse.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/audit-commit" \
     -config formal/tla/AuditCommit.cfg formal/tla/AuditCommit.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/config-activation" \
     -config formal/tla/ConfigActivation.cfg formal/tla/ConfigActivation.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/inference-access-publication" \
     -config formal/tla/InferenceAccessPublication.cfg \
     formal/tla/InferenceAccessPublication.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/resource-binding-effect" \
     -config formal/tla/ResourceBindingEffect.cfg formal/tla/ResourceBindingEffect.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/agent-input-revision" \
     -config formal/tla/AgentInputRevision.cfg formal/tla/AgentInputRevision.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/outcome-lifecycle" \
     -config formal/tla/OutcomeLifecycle.cfg formal/tla/OutcomeLifecycle.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-resource-activation" \
     -config formal/tla/SessionResourceActivation.cfg \
     formal/tla/SessionResourceActivation.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-unmaterialized-cleanup" \
     -config formal/tla/SessionUnmaterializedCleanup.cfg formal/tla/SessionUnmaterializedCleanup.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-unmaterialized-cleanup-target" \
     -config formal/tla/SessionUnmaterializedCleanupTarget.cfg formal/tla/SessionUnmaterializedCleanup.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/resource-dispatch" \
     -config formal/tla/ResourceDispatch.cfg formal/tla/ResourceDispatch.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/resource-reclamation" \
     -config formal/tla/ResourceReclamation.cfg \
     formal/tla/ResourceReclamation.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/management-audit-intent" \
     -config formal/tla/ManagementAuditIntent.cfg formal/tla/ManagementAuditIntent.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/credential-inventory" \
     -config formal/tla/CredentialInventory.cfg formal/tla/CredentialInventory.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/managed-credential-creation" \
     -config formal/tla/ManagedCredentialCreation.cfg \
     formal/tla/ManagedCredentialCreation.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/verified-profile-admission" \
     -config formal/tla/VerifiedProfileAdmission.cfg formal/tla/VerifiedProfileAdmission.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" -workers 8 \
     -metadir "$tlc_state_root/managed-credential-rollout" \
     -config formal/tla/ManagedCredentialRollout.cfg \
     formal/tla/ManagedCredentialRollout.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/rollout-event-identity" \
     -config formal/tla/RolloutEventIdentity.cfg \
     formal/tla/RolloutEventIdentity.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/managed-vault-deletion" \
     -config formal/tla/ManagedVaultDeletion.cfg \
     formal/tla/ManagedVaultDeletion.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/mcp-server" \
     -config formal/tla/McpServer.cfg formal/tla/McpServer.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/mcp-credential-delivery" \
     -config formal/tla/McpCredentialDelivery.cfg \
     formal/tla/McpCredentialDelivery.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/worker-replacement" \
     -config formal/tla/WorkerReplacement.cfg formal/tla/WorkerReplacement.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/acp-boundary" \
     -config formal/tla/AcpBoundary.cfg formal/tla/AcpBoundary.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/credential-effect-boundary" \
     -config formal/tla/CredentialEffectBoundary.cfg \
     formal/tla/CredentialEffectBoundary.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" -workers 8 \
     -metadir "$tlc_state_root/session-realization-mutex" \
     -config formal/tla/SessionRealizationMutex.cfg \
     formal/tla/SessionRealizationMutex.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-realization-publication" \
     -config formal/tla/SessionRealizationPublication.cfg formal/tla/SessionRealizationMutex.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-realization-renewal" \
     -config formal/tla/SessionRealizationRenewal.cfg formal/tla/SessionRealizationMutex.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-realization-authority" \
     -config formal/tla/SessionRealizationAuthority.cfg formal/tla/SessionRealizationAuthority.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-realization-continuation" \
     -config formal/tla/SessionRealizationContinuation.cfg formal/tla/SessionRealizationContinuation.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/worker-authority-exit" \
     -config formal/tla/WorkerAuthorityExit.cfg formal/tla/WorkerAuthorityExit.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/worker-execution-authority" \
     -config formal/tla/WorkerExecutionAuthority.cfg formal/tla/WorkerExecutionAuthority.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/credential-rotation-workflow" \
     -config formal/tla/CredentialRotationWorkflow.cfg \
     formal/tla/CredentialRotationWorkflow.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/credential-rotation-workflow-reachability" \
     -config formal/tla/CredentialRotationWorkflowReachability.cfg \
     formal/tla/CredentialRotationWorkflow.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/deployment-execution-workflow" \
     -config formal/tla/DeploymentExecutionWorkflow.cfg \
     formal/tla/DeploymentExecutionWorkflow.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/deployment-execution-workflow-reachability" \
     -config formal/tla/DeploymentExecutionWorkflowReachability.cfg \
     formal/tla/DeploymentExecutionWorkflow.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/resource-lifecycle-workflow" \
     -config formal/tla/ResourceLifecycleWorkflow.cfg \
     formal/tla/ResourceLifecycleWorkflow.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/resource-lifecycle-workflow-reachability" \
     -config formal/tla/ResourceLifecycleWorkflowReachability.cfg \
     formal/tla/ResourceLifecycleWorkflow.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -workers auto \
     -metadir "$tlc_state_root/session-run-protocol" \
     -config formal/tla/SessionRunProtocol.cfg formal/tla/SessionRunProtocol.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-run-retirement" \
     -config formal/tla/SessionRunProtocolRetirement.cfg formal/tla/SessionRunProtocol.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-run-resolution" \
     -config formal/tla/SessionRunProtocolResolution.cfg formal/tla/SessionRunProtocol.tla
-  run_with_deadline 600 java -Djava.io.tmpdir="$tlc_state_root" -Xmx4096m -XX:+UseParallelGC \
+  tlc_model run_with_deadline 600 java -Djava.io.tmpdir="$tlc_state_root" -Xmx4096m -XX:+UseParallelGC \
     -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-run-commit-observation" \
     -config formal/tla/SessionRunCommitObservation.cfg formal/tla/SessionRunProtocol.tla
-  run_with_deadline 300 java -Djava.io.tmpdir="$tlc_state_root" -Xmx2048m -XX:+UseParallelGC \
+  tlc_model run_with_deadline 300 java -Djava.io.tmpdir="$tlc_state_root" -Xmx2048m -XX:+UseParallelGC \
     -jar "$tla_jar" -workers 4 \
     -metadir "$tlc_state_root/session-run-stop-evidence" \
     -config formal/tla/SessionRunStopEvidence.cfg formal/tla/SessionRunStopEvidence.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/terminal-reconciliation-scan" \
     -config formal/tla/TerminalReconciliationScan.cfg formal/tla/TerminalReconciliationScan.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/dispatch-maintenance-scheduling" \
     -config formal/tla/DispatchMaintenanceScheduling.cfg formal/tla/DispatchMaintenanceScheduling.tla
   # The complete three-generation/two-container configuration exceeded 300s
   # at 1024MiB/one worker; it completes in under a minute at this budget.
-  run_with_deadline 300 java -Djava.io.tmpdir="$tlc_state_root" -Xmx4096m -XX:+UseParallelGC \
+  tlc_model run_with_deadline 300 java -Djava.io.tmpdir="$tlc_state_root" -Xmx4096m -XX:+UseParallelGC \
     -jar "$tla_jar" -workers 8 \
     -metadir "$tlc_state_root/k8s-process-observation" \
     -config formal/tla/K8sProcessObservation.cfg formal/tla/K8sProcessObservation.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-run-cancellation" \
     -config formal/tla/SessionRunProtocolCancellation.cfg formal/tla/SessionRunProtocol.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -workers auto \
     -metadir "$tlc_state_root/session-thread-tool-composition" \
     -config formal/tla/SessionThreadToolComposition.cfg \
     formal/tla/SessionThreadToolComposition.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -workers auto \
     -metadir "$tlc_state_root/session-start-protocol" \
     -config formal/tla/SessionStartProtocol.cfg \
     formal/tla/SessionStartProtocol.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -workers auto \
     -metadir "$tlc_state_root/session-start-protocol-reachability" \
     -config formal/tla/SessionStartProtocolReachability.cfg \
     formal/tla/SessionStartProtocol.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -workers auto \
     -metadir "$tlc_state_root/remote-worker-protocol" \
     -config formal/tla/RemoteWorkerProtocol.cfg formal/tla/RemoteWorkerProtocol.tla
-  java -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -workers auto \
     -metadir "$tlc_state_root/remote-worker-registration" \
     -config formal/tla/RemoteWorkerProtocolRegistration.cfg formal/tla/RemoteWorkerProtocol.tla
   for retirement_config in RetainedWorkerRetirement RetainedWorkerRetirementPrepared \
       RetainedWorkerRetirementUnknown RetainedWorkerRetirementLive; do
-    java -XX:+UseParallelGC -jar "$tla_jar" \
+    tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
       -metadir "$tlc_state_root/$retirement_config" \
       -config "formal/tla/$retirement_config.cfg" formal/tla/RetainedWorkerRetirement.tla
   done
+  tlc_run_queue
   # Model mutation adequacy for the critical authority models (leases,
   # fences, budgets, credentials, erasure) runs in the full tier only: each
   # family re-checks its green baseline, then requires every guard-removing

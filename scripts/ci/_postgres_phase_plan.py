@@ -22,7 +22,6 @@ ROOT = Path(__file__).resolve().parents[2]
 SELECTOR = "scripts/ci/service_suites.toml"
 ENVIRONMENT = (("AWAKEN_CRASH_BACKEND", "postgres"), ("AWAKEN_SESSION_PERF_ROOTS", "100000"))
 
-
 @dataclass(frozen=True)
 class PostgresPhase:
     selector: str
@@ -132,11 +131,21 @@ def self_test(root: Path) -> None:
     selectors = ("backend_parity", "work_store_evidence", "http_transport_evidence",
                  "critical_durability_evidence", "storage_observation_evidence", "resources_evidence", "storage_evidence")
     phases = read_phases(root, selectors)
-    assert len(phases) == 44, "P6 current required selector inventory"
+    assert len(phases) == 46, "P6 current required selector inventory"
+    # P6 adds the distinct Control HTTP and process participant owners while
+    # retaining every Main phase. The original writer row owns five Main causes,
+    # exact factory affinity and three retained-source/File laws. No broad suite may
+    # select those cases again (or accidentally select ignored pool cases).
+    # P10 also selects the two existing archive/dependency-read cases on this
+    # same exact prefix. Keeping them unselected cannot qualify their cap1 law.
+    claimed = [phase for phase in phases
+               if "runtime_authority::claimed_commit_tests::selected_postgres_" in phase.arguments]
+    assert len(claimed) == 1 and claimed[0].package == "awaken-coordinator", "P10 exact writer owner"
+    assert sum(word.startswith("--require-case=") for word in claimed[0].arguments) == 11, "P10 atomic writer, source-pair, retained effects and dependency archive/read causes"
     startup = [phase for phase in phases if phase.package == "awaken-process-startup"]
-    # P7 old binding/pool phases and the new conditional Work phase are three
-    # independently required commands; none may be collapsed into another.
-    assert len(startup) == 3 and len({phase.arguments for phase in startup}) == 3, "P7 distinct process bootstrap phases"
+    # P7 binding, pool, conditional Work and retained participant commands each
+    # prove a different original owner; none may replace another.
+    assert len(startup) == 4 and len({phase.arguments for phase in startup}) == 4, "P7 distinct process bootstrap phases"
     assert all(phase.environment == (ENVIRONMENT[0],)
                for phase in phases if phase.package in ("awaken-config-store", "awaken-session-store", "awaken-credential-store")
                and phase.selector == "critical_durability_evidence"), "P8 crash backend overrides"

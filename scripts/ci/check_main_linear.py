@@ -18,7 +18,8 @@ Decision table (--self-test):
 | L6   | fast-forward of single-parent commits  | allowed |
 | L7   | refused case with the explicit override| allowed |
 | L12  | main changes value outside the configured writer (`git config awaken.mainWriter <worktree>`; a push has no worktree) | refused |
-| L13  | main changes value inside the configured writer, or no writer is configured | judged by L3–L6 |
+| L13  | main changes value inside the configured writer, or no writer is configured | judged by L3–L6 and L15 |
+| L15  | main changes value inside the configured writer, other than land.py fast-forwarding it to the writer's own HEAD (``AWAKEN_MAIN_LANDER=land.py``) | refused: `fetch . <branch>:main`, `update-ref` and `publish_main.py` used to move main past every gate group |
 | L14  | update that keeps main's value (`pack-refs` writing `packed-refs`) | allowed |
 | L8   | state `preparing` / `committed` / `aborted` | ignored |
 | L9   | any other argument                     | usage error |
@@ -86,10 +87,34 @@ def writer_violation() -> str | None:
             "commit to a branch and let the integrator fast-forward main")
 
 
+LANDER = "land.py"
+
+
+def lander_violation(new: str) -> str | None:
+    """L15: inside the writer, only land.py moves main, and only to the tip it verified.
+
+    The writer worktree was the one place main could move, and every session
+    that reached it moved main its own way: `fetch . <branch>:main` by hand, or
+    `publish_main.py`'s update-ref. Neither ran the gate groups, and a commit
+    that failed the rust group reached main that way (2026-11-19). land.py sets
+    AWAKEN_MAIN_LANDER for its one fast-forward, and the writer's HEAD
+    (``integration``) is then the tip every selected group passed on.
+    """
+    writer = git("config", "--get", "awaken.mainWriter").stdout.strip()
+    if not writer:
+        return None
+    if os.environ.get("AWAKEN_MAIN_LANDER") == LANDER and git("rev-parse", "HEAD").stdout.strip() == new:
+        return None
+    return (f"main moves only through scripts/ci/land.py in {writer}, which fast-forwards it to a tip every "
+            f"selected gate group passed on; queue the branch with `scripts/ci/land.py <branch>` "
+            f"(from another host: scripts/ci/publish_main.py)")
+
+
 def violations(lines: list[str], ancestor: Callable[[str, str], bool],
                merges: Callable[[str, str], list[str]], current: Callable[[], str],
                packed: Callable[[], str | None] = lambda: None,
-               writer: Callable[[], str | None] = lambda: None) -> list[str]:
+               writer: Callable[[], str | None] = lambda: None,
+               lander: Callable[[str], str | None] = lambda new: None) -> list[str]:
     found = []
     for line in lines:
         parts = line.split()
@@ -108,6 +133,10 @@ def violations(lines: list[str], ancestor: Callable[[str, str], bool],
         outside = writer()
         if outside:
             found.append(outside)
+        elif new != ZERO:
+            unlanded = lander(new)
+            if unlanded:
+                found.append(unlanded)
         if new == ZERO:
             found.append("main may not be deleted")
         elif not ancestor(old, new):
@@ -131,7 +160,7 @@ def main(argv: list[str]) -> int:
     if argv[1] != "prepared":
         return 0
     errors = violations(sys.stdin.read().splitlines(), is_ancestor, merges_between, current_main, packed_main,
-                        writer_violation)
+                        writer_violation, lander_violation)
     if errors and os.environ.get("AWAKEN_ALLOW_MAIN_REWRITE") != "1":
         for error in errors:
             print(f"ERROR: {error} (deliberate rewrite: AWAKEN_ALLOW_MAIN_REWRITE=1)", file=sys.stderr)
@@ -170,6 +199,15 @@ def self_test() -> None:
     assert "fast-forward" in violations([f"{ZERO} {a} {MAIN}"], ancestor, merges, lambda: b)[0], \
         "L10 an unstated old value is judged against main's current value"
     assert violations([f"{ZERO} {b} {MAIN}"], ancestor, merges, lambda: a) == [], "L10 forward from current"
+    unlanded = lambda new: "main moves only through scripts/ci/land.py"
+    assert "land.py" in violations([f"{a} {b} {MAIN}"], ancestor, merges, absent, lander=unlanded)[0], \
+        "L15 a fast-forward in the writer that land.py did not make"
+    assert violations([f"{a} {b} {MAIN}"], ancestor, merges, absent, lander=lambda new: None) == [], \
+        "L15 land.py's own fast-forward"
+    assert violations([f"{a} {ZERO} {MAIN}"], ancestor, merges, absent, lambda: a, lander=unlanded) == [], \
+        "L11 holds in the writer: pack-refs is not a landing"
+    assert violations([f"{ZERO} {a} {MAIN}"], ancestor, merges, lambda: a, lander=unlanded) == [], \
+        "L14 holds in the writer"
     os.environ["AWAKEN_ALLOW_MAIN_REWRITE"] = "1"
     try:
         assert main(["x", "committed"]) == 0, "L8"

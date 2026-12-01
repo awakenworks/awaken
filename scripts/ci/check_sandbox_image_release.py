@@ -52,7 +52,7 @@ CANONICAL_WORKFLOW = ".github/workflows/release.yml"
 RUNTIME_PUBLISHER = "scripts/release/publish_runtime_image.sh"
 EXPECTED_REGISTRY_WRITE_COUNTS = {
     CANONICAL_WORKFLOW: {
-        "registry-write workflow permission": 3,
+        "registry-write workflow permission": 4,
         "Docker registry write": 4,
         "OCI publisher command": 3,
     },

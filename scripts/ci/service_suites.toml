@@ -25,6 +25,11 @@ args = '''
 --require-case=postgres_tests::missing_permission_and_blocked_health_check_fail_within_their_boundary
 --require-case=postgres_tests::returned_transaction_cancellation_preserves_commits_and_backend_reuse
 --require-case=postgres_tests::untracked_aborted_transaction_is_retired_before_another_borrower
+--require-case=postgres_tests::transaction_resource_tests::neutral_resource_commits_completed_writes_and_closes_retained_views
+--require-case=postgres_tests::transaction_resource_tests::owner_abort_rolls_back_even_with_an_active_borrow_and_retained_clones
+--require-case=postgres_tests::transaction_resource_tests::failed_outer_commit_is_not_success_and_retained_views_stay_closed
+--require-case=postgres_tests::transaction_resource_tests::poisoned_or_unclosed_nested_transaction_cannot_report_committed
+--require-case=postgres_tests::transaction_resource_tests::failed_savepoint_preserves_a_preceding_completed_owner_write
 -- --ignored --skip checkout_health_policy_performance_observation --test-threads=1
 '''
 
@@ -210,6 +215,18 @@ args = '''
 -- --skip active_active_control_child --test-threads=1
 '''
 
+# Native Control directory/definition HTTP authorization uses the same owned
+# PostgreSQL fixture and required-outcome runner as the dispatch HTTP matrix.
+[[postgres]]
+id = "postgres.http.control-authority"
+phase = "http_transport_evidence"
+args = '''
+-p awaken-control --locked --lib postgres_
+--require-case=agent_governance::native_http_tests::postgres_native_directory_and_owner_selection_current_authority_matrix
+--require-case=agent_governance::native_http_tests::definition_http_tests::postgres_legacy_definition_requires_fine_permission_not_workspace_read
+-- --test-threads=1
+'''
+
 [[postgres]]
 id = "postgres.critical.config-store"
 phase = "critical_durability_evidence"
@@ -255,6 +272,27 @@ args = '''
 --require-case=postgres_pools::tests::live_coordinator_adapters_share_the_process_connection_ceiling -- --ignored --exact --test-threads=1
 '''
 
+# The bound-reader positive composes the existing Kubernetes adapter over its
+# controlled API fixture. Selecting its real feature is mandatory, not a skip.
+[[postgres]]
+id = "postgres.critical.process-startup-participants"
+phase = "critical_durability_evidence"
+args = '''
+-p awaken-process-startup --locked --features container-k8s --lib runtime_process_router::tests::postgres_participants::
+--require-case=runtime_process_router::tests::postgres_participants::postgres_participants_recovery
+--require-case=runtime_process_router::tests::postgres_participants::postgres_participants_session_resume
+--require-case=runtime_process_router::tests::postgres_participants::postgres_participants_prepared_activity
+--require-case=runtime_process_router::tests::postgres_participants::checkpoint_source::postgres_child_checkpoint_context_reuses_the_paired_one_slot_source
+--require-case=runtime_process_router::tests::postgres_participants::postgres_participants_model_budget_admission
+--require-case=runtime_process_router::tests::postgres_participants::postgres_participants_model_counts_live_child_after_root_end_once
+--require-case=runtime_process_router::tests::postgres_participants::postgres_participants_memory_uses_real_worker_stage_and_exact_terminal_prefix
+--require-case=runtime_process_router::tests::postgres_participants::postgres_participants_memory_retains_first_intent_when_terminal_epoch_is_replaced
+--require-case=runtime_process_router::tests::postgres_participants::postgres_participants_memory_failed_release_and_handler_abort_precede_callbacks
+--require-case=runtime_process_router::tests::postgres_participants::postgres_participants_operator_reader_reopens_each_bound_prefix_on_one_connection
+--require-case=runtime_process_router::tests::postgres_participants::postgres_participants_public_session_source_composition
+-- --ignored --test-threads=1
+'''
+
 [[postgres]]
 id = "postgres.critical.process-startup-work-release"
 phase = "critical_durability_evidence"
@@ -272,6 +310,7 @@ args = '''
 --require-case=session_work_release::tests::http::live_postgres_http_resume_partial_affinity_keeps_original_owners
 --require-case=session_work_release::tests::http::live_postgres_http_old_work_receipt_cannot_renew_a_same_owner_successor
 --require-case=session_work_release::tests::http::live_postgres_http_legacy_checkpoint_null_rechecks_exact_claim
+--require-case=session_work_release::tests::http::live_postgres_terminal_control_recovery_waives_only_the_retired_work_of_a_terminal_root
 --require-case=session_work_release::tests::http::settlement::live_postgres_http_cap_one_settles_real_memory_once_without_held_guard
 --require-case=session_work_release::tests::http::races::live_postgres_http_same_claim_cold_absence_recovers_the_one_accepted_receipt
 --require-case=session_work_release::tests::http::races::live_postgres_http_cold_resume_takeover_refuses_before_claim_specific_root_write
@@ -307,6 +346,11 @@ args = '''
 -- --ignored --exact --test-threads=1
 '''
 
+# C1 one process connection + late receipt failure -> no partial history and
+# exact replay; C2 commit holds the claim through takeover; C3 takeover first
+# -> stale writer fenced; C4 connection loss -> rollback then original retry.
+# The original runner requires these real PostgreSQL witnesses, not a default
+# workspace pass whose fixture is absent. Each case owns its actual SQL oracle.
 [[postgres]]
 id = "postgres.critical.coordinator-claimed-writer"
 phase = "critical_durability_evidence"
@@ -317,6 +361,12 @@ args = '''
 --require-case=runtime_authority::claimed_commit_tests::selected_postgres_writer_fences_after_waiting_for_a_new_epoch
 --require-case=runtime_authority::claimed_commit_tests::selected_postgres_writer_rolls_back_when_the_commit_connection_dies
 --require-case=runtime_authority::claimed_commit_tests::selected_postgres_cold_reads_freeze_pages_and_resume_lifecycle_after_takeover
+--require-case=runtime_authority::claimed_commit_tests::selected_postgres_writer_factory_binds_actual_store_and_rejects_equal_url_foreign_pool
+--require-case=runtime_authority::claimed_commit_tests::selected_postgres_claimed_recovery_reads_share_the_original_process_connection
+--require-case=runtime_authority::claimed_commit_tests::selected_postgres_checkpoint_source_rejects_closed_foreign_unknown_and_aborted_scopes
+--require-case=runtime_authority::claimed_commit_tests::selected_postgres_claimed_file_effects::postgres_guarded_artifact_sources_share_one_connection_for_local_and_http
+--require-case=runtime_authority::claimed_commit_tests::selected_postgres_session_replay_keeps_a_child_before_the_parent_receipt_across_takeover
+--require-case=runtime_authority::claimed_commit_tests::selected_postgres_process_dependency_reads_keep_the_original_claim_authority
 -- --test-threads=1
 '''
 
@@ -409,6 +459,7 @@ args = '''
 --require-case=lease_acceptance::postgres_work_lease_acceptance_fixture_admission
 --require-case=lease_acceptance::session_and_healthcheck_leases_are_taken_over_independently
 --require-case=lease_acceptance::terminal_ack_retries_only_the_original_identity
+--require-case=lease_acceptance::session_work_row_observation_is_retired_only_for_stopped_or_absent_rows
 --require-case=work_fixture_cleanup_preserves_another_live_schema
 --require-case=lease_acceptance::ack_after_the_lease_lapsed_is_refused
 --require-case=lease_acceptance::retried_ack_replays_the_original_acknowledgement
@@ -530,6 +581,8 @@ args = '''
 --require-case=tests::postgres_resource_authorities_fixture_admission
 --require-case=tests::postgres_injected_blob_store_fixture_admission
 --require-case=postgres_registry_fixture_admission
+--require-case=tests::claimed_file_effects::postgres_claimed_file_effects_share_one_transaction_and_close_every_view
+--require-case=tests::claimed_file_effects::postgres_claimed_file_effects_fixture_admission
 -- --test-threads=1
 '''
 

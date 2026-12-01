@@ -89,9 +89,10 @@ def validate(
         "sandbox_image:",
         "management_image:",
         "runtime_image:",
+        "helm_chart:",
         "github_release:",
         "needs: quality",
-        "needs: [binary_packages, sandbox_image, management_image, runtime_image]",
+        "needs: [binary_packages, sandbox_image, management_image, runtime_image, helm_chart]",
         "python3 scripts/release/package.py --target",
         "scripts/e2e/management_image_e2e.sh",
         "MANAGEMENT_IMAGE_REPOSITORY: ghcr.io/awakenworks/awaken",
@@ -111,6 +112,7 @@ def validate(
         for marker in (
             "    needs: quality",
             "    if: github.repository == 'awakenworks/awaken' && github.ref_protected == true",
+            "          - role: control\n            package: awaken-control-process",
             "          - role: coordinator\n            package: awaken-coordinator-process",
             "          - role: worker\n            package: awaken-worker",
             'cargo build --locked --release --features container-k8s --package "$PACKAGE" --bin "awaken-$ROLE"',
@@ -121,7 +123,9 @@ def validate(
             if marker not in runtime:
                 failures.append(f"runtime image release missing {marker!r}")
         release = job_block(workflow, "github_release")
-        for marker in ("pattern: runtime-image-*", "test -s dist/coordinator-image.json",
+        for marker in ("pattern: runtime-image-*", "name: helm-chart",
+                       "test -s dist/control-image.json",
+                       "test -s dist/coordinator-image.json",
                        "test -s dist/worker-image.json"):
             if marker not in release:
                 failures.append(f"GitHub Release missing runtime evidence {marker!r}")

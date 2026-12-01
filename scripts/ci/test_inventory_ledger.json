@@ -19,9 +19,14 @@
     "registered_worker_replacement_retains_only_exact_delete_intent": "A Worker incarnation is one container instance of its Pod (ADR-0078 amendment 2026-10-31): an in-place restart is a new incarnation of the same Pod-scoped Worker ID and the old one settles from lastState, so a draining Worker no longer requests deletion of its own Pod. PodProcessStopper::request_registered_pod_replacement and its only caller are deleted; exact UID/RV DELETE, response loss and CAS rows remain covered by the request_stop matrices, including restartable_stop_settles_by_container_instance_and_never_harms_a_newer_one.",
     "fixture_execution_completion_validates_existing_bindings_before_filling_missing_slots": "V3 complete SessionExecutionAdmission removes partial OnceLock objects and their completion operation. Missing-role construction is rejected by the existing E0061 constructor doc; exact/foreign instance identity and zero dependency reads/clock effects remain in builder_freezes_execution_services_and_mount_checks_reject_foreign_instances_without_reads. No duplicate dynamic partial-slot fixture is retained.",
     "kimi_coding_root_is_canonicalized_for_the_messages_provider": "awaken-scenario-host no longer builds a model executor from ANTHROPIC_*/KIMI_* environment variables; the Kimi base and model defaults those helpers chose are gone with them (a model upstream is bound through the config-plane API; model_configuration::tests::binding_decision_table)",
-    "omitted_model_uses_the_endpoint_vocabulary": "awaken-scenario-host no longer builds a model executor from ANTHROPIC_*/KIMI_* environment variables; the Kimi base and model defaults those helpers chose are gone with them (a model upstream is bound through the config-plane API; model_configuration::tests::binding_decision_table)"
+    "omitted_model_uses_the_endpoint_vocabulary": "awaken-scenario-host no longer builds a model executor from ANTHROPIC_*/KIMI_* environment variables; the Kimi base and model defaults those helpers chose are gone with them (a model upstream is bound through the config-plane API; model_configuration::tests::binding_decision_table)",
+    "profiled_cancel_mount_requires_the_original_control_source_pair": "ADR-0107: main's single exact-cancel route has no source-bound factory; the duplicate UI factory and its mount-pair check were dropped, and the mounted route is driven by profiled_exact_cancel_http_preserves_scope_and_ack_laws",
+    "profiled_exact_cancel_precommit_receipt_never_overrides_control_refusal": "ADR-0107: a precommit Run keeps the original dispatch owner's refusal; asserted by the (None, BadRequest) row of profiled_exact_cancel_race_absorbs_only_the_exact_cancelled_postcondition",
+    "profiled_exact_cancel_requires_native_scope_profile_and_primary_membership": "ADR-0107: foreign/missing Session rows moved to profiled_exact_cancel_targets_old_run_and_preserves_ack_and_replay_laws (CX4); Managed-mode refusal is superseded by main's historical-root ownership gate covered by native_run_reply_rejects_foreign_owner_and_nonprimary_or_unfenced_input",
+    "a_projection_plan_is_lazy_consumed_once_and_preserves_failure": "ADR-0065: Main typed PG Session resume/RootGate and the original Independent base call replace the no-independent-caller RetainedSessionRealizationControl and SessionRealizationCompletion, so a purpose-only future wrapper is not retained for its test. Lazy/drop/one-hint behavior is owned by the real producer retained_model_completion_notifies_only_when_consumed_and_never_on_receipt_replay (N1-N5); exact Runtime/Control failure is owned by admission_retains_original_runtime_or_control_cause, and consume-once by the SessionModelAdmissionCompletion E0382 doctest. The old cold-I/O-only-after-finish property is intentionally retired: canonical Main PG cold reads run without D and final RootGate validates authority. Original HTTP H5 and PG participant rollback/completion cases remain separately source-required; this name ledger is not a PG execution receipt."
   },
   "renamed": {
+    "postgres_activity_application_latency": "activity_application_latency_with_compact_history",
     "fixed_roles_are_distinct_sorted_and_phase_matches_the_former_table": "fixed_roles_keep_wire_identity_and_canonical_phase_compatibility",
     "closed_idle_retirement_uses_registry_and_exact_dispatch_owner_without_minting_exit": "legacy_closed_idle_worker_without_a_frozen_create_ledger_never_retires_a_pod",
     "session_schema_preserves_v1_and_adds_one_deterministic_dependency_index": "session_schema_preserves_v1_and_adds_owned_dependency_and_worker_indexes",
@@ -85,7 +90,9 @@
     "hosted_draft_store_uses_only_the_run_execution_workspace": "hosted_execution_scope_does_not_authorize_definition_effects",
     "package_builder_job_is_rootless_bounded_and_registry_backed": "package_builder_job_is_kaniko_bounded_and_registry_backed",
     "settled_delivers_the_state_and_clears_the_slot": "settled_notifies_once_and_the_guard_clears_the_slot",
-    "only_a_root_run_behind_an_occupied_slot_parks_its_session_work": "only_a_closed_model_only_root_attempt_parks_its_session_work",
+    "only_a_root_run_behind_an_occupied_slot_parks_its_session_work": "only_a_closed_contained_root_attempt_parks_its_session_work",
+    "only_a_closed_model_only_root_attempt_parks_its_session_work": "only_a_closed_contained_root_attempt_parks_its_session_work",
+    "fresh_durable_cancel_consults_the_executor_continuation_authority": "only_recovered_execution_consults_the_executor_continuation_authority",
     "claim_refresh_requires_complete_control_delivery_and_transport": "provider_redelivery_requires_complete_control_delivery",
     "registered_worker_realizes_brokered_candidates_through_the_process_cloud_identity": "registered_worker_obtains_brokered_grants_under_its_claim",
     "native_run_reply_rejects_foreign_owner_mode_and_nonprimary_or_unfenced_input": "native_run_reply_rejects_foreign_owner_and_nonprimary_or_unfenced_input",
@@ -94,6 +101,17 @@
     "t9_frozen_topology_and_memory_evidence_guard_the_continuation": "t9_memory_evidence_guards_the_continuation",
     "worker_checkpoint_retention_is_rejected_before_durable_creation": "worker_checkpoint_retention_is_frozen_at_creation",
     "quiesced_exact_incarnation_still_reports_its_entry_closure": "occupied_incarnation_cannot_quiesce_but_still_reports_its_entry_closure",
-    "user_run_activity_rejects_a_root_changed_after_projection_recovery": "user_run_activity_recovers_a_root_changed_after_projection_recovery"
+    "user_run_activity_rejects_a_root_changed_after_projection_recovery": "user_run_activity_recovers_a_root_changed_after_projection_recovery",
+    "message_free_continue_is_owned_only_by_budget_reached_waits": "message_free_continue_answers_only_manual_or_budget_pauses",
+    "the_per_turn_limit_serves_calls_in_order_and_refuses_the_rest": "the_per_step_limit_serves_calls_in_order_and_refuses_the_rest",
+    "incomplete_or_expired_local_pair_never_acquires_one_role": "incomplete_or_expired_local_selection_never_acquires_partial_roles",
+    "profiled_exact_cancel_http_preserves_scope_empty_body_and_ack_laws": "profiled_exact_cancel_http_preserves_scope_and_ack_laws",
+    "closed_pending_v11_invalid_null_rolls_back_format_and_ledger": "closed_pending_payload_invalid_null_rolls_back_format_and_ledger",
+    "closed_pending_v11_preserves_all_delivery_shapes_and_fences_old_opened_writers": "closed_pending_payload_preserves_all_delivery_shapes_and_fences_old_opened_writers",
+    "closed_pending_v13_invalid_null_rolls_back_format_and_ledger": "closed_pending_payload_invalid_null_rolls_back_format_and_ledger",
+    "closed_pending_v13_preserves_all_delivery_shapes_and_fences_old_opened_writers": "closed_pending_payload_preserves_all_delivery_shapes_and_fences_old_opened_writers",
+    "postgres_checkpoint_source_rejects_closed_foreign_unknown_and_aborted_scopes": "selected_postgres_checkpoint_source_rejects_closed_foreign_unknown_and_aborted_scopes",
+    "postgres_claimed_recovery_reads_share_the_original_process_connection": "selected_postgres_claimed_recovery_reads_share_the_original_process_connection",
+    "postgres_writer_factory_binds_actual_store_and_rejects_equal_url_foreign_pool": "selected_postgres_writer_factory_binds_actual_store_and_rejects_equal_url_foreign_pool"
   }
 }

@@ -22,10 +22,15 @@ Decision table (``--self-test`` exercises each row in a throwaway repository):
 | V2   | a group exits 75 (host or resource refusal)            | nothing lands, nothing is ejected, exit 75: rerun later |
 | V3   | a group fails otherwise                                | later groups are skipped; bisect batch prefixes with the failed group; eject the first failing prefix's last lane; rebuild and verify again |
 | V5   | the bisection reaches lane 1 and main itself fails     | nothing ejected or landed, exit 1 (main or the host is broken) |
-| V7   | the main-itself run of V5                              | replays lane 1's changed paths (``AWAKEN_AFFECTED_REPLAY_PATHS``) with both bases set to main, so it runs the failing run's selection; a service group the replay reaches nowhere runs whole, never passing vacuously |
+| V7   | every bisection run: each prefix of V3 and the main-itself run of V5 | replays the failing run's changed paths (``AWAKEN_AFFECTED_REPLAY_PATHS``) with both bases set to main, so it runs the failing run's selection on its own tree; a prefix whose own change reaches none of the failing suites cannot pass vacuously and eject the next lane; a service group the replay reaches nowhere runs whole |
 | V4   | main moved since the batch was built                   | re-sync, rebuild on the new main, verify again |
 | V6   | ``--max-rounds`` verifications without a landing       | nothing lands, exit 1 |
 | V8   | no session owner in the environment (a detached launch) | every gate run carries ``AWAKEN_ADMISSION_OWNER=land:<log dir>``, so host admission's fair share counts the run as one owner, not ``unattributed`` |
+| V9   | a group fails and main's recorded verdict (``main_verdicts.py``) for it is ``failed`` | main is already broken there: no bisection, nothing ejected or landed, exit 1, as V5 |
+| V10  | the bisection reaches lane 1 and main passed the group within ``AWAKEN_LAND_MAIN_VERDICT_MAX_AGE`` seconds (default 3600; 0 never) | that recorded pass stands in for V7's run of main: lane 1 is ejected |
+| V11  | a batch lands, or main itself fails (V5/V7)            | the landed tip records ``passed`` for every group it ran; main records ``failed`` for the group |
+| V12  | another land.py holds the writer (``<git common dir>/awaken-land.lock``) | this run waits for it, then starts from the main it left: lands are a queue, never concurrent |
+| V13  | the fast-forward of main                               | carries ``AWAKEN_MAIN_LANDER=land.py``: the main guard (``check_main_linear.py`` L15) refuses every other way of moving main in the writer |
 
 Each verification (V1, V3's rebuild, V4's rebuild) counts as a round; bisection
 runs only the failed group and is bounded by log2 of the batch size, plus one
@@ -57,11 +62,16 @@ The one exception is V7: main measured against itself reaches nothing, starts no
 substrate and would pass whatever the host's state, which would eject lane 1 for
 a fault main shares (an unpullable image, a dead daemon). Running it whole was
 correct but the costliest run of the pipeline (formal: 7802 s). That run instead
-writes the paths lane 1 changed to a file named by ``AWAKEN_AFFECTED_REPLAY_PATHS``
-and keeps both bases on main: the planners (``_affected_replay.py``) select from
-those paths, so main runs what the failing run ran, and a service group the
-replay selects no suite of runs whole. A gate that finds its substrate
-unavailable exits 75 (V2) and ejects nothing either way.
+writes the paths the failing run changed to a file named by
+``AWAKEN_AFFECTED_REPLAY_PATHS`` and keeps both bases on main: the planners
+(``_affected_replay.py``) select from those paths, so main runs what the failing
+run ran, and a service group the replay selects no suite of runs whole. A gate
+that finds its substrate unavailable exits 75 (V2) and ejects nothing either way.
+Every prefix the bisection runs replays the same paths. Narrowed to its own
+change, a prefix that reaches none of the failing suites ran nothing and passed
+(2026-11-20: lane 1 changed one shell script, its rust run started no test, and
+lane 2 was ejected for ten timing tests main itself failed); a prefix's own paths
+are a subset of the failing run's, so the replay never selects less.
 kubernetes, k3d, sandbox and the e2e group are selected only by their own
 runners and directories; request them with ``--group`` (listing every group).
 
@@ -78,6 +88,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -88,6 +99,9 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import _atomic_record
+import main_verdicts
 
 SELF = Path(__file__).resolve()
 INTEGRATION = "integration"
@@ -122,6 +136,80 @@ class HostRefused(Exception):
     """A gate exited 75: the host could not run it now."""
 
 
+def memory_bounded_jobs(meminfo_path: Path = Path("/proc/meminfo")) -> dict[str, str]:
+    """Scale default Cargo/Nextest concurrency to live MemAvailable on Linux.
+
+    Preserves any explicit caller-supplied CARGO_BUILD_JOBS or NEXTEST_TEST_THREADS.
+    Prevents 16-way parallel linking from exhausting memory on shared developer hosts.
+    """
+    if not meminfo_path.is_file():
+        return {}
+    avail_kb: int | None = None
+    try:
+        for line in meminfo_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("MemAvailable:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    avail_kb = int(parts[1])
+                break
+    except OSError:
+        return {}
+    if avail_kb is None:
+        return {}
+    avail_gib = avail_kb // (1024 * 1024)
+    bounded: dict[str, str] = {}
+    if not os.environ.get("CARGO_BUILD_JOBS", "").strip():
+        bounded["CARGO_BUILD_JOBS"] = str(max(2, min(16, avail_gib // 3)))
+    if not os.environ.get("NEXTEST_TEST_THREADS", "").strip():
+        bounded["NEXTEST_TEST_THREADS"] = str(max(2, min(12, avail_gib // 3)))
+    return bounded
+
+
+def snapshot_tracked_mtimes(git: Git) -> dict[str, tuple[str, int, int]]:
+    """Record ``path -> (git_blob_oid, atime_ns, mtime_ns)`` before reset/cherry-pick."""
+    raw = git.run("ls-files", "-s", "-z", check=False).stdout
+    snapshot: dict[str, tuple[str, int, int]] = {}
+    for entry in raw.split("\0"):
+        if not entry or "\t" not in entry:
+            continue
+        meta, rel = entry.split("\t", 1)
+        parts = meta.split()
+        if len(parts) < 2:
+            continue
+        blob = parts[1]
+        full = git.top / rel
+        try:
+            st = full.stat()
+        except OSError:
+            continue
+        snapshot[rel] = (blob, st.st_atime_ns, st.st_mtime_ns)
+    return snapshot
+
+
+def restore_unchanged_mtimes(git: Git, snapshot: dict[str, tuple[str, int, int]]) -> int:
+    """Restore mtimes for tracked files whose blob OID is identical before and after build()."""
+    if not snapshot:
+        return 0
+    raw = git.run("ls-files", "-s", "-z", check=False).stdout
+    restored = 0
+    for entry in raw.split("\0"):
+        if not entry or "\t" not in entry:
+            continue
+        meta, rel = entry.split("\t", 1)
+        parts = meta.split()
+        if len(parts) < 2:
+            continue
+        previous = snapshot.get(rel)
+        if previous is None or previous[0] != parts[1]:
+            continue
+        try:
+            os.utime(git.top / rel, ns=(previous[1], previous[2]))
+            restored += 1
+        except OSError:
+            pass
+    return restored
+
+
 def environment(extra: dict[str, str] | None = None) -> dict[str, str]:
     """The caller's environment without Git's repository overrides.
 
@@ -137,8 +225,8 @@ class Git:
     def __init__(self, top: Path):
         self.top = top
 
-    def run(self, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-        result = subprocess.run(["git", *args], cwd=self.top, env=environment(), capture_output=True,
+    def run(self, *args: str, check: bool = True, extra: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        result = subprocess.run(["git", *args], cwd=self.top, env=environment(extra), capture_output=True,
                                 text=True, stdin=subprocess.DEVNULL)
         if check and result.returncode:
             raise RuntimeError(f"git {' '.join(args)} exited {result.returncode}: {result.stderr.strip()}")
@@ -195,9 +283,155 @@ class Context:
     known_groups: list[str]
     requested: list[str]
     owner: dict[str, str] = field(default_factory=dict)
+    verdicts: Path = field(default_factory=main_verdicts.default_store)
+    fail_first: bool = False
+    verdict_cache: bool = False
     runs: list[dict] = field(default_factory=list)
     ejected: list[dict] = field(default_factory=list)
     absorbed: list[str] = field(default_factory=list)
+
+
+# --- fail-first and closure verdict cache ------------------------------------------------------------
+
+CLOSURE_CACHE_VERSION = 1
+UNCACHED_GROUPS = frozenset({"static"})
+RUST_CONSUMING_GROUPS = frozenset(RUST_GROUPS) | frozenset({"kubernetes", "k3d", "frontend", "e2e", "sandbox"})
+
+
+def _last_failed_path(store: Path, base: str) -> Path:
+    return store / "last-failed" / f"{base}.json"
+
+
+def record_last_failed_group(store: Path, base: str, group: str) -> None:
+    payload = {
+        "base": base,
+        "group": group,
+        "recorded_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+    try:
+        _atomic_record.write_record(_last_failed_path(store, base), payload)
+    except OSError:
+        pass
+
+
+def lookup_last_failed_group(store: Path, base: str) -> str | None:
+    path = _last_failed_path(store, base)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    group = data.get("group")
+    return group if isinstance(group, str) and group else None
+
+
+def clear_last_failed_group(store: Path, base: str) -> None:
+    try:
+        _last_failed_path(store, base).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def apply_fail_first(groups: list[tuple[str, str]], last_failed: str | None) -> list[tuple[str, str]]:
+    """Place ``last_failed`` right after ``static`` while keeping every required group."""
+    if not last_failed:
+        return groups
+    names = [g for g, _ in groups]
+    if last_failed not in names or last_failed == "static":
+        return groups
+    ordered: list[tuple[str, str]] = []
+    if groups and groups[0][0] == "static":
+        ordered.append(groups[0])
+        remaining = groups[1:]
+    else:
+        remaining = list(groups)
+    target = [item for item in remaining if item[0] == last_failed]
+    others = [item for item in remaining if item[0] != last_failed]
+    return ordered + target + others
+
+
+def group_closure_digest(ctx: Context, group: str, tip: str, base: str) -> str | None:
+    """Content-addressed digest of ``group``'s exact input closure at ``tip``."""
+    if group in UNCACHED_GROUPS:
+        return None
+    import generate_hooks
+    import rust_test_plan
+
+    tip_check_all = ctx.git.show(tip, CHECK_ALL)
+    owners = group_owners(tip_check_all) if tip_check_all else {}
+    globs: list[str] = ["rust-toolchain.toml", CHECK_ALL]
+    if group in RUST_CONSUMING_GROUPS:
+        globs.extend(rust_test_plan.rust_inputs())
+    for patterns, mapped_groups in PATH_TABLE:
+        if group in mapped_groups:
+            globs.extend(patterns)
+    if group in ("kubernetes", "k3d", "sandbox"):
+        globs.extend(("deploy/**", "scripts/e2e/**", "e2e/k3d/**"))
+    if group == "e2e":
+        globs.extend(("contracts/**", "e2e/**", "scripts/ci/e2e*"))
+    exact_paths = {path for path, mapped in owners.items() if group in mapped}
+    raw_tree = ctx.git.run("ls-tree", "-r", "-z", tip, check=False).stdout
+    if not raw_tree:
+        return None
+    hasher = hashlib.sha256()
+    hasher.update(f"v{CLOSURE_CACHE_VERSION}\0group={group}\0base={base}\0".encode("utf-8"))
+    matched = 0
+    for entry in raw_tree.split("\0"):
+        if not entry or "\t" not in entry:
+            continue
+        meta, path = entry.split("\t", 1)
+        parts = meta.split()
+        if len(parts) < 3:
+            continue
+        if path in exact_paths or any(generate_hooks.glob_matches(pattern, path) for pattern in globs):
+            hasher.update(f"{parts[2]} {path}\n".encode("utf-8"))
+            matched += 1
+    return hasher.hexdigest() if matched else None
+
+
+def _closure_verdict_path(store: Path, group: str, digest: str) -> Path:
+    return store / "closures" / group / f"{digest}.json"
+
+
+def lookup_closure_pass(store: Path, group: str, digest: str, max_age: float) -> dict | None:
+    if max_age <= 0:
+        return None
+    path = _closure_verdict_path(store, group, digest)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if data.get("verdict") != "passed" or data.get("group") != group or data.get("digest") != digest:
+        return None
+    recorded = data.get("recorded_at")
+    if not isinstance(recorded, str):
+        return None
+    try:
+        ts = datetime.datetime.fromisoformat(recorded)
+    except ValueError:
+        return None
+    age = (datetime.datetime.now(datetime.timezone.utc) - ts).total_seconds()
+    return data if 0 <= age <= max_age else None
+
+
+def record_closure_pass(store: Path, group: str, digest: str, tip: str, base: str, log: str) -> None:
+    payload = {
+        "version": CLOSURE_CACHE_VERSION,
+        "verdict": "passed",
+        "group": group,
+        "digest": digest,
+        "tip": tip,
+        "base": base,
+        "log": log,
+        "recorded_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+    try:
+        _atomic_record.write_record(_closure_verdict_path(store, group, digest), payload)
+    except OSError:
+        pass
 
 
 # --- batch -------------------------------------------------------------------------------------------
@@ -205,6 +439,7 @@ class Context:
 def build(ctx: Context, base: str, branches: list[str]) -> Batch:
     """Replay each lane's ``base..branch`` on ``base`` in order; eject what does not apply (B1-B3)."""
     git, batch = ctx.git, Batch(base)
+    before_mtimes = snapshot_tracked_mtimes(git)
     git.reset(base)
     for branch in branches:
         commits = git.out("rev-list", "--reverse", f"{base}..{branch}").split()
@@ -235,6 +470,7 @@ def build(ctx: Context, base: str, branches: list[str]) -> Batch:
             else:
                 count = int(git.out("rev-list", "--count", f"{start}..{end}"))
                 batch.lanes.append(Lane(branch, start, end, count))
+    restore_unchanged_mtimes(git, before_mtimes)
     return batch
 
 
@@ -334,15 +570,17 @@ def plan_groups(ctx: Context, batch: Batch) -> list[tuple[str, str]]:
 def run_group(ctx: Context, group: str, tip: str, base: str, label: str, replay: str = "") -> dict:
     """Run one group on ``tip`` (checked out) with the affected bases set to ``base``.
 
-    ``tip == base`` is main measured against itself (V7): narrowed, it would
-    select nothing and pass vacuously. With ``replay`` (the failing run's tip)
-    the gate selects from the paths ``base..replay`` changed; without one both
-    bases are left empty and the group runs whole.
+    With ``replay`` (the failing run's tip; every bisection run, V7) the gate
+    selects from the paths ``base..replay`` changed, whatever ``tip`` itself
+    changed. ``tip == base`` without one is main measured against itself:
+    narrowed, it would select nothing and pass vacuously, so both bases are left
+    empty and the group runs whole.
     """
-    ctx.git.reset(tip)
+    if ctx.git.out("rev-parse", "HEAD") != tip or ctx.git.picking() or ctx.git.out("status", "--porcelain=v1", "--untracked-files=no"):
+        ctx.git.reset(tip)
     log = ctx.log_dir / f"{label}-{group}.log"
     affected, replayed, scope = base, "", ""
-    if tip == base and replay:
+    if replay:
         paths = ctx.log_dir / f"{label}-{group}.replay"
         paths.write_text(ctx.git.run("diff", "-z", "--name-only", "--no-renames", base, replay).stdout,
                          encoding="utf-8")
@@ -350,9 +588,27 @@ def run_group(ctx: Context, group: str, tip: str, base: str, label: str, replay:
         scope = f" replaying {replay[:10]}'s paths"
     elif tip == base:
         affected, scope = "", " un-narrowed"
+    closure_digest: str | None = None
+    if ctx.verdict_cache and not replay and tip != base:
+        closure_digest = group_closure_digest(ctx, group, tip, base)
+        max_age = float(os.environ.get("AWAKEN_LAND_CLOSURE_VERDICT_MAX_AGE") or 86400)
+        cached = lookup_closure_pass(ctx.verdicts, group, closure_digest, max_age) if closure_digest else None
+        if cached:
+            note = (f"cached pass (closure {closure_digest[:12]}, originally {cached['recorded_at']} "
+                    f"on {cached.get('tip', '?')[:10]}, log {cached.get('log', '?')})\n")
+            log.write_text(note, encoding="utf-8")
+            print(f"→ {label} {group} on {tip[:10]}: {note.strip()}", flush=True)
+            record = {"label": label, "group": group, "tip": tip, "base": base, "exit": 0,
+                      "seconds": 0.0, "log": str(log), "cached": True, "closure": closure_digest}
+            ctx.runs.append(record)
+            return record
     env = environment({"AWAKEN_SERVICE_AFFECTED_BASE": affected, "AWAKEN_FORMAL_TIER": "pr",
                        "AWAKEN_FORMAL_AFFECTED_BASE": affected, "AWAKEN_AFFECTED_REPLAY_PATHS": replayed,
-                       **ctx.owner})
+                       **memory_bounded_jobs(), **ctx.owner})
+    if group == "e2e":
+        # The line gate compares every trial with the same verified local
+        # batch base, including when the trial itself is that base.
+        env["AWAKEN_COVERAGE_BASE"] = base
     print(f"→ {label} {group}{scope} on {tip[:10]} (log {log})", flush=True)
     started = time.monotonic()
     with log.open("w", encoding="utf-8") as out:
@@ -365,6 +621,10 @@ def run_group(ctx: Context, group: str, tip: str, base: str, label: str, replay:
     seconds = round(time.monotonic() - started, 1)
     verdict = "passed" if code == 0 else "host refusal" if code == HOST_REFUSAL else "failed"
     print(f"  {group}: {verdict} (exit {code}) in {seconds}s", flush=True)
+    if code == 0 and closure_digest:
+        record_closure_pass(ctx.verdicts, group, closure_digest, tip, base, str(log))
+    elif code not in (0, HOST_REFUSAL) and not replay and tip != base:
+        record_last_failed_group(ctx.verdicts, base, group)
     record = {"label": label, "group": group, "tip": tip, "base": base, "exit": code,
               "seconds": seconds, "log": str(log)}
     ctx.runs.append(record)
@@ -390,8 +650,8 @@ def bisect(ctx: Context, batch: Batch, failure: dict, label: str) -> tuple[Lane,
 
     def fails(size: int) -> bool:
         tip = batch.lanes[size - 1].end if size else batch.base
-        # Main itself (V7) replays the selection of lane 1's failing run.
-        replay = "" if size else failures[1]["tip"]
+        # Every prefix, main itself included (V7), replays the failing run's selection.
+        replay = failure["tip"]
         record = verify(ctx, groups, tip, batch.base, f"{label}-prefix{size}", replay)
         if record:
             failures[size] = record
@@ -404,8 +664,13 @@ def bisect(ctx: Context, batch: Batch, failure: dict, label: str) -> tuple[Lane,
             failing = middle
         else:
             passing = middle
-    if failing == 1 and fails(0):
-        return None
+    if failing == 1:
+        age = float(os.environ.get("AWAKEN_LAND_MAIN_VERDICT_MAX_AGE") or 3600)
+        known = main_verdicts.fresh_pass(ctx.verdicts, batch.base, groups[0], age)
+        if known:  # V10
+            print(f"main {batch.base[:10]} {groups[0]}: {main_verdicts.describe(known)}; not run again", flush=True)
+        elif fails(0):
+            return None
     return batch.lanes[failing - 1], failures[failing]
 
 
@@ -435,12 +700,17 @@ def land(ctx: Context, branches: list[str], dry_run: bool, max_rounds: int) -> t
             print("nothing to land: every lane was ejected or is already in main", flush=True)
             return "nothing-to-land", batch, groups
         groups = plan_groups(ctx, batch)
+        if ctx.fail_first:
+            groups = apply_fail_first(groups, lookup_last_failed_group(ctx.verdicts, base))
         print(f"batch on {ctx.main_ref} {base[:10]}:", flush=True)
         for lane in batch.lanes:
             print(f"  {lane.branch}: {lane.commits} commit(s) → {lane.start[:10]}..{lane.end[:10]}")
         print("groups:")
         for group, why in groups:
-            print(f"  {group}: {why}")
+            known = main_verdicts.lookup(ctx.verdicts, base, group)
+            note = f" -- main's recorded verdict: {main_verdicts.describe(known)}" if known and \
+                known["verdict"] == "failed" else ""
+            print(f"  {group}: {why}{note}")
         if dry_run:
             print("dry run: no gate ran and main was not moved", flush=True)
             return "dry-run", batch, groups
@@ -451,10 +721,19 @@ def land(ctx: Context, branches: list[str], dry_run: bool, max_rounds: int) -> t
         label = f"round{rounds}"
         failure = verify(ctx, [group for group, _ in groups], batch.tip, base, label)
         if failure:
+            known = main_verdicts.lookup(ctx.verdicts, base, failure["group"])
+            if known and known["verdict"] == "failed":  # V9
+                print(f"✗ {failure['group']} fails on {ctx.main_ref} {base[:10]} itself by its recorded verdict, "
+                      f"{main_verdicts.describe(known)}; no lane is bisected or ejected and nothing landed",
+                      flush=True)
+                return "main-fails", None, groups
             found = bisect(ctx, batch, failure, label)
             if found is None:
+                own = ctx.runs[-1]
+                main_verdicts.record(ctx.verdicts, base, failure["group"], "failed", source="land-main",
+                                     scope="narrowed", base=base, exit_code=own["exit"], log=own["log"])
                 print(f"✗ {failure['group']} fails on {ctx.main_ref} {base[:10]} itself; no lane is ejected "
-                      f"and nothing landed (log {ctx.runs[-1]['log']})", flush=True)
+                      f"and nothing landed (log {own['log']})", flush=True)
                 return "main-fails", None, groups
             culprit, record = found
             eject(ctx, culprit.branch, f"group {record['group']} failed", log=record["log"])
@@ -465,12 +744,19 @@ def land(ctx: Context, branches: list[str], dry_run: bool, max_rounds: int) -> t
             print(f"{ctx.main_ref} moved to {main_now[:10]} during verification; rebuilding on it", flush=True)
             continue
         git.reset(batch.tip)
-        pushed = git.run("fetch", "--quiet", ".", f"refs/heads/{INTEGRATION}:{main_ref}", check=False)
+        # The main guard (check_main_linear.py L15) admits only this fast-forward, to the writer's HEAD.
+        pushed = git.run("fetch", "--quiet", ".", f"refs/heads/{INTEGRATION}:{main_ref}", check=False,
+                         extra={"AWAKEN_MAIN_LANDER": "land.py"})
         if pushed.returncode:
             if git.commit(ctx.main_ref) != base:
                 print(f"{ctx.main_ref} moved while landing; rebuilding on it", flush=True)
                 continue
             raise RuntimeError(f"fast-forward of {ctx.main_ref} failed: {pushed.stderr.strip()}")
+        clear_last_failed_group(ctx.verdicts, base)
+        for run in ctx.runs:  # V11
+            if run["label"] == label and run["tip"] == batch.tip and run["exit"] == 0:
+                main_verdicts.record(ctx.verdicts, batch.tip, run["group"], "passed", source="land",
+                                     scope="narrowed", base=base, exit_code=0, log=run["log"])
         return "landed", batch, groups
 
 
@@ -532,6 +818,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("branches", nargs="*", metavar="BRANCH", help="lane branches, landed in this order")
     parser.add_argument("--group", action="append", default=[], help="run exactly these groups (repeatable)")
     parser.add_argument("--dry-run", action="store_true", help="build the batch and print the plan only")
+    parser.add_argument("--fail-first", action="store_true",
+                        help="run the last failed group for this base right after static (still runs all groups)")
+    parser.add_argument("--verdict-cache", dest="verdict_cache", action="store_true", default=None,
+                        help="reuse fresh content-addressed input-closure passes for unchanged non-static groups")
+    parser.add_argument("--no-verdict-cache", dest="verdict_cache", action="store_false",
+                        help="disable content-addressed input-closure verdict caching for this run")
     parser.add_argument("--max-rounds", type=int, default=3, help="verifications before giving up (default 3)")
     parser.add_argument("--log-dir", type=Path, help="group logs and summary.json (default target/land/<time>)")
     parser.add_argument("--main-ref", default="main", help=argparse.SUPPRESS)
@@ -550,6 +842,22 @@ def main(argv: list[str] | None = None) -> int:
     check_all = git.top / CHECK_ALL
     listed = GROUPS_LINE.search(check_all.read_text(encoding="utf-8")) if check_all.is_file() else None
     known = listed.group(1).split() if listed else []
+    if not args.dry_run:
+        # V12: one land at a time in the writer; a queued land waits here, before it reads main.
+        import fcntl  # noqa: PLC0415 - POSIX only, like the writer
+        lock_path = Path(git.out("rev-parse", "--path-format=absolute", "--git-common-dir")) / "awaken-land.lock"
+        land_lock = open(lock_path, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(land_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            land_lock.seek(0)
+            print(f"land: waiting for the land in progress ({land_lock.read().strip() or 'unknown'}) to finish",
+                  flush=True)
+            fcntl.flock(land_lock, fcntl.LOCK_EX)
+        land_lock.seek(0)
+        land_lock.truncate()
+        land_lock.write(f"pid {os.getpid()} landing {' '.join(args.branches)}\n")
+        land_lock.flush()
     try:
         preconditions(git, args.main_ref, args.branches, args.group, known)
     except Refused as error:
@@ -559,7 +867,16 @@ def main(argv: list[str] | None = None) -> int:
     log_dir = (args.log_dir or git.top / "target" / "land" / stamp).resolve()
     log_dir.mkdir(parents=True, exist_ok=True)
     gate = shlex.split(os.environ.get(GATE_ENV) or CHECK_ALL)
-    ctx = Context(git, args.main_ref, gate, log_dir, known, args.group)
+    fail_first = bool(args.fail_first or os.environ.get("AWAKEN_LAND_FAIL_FIRST") == "1")
+    cache_env = os.environ.get("AWAKEN_LAND_VERDICT_CACHE", "").strip()
+    if args.verdict_cache is not None:
+        verdict_cache = args.verdict_cache
+    elif cache_env in ("0", "1"):
+        verdict_cache = cache_env == "1"
+    else:
+        verdict_cache = not bool(os.environ.get(GATE_ENV))
+    ctx = Context(git, args.main_ref, gate, log_dir, known, args.group,
+                  fail_first=fail_first, verdict_cache=verdict_cache)
     if not any(os.environ.get(name, "").strip() for name in ADMISSION_OWNER_VARIABLES):
         # V8: a detached launch (setsid, cron) inherits no session identity.
         ctx.owner = {"AWAKEN_ADMISSION_OWNER": f"land:{log_dir.name}"}
@@ -600,6 +917,7 @@ with open(root / "gate.jsonl", "a") as log:
     log.write(json.dumps({"group": group, "head": head, "service": os.environ.get("AWAKEN_SERVICE_AFFECTED_BASE"),
                           "tier": os.environ.get("AWAKEN_FORMAL_TIER"),
                           "formal": os.environ.get("AWAKEN_FORMAL_AFFECTED_BASE"),
+                          "coverage": os.environ.get("AWAKEN_COVERAGE_BASE"),
                           "owner": os.environ.get("AWAKEN_ADMISSION_OWNER"),
                           "replay": sorted(p for p in pathlib.Path(os.environ["AWAKEN_AFFECTED_REPLAY_PATHS"])
                                            .read_text().split("\0") if p)
@@ -612,6 +930,17 @@ if os.environ.get("FAKE_HOST_FAULT") == group and (os.environ.get("AWAKEN_SERVIC
     # none unless it replays the failing run's change.
     print(f"{group}: the host's substrate is broken")
     sys.exit(1)
+fault = os.environ.get("FAKE_SELECTED_FAULT", "")
+if fault.startswith(group + ":"):
+    # A suite main already fails runs only when the selection reaches it:
+    # the replayed paths, else the diff since the service base.
+    replay, base = os.environ.get("AWAKEN_AFFECTED_REPLAY_PATHS"), os.environ.get("AWAKEN_SERVICE_AFFECTED_BASE")
+    selected = (pathlib.Path(replay).read_text().split("\0") if replay else
+                subprocess.run(["git", "diff", "--name-only", base, "HEAD"], capture_output=True, text=True,
+                               check=True).stdout.split() if base else [fault.split(":", 1)[1]])
+    if fault.split(":", 1)[1] in selected:
+        print(f"{group}: a suite main already fails")
+        sys.exit(1)
 if os.path.exists(f"breaks-{group}"):
     print(f"{group} broken by this tip")
     sys.exit(1)
@@ -634,8 +963,9 @@ class Fixture:
         (root / "gate.py").write_text(FAKE_GATE, encoding="utf-8")
         self.env = environment({"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
                                 "GIT_CONFIG_NOSYSTEM": "1", "LAND_TEST_ROOT": str(root),
+                                "AWAKEN_MAIN_VERDICT_DIR": str(root / "verdicts"),
                                 GATE_ENV: shlex.join([sys.executable, str(root / "gate.py")])})
-        for name in ("FAKE_REFUSE", "FAKE_MOVE_MAIN", *ADMISSION_OWNER_VARIABLES):
+        for name in ("FAKE_REFUSE", "FAKE_MOVE_MAIN", "FAKE_SELECTED_FAULT", "AWAKEN_LAND_MAIN_VERDICT_MAX_AGE", *ADMISSION_OWNER_VARIABLES):
             self.env.pop(name, None)
         self.repo, self.writer = root / "repo", root / "writer"
         self.repo.mkdir()
@@ -709,6 +1039,25 @@ def case_clean_lanes(fx: Fixture) -> None:
     assert all(run["head"] == tip and run["service"] == fx.base and run["formal"] == fx.base
                and run["tier"] == "pr" for run in runs), runs
     assert [lane["branch"] for lane in fx.summary()["landed"]] == ["lane-a", "lane-b"]
+    recorded = [main_verdicts.lookup(fx.root / "verdicts", tip, group) for group in ("static", "rust")]
+    assert all(entry and (entry["verdict"], entry["source"], entry["base"]) == ("passed", "land", fx.base)
+               for entry in recorded), f"V11: the landed tip records its passes: {recorded}"
+    fx.settled()
+
+
+def case_e2e_coverage_uses_the_batch_base(fx: Fixture) -> None:
+    # C1 the E2E gate is invoked by land; C2 the caller inherited a different
+    # comparison ref; C3 a failing candidate invokes the main-prefix check.
+    # Candidate and prefix both consume the verified local batch base. The
+    # gate still sees its respective candidate or baseline HEAD and exit code.
+    fx.lane("lane-e2e", {"breaks-e2e": "candidate failure\n"})
+    fx.ready()
+    result = fx.land("--group", "e2e", "lane-e2e", AWAKEN_COVERAGE_BASE="stale-base")
+    assert result.returncode == 1, explain(result)
+    candidate, original = fx.runs()
+    assert candidate["head"] != fx.base and original["head"] == fx.base, fx.runs()
+    assert candidate["coverage"] == original["coverage"] == fx.base, fx.runs()
+    assert fx.rev("trunk") == fx.base, "failed candidate does not move local main"
     fx.settled()
 
 
@@ -807,8 +1156,98 @@ def case_shared_host_fault(fx: Fixture) -> None:
     assert not fx.summary()["ejected"], "V7: lane 1 kept when main fails the same group it replays"
     runs = fx.runs()
     assert [run["service"] for run in runs] == [fx.base, fx.base], f"V7: both runs narrowed to main: {runs}"
-    assert [run["replay"] for run in runs] == [None, ["a.txt"]], f"V7: main replays lane 1's paths: {runs}"
+    assert [run["replay"] for run in runs] == [None, ["a.txt"]], f"V7: main replays the failing run's paths: {runs}"
     assert runs[-1]["head"] == fx.base and runs[-1]["formal"] == fx.base, runs[-1]
+    entry = main_verdicts.lookup(fx.root / "verdicts", fx.base, "postgres")
+    assert entry and (entry["verdict"], entry["source"]) == ("failed", "land-main"), f"V11: {entry}"
+    fx.settled()
+
+
+def case_prefix_replays_failing_selection(fx: Fixture) -> None:
+    # Lane a reaches none of the suite main already fails; lane b's change selects it.
+    fx.lane("lane-a", {"a.txt": "a\n"})
+    fx.lane("lane-b", {"b.txt": "b\n"})
+    fx.ready()
+    result = fx.land("--group", "rust", "lane-a", "lane-b", FAKE_SELECTED_FAULT="rust:b.txt")
+    assert result.returncode == 1 and fx.summary()["status"] == "main-fails", explain(result)
+    assert not fx.summary()["ejected"], f"V7: a prefix narrowed to its own change passed and ejected lane b: {result.stdout}"
+    runs = fx.runs()
+    assert [run["replay"] for run in runs] == [None, ["a.txt", "b.txt"], ["a.txt", "b.txt"]], f"V7: {runs}"
+    assert runs[1]["head"] != fx.base and runs[2]["head"] == fx.base, f"prefix 1, then main itself: {runs}"
+    fx.settled()
+
+
+def case_recorded_main_failure(fx: Fixture) -> None:
+    fx.lane("lane-x", {"breaks-rust": "x\n"})
+    fx.lane("lane-a", {"a.txt": "a\n"})
+    fx.ready()
+    main_verdicts.record(fx.root / "verdicts", fx.base, "rust", "failed", source="health", log="/health/rust.log")
+    result = fx.land("--group", "rust", "lane-x", "lane-a")
+    assert result.returncode == 1 and fx.summary()["status"] == "main-fails", explain(result)
+    assert "recorded verdict" in result.stdout and "/health/rust.log" in result.stdout, result.stdout
+    assert not fx.summary()["ejected"], "V9: nobody is ejected for a failure main already has"
+    assert [run["group"] for run in fx.runs()] == ["rust"], f"V9: no bisection: {fx.runs()}"
+    fx.settled()
+
+
+def case_recorded_main_pass(fx: Fixture) -> None:
+    fx.lane("lane-x", {"breaks-rust": "x\n"})
+    fx.ready()
+    main_verdicts.record(fx.root / "verdicts", fx.base, "rust", "passed", source="health")
+    result = fx.land("--group", "rust", "lane-x", AWAKEN_LAND_MAIN_VERDICT_MAX_AGE="0")
+    assert result.returncode == 1 and [e["branch"] for e in fx.summary()["ejected"]] == ["lane-x"], explain(result)
+    assert [run["head"] for run in fx.runs()][-1] == fx.base, "V10: at age 0 a recorded pass is not reused"
+    (fx.root / "gate.jsonl").unlink()
+    fx.git("checkout", "-q", "-B", "lane-y", "trunk")
+    fx.write({"breaks-rust": "y\n"})
+    fx.git("commit", "-qm", "lane-y change")
+    result = fx.land("--group", "rust", "lane-y")
+    assert result.returncode == 1 and [e["branch"] for e in fx.summary()["ejected"]] == ["lane-y"], explain(result)
+    assert "not run again" in result.stdout, result.stdout
+    runs = fx.runs()
+    assert len(runs) == 1 and runs[0]["head"] != fx.base, f"V10: main is not run again: {runs}"
+    fx.settled()
+
+
+def case_lander_token(fx: Fixture) -> None:
+    hook = fx.root / "no-hooks" / "reference-transaction"
+    hook.write_text("#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\n"
+                    "while read -r old new ref; do [ \"$ref\" = refs/heads/trunk ] && "
+                    f"printf '%s %s %s\\n' \"${{AWAKEN_MAIN_LANDER:-none}}\" \"$new\" \"$(git rev-parse HEAD)\" "
+                    f">> {fx.root / 'main-moves'}; done; exit 0\n")
+    hook.chmod(0o755)
+    fx.lane("lane-a", {"a.txt": "a\n"})
+    fx.ready()
+    result = fx.land("--group", "static", "lane-a")
+    assert result.returncode == 0, explain(result)
+    moves = [line.split() for line in (fx.root / "main-moves").read_text().splitlines()]
+    tip = fx.rev("trunk")
+    assert moves == [["land.py", tip, tip]], f"V13: main moved once, by land.py, to the writer's HEAD: {moves}"
+    fx.settled()
+
+
+def case_queued_land_waits(fx: Fixture) -> None:
+    import fcntl  # noqa: PLC0415
+    fx.lane("lane-a", {"a.txt": "a\n"})
+    fx.ready()
+    with open(fx.repo / ".git" / "awaken-land.lock", "a+") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        held.write("pid 1 landing earlier-lane\n")
+        held.flush()
+        command = [sys.executable, str(SELF), "--main-ref", "trunk", "--log-dir", str(fx.root / "logs"),
+                   "--group", "static", "lane-a"]
+        queued = subprocess.Popen(command, cwd=fx.writer, env=fx.env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True)
+        try:
+            queued.wait(timeout=3)
+            raise AssertionError("V12: a land ran while another held the writer")
+        except subprocess.TimeoutExpired:
+            pass
+        assert not fx.runs() and fx.rev("trunk") == fx.base, "V12: nothing ran while waiting"
+    out, err = queued.communicate(timeout=120)
+    assert queued.returncode == 0, f"exit {queued.returncode}\n{out}\n{err}"
+    assert "waiting for the land in progress (pid 1 landing earlier-lane)" in out, out
+    assert fx.has("trunk", "a.txt"), "V12: the queued land landed once the writer was free"
     fx.settled()
 
 
@@ -897,14 +1336,86 @@ def case_selection() -> None:
     assert pick(CHECK_ALL, tip=harness) == known, "a harness line selects every group"
 
 
+def case_fail_first(fx: Fixture) -> None:
+    fx.lane("lane-a", {"docs/a.md": "a\n", "breaks-e2e": "x\n"})
+    fx.ready()
+    first = fx.land("--group", "static", "--group", "docs", "--group", "e2e", "lane-a")
+    assert first.returncode == 1, explain(first)
+    assert lookup_last_failed_group(fx.root / "verdicts", fx.base) == "e2e"
+    (fx.root / "gate.jsonl").unlink()
+    fx.git("checkout", "-q", "-B", "lane-b", "trunk")
+    fx.write({"docs/a.md": "a\n"})
+    fx.git("commit", "-qm", "lane-b fixed")
+    second = fx.land("--fail-first", "--group", "static", "--group", "docs", "--group", "e2e", "lane-b")
+    assert second.returncode == 0, explain(second)
+    assert [run["group"] for run in fx.runs()] == ["static", "e2e", "docs"], fx.runs()
+    assert lookup_last_failed_group(fx.root / "verdicts", fx.base) is None
+    fx.settled()
+
+
+def case_closure_verdict_cache(fx: Fixture) -> None:
+    fx.lane("lane-a", {"docs/a.md": "a\n", "e2e/t.mjs": "v1\n", "breaks-e2e": "x\n"})
+    fx.ready()
+    first = fx.land("--verdict-cache", "--group", "static", "--group", "docs", "--group", "e2e", "lane-a")
+    assert first.returncode == 1, explain(first)
+    assert [run["group"] for run in fx.runs()][:3] == ["static", "docs", "e2e"]
+    (fx.root / "gate.jsonl").unlink()
+    fx.git("checkout", "-q", "-B", "lane-b", "trunk")
+    fx.write({"docs/a.md": "a\n", "e2e/t.mjs": "v2\n"})
+    fx.git("commit", "-qm", "lane-b fix e2e only")
+    second = fx.land("--verdict-cache", "--group", "static", "--group", "docs", "--group", "e2e", "lane-b")
+    assert second.returncode == 0, explain(second)
+    # docs closure is unchanged -> cached pass (not invoked); static & e2e both run.
+    assert [run["group"] for run in fx.runs()] == ["static", "e2e"], fx.runs()
+    assert "cached pass" in second.stdout, second.stdout
+    fx.settled()
+
+
+def case_mtime_preservation(fx: Fixture) -> None:
+    fx.lane("lane-a", {"docs/a.md": "a\n"})
+    fx.ready()
+    sentinel = fx.writer / "shared.txt"
+    fixed_ns = 1_700_000_000_000_000_000
+    os.utime(sentinel, ns=(fixed_ns, fixed_ns))
+    result = fx.land("--group", "static", "lane-a")
+    assert result.returncode == 0, explain(result)
+    assert sentinel.stat().st_mtime_ns == fixed_ns, "unchanged tracked file mtime must be preserved"
+    fx.settled()
+
+
+def case_memory_bounded_jobs() -> None:
+    with tempfile.TemporaryDirectory(prefix="meminfo-") as scratch:
+        p = Path(scratch) / "meminfo"
+        p.write_text("MemTotal:       62914560 kB\nMemAvailable:   12582912 kB\n", encoding="utf-8")
+        saved_cargo = os.environ.pop("CARGO_BUILD_JOBS", None)
+        saved_nextest = os.environ.pop("NEXTEST_TEST_THREADS", None)
+        try:
+            bounded = memory_bounded_jobs(p)
+            assert bounded == {"CARGO_BUILD_JOBS": "4", "NEXTEST_TEST_THREADS": "4"}, bounded
+            os.environ["CARGO_BUILD_JOBS"] = "9"
+            bounded2 = memory_bounded_jobs(p)
+            assert "CARGO_BUILD_JOBS" not in bounded2 and bounded2["NEXTEST_TEST_THREADS"] == "4", bounded2
+        finally:
+            os.environ.pop("CARGO_BUILD_JOBS", None)
+            os.environ.pop("NEXTEST_TEST_THREADS", None)
+            if saved_cargo is not None:
+                os.environ["CARGO_BUILD_JOBS"] = saved_cargo
+            if saved_nextest is not None:
+                os.environ["NEXTEST_TEST_THREADS"] = saved_nextest
+
+
 def self_test() -> None:
-    cases = [case_clean_lanes, case_conflict, case_breaking_lane, case_host_refusal, case_main_moves,
-             case_round_limit, case_main_fails, case_shared_host_fault, case_admission_owner, case_session_owner_kept, case_absorbed, case_refusals, case_dry_run]
+    cases = [case_clean_lanes, case_e2e_coverage_uses_the_batch_base, case_conflict,
+             case_breaking_lane, case_host_refusal, case_main_moves,
+             case_round_limit, case_main_fails, case_shared_host_fault, case_prefix_replays_failing_selection, case_recorded_main_failure,
+             case_recorded_main_pass, case_queued_land_waits, case_lander_token, case_admission_owner, case_session_owner_kept, case_absorbed, case_refusals, case_dry_run,
+             case_fail_first, case_closure_verdict_cache, case_mtime_preservation]
     for case in cases:
         with tempfile.TemporaryDirectory(prefix="land-") as scratch:
             case(Fixture(Path(scratch)))
     case_selection()
-    print(f"land self-test: {len(cases) + 1} cases hold")
+    case_memory_bounded_jobs()
+    print(f"land self-test: {len(cases) + 2} cases hold")
 
 
 if __name__ == "__main__":

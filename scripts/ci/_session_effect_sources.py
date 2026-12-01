@@ -57,6 +57,9 @@ APPLICATION_PUBLICATION_CONTROL = (
 APPLICATION_EVENT_BATCHES = (
     "crates/platform/session/awaken-session-application/src/event_batches.rs"
 )
+APPLICATION_EVENT_TERMINAL_RESOLUTION = (
+    "crates/platform/session/awaken-session-application/src/event_batches/terminal_resolution.rs"
+)
 APPLICATION_TERMINAL = "crates/platform/session/awaken-session-application/src/terminal.rs"
 APPLICATION_LIFECYCLE = "crates/platform/session/awaken-session-application/src/lifecycle.rs"
 APPLICATION_WORK_DISPATCH = "crates/platform/session/awaken-session-application/src/work_assignments.rs"
@@ -254,7 +257,8 @@ REQUIRED = {
         "async fn authorize_checkpoint_release_artifact_effect(",
         "async fn authorize_terminal_memory_intent(",
     ),
-    APPLICATION_EVENT_BATCHES: (".verified_terminal_cleanup()",),
+    APPLICATION_EVENT_BATCHES: ("mod terminal_resolution;",),
+    APPLICATION_EVENT_TERMINAL_RESOLUTION: (".verified_terminal_cleanup()",),
     APPLICATION_TERMINAL_RECORDS: (
         ".terminal_cleanup_work_action()",
         ".authorize_terminal_cleanup_disposal_effect(&owner_scope, effect)",

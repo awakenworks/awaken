@@ -13,7 +13,11 @@
 # gate passes ``--require-docker`` so the same condition fails instead of
 # producing a false green.
 #
-# Usage: scripts/ci/pg_tests.sh [--affected <base>] [--require-docker|--backend-parity|--work-store|--http|--critical|--storage|--storage-observations|--resources|--self-test]
+# Usage: scripts/ci/pg_tests.sh [--affected <base>] [--require-docker]
+#        scripts/ci/pg_tests.sh <focus> [--require-docker]
+# --critical and --storage-observations may use --require-docker to select this
+# gate's original owned PG/MinIO fixture. Other focused invocations, and these
+# two without that modifier, still require an explicit caller-owned live URL.
 # --backend-parity uses a caller-owned live URL and runs only the named matrix.
 # --work-store uses a caller-owned live URL and requires the complete Work suite.
 # --http requires the four live transport targets, including native failover.
@@ -223,6 +227,82 @@ finish() {
   exit "$result"
 }
 
+pg_parse_arguments() {
+  local usage="usage: scripts/ci/pg_tests.sh [--affected <base>] [--require-docker] | <focus> [--require-docker] | --self-test"
+  local -a pg_arguments=()
+  affected_base=""
+  require_docker=0
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = --affected ] && [ "$#" -ge 2 ] && [ -n "$2" ] && [ -z "$affected_base" ]; then
+      affected_base="$2"
+      shift 2
+    elif [ "$1" = --require-docker ]; then
+      [ "$require_docker" -eq 0 ] || { echo "$usage" >&2; return 2; }
+      require_docker=1
+      shift
+    else
+      pg_arguments+=("$1")
+      shift
+    fi
+  done
+  set -- "${pg_arguments[@]}"
+  [ -z "$affected_base" ] || [ "$#" -eq 0 ] || {
+    echo "--affected narrows the full PostgreSQL gate only; it composes with --require-docker alone" >&2
+    return 2
+  }
+  [ "$#" -le 1 ] || { echo "$usage" >&2; return 2; }
+
+  backend_only=0
+  work_store_only=0
+  http_only=0
+  critical_only=0
+  storage_only=0
+  resources_only=0
+  storage_observations_only=0
+  pg_self_test=0
+  case "${1:-}" in
+    "") ;;
+    --self-test) pg_self_test=1 ;;
+    --backend-parity) backend_only=1 ;;
+    --work-store) work_store_only=1 ;;
+    --http) http_only=1 ;;
+    --critical) critical_only=1 ;;
+    --storage) storage_only=1 ;;
+    --resources) resources_only=1 ;;
+    --storage-observations) storage_observations_only=1 ;;
+    *) echo "$usage" >&2; return 2 ;;
+  esac
+  focused_only=$((backend_only + work_store_only + http_only + critical_only + storage_only + resources_only + storage_observations_only))
+  # Only the two requested focus modes gain an owned lifecycle. A mandatory
+  # fixture is explicit, never inferred from a missing or inherited live URL.
+  if [ "$require_docker" -eq 1 ] && [ "$#" -eq 1 ] \
+    && [ "$critical_only" -eq 0 ] && [ "$storage_observations_only" -eq 0 ]; then
+    echo "$usage" >&2
+    return 2
+  fi
+  return 0
+}
+
+# One original focus dispatch for both borrowed and owned substrate lifetimes.
+# Its wrappers retain their checked policies and table-defined args/env/floors.
+pg_focused_evidence() {
+  if [ "$resources_only" -eq 1 ]; then
+    resources_evidence
+  elif [ "$storage_observations_only" -eq 1 ]; then
+    storage_observation_evidence
+  elif [ "$storage_only" -eq 1 ]; then
+    storage_evidence
+  elif [ "$critical_only" -eq 1 ]; then
+    critical_durability_evidence
+  elif [ "$http_only" -eq 1 ]; then
+    http_transport_evidence || record_failure "$?"
+  elif [ "$work_store_only" -eq 1 ]; then
+    checked_work_store_evidence || record_failure "$?"
+  else
+    checked_backend_parity || record_failure "$?"
+  fi
+}
+
 self_test() {
   # Startup cause/effect decision table:
   # C1 an explicit port is requested; C2 Docker creates the container; C3 the
@@ -236,6 +316,49 @@ self_test() {
   test "$(published_port '127.0.0.1:49152')" = "49152" || return 1
   ! published_port 'invalid-binding' >/dev/null || return 1
   ! published_port '127.0.0.1:0' >/dev/null || return 1
+  # Focus/lifecycle decision table: F1 one focus alone retains caller ownership;
+  # F3 only critical/observations + one explicit require modifier select owned
+  # setup (either order). F4 ordinary/full/affected selection is unchanged.
+  # F5 duplicates, mixed selectors, affected+focus and self-test+require fail
+  # before any substrate allocation. This tests the real parser, not a second
+  # argument model; this subshell keeps its derived flags from leaking outward.
+  # F2 missing caller URL remains the original post-parse admission refusal.
+  (
+    local focus invalid status
+    local -a arguments
+    for focus in --backend-parity --work-store --http --critical --storage --resources --storage-observations; do
+      pg_parse_arguments "$focus" || exit 1
+      [ "$focused_only" -eq 1 ] && [ "$require_docker" -eq 0 ] && [ -z "$affected_base" ] || exit 1
+    done
+    for focus in --critical --storage-observations; do
+      pg_parse_arguments "$focus" --require-docker || exit 1
+      [ "$focused_only" -eq 1 ] && [ "$require_docker" -eq 1 ] || exit 1
+      pg_parse_arguments --require-docker "$focus" || exit 1
+      [ "$focused_only" -eq 1 ] && [ "$require_docker" -eq 1 ] || exit 1
+    done
+    pg_parse_arguments || exit 1
+    [ "$focused_only" -eq 0 ] && [ "$require_docker" -eq 0 ] || exit 1
+    pg_parse_arguments --require-docker || exit 1
+    [ "$focused_only" -eq 0 ] && [ "$require_docker" -eq 1 ] || exit 1
+    pg_parse_arguments --affected fixture-base --require-docker || exit 1
+    [ "$focused_only" -eq 0 ] && [ "$require_docker" -eq 1 ] && [ "$affected_base" = fixture-base ] || exit 1
+    pg_parse_arguments --require-docker --affected fixture-base || exit 1
+    [ "$focused_only" -eq 0 ] && [ "$require_docker" -eq 1 ] && [ "$affected_base" = fixture-base ] || exit 1
+    pg_parse_arguments --self-test || exit 1
+    [ "$pg_self_test" -eq 1 ] && [ "$focused_only" -eq 0 ] || exit 1
+    for invalid in \
+      '--critical --critical' '--critical --http' \
+      '--require-docker --require-docker' '--self-test --require-docker' \
+      '--backend-parity --require-docker' '--storage --require-docker' \
+      '--affected fixture-base --critical' \
+      '--critical --require-docker --affected fixture-base' \
+      '--affected' '--unknown'; do
+      read -r -a arguments <<< "$invalid"
+      status=0
+      pg_parse_arguments "${arguments[@]}" >/dev/null 2>&1 || status=$?
+      [ "$status" -eq 2 ] || exit 1
+    done
+  ) || { echo "Postgres focused fixture selection changed ownership or argument refusal" >&2; return 1; }
   # Deadline cause/effect table: C6 positive stage budget + command return =>
   # E6 preserve the exact return; C7 malformed/zero budget => E7 reject before
   # command; C8 timeout status => E8 remain 124 and identify the stage. The
@@ -643,42 +766,8 @@ json.dump({"requested_at_unix": now - 40, "granted_at_unix": now - 10, "queue_bo
   }
 }
 
-affected_base=""
-pg_arguments=()
-while [ "$#" -gt 0 ]; do
-  if [ "$1" = --affected ] && [ "$#" -ge 2 ] && [ -n "$2" ] && [ -z "$affected_base" ]; then
-    affected_base="$2"
-    shift 2
-  else
-    pg_arguments+=("$1")
-    shift
-  fi
-done
-set -- "${pg_arguments[@]}"
-[ -z "$affected_base" ] || [ "${1:-}" = "" ] || [ "${1:-}" = --require-docker ] || {
-  echo "--affected narrows the full PostgreSQL gate only; it composes with --require-docker alone" >&2; exit 2; }
-[ "$#" -le 1 ] || { echo "usage: scripts/ci/pg_tests.sh [--affected <base>] [--require-docker|--backend-parity|--work-store|--http|--critical|--storage|--storage-observations|--resources|--self-test]" >&2; exit 2; }
-
-backend_only=0
-work_store_only=0
-http_only=0
-critical_only=0
-storage_only=0
-resources_only=0
-storage_observations_only=0
-case "${1:-}" in
-  "") ;;
-  --require-docker) require_docker=1 ;;
-  --self-test) self_test; exit $? ;;
-  --backend-parity) backend_only=1 ;;
-  --work-store) work_store_only=1 ;;
-  --http) http_only=1 ;;
-  --critical) critical_only=1 ;;
-  --storage) storage_only=1 ;;
-  --resources) resources_only=1 ;;
-  --storage-observations) storage_observations_only=1 ;;
-  *) echo "usage: scripts/ci/pg_tests.sh [--affected <base>] [--require-docker|--backend-parity|--work-store|--http|--critical|--storage|--storage-observations|--resources|--self-test]" >&2; exit 2 ;;
-esac
+pg_parse_arguments "$@" || exit $?
+if [ "$pg_self_test" -eq 1 ]; then self_test; exit $?; fi
 
 for deadline in "$PG_OPERATION_TIMEOUT_SECONDS" "$PG_READY_TIMEOUT_SECONDS" \
   "$PG_TEST_TIMEOUT_SECONDS" "$PG_RECOVERY_TIMEOUT_SECONDS" "$PG_GATE_BUDGET_SECONDS"; do
@@ -688,26 +777,12 @@ for deadline in "$PG_OPERATION_TIMEOUT_SECONDS" "$PG_READY_TIMEOUT_SECONDS" \
   }
 done
 
-if [ "$backend_only" -eq 1 ] || [ "$work_store_only" -eq 1 ] || [ "$http_only" -eq 1 ] || [ "$critical_only" -eq 1 ] || [ "$storage_only" -eq 1 ] || [ "$storage_observations_only" -eq 1 ] || [ "$resources_only" -eq 1 ]; then
-  [ "$#" -eq 1 ] && [ -n "${AWAKEN_TEST_DATABASE_URL:-}" ] || {
+if [ "$focused_only" -eq 1 ] && [ "$require_docker" -eq 0 ]; then
+  [ -n "${AWAKEN_TEST_DATABASE_URL:-}" ] || {
     echo "focused PostgreSQL tests require an explicit owned fixture URL" >&2; exit 2;
   }
   export AWAKEN_TEST_REQUIRE_POSTGRES=1
-  if [ "$resources_only" -eq 1 ]; then
-    resources_evidence
-  elif [ "$storage_observations_only" -eq 1 ]; then
-    storage_observation_evidence
-  elif [ "$storage_only" -eq 1 ]; then
-    storage_evidence
-  elif [ "$critical_only" -eq 1 ]; then
-    critical_durability_evidence
-  elif [ "$http_only" -eq 1 ]; then
-    http_transport_evidence || record_failure "$?"
-  elif [ "$work_store_only" -eq 1 ]; then
-    checked_work_store_evidence || record_failure "$?"
-  else
-    checked_backend_parity || record_failure "$?"
-  fi
+  pg_focused_evidence || record_failure "$?"
   exit "$first_failure"
 fi
 
@@ -968,6 +1043,14 @@ if ! pg_run_with_deadline object-policy "$PG_OPERATION_TIMEOUT_SECONDS" \
 then
   echo "✗ failed to create least-privilege object-store fixture identity" >&2
   exit 1
+fi
+
+# Explicit owned focus reuses all setup above and the same dispatcher as the
+# caller-URL route. Exit through finish: no second fixture or cleanup lifetime,
+# and no unrelated object lifecycle, recovery drill or full-gate claim.
+if [ "$focused_only" -eq 1 ]; then
+  pg_focused_evidence || record_failure "$?"
+  exit "$first_failure"
 fi
 
 # The Postgres-backed suites. `--test <name>` targets the integration tests that gate

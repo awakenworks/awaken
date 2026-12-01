@@ -62,6 +62,13 @@ REQUIRED_DETERMINISTIC_SUITES = (
 DETERMINISTIC_RUNNER = (
     "../scripts/ci/_provider_environment.sh --exec node deterministic_runner.mjs"
 )
+PINNED_SDK_SCRIPT = "test:sdk-pinned-runtime"
+PINNED_SDK_GATE = f'run e2e "pinned-managed-sdk" npm --prefix e2e run {PINNED_SDK_SCRIPT}'
+BROWSER_NATIVE_ARTIFACTS_GATE = 'run frontend "browser-native-artifacts" prepare_browser_backend "$browser_bundle"'
+PINNED_SDK_STEPS = [
+    "node conformance/sdk_latest_runtime_canary.mjs --pinned",
+    "npm run test:sdk-python-runtime",
+]
 REQUIRED_STAGE_SCENARIOS = (
     ("managed_full_chain", "managed_full_chain_e2e.mjs"),
     ("managed_mcp_hot_swap", "managed_mcp_hot_swap_e2e.ts"),
@@ -104,7 +111,7 @@ REQUIRED_RELEASE_COMMANDS = (
     "e2e/k3d/distributed_control_e2e.sh --self-test",
     "scripts/ci/e2e-coverage.sh",
     'run frontend "browser-e2e" pnpm -C web test:e2e',
-    "npm --prefix e2e run test:sdk-latest-canary",
+    'run frontend "browser-readonly-e2e" env SESSION_ENVIRONMENT_TIER=namespace pnpm -C web test:e2e session-inputs.spec.ts --project=chromium --grep \'a readonly File is prepared by the original Run before model inspection|a selected conversation snapshot is immutable and message attachments survive later detachment\'',
     "sandbox_capability_suite.sh --require-substrates",
 )
 REQUIRED_RELEASE_GROUPS = (
@@ -150,20 +157,20 @@ UNBOUNDED_WAIT = re.compile(r"\.(?:notified|recv|acquire|changed)\(\)\s*\.await"
 BOUNDED_WAIT = re.compile(r"time::timeout|tokio::select!|select!|signaled\(")
 QUALITY_WORKFLOW = ".github/workflows/quality.yml"
 RELEASE_WORKFLOW = ".github/workflows/release.yml"
-# A workflow other than the canonical one that runs a suite command is running a
-# copy of release-gate logic. `sdk-drift-canary.yml` is exactly that: it drives
-# the same official-SDK canaries the release gate drives, on a schedule, and
-# nothing said the two spellings had to agree. Every such command must be the
-# same string check-all.sh uses, or be registered here with why it differs.
+SDK_DRIFT_WORKFLOW = ".github/workflows/sdk-drift-canary.yml"
+# A workflow suite command either comes from check-all.sh or has a distinct
+# documented owner here. Resolve upstream versions only in the drift workflow.
 #
 # Key: the exact command. Value: why the release manifest does not own it.
 WORKFLOW_ONLY_COMMANDS: dict[str, str] = {
+    "npm --prefix e2e run test:sdk-latest-canary": (
+        "The npm drift check admits exact reviewed candidates and enforces the "
+        "promotion policy. The branch quality gate verifies the locked SDK."
+    ),
     "pnpm --filter @awaken/managed-sdk-oracle check:python:online": (
         "The online variant of the oracle check: it queries PyPI for a newer "
-        "`anthropic` release. The release manifest deliberately runs the "
-        "hermetic `check` instead, because a gate must not fail on somebody "
-        "else's publish. Running the online one on a schedule is the point of "
-        "the canary; it is not a second copy of the gate's command."
+        "`anthropic` release. The branch quality gate runs the pinned Python "
+        "oracle and its runtime proof."
     ),
 }
 # The command shapes a workflow can use to run a repository suite. Matched
@@ -238,6 +245,8 @@ def orchestration_errors(
         )
     if len(deterministic_suites) != len(set(deterministic_suites)):
         errors.append("deterministic suite order contains duplicates")
+    if re.split(r"\s*&&\s*", scripts.get(PINNED_SDK_SCRIPT, "")) != PINNED_SDK_STEPS:
+        errors.append("pinned Managed SDK must execute the locked TypeScript and Python runtimes once")
 
     for suite in REQUIRED_DETERMINISTIC_SUITES:
         if suite not in deterministic_suites:
@@ -384,6 +393,12 @@ def release_gate_errors(check_all: str, public_api: str, check_rust: str) -> lis
     ]
     if "npm --prefix e2e run test:deterministic" in check_all:
         errors.append("check-all duplicates deterministic E2E already owned by its coverage runner")
+    if check_all.splitlines().count(PINNED_SDK_GATE) != 1:
+        errors.append("check-all must run pinned Managed SDK runtime once in the E2E group")
+    if check_all.count(BROWSER_NATIVE_ARTIFACTS_GATE) != 1:
+        errors.append("check-all must prepare one native backend bundle before its browser runs")
+    if any(command in check_all for command in WORKFLOW_ONLY_COMMANDS):
+        errors.append("check-all must leave live SDK registry checks to the drift workflow")
     if re.search(r'^excluded="[^"\n]+"', public_api, re.MULTILINE):
         errors.append("public API gate still excludes workspace crates")
     if 'readonly PUBLIC_API_TOOL_VERSION="0.52.0"' not in public_api:
@@ -545,6 +560,22 @@ def workflow_gate_errors(workflows: dict[str, str]) -> list[str]:
     local_quality_call = "uses: ./.github/workflows/quality.yml"
     if release.count(local_quality_call) != 1:
         errors.append("release workflow must reuse the canonical quality workflow exactly once")
+    drift = workflows.get(SDK_DRIFT_WORKFLOW, "")
+    drift_call = f"    uses: ./{SDK_DRIFT_WORKFLOW}"
+    drift_job = re.search(r"^  sdk_drift:\n(?:(?!^  \S).|\n)*", quality, re.MULTILINE)
+    release_quality = re.search(r"^  quality:\n(?:(?!^  \S).|\n)*", release, re.MULTILINE)
+    if (
+        quality.splitlines().count(drift_call) != 1
+        or not drift_job
+        or drift_job.group(0).strip().splitlines()
+        != ["sdk_drift:", "    if: inputs.require_sdk_drift == true", drift_call]
+        or "  workflow_call:\n    inputs:\n      require_sdk_drift:\n"
+        "        type: boolean\n        default: false\n" not in quality
+        or not release_quality
+        or "    with:\n      require_sdk_drift: true\n" not in release_quality.group(0)
+        or not {"  schedule:", "  workflow_call:"}.issubset(drift.splitlines())
+    ):
+        errors.append("quality must reuse one strict SDK drift workflow on protected release opt-in")
     evidence_download = re.search(
         r"^      - name: Download the exact quality invocation evidence\n(?:(?!^      - ).|\n)*",
         release, re.MULTILINE,
@@ -576,22 +607,23 @@ def workflow_gate_errors(workflows: dict[str, str]) -> list[str]:
 def workflow_command_copy_errors(workflows: dict[str, str], check_all: str) -> list[str]:
     """W2: a second workflow may not keep its own spelling of a gate command.
 
-    The canary workflow runs the release gate's official-SDK checks on a
-    schedule. Nothing tied the two spellings together, so the gate could be
-    changed and the canary would keep watching the old thing -- reporting green
-    about a command the release gate no longer runs.
+    Registry drift has its own workflow. Other suites use the same command
+    as the pinned gate so their entry points continue to agree.
     """
 
     errors: list[str] = []
     for relative, workflow in sorted(workflows.items()):
-        if relative in (QUALITY_WORKFLOW, RELEASE_WORKFLOW):
-            continue
         for command in WORKFLOW_SUITE_COMMAND.findall(workflow):
-            command = command.strip()
+            if command in WORKFLOW_ONLY_COMMANDS:
+                if relative != SDK_DRIFT_WORKFLOW:
+                    errors.append(f"{relative}: live SDK check `{command}` belongs to {SDK_DRIFT_WORKFLOW}")
+                continue
+            if relative in (QUALITY_WORKFLOW, RELEASE_WORKFLOW):
+                continue
             # Compared to end of line, not by substring: `test:sdk-latest` is a
             # prefix of `test:sdk-latest-canary`, and a rule that cannot tell
             # those apart is the rule that let the two lanes drift.
-            if f"{command}\n" in check_all or command in WORKFLOW_ONLY_COMMANDS:
+            if f"{command}\n" in check_all:
                 continue
             errors.append(
                 f"{relative}: runs `{command}`, which scripts/ci/check-all.sh does not run. A "
@@ -603,21 +635,14 @@ def workflow_command_copy_errors(workflows: dict[str, str], check_all: str) -> l
 
 
 def workflow_only_registry_errors(workflows: dict[str, str]) -> list[str]:
-    """A registered workflow-only command that no workflow runs is stale."""
+    """Each registered online command must execute once in the drift workflow."""
 
-    errors = []
-    for command, reason in sorted(WORKFLOW_ONLY_COMMANDS.items()):
-        if any(
-            command in workflow
-            for relative, workflow in workflows.items()
-            if relative not in (QUALITY_WORKFLOW, RELEASE_WORKFLOW)
-        ):
-            continue
-        errors.append(
-            f"WORKFLOW_ONLY_COMMANDS names `{command}`, which no workflow runs any more; drop "
-            f"the stale entry ({reason.split('.')[0]})"
-        )
-    return errors
+    commands = WORKFLOW_SUITE_COMMAND.findall(workflows.get(SDK_DRIFT_WORKFLOW, ""))
+    return [
+        f"{SDK_DRIFT_WORKFLOW} must invoke `{command}` once ({reason.split('.')[0]})"
+        for command, reason in sorted(WORKFLOW_ONLY_COMMANDS.items())
+        if commands.count(command) != 1
+    ]
 
 
 
@@ -1378,6 +1403,17 @@ def self_test() -> None:
         check_all.replace('run frontend "browser-e2e" pnpm -C web test:e2e', ""),
         public_api, check_rust,
     ), "R17 missing browser"
+    # C13 the full and Namespace browsers share one exact-checkout backend
+    # bundle. Removing preparation puts admission inside the readiness deadline.
+    # Repeating it reintroduces a separate build and admission for the same bytes.
+    assert release_gate_errors(check_all.replace(BROWSER_NATIVE_ARTIFACTS_GATE, ""), public_api, check_rust), "R17 missing browser build phase"
+    assert release_gate_errors(check_all + "\n" + BROWSER_NATIVE_ARTIFACTS_GATE, public_api, check_rust), "R17 duplicate browser build phase"
+    # R18 Local's File/API prefix is insufficient for physical readonly
+    # execution; the same two original cases must remain selected on Namespace.
+    assert release_gate_errors(
+        check_all.replace('run frontend "browser-readonly-e2e"', 'retired frontend "browser-readonly-e2e"'),
+        public_api, check_rust,
+    ), "R18 missing enforcing browser profile"
     assert release_gate_errors(
         check_all.replace("pg_tests.sh --require-docker", "pg_tests.sh"),
         public_api,
@@ -1394,11 +1430,25 @@ def self_test() -> None:
         public_api,
         check_rust,
     ), "R7 SDK behavior has one deterministic compatibility owner"
-    assert release_gate_errors(
-        check_all.replace("npm --prefix e2e run test:sdk-latest-canary", ""),
-        public_api,
-        check_rust,
-    ), "R7 latest SDK compatibility"
+    # SDK decision table: one pinned E2E entry plus both locked runtimes passes.
+    # Missing or duplicate pinned entries, incomplete runtime coverage, and
+    # live npm or PyPI resolution in check-all each fail independently.
+    for bad_gate in (
+        check_all.replace(PINNED_SDK_GATE, ""),
+        check_all + f"\n{PINNED_SDK_GATE}\n",
+        *(check_all + f'\nrun e2e "registry" {command}\n'
+          for command in WORKFLOW_ONLY_COMMANDS),
+    ):
+        assert any("SDK" in e for e in release_gate_errors(bad_gate, public_api, check_rust))
+    for missing_runtime in PINNED_SDK_STEPS:
+        incomplete = {**scripts, PINNED_SDK_SCRIPT: " && ".join(
+            step for step in PINNED_SDK_STEPS if step != missing_runtime
+        )}
+        assert any(
+            "pinned Managed SDK" in error for error in orchestration_errors(
+                incomplete, deterministic_suites, stage_text, files, runners
+            )
+        ), f"SDK missing runtime: {missing_runtime}"
     assert release_gate_errors(
         check_all.replace("cargo deny --log-level error check advisories\n", "\n"),
         public_api,
@@ -1424,7 +1474,7 @@ def self_test() -> None:
     without_e2e_group = check_all.replace(
         'run e2e "deterministic-e2e"', 'run static "deterministic-e2e"'
     ).replace(
-        'run e2e "latest-managed-sdk"', 'run static "latest-managed-sdk"'
+        PINNED_SDK_GATE, PINNED_SDK_GATE.replace("run e2e", "run static", 1)
     )
     assert release_gate_errors(
         without_e2e_group,
@@ -1511,24 +1561,39 @@ def self_test() -> None:
         assert any("SDK qualification" in e for e in workflow_gate_errors(changed)), "WSDK-A duplicate/order"
     assert not workflow_command_copy_errors(workflows, check_all_text), \
         "W13 the live workflows spell every gate command the way the manifest does"
-    # W13 a workflow other than the canonical pair keeps its own spelling of a
-    # suite command => reject; the registered online canary => accept; a
-    # registered command nothing runs => reject as stale.
-    canary = "sdk-drift-canary.yml"
+    # W13 the scheduled/reusable workflow is the sole online owner. A second
+    # owner or missing command fails. Branch quality uses pinned runtimes
+    # by default. Release publication consumes quality with drift opted in.
+    canary = SDK_DRIFT_WORKFLOW
     assert not workflow_command_copy_errors(
-        {canary: "run: npm --prefix e2e run test:sdk-latest-canary\n"},
-        "run e2e x npm --prefix e2e run test:sdk-latest-canary\n",
-    ), "W13 a command the manifest owns, spelled the same way"
+        {canary: "run: npm --prefix e2e run test:sdk-latest-canary\n"}, ""
+    ), "W13 registered npm canary owns registry resolution"
     assert workflow_command_copy_errors(
         {canary: "run: npm --prefix e2e run test:sdk-latest\n"},
-        "run e2e x npm --prefix e2e run test:sdk-latest-canary\n",
+        "",
     ), "W13 a workflow may not hold its own spelling of a gate command"
-    assert not workflow_command_copy_errors(
-        {canary: "run: pnpm --filter @awaken/managed-sdk-oracle check:python:online\n"}, ""
-    ), "W13 a registered workflow-only command"
+    assert workflow_command_copy_errors(
+        {QUALITY_WORKFLOW: "run: pnpm --filter @awaken/managed-sdk-oracle check:python:online\n"},
+        "",
+    ), "W13 online SDK checks have one workflow owner"
     assert workflow_only_registry_errors({canary: "run: true\n"}), \
         "W13 a registered command no workflow runs is stale"
     assert not workflow_only_registry_errors(workflows), "W13 the live registry is current"
+    for changed_workflows in (
+        {**workflows, canary: workflows[canary].replace("  workflow_call:\n", "")},
+        {**workflows, RELEASE_WORKFLOW: workflows[RELEASE_WORKFLOW].replace(
+            "      require_sdk_drift: true", "      require_sdk_drift: false", 1
+        )},
+        {**workflows, QUALITY_WORKFLOW: workflows[QUALITY_WORKFLOW].replace(
+            "if: inputs.require_sdk_drift == true", "if: always()", 1
+        )},
+        {**workflows, QUALITY_WORKFLOW: workflows[QUALITY_WORKFLOW].replace(
+            "        type: boolean\n        default: false",
+            "        type: boolean\n        default: true", 1
+        )},
+    ):
+        assert any("SDK drift" in error for error in workflow_gate_errors(changed_workflows)), \
+            "W13 only the release opts in to the reused SDK drift check"
     # W12 lock-owner table: C4 root pnpm importers exclude E2E => the reviewed
     # npm lock is its sole dependency source. A duplicate importer is rejected
     # even if release happens to install via npm today.

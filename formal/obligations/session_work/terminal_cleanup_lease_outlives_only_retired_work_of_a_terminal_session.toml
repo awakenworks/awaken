@@ -1,0 +1,9 @@
+claim_scope = "repository_safety"
+proof_grade = "production_kernel_proved"
+status = "kernel_proved"
+tcb_assumptions = []
+evidence = []
+production_entrypoints = []
+
+[[bounds]]
+text = '''The production Session Work cause table exhausts every acquisition cause, whether the Session is terminal with cleanup pending, whether a Work lease was renewed, and the Work row state (retired, stopping, queued, held). Only a realization lease-only renewal of a terminal Session whose cleanup is pending, that renewed no Work lease and whose Work row is retired, holds NotRequired Work, so terminal cleanup keeps renewing its realization lease after the Session's Work retired; stopping, queued and held rows keep the ordinary refusal and no other cause is waived. That the renewal performs no Environment effect, that a closed realization generation is never reopened, and that no terminal Work is revived are covered by executed application tests, not by this table.'''

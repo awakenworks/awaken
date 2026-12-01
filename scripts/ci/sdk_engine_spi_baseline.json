@@ -34,14 +34,14 @@
       "awaken_runtime_contract::model_operation": 1
     },
     "awaken-dispatch": {
-      "awaken_agent_contract::stream::checkpoint": 4,
+      "awaken_agent_contract::stream::checkpoint": 3,
       "awaken_agent_contract::stream::sink": 1,
       "awaken_agent_contract::thread::commit": 3,
       "awaken_agent_contract::thread::read::RunRecoverySource": 1,
       "awaken_runtime_contract::activation": 1,
       "awaken_runtime_contract::control": 1,
       "awaken_runtime_contract::execution": 2,
-      "awaken_runtime_contract::resume": 4
+      "awaken_runtime_contract::resume": 3
     },
     "awaken-dispatch-http": {
       "awaken_agent_contract::stream::checkpoint": 1,

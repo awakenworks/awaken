@@ -27,7 +27,7 @@
     },
     "awaken-session-contract::PersistedSession": {
       "files": 5,
-      "methods": 76,
+      "methods": 75,
       "reason": "{\"approved_by\": \"integrator Root under user-approved consolidation and reviewed diagnostic re-observation\", \"date\": \"2026-10-30\", \"reason\": \"Approved exact structural owner transfer: original State4 plus Repository1 super-globs become Core5; original PersistedSession remains5files76methods; module-cycle unchanged, old pending lint entries removed after Core warn(unreachable_pub), crate dependency counts only decrease. Separately re-observe warning-only long-function/crate-line/host-line diagnostics from the current source. Diagnostic refresh is NOT semantic/code-growth approval, a threshold allowance or hard structural/fat-trait admission.\", \"remove_when\": \"canonical state components and explicit imports reduce the existing structural debt; diagnostic observations continue to describe source truth\"}"
     },
     "awaken-session-executor::ExecutorComponents": {

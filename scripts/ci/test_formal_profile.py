@@ -346,13 +346,182 @@ class ProfileTests(unittest.TestCase):
                       script_closure(root, ("scripts/ci/check_formal.sh",)),
                       "R2: reuse the shared deadline owner")
         self.assertEqual(commands[0], [
-            "run_with_deadline", "1800", "java",
+            "tlc_model", "run_with_deadline", "1800", "java",
             "-Djava.io.tmpdir=$tlc_state_root", "-Xmx4096m",
             "-XX:+UseParallelGC", "-jar", "$tla_jar", "-workers", "8",
             "-metadir", "$tlc_state_root/session-execution-replacement-chain",
             "-config", "formal/tla/SessionExecutionReplacementChain.cfg",
             "formal/tla/SessionExecutionReplacement.tla",
         ], "R2: official Chain command must match the green mutation baseline")
+
+    def test_tlc_queue_runs_models_concurrently_without_changing_any_verdict(self):
+        """The TLC runner's decision table, on stand-in models.
+
+        | Rule | cause                                   | effect                                   |
+        |------|-----------------------------------------|------------------------------------------|
+        | Q1   | AWAKEN_TLC_JOBS=N                        | never more than N models at once         |
+        | Q2   | a model under run_with_deadline         | runs alone, before the pool: its budget  |
+        |      |                                         | was qualified without contention         |
+        | Q3   | a model authored with -workers          | runs in its own lane, one at a time, so  |
+        |      |                                         | at most one large heap exists; with one  |
+        |      |                                         | job it starts before one-worker models   |
+        | Q4   | (always)                                | output replayed in authored order        |
+        | Q5   | models fail                             | the first authored failure's own status, |
+        |      |                                         | stage tlc, naming its configuration      |
+        | Q6   | AWAKEN_TLC_JOBS is not a positive count | refused with 2 before any model runs     |
+        """
+        root = Path(__file__).resolve().parents[2]
+        gate = (root / "scripts/ci/check_formal.sh").read_text()
+        start = gate.index("tlc_queue=()\n")
+        end = gate.index("\n}\n", gate.index("tlc_run_queue() {")) + 3
+        runner = gate[start:end]
+        self.assertIn('tlc_model java -XX:+UseParallelGC -jar "$tla_jar" -workers 8 \\\n'
+                      '    -metadir "$tlc_state_root/session-realization-mutex"', gate)
+        with tempfile.TemporaryDirectory() as temporary:
+            events = Path(temporary) / "events"
+            script = Path(temporary) / "run.sh"
+            script.write_text(
+                "set -euo pipefail\nformal_tier=full\nformal_tmp_root=" + shlex.quote(temporary) + "\n"
+                'events=' + shlex.quote(str(events)) + "\n"
+                'model() { printf "start %s %s\\n" "$1" "$(date +%s%N)" >> "$events"; sleep 0.3;'
+                ' printf "end %s %s\\n" "$1" "$(date +%s%N)" >> "$events"; echo "output of $1";'
+                ' case "$1" in fail*) return "${1#fail}";; esac; }\n'
+                'java() { model "${@: -1}"; }\n'
+                'run_with_deadline() { shift; "$@"; }\n'
+                + runner +
+                "tlc_model java -x a\ntlc_model java -x fail12\ntlc_model run_with_deadline 300 java -workers 8 d1\n"
+                "tlc_model java -workers 8 w1\ntlc_model java -x b\ntlc_model java -x fail13\n"
+                "tlc_model java -workers auto w2\ntlc_model java -x c\ntlc_model run_with_deadline 600 java d2\n"
+                "tlc_run_queue\n")
+
+            def run(jobs):
+                events.unlink(missing_ok=True)
+                result = subprocess.run(["bash", str(script)], capture_output=True, text=True,
+                                        env=dict(os.environ, AWAKEN_TLC_JOBS=jobs))
+                rows = [line.split() for line in events.read_text().splitlines()] if events.exists() else []
+                return result, rows
+
+            result, rows = run("3")
+            self.assertEqual(result.returncode, 12, result.stderr)  # Q5
+            self.assertIn("TLC model failed (exit 12)", result.stderr)
+            self.assertEqual([line.removeprefix("output of ") for line in result.stdout.split()
+                              if line not in ("output", "of")],
+                             ["a", "fail12", "d1", "w1", "b", "fail13", "w2", "c", "d2"], "Q4")
+            spans = {}
+            for kind, name, stamp in rows:
+                spans.setdefault(name, [0, 0])[kind == "end"] = int(stamp)
+            def overlapping(name):
+                begin, finish = spans[name]
+                return [other for other, (b, f) in spans.items() if other != name and b < finish and begin < f]
+            self.assertEqual(overlapping("d1") + overlapping("d2"), [], "Q2 deadline-bound models run alone")
+            starts = sorted(spans, key=lambda name: spans[name][0])
+            self.assertEqual(starts[:2], ["d1", "d2"], "Q2 deadline-bound models run first")
+            # Q1 the most models running at one instant, by a sweep over every start and end.
+            moments = sorted([(begin, 1) for begin, _ in spans.values()] + [(finish, -1) for _, finish in spans.values()],
+                             key=lambda event: (event[0], event[1]))
+            running = peak = 0
+            for _, change in moments:
+                running += change
+                peak = max(peak, running)
+            self.assertEqual(peak, 3, "Q1 the pool runs up to, and never more than, three models")
+            self.assertNotIn("w2", overlapping("w1"), "Q3 the large-heap models never run together")
+            # Q3 on one job the launch order is the start order: deadline-bound,
+            # then -workers models, then the rest, each in authored order.
+            result, rows = run("1")
+            self.assertEqual([name for kind, name, _ in rows if kind == "start"],
+                             ["d1", "d2", "w1", "w2", "a", "fail12", "b", "fail13", "c"], "Q3")
+            result, rows = run("0")
+            self.assertEqual((result.returncode, rows), (2, []), "Q6")
+
+    def test_tlc_runner_reuses_only_an_identical_recorded_pass(self):
+        """The TLC verdict store, through the real runner and tlc_verdicts.py.
+
+        | Rule | cause                                         | effect                                  |
+        |------|-----------------------------------------------|-----------------------------------------|
+        | V1   | pr run, empty store                           | every model runs; only passes recorded, |
+        |      |                                               | never the first or a later failure      |
+        | V2   | pr run, every input unchanged                 | passed models reused in their authored  |
+        |      |                                               | place; the failing model runs again     |
+        | V3   | a module the model reaches changed            | that model runs again; others reused    |
+        | V4   | the full tier, or AWAKEN_TLC_VERDICTS=0       | every model runs; the store is not read |
+        | V5   | the store cannot be written                   | every model runs; the verdict is the    |
+        |      |                                               | models' own, nothing else fails         |
+        """
+        root = Path(__file__).resolve().parents[2]
+        gate = (root / "scripts/ci/check_formal.sh").read_text()
+        start = gate.index("tlc_queue=()\n")
+        end = gate.index("\n}\n", gate.index("tlc_run_queue() {")) + 3
+        runner = gate[start:end]
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            (work / "scripts/ci").mkdir(parents=True)
+            (work / "scripts/ci/tlc_verdicts.py").symlink_to(root / "scripts/ci/tlc_verdicts.py")
+            tla = work / "formal/tla"
+            tla.mkdir(parents=True)
+            (tla / "Kernel.tla").write_text("---- MODULE Kernel ----\nK == 1\n====\n")
+            for name in ("A", "B", "C", "D"):
+                extends = "EXTENDS Kernel\n" if name == "A" else ""
+                (tla / f"{name}.tla").write_text(f"---- MODULE {name} ----\n{extends}====\n")
+                (tla / f"{name}.cfg").write_text("INVARIANT I\n")
+            (work / "tla2tools.jar").write_bytes(b"jar")
+            events = work / "events"
+            java = work / "bin/java"
+            java.parent.mkdir()
+            java.write_text("#!/bin/sh\n"
+                            'if [ "$1" = -version ]; then echo "openjdk version 21" >&2; exit 0; fi\n'
+                            'for last; do :; done\n'
+                            'echo "ran $last" >> ' + shlex.quote(str(events)) + "\n"
+                            'echo "output of $last"\n'
+                            'case "$last" in *B.tla) exit 12;; *D.tla) exit 13;; esac\n')
+            java.chmod(0o755)
+            script = work / "run.sh"
+            models = "".join(
+                f'tlc_model {prefix}java -jar "$tla_jar" -metadir "$tlc_state_root/{name}" '
+                f"-config formal/tla/{name}.cfg formal/tla/{name}.tla\n"
+                for prefix, name in (("", "A"), ("", "B"), ("run_with_deadline 300 ", "C"), ("", "D")))
+            script.write_text(
+                "set -euo pipefail\nformal_tier=\"$TIER\"\n"
+                "formal_tmp_root=" + shlex.quote(str(work / "tmp")) + "\n"
+                'tlc_state_root="$formal_tmp_root/tlc-states"\n'
+                "original_java=" + shlex.quote(str(java)) + "\n"
+                "tla_jar=" + shlex.quote(str(work / "tla2tools.jar")) + "\n"
+                'PATH="' + str(java.parent) + ':$PATH"\n'
+                'run_with_deadline() { shift; "$@"; }\n' + runner + models + "tlc_run_queue\n")
+            store = work / "store"
+
+            def run(tier="pr", **env):
+                events.unlink(missing_ok=True)
+                result = subprocess.run(
+                    ["bash", str(script)], cwd=work, capture_output=True, text=True,
+                    env=dict(os.environ, TIER=tier, AWAKEN_TLC_JOBS="2",
+                             AWAKEN_TLC_VERDICT_DIR=str(store), **env))
+                ran = sorted(Path(line.split()[1]).stem for line in events.read_text().splitlines()) \
+                    if events.exists() else []
+                return result, ran
+
+            result, ran = run()
+            self.assertEqual((result.returncode, ran), (12, ["A", "B", "C", "D"]), "V1 " + result.stderr)
+            self.assertEqual(len([entry for entry in store.iterdir() if entry.suffix == ".json"]), 2, "V1 only the two passes are recorded, not a later failure")
+            result, ran = run()
+            self.assertEqual((result.returncode, ran), (12, ["B", "D"]), "V2 " + result.stderr)
+            lines = result.stdout.splitlines()
+            self.assertTrue(lines[0].startswith("TLC verdict reused: formal/tla/A.cfg"), lines)
+            self.assertEqual(lines[1], "output of formal/tla/B.tla", "V2 authored order")
+            self.assertTrue(lines[2].startswith("TLC verdict reused: formal/tla/C.cfg"), lines)
+            self.assertIn("TLC: 4 models, 2 reused from recorded passes, 2 checked", result.stdout)
+            self.assertIn("TLC model failed (exit 12)", result.stderr)
+            (tla / "Kernel.tla").write_text("---- MODULE Kernel ----\nK == 2\n====\n")
+            result, ran = run()
+            self.assertEqual((result.returncode, ran), (12, ["A", "B", "D"]), "V3 " + result.stderr)
+            for label, outcome in (("V4 full tier", run("full")),
+                                   ("V4 opted out", run(AWAKEN_TLC_VERDICTS="0"))):
+                self.assertEqual((outcome[0].returncode, outcome[1]), (12, ["A", "B", "C", "D"]), label)
+                self.assertNotIn("reused", outcome[0].stdout, label)
+            (work / "not-a-directory").write_text("")
+            store = work / "not-a-directory"
+            result, ran = run()
+            self.assertEqual((result.returncode, ran), (12, ["A", "B", "C", "D"]), "V5 " + result.stderr)
+            self.assertIn("not recorded", result.stderr, "V5")
 
     def test_k8s_observation_gate_uses_the_qualified_tlc_budget(self):
         # KCI cause/effect table: C1 the complete three-generation/two-container
@@ -367,7 +536,7 @@ class ProfileTests(unittest.TestCase):
                     if "formal/tla/K8sProcessObservation.cfg" in line
                     and not line.lstrip().startswith("#")]
         self.assertEqual(commands, [[
-            "run_with_deadline", "300", "java",
+            "tlc_model", "run_with_deadline", "300", "java",
             "-Djava.io.tmpdir=$tlc_state_root", "-Xmx4096m",
             "-XX:+UseParallelGC", "-jar", "$tla_jar", "-workers", "8",
             "-metadir", "$tlc_state_root/k8s-process-observation",
@@ -467,6 +636,20 @@ class ProfileTests(unittest.TestCase):
                 tagged(mutation)
                 with self.subTest(mutation=mutation), self.assertRaises(formal_plan.PlanError):
                     formal_plan.batches(root, "full")
+
+    def test_plan_self_test_holds_under_a_land_replay(self):
+        # land.py's re-check of main exports the failing run's replay to the
+        # whole formal group (2026-11-19: every such re-check failed A1 and
+        # reported main itself broken). The decision table measures its own
+        # fixture diff, so it must hold with a replay that selects nothing.
+        with tempfile.TemporaryDirectory() as directory:
+            replay = Path(directory) / "replayed.paths"
+            replay.write_bytes(b"docs/elsewhere.md\0")
+            environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+            environment["AWAKEN_AFFECTED_REPLAY_PATHS"] = str(replay)
+            run = subprocess.run([sys.executable, str(Path(__file__).with_name("formal_plan.py")), "--self-test"],
+                                 capture_output=True, text=True, env=environment, timeout=300)
+            self.assertEqual(run.returncode, 0, run.stderr)
 
     def test_erasure_profiles_follow_their_actual_frame_callers(self):
         # Scope decision table: E1 the successor preserves every field, list

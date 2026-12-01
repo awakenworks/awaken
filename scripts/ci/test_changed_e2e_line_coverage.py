@@ -168,6 +168,32 @@ evidence = "test"
                 else:
                     MODULE.main()
 
+    def test_empty_production_delta_requires_an_observed_report(self) -> None:
+        # C1 the actual Git baseline has a production Rust delta; C2 LCOV
+        # contains an observed Rust line. Empty delta + real hit reports
+        # inapplicability. Empty or zero-hit evidence stays an error, and a
+        # production delta with no matching executable counter stays an error.
+        base = self.initialize_git()
+        source = self.root / "crates/example/src/lib.rs"
+        report = self.root / "served.lcov"
+        with mock.patch.object(
+            sys, "argv", ["coverage", "--base", base, "--lcov-path", str(report)]
+        ):
+            for content in ["", f"SF:{source}\nDA:1,0\nend_of_record\n"]:
+                report.write_text(content, encoding="utf-8")
+                with self.assertRaisesRegex(SystemExit, "no changed executable Rust lines"):
+                    MODULE.main()
+            report.write_text(f"SF:{source}\nDA:1,1\nend_of_record\n", encoding="utf-8")
+            with mock.patch("builtins.print") as output:
+                MODULE.main()
+            output.assert_called_once_with(
+                "changed API E2E line coverage: no changed production Rust lines to measure"
+            )
+            with source.open("a", encoding="utf-8") as stream:
+                stream.write("six\n")
+            with self.assertRaisesRegex(SystemExit, "no changed executable Rust lines"):
+                MODULE.main()
+
     def test_subprocess_output_is_always_decoded_as_utf8(self) -> None:
         # Cause graph: C1 repository output contains non-ASCII text; C2 the host
         # locale is not UTF-8. C1+C2 previously made the coverage gate fail before
@@ -498,6 +524,28 @@ evidence = "test"
 
         self.assertEqual(changed, {})
         self.assertEqual(moved_excluded, 1)
+
+    def test_canonical_exclusions_cover_split_dispatch_memory_module(self) -> None:
+        # C1 awaken-dispatch/src/memory.rs root; C2 split submodule under
+        # awaken-dispatch/src/memory/; C3 durable dispatch backends remain included.
+        MODULE.ROOT = pathlib.Path(__file__).resolve().parents[2]
+        pattern = re.compile(MODULE.coverage_exclusions())
+        self.assertIsNotNone(
+            pattern.search("crates/platform/dispatch/awaken-dispatch/src/memory.rs")
+        )
+        self.assertIsNotNone(
+            pattern.search(
+                "crates/platform/dispatch/awaken-dispatch/src/memory/snapshot.rs"
+            )
+        )
+        self.assertIsNone(
+            pattern.search("crates/platform/dispatch/awaken-dispatch/src/postgres.rs")
+        )
+        self.assertIsNone(
+            pattern.search(
+                "crates/platform/resources/awaken-memory-store/src/postgres.rs"
+            )
+        )
 
 
 if __name__ == "__main__":

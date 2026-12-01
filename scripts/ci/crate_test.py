@@ -445,6 +445,10 @@ def _execute_commands(commands: list[list[str]], values: dict[str, str], *, root
             if verify is not None:
                 verify()
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            # Name the cause: a run whose own output reports every test passed
+            # must not end in a bare non-zero exit.
+            print(f"Cannot verify command subject after `{shlex.join(command)}` "
+                  f"(exit {row['exit_code']}): {error}", file=sys.stderr)
             row["subject_error"] = str(error)
             status = status or 1
         if status != row["exit_code"]:
@@ -605,8 +609,15 @@ class CrateTestPlan(unittest.TestCase):
                     if cause == "record":
                         raise OSError("exact writer fault")
                 with self.subTest(raw=raw, cause=cause):
-                    status, rows = execute_commands([["first"], ["must-not-run"]], {}, verify=verify, record=record, run=run)
+                    import contextlib, io
+                    printed = io.StringIO()
+                    with contextlib.redirect_stderr(printed):
+                        status, rows = execute_commands([["first"], ["must-not-run"]], {}, verify=verify, record=record, run=run)
                     self.assertEqual(status, expected)
+                    if cause == "subject":
+                        # N11: the post-run refusal names its cause; never a bare exit.
+                        self.assertIn("after `first`", printed.getvalue())
+                        self.assertIn("exact source mutation", printed.getvalue())
                     self.assertEqual(calls, [["first"]])
                     self.assertEqual(len(rows), 1)
                     self.assertEqual(rows[0]["command"], calls[0])
@@ -620,6 +631,19 @@ class CrateTestPlan(unittest.TestCase):
         status, rows = execute_commands([["missing"], ["must-not-run"]], {}, run=missing)
         self.assertEqual(status, 1)
         self.assertEqual(rows[0]["error"], "exact spawn fault")
+
+    def test_source_change_error_names_moved_paths(self):
+        # N12: | started      | current          | named                         |
+        #      | {}           | {new.txt}        | new.txt                       |
+        #      | {a.rs}       | {}               | a.rs (reverted)               |
+        #      | {a.rs}       | {a.rs}           | already-changed content       |
+        #      | {}           | 12 paths         | first 10 and "2 more"         |
+        self.assertIn("(new.txt)", source_change_error(set(), {"new.txt"}))
+        self.assertIn("(a.rs)", source_change_error({"a.rs"}, set()))
+        self.assertIn("already changed", source_change_error({"a.rs"}, {"a.rs"}))
+        many = {f"p{index:02}" for index in range(12)}
+        self.assertIn("p09 and 2 more", source_change_error(set(), many))
+        self.assertNotIn("p10", source_change_error(set(), many))
 
     def test_companion_git_refusal_is_not_a_stale_row(self):
         # N6/N7: grep miss1 is an ordinary stale row;75/128 is an exact-source
@@ -898,6 +922,22 @@ class ReproEntry(unittest.TestCase):
         self.assertEqual(commands[1][-2:], ["-E", "(package(=cli)) & ((binary_id(=cli::scenario) & test(=tests::boom)))"])
 
 
+def source_change_error(started: set[str], current: set[str]) -> str:
+    """The post-run refusal, naming the paths whose change status moved.
+
+    A path already changed when the run started can change again without
+    moving between the sets; the message then says so instead of naming none.
+    """
+    moved = sorted(started ^ current)
+    if moved:
+        shown = ", ".join(moved[:10]) + (f" and {len(moved) - 10} more" if len(moved) > 10 else "")
+    else:
+        shown = "content of paths that were already changed when the run started"
+    return (f"Source changed before or during test execution ({shown}); the results describe "
+            "neither revision -- keep the worktree unchanged (tests must not write tracked "
+            "or unignored files) and rerun")
+
+
 def main(argv: list[str]) -> int:
     if argv == ["--self-test"]:
         loader = unittest.defaultTestLoader
@@ -914,7 +954,7 @@ def main(argv: list[str]) -> int:
         dry_run, doc, crate, passthrough = parse(argv)
         # N5/N9: the shared working view binds the index and WT before metadata;
         # the imports are at this consumer entry, never in the graph helpers.
-        from rust_test_plan import source_snapshot
+        from rust_test_plan import changed_sources, source_snapshot
         fingerprint, _ = source_snapshot()
         features, companions = load_profile()
         values = environment()
@@ -927,6 +967,9 @@ def main(argv: list[str]) -> int:
             if errors:
                 raise PlanError("; ".join(errors) + f" -- fix the [[companion]] rows in {PROFILE.relative_to(ROOT)}")
             commands = plan_packages(metadata, features, companions, [crate], passthrough)
+        # Taken after planning: the check below proves the tree still matches
+        # the fingerprint, so these are the changed paths the run starts from.
+        started_paths = set(changed_sources("HEAD"))
         if source_snapshot()[0] != fingerprint:
             raise PlanError("Source changed during test planning; no execution started")
     except PlanError as error:
@@ -947,7 +990,7 @@ def main(argv: list[str]) -> int:
         return 0
     def verify():
         if source_snapshot()[0] != fingerprint:
-            raise ValueError("Source changed before or during test execution")
+            raise ValueError(source_change_error(started_paths, set(changed_sources("HEAD"))))
     values['AWAKEN_BUILD_SOURCE_DIGEST'] = fingerprint
     return execute_commands(commands, values, root=ROOT, verify=verify)[0]
 

@@ -1,0 +1,9 @@
+claim_scope = "repository_safety"
+proof_grade = "production_kernel_proved"
+status = "kernel_proved"
+tcb_assumptions = []
+evidence = []
+production_entrypoints = []
+
+[[bounds]]
+text = '''The production Session Work cause table exhausts every acquisition cause, authoritative Session terminality, lease acquisition and the Work row state (retired, stopping, queued behind the Environment's single active Work, held), evaluating waiver and revival on the cause after `for_session` resolution as the application does. Only a terminal-control cause (claim or receipt re-observation) of a terminal Session whose Work could not be acquired or renewed and whose Work row is retired holds NotRequired Work; stopping, capacity-blocked and held rows keep the ordinary refusal. On a live Session terminal control resolves to the claimed Run or realization renewal and behaves exactly like it, revival included; on a terminal Session it never revives. That the cancellation Worker performs no Environment effect, and that a retired row of a terminal Session stays retired between acquisition and the row read, are application properties covered by executed tests, not by this table.'''

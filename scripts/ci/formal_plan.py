@@ -841,6 +841,12 @@ def main(argv: list[str]) -> int:
     if arguments.self_test:
         if arguments.plan or arguments.tier or arguments.digest or arguments.affected:
             parser.error("--self-test takes no plan arguments")
+        # land.py's re-check of main exports the failing run's replay to the
+        # whole formal group; the decision table measures its own fixture
+        # diff, so an inherited replay failed A1 on every re-check of main.
+        import os
+        from _affected_replay import VARIABLE
+        os.environ.pop(VARIABLE, None)
         self_test()
         return 0
     if arguments.plan != "kani" or arguments.tier is None:

@@ -4,6 +4,8 @@
 import os
 import json
 import re
+import contextlib
+import io
 from pathlib import Path
 import shutil
 import shlex
@@ -14,6 +16,7 @@ import unittest
 from unittest import mock
 import _strict_unittest as strict_unittest
 from _native_shell import bash_executable
+import service_test_plan
 
 
 DRILL = Path(__file__).resolve().with_name("postgres_recovery_drill.sh")
@@ -515,6 +518,206 @@ class RecoveryRootTests(unittest.TestCase):
                         (owned / "content-before-target.txt").unlink(missing_ok=True)
                 retained.rename(path)
 
+
+
+@unittest.skipIf(os.name == "nt", service_test_plan.TRACE_UNIX_ONLY)
+class OwnedFocusedGateTests(unittest.TestCase):
+    # These cases reuse the ORIGINAL real-shell/table trace with its stand-in
+    # leaf tools. They qualify routing, ownership and result composition only;
+    # neither the trace nor its successful leaves are real PG/Rust execution.
+    SELECTORS = {
+        "--critical": "critical_durability_evidence",
+        "--storage-observations": "storage_observation_evidence",
+    }
+
+    def trace(self, arguments, *, phase_status=0, cleanup_status=0,
+              caller_url=True, setup_failure=None):
+        owned = "--require-docker" in arguments
+        # Inject an outcome at the existing bounded leaf seam, not at CLI,
+        # dispatch, fixture setup or cleanup. Assert endpoint ORIGIN without
+        # printing a URL/credential. An inherited caller URL cannot satisfy an
+        # explicit owned request, while a borrowed request keeps its exact URL.
+        marker = 'log "$@"; exit 0; }\n'
+        self.assertEqual(service_test_plan.LOG.count(marker), 1)
+        endpoint_check = (
+            '[[ "${AWAKEN_TEST_DATABASE_URL:-}" == postgres://*@127.0.0.1:55432/awaken ]]'
+            if owned else '[ "${AWAKEN_TEST_DATABASE_URL:-}" = postgres://fixture ]'
+        )
+        leaf = (
+            'log "$@"; if [ -n "${AWAKEN_SERVICE_SUITE:-}" ]; then\n'
+            '  [ "${AWAKEN_TEST_REQUIRE_POSTGRES:-}" = 1 ] || exit 86\n'
+            f'  {endpoint_check} || exit 87\n'
+            f'  exit {phase_status}\n'
+            'fi; exit 0; }\n'
+        )
+        log = service_test_plan.LOG.replace(marker, leaf, 1)
+        docker = service_test_plan.STUBS["docker"]
+        if setup_failure is not None:
+            conditions = {
+                "docker-info": '[ "$1" = info ]',
+                "postgres-create": '[ "$1" = run ] && [[ " $* " == *" --name awaken-ci-pg-"* ]]',
+                "object-create": '[ "$1" = run ] && [[ " $* " == *" --name awaken-ci-object-"* ]]',
+                "object-policy": '[[ " $* " == *":/policy.json:ro "* ]]',
+            }
+            boundary = 'log docker "$@"\n'
+            self.assertEqual(docker.count(boundary), 1)
+            docker = docker.replace(
+                boundary, boundary + f'if {conditions[setup_failure]}; then exit 73; fi\n', 1,
+            )
+        if cleanup_status:
+            # The same real cleanup selects this full ID through its original
+            # owner-label discovery. Only its final rm leaf fails here; the
+            # stateful RecoveryRootTests above own foreign/volume preservation.
+            docker += (
+                'case "$1" in\n'
+                f'  ps) printf "%s\\n" "{"a" * 64}" ;;\n'
+                f'  rm) exit {cleanup_status} ;;\n'
+                'esac\n'
+            )
+        original_run = service_test_plan.subprocess.run
+
+        def invoke(command, **kwargs):
+            # Intervene only on the existing trace's subprocess input; the
+            # same original producer/stand-ins still own all execution.
+            if not caller_url:
+                kwargs["env"].pop("AWAKEN_TEST_DATABASE_URL", None)
+            return original_run(command, **kwargs)
+
+        with mock.patch.object(service_test_plan, "LOG", log), \
+                mock.patch.dict(service_test_plan.STUBS, {"docker": docker}), \
+                mock.patch.object(service_test_plan.subprocess, "run", side_effect=invoke), \
+                contextlib.redirect_stderr(io.StringIO()):
+            return service_test_plan.trace(DRILL.parents[2], "postgres", arguments)
+
+    def expected(self, selector):
+        rows = [row for row in service_test_plan.group_rows("postgres", DRILL.parents[2])
+                if row.phase == self.SELECTORS[selector]]
+        return [(row.id, "".join(f"{key}={value} " for key, value in row.env), command)
+                for row in rows for command in service_test_plan.runner_commands(row)]
+
+    def test_owned_focus_uses_original_fixture_then_only_exact_selected_rows(self):
+        # F3 both modifier orders x both requested phases -> original PG and
+        # MinIO/policy become ready BEFORE selected rows; only that phase's
+        # original argv/env/floors run, then original owner-label cleanup. No
+        # object seed/rotation/verify/PITR or broader full-gate claim is made.
+        # F1/F4 remain independently covered by original full+borrowed TRACED
+        # equivalence: do not add these runs to its every-row-once inventory.
+        for selector in self.SELECTORS:
+            for arguments in ([selector, "--require-docker"], ["--require-docker", selector]):
+                for caller_url in (False, True):
+                    with self.subTest(arguments=arguments, caller_url=caller_url):
+                        status, lines = self.trace(arguments, caller_url=caller_url)
+                        self.assertEqual(status, 0)
+                        selected = [(ident, env, command) for ident, env, command in lines if ident]
+                        self.assertEqual(selected, self.expected(selector))
+                        creations = [(i, command) for i, (_, _, command) in enumerate(lines)
+                                     if command.startswith("docker run ") and " --name " in command]
+                        self.assertEqual(len(creations), 2, "the original PG + MinIO fixture")
+                        self.assertIn("awaken-ci-pg-<run>", creations[0][1])
+                        self.assertIn("awaken-ci-object-<run>", creations[1][1])
+                        policy = [i for i, (_, _, command) in enumerate(lines)
+                                  if command.startswith("docker run ") and "/policy.json:ro" in command]
+                        self.assertEqual(len(policy), 1)
+                        phases = [i for i, (ident, _, _) in enumerate(lines) if ident]
+                        cleanup = [i for i, (_, _, command) in enumerate(lines)
+                                   if command.startswith("docker ps ")
+                                   and "label=io.awaken.ci.postgres-run=<owner>" in command]
+                        self.assertEqual(len(cleanup), 1)
+                        self.assertLess(creations[-1][0], policy[0])
+                        self.assertLess(policy[0], phases[0])
+                        self.assertGreater(cleanup[0], phases[-1])
+
+    def test_borrowed_focus_never_starts_or_cleans_a_fixture(self):
+        # F1 exact caller URL -> same required selected rows, zero Docker
+        # probes/creates/cleanup. The bounded leaf also checks that setup did
+        # not replace the caller endpoint with the producer's own address.
+        for selector in self.SELECTORS:
+            with self.subTest(selector=selector):
+                status, lines = self.trace([selector])
+                self.assertEqual(status, 0)
+                self.assertEqual([line for line in lines if line[0]], self.expected(selector))
+                self.assertFalse(any(command.startswith("docker ") for _, _, command in lines))
+
+    def test_borrowed_focus_without_url_refuses_before_docker(self):
+        # F2 a missing borrowed URL is an explicit2, never an implicit owned
+        # fallback. Reuse the same trace/stand-ins: even a regression cannot
+        # reach a real daemon or an actual Cargo test.
+        for selector in self.SELECTORS:
+            with self.subTest(selector=selector):
+                status, lines = self.trace([selector], caller_url=False)
+                self.assertEqual(status, 2)
+                self.assertFalse(any(ident or command.startswith("docker ")
+                                     for ident, _, command in lines))
+
+    def test_owned_setup_failure_precedes_every_focus_row(self):
+        # F6 required Docker unavailable ->1 without a substrate. F7 PG/MinIO
+        # create fails ->75 (substrate unavailable: the host's pinned images,
+        # not the change, so check-all and land.py rerun later), and the
+        # least-privilege policy (a repository input) fails ->1; each with
+        # original cleanup and zero selected row. An earlier setup failure
+        # cannot be mislabeled as a test outcome.
+        expected_status = {
+            "docker-info": 1, "postgres-create": 75, "object-create": 75, "object-policy": 1,
+        }
+        for selector in self.SELECTORS:
+            for failure, expected in expected_status.items():
+                with self.subTest(selector=selector, failure=failure):
+                    status, lines = self.trace(
+                        [selector, "--require-docker"], setup_failure=failure,
+                    )
+                    self.assertEqual(status, expected)
+                    self.assertFalse(any(ident for ident, _, _ in lines))
+                    cleanup = any(command.startswith("docker ps ") for _, _, command in lines)
+                    self.assertEqual(cleanup, failure != "docker-info")
+                    if failure == "docker-info":
+                        self.assertFalse(any(command.startswith("docker run ")
+                                             for _, _, command in lines))
+
+    def test_invalid_combinations_refuse_before_any_substrate(self):
+        # F5 modifier duplication, mixed focus, affected+focus and unrelated
+        # owned modes must reject2 before Docker, even with a caller URL. This
+        # extends only the two requested combinations, not the runner's API.
+        for arguments in (
+            ["--critical", "--storage-observations"],
+            ["--critical", "--require-docker", "--require-docker"],
+            ["--affected", "fixture-base", "--critical", "--require-docker"],
+            ["--require-docker", "--storage"],
+            ["--self-test", "--require-docker"],
+        ):
+            with self.subTest(arguments=arguments):
+                status, lines = self.trace(arguments)
+                self.assertEqual(status, 2)
+                self.assertFalse(any(ident or command.startswith("docker ")
+                                     for ident, _, command in lines))
+
+    def test_focus_failures_and_cleanup_compose_without_false_green(self):
+        # F8 ordinary23/timeout124 sweep the remaining selected rows and keep
+        # the first outcome; resource75 stops before a second row. F9 cleanup31
+        # rejects phase0, but cannot replace23/124/75. Each path still reaches
+        # original cleanup discovery; its failed rm uses original --volumes.
+        for selector in self.SELECTORS:
+            for phase_status in (0, 23, 124, 75):
+                for cleanup_status in (0, 31):
+                    with self.subTest(selector=selector, phase=phase_status, cleanup=cleanup_status):
+                        status, lines = self.trace(
+                            [selector, "--require-docker"],
+                            phase_status=phase_status, cleanup_status=cleanup_status,
+                        )
+                        self.assertEqual(status, phase_status or cleanup_status)
+                        selected = [ident for ident, _, _ in lines if ident]
+                        expected = [ident for ident, _, _ in self.expected(selector)]
+                        if phase_status:
+                            # A failing build leaf never reaches that row's
+                            # execution leaf; do not count build as a run.
+                            expected = expected[::2]
+                        if phase_status == 75:
+                            expected = expected[:1]
+                        self.assertEqual(selected, expected)
+                        self.assertTrue(any(command.startswith("docker ps ")
+                                            for _, _, command in lines))
+                        if cleanup_status:
+                            self.assertTrue(any(command == "docker rm --force --volumes " + "a" * 64
+                                                for _, _, command in lines))
 
 
 class CoordinatorDurabilitySelectionTests(unittest.TestCase):

@@ -35,6 +35,11 @@
   ],
   "disk_minimums": [
     {
+      "stage": "gate",
+      "gigabytes": 5,
+      "reason": "Every group writes logs, temporary trees and timing records. A write that finds the disk full crashes its step with os error 28, which reads as a failed change instead of a full host."
+    },
+    {
       "stage": "formal",
       "gigabytes": 50,
       "reason": "CBMC writes whole-program GOTO binaries per harness. A short write truncates one, and the backend aborts with SIGABRT instead of reporting os error 28."
@@ -82,7 +87,7 @@
     {
       "name": "cargo",
       "locate": "path",
-      "gates": ["rust", "api", "formal", "reliability"],
+      "gates": ["rust", "api", "formal", "reliability", "frontend"],
       "requirement": "required",
       "install": "https://rustup.rs"
     },

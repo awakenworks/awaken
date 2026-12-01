@@ -136,7 +136,7 @@ class NativeReceiptIdentityTests(unittest.TestCase):
     def test_same_source_receipt_requires_this_service_and_this_fixture(self):
         with tempfile.TemporaryDirectory() as temporary:
             base=Path(temporary);paths=postgres_receipts(base,"core")
-            self.assertEqual(len(self.verify(base,paths)),23)
+            self.assertEqual(len(self.verify(base,paths)),25)
             path=paths[0]/"results.json";original=json.loads(path.read_text())
             for fixture in (None,{"kind":"postgres","owner":"older-fixture"},
                             {"kind":"nats","owner":FIXTURE_OWNER}):
@@ -236,8 +236,8 @@ class ExecutionReceiptTests(unittest.TestCase):
             base=Path(directory);receipts=postgres_receipts(base,"core")
             log="".join("execution evidence: "+str(path)+"\n" for path in receipts)
             with mock.patch.dict(os.environ,{"CARGO_TARGET_DIR":str(base)}):
-                self.assertEqual(len(gate.reconcile_postgres(log,"source",fixture_owner=FIXTURE_OWNER)),23)
-                with self.assertRaisesRegex(ValueError,"all 23"):gate.reconcile_postgres("","source",fixture_owner=FIXTURE_OWNER)
+                self.assertEqual(len(gate.reconcile_postgres(log,"source",fixture_owner=FIXTURE_OWNER)),25)
+                with self.assertRaisesRegex(ValueError,"all 25"):gate.reconcile_postgres("","source",fixture_owner=FIXTURE_OWNER)
                 path=receipts[0]/"results.json";original=json.loads(path.read_text())
                 for key in ("postgres_fixture_required","postgres_fixture_configured"):
                     for invalid in (False,"1"):
@@ -617,6 +617,36 @@ class S3InstallTests(unittest.TestCase):
 
 
 class IndependentPostgresDomainTests(unittest.TestCase):
+    def test_claimed_file_effects_require_actual_effect_and_fixture_outcomes(self):
+        # F1 original all-target resource phase + both effect/admission floors
+        # -> accepted. F2 either floor missing -> reject. F3 a target/filter or
+        # skip/ignored/exact substitution cannot turn a missing real outcome
+        # green while retaining the same package and original fixture owner.
+        # The execution table still owns selection; this independent policy
+        # cannot derive its own obligations from the table being verified.
+        from _native_postgres_scopes import RESOURCE_FILE_EFFECT_CASE_FLOORS, postgres_phases
+        from _postgres_phase_plan import row_block
+        table = suite_table()
+        block = row_block(table, 'postgres.resources.resource-persistence')
+        changes = [block.replace('--require-case=' + case + '\n', '')
+                   for case in RESOURCE_FILE_EFFECT_CASE_FLOORS]
+        changes += [
+            block.replace('--locked -p awaken-resource-persistence', '--locked -p awaken-resource-persistence --lib'),
+            block.replace('--locked -p awaken-resource-persistence', '--locked -p awaken-resource-persistence other_case'),
+            *(block.replace('--test-threads=1', '--test-threads=1 ' + flag)
+              for flag in ('--ignored', '--exact', '--skip=missing_case')),
+        ]
+        for changed in [block, *changes]:
+            with self.subTest(change=changed), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                write_postgres_selection(root, table.replace(block, changed, 1))
+                if changed == block:
+                    self.assertEqual(len(postgres_phases('resources', root)), 10)
+                else:
+                    self.assertNotEqual(changed, block)
+                    with self.assertRaisesRegex(ValueError, 'File effect participants'):
+                        postgres_phases('resources', root)
+
     def test_selector_cannot_drop_or_replace_a_required_domain_with_a_duplicate(self):
         import re
         from _postgres_phase_plan import selector_phases
@@ -631,7 +661,7 @@ class IndependentPostgresDomainTests(unittest.TestCase):
             root=Path(temporary);path=root/"scripts/ci/pg_tests.sh";path.parent.mkdir(parents=True)
             path.write_text(source,encoding="utf-8")
             rows=root/"scripts/ci/service_suites.toml";rows.write_text(table,encoding="utf-8")
-            self.assertEqual(len(postgres_phases("core",root)),23)
+            self.assertEqual(len(postgres_phases("core",root)),25)
             parity_rows=r'(?ms)^\[\[postgres\]\]\nid = "[^"]+"\nphase = "backend_parity"\n.*?(?=^\[\[|^#|\Z)'
             for phases in replacements:
                 changed=re.sub(parity_rows,"",table)+"".join(
@@ -676,12 +706,82 @@ class DispatchObservationSelectionTests(unittest.TestCase):
             root=Path(directory);write_postgres_selection(root,text)
             return postgres_phases('core',root)
 
+    def test_claimed_file_finish_keeps_all_original_writer_outcomes_selected(self):
+        # W1 the one original selected-Postgres library/prefix row retains all eleven
+        # real-PG outcomes -> accepted. W2 remove any old/new floor -> reject.
+        # W3 change namespace/target or ignored/skip/exact flags -> reject,
+        # preserving every original writer witness plus cap1 archive/read
+        # causes and the actual Local/HTTP
+        # File finish driver; no new phase or execution runner is introduced.
+        from _native_postgres_scopes import CORE_SELECTED_POSTGRES_WRITER_CASE_FLOORS
+        from _postgres_phase_plan import row_block
+        writer_filter = "runtime_authority::claimed_commit_tests::selected_postgres_"
+        text = suite_table()
+        block = row_block(text, 'postgres.critical.coordinator-claimed-writer')
+        self.assertEqual(len(CORE_SELECTED_POSTGRES_WRITER_CASE_FLOORS), 11)
+        self.assertEqual(len(self.verify(text)), 25)
+        changes = [block.replace('--require-case=' + case + '\n', '')
+                   for case in CORE_SELECTED_POSTGRES_WRITER_CASE_FLOORS]
+        changes += [block.replace('--lib', '--tests'), block.replace('--locked ', ''),
+                    block.replace(writer_filter + '\n', 'other_filter\n'),
+                    *(block.replace('--test-threads=1', '--test-threads=1 ' + flag)
+                      for flag in ('--ignored', '--exact', '--skip=missing_case'))]
+        for changed in changes:
+            self.assertNotEqual(changed, block)
+            with self.subTest(change=changed), self.assertRaisesRegex(ValueError, 'independent claimed-commit'):
+                self.verify(text.replace(block, changed, 1))
+
+    def test_control_http_authority_requires_both_actual_postgres_outcomes(self):
+        # C1 either required case missing; C2 wrong selector/filter/target;
+        # C3 skipped/exact runtime. Every mutation keeps the package multiset,
+        # so only the independent HTTP/case floor can reject these false greens.
+        from _native_postgres_scopes import CONTROL_HTTP_CASE_FLOORS
+        from _postgres_phase_plan import row_block
+        text = suite_table()
+        block = row_block(text, 'postgres.http.control-authority')
+        changes = [block.replace('--require-case=' + case + '\n', '')
+                   for case in CONTROL_HTTP_CASE_FLOORS]
+        changes += [block.replace('http_transport_evidence', 'backend_parity'),
+                    block.replace('--lib', '--tests'),
+                    block.replace('postgres_\n', 'ordinary_\n'),
+                    block.replace('--test-threads=1', '--test-threads=1 --exact'),
+                    block.replace('--test-threads=1', '--test-threads=1 --skip case')]
+        for changed in changes:
+            with self.subTest(change=changed), self.assertRaisesRegex(ValueError, 'Control HTTP authority'):
+                self.verify(text.replace(block, changed, 1))
+
+    def test_native_participants_require_actual_model_memory_and_original_boundary_cases(self):
+        # P1 every old/new causal floor is independently mandatory; P2 changing
+        # phase/filter/target/ignored-selection or adding skip/exact must refuse
+        # even though the same package multiset and owned fixture remain.
+        # P3 missing/wrong real adapter feature -> reject before execution;
+        # the bound-reader positive cannot silently lose its provider boundary.
+        from _native_postgres_scopes import PROCESS_PARTICIPANT_CASE_FLOORS, PROCESS_PARTICIPANT_FILTER
+        from _postgres_phase_plan import row_block
+        # P4 public composition adds one distinct source-selection outcome;
+        # all ten original causal floors and their deletion mutations remain.
+        self.assertEqual(len(PROCESS_PARTICIPANT_CASE_FLOORS), 11)
+        self.assertIn('runtime_process_router::tests::postgres_participants::postgres_participants_public_session_source_composition', PROCESS_PARTICIPANT_CASE_FLOORS)
+        text = suite_table()
+        block = row_block(text, 'postgres.critical.process-startup-participants')
+        changes = [block.replace('--require-case=' + case + '\n', '') for case in PROCESS_PARTICIPANT_CASE_FLOORS]
+        changes += [block.replace('critical_durability_evidence', 'backend_parity'),
+                    block.replace('--features container-k8s ', ''),
+                    block.replace('--features container-k8s', '--features test-support'),
+                    block.replace('--lib', '--tests'), block.replace(PROCESS_PARTICIPANT_FILTER + '\n', 'other_filter\n'),
+                    block.replace('--ignored', '--include-ignored'),
+                    block.replace('--test-threads=1', '--test-threads=1 --exact'),
+                    block.replace('--test-threads=1', '--test-threads=1 --skip case')]
+        for changed in changes:
+            with self.subTest(change=changed), self.assertRaisesRegex(ValueError, 'Native participant'):
+                self.verify(text.replace(block, changed, 1))
+
     def test_dispatch_observation_is_ordinary_core_and_not_a_heavy_storage_phase(self):
         from _native_postgres_scopes import postgres_phases
         text=suite_table()
         phases=self.verify(text)
         dispatch=[phase for phase in phases if phase.package=='awaken-dispatch']
-        self.assertEqual(len(phases),23)
+        self.assertEqual(len(phases),25)
         self.assertEqual(len(dispatch),1)
         self.assertEqual(dispatch[0].selector,'backend_parity')
         self.assertIn('--require-case=postgres_exact_physical_execution_observations_use_the_original_store_clock',dispatch[0].arguments)

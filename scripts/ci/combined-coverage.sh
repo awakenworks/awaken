@@ -50,8 +50,6 @@ echo "[2/3] build the server binary and drive the TS e2e suite"
 if [ "$execution_scope" = combined ]; then
 cargo build --locked --quiet --features "$workspace_features" -p awaken-scenario-host --bin awaken-scenario-host
 python3 scripts/ci/check_node_dependencies.py
-tsx_loader_url="$(cd e2e && node -p "require('node:url').pathToFileURL(require.resolve('tsx')).href")"
-export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--import=$tsx_loader_url"
 npm --prefix e2e run test:deterministic
 else
   echo "Rust-workspace coverage only: service E2E qualification was not requested"

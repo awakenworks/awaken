@@ -42,10 +42,10 @@ class WorkParitySelectionTests(unittest.TestCase):
 
     def test_all_current_cases_are_required_without_retired_gap_exclusions(self):
         phases = self.verify(self.source)
-        self.assertEqual(len(phases), 23)
+        self.assertEqual(len(phases), 25)
         work = [p for p in phases if p.selector == 'backend_parity' and p.package == 'awaken-work-store']
         self.assertEqual(len(work), 1)
-        self.assertEqual(len(WORK_CURRENT_CASES), 24)
+        self.assertEqual(len(WORK_CURRENT_CASES), 25)
         self.assertEqual(WORK_GAP_BINDINGS, EXPECTED_GAPS)
         self.assertEqual(WORK_PRODUCT_GAPS, tuple('lease_acceptance::' + row[2] for row in EXPECTED_GAPS))
         floors = [a.removeprefix('--require-case=') for a in work[0].arguments if a.startswith('--require-case=')]
@@ -289,7 +289,7 @@ class WorkStoreSelectionTests(unittest.TestCase):
         parity = [p for p in phases if p.selector == 'backend_parity' and p.package == 'awaken-work-store']
         self.assertEqual(len(parity), 1)
         self.assertIn('work_queue_conformance', parity[0].arguments)
-        self.assertEqual(len(phases), 23)
+        self.assertEqual(len(phases), 25)
 
     def test_missing_targets_and_broad_all_package_or_conformance_selection_are_refused(self):
         mutations = [lambda s: s.replace('--lib ', '', 1)]
@@ -351,6 +351,7 @@ class SessionWorkReleaseSelectionTests(unittest.TestCase):
         'session_work_release::tests::http::live_postgres_http_resume_partial_affinity_keeps_original_owners',
         'session_work_release::tests::http::live_postgres_http_old_work_receipt_cannot_renew_a_same_owner_successor',
         'session_work_release::tests::http::live_postgres_http_legacy_checkpoint_null_rechecks_exact_claim',
+        'session_work_release::tests::http::live_postgres_terminal_control_recovery_waives_only_the_retired_work_of_a_terminal_root',
         'session_work_release::tests::http::settlement::live_postgres_http_cap_one_settles_real_memory_once_without_held_guard',
         'session_work_release::tests::http::races::live_postgres_http_same_claim_cold_absence_recovers_the_one_accepted_receipt',
         'session_work_release::tests::http::races::live_postgres_http_cold_resume_takeover_refuses_before_claim_specific_root_write',
@@ -419,12 +420,13 @@ class SessionWorkReleaseSelectionTests(unittest.TestCase):
         return edit_row(self.table, 'postgres.critical.process-startup-work-release', transform)
 
     def test_additive_release_and_http_floor_preserves_the_original_eighteen_domains(self):
-        # R1 original 18 + startup Work + three exact claimed rows + lifecycle Outbox => admit 23; all
-        # twenty-one independently named outcomes. The old binding/pool rows remain.
+        # R1 all 23 Main domains, including lifecycle Outbox, plus Control HTTP and retained participants =>
+        # admit exactly 25, retaining all sixteen Work outcomes.
+        # Binding, pool, Work and participant commands remain independently selected.
         phases = self.verify()
-        self.assertEqual(len(phases), 23)
+        self.assertEqual(len(phases), 25)
         startup = [p for p in phases if p.package == 'awaken-process-startup']
-        self.assertEqual(len(startup), 3)
+        self.assertEqual(len(startup), 4)
         for original in (
             'installation_binding::tests::postgres_preflights_all_targets_then_binds_fresh_or_explicit_legacy',
             'postgres_pools::tests::live_coordinator_adapters_share_the_process_connection_ceiling',
@@ -492,6 +494,12 @@ class ClaimedCommitSelectionTests(unittest.TestCase):
             'runtime_authority::claimed_commit_tests::selected_postgres_writer_fences_after_waiting_for_a_new_epoch',
             'runtime_authority::claimed_commit_tests::selected_postgres_writer_rolls_back_when_the_commit_connection_dies',
             'runtime_authority::claimed_commit_tests::selected_postgres_cold_reads_freeze_pages_and_resume_lifecycle_after_takeover',
+            'runtime_authority::claimed_commit_tests::selected_postgres_writer_factory_binds_actual_store_and_rejects_equal_url_foreign_pool',
+            'runtime_authority::claimed_commit_tests::selected_postgres_claimed_recovery_reads_share_the_original_process_connection',
+            'runtime_authority::claimed_commit_tests::selected_postgres_checkpoint_source_rejects_closed_foreign_unknown_and_aborted_scopes',
+            'runtime_authority::claimed_commit_tests::selected_postgres_claimed_file_effects::postgres_guarded_artifact_sources_share_one_connection_for_local_and_http',
+            'runtime_authority::claimed_commit_tests::selected_postgres_session_replay_keeps_a_child_before_the_parent_receipt_across_takeover',
+            'runtime_authority::claimed_commit_tests::selected_postgres_process_dependency_reads_keep_the_original_claim_authority',
         )),
         ('postgres.critical.coordinator', (
             'application_access_store::tests::provisioned_postgres_application_access_durability_release_gate',
@@ -499,13 +507,13 @@ class ClaimedCommitSelectionTests(unittest.TestCase):
     )
 
     def test_exact_pool_child_and_selected_writer_outcomes_add_to_every_existing_domain(self):
-        # C1 all old domains remain; C2 five pool/child and five selected-Postgres
-        # outcomes are declared on their exact targets alongside lifecycle Outbox => admit 23 domains.
-        # Constraint: the five ordinary selected-Postgres cases have their own
+        # C1 all Main domains plus two unique owners remain; C2 five pool/child
+        # and eleven selected-Postgres outcomes use their exact targets => 25 domains.
+        # Constraint: the ordinary selected-Postgres cases retain their one original
         # row beside ignored pool/child and original Application Access. All prior
         # Work/Dispatch observations remain independently required.
         phases = self.verify()
-        self.assertEqual(len(phases), 23)
+        self.assertEqual(len(phases), 25)
         for row, cases in self.rows:
             block = self.table.split('id = "' + row + '"', 1)[1].split('[[', 1)[0]
             for case in cases:
@@ -536,7 +544,7 @@ class ClaimedCommitSelectionTests(unittest.TestCase):
         # R2 broad target/runtime mode/thread policy or another package cannot
         # substitute for the causal pool, child recovery or selected-writer
         # cases. R3 adding ignored/exact to the ordinary prefix would execute
-        # none of its five witnesses; changing their target/filter also refuses.
+        # none of its eleven witnesses; changing their target/filter also refuses.
         for row, _ in self.rows:
             mutations = [
                 lambda s: s.replace('--locked', '--locked --all-targets', 1),

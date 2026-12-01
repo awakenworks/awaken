@@ -383,7 +383,9 @@ class ObservationCollapseTests(unittest.TestCase):
 
     def test_a_registered_transport_declaration_is_admitted(self) -> None:
         # R7: the registry is not empty and the repository passes with it, so the
-        # exception is doing work rather than describing nothing.
+        # exception is doing work rather than describing nothing. The Main typed
+        # server and the one canonical declaration retain their separate entries;
+        # adding a selected source cannot hide either transport shape.
         self.assertTrue(TRANSLATED_TRANSPORT, "R7")
         for path in TRANSLATED_TRANSPORT:
             self.assertIn(path, self.sources, "R7")

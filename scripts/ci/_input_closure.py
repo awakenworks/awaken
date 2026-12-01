@@ -41,6 +41,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -171,12 +172,19 @@ def main(argv: list[str]) -> int:
     if options.self_test:
         selftest()
         return 0
-    errors = audit()
-    for error in errors:
+    escapes, failures, refusals = audit()
+    for error in escapes:
         print(f"ERROR: {error}; add the path to the checker's INPUT_GLOBS and run "
               "python3 scripts/ci/generate_hooks.py", file=sys.stderr)
-    if errors:
+    for error in failures:
+        print(f"ERROR: {error}", file=sys.stderr)
+    if escapes or failures:
         return 1
+    if refusals:
+        for refusal in refusals:
+            print(f"HOST REFUSAL: {refusal}; nothing was audited for it, rerun when the host has "
+                  "memory to spare", file=sys.stderr)
+        return 75
     print("OK - every pre-commit checker reads only what its rendered trigger covers.")
     return 0
 
@@ -228,18 +236,35 @@ def _confined_run(root: Path, patterns: list[str], argv: list[str]) -> dict:
             "pathlib.Path(report).write_text(json.dumps(\n"
             "    {'status': status, 'escapes': confinement.escapes(unlisted_tools=False)}))\n"
         )
-        subprocess.run(
+        child_env = os.environ.copy()
+        child_env["AWAKEN_INPUT_CLOSURE_CONFINEMENT"] = "1"
+        completed = subprocess.run(
             [sys.executable, "-c", bootstrap, str(invocation), str(report)],
-            cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            cwd=root, env=child_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
             check=False,
         )
         if not report.is_file():
-            return {"status": None, "escapes": ["ended before its reads could be reported"]}
+            # No report is no read evidence, never an INPUT_GLOBS escape. A
+            # child the kernel killed (the OOM killer under host memory
+            # pressure) is a host refusal; any other early exit is a checker
+            # failure that names its status and last stderr lines.
+            if completed.returncode < 0:
+                return {"status": None, "escapes": [],
+                        "refused": f"was killed by signal {-completed.returncode} before reporting its reads"}
+            tail = completed.stderr.decode("utf-8", "replace").strip().splitlines()[-3:]
+            return {"status": None, "escapes": [],
+                    "failed": f"exited with status {completed.returncode} before reporting its reads"
+                              + (": " + " | ".join(tail) if tail else "")}
         return json.loads(report.read_text(encoding="utf-8"))
 
 
-def audit(root: Path = ROOT, jobs: int = 4) -> list[str]:
-    """Every read of every pre-commit Python checker outside the trigger that runs it."""
+def audit(root: Path = ROOT, jobs: int | None = None) -> tuple[list[str], list[str], list[str]]:
+    """(escapes, failures, refusals) of every pre-commit Python checker: reads
+    outside the trigger that runs it, checkers that ended without reporting,
+    and checkers the host killed before they could report."""
+
+    if jobs is None:
+        jobs = min(8, max(4, (os.cpu_count() or 4) // 2))
 
     hooks = (root / "lefthook.yml").read_text(encoding="utf-8")
     declarations = generate_hooks.declared_input_globs(root / "scripts/ci")
@@ -265,11 +290,15 @@ def audit(root: Path = ROOT, jobs: int = 4) -> list[str]:
         runs.append((command, name, patterns, arguments))
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         results = list(pool.map(lambda run: _confined_run(root, run[2], run[3]), runs))
-    errors = []
+    escapes, failures, refusals = [], [], []
     for (command, name, _, arguments), result in zip(runs, results):
         for escape in result["escapes"]:
-            errors.append(f"pre-commit `{command}`: {name} {escape}")
-    return errors
+            escapes.append(f"pre-commit `{command}`: {name} {escape}")
+        if "failed" in result:
+            failures.append(f"pre-commit `{command}`: {name} {result['failed']}")
+        if "refused" in result:
+            refusals.append(f"pre-commit `{command}`: {name} {result['refused']}")
+    return escapes, failures, refusals
 
 
 def selftest() -> None:
@@ -393,11 +422,11 @@ def selftest() -> None:
                 subprocess.run(["git", "init", "-q"], cwd=root, check=True, env=isolated)
                 subprocess.run(["git", "add", "crates", "docs"], cwd=root, check=True, env=isolated)
                 hooks()
-                assert audit(root, jobs=1) == [], f"A1/A3/A4 {audit(root, jobs=1)}"
+                assert audit(root, jobs=1) == ([], [], []), f"A1/A3/A4 {audit(root, jobs=1)}"
                 hooks("--stray")
-                assert audit(root, jobs=1) == [
+                assert audit(root, jobs=1) == ([
                     "pre-commit `fixture`: check_fixture.py read docs/a.md, which INPUT_GLOBS does not cover"
-                ], "A2"
+                ], [], []), "A2"
             assert state() == before, "A5 the exported outer repository is unchanged"
         # A6-A9: a real child receives >32K of exact paths, Unicode, empty,
         # quoted and shell-shaped arguments. Covered/stray reads cross success
@@ -416,6 +445,21 @@ def selftest() -> None:
             observed = _confined_run(root, ["crates/**", "scripts/ci/*.py"], [script, *long_argv])
             assert observed == {"status": status, "escapes":
                 ["read docs/a.md, which INPUT_GLOBS does not cover"] if stray else []}, (stray, status, observed)
+        # A10/A11: a checker that ends without a report is never an escape.
+        # A10 the kernel kills it (the OOM killer's SIGKILL) -> host refusal;
+        # A11 it exits early on its own -> a failure naming status and stderr.
+        if hasattr(signal, "SIGKILL"):
+            (root / "scripts/ci/check_killed.py").write_text(
+                "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n", encoding="utf-8")
+            killed = _confined_run(root, ["scripts/ci/*.py"], ["scripts/ci/check_killed.py"])
+            assert killed == {"status": None, "escapes": [], "refused":
+                f"was killed by signal {int(signal.SIGKILL)} before reporting its reads"}, ("A10", killed)
+        (root / "scripts/ci/check_exits.py").write_text(
+            "import os, sys\nprint('exact early exit', file=sys.stderr, flush=True)\nos._exit(3)\n",
+            encoding="utf-8")
+        exited = _confined_run(root, ["scripts/ci/*.py"], ["scripts/ci/check_exits.py"])
+        assert exited == {"status": None, "escapes": [], "failed":
+            "exited with status 3 before reporting its reads: exact early exit"}, ("A11", exited)
     print("_input_closure selftest: the decision table holds")
 
 

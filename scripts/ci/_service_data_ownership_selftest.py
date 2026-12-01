@@ -597,6 +597,9 @@ def selftest() -> None:
     )
     assert coordinator_persistence_ownership_violations(canonical_persistence) == []  # O31
     assert coordinator_persistence_ownership_violations(
+        "#[cfg(test)] fn pg_fixture() { awaken_coordinator::open_coordinator_persistence(); }\n" + canonical_persistence
+    ) == []  # O31b explicit test-only factory is excluded; production duplicate O32 still refuses.
+    assert coordinator_persistence_ownership_violations(
         canonical_persistence
         + " awaken_coordinator::open_coordinator_persistence( worker_directory("
     )  # O32

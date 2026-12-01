@@ -74,7 +74,9 @@ class ResourceSelectionTests(unittest.TestCase):
         self.assertEqual(rows[0][rows[0].index('--features')+1],'postgres')
         self.assertIn('--all-features',rows[1]);self.assertIn('--exact',rows[-1])
         counts=[sum(x.endswith('_fixture_admission') for x in row if x.startswith('--require-case=')) for row in rows]
-        self.assertEqual(counts,[0, 4, 3, 6, 1, 0, 0, 1, 5, 0])
+        # R-A1 ResourcePersistence keeps three old fixture admissions plus
+        # claimed_file_effects::postgres_claimed_file_effects_fixture_admission.
+        self.assertEqual(counts,[0, 4, 4, 6, 1, 0, 0, 1, 5, 0])
         # The two filtered groups must include the original domain and its new
         # admission case. An exact original-only filter would erase the latter.
         self.assertNotIn('--exact',rows[3]);self.assertNotIn('--exact',rows[4])
@@ -201,7 +203,12 @@ class ApplicationCaseFloorTests(unittest.TestCase):
             self.check(changed)
 
     def test_original_core_and_storage_domain_policies_are_retained(self):
-        self.assertEqual(len(policy.postgres_phases('core', gate.ROOT)), 23)
+        # D1 all 23 Main owner rows (including lifecycle Outbox) plus the independent Control HTTP and
+        # participant rows => exactly 25; their package/selector identities stay
+        # mandatory. Storage and opt-in observation scopes remain unchanged.
+        self.assertEqual(len(policy.postgres_phases('core', gate.ROOT)), 25)
+        self.assertEqual([(phase.selector, phase.package) for phase in policy.postgres_phases('core', gate.ROOT) if phase.package == 'awaken-control'],
+                         [('http_transport_evidence', 'awaken-control')])
         self.assertEqual(len(policy.postgres_phases('storage', gate.ROOT)), 8)
         observations = policy.postgres_phases('storage-observations', gate.ROOT)
         self.assertEqual([phase.package for phase in observations], ['awaken-session-store', 'awaken-sql-storage', 'awaken-store-postgres'])

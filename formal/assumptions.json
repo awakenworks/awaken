@@ -372,7 +372,7 @@
       "kind": "supply_chain",
       "integration_evidence": [
         "deploy/k3d/test_image_contract.py",
-        "e2e/managed_worker_poller_compat_e2e.mjs",
+        "e2e/management_official_worker_e2e.mjs",
         "e2e/hand_brain_remote_worker_e2e.ts"
       ],
       "runtime_evidence": [],
@@ -387,7 +387,7 @@
         "scope": "release_qualification_not_customer_sla",
         "drill_evidence": [
           "deploy/k3d/test_image_contract.py",
-          "e2e/managed_worker_poller_compat_e2e.mjs"
+          "e2e/management_official_worker_e2e.mjs"
         ]
       },
       "version_and_configuration_contract": "Worker image digest, host binary digest and protocol/capability fingerprint.",

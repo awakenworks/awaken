@@ -706,7 +706,8 @@ def record_refusal(stage: str, reason: str, problems: list | None = None) -> Non
         pass
 
 
-def command_disk(manifest: dict, stage: str, path: str | None, override: float | None) -> int:
+def command_disk(manifest: dict, stage: str, path: str | None, override: float | None,
+                 resources: bool = True) -> int:
     """Refuse a long stage the filesystem cannot hold.
 
     A full disk reaches the formal gate as ``os error 28`` inside one CBMC write,
@@ -723,6 +724,8 @@ def command_disk(manifest: dict, stage: str, path: str | None, override: float |
     free = free_gigabytes(target)
     if free >= required:
         print(f"disk: {free:.1f}G free at {target} (stage '{stage}' needs {required:.0f}G)")
+        if not resources:
+            return 0
         return command_resources(manifest, os.environ.get('AWAKEN_ADMISSION_PROFILE', 'cargo'))
     print(
         f"ERROR: not enough free disk for the {stage} stage: {free:.1f}G free at {target}, "
@@ -735,6 +738,42 @@ def command_disk(manifest: dict, stage: str, path: str | None, override: float |
         print(f"      - {expand(suggestion)}", file=sys.stderr)
     record_refusal(f"disk:{stage}", f"{free:.1f}G free at {target}, {required:.0f}G required")
     return 75
+
+
+# Warn while a stage still has room, not when it refuses: below this multiple
+# of a stage's minimum the next long run can take the disk past the floor.
+HEADROOM_WARN_FACTOR = 2
+
+
+def command_headroom(manifest: dict, path: str | None) -> int:
+    """Name the stage the build disk will refuse first, before it does.
+
+    ``disk --stage`` answers only at a stage's start, as a 75 that stops a
+    batch hours in. doctor.sh prints this instead: every declared stage whose
+    floor is within HEADROOM_WARN_FACTOR of the free space, the largest first,
+    with what is safe to delete. A report: always exit 0.
+    """
+
+    target = Path(path) if path else target_directory()
+    free = free_gigabytes(target)
+    stages = sorted(manifest["disk_minimums"], key=lambda entry: -float(entry["gigabytes"]))
+    print(f"disk headroom: {free:.1f}G free at {target}")
+    near = [entry for entry in stages if free < HEADROOM_WARN_FACTOR * float(entry["gigabytes"])]
+    for entry in near:
+        minimum = float(entry["gigabytes"])
+        if free < minimum:
+            print(f"  REFUSING: the {entry['stage']} stage needs {minimum:.0f}G and exits 75 now")
+        else:
+            print(f"  WARNING: the {entry['stage']} stage refuses below {minimum:.0f}G; "
+                  f"{free - minimum:.1f}G of writes are left before it does")
+    if near:
+        print("  safe to delete:")
+        for suggestion in manifest["cleanup_suggestions"]:
+            print(f"    - {expand(suggestion)}")
+    elif stages:
+        print(f"  every stage floor is below {100 // HEADROOM_WARN_FACTOR}% of the free space "
+              f"(largest: {stages[0]['stage']}, {float(stages[0]['gigabytes']):.0f}G)")
+    return 0
 
 
 def admission_wait_seconds() -> int:
@@ -1395,6 +1434,7 @@ def self_test() -> int:
     | M13  | a missing Node root / host tool / both             | named, with the bootstrap or not |
     | M14  | bootstrap twice / cache miss / no package manager  | no-op / --online advice / named  |
     | M15  | a bootstrap-installable row                        | advises the bootstrap command    |
+    | M16  | free space far above / within 2x of / below a floor | quiet / WARNING / REFUSING, by stage |
     """
 
     manifest = load()
@@ -1554,6 +1594,22 @@ def self_test() -> int:
             if code != 75 or resources.called:
                 problems.append("M7 insufficient artifact capacity lost resource refusal or queried the host")
 
+    # M16 headroom names a stage while it can still run, never only once it refuses.
+    import contextlib  # noqa: PLC0415 - self-test only
+    import io  # noqa: PLC0415 - self-test only
+    floors = {"disk_minimums": [{"stage": "big", "gigabytes": 50}, {"stage": "small", "gigabytes": 5}],
+              "cleanup_suggestions": ["reclaim"]}
+    for free, expected in ((300, []), (90, ["WARNING: the big"]), (40, ["REFUSING: the big"]),
+                           (8, ["REFUSING: the big", "WARNING: the small"])):
+        with patch(__name__ + '.free_gigabytes', return_value=free):
+            buffer = io.StringIO()
+            with contextlib.redirect_stdout(buffer):
+                code = command_headroom(floors, "/")
+        named = [line.strip()[:len(prefix)] for line in buffer.getvalue().splitlines()
+                 for prefix in expected if line.strip().startswith(prefix)]
+        if code != 0 or named != expected or (expected and "reclaim" not in buffer.getvalue()):
+            problems.append(f"M16 {free}G free named {named}, expected {expected}: {buffer.getvalue()!r}")
+
     for tool in manifest["tools"]:
         if not tool.get("solver"):
             continue
@@ -1593,6 +1649,9 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--require-host", action="store_true")
     parser.add_argument("--observe", action="store_true")
     parser.add_argument("--online", action="store_true")
+    # disk --disk-only: the free-space floor alone, for a light group whose host
+    # pressure is not its concern (check-all.sh's per-group precheck).
+    parser.add_argument("--disk-only", action="store_true")
     arguments = parser.parse_args(argv)
 
     manifest = load()
@@ -1623,10 +1682,12 @@ def main(argv: list[str]) -> int:
     if action == "disk":
         return command_disk(
             manifest, arguments.stage or arguments.name or "", arguments.path,
-            arguments.minimum_gigabytes,
+            arguments.minimum_gigabytes, resources=not arguments.disk_only,
         )
     if action == "bootstrap":
         return command_bootstrap(manifest, online=arguments.online)
+    if action == "headroom":
+        return command_headroom(manifest, arguments.path)
     if action == 'resources':
         return command_resources(manifest, arguments.profile, require_host=arguments.require_host,
                                  observe=arguments.observe)

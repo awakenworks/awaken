@@ -12,8 +12,8 @@ POSTGRES_PACKAGES = {
         "awaken-reliability-testkit", "awaken-model-catalog-store", "awaken-credential-store",
         "awaken-data-subject-store", "awaken-captured-content-store", "awaken-work-store",
         "awaken-session-store", "awaken-memory-store", "awaken-dispatch", "awaken-skill-store", "awaken-work-store",
-        "awaken-dispatch-http", "awaken-config-store", "awaken-session-store",
-        "awaken-credential-store", "awaken-process-startup", "awaken-process-startup", "awaken-process-startup", "awaken-coordinator", "awaken-session-executor", "awaken-coordinator", "awaken-coordinator", "awaken-coordinator"),
+        "awaken-dispatch-http", "awaken-control", "awaken-config-store", "awaken-session-store",
+        "awaken-credential-store", "awaken-process-startup", "awaken-process-startup", "awaken-process-startup", "awaken-process-startup", "awaken-coordinator", "awaken-session-executor", "awaken-coordinator", "awaken-coordinator", "awaken-coordinator"),
     "storage": (
         "awaken-sql-storage", "awaken-session-store", "awaken-config-store", "awaken-store-postgres",
         "awaken-env-store", "awaken-file-store", "awaken-store-schema", "awaken-store-sqlite"),
@@ -38,6 +38,12 @@ RESOURCE_APPLICATION_CASE_FLOORS = frozenset({
 })
 
 
+CONTROL_HTTP_CASE_FLOORS = frozenset({
+    'agent_governance::native_http_tests::postgres_native_directory_and_owner_selection_current_authority_matrix',
+    'agent_governance::native_http_tests::definition_http_tests::postgres_legacy_definition_requires_fine_permission_not_workspace_read',
+})
+
+
 CORE_DISPATCH_OBSERVATION_CASE = 'postgres_exact_physical_execution_observations_use_the_original_store_clock'
 
 CORE_SESSION_WORK_RELEASE_CASE_FLOORS = (
@@ -53,6 +59,7 @@ CORE_SESSION_WORK_RELEASE_CASE_FLOORS = (
     'session_work_release::tests::http::live_postgres_http_resume_partial_affinity_keeps_original_owners',
     'session_work_release::tests::http::live_postgres_http_old_work_receipt_cannot_renew_a_same_owner_successor',
     'session_work_release::tests::http::live_postgres_http_legacy_checkpoint_null_rechecks_exact_claim',
+    'session_work_release::tests::http::live_postgres_terminal_control_recovery_waives_only_the_retired_work_of_a_terminal_root',
     'session_work_release::tests::http::settlement::live_postgres_http_cap_one_settles_real_memory_once_without_held_guard',
     'session_work_release::tests::http::races::live_postgres_http_same_claim_cold_absence_recovers_the_one_accepted_receipt',
     'session_work_release::tests::http::races::live_postgres_http_cold_resume_takeover_refuses_before_claim_specific_root_write',
@@ -79,7 +86,32 @@ CORE_SELECTED_POSTGRES_WRITER_CASE_FLOORS = (
     'runtime_authority::claimed_commit_tests::selected_postgres_writer_fences_after_waiting_for_a_new_epoch',
     'runtime_authority::claimed_commit_tests::selected_postgres_writer_rolls_back_when_the_commit_connection_dies',
     'runtime_authority::claimed_commit_tests::selected_postgres_cold_reads_freeze_pages_and_resume_lifecycle_after_takeover',
+    'runtime_authority::claimed_commit_tests::selected_postgres_writer_factory_binds_actual_store_and_rejects_equal_url_foreign_pool',
+    'runtime_authority::claimed_commit_tests::selected_postgres_claimed_recovery_reads_share_the_original_process_connection',
+    'runtime_authority::claimed_commit_tests::selected_postgres_checkpoint_source_rejects_closed_foreign_unknown_and_aborted_scopes',
+    'runtime_authority::claimed_commit_tests::selected_postgres_claimed_file_effects::postgres_guarded_artifact_sources_share_one_connection_for_local_and_http',
+    'runtime_authority::claimed_commit_tests::selected_postgres_session_replay_keeps_a_child_before_the_parent_receipt_across_takeover',
+    'runtime_authority::claimed_commit_tests::selected_postgres_process_dependency_reads_keep_the_original_claim_authority',
 )
+
+PROCESS_PARTICIPANT_FILTER = 'runtime_process_router::tests::postgres_participants::'
+PROCESS_PARTICIPANT_CASE_FLOORS = frozenset(PROCESS_PARTICIPANT_FILTER + case for case in (
+    'postgres_participants_recovery', 'postgres_participants_session_resume',
+    'postgres_participants_prepared_activity',
+    'checkpoint_source::postgres_child_checkpoint_context_reuses_the_paired_one_slot_source',
+    'postgres_participants_model_budget_admission',
+    'postgres_participants_model_counts_live_child_after_root_end_once',
+    'postgres_participants_memory_uses_real_worker_stage_and_exact_terminal_prefix',
+    'postgres_participants_memory_retains_first_intent_when_terminal_epoch_is_replaced',
+    'postgres_participants_memory_failed_release_and_handler_abort_precede_callbacks',
+    'postgres_participants_operator_reader_reopens_each_bound_prefix_on_one_connection',
+    'postgres_participants_public_session_source_composition',
+))
+
+RESOURCE_FILE_EFFECT_CASE_FLOORS = frozenset({
+    'tests::claimed_file_effects::postgres_claimed_file_effects_share_one_transaction_and_close_every_view',
+    'tests::claimed_file_effects::postgres_claimed_file_effects_fixture_admission',
+})
 
 # The race requires a live database; the integer conversion is a pure unit
 # boundary retained here as an independently named outcome, not DB evidence.
@@ -131,7 +163,6 @@ def _require_session_extraction_phase(phases):
         raise ValueError('PostgreSQL selector changed independent Session extraction outcomes')
 
 
-
 def _require_work_parity_phase(phases, root):
     work = [phase for phase in phases if phase.selector == 'backend_parity'
             and phase.package == 'awaken-work-store']
@@ -164,7 +195,6 @@ def _require_work_parity_phase(phases, root):
                if line.strip() == 'checked_backend_parity || record_failure "$?"']
     if wrapper != expected_wrapper or len(direct) != 1 or len(checked) != 2:
         raise ValueError('PostgreSQL Work parity must validate its exact product-gap ledger before execution')
-
 
 
 def _require_work_store_phase(phases, root):
@@ -324,7 +354,6 @@ def require_session_capacity_result(phase, results):
     }
 
 
-
 def postgres_phases(scope, root=None):
     if scope not in POSTGRES_SELECTORS:
         raise ValueError("unsupported native PostgreSQL scope")
@@ -336,6 +365,31 @@ def postgres_phases(scope, root=None):
     if scope == 'storage-observations':
         _require_session_capacity_observation_phase(phases)
     if scope == 'core':
+        participants = [phase for phase in phases if PROCESS_PARTICIPANT_FILTER in phase.arguments]
+        if len(participants) != 1:
+            raise ValueError('PostgreSQL selector changed independent Native participant phase')
+        phase = participants[0]
+        frontend, runtime = phase.arguments[:phase.arguments.index('--')], phase.arguments[phase.arguments.index('--') + 1:]
+        floors = {value.removeprefix('--require-case=') for value in frontend if value.startswith('--require-case=')}
+        if (phase.selector != 'critical_durability_evidence' or phase.package != 'awaken-process-startup'
+                or not PROCESS_PARTICIPANT_CASE_FLOORS <= floors or '--locked' not in frontend
+                or ('--features', 'container-k8s') not in tuple(zip(frontend, frontend[1:]))
+                or '--lib' not in frontend or {'--test', '--tests', '--all-targets'} & set(frontend)
+                or runtime != ('--ignored', '--test-threads=1')):
+            raise ValueError('PostgreSQL selector changed independent Native participant outcomes')
+        control = [phase for phase in phases if phase.package == 'awaken-control']
+        if len(control) != 1:
+            raise ValueError('PostgreSQL selector changed independent Control HTTP authority phase')
+        arguments = control[0].arguments
+        frontend = arguments[:arguments.index('--')] if '--' in arguments else arguments
+        runtime = arguments[arguments.index('--') + 1:] if '--' in arguments else ()
+        floors = {value.removeprefix('--require-case=') for value in frontend
+                  if value.startswith('--require-case=')}
+        if (control[0].selector != 'http_transport_evidence'
+                or not CONTROL_HTTP_CASE_FLOORS <= floors or '--lib' not in frontend
+                or 'postgres_' not in frontend or '--locked' not in frontend
+                or runtime != ('--test-threads=1',)):
+            raise ValueError('PostgreSQL selector changed independent Control HTTP authority outcomes')
         _require_work_parity_phase(phases, root or Path(__file__).resolve().parents[2])
         _require_work_store_phase(phases, root or Path(__file__).resolve().parents[2])
         _require_session_work_release_phase(phases)
@@ -363,6 +417,20 @@ def postgres_phases(scope, root=None):
                 and phase.environment != (("AWAKEN_CRASH_BACKEND", "postgres"),)):
             raise ValueError("PostgreSQL selector changed independent crash backend policy")
     if scope == 'resources':
+        persistence = [phase for phase in phases if phase.package == 'awaken-resource-persistence']
+        if len(persistence) != 1:
+            raise ValueError('PostgreSQL selector changed independent File effect participants')
+        phase = persistence[0]
+        frontend = phase.arguments[:phase.arguments.index('--')]
+        runtime = phase.arguments[phase.arguments.index('--') + 1:]
+        floors = {value.removeprefix('--require-case=') for value in frontend
+                  if value.startswith('--require-case=')}
+        target = tuple(value for value in frontend if not value.startswith('--require-case='))
+        if (phase.selector != 'resources_evidence'
+                or not RESOURCE_FILE_EFFECT_CASE_FLOORS <= floors
+                or target != ('--locked', '-p', 'awaken-resource-persistence')
+                or runtime != ('--test-threads=1',)):
+            raise ValueError('PostgreSQL selector changed independent File effect participants')
         floors = {
             value.removeprefix('--require-case=')
             for phase in phases
@@ -373,7 +441,6 @@ def postgres_phases(scope, root=None):
         if not RESOURCE_APPLICATION_CASE_FLOORS <= floors:
             raise ValueError('PostgreSQL selector changed independent Session application outcomes')
     return phases
-
 
 
 def postgres_plan(scope):

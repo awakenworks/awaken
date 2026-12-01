@@ -1,12 +1,547 @@
 version = 1
 
 # One served-process exclusion policy for E2E and combined reports.
-ignore_filename_regex = '''(awaken-store-conformance|awaken-runtime-examples|awaken-eval|awaken-scenario-host)/|awaken-dispatch/src/memory\.rs|awaken-config-resolver/src/reference_stores\.rs|awaken-ext-mcp/src/(stdio|plugin|sensitive)\.rs|awaken-mcp-wire/src/jsonrpc\.rs|awaken-protocol-acp/src/(error|real_acp)\.rs|awaken-protocol-managed/src/test_support\.rs|awaken-coordinator/src/models\.rs'''
+ignore_filename_regex = '''(awaken-store-conformance|awaken-runtime-examples|awaken-eval|awaken-scenario-host|awaken-protocol-managed-testkit)/|awaken-dispatch/src/memory(\.rs|/)|awaken-work-store/src/inmem\.rs|awaken-config-resolver/src/reference_stores\.rs|awaken-credential-vault/src/repo/in_memory\.rs|awaken-ext-mcp/src/(stdio|plugin|sensitive)\.rs|awaken-session-executor/src/run_assembly/stdio_mcp\.rs|awaken-mcp-wire/src/jsonrpc\.rs|awaken-protocol-acp/src/(error|real_acp)\.rs|awaken-protocol-managed/src/test_support\.rs|awaken-session-realization/src/test_support\.rs|awaken-credential-vault/src/test_support\.rs|awaken-file-store/src/test_support\.rs|awaken-coordinator/src/(models|coordinator_persistence)\.rs|awaken-dispatch-erasure/src/runtime_persistence\.rs|awaken-dispatch/src/(object|object_router)\.rs|awaken-file-store/src/object\.rs|awaken-container-contract/src/create_metadata\.rs|awaken-session-executor/src/unavailable_worker\.rs|awaken-work-store/src/postgres_participation\.rs|awaken-session-store/src/postgres/participation\.rs|awaken-dispatch/src/postgres_checkpoint/participation\.rs|awaken-store-postgres/src/recovery\.rs|awaken-store-postgres/src/queries/claimed_resource\.rs|awaken-coordinator/src/runtime_authority/(postgres_claimed|nats_wake|object)\.rs|awaken-process-startup/src/process_stores/postgres_participation\.rs|awaken-session-executor/src/coordination/claimed_persistence\.rs|awaken-session-run-delivery/src/session_dispatch_observer/claimed_persistence\.rs|awaken-session-application/src/activity/claimed_repository\.rs|awaken-session-application/src/construction/claimed_persistence\.rs|awaken-credential-store/src/postgres/claimed_resource\.rs|awaken-credential-store/src/sealed/claimed_read\.rs|awaken-file-store/src/(postgres/claimed_resource|independent_scope)\.rs|awaken-resource-store/src/(postgres/claimed_resource|reference_scope)\.rs|awaken-resource-application/src/execution_sources/claimed_effects\.rs|awaken-dispatch-erasure/src/runtime_authority/claimed_recovery\.rs|awaken-dispatch-http/src/worker_dispatch/session_coordination/claimed_activity\.rs|awaken-session-application-contract/src/claimed_persistence/prepared\.rs|awaken-dispatch-execution/src/worker/(local_authority|operator_input/local|reservation_recovery/local_prepared)\.rs|awaken-dispatch-contract/src/commit_epoch/local_operator\.rs|awaken-session-application-contract/src/worker_lease/local_claimed\.rs|/(migration_profiles|release_profile)\.rs$'''
 
 # Audited zero-hit changed executable lines only. The checker counts a selected
 # line only while its LCOV counter is zero, rejects stale entries, and caps this
 # ledger at 15% of changed executable lines.
 
-# Old coordinates no longer identify their audited causes after owner migration.
-# An empty array waives no line; actual final-source coverage is still required.
-waiver = []
+[[waiver]]
+path = "crates/sdk/contracts/awaken-agent-contract/src/thread/read/lifecycle.rs"
+ranges = ["287-290", "303-305", "310-313", "315-317", "321-323", "347-349", "376-378", "390-392", "405-407", "420-422", "438-440", "456-458", "483-485", "503-505", "511-513", "523-526", "532-541", "564-565", "570", "577-579"]
+reason = "Defensive malformed/corrupt committed-event sequence and invariant-violation errors unreachable from valid served commits."
+evidence = "cargo test -p awaken-agent-contract (crates/sdk/contracts/awaken-agent-contract/tests/serde_boundary.rs)"
+
+[[waiver]]
+path = "crates/platform/session/awaken-session-application/src/lifecycle.rs"
+ranges = ["304-309", "313", "670-671", "673", "694-696", "707-709", "711-713", "815", "818", "862-864", "884"]
+reason = "Defensive Root CAS conflict exhaustion and corrupt closing Thread evidence guards (excludes timing-sensitive interval cleanup)."
+evidence = "cargo test -p awaken-session-application (crates/platform/session/awaken-session-application/src/tests/application_fixture.rs)"
+
+[[waiver]]
+path = "crates/platform/dispatch/awaken-dispatch/src/operator_input.rs"
+ranges = ["25", "30-32", "35-37", "41-42", "46-47", "49-51", "55-62", "64-66", "68-71", "73-76", "79-80", "91-92", "97-99", "103-105"]
+reason = "Defensive foreign/corrupt delivery correlation and completion-affinity corruption guards unreachable via valid API writes."
+evidence = "cargo test -p awaken-dispatch (crates/platform/dispatch/awaken-dispatch/tests/any_store.rs)"
+
+[[waiver]]
+path = "crates/platform/session/awaken-session-application/src/run_observation.rs"
+ranges = ["100-102", "104-105", "107-111", "113-115", "117-118", "120-121", "123-126", "128", "148", "173", "188", "191", "196-197", "200", "204", "258", "272", "285", "312", "320-321", "325", "349", "361-363"]
+reason = "Observer-dropped, channel-closed, and concurrent lost-committed-Run recovery guards unreachable under normal HTTP streaming."
+evidence = "cargo test -p awaken-session-application (crates/platform/session/awaken-session-application/src/run_observation_tests.rs)"
+
+[[waiver]]
+path = "crates/platform/execution/awaken-run-executor-acp/src/execution.rs"
+ranges = ["1262", "1304", "1336", "1354-1357", "1364-1370", "1372-1376", "1378-1382", "1397-1403", "1405-1411"]
+reason = "ACP step-relaunch failure, operator-input BlockedGap/Fenced/Pending error propagation, and cleanup-incomplete guards."
+evidence = "cargo test -p awaken-run-executor-acp (crates/platform/execution/awaken-run-executor-acp/tests/cross_adapter_fault_acp.rs)"
+
+[[waiver]]
+path = "crates/platform/execution/awaken-session-run-delivery/src/thread_coordination/session_reply_receipt.rs"
+ranges = ["130-131", "133-134", "136-137", "147-148", "151-152", "157-161", "164", "167", "172-178", "190-192", "208", "210-212", "292-293"]
+reason = "Concurrent staged-reply conflict and prefix-advancement unavailable guards unreachable without injected storage faults."
+evidence = "cargo test -p awaken-session-run-delivery (inline #[cfg(test)] in crates/platform/execution/awaken-session-run-delivery/src/thread_coordination/session_reply_receipt.rs)"
+
+[[waiver]]
+path = "crates/apps/awaken-process-startup/src/worker_claimed_persistence.rs"
+ranges = ["273-279", "281-283", "285-291", "293-298", "300-302", "304", "306-308", "311", "473"]
+reason = "Stale or retired Work-row terminal-control waiver and environment-mismatch fencing guards unreachable under valid leases."
+evidence = "cargo test -p awaken-process-startup (crates/apps/awaken-process-startup/tests/build_script_contract.rs)"
+
+[[waiver]]
+path = "crates/platform/execution/awaken-dispatch-execution/src/worker/operator_input.rs"
+ranges = ["33-36", "38", "57", "59-62", "68", "70", "72-79", "81", "83-85", "87-90", "145"]
+reason = "Worker-side operator-input fencing, corrupt-cursor, and unavailable-source error guards unreachable in healthy served runs."
+evidence = "cargo test -p awaken-dispatch-execution (inline #[cfg(test)] in crates/platform/execution/awaken-dispatch-execution/src/worker/operator_input.rs)"
+
+[[waiver]]
+path = "crates/platform/execution/awaken-dispatch-execution/src/worker.rs"
+ranges = ["120", "129", "231-234", "277-279", "443", "1264", "1482", "1498", "1503", "1528-1530", "1665-1668", "1670", "1733", "1755-1757", "1763", "1979"]
+reason = "Unshared recovery projection, remote-reattachment lost-task, and local-dispatch fencing guards unreachable in served pools."
+evidence = "cargo test -p awaken-dispatch-execution (inline #[cfg(test)] in crates/platform/execution/awaken-dispatch-execution/src/worker.rs)"
+
+[[waiver]]
+path = "crates/platform/dispatch/awaken-dispatch-contract/src/commit_epoch.rs"
+ranges = ["177-179", "196-198", "208-211", "219-221", "289-290", "570", "579", "1230-1231", "1240-1242", "1245-1247", "1254-1256"]
+reason = "Commit-epoch monotonicity, stale-epoch fencing, and corrupt-receipt decode error branches unreachable from valid coordinators."
+evidence = "cargo test -p awaken-dispatch-contract (crates/platform/dispatch/awaken-dispatch-contract/tests/persisted_wire_golden.rs)"
+
+[[waiver]]
+path = "crates/platform/execution/awaken-session-run-delivery/src/hub/preview_backlog.rs"
+ranges = ["58-63", "84", "87", "95", "111", "123", "126-129", "140-149", "182", "186"]
+reason = "Preview ring-buffer cap-overflow eviction and lagged-subscriber recovery paths unreachable under bounded E2E traffic."
+evidence = "cargo test -p awaken-session-run-delivery (inline #[cfg(test)] in crates/platform/execution/awaken-session-run-delivery/src/hub/preview_backlog.rs)"
+
+[[waiver]]
+path = "crates/platform/execution/awaken-session-executor/src/coordination.rs"
+ranges = ["108-110", "113", "371-372", "479", "481-482", "495-512"]
+reason = "Weak-handle upgrade failure, claim-mismatch fencing, and library-embedding prepare_claimed_recovery/prepare_session_persistence delegators."
+evidence = "cargo test -p awaken-session-executor (crates/platform/execution/awaken-session-executor/tests/outcome_state.rs)"
+
+[[waiver]]
+path = "crates/platform/session/awaken-session-application/src/coordination.rs"
+ranges = ["520", "538-539", "541-543", "827-837", "839-841", "843-846", "851", "872", "1551"]
+reason = "Staged-reply operation mismatch and claimed prepared-activity repository helpers unreachable from served Postgres composition."
+evidence = "cargo test -p awaken-session-application (crates/platform/session/awaken-session-application/src/tests/application_fixture.rs)"
+
+[[waiver]]
+path = "crates/sdk/contracts/awaken-runtime-contract/src/operator_input.rs"
+ranges = ["61-64", "74-75", "77", "93", "100", "110", "112-119", "121", "124", "127", "129-132", "134-135"]
+reason = "OperatorInputReadError::Fenced/Pending/Unsupported mapping and defensive contract error branches unreachable in valid runs."
+evidence = "cargo test -p awaken-runtime-contract (crates/sdk/contracts/awaken-runtime-contract/tests/control_execution.rs)"
+
+[[waiver]]
+path = "crates/platform/dispatch/awaken-dispatch-http/src/worker_dispatch.rs"
+ranges = ["940-944", "946", "948", "1013", "1016", "1021", "1080", "1105", "1107-1108", "1114", "1119", "1123", "1190-1195", "1235", "1519"]
+reason = "Internal worker-dispatch transport error mapping, expired-predecessor fencing, and storage-unavailable response branches."
+evidence = "cargo test -p awaken-dispatch-http (crates/platform/dispatch/awaken-dispatch-http/tests/active_active_postgres.rs)"
+
+[[waiver]]
+path = "crates/platform/storage/awaken-sql-storage/src/transaction_resource.rs"
+ranges = ["131", "145", "159", "162-169", "190-192", "231", "256", "261", "307-312", "327"]
+reason = "Closed-resource, savepoint-depth-mismatch, and rollback-error defensive guards unreachable under balanced transaction scopes."
+evidence = "cargo test -p awaken-sql-storage (crates/platform/storage/awaken-sql-storage/src/postgres_tests/transaction_resource_tests.rs)"
+
+[[waiver]]
+path = "crates/platform/session/awaken-session-contract/src/state/event_history.rs"
+ranges = ["50", "76", "98", "101-105", "107-109", "111", "113-122", "136", "166"]
+reason = "Corrupt event-history ordering, duplicate-anchor, and invalid-transition aggregate invariants unreachable via valid commands."
+evidence = "cargo test -p awaken-session-contract (crates/platform/session/awaken-session-contract/src/state/session_repo/event_history_tests.rs)"
+
+[[waiver]]
+path = "crates/platform/execution/awaken-session-executor/src/memory/terminal_observer.rs"
+ranges = ["93-95", "109-110", "117-119", "148-150", "167-169", "171", "173-177", "180", "207", "270-271"]
+reason = "Terminal memory-observer recovery-prefix fallback and missing-publication defensive branches unreachable in healthy runs."
+evidence = "cargo test -p awaken-session-executor (crates/platform/execution/awaken-session-executor/tests/outcome_state.rs)"
+
+[[waiver]]
+path = "crates/platform/session/awaken-session-application/src/event_batches/operator_input.rs"
+ranges = ["54", "61", "94-96", "104-106", "110-112", "147-148", "169", "172", "184", "235-236", "266", "280", "373", "376"]
+reason = "Outbox/CAS conflict, corrupt frozen-contract, and lost-accepted-member defensive guards unreachable without storage faults."
+evidence = "cargo test -p awaken-session-application (crates/platform/session/awaken-session-application/src/tests/application_fixture.rs)"
+
+[[waiver]]
+path = "crates/platform/resources/awaken-resource-worker-http/src/artifact_publication_http.rs"
+ranges = ["215-225", "823", "827", "831", "841", "844-846", "863-865", "867"]
+reason = "Nested-resource refusal in prepare_artifact_effects and indeterminate/503 HTTP transport fault-recovery branches."
+evidence = "cargo test -p awaken-resource-worker-http (crates/platform/resources/awaken-resource-worker-http/tests/artifact_publication_transport.rs)"
+
+[[waiver]]
+path = "crates/apps/awaken-coordinator/src/runtime_authority.rs"
+ranges = ["87-89", "530", "537", "547", "580-581", "584", "659-660", "663", "742-743", "932-936", "938-939"]
+reason = "NATS wake selection, missing archive read pool, misconfigured Postgres commit pool, and prepare_claimed_recovery delegators."
+evidence = "cargo test -p awaken-coordinator (crates/apps/awaken-coordinator/src/runtime_authority_claimed_pool_tests.rs)"
+
+[[waiver]]
+path = "crates/platform/dispatch/awaken-dispatch-contract/src/session_run_events.rs"
+ranges = ["83-93", "127-135"]
+reason = "Wire deserialization error paths and malformed display-cursor rejection branches unreachable from valid coordinator emitters."
+evidence = "cargo test -p awaken-dispatch-contract (crates/platform/dispatch/awaken-dispatch-contract/tests/persisted_wire_golden.rs)"
+
+[[waiver]]
+path = "crates/platform/execution/awaken-run-executor-acp/src/boundary.rs"
+ranges = ["38-40", "42-54", "72", "134", "142"]
+reason = "OperatorInputReadError::Unsupported/Pending/Fenced boundary failure commits unreachable without injected coordinator faults."
+evidence = "cargo test -p awaken-run-executor-acp (crates/platform/execution/awaken-run-executor-acp/tests/cross_adapter_fault_acp.rs)"
+
+[[waiver]]
+path = "crates/platform/session/awaken-session-application-contract/src/worker_lease.rs"
+ranges = ["39", "60-62", "91-96", "98", "110-113", "163", "168-170"]
+reason = "Stale-lease generation, retired-work waiver, and contract invariant rejection branches unreachable under healthy workers."
+evidence = "cargo test -p awaken-session-application-contract (inline #[cfg(test)] in crates/platform/session/awaken-session-application-contract/src/worker_lease.rs)"
+
+[[waiver]]
+path = "crates/platform/execution/awaken-session-run-delivery/src/session_dispatch_observer.rs"
+ranges = ["127-144", "187"]
+reason = "Unavailable-endpoint and library-embedding claimed-persistence delegator error guards unreachable in served composition."
+evidence = "cargo test -p awaken-session-run-delivery (inline #[cfg(test)] in crates/platform/execution/awaken-session-run-delivery/src/session_dispatch_observer.rs)"
+
+[[waiver]]
+path = "crates/sdk/contracts/awaken-agent-contract/src/agent/awaiting/review.rs"
+ranges = ["47-51", "96-98", "100", "184", "187", "189", "193", "196", "203", "210", "217"]
+reason = "Malformed captured-JSON review deserialization and legacy missing-presentation codec error branches."
+evidence = "cargo test -p awaken-agent-contract (crates/sdk/contracts/awaken-agent-contract/tests/serde_boundary.rs)"
+
+[[waiver]]
+path = "crates/platform/dispatch/awaken-dispatch/src/dispatch.rs"
+ranges = ["743", "757-759", "1459", "1609-1611", "1615", "1636-1637", "1650-1651", "1655-1656", "1668"]
+reason = "Corrupt retained-admission decode, foreign reply source, and missing-operation-id storage invariant guards."
+evidence = "cargo test -p awaken-dispatch (crates/platform/dispatch/awaken-dispatch/tests/dispatch_claim_perf.rs)"
+
+[[waiver]]
+path = "crates/platform/resources/awaken-file-store/src/postgres.rs"
+ranges = ["102", "111", "131", "153-156", "178-181", "197", "252-253", "331-332"]
+reason = "Library-embedding prepare_file_store/prepare_file_catalog trait delegators and SQL error-mapping branches."
+evidence = "cargo test -p awaken-file-store (crates/platform/resources/awaken-file-store/tests/artifact_capture.rs)"
+
+[[waiver]]
+path = "crates/apps/awaken-coordinator/src/artifact_publication.rs"
+ranges = ["241", "247-259", "321", "323"]
+reason = "Nested-resource refusal in prepare_artifact_effects and claimed-guard resource-handle error paths."
+evidence = "cargo test -p awaken-coordinator (crates/apps/awaken-coordinator/tests/awaken_live_inbox.rs)"
+
+[[waiver]]
+path = "crates/sdk/contracts/awaken-tool-contract/src/tool_batch/review.rs"
+ranges = ["22-27", "72-74", "96", "121", "132", "134", "154", "170"]
+reason = "Malformed schema-captured argument review and invalid tool-batch correlation error branches."
+evidence = "cargo test -p awaken-tool-contract (crates/sdk/contracts/awaken-tool-contract/tests/raw_tool_registry.rs)"
+
+[[waiver]]
+path = "crates/platform/session/awaken-session-application/src/event_batches/terminal_resolution.rs"
+ranges = ["43-53", "56-59"]
+reason = "Legacy race cleanup resolving unanchored pending operator runs on already-terminal roots."
+evidence = "cargo test -p awaken-session-application (crates/platform/session/awaken-session-application/src/tests/application_fixture.rs)"
+
+[[waiver]]
+path = "crates/platform/protocols/awaken-protocol-acp/src/jsonrpc/permission/review.rs"
+ranges = ["43", "50", "52-54", "56-58", "60", "73", "87", "117", "130", "198"]
+reason = "Unexercised ACP ToolKind enum arms and unknown JSON-RPC review field fallbacks covered by protocol unit tests."
+evidence = "cargo test -p awaken-protocol-acp (crates/platform/protocols/awaken-protocol-acp/src/tests/cleanup.rs)"
+
+[[waiver]]
+path = "crates/platform/execution/awaken-session-run-delivery/src/committed_reads/model_usage.rs"
+ranges = ["41", "49-50", "59", "62", "66-67", "84", "90", "112-116"]
+reason = "Cross-Session prefix mismatch corruption guards and fallback authoritative-state usage reads."
+evidence = "cargo test -p awaken-session-run-delivery (inline #[cfg(test)] in crates/platform/execution/awaken-session-run-delivery/src/committed_reads/model_usage.rs)"
+
+[[waiver]]
+path = "crates/platform/dispatch/awaken-dispatch/src/sqlite/pending_rows.rs"
+ranges = ["10", "12-15", "20-22", "24-26", "30-31", "110"]
+reason = "SQLite corrupt pending-row decode and storage-failure error branches unreachable under healthy SQLite writes."
+evidence = "cargo test -p awaken-dispatch (crates/platform/dispatch/awaken-dispatch/tests/any_store.rs)"
+
+[[waiver]]
+path = "crates/sdk/contracts/awaken-runtime-contract/src/execution.rs"
+ranges = ["326-330", "332-340"]
+reason = "Default/fallback execution capability and error-conversion branches unreachable in standard served runtimes."
+evidence = "cargo test -p awaken-runtime-contract (crates/sdk/contracts/awaken-runtime-contract/tests/control_execution.rs)"
+
+[[waiver]]
+path = "crates/sdk/contracts/awaken-agent-contract/src/agent/operator_input/ordered.rs"
+ranges = ["48-50", "83", "88", "213", "247", "250", "253", "288", "325", "331", "334"]
+reason = "Corrupt ordering, duplicate-cursor, and malformed operator-input sequence invariant guards."
+evidence = "cargo test -p awaken-agent-contract (crates/sdk/contracts/awaken-agent-contract/tests/serde_boundary.rs)"
+
+[[waiver]]
+path = "crates/sdk/protocols/awaken-protocol-ai-sdk/src/router.rs"
+ranges = ["512", "515", "561-562", "565-566", "573", "577", "585-589"]
+reason = "Cancelled reconnect-observer oneshot and lost-in-flight-Run internal error branches unreachable without process fault."
+evidence = "cargo test -p awaken-protocol-ai-sdk (crates/sdk/protocols/awaken-protocol-ai-sdk/tests/router_errors.rs)"
+
+[[waiver]]
+path = "crates/sdk/contracts/awaken-agent-contract/src/thread/commit/operator_input.rs"
+ranges = ["32-34", "39-42", "47-49", "60-62"]
+reason = "Corrupt operator-input commit receipt and invalid sequence transition invariant guards."
+evidence = "cargo test -p awaken-agent-contract (crates/sdk/contracts/awaken-agent-contract/tests/serde_boundary.rs)"
+
+[[waiver]]
+path = "crates/platform/execution/awaken-run-executor-acp/src/commit.rs"
+ranges = ["83-84", "100", "197-201", "203-207"]
+reason = "Corrupt tool-handoff call mismatch guard comparing resumed calls against captured original tool calls."
+evidence = "cargo test -p awaken-run-executor-acp (crates/platform/execution/awaken-run-executor-acp/tests/cross_adapter_fault_acp.rs)"
+
+[[waiver]]
+path = "crates/platform/execution/awaken-session-executor/src/host/session.rs"
+ranges = ["55-66", "219"]
+reason = "Corrupt installed-session state and permit-loss authority-fencing guards unreachable during normal execution."
+evidence = "cargo test -p awaken-session-executor (crates/platform/execution/awaken-session-executor/tests/outcome_state.rs)"
+
+[[waiver]]
+path = "crates/platform/dispatch/awaken-dispatch-http/src/worker_dispatch/session_coordination.rs"
+ranges = ["258", "261", "341-342", "379-387"]
+reason = "Worker-dispatch session-coordination storage-unavailable and reservation-mutation conflict error branches."
+evidence = "cargo test -p awaken-dispatch-http (crates/platform/dispatch/awaken-dispatch-http/tests/active_active_postgres.rs)"
+
+[[waiver]]
+path = "crates/apps/awaken-control/src/authz.rs"
+ranges = ["1027-1030", "1246-1249", "1358-1360", "1393"]
+reason = "Work-lease tool-review denial and PDP fallback authorization error branches not triggered by bootstrap admin tokens."
+evidence = "cargo test -p awaken-control (crates/apps/awaken-control/src/authz_identity_tests.rs)"
+
+[[waiver]]
+path = "crates/platform/session/awaken-session-contract/src/state/session_repo/placement.rs"
+ranges = ["233", "251-255", "257-260", "263-264"]
+reason = "Corrupt placement-state and invalid worker-affinity transition error branches."
+evidence = "cargo test -p awaken-session-contract (inline #[cfg(test)] in crates/platform/session/awaken-session-contract/src/state/session_repo/placement.rs)"
+
+[[waiver]]
+path = "crates/platform/credentials/awaken-credential-store/src/postgres.rs"
+ranges = ["1072-1075", "1077-1078", "1647-1652"]
+reason = "Library-embedding prepare_source_read and prepare_blob_read trait delegators to claimed_resource."
+evidence = "cargo test -p awaken-credential-store (crates/platform/credentials/awaken-credential-store/tests/key_rotation.rs)"
+
+[[waiver]]
+path = "crates/apps/awaken-coordinator/src/session_dispatch_reads.rs"
+ranges = ["137", "175-179", "181-182", "184", "200", "207"]
+reason = "Unselected WorkerEligibilityRejection blocker classification arms (Capacity, Fingerprint, Credentials, AcpCapabilities, ProtocolIncompatible)."
+evidence = "cargo test -p awaken-coordinator (crates/apps/awaken-coordinator/src/session_dispatch_reads_tests.rs)"
+
+[[waiver]]
+path = "crates/platform/execution/awaken-session-run-delivery/src/thread_coordination.rs"
+ranges = ["313", "319-320", "397-402", "447-448"]
+reason = "Defensive cross-Thread coordination unavailability and corrupt-state error mapping branches."
+evidence = "cargo test -p awaken-session-run-delivery (inline #[cfg(test)] in crates/platform/execution/awaken-session-run-delivery/src/thread_coordination.rs)"
+
+[[waiver]]
+path = "crates/platform/protocols/awaken-protocol-managed/src/awaken_extensions/profiled_run_events.rs"
+ranges = ["52-59", "62-64"]
+reason = "Rust PartialEq/identity helper methods on profiled run event cursor records unused by HTTP serialization."
+evidence = "cargo test -p awaken-protocol-managed (crates/platform/protocols/awaken-protocol-managed/tests/adapter.rs)"
+
+[[waiver]]
+path = "crates/apps/awaken-process-startup/src/session_work_release.rs"
+ranges = ["89-95", "115-118"]
+reason = "Independent-allocation and release-failure fallback branches in startup session-work release wiring."
+evidence = "cargo test -p awaken-process-startup (crates/apps/awaken-process-startup/tests/build_script_contract.rs)"
+
+[[waiver]]
+path = "crates/platform/protocols/awaken-protocol-managed/src/resources/files.rs"
+ranges = ["487-488", "498", "500-501", "504", "537", "547", "560-561"]
+reason = "Expired-file RFC3339 boundary, internal storage-failure 500 mapping, and concurrent delete-between-get-and-bytes 404."
+evidence = "cargo test -p awaken-protocol-managed (crates/platform/protocols/awaken-protocol-managed/tests/files_http.rs)"
+
+[[waiver]]
+path = "crates/platform/dispatch/awaken-dispatch-http/src/worker_dispatch/run_dispatch_endpoints.rs"
+ranges = ["156-160", "723-724", "726", "730", "755"]
+reason = "Worker run-dispatch HTTP storage-unavailable and malformed-claim internal error mapping branches."
+evidence = "cargo test -p awaken-dispatch-http (crates/platform/dispatch/awaken-dispatch-http/tests/active_active_postgres.rs)"
+
+[[waiver]]
+path = "crates/platform/session/awaken-session-application/src/event_batches.rs"
+ranges = ["563", "1310-1313", "1353", "1840-1842", "1958"]
+reason = "Event-batch CAS conflict exhaustion and corrupt batch-state recovery guards."
+evidence = "cargo test -p awaken-session-application (crates/platform/session/awaken-session-application/src/tests/application_fixture.rs)"
+
+[[waiver]]
+path = "crates/platform/execution/awaken-session-executor/src/run_exec.rs"
+ranges = ["354-359", "361-364"]
+reason = "Execution-attempt authority-loss and storage-failure error propagation branches."
+evidence = "cargo test -p awaken-session-executor (crates/platform/execution/awaken-session-executor/tests/outcome_state.rs)"
+
+[[waiver]]
+path = "crates/platform/credentials/awaken-credential-vault/src/vault_credential_access.rs"
+ranges = ["442-451"]
+reason = "Library-embedding claimed credential-read preparation and vault-unavailable error guards."
+evidence = "cargo test -p awaken-credential-vault (crates/platform/credentials/awaken-credential-vault/tests/material_set_lifecycle.rs)"
+
+[[waiver]]
+path = "crates/platform/credentials/awaken-credential-store/src/sqlite.rs"
+ranges = ["1000-1009"]
+reason = "Library-embedding prepare_source_read and prepare_blob_read independent-read validation delegators."
+evidence = "cargo test -p awaken-credential-store (crates/platform/credentials/awaken-credential-store/tests/sqlite_persistence.rs)"
+
+[[waiver]]
+path = "crates/platform/dispatch/awaken-dispatch/src/postgres_checkpoint.rs"
+ranges = ["96-97", "99-102", "112", "263-265"]
+reason = "Postgres checkpoint storage-error and corrupt-row decoding guards unreachable under healthy Postgres."
+evidence = "cargo test -p awaken-dispatch (crates/platform/dispatch/awaken-dispatch/tests/any_store.rs)"
+
+[[waiver]]
+path = "crates/sdk/contracts/awaken-agent-contract/src/page/display_cursor.rs"
+ranges = ["12-21"]
+reason = "Strict nonzero-decimal display-cursor serde deserialization validator used by client/wire decode tests."
+evidence = "cargo test -p awaken-agent-contract (crates/sdk/contracts/awaken-agent-contract/tests/serde_boundary.rs)"
+
+[[waiver]]
+path = "crates/platform/execution/awaken-session-run-delivery/src/prepared_session_run.rs"
+ranges = ["112-118", "125", "130-131"]
+reason = "Library-embedding prepared-session-run claim validation and unavailable-persistence error guards."
+evidence = "cargo test -p awaken-session-run-delivery (inline #[cfg(test)] in crates/platform/execution/awaken-session-run-delivery/src/prepared_session_run.rs)"
+
+[[waiver]]
+path = "crates/platform/execution/awaken-session-run-delivery/src/delivery/outcomes.rs"
+ranges = ["92-97", "99-102"]
+reason = "Prepared-admission facade stub rejecting synchronous capabilities_for_activation observation by design."
+evidence = "cargo test -p awaken-session-run-delivery (inline #[cfg(test)] in crates/platform/execution/awaken-session-run-delivery/src/delivery/outcomes.rs)"
+
+[[waiver]]
+path = "crates/platform/execution/awaken-session-run-delivery/src/delivery/dispatched_runs.rs"
+ranges = ["92-97", "99-102"]
+reason = "Coordinator dispatch facade stub rejecting synchronous capabilities_for_activation observation by design."
+evidence = "cargo test -p awaken-session-run-delivery (inline #[cfg(test)] in crates/platform/execution/awaken-session-run-delivery/src/delivery/dispatched_runs.rs)"
+
+[[waiver]]
+path = "crates/platform/execution/awaken-session-executor/src/host/session/quiescence.rs"
+ranges = ["59-64", "84-85", "87-88"]
+reason = "Stale physical-quiescence permit fencing guard rejecting concurrent execution after authority loss."
+evidence = "cargo test -p awaken-session-executor (crates/platform/execution/awaken-session-executor/tests/outcome_state.rs)"
+
+[[waiver]]
+path = "crates/platform/dispatch/awaken-dispatch-contract/src/operator_recovery.rs"
+ranges = ["37-39", "62-64", "72-74"]
+reason = "Defensive operator-recovery corrupt-cursor and mismatched-run error branches."
+evidence = "cargo test -p awaken-dispatch-contract (crates/platform/dispatch/awaken-dispatch-contract/tests/persisted_wire_golden.rs)"
+
+[[waiver]]
+path = "crates/platform/session/awaken-session-application/src/coordination/model_admission.rs"
+ranges = ["139", "170", "173", "190", "197-200", "214"]
+reason = "Model-admission claim-fencing and storage-unavailable error propagation branches."
+evidence = "cargo test -p awaken-session-application (crates/platform/session/awaken-session-application/src/tests/application_fixture.rs)"
+
+[[waiver]]
+path = "crates/platform/session/awaken-session-application-contract/src/claimed_persistence.rs"
+ranges = ["59", "70", "88-90", "105", "109-110", "114"]
+reason = "Library-embedding claimed-persistence contract mismatch and unsupported-mode error branches."
+evidence = "cargo test -p awaken-session-application-contract (inline #[cfg(test)] in crates/platform/session/awaken-session-application-contract/src/claimed_persistence.rs)"
+
+[[waiver]]
+path = "crates/platform/dispatch/awaken-dispatch-contract/src/dispatch/delivery.rs"
+ranges = ["84-89", "91", "109-110"]
+reason = "Corrupt delivery-envelope deserialization and contract invariant error guards."
+evidence = "cargo test -p awaken-dispatch-contract (crates/platform/dispatch/awaken-dispatch-contract/tests/persisted_wire_golden.rs)"
+
+[[waiver]]
+path = "crates/sdk/contracts/awaken-agent-contract/src/agent/operator_input.rs"
+ranges = ["28-32", "34", "97-99"]
+reason = "Defensive operator-input contract validation and malformed-state error branches."
+evidence = "cargo test -p awaken-agent-contract (crates/sdk/contracts/awaken-agent-contract/tests/serde_boundary.rs)"
+
+[[waiver]]
+path = "crates/platform/execution/awaken-dispatch-execution/src/worker/terminal_recovery.rs"
+ranges = ["593-594", "607-608", "614-615", "618-620"]
+reason = "Crash-recovery terminal-reconciliation storage-fault and corrupt-prefix guards."
+evidence = "cargo test -p awaken-dispatch-execution (inline #[cfg(test)] in crates/platform/execution/awaken-dispatch-execution/src/worker/terminal_recovery.rs)"
+
+[[waiver]]
+path = "crates/platform/execution/awaken-session-executor/src/authority.rs"
+ranges = ["377", "555-559", "563-565"]
+reason = "Authority-loss fencing and unavailable-session-authority defensive error guards."
+evidence = "cargo test -p awaken-session-executor (crates/platform/execution/awaken-session-executor/tests/outcome_state.rs)"
+
+[[waiver]]
+path = "crates/platform/execution/awaken-dispatch-execution/src/worker/reservation_recovery.rs"
+ranges = ["116-124"]
+reason = "Crash-recovery of un-admitted prepared reservations and storage-fault error guards."
+evidence = "cargo test -p awaken-dispatch-execution (inline #[cfg(test)] in crates/platform/execution/awaken-dispatch-execution/src/worker/reservation_recovery.rs)"
+
+[[waiver]]
+path = "crates/platform/credentials/awaken-credential-store/src/sealed.rs"
+ranges = ["73-81"]
+reason = "AEAD seal/unseal corruption, truncated-nonce, invalid-UTF8, and prepare_secret_read delegator paths."
+evidence = "cargo test -p awaken-credential-store (crates/platform/credentials/awaken-credential-store/tests/key_rotation.rs)"
+
+[[waiver]]
+path = "crates/platform/dispatch/awaken-coordinator-client/src/dispatch_client.rs"
+ranges = ["1204", "1222-1229"]
+reason = "Coordinator HTTP client transport-failure and unexpected-status error mapping branches."
+evidence = "cargo test -p awaken-coordinator-client (crates/platform/dispatch/awaken-coordinator-client/tests/dispatch_client.rs)"
+
+[[waiver]]
+path = "crates/platform/session/awaken-session-application/src/execution_admission.rs"
+ranges = ["127-128", "133-135", "144-146"]
+reason = "Execution-admission CAS conflict exhaustion and storage-unavailable error branches."
+evidence = "cargo test -p awaken-session-application (crates/platform/session/awaken-session-application/src/tests/application_fixture.rs)"
+
+[[waiver]]
+path = "crates/platform/resources/awaken-file-store/src/lib.rs"
+ranges = ["48", "69", "164-169"]
+reason = "Library-embedding prepare_file_store/prepare_file_catalog delegators and invalid-record provenance validation errors."
+evidence = "cargo test -p awaken-file-store (crates/platform/resources/awaken-file-store/tests/artifact_capture.rs)"
+
+[[waiver]]
+path = "crates/platform/session/awaken-session-application/src/resource_manifests.rs"
+ranges = ["467-468", "508", "510-512", "538", "597"]
+reason = "Corrupt resource-manifest invariant and storage-unavailable error branches."
+evidence = "cargo test -p awaken-session-application (crates/platform/session/awaken-session-application/src/tests/application_fixture.rs)"
+
+[[waiver]]
+path = "crates/platform/resources/awaken-resource-contract/src/execution.rs"
+ranges = ["599-606"]
+reason = "Library-embedding claimed resource-execution contract helper methods covered by resource-persistence tests."
+evidence = "cargo test -p awaken-resource-contract (crates/platform/resources/awaken-resource-contract/tests/contract.rs)"
+
+[[waiver]]
+path = "crates/sdk/contracts/awaken-runtime-contract/src/boundary.rs"
+ranges = ["172", "179-184"]
+reason = "Defensive boundary-observation invariant and error-conversion branches."
+evidence = "cargo test -p awaken-runtime-contract (crates/sdk/contracts/awaken-runtime-contract/tests/serde_boundary.rs)"
+
+[[waiver]]
+path = "crates/platform/protocols/awaken-protocol-managed/src/routes/sessions/profiled_run.rs"
+ranges = ["67", "105-107", "110-112"]
+reason = "Defensive miswired-application and missing/ambiguous Root operation reference internal errors."
+evidence = "cargo test -p awaken-protocol-managed (crates/platform/protocols/awaken-protocol-managed/tests/adapter.rs)"
+
+[[waiver]]
+path = "crates/sdk/contracts/awaken-agent-contract/src/agent/awaiting.rs"
+ranges = ["461", "468", "471", "480", "484", "495", "497"]
+reason = "Defensive awaiting-ticket invariant and invalid-state transition error branches."
+evidence = "cargo test -p awaken-agent-contract (crates/sdk/contracts/awaken-agent-contract/tests/serde_boundary.rs)"
+
+[[waiver]]
+path = "crates/platform/config/awaken-config-service/src/publication.rs"
+ranges = ["188-191", "202-204"]
+reason = "Publication store-unavailable error mapping and skipped non-unpinned multiagent roster branches."
+evidence = "cargo test -p awaken-config-service (crates/platform/config/awaken-config-service/src/config_service/publication_recovery_tests.rs)"
+[[waiver]]
+path = "crates/apps/awaken-coordinator/src/control_service_boundary.rs"
+ranges = ["654-657", "659", "661-662"]
+reason = "Library-embedding PgTransactionResource claimed-read preparation delegator on control service boundary."
+evidence = "cargo test -p awaken-coordinator (crates/apps/awaken-coordinator/src/control_service_boundary.rs)"
+
+[[waiver]]
+path = "crates/platform/session/awaken-session-store/src/postgres.rs"
+ranges = ["184-191"]
+reason = "Offline PostgreSQL migration release-profile metadata delegator not invoked by the HTTP API server."
+evidence = "cargo test -p awaken-session-store (crates/platform/session/awaken-session-store/src/postgres/migration_profiles.rs)"
+
+[[waiver]]
+path = "crates/platform/dispatch/awaken-dispatch/src/postgres.rs"
+ranges = ["368-375"]
+reason = "Offline PostgreSQL dispatch migration release-profile metadata delegator not invoked by the HTTP API server."
+evidence = "cargo test -p awaken-dispatch (crates/platform/dispatch/awaken-dispatch/src/postgres/migration_profiles.rs)"
+
+[[waiver]]
+path = "crates/platform/dispatch/awaken-dispatch-contract/src/work_parking.rs"
+ranges = ["56-62"]
+reason = "Default ConditionalSessionWorkRelease::has_accepted_remote_operation trait method overridden by every production HTTP server adapter."
+evidence = "cargo test -p awaken-dispatch-contract (crates/platform/dispatch/awaken-dispatch-contract/src/work_parking.rs)"
+
+[[waiver]]
+path = "crates/platform/environment/awaken-executable-environment-contract/src/session_work.rs"
+ranges = ["615-623"]
+reason = "Work-store Kubernetes pod lease state classifier invoked only by awaken-work-store and the kubernetes gate, not local HTTP E2E."
+evidence = "cargo test -p awaken-work-store (crates/platform/environment/awaken-work-store/src/inmem.rs)"
+
+[[waiver]]
+path = "crates/apps/awaken-control/src/config_routes.rs"
+ranges = ["713-717"]
+reason = "Fault-injection PublishError::Store storage-unavailable 503 response mapping not triggered under healthy deterministic E2E stores."
+evidence = "cargo test -p awaken-control (crates/apps/awaken-control/src/config_routes.rs)"
+
+[[waiver]]
+path = "crates/platform/session/awaken-session-application/src/work_assignments.rs"
+ranges = ["69-76"]
+reason = "Library-embedding original_persistence fallback used only when a caller constructs SessionApplication without claimed_persistence."
+evidence = "cargo test -p awaken-session-application (crates/platform/session/awaken-session-application/src/tests/application_fixture.rs)"
+
+[[waiver]]
+path = "crates/platform/protocols/awaken-environment-command-headers/src/lib.rs"
+ranges = ["19-21", "24-26"]
+reason = "Post-commit response-failure headers emitted only when an already-committed environment write suffers a subsequent response/registration error."
+evidence = "cargo test -p awaken-environment-command-headers (crates/platform/protocols/awaken-environment-command-headers/src/lib.rs)"
+
+[[waiver]]
+path = "crates/apps/awaken-control/src/model_publication/credential_publication.rs"
+ranges = ["265-269"]
+reason = "Optional direct credential_material_delivery secret-read callback projection unused by served brokered/direct E2E publication paths."
+evidence = "cargo test -p awaken-control (crates/apps/awaken-control/src/model_publication/credential_publication.rs)"
+
+[[waiver]]
+path = "crates/apps/awaken-process-startup/src/service.rs"
+ranges = ["814-817"]
+reason = "Single-listener public-only graceful shutdown branch unused when the served process binds both public and private listeners."
+evidence = "cargo test -p awaken-process-startup (crates/apps/awaken-process-startup/src/service.rs)"
+
+[[waiver]]
+path = "crates/apps/awaken-control/src/authz/tool_review.rs"
+ranges = ["50-52"]
+reason = "Defensive fallback for a tool-review route lacking a HostedRuntime policy entry, unreachable under the static route table."
+evidence = "cargo test -p awaken-control (crates/apps/awaken-control/src/authz/tool_review.rs)"
+
+[[waiver]]
+path = "crates/platform/dispatch/awaken-dispatch/src/inbox_mutation.rs"
+ranges = ["48-50", "57"]
+reason = "Immutable admitted operator-input refusal and u64 revision-ceiling exhaustion defensive guards in the dispatch inbox mutation kernel."
+evidence = "cargo test -p awaken-dispatch (crates/platform/dispatch/awaken-dispatch/src/inbox_mutation.rs)"

@@ -138,12 +138,50 @@ parallel_log_directory=$(mktemp -d "$(dirname "$timing_file")/static-checks.XXXX
 parallel_checks_init "${AWAKEN_STATIC_JOBS:-1}" "$parallel_log_directory" || {
   echo "invalid static check concurrency/budget" >&2; exit 2;
 }
-trap 'parallel_checks_cancel; exit 130' INT
-trap 'parallel_checks_cancel; exit 143' TERM
+browser_bundle=
+cleanup_browser_bundle() {
+  if [ -n "$browser_bundle" ]; then
+    awaken_remove_stale_gate_temp "$browser_bundle" || return 74
+    browser_bundle=
+  fi
+}
+trap 'parallel_checks_cancel; cleanup_browser_bundle; exit 130' INT
+trap 'parallel_checks_cancel; cleanup_browser_bundle; exit 143' TERM
+# A step that fails because of the host -- a full disk, a port another session
+# holds, a registry that timed out -- is a 75 refusal, not a verdict on the
+# change: land.py retries 75 and judges everything else. _environment_failure.py
+# names the cause from the end of the step's output; 75 and 124 keep their own
+# meaning. Prints the step's final status.
+#
+# The kernel's own count of memory kills is the other witness: a step that
+# fails while the host killed a process for memory -- its own, or a neighbour
+# whose loss it waited on -- failed under a host that could not run it, however
+# its output reads, a timeout included. Third argument: the count at its start.
+oom_kills() {
+  # AWAKEN_VMSTAT_FILE stands in for /proc/vmstat in check-all's own fixture tests.
+  awk '$1 == "oom_kill" { print $2; found = 1 } END { if (!found) print 0 }' \
+    "${AWAKEN_VMSTAT_FILE:-/proc/vmstat}" 2>/dev/null || echo 0
+}
+environment_status() {
+  local status="$1" log="$2" oom_before="${3:-}" cause oom_now
+  if [ "$status" -ne 0 ] && [ "$status" -ne 75 ] && [ -n "$oom_before" ] \
+      && oom_now="$(oom_kills)" && [ "$oom_now" -gt "$oom_before" ]; then
+    echo "host failure, not the change: the kernel killed $((oom_now - oom_before)) process(es) for memory during this step; exiting 75 so it is rerun, not judged" >&2
+    status=75
+  elif [ "$status" -ne 0 ] && [ "$status" -ne 75 ] && [ "$status" -ne 124 ] \
+      && cause="$(python3 scripts/ci/_environment_failure.py classify "$log")"; then
+    echo "host failure, not the change: $cause; exiting 75 so it is rerun, not judged" >&2
+    status=75
+  fi
+  echo "$status"
+}
+declare -A oom_at_submit=()
+
 parallel_checks_result() {
   local label="$1" status="$2" duration="$3" command="$4" log="$5" outcome=passed kind=none
   echo "-> $label (${duration}s)"
   cat "$log"
+  status="$(environment_status "$status" "$log" "${oom_at_submit[$label]:-}")"
   if [ "$status" -ne 0 ]; then
     outcome=failed; failed+=("$label"); repro+=("$command")
     [ "$first_failure_status" -ne 0 ] || first_failure_status="$status"
@@ -154,7 +192,8 @@ parallel_checks_result() {
   if [ "$status" -eq 75 ]; then
     parallel_checks_cancel
     echo "resource qualification unavailable; dependent checks were not started" >&2
-    exit 75
+    # If an earlier independent check already failed, keep that verdict.
+    exit "$first_failure_status"
   fi
 }
 
@@ -167,6 +206,14 @@ precheck_group() {
   [ -z "${prechecked[$group]:-}" ] || return 0
   prechecked[$group]=1
   echo "-> $group tool precheck"
+  # The floor every group needs to write its logs; below it the group would
+  # crash on os error 28 mid-step instead of naming the disk. 75: rerun later.
+  python3 scripts/ci/gate_tools.py disk --stage gate --disk-only || {
+    local code=$?
+    [ "$code" -ne 75 ] || { echo "resource qualification unavailable; the $group group did not start" >&2; exit 75; }
+    failed+=("$group disk precheck"); repro+=("python3 scripts/ci/gate_tools.py disk --stage gate --disk-only")
+    return 1
+  }
   if ! python3 scripts/ci/gate_tools.py require --gate "$group"; then
     failed+=("$group tool precheck")
     repro+=("python3 scripts/ci/gate_tools.py require --gate $group")
@@ -189,16 +236,29 @@ run() {
     exit 1
   fi
   if [ "$group" = static ] && [ "${1:-}" = python3 ]; then
+    oom_at_submit["$label"]="$(oom_kills)"
     parallel_checks_submit "$label" "$@"
     return 0
   fi
   parallel_checks_drain
   echo "-> $label"
   started=$SECONDS
-  if "$@"; then
+  # The step's output is kept so a failure can be checked for a host cause.
+  local step_log oom_before
+  oom_before="$(oom_kills)"
+  step_log="$(mktemp "$parallel_log_directory/step.XXXXXX")" || step_log=/dev/null
+  "$@" 2>&1 | tee "$step_log"
+  code="${PIPESTATUS[0]}"
+  if [ "$code" -ne 0 ] && [ "$step_log" = /dev/null ]; then
+    echo "host failure, not the change: the step log could not be created; exiting 75 so it is rerun" >&2
+    code=75
+  elif [ "$code" -ne 0 ]; then
+    code="$(environment_status "$code" "$step_log" "$oom_before")"
+  fi
+  [ "$step_log" = /dev/null ] || rm -f -- "$step_log"
+  if [ "$code" -eq 0 ]; then
     status=passed
   else
-    code=$?
     status=failed
     failed+=("$label")
     repro+=("$*")
@@ -212,13 +272,68 @@ run() {
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$group" "$label" "$status" "$duration" "$code" "$kind" >> "$timing_file"
   if [ "$code" -eq 75 ]; then
     echo "resource qualification unavailable; dependent checks were not started" >&2
-    exit 75
+    cleanup_browser_bundle || echo "could not remove the owned browser bundle $browser_bundle" >&2
+    # If an earlier independent check already failed, keep that verdict.
+    exit "$first_failure_status"
   fi
+}
+
+prepare_browser_backend() {
+  local directory="$1" executable
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) directory=$(cygpath -m "$directory") || return 74 ;;
+  esac
+  if [ -n "${AWAKEN_E2E_CARGO_TARGET_DIR:-}" ]; then
+    export CARGO_TARGET_DIR="$AWAKEN_E2E_CARGO_TARGET_DIR"
+  fi
+  source scripts/ci/_deadline.sh
+  # Admit and build the exact checkout before Playwright starts its server
+  # readiness deadline. Both browser invocations use the same owned snapshot.
+  executable=$(run_with_deadline --admit 3600 env -u AWAKEN_E2E_AWAKEN_BIN \
+    node e2e/cargo_binary.mjs --production-bundle "$directory") || return "$?"
+  if [ -z "$executable" ] || [[ "$executable" == *$'\n'* ]]; then
+    echo "browser backend build did not return one executable path" >&2
+    return 74
+  fi
+  printf '%s\n' "$executable" > "$1/executable.pending" || return 74
+  mv -- "$1/executable.pending" "$1/executable.txt"
+}
+
+record_browser_bundle_error() {
+  local message="$1"
+  printf '%s\n' "$message" >&2
+  failed+=("$message")
+  repro+=("scripts/ci/check-all.sh --group frontend")
+  if [ "$first_failure_status" -eq 0 ]; then first_failure_status=74; fi
+}
+
+run_frontend_browsers() {
+  if ! browser_bundle=$(mktemp -d "${TMPDIR:-/tmp}/web-native.XXXXXX"); then
+    record_browser_bundle_error "could not allocate an owned browser bundle"
+    return
+  fi
+  run frontend "browser-native-artifacts" prepare_browser_backend "$browser_bundle"
+  if [ -s "$browser_bundle/executable.txt" ]; then
+    local -x AWAKEN_E2E_AWAKEN_BIN
+    if IFS= read -r AWAKEN_E2E_AWAKEN_BIN < "$browser_bundle/executable.txt"; then
+      run frontend "browser-e2e" pnpm -C web test:e2e
+      # The same File cases retain their physical readonly oracles on an enforcing
+      # substrate. Local covers their API/draft prefix; it cannot qualify isolation.
+      run frontend "browser-readonly-e2e" env SESSION_ENVIRONMENT_TIER=namespace pnpm -C web test:e2e session-inputs.spec.ts --project=chromium --grep 'a readonly File is prepared by the original Run before model inspection|a selected conversation snapshot is immutable and message attachments survive later detachment'
+    else
+      record_browser_bundle_error "could not read the browser backend executable receipt"
+    fi
+  fi
+  cleanup_browser_bundle ||
+    record_browser_bundle_error "could not remove the owned browser bundle $browser_bundle"
 }
 
 run static "repository-hygiene self-test" python3 scripts/ci/check_repository_hygiene.py --self-test
 run static "repository-hygiene" python3 scripts/ci/check_repository_hygiene.py
 run static "dependency-sources self-test" python3 scripts/ci/check_dependency_sources.py --self-test
+run static "host failure classifier self-test" python3 scripts/ci/_environment_failure.py --self-test
+run static "TLC verdict store self-test" python3 scripts/ci/tlc_verdicts.py --self-test
+run static "main verdict store self-test" python3 scripts/ci/main_verdicts.py --self-test
 run static "trust-roots self-test" python3 scripts/ci/check_trust_roots.py --self-test
 run static "trust-root compatibility" python3 scripts/ci/check_trust_roots.py
 run static "cold dependency fetch self-test" python3 scripts/ci/check_dependency_fetch.py --self-test
@@ -408,9 +523,11 @@ run k3d "distributed-k3d" env AWAKEN_K3D_REQUIRED=1 e2e/k3d/distributed_control_
 run k3d "generic preallocated local PVCs" e2e/k3d/local_storage_e2e.sh
 run k3d "nats-wake-k3d" env AWAKEN_K3D_REQUIRED=1 e2e/k3d/nats_wake_e2e.sh 12
 run frontend "frontend" scripts/ci/check-frontend.sh --full
-run frontend "browser-e2e" pnpm -C web test:e2e
+if [ "$requested_group" = all ] || [ "$requested_group" = frontend ]; then
+  run_frontend_browsers
+fi
 run e2e "deterministic-e2e" scripts/ci/e2e-coverage.sh
-run e2e "latest-managed-sdk" npm --prefix e2e run test:sdk-latest-canary
+run e2e "pinned-managed-sdk" npm --prefix e2e run test:sdk-pinned-runtime
 run sandbox "sandbox-capabilities" scripts/e2e/sandbox_capability_suite.sh --require-substrates
 
 parallel_checks_drain

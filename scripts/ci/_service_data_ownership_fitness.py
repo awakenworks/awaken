@@ -1083,8 +1083,9 @@ def redundant_runtime_memory_reexport_violations(source: str) -> list[str]:
 
 
 def coordinator_persistence_ownership_violations(cli_source: str) -> list[str]:
-    """Keep backend initialization on the one runtime-process startup path."""
+    """Keep production backend initialization on one path; test fixtures own no product startup."""
 
+    cli_source = _crate_boundary_workspace.production_rust(cli_source)
     errors: list[str] = []
     for call in (
         "awaken_coordinator::open_coordinator_persistence(",

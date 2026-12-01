@@ -18,6 +18,7 @@ WORK_CURRENT_CASES = (
     'lease_acceptance::postgres_work_lease_acceptance_fixture_admission',
     'lease_acceptance::session_and_healthcheck_leases_are_taken_over_independently',
     'lease_acceptance::terminal_ack_retries_only_the_original_identity',
+    'lease_acceptance::session_work_row_observation_is_retired_only_for_stopped_or_absent_rows',
     'work_fixture_cleanup_preserves_another_live_schema',
     'lease_acceptance::ack_after_the_lease_lapsed_is_refused',
     'lease_acceptance::retried_ack_replays_the_original_acknowledgement',

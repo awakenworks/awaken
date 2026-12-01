@@ -201,17 +201,33 @@ def _python_functions(text: str) -> list[tuple[str, ast.AST]]:
     return result
 
 
+# The parse takes about a second; this bound only stops a hung parser. At 30 s
+# it fired under host load (load 80-100, 5G available, 2026-11-19) and the
+# ledger read a slow host as an unparsable source (L02).
+JAVASCRIPT_PARSE_BOUND_SECONDS = 300
+
+
+class HostRefused(Exception):
+    """The host could not run a pinned tool in time; the ledger was not judged."""
+
+
 @lru_cache(maxsize=32)
 def _javascript_index(text: str) -> dict:
     # Reuse the repository's pinned TypeScript parser; quoted code and comments
     # must never become assertions. Parse only, without running the cited E2E.
     try:
         result = subprocess.run(["node", str(ROOT / "scripts/ci/session_acceptance_source.mjs")],
-                                input=text, text=True, encoding="utf-8", capture_output=True, timeout=30)
+                                input=text, text=True, encoding="utf-8", capture_output=True,
+                                timeout=JAVASCRIPT_PARSE_BOUND_SECONDS)
         if result.returncode:
             raise ValueError(result.stderr.strip())
         return json.loads(result.stdout)
-    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+    except subprocess.TimeoutExpired as error:
+        # Not a verdict on the source: _environment_failure.py names this line
+        # and check-all turns the step into a 75 refusal that land.py retries.
+        raise HostRefused(f"awaken-host-refusal: the pinned JavaScript parser did not answer within "
+                          f"{error.timeout:g}s; the ledger was not judged") from error
+    except (OSError, ValueError) as error:
         raise Refused(f"L02 JavaScript source could not be parsed with the pinned repository tools: {error}") from error
 
 
@@ -1173,7 +1189,11 @@ def main(argv: list[str]) -> int:
     if argv:
         print("usage: check_session_acceptance.py [--self-test | --fix | record ... | bind ...]", file=sys.stderr)
         return 2
-    errors = ledger_errors(_load(ROOT), ROOT, committed_registry(ROOT))
+    try:
+        errors = ledger_errors(_load(ROOT), ROOT, committed_registry(ROOT))
+    except HostRefused as refusal:
+        print(refusal, file=sys.stderr)
+        return 75
     if errors:
         print(report(errors, ROOT), file=sys.stderr)
     return 1 if errors else 0

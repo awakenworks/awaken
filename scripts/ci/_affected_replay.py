@@ -1,13 +1,16 @@
-"""The change a failing land.py run judged, replayed when land.py re-checks main.
+"""The change a failing land.py run judged, replayed by every bisection run.
 
-land.py bisects a failed group down to lane 1, then asks whether main itself
-fails that group (V5). Narrowed to main against itself, an affected gate
-reaches nothing and passes vacuously, so that run used to go whole -- for the
-formal group the most expensive run of the pipeline (7802 s on 2026-11-18).
-Instead land.py writes the paths lane 1 changed (``git diff -z --name-only``)
-to a file named by ``AWAKEN_AFFECTED_REPLAY_PATHS``. The affected planners
-read those paths instead of the diff since their base, so main runs exactly
-the selection the failing run ran, measured against main's own sources.
+land.py bisects a failed group over batch prefixes down to lane 1, then asks
+whether main itself fails that group (V5). Narrowed to main against itself, an
+affected gate reaches nothing and passes vacuously, so that run used to go
+whole -- for the formal group the most expensive run of the pipeline (7802 s on
+2026-11-18); narrowed to its own change, a prefix that reaches none of the
+failing suites passes just as vacuously and ejects the next lane. Instead
+land.py writes the paths the failing run changed (``git diff -z --name-only``)
+to a file named by ``AWAKEN_AFFECTED_REPLAY_PATHS`` for each prefix and for
+main. The affected planners read those paths instead of the diff since their
+base, so each runs exactly the selection the failing run ran, measured against
+its own sources.
 
 A service group (postgres, reliability) narrowed to nothing starts no
 substrate and would pass whatever the host's state; its planner turns a

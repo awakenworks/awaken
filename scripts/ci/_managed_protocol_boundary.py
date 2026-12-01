@@ -11,6 +11,7 @@ import _execution_ownership_fitness
 
 AWAKEN_MANAGED_EXTENSION_ROUTES = frozenset(
     {
+        ("GET", "/v1/awaken/files/{}/preview"),
         ("GET", "/v1/awaken/memory-stores/{}/dream-policy"),
         ("GET", "/v1/awaken/repositories"),
         ("POST", "/v1/awaken/repositories"),
@@ -32,6 +33,7 @@ AWAKEN_MANAGED_EXTENSION_ROUTES = frozenset(
         ("POST", "/v1/awaken/sessions/{}/runs/{}/resume/receipt"),
         ("POST", "/v1/awaken/sessions/{}/runs/{}/cancel"),
         ("POST", "/v1/awaken/sessions/{}/events/receipt"),
+        ("POST", "/v1/awaken/sessions/{}/runs/{}/inputs"),
         ("POST", "/v1/awaken/sessions/{}/event-admissions/close"),
         ("POST", "/v1/awaken/sessions/{}/live-inbox"),
         ("PUT", "/v1/awaken/sessions/{}/live-inbox/order"),
@@ -387,35 +389,29 @@ def selftest() -> None:
     ), "R3"
     assert managed_route_inventory_violations(official, set(), set()), "R4"
 
-    # R5 Repository list/create/retrieve each belong to the explicit Awaken
-    # extension inventory. Moving any one into compatibility core must report
-    # contamination; omitting it must report a missing extension. The exact
-    # method/path table is independent of the production extension catalog.
-    repository_routes = {
-        ("GET", "/v1/awaken/repositories"),
-        ("POST", "/v1/awaken/repositories"),
-        ("GET", "/v1/awaken/repositories/{}"),
-    }
-    assert repository_routes <= AWAKEN_MANAGED_EXTENSION_ROUTES, "R5 registered"
-    for route in repository_routes:
+    # Independent literals prevent the production extension catalog from
+    # self-proving: R5 repository list/create/read, R6 execution evidence,
+    # and F1 Console input preview are Awaken-owned (R7 owns exact-Run control).
+    # Each row has the same cause/effect rules: declared -> registered;
+    # moved into compatible core -> contamination; omitted -> missing owner.
+    # R6 cannot silently lose product evidence, and F1 is not an SDK download.
+    for row, route in (
+        ("R5 list", ("GET", "/v1/awaken/repositories")),
+        ("R5 create", ("POST", "/v1/awaken/repositories")),
+        ("R5 read", ("GET", "/v1/awaken/repositories/{}")),
+        ("R6", ("GET", "/v1/awaken/sessions/{}/execution-evidence")),
+        ("R6 run", ("GET", "/v1/awaken/sessions/{}/execution-evidence/runs/{}")),
+        ("R6 timeline", ("GET", "/v1/awaken/sessions/{}/execution-evidence/timeline")),
+        ("F1", ("GET", "/v1/awaken/files/{}/preview")),
+    ):
+        assert route in AWAKEN_MANAGED_EXTENSION_ROUTES, row + " registered"
         remaining = set(AWAKEN_MANAGED_EXTENSION_ROUTES) - {route}
         assert f"non-Anthropic route in managed core: {route[0]} {route[1]}" in (
             managed_route_inventory_violations(official, set(official) | {route}, remaining)
-        ), "R5 wrong owner"
+        ), row + " wrong owner"
         assert f"missing listed Awaken managed extension route: {route[0]} {route[1]}" in (
             managed_route_inventory_violations(official, set(official), remaining)
-        ), "R5 omitted"
-
-    # R6 each read-only Session evidence route is an explicit Awaken extension.
-    for route in (
-        ("GET", "/v1/awaken/sessions/{}/execution-evidence"),
-        ("GET", "/v1/awaken/sessions/{}/execution-evidence/runs/{}"),
-        ("GET", "/v1/awaken/sessions/{}/execution-evidence/timeline"),
-    ):
-        assert route in AWAKEN_MANAGED_EXTENSION_ROUTES, "R6 registered"
-        remaining = set(AWAKEN_MANAGED_EXTENSION_ROUTES) - {route}
-        missing = f"missing listed Awaken managed extension route: {route[0]} {route[1]}"
-        assert missing in managed_route_inventory_violations(official, set(official), remaining), "R6 omitted"
+        ), row + " omitted"
 
     # R7 exact recovery/control stays on the declared Native extension owner.
     recovery_routes = {

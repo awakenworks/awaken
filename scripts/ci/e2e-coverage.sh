@@ -13,9 +13,9 @@
 # with the reason; revisit an exclusion when its wiring changes. The MCP server,
 # file store, local/namespace providers, and container providers are intentionally
 # included: all are linked into and selected by the production composition.
-#   - awaken-dispatch/src/memory.rs    in-memory reference implementation
-#     ("executable specification" per its module doc); the server always uses
-#     the SQLite dispatch store.
+#   - awaken-dispatch/src/memory{.rs,/}  in-memory reference implementation
+#     ("executable specification" per its module doc); the server uses the
+#     durable SQLite or PostgreSQL dispatch store.
 #   - awaken-ext-mcp/src/stdio.rs         the server wires the HTTP MCP
 #     transport only; stdio is covered by the crate's own Rust tests.
 #
@@ -68,14 +68,49 @@ fi
 #       awaken-scenario-host — the deterministic E2E fixture server. Its code is
 #                     test orchestration, while the production crates it composes
 #                     remain inside the denominator.
+#       awaken-protocol-managed-testkit — protocol test-double crate, not linked
+#                     into `awaken-cli` or `awaken-worker`.
 # (2) Alternate-backend / reference / real-provider modules inside LINKED crates,
 #     unreachable from a deterministic e2e by design:
 #       run-ingress/memory.rs   in-memory reference impl (the server uses SQLite).
-#       config-resolver/reference_stores.rs — process-local reference adapters
-#                     used by tests and local fixtures; production composition
-#                     injects the durable config repositories.
-#       ext-mcp/{stdio,plugin,sensitive}.rs + mcp-wire/jsonrpc.rs  the MCP
-#                      transport machinery the served path does not execute: the
+#       config-resolver/reference_stores.rs, credential-vault/repo/in_memory.rs &
+#                     awaken-work-store/src/inmem.rs —
+#                     process-local reference adapters used by tests and local
+#                     fixtures; production composition injects durable repositories.
+#       S3 / Object persistence and NATS wake adapters
+#                     (`awaken-dispatch/src/{object,object_router}.rs`,
+#                     `awaken-file-store/src/object.rs`,
+#                     `awaken-coordinator/src/coordinator_persistence.rs`,
+#                     `awaken-coordinator/src/runtime_authority/{object,nats_wake}.rs`,
+#                     `awaken-dispatch-erasure/src/runtime_persistence.rs`) —
+#                     non-Postgres object/fallback persistence and NATS wake
+#                     transports not instantiated by the hermetic API E2E run;
+#                     covered by store, dispatch, and coordinator Rust tests.
+#       Kubernetes container metadata (`awaken-container-contract/src/create_metadata.rs`) —
+#                     pod/container creation metadata only instantiated by the K8s
+#                     launcher; covered by container-contract and kubernetes gates.
+#       Fixture-only unavailable worker double (`awaken-session-executor/src/unavailable_worker.rs`) —
+#                     unconfigured-host test fixture fallback.
+#       Library-embedding `PgTransactionResource` claimed persistence/participation
+#                     adapters (`postgres_participation.rs`, `participation.rs`,
+#                     `recovery.rs`, `claimed_resource.rs`, `claimed_read.rs`,
+#                     `claimed_activity.rs`, `independent_scope.rs`,
+#                     `reference_scope.rs`, `postgres_claimed.rs`,
+#                     `claimed_persistence.rs`, `claimed_repository.rs`) —
+#                     consumed by downstream in-process embedders (`awaken-flow` /
+#                     `awaken-cloud`); bypassed in served binaries which select
+#                     `WorkerClaimPersistence::Postgres`.
+#       In-process `ReadSource::Local` / `ExecutionAuthority::Local` operator-input
+#                     and prepared-command adapters (`worker/local_authority.rs`,
+#                     `worker/operator_input/local.rs`,
+#                     `reservation_recovery/local_prepared.rs`,
+#                     `commit_epoch/local_operator.rs`, `worker_lease/local_claimed.rs`) —
+#                     library/unit-test entry points with no production binary caller.
+#       Library-only PostgreSQL release migration profile exporters
+#                     (`migration_profiles.rs`, `release_profile.rs`) — exported for
+#                     downstream release verification, never called by HTTP routes.
+#       ext-mcp/{stdio,plugin,sensitive}.rs, run_assembly/stdio_mcp.rs + mcp-wire/jsonrpc.rs
+#                      the MCP transport machinery the served path does not execute: the
 #                      host drives the HTTP client's request path via
 #                      `connect_tools`, not the stdio transport, the McpPlugin
 #                      composition API, the sensitive-field marking (a plugin
@@ -84,9 +119,11 @@ fi
 #       protocol-acp/error.rs   the provider-error taxonomy (auth/rate-limit/…)
 #                      only fires on a REAL CLI's output; the fake CLI cannot
 #                      inject provider text, so it is unit-tested, not e2e.
-#       protocol-managed/test_support.rs — feature-gated fixture composition
-#                      linked only by scenario/test-support builds, never by a
-#                      shipped served-process composition.
+#       protocol-managed/test_support.rs, session-realization/test_support.rs,
+#                     credential-vault/test_support.rs, file-store/test_support.rs —
+#                     feature-gated fixture composition linked only by
+#                     scenario/test-support builds, never by a shipped
+#                     served-process composition.
 # The stage gate provisions a disposable PostgreSQL and drives the Postgres
 # dispatch, history, wake, and resource-plane paths. The extended gate drives
 # ACP JSON-RPC, so neither surface is excluded from changed-line evidence.
@@ -135,14 +172,8 @@ else
   cargo llvm-cov clean --workspace
 fi
 
-# Node 22 does not execute `.ts` entry points directly. Load the repository's
-# pinned TypeScript runner once for every npm/Node child in this coverage chain.
-# Use a file URL so stage tests that intentionally set cwd to the repository root
-# do not lose package resolution from e2e/node_modules (especially on Windows).
 python3 scripts/ci/check_node_dependencies.py
 pushd e2e >/dev/null
-tsx_loader_url="$(node -p "require('node:url').pathToFileURL(require.resolve('tsx')).href")"
-export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--import=$tsx_loader_url"
 
 run_coverage_suites() {
   # package.json is the sole executable suite authority. Coverage, the release

@@ -9,7 +9,7 @@ evidence = []
 production_entrypoints = []
 
 [[bounds]]
-text = '''Kani calls the actual shared mutation planner over all Option/u64 current revisions, all expected revisions and ceilings, and Edit/Retract. Successful edits have exactly one larger representable revision; retract needs the exact present revision; absent/stale inputs stutter. Positive acceptance is proved as well as rejection. Default checks retained; 0 of 235 failed.'''
+text = '''The original Kani harness calls the shared mutation planner over all Option/u64 current revisions, expected revisions, ceilings and Edit/Retract. Mutability comes from the same current.is_none_or and real PendingInput::is_delivery derivation as production, with symbolic Delivery versus Operator Guidance/Pause. Payload-inert strings/context use fixed representatives. ManuallyDrop holds the borrowed real value because recursive payload destruction is outside this planner obligation; codec, payload destructor and storage integrity are not proved. Successful mutation requires Delivery; exact Operator refuses both edits and retraction, while absence/stale revision still has priority. Edits have exactly one larger representable revision and positive acceptance remains checked.'''
 
 [[bounds]]
 text = '''Memory invokes the planner under its state mutex; SQLite under BEGIN IMMEDIATE; PostgreSQL after its exact pending-row SELECT FOR UPDATE in the same transaction as UPDATE/DELETE. Concrete domain-boundary and shared race tests bind planner output to retained bytes and revision. The PostgreSQL fault case uses two independently observed blocked backend pids to force the old read/write window. These adapter schedules do not prove SQL/Tokio/driver refinement or arbitrary database isolation.'''

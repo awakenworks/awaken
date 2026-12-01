@@ -39,6 +39,10 @@ tool_groups() { python3 scripts/ci/gate_tools.py gates-of "$1"; }
 report() {
   python3 scripts/ci/gate_tools.py report
   echo ""
+  # A disk floor used to be met only as a 75 at a stage's start, hours into a
+  # batch. Name the stage the build disk will refuse first while it still runs.
+  python3 scripts/ci/gate_tools.py headroom
+  echo ""
   # Disk is a prerequisite like any other. It filled twice in one session and
   # arrived at the formal gate as a SIGABRT on a truncated GOTO binary, so the
   # headroom and what could be reclaimed belong in the same report as the tools.
@@ -48,6 +52,10 @@ report() {
   # unverified for weeks because a refused or never-run gate prints nothing.
   # Silent when every gate passed on this host within the last week.
   python3 scripts/ci/check_gate_freshness.py --local-groups --stale-days 7 || true
+  echo ""
+  # What each group last said about main itself (land.py V11, the health timer):
+  # a broken main is named here, not discovered by the next batch's bisection.
+  python3 scripts/ci/main_verdicts.py show || true
   echo ""
   echo "run scripts/ci/ci_performance.py dx to see gate timings and refusals by cause."
   echo "run scripts/ci/doctor.sh --fix to install what local caches can supply (Node roots)."

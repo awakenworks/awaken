@@ -45,9 +45,9 @@ def digest_file(path: Path) -> str:
 
 
 def proof_toolchain(repository: Path) -> dict:
-    rust = tomllib.loads((repository / "rust-toolchain.toml").read_text())
-    bootstrap = (repository / "scripts/ci/bootstrap_kani.sh").read_text()
-    gate = (repository / "scripts/ci/check_formal.sh").read_text()
+    rust = tomllib.loads((repository / "rust-toolchain.toml").read_text(encoding="utf-8"))
+    bootstrap = (repository / "scripts/ci/bootstrap_kani.sh").read_text(encoding="utf-8")
+    gate = (repository / "scripts/ci/check_formal.sh").read_text(encoding="utf-8")
 
     def constant(source: str, name: str) -> str:
         match = re.search(rf'readonly {name}="([^"]+)"', source)
@@ -265,7 +265,7 @@ def artifact_files(directory: Path) -> dict[str, str]:
 
 
 def finish_artifacts(directory: Path, repository: Path, exit_code: int) -> dict:
-    record = json.loads((directory / "evidence.json").read_text())
+    record = json.loads((directory / "evidence.json").read_text(encoding="utf-8"))
     if record["status"] != "running": raise ValueError("artifact invocation already finished")
     try:
         unchanged = record["source"] == source_snapshot(repository) if record["source"].get("available", True) else None
@@ -281,7 +281,7 @@ def finish_artifacts(directory: Path, repository: Path, exit_code: int) -> dict:
 
 
 def verify_artifacts(directory: Path, repository: Path) -> dict:
-    record = json.loads((directory / "evidence.json").read_text())
+    record = json.loads((directory / "evidence.json").read_text(encoding="utf-8"))
     if record.get("observation_only"):
         raise ValueError("performance observations cannot qualify an artifact")
     if record.get("schema_version") != 1 or record.get("status") not in {"passed", "failed"}:
@@ -334,7 +334,7 @@ def main() -> None:
         record = begin_record(ROOT, args.strict == "1", now, {"tier": args.tier, "affected_base": args.affected})
     else:
         record = finish_record(
-            json.loads(args.record.read_text()), ROOT, args.missing_tools == "1", now,
+            json.loads(args.record.read_text(encoding="utf-8")), ROOT, args.missing_tools == "1", now,
             args.exit_code, args.failure_kind, args.failure_stage,
             args.failure_subject, args.deadline_seconds,
         )

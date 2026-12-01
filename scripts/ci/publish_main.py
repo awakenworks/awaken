@@ -1,4 +1,16 @@
-"""Qualify a candidate on its own ref, then fast-forward main at its configured writer."""
+"""Send a candidate to the configured writer and queue it for land.py, the one way main moves.
+
+This used to fast-forward main itself with `git update-ref` once the candidate
+had passed the pushing host's pre-push hook. That hook is not the gate groups:
+a candidate that failed the rust group reached main that way (2026-11-19). Now
+the receiving step checks the candidate exactly as before, then starts
+`scripts/ci/land.py <candidate>` in the writer as a systemd --user unit. land.py
+waits for any land in progress, verifies the candidate's groups on the main it
+finds, and fast-forwards main only when they pass; main's guard
+(check_main_linear.py L15) refuses any other update in the writer, including
+this script's old one. The command returns once the land is queued and names
+the unit to follow.
+"""
 
 from __future__ import annotations
 
@@ -71,9 +83,19 @@ if test "$mode" = integrate; then
     test "$(git rev-parse "$head^{tree}")" = "$tree"
     git merge-base --is-ancestor "$base" "$head"
     test -z "$(git rev-list --merges "$base..$head")"
-    unset AWAKEN_ALLOW_MAIN_REWRITE
-    git update-ref -m "integrate qualified candidate $head" refs/heads/main "$head" "$base"
-    git rev-parse refs/heads/main
+    unset AWAKEN_ALLOW_MAIN_REWRITE AWAKEN_MAIN_LANDER
+    unit="land-candidate-$(printf '%.12s' "$head")"
+    branch=${candidate#refs/heads/}
+    if test -n "${AWAKEN_LAND_LAUNCHER:-}"; then
+        "$AWAKEN_LAND_LAUNCHER" "$unit" "$writer" python3 scripts/ci/land.py "$branch"
+    else
+        XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)} systemd-run --user --collect --quiet \
+            --unit="$unit" --working-directory="$writer" \
+            --setenv=PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin" \
+            --setenv=AWAKEN_ADMISSION_OWNER="publish:$unit" \
+            python3 scripts/ci/land.py "$branch"
+    fi
+    printf 'queued %s\n' "$unit"
 else
     printf '%s\n' "Ready to integrate at $writer"
 fi
@@ -121,12 +143,13 @@ def publish(remote: str, *, check_only: bool) -> None:
         raise ValueError("the local source changed during qualification")
     started = time.monotonic()
     remote_step("integrate")
-    expected = f"{head}\t{MAIN}"
-    if git_output("ls-remote", url, MAIN) != expected:
-        raise ValueError("remote main does not report the candidate after integration")
     elapsed = time.monotonic() - started
-    record_stage("main-publication:integration-and-verification", elapsed, 0)
-    print(f"Integration and verification: {elapsed:.1f}s", flush=True)
+    record_stage("main-publication:queued-for-land", elapsed, 0)
+    unit = f"land-candidate-{head[:12]}"
+    follow = shlex.join([*ssh, "journalctl", "--user", "-u", unit, "-f"])
+    print(f"Queued for land.py in {elapsed:.1f}s as unit {unit}. main moves only if every selected gate group "
+          f"passes; land.py replays the commits, so main will hold new commit ids.\n"
+          f"Follow it: {follow}", flush=True)
 
 
 def main() -> int:

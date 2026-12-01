@@ -5,6 +5,10 @@ name: awaken-full-quality
 
 on:
   workflow_call:
+    inputs:
+      require_sdk_drift:
+        type: boolean
+        default: false
   pull_request:
   push:
     branches:
@@ -39,6 +43,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  sdk_drift:
+    if: inputs.require_sdk_drift == true
+    uses: ./.github/workflows/sdk-drift-canary.yml
+
   dependency_fetch:
     # A warm Cargo cache can hide an unpublished locked Git commit. This small
     # tier deliberately restores no cache and blocks expensive qualification.

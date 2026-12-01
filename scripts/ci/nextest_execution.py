@@ -27,7 +27,7 @@ import unittest
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
-INPUT_GLOBS = ("scripts/ci/nextest_execution.py", ".config/nextest.toml")
+INPUT_GLOBS = ("scripts/ci/nextest_execution.py", ".config/nextest.toml", ".config/rust-tests.toml")
 PROFILE = "required"
 # Tests print one of these and return early when their live fixture is absent.
 SKIP = re.compile(r"^[ \t]*(?:skip(?:ped|ping)?\b|\[skip\])", re.MULTILINE | re.IGNORECASE)
@@ -220,6 +220,93 @@ def run(arguments: list[str], evidence: Path) -> int:
     return exit_code
 
 
+def _selected_packages(arguments: list[str]) -> set[str]:
+    """The `-p`/`--package` names of one `cargo test`-shaped selection."""
+    selected, words = set(), iter(arguments)
+    for word in words:
+        if word == "--":
+            break
+        if word in ("-p", "--package"):
+            selected.add(next(words, ""))
+        elif word.startswith("--package="):
+            selected.add(word.split("=", 1)[1])
+        elif word.startswith("-p") and len(word) > 2:
+            selected.add(word[2:])
+    return selected - {""}
+
+
+def companion_destinations(binary_paths: list[str], built: Path) -> list[Path]:
+    """Where a launcher looks for `built`: each test binary's Cargo profile directory.
+
+    A launcher resolves its companion beside its own executable or at Cargo's
+    profile level (`<profile>/deps/<test>` -> `<profile>/<binary>`). When Cargo's
+    build directory is not the target directory, test executables live under
+    the build directory while `cargo build` uplifts the companion into the
+    target directory. Only those other profile directories need a copy.
+    """
+    destinations = []
+    for raw in binary_paths:
+        executable = Path(raw)
+        profile = executable.parent.parent if executable.parent.name in ("deps", "examples") else executable.parent
+        destination = profile / built.name
+        if destination != built and destination not in destinations:
+            destinations.append(destination)
+    return destinations
+
+
+def stage_companions(arguments: list[str], root: Path = ROOT) -> int:
+    """Build each declared companion a required selection's launcher reaches, and
+    stage it where that selection's test executables resolve it.
+
+    The full gate gets the same binaries from scripts/ci/crate_test.py with one
+    build/target directory; a required run (for example a PostgreSQL row) must
+    not depend on that directory setting to find them.
+    """
+    import crate_test
+
+    profile = root / ".config" / "rust-tests.toml"
+    if not profile.is_file():
+        return 0
+    features, companions = crate_test.load_profile(profile)
+    selected = _selected_packages(arguments)
+    if not companions or not selected:
+        return 0
+    metadata = crate_test.full_graph_metadata(features, root=root)
+    members = crate_test._members(metadata)
+    if not selected <= set(members):
+        return 0
+    reached = set().union(*(crate_test._closure(metadata, members[name]["id"]) for name in selected))
+    for row in companions:
+        if row["launcher"] not in members or members[row["launcher"]]["id"] not in reached:
+            continue
+        own = [feature.split("/", 1)[1] for feature in features if feature.split("/", 1)[0] == row["package"]]
+        build = ["cargo", "build", "--locked", "-p", row["package"], "--bin", row["binary"],
+                 *(["--features", ",".join(own)] if own else []), *crate_test._profile_flags(arguments),
+                 "--message-format=json-render-diagnostics"]
+        completed = subprocess.run(crate_test.native_command(build), cwd=root, stdout=subprocess.PIPE, text=True)
+        if completed.returncode:
+            print("\n".join(repro_hints(build, {})), file=sys.stderr)
+            return _status(completed.returncode)
+        executables = [message.get("executable") for message in map(json.loads, completed.stdout.splitlines())
+                       if message.get("reason") == "compiler-artifact"
+                       and message.get("target", {}).get("name") == row["binary"] and message.get("executable")]
+        if not executables:
+            print(f"Rust execution: companion {row['binary']} produced no executable", file=sys.stderr)
+            return 1
+        built = Path(executables[-1])
+        (_, listing, _), _ = required_command(arguments)
+        binaries = subprocess.run(
+            crate_test.native_command([*listing[:listing.index("--message-format")], "--list-type", "binaries-only",
+                                       *listing[listing.index("--message-format"):]]),
+            cwd=root, stdout=subprocess.PIPE, text=True)
+        if binaries.returncode:
+            return _status(binaries.returncode)
+        paths = [binary["binary-path"] for binary in json.loads(binaries.stdout).get("rust-binaries", {}).values()]
+        for destination in companion_destinations(paths, built):
+            shutil.copy2(built, destination)
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -242,7 +329,8 @@ def main() -> int:
             status = _status(subprocess.run(native_command(build), cwd=ROOT).returncode)
             if status:
                 print("\n".join(repro_hints(build, {})), file=sys.stderr)
-            return status
+                return status
+            return stage_companions(arguments)
         return run(arguments, args.evidence)
     except ValueError as error:
         print(f"Rust execution: {error}", file=sys.stderr)
@@ -265,6 +353,17 @@ def listing(*cases: str, ignored: tuple[str, ...] = ()) -> str:
 
 
 class QualifyTests(unittest.TestCase):
+    def test_companion_is_staged_only_where_a_separate_build_directory_resolves_it(self) -> None:
+        # S1 one build/target directory -> the uplifted companion is already the
+        # profile-level artifact: no copy. S2 a separate build directory -> one
+        # copy per distinct test profile directory, never per test binary.
+        built = Path("/target/debug/hand-bin")
+        self.assertEqual(companion_destinations(["/target/debug/deps/a-1", "/target/debug/deps/b-2"], built), [], "S1")
+        self.assertEqual(
+            companion_destinations(["/build/debug/deps/a-1", "/build/debug/deps/b-2", "/build/debug/examples/e"], built),
+            [Path("/build/debug/hand-bin")], "S2")
+        self.assertEqual(_selected_packages(["-p", "a", "--package=b", "-pc", "--", "-p", "d"]), {"a", "b", "c"})
+
     LISTED = listing("one", "two")
     PASSED = junit("one|<system-out>ok</system-out>", "two")
 
@@ -363,8 +462,9 @@ class QualifyTests(unittest.TestCase):
                 (root / ".config" / "nextest.toml").write_text('[store]\ndir = "out/nt"\n', encoding="utf-8")
                 self.assertEqual(nextest_store(root), root / "out" / "nt")
 
-    def run_fixture(self, status: int, digests: list[str]) -> tuple[int, dict]:
+    def run_fixture(self, status: int, digests: list[str], *, transfer: str | None = None) -> tuple[int, dict]:
         """Drive run() with nextest replaced by a writer of its two reports; nothing is built."""
+        import errno
         import tempfile
         from unittest import mock
         import crate_test
@@ -386,14 +486,60 @@ class QualifyTests(unittest.TestCase):
             report = store / PROFILE / "junit.xml"
             evidence.mkdir()
             snapshots = iter(digests)
-            with mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(target)}), \
+            original_rename, original_replace = os.rename, os.replace
+            original_copyfile = shutil.copyfile
+
+            def rename_boundary(operation):
+                def rename(source, destination, *args, **kwargs):
+                    if transfer in ("cross-device", "copy-error") and Path(source) == report and Path(destination) == evidence / "junit.xml":
+                        raise OSError(errno.EXDEV, "controlled cross-device report transfer")
+                    return operation(source, destination, *args, **kwargs)
+                return rename
+
+            def copy_report(source, destination, *args, **kwargs):
+                if transfer == "copy-error" and Path(source) == report and Path(destination) == evidence / "junit.xml":
+                    raise OSError(errno.EIO, "controlled report copy failure")
+                return original_copyfile(source, destination, *args, **kwargs)
+
+            with mock.patch.object(os, "rename", side_effect=rename_boundary(original_rename)), \
+                    mock.patch.object(os, "replace", side_effect=rename_boundary(original_replace)), \
+                    mock.patch.object(shutil, "copyfile", side_effect=copy_report), \
+                    mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": str(target)}), \
                     mock.patch.dict(globals(), nextest_store=lambda root: store), \
                     mock.patch.object(subprocess, "run", side_effect=nextest), \
                     mock.patch.object(crate_test, "native_command", side_effect=lambda command: command), \
                     mock.patch.object(rust_test_plan, "working_subject", return_value=("a", {"revision": b"r"})), \
                     mock.patch.object(rust_test_plan, "source_snapshot", side_effect=lambda: (next(snapshots), b"")):
                 code = run(["-p", "pkg", "--require-case=one"], evidence)
+            if transfer == "copy-error":
+                self.assertTrue(report.is_file(), "failed transfer retains the current source report")
+                self.assertFalse((evidence / "junit.xml").exists())
+            elif transfer is not None and status == 0:
+                self.assertTrue(report.is_file(), "copying evidence retains the current workspace report")
+                self.assertEqual((evidence / "junit.xml").read_bytes(), junit("one").encode())
             return code, json.loads((evidence / "results.json").read_text(encoding="utf-8"))
+
+    def test_cross_device_report_transfer_preserves_qualification_and_refuses_copy_failure(self) -> None:
+        # Causes: nextest wrote this run's exact report; C1 same device,
+        # C2 OS rename/replace reports EXDEV, C3 the actual report copy fails.
+        # R1=C1 => copy exact bytes/run ID and qualify, retaining the source;
+        # R2=C2+!C3 => the same result: the canonical copy owner never renames.
+        # R3=C2+C3 => retain source and finalize the receipt failed/nonzero.
+        # Fault both OS rename entry points so a rename-dependent implementation
+        # cannot evade R2. Inject C3 at the actual public copyfile boundary,
+        # before platform-specific copying, while other files use that same
+        # original copy function. The retired move path supplies no evidence.
+        # Legacy callers keep transfer=None: their existing outer copyfile fault
+        # owns success/failure, so this helper must not impose a successful-copy
+        # postcondition on Main's deliberate archive-full cell.
+        for transfer in ("same", "cross-device"):
+            with self.subTest(transfer=transfer):
+                code, receipt = self.run_fixture(0, ["a"], transfer=transfer)
+                self.assertEqual((code, receipt["status"], receipt["selected_cases"]), (0, "passed", ["one"]))
+                self.assertEqual(receipt["errors"], [])
+        code, receipt = self.run_fixture(0, ["a"], transfer="copy-error")
+        self.assertEqual((code, receipt["status"], receipt["command_exit_code"]), (1, "failed", 0))
+        self.assertTrue(any("controlled report copy failure" in error for error in receipt["errors"]))
 
     def test_a_source_change_during_the_run_is_rejected_and_nextest_status_is_kept(self) -> None:
         self.assertEqual(self.run_fixture(0, ["a"])[1]["status"], "passed")

@@ -337,6 +337,11 @@ def main() -> None:
             for number in sorted(lines & measured.keys())
         )
     if not executable:
+        if not changed and any(
+            count > 0 for counters in coverage.values() for count in counters.values()
+        ):
+            print(f"{args.label}: no changed production Rust lines to measure")
+            return
         raise SystemExit(f"{args.label}: no changed executable Rust lines found")
 
     covered = [(path, line, count) for path, line, count in executable if count > 0]

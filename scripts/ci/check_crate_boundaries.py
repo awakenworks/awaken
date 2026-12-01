@@ -26,6 +26,9 @@ INPUT_GLOBS: tuple[str, ...] = (
 )
 
 import argparse
+import concurrent.futures
+import multiprocessing
+import os
 import re
 import sys
 import tempfile
@@ -1234,7 +1237,7 @@ NON_IDENTITY_COMPOSITES: dict[str, str] = {
 # *new* unstated composite identity today rather than only after the migration
 # finishes. Lower this number as witnesses are converted or recorded above;
 # never raise it.
-UNSTATED_COMPOSITE_IDENTITY_BASELINE = 51
+UNSTATED_COMPOSITE_IDENTITY_BASELINE = 50
 
 
 def _unstated_composite_identities(
@@ -1591,6 +1594,55 @@ def selftest_measured_rule():
         ci_performance.record_stage = original
 
 
+_FORK_RULES: tuple[tuple[object, tuple[object, ...]], ...] = ()
+
+
+def _run_fork_rule(index: int) -> tuple[str, float, list[str]]:
+    rule, arguments = _FORK_RULES[index]
+    label = "boundary-rule:" + rule.__module__ + "." + rule.__name__
+    started = time.monotonic()
+    errors = rule(*arguments)
+    return label, time.monotonic() - started, errors
+
+
+def _boundary_jobs() -> int:
+    if os.name != "posix" or os.environ.get("AWAKEN_INPUT_CLOSURE_CONFINEMENT") == "1":
+        return 1
+    raw = os.environ.get("AWAKEN_BOUNDARY_JOBS", "").strip()
+    if raw:
+        try:
+            return max(1, min(16, int(raw)))
+        except ValueError:
+            return 1
+    return min(8, max(2, (os.cpu_count() or 4) // 2))
+
+
+def _execute_measured_rules(
+    rules: list[tuple[object, tuple[object, ...]]],
+) -> list[str]:
+    global _FORK_RULES
+    jobs = _boundary_jobs()
+    if jobs <= 1 or len(rules) <= 1:
+        errors: list[str] = []
+        for rule, arguments in rules:
+            errors.extend(measured_rule(rule, *arguments))
+        return errors
+    from ci_performance import record_stage
+
+    _FORK_RULES = tuple(rules)
+    try:
+        ctx = multiprocessing.get_context("fork")
+        with concurrent.futures.ProcessPoolExecutor(max_workers=jobs, mp_context=ctx) as pool:
+            results = list(pool.map(_run_fork_rule, range(len(rules))))
+    finally:
+        _FORK_RULES = ()
+    errors = []
+    for label, duration, rule_errors in results:
+        record_stage(label, duration, int(bool(rule_errors)))
+        errors.extend(rule_errors)
+    return errors
+
+
 def main(fix: bool = False) -> int:
     selftest_measured_rule()
     selftest_cloud_placement_boundary()
@@ -1635,50 +1687,52 @@ def main(fix: bool = False) -> int:
     # One immutable metadata snapshot for these read-only consumers. Discovery
     # stays fresh on the next invocation; no path/mtime or manifest cache.
     dependency_specs = tuple(dependency_fitness_specs())
-    errors = (
-        measured_rule(_crate_boundary_workspace.check_crate_manifests_match_workspace)
-        + measured_rule(check_no_direct_transport_dependency)
-        + measured_rule(_crate_dependency_fitness.check_all, dependency_specs)
-        + measured_rule(_bounded_context_fitness.check_all, dependency_specs)
-        + measured_rule(_context_map_fitness.check_all, dependency_specs, CRATES)
-        + measured_rule(_crate_separation_fitness.check_all, CRATES)
-        + measured_rule(_dependency_use_fitness.check_all, CRATES)
-        + measured_rule(_modularity_fitness.check_all, CRATES)
-        + measured_rule(_single_owner_fitness.check_all, CRATES)
-        + measured_rule(_contract_map_fitness.check_all, CRATES)
-        + measured_rule(_naming_fitness.check_all, CRATES)
-        + measured_rule(check_neutral_code_boundaries)
-        + measured_rule(check_builtin_tool_ownership)
-        + measured_rule(check_background_task_is_state_only)
-        + measured_rule(check_backend_configuration_is_opaque)
-        + measured_rule(check_tests_are_not_arch_owners)
-        + measured_rule(check_cloud_placement_boundary)
-        + measured_rule(check_generation_witnesses_are_complete)
-        + measured_rule(check_mcp_tool_identity_is_owned)
-        + measured_rule(check_tenancy_is_not_optional)
-        + measured_rule(check_no_ambient_tenant_default)
-        + measured_rule(check_composite_identity_is_stated)
-        + measured_rule(check_model_binding_producers_are_ratcheted)
-        + measured_rule(_resource_plane_fitness.check_all, REPO_ROOT, CRATES)
-        + measured_rule(_wire_closure_fitness.check_all, REPO_ROOT, CRATES)
-        + measured_rule(_cancel_safety_fitness.check_all, REPO_ROOT, CRATES)
-        + measured_rule(_provider_env_fitness.check_all, REPO_ROOT, CRATES)
-        + measured_rule(_realization_error_fitness.check_all, REPO_ROOT)
-        + measured_rule(_dispatch_boundary_fitness.check_all)
-        + measured_rule(_protocol_translation_fitness.check_all, REPO_ROOT)
-        + measured_rule(_realization_permit_fitness.check_all, REPO_ROOT)
-        + measured_rule(_ownership_fence_fitness.check_all, REPO_ROOT)
-        + measured_rule(_arch_fitness.check_all, architecture_fitness_specs())
-        + measured_rule(_coordinator_authority_fitness.check_all, REPO_ROOT, CRATES)
-        + measured_rule(_migration_fitness.check_all, REPO_ROOT)
-        + measured_rule(_session_effect_fitness.check_all, REPO_ROOT)
-        + measured_rule(_session_state_ownership_fitness.check_all, REPO_ROOT)
-        + measured_rule(_service_data_ownership_fitness.check_all, REPO_ROOT)
-        + measured_rule(_execution_ownership_fitness.check_all, REPO_ROOT)
-        + measured_rule(_managed_protocol_boundary.check_managed_route_inventory, REPO_ROOT)
-        + measured_rule(_managed_protocol_boundary.check_session_admission_ownership, REPO_ROOT)
-        + measured_rule(_managed_protocol_boundary.check_projection_input_boundary, REPO_ROOT)
-    )
+    arch_specs = architecture_fitness_specs()
+    rules = [
+        (_crate_boundary_workspace.check_crate_manifests_match_workspace, ()),
+        (check_no_direct_transport_dependency, ()),
+        (_crate_dependency_fitness.check_all, (dependency_specs,)),
+        (_bounded_context_fitness.check_all, (dependency_specs,)),
+        (_context_map_fitness.check_all, (dependency_specs, CRATES)),
+        (_crate_separation_fitness.check_all, (CRATES,)),
+        (_dependency_use_fitness.check_all, (CRATES,)),
+        (_modularity_fitness.check_all, (CRATES,)),
+        (_single_owner_fitness.check_all, (CRATES,)),
+        (_contract_map_fitness.check_all, (CRATES,)),
+        (_naming_fitness.check_all, (CRATES,)),
+        (check_neutral_code_boundaries, ()),
+        (check_builtin_tool_ownership, ()),
+        (check_background_task_is_state_only, ()),
+        (check_backend_configuration_is_opaque, ()),
+        (check_tests_are_not_arch_owners, ()),
+        (check_cloud_placement_boundary, ()),
+        (check_generation_witnesses_are_complete, ()),
+        (check_mcp_tool_identity_is_owned, ()),
+        (check_tenancy_is_not_optional, ()),
+        (check_no_ambient_tenant_default, ()),
+        (check_composite_identity_is_stated, ()),
+        (check_model_binding_producers_are_ratcheted, ()),
+        (_resource_plane_fitness.check_all, (REPO_ROOT, CRATES)),
+        (_wire_closure_fitness.check_all, (REPO_ROOT, CRATES)),
+        (_cancel_safety_fitness.check_all, (REPO_ROOT, CRATES)),
+        (_provider_env_fitness.check_all, (REPO_ROOT, CRATES)),
+        (_realization_error_fitness.check_all, (REPO_ROOT,)),
+        (_dispatch_boundary_fitness.check_all, ()),
+        (_protocol_translation_fitness.check_all, (REPO_ROOT,)),
+        (_realization_permit_fitness.check_all, (REPO_ROOT,)),
+        (_ownership_fence_fitness.check_all, (REPO_ROOT,)),
+        (_arch_fitness.check_all, (arch_specs,)),
+        (_coordinator_authority_fitness.check_all, (REPO_ROOT, CRATES)),
+        (_migration_fitness.check_all, (REPO_ROOT,)),
+        (_session_effect_fitness.check_all, (REPO_ROOT,)),
+        (_session_state_ownership_fitness.check_all, (REPO_ROOT,)),
+        (_service_data_ownership_fitness.check_all, (REPO_ROOT,)),
+        (_execution_ownership_fitness.check_all, (REPO_ROOT,)),
+        (_managed_protocol_boundary.check_managed_route_inventory, (REPO_ROOT,)),
+        (_managed_protocol_boundary.check_session_admission_ownership, (REPO_ROOT,)),
+        (_managed_protocol_boundary.check_projection_input_boundary, (REPO_ROOT,)),
+    ]
+    errors = _execute_measured_rules(rules)
     if errors and fix:
         # Only the repairs the tree determines; every other refusal is printed
         # again by the fresh run below with its next step.
