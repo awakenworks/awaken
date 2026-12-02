@@ -13,7 +13,6 @@ import path from 'node:path';
 import Anthropic, { toFile } from '@anthropic-ai/sdk';
 // @ts-ignore -- shared JavaScript harness intentionally serves TS scenarios.
 import {
-  assertPendingReceiptHasNoRuntimeEffects,
   REPO_ROOT,
   SKILLS_BETAS,
   stopServer,
@@ -31,12 +30,22 @@ const BETAS = ['managed-agents-2026-04-01'];
 const IMAGE = process.env.AWAKEN_TEST_SESSION_IMAGE ?? 'awaken-sandbox:session-e2e';
 const MARKER = 'RECOVERY-BINDING-OK';
 const ACP_FIXTURE = `process.stdin.once('data',()=>{console.log(JSON.stringify({type:'message',text:'${MARKER}'}));console.log(JSON.stringify({type:'turn_end',reason:'natural_end'}))})`;
+const closedSource = /closed Session Environment source has no retained volume or Repository/u;
+const RESTORE_FAULTS = {
+  'invalid-json': { reason: /invalid Session sandbox binding/u, retry: 'exhausted' },
+  'wrong-session': { reason: /does not belong to Session/u, retry: 'exhausted' },
+  'wrong-provider': { reason: /cannot adopt "bwrap" handle payload/u, retry: 'exhausted' },
+  'missing-locator': { reason: /missing field `container_id`/u, retry: 'exhausted' },
+  'stopped-container': { reason: closedSource, retry: 'terminal' },
+  'deleted-container': { reason: closedSource, retry: 'terminal' },
+};
 
 type Binding = {
   sandbox_id: string;
   payload: {
     schema: string;
     container_id?: string;
+    creation_rootfs?: unknown;
     previous?: {
       container_id?: string;
       [key: string]: unknown;
@@ -52,12 +61,13 @@ function canonicalContainerPayload(
 ): NonNullable<Binding['payload']['previous']> {
   assert.equal(
     durableBinding.payload.schema,
-    'container_v2',
+    'container_v4',
     `${marker} binding uses the canonical container payload`,
   );
+  assert.ok(durableBinding.payload.creation_rootfs, `${marker} binding captures its original rootfs`);
   assert.ok(
     durableBinding.payload.previous,
-    `${marker} binding carries its canonical container_v1 compatibility body`,
+    `${marker} binding carries the original physical locator`,
   );
   return durableBinding.payload.previous;
 }
@@ -206,19 +216,8 @@ async function createRealizedSession(client: Anthropic, name: string): Promise<s
 async function expectRestoreFailure(
   client: Anthropic,
   sessionId: string,
-  marker: string,
+  marker: keyof typeof RESTORE_FAULTS,
 ): Promise<void> {
-  const listHistory = async (): Promise<any[]> => {
-    const events: any[] = [];
-    for await (const event of client.beta.sessions.events.list(sessionId, { betas: BETAS })) {
-      events.push(event);
-    }
-    return events;
-  };
-  // The Session already contains the successful realization command. Freeze
-  // that committed baseline before admitting the restoration attempt so the
-  // negative oracle cannot mistake old Agent/usage/idle events for new effects.
-  const priorHistory = await listHistory();
   const response = await fetch(`${BASE}/v1/sessions/${sessionId}/events`, {
     method: 'POST',
     headers: {
@@ -231,15 +230,14 @@ async function expectRestoreFailure(
     }),
   });
   const body = await response.text();
-  // Durable-ingress outcome decision table: C1 invalid wire/admission state ->
-  // synchronous 500; C2 the Session-root command is durably accepted before
-  // the Worker observes a retryable restoration fault -> 200 exact receipt that
-  // remains unprocessed, with no Agent/model/tool effect. Both fail closed; C2
-  // must remain retryable rather than being compensated or falsely terminated.
+  // Durable-ingress outcome rules: a rejected admission returns a structured
+  // 500. An accepted receipt is processed when its claimed Run fails before
+  // model/tool I/O. F1-F4 exhaust invalid/foreign bindings; F5-F6 identify a
+  // terminal closed source. Both admitted arms close their Session frontier.
   //
   // | Rule | Admission | Runtime restore | Observable outcome |
-  // | F1 | reject | not run | HTTP 500 error |
-  // | F2 | accept | corrupt/unavailable | HTTP 200 receipt; one pending list receipt |
+  // | A1 | reject | not run | HTTP 500 error |
+  // | A2 | accept | corrupt/closed | HTTP 200 receipt; failed Run and terminal Session |
   if (response.status === 500) {
     assert.ok(body.includes('error'), `${marker} returned a structured error: ${body}`);
     return;
@@ -249,27 +247,25 @@ async function expectRestoreFailure(
   const acceptedId = accepted?.id;
   assert.equal(typeof acceptedId, 'string', `${marker} exact User Event receipt`);
   assert.equal(accepted.processed_at, null, `${marker} effect failure is not falsely processed`);
-  // Pending custody is observed over one bounded reconciliation window. Waiting
-  // for a terminal event would be the wrong oracle because retryable custody
-  // intentionally remains pending until the damaged binding is repaired.
-  await new Promise((resolve) => setTimeout(resolve, 750));
-  const observed = await listHistory();
-  assertPendingReceiptHasNoRuntimeEffects({
-    history: observed,
-    priorHistory,
-    receiptId: acceptedId,
-    forbiddenEventTypes: new Set([
-      'agent.message',
-      'agent.tool_use',
-      'agent.tool_result',
-      'session.error',
-      'session.status_idle',
-      'session.usage',
-      'span.model_request_start',
-      'span.model_request_end',
-    ]),
-    description: `${marker} retryable restoration fault`,
-  });
+  const observed = await waitForSessionEventReceipt(
+    client, sessionId, acceptedId, BETAS,
+    ({ delta }: { delta: any[] }) => delta.some((event) => event.type === 'session.status_terminated'),
+    `${marker} exact restoration attempt to settle`,
+    { timeoutMs: 30_000, pollMs: 100 },
+  );
+  assert.equal(observed.events.filter((event: any) => event.id === acceptedId).length, 1);
+  const effects: any[] = observed.delta;
+  const failures = effects.filter((event) => event.type === 'session.error');
+  assert.equal(failures.length, 1, `${marker} publishes one restoration failure`);
+  assert.equal(failures[0].error.type, 'unknown_error');
+  assert.equal(failures[0].error.retry_status.type, RESTORE_FAULTS[marker].retry);
+  assert.match(failures[0].error.message, RESTORE_FAULTS[marker].reason);
+  assert.ok(effects.some((event) => event.type === 'session.thread_status_terminated'));
+  assert.ok(effects.every((event) => !event.type.startsWith('agent.')
+    && !event.type.startsWith('span.model_request_')), `${marker} starts no Agent or model effect`);
+  assert.ok(effects.filter((event) => event.type === 'session.usage').every((event) =>
+    Number(event.usage?.input_tokens ?? 0) === 0 && Number(event.usage?.output_tokens ?? 0) === 0));
+  assert.equal((await client.beta.sessions.retrieve(sessionId, { betas: BETAS })).status, 'terminated');
 }
 
 function removeContainers(ids: Iterable<string>): void {
@@ -283,17 +279,17 @@ function knownContainer(shortId: string, ...sets: Set<string>[]): boolean {
 
 async function main(): Promise<void> {
   // Test design (Session Environment recovery faults). Causes: C1=a real
-  // container-backed Session has one closed `container_v2` durable handle;
+  // container-backed Session has one closed `container_v4` durable handle;
   // C2=after a crash that handle is malformed JSON, names a foreign Session,
   // contains a structurally valid foreign-provider payload, omits the exact
   // container locator, or names a stopped/deleted container; C3=the replacement
   // process restores from the aggregate; C4=the fault is observed before or
   // after durable Event admission. Effects: E1=every C2 arm fails closed before
   // model/tool execution; E2a=pre-admission observation returns structured 500,
-  // or E2b=post-admission observation retains the exact unprocessed User receipt
-  // with no terminal effect; E3=no replacement or unrelated container is
-  // created. Constraint K: the aggregate's exact typed handle (including its V2
-  // realization evidence and nested V1 compatibility body), Session owner,
+  // or E2b=the exact accepted User receipt is processed with a failed Run and
+  // closed Session; E3=no replacement or unrelated container is
+  // created. Constraint K: the aggregate's exact typed handle (including its
+  // captured rootfs and nested locator), Session owner,
   // provider payload, and live physical locator must all agree;
   // recovery never guesses, synthesizes, or falls back to an indexed column.
   // Decision rules F1-F6 pair C1+C3 with each C2 arm and require E1+E3 plus
@@ -333,15 +329,8 @@ async function main(): Promise<void> {
       betas: SKILLS_BETAS,
     });
 
-    const cases = new Map<string, string>();
-    for (const name of [
-      'invalid-json',
-      'wrong-session',
-      'wrong-provider',
-      'missing-locator',
-      'stopped-container',
-      'deleted-container',
-    ]) {
+    const cases = new Map<keyof typeof RESTORE_FAULTS, string>();
+    for (const name of Object.keys(RESTORE_FAULTS) as Array<keyof typeof RESTORE_FAULTS>) {
       const sessionId = await createRealizedSession(client, name);
       cases.set(name, sessionId);
       const durableBinding = binding(storage, sessionId);

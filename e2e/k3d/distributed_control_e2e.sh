@@ -39,6 +39,7 @@ ROLE_OVERLAY=""
 CONTINUATION_VOLUME=""
 CLUSTER_CREATED=0
 KUBECONFIG_FILE=""
+NATIVE_FIRST_MESSAGE="native-first-message"
 NATIVE_CRASH_OLD="native-crash-old"
 NATIVE_CRASH_NEXT="native-crash-next"
 NATIVE_CRASH_MARKER="ADR71-NATIVE-HARD-CRASH"
@@ -124,6 +125,110 @@ wait_roles() {
   done
 }
 
+worker_process_snapshot() {
+  kubectl -n "$NS" --request-timeout="${2:-5}s" get pod "$1" --ignore-not-found \
+    -o 'jsonpath={.metadata.uid}|{.metadata.resourceVersion}|{.status.containerStatuses[?(@.name=="worker")].containerID}|{.status.phase}|{.status.containerStatuses[?(@.name=="worker")].state.running.startedAt}|{.metadata.deletionTimestamp}|{.status.containerStatuses[?(@.name=="worker")].state.terminated.containerID}|{.status.containerStatuses[?(@.name=="worker")].state.terminated.startedAt}|{.status.containerStatuses[?(@.name=="worker")].state.terminated.finishedAt}|{.status.containerStatuses[?(@.name=="worker")].state.terminated.exitCode}|{.status.containerStatuses[?(@.name=="worker")].state.terminated.reason}'
+}
+
+capture_running_worker() {
+  local pod="$1" snapshot uid version container phase started
+  snapshot=$(worker_process_snapshot "$pod") || return "$?"
+  IFS='|' read -r uid version container phase started _ <<<"$snapshot"
+  [[ "$uid" =~ ^[0-9a-f-]+$ && -n "$version" && "$container" =~ ^containerd://[0-9a-f]{64}$ \
+    && "$phase" = Running && -n "$started" ]] \
+    || { err "could not freeze the exact running Worker process $pod"; return 2; }
+  printf '%s\n' "$snapshot"
+}
+
+worker_process_closed() {
+  local original="$1" observed="$2" expected_uid expected_container expected_start
+  local uid current_container phase running_since deletion ended ended_start finished code reason
+  [[ -n "$observed" ]] || return 0
+  IFS='|' read -r expected_uid _ expected_container _ expected_start _ <<<"$original"
+  IFS='|' read -r uid _ current_container phase running_since deletion ended ended_start finished code reason <<<"$observed"
+  [[ "$uid" = "$expected_uid" ]] || return 2
+  [[ -n "$deletion" && "$phase" = Succeeded && -z "$running_since" \
+    && "$current_container" = "$expected_container" && "$ended" = "$expected_container" \
+    && "$ended_start" = "$expected_start" && -n "$finished" \
+    && ( "$finished" > "$ended_start" || "$finished" = "$ended_start" ) \
+    && "$code" = 0 && "$reason" = Completed ]]
+}
+
+wait_worker_process_closed() {
+  local deadline="$1" pod="$2" original="$3" observed error remaining timeout
+  # F4 requires no living Worker. The Coordinator may still retain the exact
+  # ended Pod for its independent evidence workflow.
+  while (( (remaining = deadline - SECONDS) > 0 )); do
+    timeout=$((remaining < 5 ? remaining : 5))
+    observed=$(worker_process_snapshot "$pod" "$timeout") || return "$?"
+    error=0
+    worker_process_closed "$original" "$observed" || error=$?
+    case "$error" in
+      0) return 0 ;;
+      1) sleep 1 ;;
+      *) err "Worker $pod changed identity during withdrawal"; return "$error" ;;
+    esac
+  done
+  err "timed out waiting for exact graceful Worker process exit: $pod"
+  return 1
+}
+
+qualify_first_message_worker_gap() {
+  local gap empty early receipt worker0 worker1 healthy uid version deadline
+  # F4/F5 freeze both existing workers, then close their exact processes
+  # before admitting either Session. F6 uses the existing Pod template with a
+  # healthy worker name and waits for its closure before the fault starts.
+  worker0=$(capture_running_worker worker-0) || return "$?"
+  worker1=$(capture_running_worker worker-1) || return "$?"
+  kubectl -n "$NS" scale statefulset/worker --replicas=0 >/dev/null || return "$?"
+  deadline=$((SECONDS + 180))
+  wait_worker_process_closed "$deadline" worker-0 "$worker0" || return "$?"
+  wait_worker_process_closed "$deadline" worker-1 "$worker1" || return "$?"
+  gap=$(node "$DRIVER" prepare-first-message-worker-gap "$API_URL" "$ENVIRONMENT_ID" | tail -1) || return "$?"
+  [[ "${gap%% *}" = "OK" ]] || { err "first-message Worker gap setup failed: $gap"; return 1; }
+  read -r _ empty early receipt <<<"$gap"
+  [[ -n "$empty" && -n "$early" && -n "$receipt" ]] \
+    || { err "first-message Worker gap returned incomplete identities"; return 1; }
+  create_native_worker_pod "$NATIVE_FIRST_MESSAGE" || return "$?"
+  kubectl -n "$NS" wait --for=condition=Ready "pod/$NATIVE_FIRST_MESSAGE" --timeout=240s || return "$?"
+  node "$DRIVER" verify-first-message-worker-gap "$API_URL" "$empty" "$early" "$receipt" || return "$?"
+  healthy=$(capture_running_worker "$NATIVE_FIRST_MESSAGE") || return "$?"
+  IFS='|' read -r uid version _ <<<"$healthy"
+  k3d_delete_exact_pod "$CLUSTER" "$NS" "$NATIVE_FIRST_MESSAGE" "$uid" "$version" || return "$?"
+  wait_worker_process_closed "$((SECONDS + 180))" "$NATIVE_FIRST_MESSAGE" "$healthy" || return "$?"
+  ok "late Worker prepared the empty Session and completed the previously accepted first Event"
+}
+
+verify_checkpoint_claim() {
+  local claim="$1" claim_uid="$2" observed
+  observed=$(kubectl -n "$NS" get pvc "$claim" \
+    -o 'jsonpath={.metadata.uid}|{.status.phase}|{.metadata.deletionTimestamp}') || return "$?"
+  [[ "$observed" = "$claim_uid|Bound|" ]] \
+    || { err "original checkpoint PVC is missing, changed, or terminating: $observed"; return 1; }
+}
+
+wait_checkpoint_source_closed() {
+  local source="$1" source_uid="$2" claim="$3" claim_uid="$4" snapshot uid phase deleting guard
+  local deadline=$((SECONDS + 120))
+  # Q3 DELETE actuates shutdown. Keep the real original guard and PVC to
+  # exercise the production Rebuild handoff after the old Pod has terminated.
+  while (( SECONDS < deadline )); do
+    snapshot=$(kubectl -n "$NS" --request-timeout=5s get pod "$source" \
+      -o 'jsonpath={.metadata.uid}|{.status.phase}|{.metadata.deletionTimestamp}|{.metadata.finalizers[*]}') || return "$?"
+    IFS='|' read -r uid phase deleting guard <<<"$snapshot"
+    [[ "$uid" = "$source_uid" && "$guard" = 'awaken.dev/create-result-guard' ]] \
+      || { err "Q3 source UID or its original guard changed before Rebuild"; return 1; }
+    if [[ -n "$deleting" && ( "$phase" = Failed || "$phase" = Succeeded ) ]]; then
+      verify_checkpoint_claim "$claim" "$claim_uid" || return "$?"
+      ok "Q3 source Pod $source_uid terminated with its guard and original retained PVC $claim_uid"
+      return 0
+    fi
+    sleep 1
+  done
+  err "Q3 original guarded source $source_uid did not terminate"
+  return 1
+}
+
 batch_cleanup_wait_until() {
   local deadline="$1" remaining; shift
   remaining=$((deadline - SECONDS))
@@ -142,14 +247,77 @@ sample_capacity() {
   while true; do
     timeout 15 kubectl -n "$NS" exec "$database_pod" -- psql -U postgres -d runtime -At -v ON_ERROR_STOP=1 -c \
       "SELECT json_build_object('observed_at',clock_timestamp(),
-        'claims',(SELECT COALESCE(json_agg(json_build_object('run_id',run_id,'owner',lease_owner,'epoch',lease_epoch)), '[]'::json)
-          FROM runtime_dispatch WHERE status='running'
-          AND lease_until > FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)),
+        'claims',(SELECT COALESCE(json_agg(json_build_object('run_id',d.run_id,'owner',d.lease_owner,
+          'epoch',d.lease_epoch,'attempts',d.attempt_count,'session_id',m.session_id)), '[]'::json)
+          FROM runtime_dispatch d LEFT JOIN runtime_dispatch_session_membership m ON m.run_id=d.run_id
+          WHERE d.status='running' AND d.lease_until > FLOOR(EXTRACT(EPOCH FROM clock_timestamp())*1000)),
         'connections',(SELECT count(*) FROM pg_stat_activity),
         'lock_waiters',(SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock'),
         'wal_bytes',(SELECT wal_bytes FROM pg_stat_wal))" || return "$?"
     sleep 5
   done
+}
+
+capture_load_timings() {
+  local evidence="$1" samples
+  [[ -s "$evidence/load.json" ]] || return 0
+  samples=$(python3 - "$evidence/load.json" <<'PY'
+import json, sys
+with open(sys.argv[1]) as report:
+    windows = json.load(report)["windows"]
+print(json.dumps([
+    {key: row[key] for key in ("sessionId", "receiptId", "marker")}
+    for window in windows for row in window["samples"]
+]))
+PY
+  ) || return "$?"
+  # Join an exact fixture marker and Thread to one existing committed Run.
+  # A missing or ambiguous match stays visible and contributes no fake timing.
+  # All reads are after the measured window, through the same promoted writer.
+  k3d_diagnostic_kubectl "$CLUSTER" -n "$NS" exec -i svc/postgres -- \
+    psql -U postgres -d runtime -X -At -v ON_ERROR_STOP=1 -v load_samples="$samples" \
+    >"$evidence/load-timings.jsonl" <<'SQL'
+WITH samples AS (
+    SELECT * FROM jsonb_to_recordset(:'load_samples'::jsonb)
+      AS s("sessionId" text, "receiptId" text, marker text)
+)
+SELECT json_build_object(
+    'sessionId', s."sessionId", 'receiptId', s."receiptId", 'marker', s.marker,
+    'matches', matched.count, 'runId', owned.run_id,
+    'reservedAtUnixMs', owned.recorded_at_ms,
+    'firstCommitAtUnixMs', commits.first_ms, 'lastCommitAtUnixMs', commits.last_ms,
+    'dispatch', operations.samples)
+FROM samples s
+CROSS JOIN LATERAL (
+    SELECT count(DISTINCT c.run_id) AS count, min(c.run_id) AS run_id
+    FROM runtime_message m JOIN runtime_commit c ON c.sequence = m.commit_sequence
+    WHERE m.thread_id = s."sessionId" AND c.thread_id = s."sessionId"
+      AND m.data::jsonb->'content' @> jsonb_build_array(jsonb_build_object('type', 'text', 'text', s.marker))
+) matched
+LEFT JOIN runtime_dispatch_session_membership owned
+    ON matched.count = 1 AND owned.run_id = matched.run_id AND owned.session_id = s."sessionId"
+LEFT JOIN LATERAL (
+    SELECT FLOOR(EXTRACT(EPOCH FROM min(c.committed_at)) * 1000)::bigint AS first_ms,
+           FLOOR(EXTRACT(EPOCH FROM max(c.committed_at)) * 1000)::bigint AS last_ms
+    FROM runtime_commit c WHERE c.run_id = owned.run_id AND c.thread_id = owned.thread_id
+) commits ON true
+LEFT JOIN LATERAL (
+    SELECT json_agg(json_build_object('phase', o.operation->>'type', 'atUnixMs', o.recorded_at_ms)
+                    ORDER BY o.sequence) AS samples
+    FROM runtime_dispatch_operation o WHERE o.run_id = owned.run_id
+) operations ON true
+ORDER BY s.marker;
+SQL
+}
+
+run_load() {
+  local status=0
+  node "$DRIVER" load "$API_URL" "$ENVIRONMENT_ID" || status=$?
+  if [[ -n "${ADR71_EVIDENCE_DIR:-}" ]]; then
+    capture_load_timings "$ADR71_EVIDENCE_DIR" \
+      || err "could not capture committed timing coordinates for the original load window"
+  fi
+  return "$status"
 }
 
 if [[ "${1:-}" = "--self-test" ]]; then
@@ -172,6 +340,128 @@ if [[ "${1:-}" = "--self-test" ]]; then
     fi
   done
   ok "role rollout failures propagate at every position"
+  # F4a a withdrawn Pod disappears or preserves the exact completed process
+  # with its evidence finalizer => F4 can proceed. F4b a running Pod, unknown
+  # exit, or wrong container is insufficient; F4c a different UID fails.
+  (
+    container="containerd://$(printf '%064d' 1)"
+    other="containerd://$(printf '%064d' 2)"
+    started='2026-11-29T08:22:06Z'
+    ended='2026-11-29T08:31:18Z'
+    original="aa|11|$container|Running|$started"
+    worker_process_closed "$original" ""
+    worker_process_closed "$original" "aa|12|$container|Succeeded||$ended|$container|$started|$ended|0|Completed"
+    for observed in "$original" \
+      "aa|12|$container|Succeeded|||$container|$started|$ended|0|Completed" \
+      "aa|12|$other|Succeeded||$ended|$other|$started|$ended|0|Completed" \
+      "aa|12|$other|Succeeded||$ended|$container|$started|$ended|0|Completed" \
+      "aa|12|$container|Succeeded|$started|$ended|$container|$started|$ended|0|Completed" \
+      "aa|12|$container|Succeeded||$ended|$container|$started|$ended|137|Unknown"; do
+      result=0
+      worker_process_closed "$original" "$observed" || result=$?
+      [[ "$result" = 1 ]]
+    done
+    result=0
+    worker_process_closed "$original" "bb|13|$container|Succeeded||$ended|$container|$started|$ended|0|Completed" || result=$?
+    [[ "$result" = 2 ]]
+  )
+  # F6a both original Workers closed -> retain both exact commands -> run
+  # one healthy Worker, verify and withdraw it. F6b failed verification ->
+  # preserve the error and stop before any crash fault can start.
+  (
+    NS=awaken-gap-test CLUSTER=awaken-gap-test API_URL=http://fixture ENVIRONMENT_ID=env
+    trace=$(mktemp)
+    trap 'rm -f -- "$trace"' EXIT
+    kubectl() { printf 'kubectl %s\n' "$*" >>"$trace"; }
+    capture_running_worker() {
+      printf 'capture %s\n' "$1" >>"$trace"
+      printf 'uid-%s|version\n' "$1"
+    }
+    wait_worker_process_closed() { printf 'closed %s %s\n' "$2" "$3" >>"$trace"; }
+    create_native_worker_pod() { printf 'create %s\n' "$1" >>"$trace"; }
+    k3d_delete_exact_pod() { printf 'exact-delete %s\n' "$*" >>"$trace"; }
+    node() {
+      printf 'node %s\n' "${*:2}" >>"$trace"
+      if [[ "$2" = prepare-first-message-worker-gap ]]; then
+        printf 'OK empty early receipt\n'
+      else
+        return "$verification"
+      fi
+    }
+    for verification in 0 37; do
+      : >"$trace"
+      result=0
+      qualify_first_message_worker_gap || result=$?
+      [[ "$result" = "$verification" ]]
+      mapfile -t operations <"$trace"
+      [[ "${operations[0]}" = 'capture worker-0' && "${operations[1]}" = 'capture worker-1' ]]
+      [[ "${operations[2]}" = 'kubectl -n awaken-gap-test scale statefulset/worker --replicas=0' ]]
+      [[ "${operations[3]}" = 'closed worker-0 uid-worker-0|version' ]]
+      [[ "${operations[4]}" = 'closed worker-1 uid-worker-1|version' ]]
+      [[ "${operations[5]}" = 'node prepare-first-message-worker-gap http://fixture env' ]]
+      [[ "${operations[6]}" = 'create native-first-message' ]]
+      [[ "${operations[7]}" = 'kubectl -n awaken-gap-test wait --for=condition=Ready pod/native-first-message --timeout=240s' ]]
+      [[ "${operations[8]}" = 'node verify-first-message-worker-gap http://fixture empty early receipt' ]]
+      if [[ "$verification" = 0 ]]; then
+        [[ "${#operations[@]}" = 12 ]]
+        [[ "${operations[9]}" = 'capture native-first-message' ]]
+        [[ "${operations[10]}" = 'exact-delete awaken-gap-test awaken-gap-test native-first-message uid-native-first-message version' ]]
+        [[ "${operations[11]}" = 'closed native-first-message uid-native-first-message|version' ]]
+      else
+        [[ "${#operations[@]}" = 9 ]]
+      fi
+    done
+  )
+  # Q3a a guarded terminal source with its original Bound, live claim permits
+  # restoration. Q3b another Pod or a different/terminating claim refuses the
+  # resume precondition even when the previous DELETE already succeeded.
+  (
+    kubectl() {
+      case "${*:3:4}" in
+        '--request-timeout=5s get pod source') printf '%s' "$pod_subject" ;;
+        'get pvc claim -o') printf '%s' "$claim_subject" ;;
+        *) return 2 ;;
+      esac
+    }
+    original_pod='original-pod|Failed|terminating|awaken.dev/create-result-guard'
+    pod_subject="$original_pod" claim_subject='original-pvc|Bound|'
+    wait_checkpoint_source_closed source original-pod claim original-pvc
+    pod_subject="replacement${original_pod#original-pod}"
+    ! wait_checkpoint_source_closed source original-pod claim original-pvc
+    pod_subject='original-pod|Failed|terminating|'
+    ! wait_checkpoint_source_closed source original-pod claim original-pvc
+    pod_subject="$original_pod"
+    for claim_subject in 'replacement|Bound|' 'original-pvc|Bound|terminating' 'original-pvc|Pending|'; do
+      ! wait_checkpoint_source_closed source original-pod claim original-pvc
+    done
+  )
+  # Timing evidence uses only the exact receipt coordinates after the original
+  # load returns. A diagnostics failure leaves its output unqualified and
+  # preserves the success or failure of the load's own assertions.
+  (
+    ADR71_EVIDENCE_DIR=$(mktemp -d)
+    trap 'rm -rf -- "$ADR71_EVIDENCE_DIR"' EXIT
+    API_URL=http://fixture ENVIRONMENT_ID=env
+    printf '%s\n' '{"windows":[{"samples":[{"sessionId":"s","receiptId":"e","marker":"m","admissionMs":12}]}]}' \
+      >"$ADR71_EVIDENCE_DIR/load.json"
+    node() { return "$load_status"; }
+    k3d_diagnostic_kubectl() {
+      printf '%s\n' "${@: -1}" >"$ADR71_EVIDENCE_DIR/timing-argument"
+      cat >/dev/null
+      return "$timing_status"
+    }
+    for rule in 0:0 0:29 37:0 37:29; do
+      IFS=: read -r load_status timing_status <<<"$rule"
+      result=0
+      run_load >"$ADR71_EVIDENCE_DIR/timing-error" 2>&1 || result=$?
+      [[ "$result" = "$load_status" ]]
+      [[ "$(cat "$ADR71_EVIDENCE_DIR/timing-argument")" = \
+        'load_samples=[{"sessionId": "s", "receiptId": "e", "marker": "m"}]' ]]
+      if [[ "$timing_status" != 0 ]]; then
+        grep -q 'could not capture' "$ADR71_EVIDENCE_DIR/timing-error"
+      fi
+    done
+  )
   # Cleanup deadline decision table: C1 a public disposal starts with one
   # 100-second budget; C2 the Pod wait consumes 30 seconds; C3 the shared
   # deadline expires. Effects: E1 the Pod wait receives the full budget;
@@ -469,9 +759,55 @@ diagnostics() {
   [ "$CLUSTER_CREATED" = "1" ] || return 0
   k3d_diagnostic_kubectl "$CLUSTER" -n "$NS" get pods -o wide || true
   k3d_diagnostic_kubectl "$CLUSTER" -n "$NS" get pods -l app=awaken-sandbox \
-    -o 'custom-columns=NAME:.metadata.name,UID:.metadata.uid,SCOPE:.metadata.annotations.awaken\.dev/sandbox-scope,CLAIM:.spec.volumes[*].persistentVolumeClaim.claimName' || true
+    -o 'custom-columns=NAME:.metadata.name,UID:.metadata.uid,SCOPE:.metadata.annotations.awaken\.dev/sandbox-scope,CLAIM:.spec.volumes[*].persistentVolumeClaim.claimName,EFFECT:.metadata.annotations.awaken\.dev/sandbox-effect,OWNER:.metadata.annotations.awaken\.dev/sandbox-effect-owner,EPOCH:.metadata.annotations.awaken\.dev/sandbox-effect-epoch' || true
   k3d_diagnostic_kubectl "$CLUSTER" -n "$NS" get pvc \
     -o 'custom-columns=NAME:.metadata.name,UID:.metadata.uid,STATUS:.status.phase' || true
+  # D4 the shared Event observer supplies the exact failed fixture Sessions. Join them
+  # through retained membership and the fixture's current database writer.
+  # Record the Session root coordinates beside dispatch and physical evidence
+  # before teardown. Only phase, lease and effect IDs are projected.
+  local failed_sessions=""
+  if [[ -n "${ADR71_EVIDENCE_DIR:-}" && -s "$ADR71_EVIDENCE_DIR/event-receipts.jsonl" ]]; then
+    failed_sessions=$(python3 - "$ADR71_EVIDENCE_DIR/event-receipts.jsonl" <<'PY'
+import json, sys
+with open(sys.argv[1]) as report:
+    rows = [json.loads(line) for line in report]
+print(json.dumps(sorted({row["sessionId"] for row in rows if row["outcome"] == "rejected"})))
+PY
+    ) || failed_sessions=""
+  fi
+  if [[ -n "$failed_sessions" && "$failed_sessions" != "[]" ]]; then
+    k3d_diagnostic_kubectl "$CLUSTER" -n "$NS" exec -i svc/postgres -- \
+      psql -U postgres -d runtime -X -At -v ON_ERROR_STOP=1 -v failed_sessions="$failed_sessions" \
+      >"$ADR71_EVIDENCE_DIR/failed-dispatch.jsonl" <<'SQL' || true
+SELECT json_build_object('session_id', m.session_id, 'run_id', m.run_id,
+  'initial_status', m.initial_status, 'status', d.status, 'attempts', d.attempt_count,
+  'owner', d.lease_owner, 'epoch', d.lease_epoch,
+  'active_owner', d.active_attempt_owner, 'active_epoch', d.active_attempt_epoch,
+  'retry_not_before', d.retry_not_before, 'root_revision', s.revision,
+  'root_format', row_codec.envelope->>'format', 'aggregate_kind', jsonb_typeof(root.doc),
+  'execution', root.doc->'status', 'environment_phase', root.doc#>>'{environment,phase}',
+  'realization_owner', root.doc#>>'{realization,owner}',
+  'realization_epoch', root.doc#>>'{realization,epoch}',
+  'realization_expires_at', root.doc#>>'{realization,expires_at_unix_ms}',
+  'realization_attempts', root.doc#>>'{realization_progress,attempts}',
+  'realization_last_error_code', root.doc#>>'{realization_progress,last_error_code}',
+  'pending_effect', root.doc#>>'{environment_materialization,pending,effect_id}',
+  'pending_owner', root.doc#>>'{environment_materialization,pending,realization,owner}',
+  'pending_epoch', root.doc#>>'{environment_materialization,pending,realization,epoch}',
+  'origin_effect', root.doc#>>'{environment_materialization,origin,effect_id}')
+FROM runtime_dispatch_session_membership m
+LEFT JOIN runtime_dispatch d ON d.run_id = m.run_id
+LEFT JOIN managed_session s ON s.session_id = m.session_id
+LEFT JOIN LATERAL (
+  SELECT managed_session_expand(s.session_id, s.revision, s.aggregate_json)::jsonb AS envelope
+  WHERE s.session_id IS NOT NULL
+) row_codec ON true
+LEFT JOIN LATERAL (SELECT row_codec.envelope->'aggregate' AS doc) root ON true
+WHERE m.session_id IN(SELECT jsonb_array_elements_text(:'failed_sessions'::jsonb))
+ORDER BY m.sequence;
+SQL
+  fi
   k3d_diagnostic_kubectl "$CLUSTER" -n "$NS" get events \
     --sort-by=.lastTimestamp | tail -60 || true
   for app in control control-migrate coordinator coordinator-migrate worker provider postgres-primary postgres-standby; do
@@ -480,6 +816,9 @@ diagnostics() {
   done
   return 0
 }
+if [[ -n "${ADR71_EVIDENCE_DIR:-}" ]]; then
+  mkdir -p "$ADR71_EVIDENCE_DIR"
+fi
 trap diagnostics ERR
 
 initialize_role_installation() {
@@ -667,20 +1006,19 @@ fi
 SANDBOX_IMAGE=$(k3d_image_digest "$SANDBOX_BUILD_IMAGE")
 echo "using immutable Sandbox image $SANDBOX_IMAGE"
 if [[ -z "$PREVIEW_EVIDENCE" ]]; then
-CONTROL_BIN=$(resolve_cargo_executable awaken-control-process awaken-control)
-COORDINATOR_BIN=$(resolve_cargo_executable awaken-coordinator-process awaken-coordinator --features container-k8s)
-WORKER_BIN=$(resolve_cargo_executable awaken-worker awaken-worker --features container-k8s)
-SCENARIO_BIN=$(resolve_cargo_executable awaken-scenario-host awaken-scenario-host)
-[ -n "$CONTROL_BIN" ] && [ -n "$COORDINATOR_BIN" ] && [ -n "$WORKER_BIN" ] && [ -n "$SCENARIO_BIN" ] \
-  || { err "could not resolve executables"; exit 1; }
-cp "$CONTROL_BIN" "$DEPLOY_DIR/awaken-control"
-cp "$COORDINATOR_BIN" "$DEPLOY_DIR/awaken-coordinator"
-cp "$WORKER_BIN" "$DEPLOY_DIR/awaken-worker"
-cp "$SCENARIO_BIN" "$DEPLOY_DIR/awaken-server"
-# Cargo's debug executables retain hundreds of MiB of symbols that are not
-# exercised inside the black-box cluster. Strip only the disposable image
-# copies so K3D does not need a second multi-GiB tar while importing the image.
-strip --strip-unneeded "$DEPLOY_DIR/awaken-control" "$DEPLOY_DIR/awaken-coordinator" "$DEPLOY_DIR/awaken-worker" "$DEPLOY_DIR/awaken-server"
+# The end-to-end latency budget applies to delivered role builds at the
+# fixture's fixed CPU limits. Use the same release profile and locked
+# dependency graph as the runtime image workflow. The shared resolver stages
+# exact bytes privately, and Cargo's release profile already strips symbols.
+echo "building locked release role artifacts"
+resolve_cargo_executable awaken-control-process awaken-control --release --locked \
+  --snapshot-destination "$DEPLOY_DIR/awaken-control" >/dev/null
+resolve_cargo_executable awaken-coordinator-process awaken-coordinator --release --locked --features container-k8s \
+  --snapshot-destination "$DEPLOY_DIR/awaken-coordinator" >/dev/null
+resolve_cargo_executable awaken-worker awaken-worker --release --locked --features container-k8s \
+  --snapshot-destination "$DEPLOY_DIR/awaken-worker" >/dev/null
+resolve_cargo_executable awaken-scenario-host awaken-scenario-host --release --locked \
+  --snapshot-destination "$DEPLOY_DIR/awaken-server" >/dev/null
 
 log "2/11 create three K3S worker nodes and import immutable test images"
 k3d_docker_build --load -q -t "$IMAGE" \
@@ -852,6 +1190,7 @@ fi
 # Role while the first Sandbox Create route is coming up.
 kubectl apply -k "$DEPLOY_DIR/distributed-control/create-control" >/dev/null
 k3d_render_sandbox_image "$ROLE_OVERLAY" "$SANDBOX_IMAGE" \
+  | sed "s/__AWAKEN_RUNTIME_NAMESPACE__/$NS/g" \
   | rolling_config_if_enabled \
   | kubectl -n "$NS" apply -f - >/dev/null
 if [[ -n "$ROLLING_LEGACY_IMAGE" ]]; then
@@ -1351,7 +1690,6 @@ node "$DRIVER" verify-durable "$API_URL" "$DEPLOYMENT_ID" "$SESSION_ID" ADR71-AF
 
 log "10/11 run concurrent pressure through the same endpoint and audit final truth"
 if [[ -n "${ADR71_EVIDENCE_DIR:-}" ]]; then
-  mkdir -p "$ADR71_EVIDENCE_DIR"
   export ADR71_LOAD_REPORT_FILE="$ADR71_EVIDENCE_DIR/load.json"
   kubectl -n "$NS" get deployment,statefulset -o json >"$ADR71_EVIDENCE_DIR/topology.json"
   python3 - "$REPO_ROOT" "$IMAGE_ID" "$SANDBOX_IMAGE" "$ADR71_EVIDENCE_DIR/provenance.json" <<'PY'
@@ -1359,12 +1697,13 @@ import json, pathlib, subprocess, sys
 repo, image, sandbox, target = sys.argv[1:]
 revision = subprocess.check_output(['git','-C',repo,'rev-parse','HEAD'],text=True).strip()
 pathlib.Path(target).write_text(json.dumps(dict(source_revision=revision, role_image_id=image,
+    role_profile='release', role_dependencies_locked=True,
     sandbox_image=sandbox, environment='local-k3d', provider_mode='fixture'),sort_keys=True)+'\n')
 PY
   sample_capacity >"$ADR71_EVIDENCE_DIR/database.jsonl" 2>"$ADR71_EVIDENCE_DIR/database-sampler.log" &
   CAPACITY_SAMPLER=$!
 fi
-node "$DRIVER" load "$API_URL" "$ENVIRONMENT_ID"
+run_load
 if [[ -n "$CAPACITY_SAMPLER" ]]; then
   # A failed observer is an evidence failure, not an empty successful sample.
   kill -0 "$CAPACITY_SAMPLER" || { wait "$CAPACITY_SAMPLER"; exit 1; }
@@ -1406,17 +1745,7 @@ AWAKEN_K8S_E2E=1 AWAKEN_K3D_CLUSTER="$CLUSTER" AWAKEN_K8S_FIXTURE_IMAGE="$IMAGE"
   AWAKEN_K8S_CONTROL_IMAGE="$SANDBOX_IMAGE" \
   run_required_rust_tests -p awaken-process-startup --features container-k8s --lib --locked \
   "$TRANSPORT_TEST" --require-case="$TRANSPORT_TEST" -- --exact
-kubectl -n "$NS" scale statefulset/worker --replicas=0 >/dev/null
-kubectl -n "$NS" wait --for=delete pod/worker-0 pod/worker-1 --timeout=180s
-
-# F4/F5 no Worker process: retain one empty Session and one whose first Event
-# is already admitted. F6 the next Pod-bound Worker must finish both exact
-# identities through their respective preparation and event paths.
-FIRST_MESSAGE_GAP=$(node "$DRIVER" prepare-first-message-worker-gap "$API_URL" "$ENVIRONMENT_ID" | tail -1)
-[ "${FIRST_MESSAGE_GAP%% *}" = "OK" ] || { err "first-message Worker gap setup failed: $FIRST_MESSAGE_GAP"; exit 1; }
-read -r _ FIRST_MESSAGE_EMPTY FIRST_MESSAGE_EARLY FIRST_MESSAGE_RECEIPT <<<"$FIRST_MESSAGE_GAP"
-[ -n "$FIRST_MESSAGE_EMPTY" ] && [ -n "$FIRST_MESSAGE_EARLY" ] && [ -n "$FIRST_MESSAGE_RECEIPT" ] \
-  || { err "first-message Worker gap returned incomplete identities"; exit 1; }
+qualify_first_message_worker_gap
 
 COORDINATOR_CONFIG=$(kubectl -n "$NS" get secret adr71-role-config \
   -o jsonpath='{.data.coordinator\.toml}' | base64 -d)
@@ -1441,10 +1770,6 @@ kubectl -n "$NS" wait --for=condition=Ready "pod/$NATIVE_CRASH_OLD" --timeout=24
 NATIVE_OLD_UID=$(kubectl -n "$NS" get pod "$NATIVE_CRASH_OLD" -o jsonpath='{.metadata.uid}')
 [[ "$NATIVE_OLD_UID" =~ ^[0-9a-f-]+$ ]] \
   || { err "old Native Worker has no exact Pod UID"; exit 1; }
-
-node "$DRIVER" verify-first-message-worker-gap \
-  "$API_URL" "$FIRST_MESSAGE_EMPTY" "$FIRST_MESSAGE_EARLY" "$FIRST_MESSAGE_RECEIPT"
-ok "late Worker prepared the empty Session and completed the previously accepted first Event"
 
 NATIVE_PREPARE=$(node "$DRIVER" prepare-native-crash \
   "$API_URL" "$ENVIRONMENT_ID" "$NATIVE_CRASH_MARKER" | tail -1)
@@ -1704,7 +2029,8 @@ log "11d/11 keep the original occupied Awaiting Run through Superseded and sourc
 # C is the next registered generation, original Run/ticket still Awaiting with
 # no Cancelled or duplicate model step. Q3 source is the real pinned HTTPS Repo;
 # close only its original Pod with UID+RV, then exact C->D while producers are
-# absent. Q4 restored D consumes the SAME qualified client result -> original
+# absent. Observe the original guarded terminal source and retained PVC before restoring
+# observation. Q4 restored D consumes the SAME qualified client result -> original
 # Run NaturalEnd, Root Rebuild, new exact environment binding and real README.
 # Every failure restores the original cohort before owned cleanup. No Store
 # row, Source boolean, finalizer or PVC is rewritten/deleted to obtain evidence.
@@ -1883,6 +2209,8 @@ assert datetime.datetime.fromisoformat(d_started.replace('Z','+00:00')) > dateti
 PYCHECK
 IFS='|' read -r _ CHECKPOINT_D_CONTAINER _ _ _ _ <<<"$CHECKPOINT_D_META"
 CHECKPOINT_D_INCARNATION=${CHECKPOINT_D_CONTAINER#containerd://}
+wait_checkpoint_source_closed "$CHECKPOINT_SOURCE_POD" "$CHECKPOINT_SOURCE_UID" \
+  "$CHECKPOINT_SOURCE_CLAIM" "$CHECKPOINT_SOURCE_CLAIM_UID"
 restore_coordinator_observation
 kubectl -n "$NS" wait --for=condition=Ready "pod/$NATIVE_CHECKPOINT" --timeout=240s
 for _ in $(seq 1 120); do
@@ -1905,6 +2233,11 @@ CHECKPOINT_SOURCE_REPLACEMENT=$(k3d_sandbox_pod_for_session "$NS" "$CHECKPOINT_S
 CHECKPOINT_SOURCE_NEW_UID=$(kubectl -n "$NS" get pod "$CHECKPOINT_SOURCE_REPLACEMENT" -o jsonpath='{.metadata.uid}')
 [ -n "$CHECKPOINT_SOURCE_NEW_UID" ] && [ "$CHECKPOINT_SOURCE_NEW_UID" != "$CHECKPOINT_SOURCE_UID" ] \
   || { err "Q4 source was not actually replaced"; exit 1; }
+CHECKPOINT_REBUILT_CLAIM=$(kubectl -n "$NS" get pod "$CHECKPOINT_SOURCE_REPLACEMENT" \
+  -o jsonpath='{.spec.volumes[*].persistentVolumeClaim.claimName}')
+[ "$CHECKPOINT_REBUILT_CLAIM" = "$CHECKPOINT_SOURCE_CLAIM" ] \
+  || { err "Q4 replacement Pod did not mount the original source claim"; exit 1; }
+verify_checkpoint_claim "$CHECKPOINT_SOURCE_CLAIM" "$CHECKPOINT_SOURCE_CLAIM_UID"
 verify_checkpoint_repository "$CHECKPOINT_SOURCE_REPLACEMENT" "$CHECKPOINT_SOURCE_NEW_UID" "$CHECKPOINT_SOURCE_COMMIT"
 CHECKPOINT_BINDING_AFTER=$(kubectl -n "$NS" exec postgres-standby-0 -- psql -U postgres -d runtime -At -v ON_ERROR_STOP=1 -c \
   "SELECT aggregate_json::jsonb #>> '{aggregate,environment,binding}' FROM managed_session

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { availableParallelism, tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 
 import {
@@ -59,21 +60,119 @@ function commandSucceeds(command, args) {
   return !result.error && result.status === 0;
 }
 
+function pythonSdkCacheRoot(tag, inputs) {
+  if (process.env.AWAKEN_PYTHON_SDK_CACHE === '0') return null;
+  const base = process.env.AWAKEN_PYTHON_SDK_CACHE_DIR?.trim()
+    ? resolve(process.env.AWAKEN_PYTHON_SDK_CACHE_DIR)
+    : resolve(process.env.CARGO_TARGET_DIR?.trim() || resolve(REPO, 'target'), 'python-sdk-cache');
+  const hash = createHash('sha256');
+  hash.update(`v1\0${tag}\0${process.platform}\0`);
+  for (const item of inputs) {
+    hash.update(item);
+    hash.update('\0');
+  }
+  return resolve(base, `${tag}-${hash.digest('hex').slice(0, 16)}`);
+}
+
+function pythonSdkJobs(defaultMax = 6) {
+  const raw = process.env.AWAKEN_PYTHON_SDK_JOBS?.trim();
+  if (raw) {
+    const parsed = Number.parseInt(raw, 10);
+    if (Number.isInteger(parsed) && parsed >= 1) return Math.min(12, parsed);
+  }
+  return Math.min(defaultMax, Math.max(2, Math.floor((availableParallelism?.() ?? 4) / 4)));
+}
+
+async function runPool(items, concurrency, worker) {
+  let next = 0;
+  let firstError = null;
+  const count = Math.min(Math.max(1, concurrency), Math.max(1, items.length));
+  await Promise.all(
+    Array.from({ length: count }, async () => {
+      while (firstError === null) {
+        const index = next;
+        if (index >= items.length) return;
+        next += 1;
+        try {
+          await worker(items[index], index);
+        } catch (error) {
+          if (firstError === null) firstError = error;
+          return;
+        }
+      }
+    }),
+  );
+  if (firstError) throw firstError;
+}
+
 function provisionPython(directory) {
   const explicit = process.env.AWAKEN_PYTHON_SDK_PYTHON;
   const candidates = explicit
     ? [explicit]
     : ['python3', 'python3.14', 'python3.13', 'python3.12', 'python3.11', 'python3.10'];
+  const lockBytes = readFileSync(LOCK, 'utf8');
+  const matrixLockBytes = readFileSync(MATRIX_LOCK, 'utf8');
   for (const candidate of candidates) {
-    if (!commandSucceeds(candidate, ['-c', 'import sys; raise SystemExit(sys.version_info < (3, 10))'])) {
+    const probe = spawnSync(
+      candidate,
+      ['-c', 'import sys; raise SystemExit(sys.version_info < (3, 10)); print(sys.version)'],
+      { encoding: 'utf8' },
+    );
+    if (probe.error || probe.status !== 0) {
       continue;
+    }
+    const verProbe = spawnSync(candidate, ['-c', 'import sys; print(sys.executable, sys.version_info[:3])'], { encoding: 'utf8' });
+    const cacheDir = pythonSdkCacheRoot('venv', [lockBytes, matrixLockBytes, verProbe.stdout.trim()]);
+    const pyRel = process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python';
+    if (cacheDir) {
+      const ready = resolve(cacheDir, '.ready');
+      const cachedVenv = resolve(cacheDir, 'venv');
+      const cachedPython = resolve(cachedVenv, pyRel);
+      if (existsSync(ready) && existsSync(cachedPython)) {
+        return { python: cachedPython, cacheRoot: cacheDir };
+      }
+      mkdirSync(resolve(cacheDir, '..'), { recursive: true });
+      const staging = mkdtempSync(resolve(cacheDir, '..', '.venv-stage-'));
+      try {
+        const stagedVenv = resolve(staging, 'venv');
+        if (!commandSucceeds(candidate, ['-m', 'venv', stagedVenv])) {
+          rmSync(staging, { recursive: true, force: true });
+          continue;
+        }
+        const stagedPython = resolve(stagedVenv, pyRel);
+        const install = spawnSync(stagedPython, [
+          '-m',
+          'pip',
+          'install',
+          '--disable-pip-version-check',
+          '--no-input',
+          '--requirement',
+          LOCK,
+          '--requirement',
+          MATRIX_LOCK,
+        ], { stdio: 'inherit' });
+        if (install.status !== 0) throw new Error(`failed to install Python SDK closure with ${candidate}`);
+        writeFileSync(resolve(staging, '.ready'), 'ok\n');
+        try {
+          rmSync(cacheDir, { recursive: true, force: true });
+          renameSync(staging, cacheDir);
+        } catch {
+          if (!existsSync(ready)) throw new Error(`failed to publish cached Python venv at ${cacheDir}`);
+          rmSync(staging, { recursive: true, force: true });
+        }
+        return { python: cachedPython, cacheRoot: cacheDir };
+      } catch (error) {
+        rmSync(staging, { recursive: true, force: true });
+        throw error;
+      }
     }
     const environment = resolve(directory, 'venv');
     rmSync(environment, { recursive: true, force: true });
     if (!commandSucceeds(candidate, ['-m', 'venv', environment])) continue;
-    const python = resolve(environment, process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python');
-    const pip = resolve(environment, process.platform === 'win32' ? 'Scripts/pip.exe' : 'bin/pip');
-    const install = spawnSync(pip, [
+    const python = resolve(environment, pyRel);
+    const install = spawnSync(python, [
+      '-m',
+      'pip',
       'install',
       '--disable-pip-version-check',
       '--no-input',
@@ -81,50 +180,81 @@ function provisionPython(directory) {
       LOCK,
     ], { stdio: 'inherit' });
     if (install.status !== 0) throw new Error(`failed to install Python SDK closure with ${candidate}`);
-    return { python, pip };
+    return { python, cacheRoot: null };
   }
   throw new Error('Python Managed SDK E2E requires Python >=3.10 with the venv module');
 }
 
-function provisionHistoricalSdks(pip, directory, anchors) {
-  const closure = spawnSync(pip, [
-    'install',
-    '--disable-pip-version-check',
-    '--no-input',
-    '--requirement',
-    MATRIX_LOCK,
-  ], { encoding: 'utf8' });
-  if (closure.status !== 0) {
-    throw new Error(`failed to install Python history closure:\n${closure.stdout}\n${closure.stderr}`);
+async function provisionHistoricalSdks(python, directory, anchors, cacheRoot) {
+  if (!cacheRoot) {
+    const closure = spawnSync(python, [
+      '-m',
+      'pip',
+      'install',
+      '--disable-pip-version-check',
+      '--no-input',
+      '--requirement',
+      MATRIX_LOCK,
+    ], { encoding: 'utf8' });
+    if (closure.status !== 0) {
+      throw new Error(`failed to install Python history closure:\n${closure.stdout}\n${closure.stderr}`);
+    }
   }
+  const versionsBase = cacheRoot ? resolve(cacheRoot, 'versions') : resolve(directory, 'versions');
+  mkdirSync(versionsBase, { recursive: true });
   const roots = new Map();
-  for (const anchor of anchors) {
-    const target = resolve(directory, 'versions', anchor.version);
+  await runPool(anchors, Math.min(4, pythonSdkJobs(4)), async (anchor) => {
+    const target = resolve(versionsBase, `${anchor.version}-${anchor.wheel.sha256.slice(0, 12)}`);
+    const ready = resolve(target, '.ready');
+    if (cacheRoot && existsSync(ready)) {
+      roots.set(anchor.version, target);
+      return;
+    }
+    const staging = mkdtempSync(resolve(versionsBase, `.stage-${anchor.version}-`));
     const requirement = resolve(directory, `anthropic-${anchor.version}.txt`);
-    mkdirSync(target, { recursive: true });
     writeFileSync(
       requirement,
       `anthropic==${anchor.version} --hash=sha256:${anchor.wheel.sha256}\n`,
     );
-    const installed = spawnSync(pip, [
-      'install',
-      '--disable-pip-version-check',
-      '--no-input',
-      '--only-binary=:all:',
-      '--no-deps',
-      '--require-hashes',
-      '--target',
-      target,
-      '--requirement',
-      requirement,
-    ], { encoding: 'utf8' });
-    if (installed.status !== 0) {
-      throw new Error(
-        `failed to install anthropic ${anchor.version}:\n${installed.stdout}\n${installed.stderr}`,
-      );
+    try {
+      await new Promise((resolveInstall, rejectInstall) => {
+        const child = spawn(python, [
+          '-m',
+          'pip',
+          'install',
+          '--disable-pip-version-check',
+          '--no-input',
+          '--only-binary=:all:',
+          '--no-deps',
+          '--require-hashes',
+          '--target',
+          staging,
+          '--requirement',
+          requirement,
+        ], { stdio: ['ignore', 'pipe', 'pipe'] });
+        let out = '';
+        child.stdout?.on('data', (chunk) => { out += chunk.toString('utf8'); });
+        child.stderr?.on('data', (chunk) => { out += chunk.toString('utf8'); });
+        child.once('error', rejectInstall);
+        child.once('close', (status) => {
+          if (status !== 0) rejectInstall(new Error(`failed to install anthropic ${anchor.version}:\n${out}`));
+          else resolveInstall();
+        });
+      });
+      writeFileSync(resolve(staging, '.ready'), 'ok\n');
+      try {
+        rmSync(target, { recursive: true, force: true });
+        renameSync(staging, target);
+      } catch {
+        if (!existsSync(ready)) throw new Error(`failed to publish cached wheel ${anchor.version}`);
+        rmSync(staging, { recursive: true, force: true });
+      }
+      roots.set(anchor.version, target);
+    } catch (error) {
+      rmSync(staging, { recursive: true, force: true });
+      throw error;
     }
-    roots.set(anchor.version, target);
-  }
+  });
   return roots;
 }
 
@@ -289,10 +419,10 @@ async function exerciseRecovery(python, temporary) {
 
 async function exerciseHistoricalMatrix(
   python,
-  pip,
   temporary,
   responseContracts,
   selectedVersion,
+  cacheRoot,
 ) {
   // Version-axis graph: all configured historical rows are reviewed change
   // points, never arbitrary patches. Each target installation is constrained
@@ -308,9 +438,10 @@ async function exerciseHistoricalMatrix(
   if (anchors.length === 0) {
     throw new Error(`unknown historical Python Managed SDK version ${JSON.stringify(selectedVersion)}`);
   }
-  const roots = provisionHistoricalSdks(pip, temporary, anchors);
+  const roots = await provisionHistoricalSdks(python, temporary, anchors, cacheRoot);
+  const driverJobs = pythonSdkJobs(6);
   await withScenarioServer('management', 'echo', PORT + 3, async (baseURL) => {
-    for (const anchor of anchors) {
+    await runPool(anchors, driverJobs, async (anchor) => {
       await runDriver(python, MATRIX_DRIVER, baseURL, {
         args: [anchor.version, baseURL],
         extraEnv: {
@@ -318,7 +449,7 @@ async function exerciseHistoricalMatrix(
           PYTHONPATH: roots.get(anchor.version),
         },
       });
-    }
+    });
   });
 
   // Reuse the exact current venv plus every already provisioned historical
@@ -363,14 +494,14 @@ async function exerciseHistoricalMatrix(
     await runDriver(python, AUTH_CONTEXT_DRIVER, running.baseUrl, {
       extraEnv: authEnvironmentVariables,
     });
-    for (const anchor of anchors) {
+    await runPool(anchors, driverJobs, async (anchor) => {
       await runDriver(python, AUTH_CONTEXT_DRIVER, running.baseUrl, {
         extraEnv: {
           ...authEnvironmentVariables,
           PYTHONPATH: roots.get(anchor.version),
         },
       });
-    }
+    });
   } finally {
     if (authServer) await stopServer(authServer);
   }
@@ -388,7 +519,7 @@ async function exerciseHistoricalMatrix(
 // Decision table: C1+C2+C3+C4=>E1+E2; missing venv/install/nonzero/signal=>E3.
 const temporary = mkdtempSync(resolve(tmpdir(), 'awaken-python-managed-sdk-'));
 try {
-  const { python, pip } = provisionPython(temporary);
+  const { python, cacheRoot } = provisionPython(temporary);
   const responseContracts = writePythonResponseContracts(temporary);
   const selectedVersion = process.argv[2];
   if (selectedVersion === '--request-contract-only') {
@@ -400,10 +531,10 @@ try {
     // configured matrix.
     await exerciseHistoricalMatrix(
       python,
-      pip,
       temporary,
       responseContracts,
       selectedVersion,
+      cacheRoot,
     );
     process.exitCode = 0;
   } else {
@@ -417,7 +548,7 @@ try {
       await runDriver(python, HELPER_DRIVER, baseURL);
     });
     await exerciseRecovery(python, temporary);
-    await exerciseHistoricalMatrix(python, pip, temporary, responseContracts);
+    await exerciseHistoricalMatrix(python, temporary, responseContracts, undefined, cacheRoot);
     const pinned = readFileSync(LOCK, 'utf8').match(/^anthropic==(\S+)$/mu)?.[1];
     console.log(`E2E PASS: official Python Managed SDK ${pinned} runtime compatibility.`);
   }

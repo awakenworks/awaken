@@ -33,11 +33,12 @@ export function workdirWorkerManifestFixture({ buildDigest, capabilities }) {
     },
     sandbox_backends: [],
     dispatch_contract: { min: 1, max: 1 },
-    // V5 adds exact physical-entry closure to V4's whole-claim retirement.
-    // Seed drivers only claim/commit and never claim closure; shipped
-    // Workers own execution and final ACK. Keep this reviewed range explicit;
-    // worker_manifest_fixture.test.mjs detects drift against the Rust contract.
-    runtime_protocol: { min: 5, max: 5 },
+    // V6 closes PendingInput into Delivery/Operator. These seed drivers only
+    // claim/commit fresh roots; they do not consume pending input or execute
+    // operators. Actual execution and ACK use the shipped Native Worker.
+    // This exact codec range adds no capability; the original floor guard
+    // rejects unreviewed future versions instead of auto-upgrading this peer.
+    runtime_protocol: { min: 6, max: 6 },
     checkpoint_formats: ['stream-v1'],
     capacity: { max_concurrent: 1, resources: {} },
   };

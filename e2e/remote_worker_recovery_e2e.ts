@@ -638,19 +638,23 @@ function removeEmptyManagedResourceEnvelope(root: string, runId: string): void {
 }
 
 function stagePendingInput(root: string, runId: string, ticket: any): void {
-  const result = JSON.stringify({ Input: 'resume-after-reclaim' });
+  // The original recovery fixture writes the CURRENT Delivery storage codec;
+  // migration fixtures alone intentionally write historical flat rows.
+  const payload = JSON.stringify({
+    kind: 'delivery', correlation_id: String(ticket.correlation_id),
+    result: { Input: 'resume-after-reclaim' }, context_messages: [],
+  });
   for (const database of dispatchDatabases(root)) {
     sqliteRun(
       database,
       `INSERT INTO runtime_pending ` +
-        `(message_id, run_id, thread_id, correlation_id, result, available_at) VALUES (` +
-        `?, ?, ?, ?, ?, NULL) ` +
+        `(message_id, run_id, thread_id, payload, available_at) VALUES (` +
+        `?, ?, ?, ?, NULL) ` +
         `ON CONFLICT(message_id) DO NOTHING`,
       'recovery-resume',
       runId,
       String(ticket.thread_id),
-      String(ticket.correlation_id),
-      result,
+      payload,
     );
   }
 }
@@ -1076,7 +1080,8 @@ async function main(): Promise<void> {
           runId: entry.claimed?.lease?.run_id,
           epoch: entry.claimed?.lease?.epoch,
           recovered: entry.claimed?.recovered,
-          pending: entry.claimed?.pending?.map((input: any) => input.correlation_id),
+          pending: entry.claimed?.pending?.map((input: any) =>
+            input.payload.kind === 'delivery' ? input.payload.correlation_id : input.payload.kind),
         })),
       snapshots: proxy
         .recoverySnapshots()

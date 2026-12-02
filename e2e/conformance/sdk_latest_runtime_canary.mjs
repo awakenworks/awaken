@@ -1,4 +1,4 @@
-// Runtime half of the registry-latest SDK canary. The declaration fingerprint
+// Runtime proof for the pinned and reviewed candidate SDKs. The declaration fingerprint
 // detects shape drift; this executable smoke detects generated path, default
 // beta, pagination and response-decoding drift against the real Awaken
 // topologies that own each resource family.
@@ -61,9 +61,12 @@ import {
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, '../..');
-const packageRoot = process.env.ANTHROPIC_SDK_RUNTIME_PACKAGE_ROOT;
-assert.ok(packageRoot, 'ANTHROPIC_SDK_RUNTIME_PACKAGE_ROOT is required');
-const manifest = JSON.parse(readFileSync(resolve(packageRoot, 'package.json'), 'utf8'));
+const args = process.argv.slice(2);
+const pinned = args[0] === '--pinned';
+assert.ok(
+  args.length === 0 || (args.length === 1 && pinned),
+  'usage: sdk_latest_runtime_canary.mjs [--pinned]',
+);
 const scope = JSON.parse(readFileSync(
   resolve(REPO, 'packages/managed-sdk-oracle/config/scope.json'),
   'utf8',
@@ -72,8 +75,15 @@ const oracle = JSON.parse(readFileSync(
   resolve(REPO, 'contracts/anthropic-managed/upstream-oracle.generated.json'),
   'utf8',
 ));
+const current = resolveSdkPackage(oracle.current.module);
+assert.equal(current.version, oracle.current.version, 'installed SDK must match the current oracle');
+const packageRoot = pinned
+  ? current.root
+  : process.env.ANTHROPIC_SDK_RUNTIME_PACKAGE_ROOT;
+assert.ok(packageRoot, 'ANTHROPIC_SDK_RUNTIME_PACKAGE_ROOT is required');
+const manifest = JSON.parse(readFileSync(resolve(packageRoot, 'package.json'), 'utf8'));
 const candidateDelta = officialSdkCandidateDelta(
-  resolveSdkPackage(oracle.current.module).root,
+  current.root,
   packageRoot,
   scope,
 );
@@ -1480,16 +1490,19 @@ async function exerciseBetaGaRecovery() {
   // denied-write side effect, memory-only success, stale cache resurrection,
   // or route adapter that changes identity across restart.
   const storageDir = mkdtempSync(resolve(tmpdir(), 'awaken-managed-sdk-recovery-'));
+  const adminTokenFile = resolve(storageDir, 'admin-token');
   const port = await availablePort(Number(process.env.E2E_PORT));
   const upstream = await startUpstream('mcp');
   const servers = [];
   const environment = {
     ...deploymentEnv(storageDir, {
       identityMode: 'self-managed',
-      iamWorkspaces: ['default'],
       controlSealKey: '01'.repeat(32),
     }),
-    ...realServerEnv('mcp', upstream, { mode: 'management' }),
+    ...realServerEnv('mcp', upstream, {
+      mode: 'management',
+      modelUpstream: { authTokenFile: adminTokenFile },
+    }),
   };
   const clientFor = (baseURL, authToken) => new Anthropic({
     ...(authToken ? { authToken } : { apiKey: 'unauthorized' }), // awaken-allow(secret):
@@ -1513,14 +1526,17 @@ async function exerciseBetaGaRecovery() {
       'P1/E1 authentication precedes candidate Skills reads',
     );
 
-    const adminToken = readFileSync(resolve(storageDir, 'admin-token'), 'utf8').trim();
+    // P1 needs authenticated fixture setup on both process lifetimes. P2
+    // derives the scoped reader from the same installed Workspace identity.
+    const adminToken = readFileSync(adminTokenFile, 'utf8').trim();
+    const workspace = readFileSync(resolve(storageDir, 'platform-workspace-id'), 'utf8').trim();
     const minted = await fetch(`${a.baseUrl}/v1/config/iam/tokens`, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${adminToken}`,
         'content-type': 'application/json',
       },
-      body: JSON.stringify({ workspace_id: 'default', role: 'workspace_user' }),
+      body: JSON.stringify({ workspace_id: workspace, role: 'workspace_user' }),
     });
     const mintedText = await minted.text();
     assert.equal(minted.status, 201, `P1 mint read-only Resource principal: ${mintedText}`);
@@ -1901,7 +1917,7 @@ const retainedBehaviorOwners = assertRetainedOfficialSdkBehaviorOwners(
 );
 
 console.log(
-  `SDK LATEST RUNTIME CANARY PASS: @anthropic-ai/sdk ${manifest.version}; `
+  `SDK ${pinned ? 'PINNED' : 'LATEST'} RUNTIME CANARY PASS: @anthropic-ai/sdk ${manifest.version}; `
   + `beta.files=${betaFiles.projection}, beta.skills=${betaSkills.projection}, `
   + `parseUnverified=${webhookProfile.parseUnverified}, `
   + 'typescript=pass, '

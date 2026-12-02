@@ -962,7 +962,6 @@ k3d_prepare_local_storage() {
 k3d_install_local_storage() {
   local cluster="$1" output="$2" count="${3:-4}" image
   image="$(k3d_local_storage_image)" || return "$?"
-  k3d_ensure_images "$image" || return "$?"
   k3d_import_images "$cluster" "$image" || return "$?"
   k3d_prepare_local_storage "$cluster" "$count" || return "$?"
   bash "$(dirname "${BASH_SOURCE[0]}")/../../deploy/storage/local-pv/install.sh" --context "k3d-$cluster" "$output"
@@ -1108,6 +1107,23 @@ resolve_cargo_executable() {
   RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.96.0}" \
     node "$(dirname "${BASH_SOURCE[0]}")/../cargo_binary.mjs" "$@"
 }
+
+# A Scenario Host that runs a local Worker needs the release-layout Hand next
+# to it. Keep both snapshots in one private build context for the whole image
+# build; each scenario still owns its cluster and its image tag.
+k3d_build_scenario_image() (
+  local repo="$1" image="$2" context
+  shift 2
+  context=$(mktemp -d "${TMPDIR:-/tmp}/awaken-scenario-image.XXXXXX") || return "$?"
+  remove_scenario_image_context() { rm -rf -- "$context"; }
+  k3d_install_exit_cleanup remove_scenario_image_context || return "$?"
+  resolve_cargo_executable awaken-scenario-host awaken-scenario-host "$@" \
+    --snapshot-destination "$context/awaken-server" >/dev/null || return "$?"
+  "$repo/deploy/images/sandbox/stage-binary.sh" "$context/awaken-sandbox" hand || return "$?"
+  sha256sum "$context/awaken-server" "$context/awaken-sandbox" || return "$?"
+  k3d_docker_build --load -q --target scenario-with-hand -t "$image" \
+    -f "$repo/deploy/k3d/Dockerfile.server" "$context" >/dev/null
+)
 
 # Cause/effect table for the exact fault IO (not a fake Kubernetes authority):
 # D1 complete original metadata -> one standard DELETE with exact UID/RV/body;
@@ -1276,6 +1292,34 @@ k3d_harness_selftest() (
     calls=0; scenario=fresh
     k3d_prepare_local_storage awaken-test 4
     [[ "$calls" = 2 && "$eligible" = 1 ]]
+  )
+  # L4 runs the actual standalone storage preflight prefix with infrastructure
+  # fakes. A prepared chart image reaches capacity/creation as the same digest;
+  # a failed fetch propagates its code before any cluster work.
+  (
+    local prefix status
+    k3d_fixture_trace=$(mktemp)
+    trap 'rm -f -- "$k3d_fixture_trace"' EXIT
+    export k3d_fixture_trace LOCAL_STORAGE_CLUSTER=awaken-test
+    k3d_local_storage_image() { printf '%s\n' storage:exact; }
+    k3d_ensure_images() {
+      printf 'ensure %s\n' "$1" >>"$k3d_fixture_trace"
+      return "$K3D_FIXTURE_FETCH_STATUS"
+    }
+    k3d_create_cluster() {
+      [[ "$#" = 5 && "$1" = awaken-test && "$2" = 0 && "$3" = 128Mi && -z "$4" ]] || return 99
+      printf 'create %s\n' "$5" >>"$k3d_fixture_trace"
+    }
+    export -f k3d_local_storage_image k3d_ensure_images k3d_create_cluster
+    prefix=$(sed -n '/^LOCAL_STORAGE_IMAGE=/,/^LOCAL_STORAGE_CREATED=1$/p' \
+      "$(dirname "${BASH_SOURCE[0]}")/local_storage_e2e.sh")
+    : >"$k3d_fixture_trace"
+    K3D_FIXTURE_FETCH_STATUS=0 bash -e -c "$prefix"
+    [[ "$(cat "$k3d_fixture_trace")" = $'ensure storage:exact\ncreate storage:exact' ]]
+    : >"$k3d_fixture_trace"
+    status=0
+    K3D_FIXTURE_FETCH_STATUS=7 bash -e -c "$prefix" || status=$?
+    [[ "$status" = 7 && "$(cat "$k3d_fixture_trace")" = 'ensure storage:exact' ]]
   )
   # Digest cause/effect table: C1 inspected image has real RepoDigests;
   # C2 Docker observation succeeds; C3 reference has an exact SHA-256 shape.

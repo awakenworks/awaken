@@ -36,8 +36,13 @@ cleanup() {
   return "$status"
 }
 k3d_install_exit_cleanup cleanup
+# L4 a cold cache prepares the chart's exact image before capacity measures it.
+# A failed fetch exits before cluster creation. A warm cache keeps the same
+# manifest digest and the shared importer still owns transfer and verification.
+LOCAL_STORAGE_IMAGE="$(k3d_local_storage_image)"
+k3d_ensure_images "$LOCAL_STORAGE_IMAGE"
 # The shared creator alone refuses collisions and unknown observations.
-k3d_create_cluster "$LOCAL_STORAGE_CLUSTER" 0 128Mi '' "$(k3d_local_storage_image)"
+k3d_create_cluster "$LOCAL_STORAGE_CLUSTER" 0 128Mi '' "$LOCAL_STORAGE_IMAGE"
 LOCAL_STORAGE_CREATED=1
 k3d_bind_private_kubeconfig "$LOCAL_STORAGE_CLUSTER"
 

@@ -15,6 +15,10 @@ const evidence = (file, token) => ({ file, token });
 const acpPartitions = (file, token) => Object.fromEntries(
   ACP_RUNTIME_IDS.map((runtime) => [`acp:${runtime}`, evidence(file, token)]),
 );
+const a2aModelGrammarEvidence = evidence(
+  'crates/platform/config/awaken-executable-agent-contract/src/managed_model_id.rs',
+  'A2A runtime',
+);
 const PARTITIONS = Object.freeze([
   'native',
   ...ACP_RUNTIME_IDS.map((runtime) => `acp:${runtime}`),
@@ -129,14 +133,14 @@ const groups = [
     // A2A selects a complete remote agent, not a local model. Therefore the
     // model grammar accepts executor-only A2A and local Dream mounts are
     // deliberately rejected rather than projected across the trust boundary.
-    a2a: evidence('crates/platform/config/awaken-config-service/src/managed_model_id.rs', 'A2A runtime'),
+    a2a: a2aModelGrammarEvidence,
     negative: evidence('e2e/managed_dream_e2e.ts', 'completed Dream cannot be canceled'),
   },
   {
     id: 'provider-and-runtime-certification',
     native: evidence('e2e/provider_connection_matrix_real_e2e.mjs', 'AWAKEN_PROVIDER_COMPAT'),
     ...acpPartitions('e2e/acp_runtime_profiles.mjs', 'ACP_RUNTIME_IDS'),
-    a2a: evidence('crates/platform/config/awaken-config-service/src/managed_model_id.rs', 'A2A runtime'),
+    a2a: a2aModelGrammarEvidence,
     negative: evidence('e2e/provider_compat_cases.test.mjs', 'fails before provider I/O'),
   },
 ];

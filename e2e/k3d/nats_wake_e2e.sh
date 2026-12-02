@@ -155,10 +155,7 @@ main() {
   k3d_install_exit_cleanup cleanup
 
   log 'build current scenario host with the production NATS adapter'
-  resolve_cargo_executable awaken-scenario-host awaken-scenario-host --features nats \
-    --snapshot-destination "$RUN_DIR/awaken-server" >/dev/null
-  cp "$DEPLOY_DIR/Dockerfile.server" "$RUN_DIR/Dockerfile"
-  k3d_docker_build --load -q -t "$IMAGE" "$RUN_DIR" >/dev/null
+  k3d_build_scenario_image "$REPO_ROOT" "$IMAGE" --features nats
   IMAGE_BUILT=1
   # Include every imported workload image in admission before cluster effects.
   k3d_ensure_images "$IMAGE" postgres:16 nats:2

@@ -68,10 +68,21 @@ function json(response: ServerResponse, status: number, body?: unknown): void {
   response.end(body === undefined ? undefined : JSON.stringify(body));
 }
 
+function holdPoll(
+  request: IncomingMessage,
+  response: ServerResponse,
+  entered: () => void,
+): void {
+  request.once('close', () => response.destroy());
+  entered();
+}
+
 async function startPeer(): Promise<{
   endpoint: string;
   close: () => Promise<void>;
   crashPoll: Promise<void>;
+  activeCancelPoll: Promise<void>;
+  releaseActiveCancelPoll: () => void;
   completeCrash: () => void;
   sent: SeenMessage[];
   reads: string[];
@@ -89,6 +100,12 @@ async function startPeer(): Promise<{
   let signalCrashPoll!: () => void;
   const crashPoll = new Promise<void>((resolve) => {
     signalCrashPoll = resolve;
+  });
+  let firstActiveCancelPoll = true;
+  let releaseActiveCancelPoll = () => {};
+  let signalActiveCancelPoll!: () => void;
+  const activeCancelPoll = new Promise<void>((resolve) => {
+    signalActiveCancelPoll = resolve;
   });
 
   const server = http.createServer(async (request, response) => {
@@ -188,10 +205,9 @@ async function startPeer(): Promise<{
         return;
       }
       if (get[1] === 'crash-task' && !crashComplete) {
-        signalCrashPoll();
         // Deliberately leave this response open. SIGKILL of the first coordinator
         // tears down the socket after its durable task-reference commit.
-        request.once('close', () => response.destroy());
+        holdPoll(request, response, signalCrashPoll);
         return;
       }
       if (get[1] === 'crash-task') {
@@ -203,6 +219,19 @@ async function startPeer(): Promise<{
         return;
       }
       if (get[1] === 'active-cancel-task') {
+        if (firstActiveCancelPoll) {
+          firstActiveCancelPoll = false;
+          // C1 requires an in-flight GET, beyond an observation that a prior
+          // request completed before interrupt. Future GETs remain ordinary
+          // so this latch cannot hide an unexpected second cancellation.
+          releaseActiveCancelPoll = () => {
+            if (!response.destroyed) {
+              json(response, 200, task('active-cancel-task', 'active-cancel-context', 'working'));
+            }
+          };
+          holdPoll(request, response, signalActiveCancelPoll);
+          return;
+        }
         json(response, 200, task('active-cancel-task', 'active-cancel-context', 'working'));
         return;
       }
@@ -227,6 +256,8 @@ async function startPeer(): Promise<{
     endpoint: `http://127.0.0.1:${address.port}`,
     close: () => closeHttpServer(server),
     crashPoll,
+    activeCancelPoll,
+    releaseActiveCancelPoll: () => releaseActiveCancelPoll(),
     completeCrash: () => {
       crashComplete = true;
     },
@@ -706,6 +737,7 @@ async function main(): Promise<void> {
     for (const database of databases) {
       sqliteExec(database, "UPDATE runtime_dispatch SET lease_until = 0 WHERE status = 'running'");
     }
+    const readsBeforeReplacement = peer.reads.length;
     peer.completeCrash();
     server = spawnServer('config', PORT, environment).server;
     client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: BASE, maxRetries: 0, timeout: 30_000 });
@@ -716,8 +748,9 @@ async function main(): Promise<void> {
       1,
       'replacement did not resend the initial A2A message',
     );
+    // R2: only a poll made after the former Worker exited proves reattachment.
     assert.deepEqual(
-      new Set(peer.reads.filter((id) => id === 'crash-task')),
+      new Set(peer.reads.slice(readsBeforeReplacement)),
       new Set(['crash-task']),
       'every poll addressed the committed task identity',
     );
@@ -817,18 +850,28 @@ async function main(): Promise<void> {
       'active remote cancel',
       'active remote cancellation',
     );
-    await waitForValue(
-      () => [...peer.reads],
-      (reads: string[]) => reads.includes('active-cancel-task'),
-      'active remote task to reach the poll boundary',
-      { timeoutMs: 20_000, pollMs: 25 },
-    );
+    await within(peer.activeCancelPoll, 20_000, 'active remote task to enter its first poll');
     const interrupted = await within(client.beta.sessions.events.send(activeCancelThread, {
       events: [{ type: 'user.interrupt' }],
       betas: BETAS,
     }), 30_000, 'active remote interrupt admission');
     const interruptReceipt = interrupted.data?.[0];
     assert.ok(interruptReceipt && typeof interruptReceipt.id === 'string', 'active interrupt returns one exact receipt');
+    const activeDispatchDatabase = dispatchDatabases(storage).find((database) =>
+      sqliteRows(database, 'SELECT run_id FROM runtime_dispatch WHERE run_id = ?', activeSubmit.runId).length === 1);
+    assert.ok(activeDispatchDatabase, 'the interrupted Run retains its exact Dispatch authority');
+    // C1 must remain true until the exact interrupt revokes the original Run.
+    // The peer then returns Working to the in-flight poll. That value carries
+    // no terminal or quiescence proof, but lets the old HTTP future return.
+    await waitForValue(
+      () => sqliteRows(activeDispatchDatabase,
+        'SELECT cancel_requested FROM runtime_dispatch WHERE run_id = ?',
+        activeSubmit.runId)[0],
+      (row: any) => Number(row?.cancel_requested) === 1,
+      'active interrupt to durably revoke the held remote poll',
+      { timeoutMs: 20_000, pollMs: 25 },
+    );
+    peer.releaseActiveCancelPoll();
     // Active-interrupt decision table: C1 the A2A GET is in flight; C2 the
     // interrupt revokes that claim; C3 no exact physical terminal receipt has
     // closed its slot. C1+C2+C3 => the replacement commits Indeterminate while
@@ -844,11 +887,8 @@ async function main(): Promise<void> {
       'active interrupt receipt to process without inventing remote quiescence',
       { timeoutMs: 30_000 },
     );
-    const activeDispatchDatabase = dispatchDatabases(storage).find((database) =>
-      sqliteRows(database, 'SELECT run_id FROM runtime_dispatch WHERE run_id = ?', activeSubmit.runId).length === 1);
-    assert.ok(activeDispatchDatabase, 'the interrupted Run retains its exact Dispatch authority');
     const activeRunDatabase = sqliteDatabaseForThread(storage, activeCancelThread, 'runtime_state_command');
-    await waitForValue(
+    const parkedAttempt = await waitForValue(
       () => ({
         phase: JSON.parse(String(sqliteRows(activeRunDatabase,
           'SELECT phase FROM runtime_run_record WHERE run_id = ?', activeSubmit.runId)[0]?.phase ?? '{}')).Ended,
@@ -883,6 +923,17 @@ async function main(): Promise<void> {
     await interruptManagedRun(client, terminalCancelThread, 'terminal cancellation');
     await waitForDispatchGone(terminalCancelThread, terminalSubmit.runId);
     assert.ok(!peer.cancels.includes('cancel-terminal-task'));
+    // P1: closed local entry + a committed outbound-only task permits
+    // another Session to use the same Environment Work. C1 remains unknown:
+    // admitting the peer must retain the original occupied Dispatch epoch.
+    const retainedAttempt = sqliteRows(activeDispatchDatabase,
+      'SELECT active_attempt_epoch, active_attempt_closing, cancel_requested FROM runtime_dispatch WHERE run_id = ?',
+      activeSubmit.runId)[0];
+    assert.ok(typeof retainedAttempt?.active_attempt_epoch === 'number');
+    assert.equal(retainedAttempt?.active_attempt_epoch, parkedAttempt.dispatch.active_attempt_epoch);
+    assert.equal(Number(retainedAttempt?.active_attempt_closing), 1);
+    assert.equal(Number(retainedAttempt?.cancel_requested), 1);
+    assert.ok(!peer.cancels.includes('active-cancel-task'));
 
     // 5) Every terminal A2A state and every reply carrier is projected without
     // being collapsed to a false success. These are separate Sessions so their
@@ -1202,66 +1253,54 @@ async function main(): Promise<void> {
       [],
       'F3/E2 retryable resume does not fabricate execution or terminal effects',
     );
-    // 8) Corrupt continuation evidence runs last: each rejected row is retained
-    // under its physical attempt fence and must not starve the independent
-    // cancellation, terminal-carrier, and transport-failure decision rows.
-    await stopServer(server);
-    server = spawnServer('config', PORT, environment).server;
-    client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: BASE, maxRetries: 0, timeout: 30_000 });
-    await waitForPort(PORT, 180_000, server);
-    await publishRemote(peer.endpoint);
-    // A crash may expose old/corrupt continuation data written by a previous
-    // binary or operator. Recovery must never invent a remote identity, switch
-    // endpoint, or silently start a fresh task. Inject the damage directly into
-    // this throwaway durable store: no production-only diagnostic API exists.
-    const corruptions = await Promise.all(
-      ['missing endpoint', 'missing task', 'missing context', 'endpoint mismatch', 'missing reference'].map(async (marker) => {
-        const thread = await createSession(client);
-        const receipt = await sendText(client, thread, 'need remote input');
-        const toolUse = await waitForPendingTool(client, thread, receipt.id);
-        return { marker, thread, toolUseId: toolUse.id };
-      }),
-    );
-    const corruptionKilled = new Promise<void>((resolve) => server.once('exit', () => resolve()));
-    const corruptionThreads = corruptions.map(({ thread }) => thread).sort();
-    // Recovery admission decision table: every created Session committed to the
-    // durable aggregate => all exact ids survive restart; any missing id => fail
-    // before interpreting the separately committed A2A continuation state.
-    assert.deepEqual(persistedSessions(storage, corruptionThreads), corruptionThreads);
-    server.kill('SIGKILL');
-    await corruptionKilled;
-    for (const { marker, thread } of corruptions) {
-      rewriteLatestRemoteOperation(storage, thread, (command) => {
+    // 8) Every corrupt row gets its own throwaway durable store. An
+    // unprovable predecessor intentionally keeps Environment Work, so sharing
+    // env_local's Work store would mask later rows before they entered A2A.
+    const corruptions = [
+      'missing endpoint', 'missing task', 'missing context', 'endpoint mismatch', 'missing reference',
+    ];
+    for (const marker of corruptions) {
+      await stopServer(server);
+      const rowStorage = mkdtempSync(path.join(storage, 'corrupt-a2a-'));
+      const rowEnvironment = { ...environment, SESSION_DEPLOYMENT_STORAGE_DIR: rowStorage };
+      const startRow = async () => {
+        server = spawnServer('config', PORT, rowEnvironment).server;
+        client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: BASE, maxRetries: 0, timeout: 30_000 });
+        await waitForPort(PORT, 180_000, server);
+        // Bind the exact publication on both sides of this same-store restart.
+        // A missing executable catalog would otherwise mask the damaged state.
+        await publishRemote(peer.endpoint);
+      };
+      await startRow();
+      const thread = await createSession(client);
+      const receipt = await sendText(client, thread, 'need remote input');
+      const toolUse = await waitForPendingTool(client, thread, receipt.id);
+      // D1 exact durable Session before crash and after restart -> the same
+      // continuation can reach its damage oracle. D2 missing row -> fail
+      // before interpreting A2A state. No prior scenario can satisfy D1.
+      assert.deepEqual(persistedSessions(rowStorage, [thread]), [thread], marker);
+      const killed = new Promise<void>((resolve) => server.once('exit', () => resolve()));
+      server.kill('SIGKILL');
+      await killed;
+      rewriteLatestRemoteOperation(rowStorage, thread, (command) => {
         if (marker === 'missing endpoint') delete command.action.Set.reference.endpoint;
         else if (marker === 'missing task') delete command.action.Set.reference.task_id;
         else if (marker === 'missing context') delete command.action.Set.reference.context_id;
         else if (marker === 'endpoint mismatch') command.action.Set.reference.endpoint = 'http://127.0.0.1:1';
         else command.action = 'Remove';
       });
-    }
-    server = spawnServer('config', PORT, environment).server;
-    client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: BASE, maxRetries: 0, timeout: 30_000 });
-    await waitForPort(PORT, 180_000, server);
-    assert.deepEqual(persistedSessions(storage, corruptionThreads), corruptionThreads);
-    // Restore the exact publication first so each request reaches the damaged
-    // A2A continuation boundary. Otherwise the publication's correct 503 masks
-    // every corruption case and the test proves only fail-closed startup.
-    await publishRemote(peer.endpoint);
-    for (const { marker, thread, toolUseId } of corruptions) {
+      await startRow();
+      assert.deepEqual(persistedSessions(rowStorage, [thread]), [thread], marker);
       if (marker === 'missing reference') {
-        await expectRemovedOperationToFail(client, thread, marker, toolUseId);
+        await expectRemovedOperationToFail(client, thread, marker, toolUse.id);
       } else {
         await expectCorruptAcceptedOperationToRemainUnconfirmed(
-          client,
-          storage,
-          thread,
-          marker,
-          toolUseId,
+          client, rowStorage, thread, marker, toolUse.id,
         );
       }
     }
     assert.ok(
-      !peer.sent.some((message) => corruptions.some(({ marker }) => message.text === marker)),
+      !peer.sent.some((message) => corruptions.some((marker) => message.text === marker)),
       'invalid durable continuations never reached the remote peer',
     );
     console.log(

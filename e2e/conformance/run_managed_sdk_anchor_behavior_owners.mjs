@@ -24,35 +24,68 @@ const {
 // after one fails makes the gate report the complete compatibility frontier in
 // one invocation; it does not introduce another operation or behavior list.
 const anchorFailures = [];
-for (const [index, anchor] of matrix.entries()) {
-  const sdk = installedPackage(anchor.module);
-  console.log(
-    `[managed-sdk anchor ${index + 1}/${matrix.length}] ${anchor.role} ${sdk.version}`,
-  );
-  try {
-    await new Promise((resolveAnchor, rejectAnchor) => {
-      const child = spawn(process.execPath, [runner], {
-        env: {
-          ...baseEnvironment,
-          ANTHROPIC_SDK_RUNTIME_PACKAGE_ROOT: sdk.root,
-          AWAKEN_MANAGED_SDK_EXPECTED_VERSION: sdk.version,
-          AWAKEN_MANAGED_SDK_HISTORICAL_SUBSET:
-            anchor.role === 'current_oracle' ? '0' : '1',
-        },
-        stdio: 'inherit',
+const rawAnchorJobs = process.env.AWAKEN_SDK_ANCHOR_JOBS?.trim();
+const anchorJobs = rawAnchorJobs
+  ? Math.max(1, Math.min(matrix.length, Number.parseInt(rawAnchorJobs, 10) || 1))
+  : Math.min(3, matrix.length);
+const buffered = anchorJobs > 1;
+const rawBasePort = Number.parseInt(baseEnvironment.E2E_PORT ?? '', 10);
+const anchorBasePort = Number.isInteger(rawBasePort) && rawBasePort >= 20_000
+  && rawBasePort + matrix.length * 100 <= 30_000
+  ? rawBasePort
+  : 25_000;
+let nextAnchor = 0;
+
+const runAnchorWorker = async () => {
+  while (true) {
+    const index = nextAnchor;
+    if (index >= matrix.length) return;
+    nextAnchor += 1;
+    const anchor = matrix[index];
+    const sdk = installedPackage(anchor.module);
+    const header = `[managed-sdk anchor ${index + 1}/${matrix.length}] ${anchor.role} ${sdk.version}`;
+    if (!buffered) console.log(header);
+    const anchorPort = anchorBasePort + index * 100;
+    try {
+      const output = await new Promise((resolveAnchor, rejectAnchor) => {
+        const child = spawn(process.execPath, [runner], {
+          env: {
+            ...baseEnvironment,
+            ...(buffered
+              ? {
+                  E2E_PORT: String(anchorPort),
+                  E2E_WORKER_PORT: String(anchorPort + 50),
+                }
+              : {}),
+            ANTHROPIC_SDK_RUNTIME_PACKAGE_ROOT: sdk.root,
+            AWAKEN_MANAGED_SDK_EXPECTED_VERSION: sdk.version,
+            AWAKEN_MANAGED_SDK_HISTORICAL_SUBSET:
+              anchor.role === 'current_oracle' ? '0' : '1',
+          },
+          stdio: buffered ? ['ignore', 'pipe', 'pipe'] : 'inherit',
+        });
+        let captured = '';
+        if (buffered) {
+          child.stdout?.on('data', (chunk) => { captured += chunk.toString('utf8'); });
+          child.stderr?.on('data', (chunk) => { captured += chunk.toString('utf8'); });
+        }
+        child.once('error', rejectAnchor);
+        child.once('close', (status, signal) => {
+          if (buffered) process.stdout.write(`\n${header}\n${captured}`);
+          if (signal) rejectAnchor(new Error(`${anchor.id}: behavior owners terminated by ${signal}`));
+          else if (status !== 0) {
+            rejectAnchor(new Error(`${anchor.id}: behavior owners exited with status ${status}`));
+          } else resolveAnchor(captured);
+        });
       });
-      child.once('error', rejectAnchor);
-      child.once('close', (status, signal) => {
-        if (signal) rejectAnchor(new Error(`${anchor.id}: behavior owners terminated by ${signal}`));
-        else if (status !== 0) {
-          rejectAnchor(new Error(`${anchor.id}: behavior owners exited with status ${status}`));
-        } else resolveAnchor();
-      });
-    });
-  } catch (error) {
-    anchorFailures.push(error);
+      void output;
+    } catch (error) {
+      anchorFailures.push(error);
+    }
   }
-}
+};
+
+await Promise.all(Array.from({ length: anchorJobs }, () => runAnchorWorker()));
 
 if (anchorFailures.length > 0) {
   throw new AggregateError(

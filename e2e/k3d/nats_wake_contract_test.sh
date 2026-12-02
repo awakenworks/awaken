@@ -128,6 +128,14 @@ IMAGE_BUILT=0 PF_PID="" MONITOR_PID=""
 # N18 two runs keep separate immutable deployment inputs. The actual Kustomize
 # transformer replaces only the scenario image; Postgres/NATS and base files
 # remain canonical. No cluster is contacted by `kubectl kustomize`.
+# N26 all deterministic Brain overlays inherit the same explicit fixture tier.
+# A missing tier selects nested OS-native isolation before any dispatch test.
+assert_fixture_workdir() {
+  local rendered="$1"
+  [[ "$(grep -c 'name: SESSION_DEPLOYMENT_SANDBOX_TIER$' "$rendered")" = 1 ]]
+  grep -A 1 'name: SESSION_DEPLOYMENT_SANDBOX_TIER$' "$rendered" \
+    | grep -Eq '^ +value: local$'
+}
 for CLUSTER in awaken-nats-first awaken-nats-second; do
   RUN_DIR=$(mktemp -d "$TEST_ROOT/overlay.XXXXXX")
   render_overlay
@@ -137,6 +145,11 @@ for CLUSTER in awaken-nats-first awaken-nats-second; do
   grep -Fq 'image: postgres:16' "$RUN_DIR/rendered.yaml"
   grep -Fq 'image: nats:2' "$RUN_DIR/rendered.yaml"
   grep -Fq 'containerPort: 8222' "$RUN_DIR/rendered.yaml"
+  assert_fixture_workdir "$RUN_DIR/rendered.yaml"
+done
+for overlay in cold-start failover worker-failover; do
+  kubectl kustomize "$DEPLOY_DIR/$overlay" >"$TEST_ROOT/$overlay.yaml"
+  assert_fixture_workdir "$TEST_ROOT/$overlay.yaml"
 done
 
 # N25 a failed canonical base render must stop before publishing an overlay,
@@ -171,26 +184,74 @@ curl_status=0
 printf 'broken' > "$TEST_ROOT/broker.json"
 ! wait_nats '' 1 >/dev/null 2>&1
 
-# N24 execute the real main/EXIT composition in a fresh shell (testing a shell
-# function under `!` would disable its errexit). A failed canonical snapshot
-# must preserve status 27, never build an image or create/delete a cluster, and
-# remove its private run directory. The resolver owns concurrent Cargo safety;
-# this row locks the production runner onto that snapshot entrypoint.
-status=0
-bash -s -- "$REPO_ROOT" "$TEST_ROOT" > "$TEST_ROOT/main.log" 2>&1 <<'MAIN_PROBE' || status=$?
+# N24/N27-N31 run the real main or shared image builder in a fresh shell.
+# Host, Hand or hash failure keeps its status, removes the private context
+# and reaches no Docker work. Image failure reaches only the checked build.
+# Both successful feature selections build once and remove their context.
+mkdir -p "$TEST_ROOT/fixture-repo/deploy/images/sandbox"
+cat >"$TEST_ROOT/fixture-repo/deploy/images/sandbox/stage-binary.sh" <<'HAND_PROBE'
+#!/usr/bin/env bash
+[[ "$#" = 2 && "$1" = "$(cat "$probe_root/context")/awaken-sandbox" && "$2" = hand ]] || exit 99
+if [[ "$row" = hand ]]; then exit 29; fi
+printf '%s\n' fixture-hand >"$1"
+HAND_PROBE
+chmod +x "$TEST_ROOT/fixture-repo/deploy/images/sandbox/stage-binary.sh"
+for row in host hand hash image nats default; do
+  case "$row" in
+    host) expected_status=27 ;;
+    hand) expected_status=29 ;;
+    hash) expected_status=30 ;;
+    image) expected_status=31 ;;
+    *) expected_status=0 ;;
+  esac
+  rm -f -- "$TEST_ROOT/builder-called"
+  status=0
+  bash -s -- "$REPO_ROOT" "$TEST_ROOT" "$row" >"$TEST_ROOT/main-$row.log" 2>&1 <<'MAIN_PROBE' || status=$?
 set -euo pipefail
 source "$1/e2e/k3d/nats_wake_e2e.sh"
-probe_root="$2"
+export probe_root="$2" row="$3"
+REPO_ROOT="$probe_root/fixture-repo"
 k3d_admit_or_exit() { :; }
 resolve_cargo_executable() {
-  printf '%s\n' "$RUN_DIR" > "$probe_root/allocated"
-  [[ "$*" = "awaken-scenario-host awaken-scenario-host --features nats --snapshot-destination $RUN_DIR/awaken-server" ]] || return 99
-  return 27
+  printf '%s\n' "$RUN_DIR" >"$probe_root/allocated"
+  local snapshot="${@: -1}"
+  local expected=(awaken-scenario-host awaken-scenario-host)
+  if [[ "$row" != default ]]; then expected+=(--features nats); fi
+  expected+=(--snapshot-destination "$snapshot")
+  [[ "$*" = "${expected[*]}" && "$snapshot" = */awaken-server ]] || return 99
+  printf '%s\n' "${snapshot%/awaken-server}" >"$probe_root/context"
+  if [[ "$row" = host ]]; then return 27; fi
+  printf '%s\n' fixture-host >"$snapshot"
 }
-k3d_docker_build() { touch "$probe_root/unexpected-build"; return 99; }
+sha256sum() {
+  if [[ "$#" = 0 ]]; then command sha256sum; return; fi
+  local context
+  context=$(cat "$probe_root/context")
+  [[ "$#" = 2 && "$1" = "$context/awaken-server" && "$2" = "$context/awaken-sandbox" ]] || return 99
+  if [[ "$row" = hash ]]; then return 30; fi
+  command sha256sum "$@"
+}
+k3d_docker_build() {
+  local context
+  context=$(cat "$probe_root/context")
+  [[ "$*" = "--load -q --target scenario-with-hand -t $IMAGE -f $REPO_ROOT/deploy/k3d/Dockerfile.server $context" \
+    && "$(cat "$context/awaken-server")" = fixture-host && "$(cat "$context/awaken-sandbox")" = fixture-hand ]] || return 99
+  printf '%s\n' built >>"$probe_root/builder-called"
+  if [[ "$row" = image ]]; then return 31; fi
+}
+k3d_create_cluster() { touch "$probe_root/unexpected-cluster"; return 99; }
 k3d_delete_cluster() { touch "$probe_root/unexpected-delete"; return 99; }
-main 2
+case "$row" in
+  nats) IMAGE=fixture:exact; k3d_build_scenario_image "$REPO_ROOT" "$IMAGE" --features nats ;;
+  default) IMAGE=fixture:exact; k3d_build_scenario_image "$REPO_ROOT" "$IMAGE" ;;
+  *) main 2 ;;
+esac
 MAIN_PROBE
-[[ "$status" = 27 && ! -e "$TEST_ROOT/unexpected-build" && ! -e "$TEST_ROOT/unexpected-delete" ]]
-[[ ! -e "$(cat "$TEST_ROOT/allocated")" ]]
+  [[ "$status" = "$expected_status" && ! -e "$TEST_ROOT/unexpected-cluster" && ! -e "$TEST_ROOT/unexpected-delete" ]]
+  [[ ! -e "$(cat "$TEST_ROOT/allocated")" && ! -e "$(cat "$TEST_ROOT/context")" ]]
+  case "$row" in
+    image|nats|default) [[ "$(cat "$TEST_ROOT/builder-called")" = built ]] ;;
+    *) [[ ! -e "$TEST_ROOT/builder-called" ]] ;;
+  esac
+done
 echo 'OK - NATS admission, receipt, SQL, isolation and cleanup rules hold.'

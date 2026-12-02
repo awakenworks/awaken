@@ -16,6 +16,7 @@ import {
   listManagedSessionEvents,
   managedFileUploadForm,
   retryableReadStatus,
+  runCleanupSteps,
   waitForSessionCustomToolBoundary,
   waitForSessionEventReceipt,
   waitForValue,
@@ -243,27 +244,28 @@ async function sendAndWaitForAgentMarker(
   assert.equal(receipt.data?.length, 1, `one exact Event receipt for ${marker}`);
   const receiptId = receipt.data?.[0]?.id;
   assert.equal(typeof receiptId, 'string', `SDK receipt id for ${marker}`);
-  onAccepted?.(receiptId as string);
-  const observation = await waitForSessionEventReceipt(
-    client,
-    sessionId,
-    receiptId,
-    BETAS,
-    ({ delta }: { delta: any[] }) => hasCompletedProviderMarker(delta, marker)
-      || (observeTerminalFailure && Boolean(failedTurn(delta))),
-    `Event ${marker} receipt to reach its exact Provider marker and later idle`,
-    {
-      timeoutMs,
-      pollMs: 500,
-      // Failover receipt observation is idempotent. A replacement replica may
-      // correctly reject one mixed committed-prefix read with 503; retry that
-      // read under the same exact receipt.
-      retryReadError: (error: unknown) => retryableReadStatus(error) !== null,
-      preferStream: true,
-    },
-  );
-  const observedAt = performance.now();
-  return { ...observation, elapsed: observedAt - started, admissionMs: acceptedAt - started, observationMs: observedAt - acceptedAt };
+  let outcome = 'rejected';
+  try {
+    onAccepted?.(receiptId as string);
+    const observation = await waitForRecentSessionEventReceipt(
+      client, sessionId, receiptId, marker, timeoutMs, observeTerminalFailure,
+    );
+    const observedAt = performance.now();
+    outcome = 'fulfilled';
+    return { ...observation, elapsed: observedAt - started, admissionMs: acceptedAt - started, observationMs: observedAt - acceptedAt };
+  } finally {
+    // Shared receipt evidence for a single turn or a fleet phase. Record only
+    // coordinates, so diagnosis can bind the failure without copying Events.
+    const evidence = process.env.ADR71_EVIDENCE_DIR;
+    if (evidence) {
+      try {
+        appendFileSync(resolve(evidence, 'event-receipts.jsonl'),
+          JSON.stringify({ sessionId, marker, receiptId, outcome }) + '\n');
+      } catch (error) {
+        console.error('unable to write exact Event receipt evidence:', error);
+      }
+    }
+  }
 }
 
 function failedTurn(events: any[]) {
@@ -280,17 +282,21 @@ export async function waitForRecentSessionEventReceipt(
   receiptId: string,
   marker: string,
   timeoutMs: number,
+  observeTerminalFailure = false,
 ) {
   return waitForSessionEventReceipt(
     client,
     sessionId,
     receiptId,
     BETAS,
-    ({ delta }: { delta: any[] }) => hasCompletedProviderMarker(delta, marker),
+    ({ delta }: { delta: any[] }) => hasCompletedProviderMarker(delta, marker)
+      || (observeTerminalFailure && Boolean(failedTurn(delta))),
     `Event ${marker} receipt to reach its exact Provider marker and later idle`,
     {
       timeoutMs,
       pollMs: 500,
+      // Retry a replacement replica's transient committed-prefix read under
+      // the same exact receipt.
       retryReadError: (error: unknown) => retryableReadStatus(error) !== null,
       preferStream: true,
     },
@@ -441,12 +447,16 @@ export async function verifyFirstMessageWorkerGap(
   // F6 F4/F5 plus the new eligible Worker -> the original empty Session reaches
   // idle before sending; the other settles its already accepted first Event.
   // Each outcome belongs to the original Session and admits exactly one turn.
+  const failures: unknown[] = [];
   try {
     await sendFirstMessageAfterPreparation(client, empty);
     await settleFirstMessage(client, early, accepted, FIRST_EARLY_MARKER);
-  } finally {
-    await disposeFixtureSessions([empty, early], (id) => client.beta.sessions.delete(id, { betas: BETAS }));
+  } catch (error) {
+    failures.push(error);
   }
+  await runCleanupSteps([
+    () => disposeFixtureSessions([empty, early], (id) => client.beta.sessions.delete(id, { betas: BETAS })),
+  ], failures);
 }
 
 async function bootstrap(base: string) {
@@ -935,6 +945,19 @@ export async function disposeFixtureSessions(
   assert.deepEqual(failures, [], 'every temporary batch Session accepted terminal disposal');
 }
 
+async function observeFleetTurns(
+  client: Anthropic, sessions: string[], markers: string[], timeoutMs: number,
+) {
+  // Join the independent observations with their original deadlines before
+  // fixture cleanup. Failure still prevents the next phase from sending.
+  const results = await Promise.allSettled(sessions.map((sessionId, index) =>
+    sendAndWaitForAgentMarker(client, sessionId, markers[index], timeoutMs)));
+  return results.map((result) => {
+    if (result.status === 'rejected') throw result.reason;
+    return result.value;
+  });
+}
+
 async function batch(
   base: string,
   originalSessionId: string,
@@ -960,8 +983,7 @@ async function batch(
     originalSessionId,
     ...auxiliarySessions,
   ];
-  const observations = await Promise.all(markers.map((marker, index) =>
-    sendAndWaitForAgentMarker(client, sessions[index], marker, 240_000)));
+  const observations = await observeFleetTurns(client, sessions, markers, 240_000);
   for (let index = 0; index < markers.length; index += 1) {
     const marker = markers[index];
     assertProviderResponseCount(observations[index].events, marker);
@@ -1146,8 +1168,8 @@ async function load(base: string) {
   // public read path has recovered before measuring fresh Pod realization.
   await awaitResponsivePublicReads(managed, sessions);
   const coldMarkers = sessions.map((_, index) => `ADR71-COLD-${Date.now()}-${index}`);
-  const coldObservations = await Promise.all(sessions.map((sessionId, index) =>
-    sendAndWaitForAgentMarker(managed, sessionId, coldMarkers[index], coldStartLimit)));
+  const coldObservations =
+    await observeFleetTurns(managed, sessions, coldMarkers, coldStartLimit);
   const coldElapsed = Math.max(...coldObservations.map((observation) => observation.elapsed));
   console.log(`COLD AUDIT ${JSON.stringify(coldObservations.map((observation, index) => ({
     session: index,
@@ -1184,7 +1206,17 @@ async function load(base: string) {
       writeFileSync(marker, new Date().toISOString() + '\n');
     }
     const latencies: number[] = [];
-    const samples: { marker: string; admissionMs: number; observationMs: number }[] = [];
+    const samples: {
+      marker: string;
+      sessionId: string;
+      receiptId: string;
+      scheduledAtUnixMs: number;
+      acceptedAtUnixMs: number;
+      observedAtUnixMs: number;
+      processedAt: string;
+      admissionMs: number;
+      observationMs: number;
+    }[] = [];
     async function send(index: number, scheduledAt = performance.now()) {
         const clientIndex = index % concurrency;
         const receipt = await managed.beta.sessions.events.send(sessions[clientIndex], {
@@ -1195,9 +1227,10 @@ async function load(base: string) {
         assert.equal(receipt.data?.length, 1, `one exact Event receipt for ${markers[index]}`);
         const receiptId = receipt.data?.[0]?.id;
         assert.equal(typeof receiptId, 'string', `SDK receipt id for ${markers[index]}`);
+        let observation;
         if (wakeMarker) {
           const marker = markers[index];
-          await waitForSessionEventReceipt(
+          observation = await waitForSessionEventReceipt(
             managed, sessions[clientIndex], receiptId, BETAS,
             ({ delta }: { delta: any[] }) => {
               if (hasCompletedProviderMarker(delta, marker)) return true;
@@ -1215,14 +1248,23 @@ async function load(base: string) {
             { timeoutMs: 120_000, pollMs: 3_000, retryReadError: (error: unknown) => retryableReadStatus(error) !== null },
           );
         } else {
-          await waitForRecentSessionEventReceipt(
+          observation = await waitForRecentSessionEventReceipt(
             managed, sessions[clientIndex], receiptId, markers[index], 300_000,
           );
         }
         const observedAt = performance.now();
         const elapsed = observedAt - scheduledAt;
         latencies.push(elapsed);
-        samples.push({ marker: markers[index], admissionMs: acceptedAt - scheduledAt, observationMs: observedAt - acceptedAt });
+        // Wall-clock coordinates are only for joining local fixture evidence.
+        // Qualification continues to measure the same full monotonic elapsed.
+        samples.push({
+          marker: markers[index], sessionId: sessions[clientIndex], receiptId,
+          scheduledAtUnixMs: performance.timeOrigin + scheduledAt,
+          acceptedAtUnixMs: performance.timeOrigin + acceptedAt,
+          observedAtUnixMs: performance.timeOrigin + observedAt,
+          processedAt: observation.receiptEvent.processed_at,
+          admissionMs: acceptedAt - scheduledAt, observationMs: observedAt - acceptedAt,
+        });
     }
     async function runClient(clientIndex: number) {
       // awaken-allow(wait): pace benchmark arrivals on each Session according to the configured schedule.

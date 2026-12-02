@@ -57,12 +57,17 @@ done
 ! grep -q 'ADR71_REUSE_IMAGE\|--ensure-hand' "$REPO_ROOT/e2e/k3d/distributed_control_e2e.sh"
 grep -Fq "import('@anthropic-ai/sdk')" "$REPO_ROOT/e2e/k3d/distributed_control_e2e.sh"
 grep -Fq 'npm ci --prefix e2e' "$REPO_ROOT/e2e/k3d/distributed_control_e2e.sh"
-# Q3 the Control executable comes from its Worker-free process package;
-# resolving the old CLI target would either fail or reopen the broad closure.
-grep -Fq 'CONTROL_BIN=$(resolve_cargo_executable awaken-control-process awaken-control)' \
-  "$REPO_ROOT/e2e/k3d/distributed_control_e2e.sh"
-grep -Fq 'COORDINATOR_BIN=$(resolve_cargo_executable awaken-coordinator-process awaken-coordinator --features container-k8s)' \
-  "$REPO_ROOT/e2e/k3d/distributed_control_e2e.sh"
+# Q3 each source-built role uses its exact package and locked release profile
+# at the latency gate. The original Control package stays Worker-free, and
+# only Coordinator and Worker select the Kubernetes implementation feature.
+for role in \
+  'awaken-control-process awaken-control --release --locked' \
+  'awaken-coordinator-process awaken-coordinator --release --locked --features container-k8s' \
+  'awaken-worker awaken-worker --release --locked --features container-k8s' \
+  'awaken-scenario-host awaken-scenario-host --release --locked'
+do
+  grep -Fq "resolve_cargo_executable $role" "$REPO_ROOT/e2e/k3d/distributed_control_e2e.sh"
+done
 grep -Fq 'if [[ -n "${ADR71_DISPATCH_WAKE_BENCHMARK:-}$ROLLING_LEGACY_IMAGE" && -n "${ADR71_CACHED_SANDBOX_IMAGE:-}" ]]; then' \
   "$REPO_ROOT/e2e/k3d/distributed_control_e2e.sh"
 grep -Fq 'SANDBOX_BUILD_IMAGE="${ADR71_SANDBOX_BUILD_IMAGE:-awaken-sandbox:local}"' \
@@ -274,7 +279,35 @@ grep -q 'type: RuntimeDefault' "$RENDERED"
 ! grep -q 'allowPrivilegeEscalation: true' "$RENDERED"
 ! grep -q 'type: Unconfined' "$RENDERED"
 grep -q 'sandbox_tier = "k8s"' "$RENDERED"
-grep -q 'k8s_namespace = "awaken-adr71"' "$RENDERED"
+# D5 namespace rule: the fixture applies both roles in its one runtime
+# namespace. Coordinator's broker grants only its configured Sandbox
+# namespace, so leaving its field unset falls back to default and rejects the
+# Worker's first retained PVC. Both roles and Worker registration must receive
+# the same fixture input through the existing overlay pipeline.
+python3 - "$RENDERED" <<'PY'
+from pathlib import Path
+import re
+import sys
+import textwrap
+import tomllib
+
+manifest = Path(sys.argv[1]).read_text()
+
+def deployment_config(role):
+    pattern = rf"^  {role}[.]toml: \|[-+]?\n((?:^    [^\n]*\n|^\n)+)"
+    block = re.search(pattern, manifest, re.MULTILINE)
+    assert block, f"missing rendered {role}.toml"
+    return tomllib.loads(textwrap.dedent(block.group(1)))
+
+namespace = "__AWAKEN_RUNTIME_NAMESPACE__"
+coordinator = deployment_config("coordinator")
+worker = deployment_config("worker")
+assert coordinator["k8s_namespace"] == namespace
+assert coordinator["worker_kubernetes"]["namespace"] == namespace
+assert worker["k8s_namespace"] == namespace
+PY
+grep -Fq '| sed "s/__AWAKEN_RUNTIME_NAMESPACE__/$NS/g"' \
+  "$REPO_ROOT/e2e/k3d/distributed_control_e2e.sh"
 ! grep -q 'k8s_memoryd_image' "$RENDERED"
 [[ "$(grep -o '__AWAKEN_SANDBOX_IMAGE__' "$RENDERED" | wc -l)" -eq 1 ]]
 ! grep -q 'container_image = "awaken-sandbox:local"' "$RENDERED"
@@ -728,6 +761,8 @@ grep -Fq 'AND generation=2' <<<"$STAGE11D"
 grep -Fq '[ "$CHECKPOINT_B_REGISTERED" = 0 ]' <<<"$STAGE11D"
 grep -Fq 'int(restarts)==int(count)+2' <<<"$STAGE11D"
 grep -Fq 'k3d_delete_exact_pod "$CLUSTER" "$NS" "$CHECKPOINT_SOURCE_POD" "$CHECKPOINT_SOURCE_UID" "$CHECKPOINT_SOURCE_RV"' <<<"$STAGE11D"
+grep -Fq 'wait_checkpoint_source_closed "$CHECKPOINT_SOURCE_POD" "$CHECKPOINT_SOURCE_UID"' <<<"$STAGE11D"
+grep -Fq 'verify_checkpoint_claim "$CHECKPOINT_SOURCE_CLAIM" "$CHECKPOINT_SOURCE_CLAIM_UID"' <<<"$STAGE11D"
 grep -Fq 'verify_checkpoint_repository "$CHECKPOINT_SOURCE_REPLACEMENT" "$CHECKPOINT_SOURCE_NEW_UID" "$CHECKPOINT_SOURCE_COMMIT"' <<<"$STAGE11D"
 grep -Fq "'{aggregate,environment_materialization,origin,kind}'" <<<"$STAGE11D"
 ! grep -Eq '\b(INSERT|UPDATE|DELETE FROM)\b|--force|delete pvc|has_source[[:space:]]*=' <<<"$STAGE11D"

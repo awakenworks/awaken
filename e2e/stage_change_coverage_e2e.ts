@@ -15,8 +15,9 @@
 // G3=!C1|failure|uncovered=>E3.
 
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 // @ts-ignore -- shared JavaScript fixture intentionally serves TS scenarios.
@@ -217,7 +218,7 @@ const obligations: Obligation[] = [
   { id: 'D7-A08c', stage: '7 remote A2A attempt', behavior: 'cancellation does not re-cancel an already-terminal remote task', scenario: 'remote_attempt' },
   { id: 'D7-A09', stage: '7 remote A2A attempt', behavior: 'remote coordinated child input-required resumes through its exact pending ticket', scenario: 'remote_child_lifecycle' },
   { id: 'D7-A10', stage: '7 remote A2A attempt', behavior: 'remote child working state is polled to a terminal result', scenario: 'remote_child_lifecycle' },
-  { id: 'D7-A11', stage: '7 remote A2A attempt', behavior: 'parent interrupt cancels the pinned remote child task exactly once', scenario: 'remote_child_lifecycle' },
+  { id: 'D7-A11', stage: '7 remote A2A attempt', behavior: 'parent interrupt preserves the occupied remote child outcome as unknown and cancels a quiesced child by its pinned task exactly once', scenario: 'remote_child_lifecycle' },
   { id: 'D7-A12', stage: '7 remote A2A attempt', behavior: 'remote child 5xx fails closed without a fabricated result', scenario: 'remote_child_lifecycle' },
 
   { id: 'D7-ACP-01', stage: '7 governed ACP attempt', behavior: 'ACP permission asks use the Session policy and commit a durable resume ticket', scenario: 'acp_permission' },
@@ -367,7 +368,7 @@ function createScenarioPostgresDatabase(
 }
 
 const STAGE_PORT_FIRST = 12_000;
-const STAGE_PORT_COUNT = 15_000;
+const STAGE_PORT_COUNT = 7_500;
 
 async function canBind(port: number): Promise<boolean> {
   return new Promise((resolve, reject) => {
@@ -430,49 +431,142 @@ async function main(): Promise<void> {
   // before handing it to a child. PID-derived fixed blocks can alias and also
   // collide with unrelated host services during concurrent CI/local runs.
   const nextStagePort = stagePortAllocator();
-  const passed = new Set<string>();
-  try {
-    for (const [index, scenario] of selectedScenarios.entries()) {
-      console.log(`\n[stage-e2e ${firstScenario + index + 1}/${scenarios.length}] ${scenario.id}`);
-      const infrastructureGap = unavailableOptionalInfrastructure(scenario);
-      if (infrastructureGap) {
-        console.log(`  explicit infrastructure gap: ${infrastructureGap}`);
-        continue;
-      }
-      const port = await nextStagePort();
-      const workerPort = await nextStagePort();
-      const configPort = await nextStagePort();
-      // PostgreSQL fixture isolation decision table. Causes: C1=scenario owns
-      // PostgreSQL state; C2=another scenario ran earlier; C3=the daemon
-      // container is reusable. Effects: E1=C1 creates one fresh database before
-      // process startup; E2=C1+C2 cannot observe installation identity or rows
-      // from the predecessor; E3=!C1 creates no database. Constraint: reuse the
-      // daemon only, never a database or installation authority. Rules:
-      // P1=C1=>E1; P2=C1+C2+C3=>E1+E2; P3=!C1=>E3.
-      const postgresUrl = scenario.postgres
-        ? createScenarioPostgresDatabase(postgres, scenario.id)
-        : undefined;
-      const environment = {
-        ...withoutAmbientProviderKeys(process.env),
-        E2E_PORT: String(port),
-        E2E_WORKER_PORT: String(workerPort),
-        E2E_CONFIG_PORT: String(configPort),
-        ...(scenario.postgres
-          ? {
-              SESSION_DEPLOYMENT_DATABASE_URL: postgresUrl,
-              AWAKEN_E2E_POSTGRES_CONTAINER: postgres.container,
-            }
-          : {}),
-        ...scenario.environment,
-      };
-      const result = spawnSync(process.execPath, [scenario.file], {
+  let portAllocationChain = Promise.resolve();
+  const allocateThreePorts = (): Promise<[number, number, number]> => {
+    const task = portAllocationChain.then(async () => {
+      const p1 = await nextStagePort();
+      const p2 = await nextStagePort();
+      const p3 = await nextStagePort();
+      return [p1, p2, p3] as [number, number, number];
+    });
+    portAllocationChain = task.then(() => undefined, () => undefined);
+    return task;
+  };
+  const rawJobs = process.env.AWAKEN_STAGE_E2E_JOBS?.trim();
+  const defaultJobs = Math.min(4, Math.max(2, Math.floor((os.availableParallelism?.() ?? 4) / 6)));
+  const maxJobs = rawJobs
+    ? Math.max(1, Math.min(8, Number.parseInt(rawJobs, 10) || 1))
+    : defaultJobs;
+  const maxContainerJobs = 1;
+  let activeContainers = 0;
+  const containerWaiters: Array<() => void> = [];
+  const acquireContainerSlot = async (): Promise<void> => {
+    if (activeContainers < maxContainerJobs) {
+      activeContainers += 1;
+      return;
+    }
+    await new Promise<void>((resolve) => containerWaiters.push(resolve));
+  };
+  const releaseContainerSlot = (): void => {
+    const next = containerWaiters.shift();
+    if (next) {
+      next();
+      return;
+    }
+    activeContainers -= 1;
+  };
+
+  const runScenarioProcess = (
+    args: string[],
+    environment: NodeJS.ProcessEnv,
+    buffered: boolean,
+  ): Promise<{ status: number | null; signal: NodeJS.Signals | null; output: string }> => (
+    new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, args, {
         cwd: ROOT,
         env: environment,
-        stdio: 'inherit',
+        stdio: buffered ? ['ignore', 'pipe', 'pipe'] : 'inherit',
       });
-      assert.equal(result.status, 0, `${scenario.id} failed with status ${result.status}`);
-      passed.add(scenario.id);
+      let output = '';
+      if (buffered) {
+        child.stdout?.on('data', (chunk) => { output += chunk.toString('utf8'); });
+        child.stderr?.on('data', (chunk) => { output += chunk.toString('utf8'); });
+      }
+      child.once('error', reject);
+      child.once('close', (status, signal) => resolve({ status, signal, output }));
+    })
+  );
+
+  const passed = new Set<string>();
+  const buffered = maxJobs > 1;
+  let nextIndex = 0;
+  let firstError: Error | null = null;
+  const runWorker = async (): Promise<void> => {
+    while (firstError === null) {
+      const index = nextIndex;
+      if (index >= selectedScenarios.length) return;
+      nextIndex += 1;
+      const scenario = selectedScenarios[index];
+      const header = `[stage-e2e ${firstScenario + index + 1}/${scenarios.length}] ${scenario.id}`;
+      if (!buffered) console.log(`\n${header}`);
+      const infrastructureGap = unavailableOptionalInfrastructure(scenario);
+      if (infrastructureGap) {
+        console.log(`${buffered ? `\n${header}\n` : ''}  explicit infrastructure gap: ${infrastructureGap}`);
+        continue;
+      }
+      const needsContainer =
+        scenario.environment?.AWAKEN_E2E_REQUIRE_CONTAINER === '1'
+        || scenario.id === 'session_environment_faults'
+        || scenario.id === 'container_provider_config';
+      if (needsContainer) await acquireContainerSlot();
+      try {
+        const [port, workerPort, configPort] = await allocateThreePorts();
+        // PostgreSQL fixture isolation decision table. Causes: C1=scenario owns
+        // PostgreSQL state; C2=another scenario ran earlier; C3=the daemon
+        // container is reusable. Effects: E1=C1 creates one fresh database before
+        // process startup; E2=C1+C2 cannot observe installation identity or rows
+        // from the predecessor; E3=!C1 creates no database. Constraint: reuse the
+        // daemon only, never a database or installation authority. Rules:
+        // P1=C1=>E1; P2=C1+C2+C3=>E1+E2; P3=!C1=>E3.
+        const postgresUrl = scenario.postgres
+          ? createScenarioPostgresDatabase(postgres, scenario.id)
+          : undefined;
+        const environment = {
+          ...withoutAmbientProviderKeys(process.env),
+          E2E_PORT: String(port),
+          E2E_WORKER_PORT: String(workerPort),
+          E2E_CONFIG_PORT: String(configPort),
+          ...(scenario.postgres
+            ? {
+                SESSION_DEPLOYMENT_DATABASE_URL: postgresUrl,
+                AWAKEN_E2E_POSTGRES_CONTAINER: postgres.container,
+              }
+            : {}),
+          ...scenario.environment,
+        };
+        // Process-launch rules: R1 a .ts scenario gets the pinned loader for
+        // this Node process, resolved from e2e even though cwd is the repo root.
+        // R2 a .mjs scenario runs on plain Node. Neither rule exports a loader
+        // to descendants such as pnpm, which handles absent optional hooks itself.
+        const args = scenario.file.endsWith('.ts')
+          ? ['--import', import.meta.resolve('tsx'), scenario.file]
+          : [scenario.file];
+        const result = await runScenarioProcess(args, environment, buffered);
+        if (buffered) {
+          process.stdout.write(`\n${header}\n${result.output}`);
+        }
+        assert.equal(
+          result.status,
+          0,
+          `${scenario.id} failed with status ${result.status ?? result.signal}`,
+        );
+        passed.add(scenario.id);
+      } catch (error) {
+        if (firstError === null) {
+          firstError = error instanceof Error ? error : new Error(String(error));
+        }
+        return;
+      } finally {
+        if (needsContainer) releaseContainerSlot();
+      }
     }
+  };
+
+  try {
+    const workerCount = Math.min(maxJobs, Math.max(1, selectedScenarios.length));
+    console.log(`stage_change_coverage_e2e: running ${selectedScenarios.length} scenario(s) with concurrency=${workerCount}`);
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    if (firstError) throw firstError;
   } finally {
     try {
       docker('rm', '-f', postgres.container);

@@ -18,7 +18,10 @@ import {
   qualifiedClient,
 } from '../../packages/managed-sdk-oracle/src/conformance/clients.mjs';
 import { extractOperationsFromPackageRoot } from '../../packages/managed-sdk-oracle/src/extract-operations.mjs';
-import { FAKE_KEY, pass, withScenarioServer, provisionProviderTestModel, publishManagementAgent } from '../harness.mjs';
+import {
+  FAKE_KEY, pass, withScenarioServer, provisionProviderTestModel,
+  publishManagementAgent, publishedProviderModel,
+} from '../harness.mjs';
 import { officialBetaResourceProjection } from './official_sdk_resource_projection.mjs';
 
 const QUALIFIED_CLIENTS = await loadConformanceClients();
@@ -213,6 +216,7 @@ async function configureModelDirectory(baseURL, upstreamURL) {
     system:'Expose one model for the SDK differential.',
     model:selected.model, tools:[],
   });
+  return selected;
 }
 
 await withScenarioServer(
@@ -233,7 +237,7 @@ await withScenarioServer(
   'mcp',
   Number(process.env.E2E_PORT),
   async (baseURL, upstream) => {
-    await configureModelDirectory(baseURL, upstream.url);
+    const published = await configureModelDirectory(baseURL, upstream.url);
     const oldest = qualifiedClient(QUALIFIED_CLIENTS, 'oldest_supported');
     const changePoint = qualifiedClient(QUALIFIED_CLIENTS, 'protocol_change_point');
     const current = qualifiedClient(QUALIFIED_CLIENTS, 'current_oracle');
@@ -243,19 +247,24 @@ await withScenarioServer(
     const oldModels = await drain(oldClient.beta.models.list());
     const currentModels = await drain(currentClient.beta.models.list());
     const latestModels = await drain(latestClient.beta.models.list());
+    // The same frozen endpoint gives one public id. All SDK versions must
+    // preserve that id in list results and send it unchanged to retrieve.
+    const { id: modelId } = publishedProviderModel(
+      currentModels, published.offering.model_id, published.endpoint.id,
+    );
     assert.deepEqual(
       oldModels.map((model) => [model.id, Object.keys(model).sort()]),
       currentModels.map((model) => [model.id, Object.keys(model).sort()]),
       'Models list DTOs are cross-version identical',
     );
-    assert.equal((await oldClient.beta.models.retrieve('fake-haiku')).id, 'fake-haiku');
-    assert.equal((await currentClient.beta.models.retrieve('fake-haiku')).id, 'fake-haiku');
+    assert.equal((await oldClient.beta.models.retrieve(modelId)).id, modelId);
+    assert.equal((await currentClient.beta.models.retrieve(modelId)).id, modelId);
     assert.deepEqual(
       latestModels,
       currentModels,
       `${current.version} Beta Models retains the ${changePoint.version} DTO`,
     );
-    assert.equal((await latestClient.beta.models.retrieve('fake-haiku')).id, 'fake-haiku');
+    assert.equal((await latestClient.beta.models.retrieve(modelId)).id, modelId);
     // M1 catalog offering exists after the shared Provider Connection setup;
     // M2 each official anchor, including a selected candidate, calls GA Models.
     // E1 list/retrieve decode the same id; E2 GA omits the Beta-only fallback
@@ -263,10 +272,11 @@ await withScenarioServer(
     for (const { version, Client } of QUALIFIED_CLIENTS) {
       const gaClient = new Client({ apiKey: 'e2e-dummy', baseURL });
       const gaModels = await drain(gaClient.models.list());
-      assert.ok(gaModels.some((model) => model.id === 'fake-haiku'), `${version} GA Models list`);
+      assert.deepEqual(gaModels.map((model) => model.id), currentModels.map((model) => model.id),
+        `${version} GA Models list`);
       assert.ok(gaModels.every((model) => !Object.hasOwn(model, 'allowed_fallback_models')),
         `${version} GA Models shape`);
-      assert.equal((await gaClient.models.retrieve('fake-haiku')).id, 'fake-haiku',
+      assert.equal((await gaClient.models.retrieve(modelId)).id, modelId,
         `${version} GA Models retrieve`);
       // M3 one locally executable publication -> active, with unknown vendor
       // lifecycle dates/line/capabilities explicitly null; M4 inactive filters
@@ -274,7 +284,7 @@ await withScenarioServer(
       // All anchors tolerate the additive response, and the candidate's actual
       // generated query serializer exercises the new lifecycle[] admission.
       for (const resource of [gaClient.models, gaClient.beta.models]) {
-        const model = await resource.retrieve('fake-haiku');
+        const model = await resource.retrieve(modelId);
         assert.equal(model.lifecycle, 'active', `${version} M3 executable lifecycle`);
         for (const field of ['line', 'deprecated_at', 'retires_at', 'capabilities']) {
           assert.equal(model[field], null, `${version} M3 ${field} is explicit unknown`);

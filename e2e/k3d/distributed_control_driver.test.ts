@@ -13,6 +13,7 @@ import {
   nativeProviderInvocationErrors,
   nativeInFlightHistoryErrors,
   validateFleetEnvironmentIds,
+  verifyFirstMessageWorkerGap,
 } from './distributed_control_driver.ts';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
@@ -289,6 +290,31 @@ test('temporary batch cleanup joins every independent terminal request', async (
     'B3',
   );
   assert.deepEqual(rejectedCalls, ['aux-c', 'aux-d'], 'B3/E3');
+});
+
+test('Worker gap retains the first failure when both Session disposals are attempted', async () => {
+  // F6c failed first-Session observation plus a rejected disposal produces
+  // both errors. Each exact Session still gets one disposal attempt; an
+  // unresolved Session failure cannot be hidden by its cleanup response.
+  const first = new Error('empty Session read failed');
+  const disposed: string[] = [];
+  const client = { beta: { sessions: {
+    retrieve: async () => { throw first; },
+    delete: async (id: string) => {
+      disposed.push(id);
+      if (id === 'early') throw new Error('retained Session events are pending');
+    },
+  } } } as unknown as Anthropic;
+  await assert.rejects(
+    verifyFirstMessageWorkerGap(client, { empty: 'empty', early: 'early', accepted: 'receipt' }),
+    (error: AggregateError) => {
+      assert.ok(error instanceof AggregateError);
+      assert.equal(error.errors[0], first);
+      assert.match(String(error.errors[1]), /early: Error: retained Session events are pending/u);
+      return true;
+    },
+  );
+  assert.deepEqual(disposed, ['empty', 'early']);
 });
 
 test('Native crash history separates terminal model evidence from final settlement', () => {

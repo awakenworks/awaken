@@ -54,7 +54,7 @@ err() { echo -e "\033[1;31m$*\033[0m"; }
 cleanup() {
   [ -n "$PF_PID" ] && kill "$PF_PID" 2>/dev/null || true
   log "teardown: deleting k3d cluster $CLUSTER"
-  k3d_delete_cluster_and_remove "$CLUSTER" "$DEPLOY_DIR/awaken-server" "$KUBECONFIG_FILE"
+  k3d_delete_cluster_and_remove "$CLUSTER" "$KUBECONFIG_FILE"
 }
 
 k3d_admit_or_exit "worker-failover E2E"
@@ -93,13 +93,8 @@ reply_count() {
     | python3 -c "import sys,json; m=json.load(sys.stdin).get('messages',[]); print(sum(1 for x in m if x.get('role')=='Assistant' and (x.get('text') or '')))" 2>/dev/null || echo 0
 }
 
-log "1/6 build the scenario-host binary on the host (rustc 1.96)"
-BIN=$(resolve_cargo_executable awaken-scenario-host awaken-scenario-host)
-[ -n "$BIN" ] || { err 'could not resolve binary'; exit 1; }
-cp "$BIN" "$DEPLOY_DIR/awaken-server"
-
-log "2/6 build the topology image (copy-in, no in-container rust build)"
-k3d_docker_build --load -q -t "$IMAGE" -f "$DEPLOY_DIR/Dockerfile.server" "$DEPLOY_DIR" >/dev/null
+log "1-2/6 build the topology image with the Scenario Host and release Hand"
+k3d_build_scenario_image "$REPO_ROOT" "$IMAGE"
 
 log "3/6 create MULTI-node k3d cluster $CLUSTER (server + agent)"
 # The server is schedulable, so one server plus one agent is the smallest topology

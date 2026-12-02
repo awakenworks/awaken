@@ -289,29 +289,28 @@ test('registry drift without one valid release-age policy fails closed', () => {
   );
 });
 
-test('the release canary reaches both official TypeScript and Python SDK oracles', () => {
-  // Orchestration cause/effect graph: C1=the release entry executes the local
-  // multi-language oracle check; C2=it executes the online Python wheel canary;
-  // C3=it executes the TypeScript runtime canary; C4=the reviewed candidate
-  // executes the same cross-version behavior suites as stable anchors. Effect E1=no language can be
-  // silently dropped while the outer `test:sdk-latest-canary` command remains
-  // green. Decision table: C1+C2+C3=>E1; removal of any exact edge=>reject.
+test('the npm canary keeps candidate runtime proof and the pinned gate owns Python runtime', () => {
+  // C1 npm drift uses the local oracle and exact candidate runtime/matrix;
+  // C2 pinned compatibility uses the generated current TS oracle and Python
+  // runtime; C3 either edge is absent or the npm canary re-runs Python.
+  // C1+C2+!C3 preserves both proofs with one Python runtime owner.
   const source = readFileSync(new URL('./sdk_latest_canary.mjs', import.meta.url), 'utf8');
   for (const edge of [
     "'check'",
-    "'check:python:online'",
     "'sdk_latest_runtime_canary.mjs'",
     "'test:managed-sdk-candidate-matrix'",
   ]) {
     assert.ok(source.includes(edge), `release canary is missing ${edge}`);
   }
+  assert.doesNotMatch(source, /check:python:online/u, 'the drift workflow owns the PyPI check');
   assert.match(
     source,
     /verifyRuntime\(candidate\);\s*verifyCandidateMatrix\(\s*candidateQualification\.module,\s*candidateQualification\.candidate_version,/u,
     'the exact candidate passes delta runtime proof before the shared behavior matrix',
   );
   const scripts = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).scripts;
-  assert.match(scripts['test:sdk-latest-canary'], /npm run test:sdk-python-runtime/u);
+  assert.doesNotMatch(scripts['test:sdk-latest-canary'], /test:sdk-python-runtime/u);
+  assert.match(scripts['test:sdk-pinned-runtime'], /npm run test:sdk-python-runtime/u);
   assert.equal(
     scripts['test:sdk-python-runtime'],
     'node conformance/managed_python_sdk_runtime_e2e.mjs',
