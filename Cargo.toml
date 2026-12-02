@@ -20,7 +20,7 @@ license = "Apache-2.0"
 # scripts/ci/check_sdk_semver.py). Move it to the release commit when the SDK
 # is published.
 [workspace.metadata.awaken]
-sdk_semver_baseline = "bc827fddd1560d2bc3edc6624118b17bcedf31aa"
+sdk_semver_baseline = "50b3f3e22dbfe1d91dd6ee6fef8ee8dfc8e15940"
 
 [workspace.dependencies]
 awaken-object-storage = { path = "crates/platform/storage/awaken-object-storage", version = "1.0.0" }
@@ -28,7 +28,7 @@ awaken-conversation = { path = "crates/sdk/runtime/awaken-conversation", version
 awaken-process-win32 = { path = "crates/sdk/support/awaken-process-win32", version = "1.0.0" }
 awaken-plugin-composition = { path = "crates/apps/awaken-plugin-composition" }
 awaken-web-policy-contract = { path = "crates/sdk/contracts/awaken-web-policy-contract", version = "1.1.0" }
-awaken-ui-artifact = { git = "https://github.com/awakenworks/awaken-ui.git", rev = "15ab31ef4943042ac4795c27f0e82c78586a214e" }
+awaken-ui-artifact = { git = "https://github.com/awakenworks/awaken-ui.git", rev = "8e8076df3f92cceb6a3324f5d507d017b600cd80" }
 awaken-agent-contract = { path = "crates/sdk/contracts/awaken-agent-contract", version = "2.0.0" }
 awaken-lease-contract = { path = "crates/sdk/contracts/awaken-lease-contract", version = "1.0.0" }
 awaken-time = { path = "crates/sdk/support/awaken-time", version = "1.0.0" }
@@ -82,6 +82,7 @@ awaken-protocol-a2a = { path = "crates/sdk/protocols/awaken-protocol-a2a", versi
 awaken-protocol-mcp = { path = "crates/sdk/protocols/awaken-protocol-mcp", version = "0.0.0" }
 awaken-protocol-ag-ui = { path = "crates/sdk/protocols/awaken-protocol-ag-ui", version = "1.0.0" }
 awaken-protocol-ai-sdk = { path = "crates/sdk/protocols/awaken-protocol-ai-sdk", version = "1.0.0" }
+awaken-environment-command-headers = { path = "crates/platform/protocols/awaken-environment-command-headers" }
 awaken-protocol-managed = { path = "crates/platform/protocols/awaken-protocol-managed" }
 awaken-protocol-managed-testkit = { path = "crates/devtools/awaken-protocol-managed-testkit" }
 awaken-session-executor-testkit = { path = "crates/devtools/awaken-session-executor-testkit", default-features = false }
@@ -111,24 +112,24 @@ awaken-admin-config-api = { path = "crates/platform/config/awaken-admin-config-a
 awaken-control = { path = "crates/apps/awaken-control" }
 # Foundation contract half (ADR-0043): RFC-9457 ApiError, pagination, and the
 # allowlisted ListQuery/QuerySchema the admin config API serves its CRUD on.
-awaken-api-contract = { git = "https://github.com/awakenworks/awaken-foundation.git", rev = "36f855b929a3e22133229af2b0e3158281e22e51" }
-awaken-scoped-migration = { git = "https://github.com/awakenworks/awaken-foundation.git", rev = "36f855b929a3e22133229af2b0e3158281e22e51" }
+awaken-api-contract = { git = "https://github.com/awakenworks/awaken-foundation.git", rev = "97c03b41fec56d3090632db96a181d67a1c4cbf6" }
+awaken-scoped-migration = { git = "https://github.com/awakenworks/awaken-foundation.git", rev = "97c03b41fec56d3090632db96a181d67a1c4cbf6" }
 # Embedded IAM for the management plane (ADR-0042/0043 P1): bearer ApiToken
 # authn (argon2id at rest) + grant-based authz gating /v1/config/* and
 # /v1/vaults/* in awaken-coordinator, opt-in via AWAKEN_MGMT_IAM=embedded.
 # All IAM crates pin ONE rev so the contract types line up. awaken-iam-server's
 # SqlStore/migrations back the embedded authz rows instead of a hand-rolled
-# schema; its SQLite driver shares the reviewed bundled SQLite FFI with SQLx
+# schema; its SQLite driver links the same patched libsqlite3-sys 0.39 as SQLx
 # (ADR-0087 item 6).
-awaken-iam-contract = { git = "https://github.com/awakenworks/awaken-iam.git", rev = "894118071039cced27556756d3210916c8cf0b64", version = "=0.2.0-dev" }
-awaken-iam-server = { git = "https://github.com/awakenworks/awaken-iam.git", rev = "894118071039cced27556756d3210916c8cf0b64", version = "=0.2.0-dev" }
-awaken-iam-core = { git = "https://github.com/awakenworks/awaken-iam.git", rev = "894118071039cced27556756d3210916c8cf0b64", version = "=0.2.0-dev" }
-awaken-iam-preset = { git = "https://github.com/awakenworks/awaken-iam.git", rev = "894118071039cced27556756d3210916c8cf0b64", version = "=0.2.0-dev" }
-awaken-iam-client = { git = "https://github.com/awakenworks/awaken-iam.git", rev = "894118071039cced27556756d3210916c8cf0b64", version = "=0.2.0-dev" }
+awaken-iam-contract = { git = "https://github.com/awakenworks/awaken-iam.git", rev = "fdf329dbc56a4be99370486d886e4a0bbe157ec7", version = "=0.2.0-dev" }
+awaken-iam-server = { git = "https://github.com/awakenworks/awaken-iam.git", rev = "fdf329dbc56a4be99370486d886e4a0bbe157ec7", version = "=0.2.0-dev" }
+awaken-iam-core = { git = "https://github.com/awakenworks/awaken-iam.git", rev = "fdf329dbc56a4be99370486d886e4a0bbe157ec7", version = "=0.2.0-dev" }
+awaken-iam-preset = { git = "https://github.com/awakenworks/awaken-iam.git", rev = "fdf329dbc56a4be99370486d886e4a0bbe157ec7", version = "=0.2.0-dev" }
+awaken-iam-client = { git = "https://github.com/awakenworks/awaken-iam.git", rev = "fdf329dbc56a4be99370486d886e4a0bbe157ec7", version = "=0.2.0-dev" }
 # The assembly layer (ADR-0048): one IamGate (authn+authz PDP) + auth_layer PEP,
 # three modes (Open/Local/Remote). Local mode is the single-machine embed over
 # migrated <data_dir>/iam.sqlite, seeded roles, and one-time browser setup.
-awaken-iam-host = { git = "https://github.com/awakenworks/awaken-iam.git", rev = "894118071039cced27556756d3210916c8cf0b64", version = "=0.2.0-dev" }
+awaken-iam-host = { git = "https://github.com/awakenworks/awaken-iam.git", rev = "fdf329dbc56a4be99370486d886e4a0bbe157ec7", version = "=0.2.0-dev" }
 awaken-store-conformance = { path = "crates/platform/committed-truth/awaken-store-conformance" }
 awaken-sql-storage = { path = "crates/platform/storage/awaken-sql-storage" }
 awaken-sqlite-pool = { path = "crates/platform/storage/awaken-sqlite-pool" }
@@ -205,11 +206,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # One audited SQLite driver graph, shared with Foundation. This is the
 # official SQLx 0.9 source with the SQLite 0.39 security fix, not a fork.
-sqlx = { git = "https://github.com/launchbadge/sqlx.git", rev = "4f22dcfd42cbc15ea7a977cb38a39ef0ce6b3be4", version = "=0.9.1", default-features = false }
-sqlx-core = { git = "https://github.com/launchbadge/sqlx.git", rev = "4f22dcfd42cbc15ea7a977cb38a39ef0ce6b3be4", version = "=0.9.1", default-features = false }
-libsqlite3-sys = { version = "=0.39.1", features = ["bundled"] }
+sqlx = { git = "https://github.com/transact-rs/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c", version = "=0.9.0", default-features = false }
+sqlx-core = { git = "https://github.com/transact-rs/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c", version = "=0.9.0", default-features = false }
+libsqlite3-sys = { version = ">=0.39.1, <0.40", features = ["bundled"] }
 serde-saphyr = { version = "0.0.29", default-features = false, features = ["deserialize"] }
-kube = { version = "4.2.0", default-features = false }
+kube = { version = "4.2.1", default-features = false }
 k8s-openapi = { version = "0.28", features = ["v1_32"] }
 jsonschema = { version = "0.33", default-features = false }
 toml = "0.8"
@@ -256,3 +257,8 @@ debug = "line-tables-only"
 
 [profile.release]
 strip = "symbols"
+
+# Resolve IAM's scoped migration dependency to the same Foundation revision
+# as the workspace's direct dependency while preserving the HTTPS source.
+[replace]
+"https://github.com/awakenworks/awaken-foundation.git#awaken-scoped-migration@0.1.0-dev" = { git = "https://github.com/awakenworks/awaken-foundation.git", rev = "97c03b41fec56d3090632db96a181d67a1c4cbf6" }

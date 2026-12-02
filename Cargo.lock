@@ -327,6 +327,7 @@ dependencies = [
  "awaken-agent-config",
  "awaken-agent-contract",
  "awaken-environment-contract",
+ "awaken-resource-contract",
  "awaken-runtime-contract",
  "awaken-session-configuration-contract",
  "awaken-tool-contract",
@@ -351,7 +352,7 @@ dependencies = [
  "awaken-provisioning-contract",
  "awaken-reliability-testkit",
  "awaken-runtime-contract",
- "awaken-scoped-migration",
+ "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
  "awaken-sql-storage",
  "awaken-sqlite-pool",
  "awaken-time",
@@ -415,7 +416,7 @@ dependencies = [
 [[package]]
 name = "awaken-api-contract"
 version = "0.1.0-dev"
-source = "git+https://github.com/awakenworks/awaken-foundation.git?rev=36f855b929a3e22133229af2b0e3158281e22e51#36f855b929a3e22133229af2b0e3158281e22e51"
+source = "git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6#97c03b41fec56d3090632db96a181d67a1c4cbf6"
 dependencies = [
  "serde",
  "serde_json",
@@ -461,7 +462,7 @@ dependencies = [
  "awaken-lease-testkit",
  "awaken-reliability-testkit",
  "awaken-runtime-contract",
- "awaken-scoped-migration",
+ "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
  "awaken-sql-storage",
  "awaken-sqlite-pool",
  "awaken-sync",
@@ -585,7 +586,7 @@ dependencies = [
  "awaken-reliability-testkit",
  "awaken-runtime",
  "awaken-runtime-contract",
- "awaken-scoped-migration",
+ "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
  "awaken-sql-storage",
  "awaken-sqlite-pool",
  "awaken-store-inmem",
@@ -809,7 +810,7 @@ dependencies = [
  "awaken-run-executor-acp",
  "awaken-runtime",
  "awaken-runtime-contract",
- "awaken-scoped-migration",
+ "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
  "awaken-service-auth-contract",
  "awaken-service-lifecycle",
  "awaken-session-application",
@@ -970,7 +971,7 @@ dependencies = [
  "awaken-credential-vault",
  "awaken-lease-contract",
  "awaken-reliability-testkit",
- "awaken-scoped-migration",
+ "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
  "awaken-sql-storage",
  "awaken-sqlite-pool",
  "awaken-time",
@@ -1046,7 +1047,7 @@ dependencies = [
  "async-trait",
  "awaken-data-subject-application",
  "awaken-reliability-testkit",
- "awaken-scoped-migration",
+ "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
  "awaken-sql-storage",
  "awaken-sqlite-pool",
  "awaken-sync",
@@ -1115,6 +1116,7 @@ dependencies = [
  "awaken-agent-contract",
  "awaken-credential-contract",
  "awaken-dispatch-contract",
+ "awaken-dispatch-erasure",
  "awaken-dispatch-execution",
  "awaken-dispatch-testkit",
  "awaken-lease-contract",
@@ -1124,7 +1126,7 @@ dependencies = [
  "awaken-reliability-testkit",
  "awaken-runtime",
  "awaken-runtime-contract",
- "awaken-scoped-migration",
+ "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
  "awaken-session-application-contract",
  "awaken-session-contract",
  "awaken-session-execution-contract",
@@ -1247,6 +1249,7 @@ dependencies = [
  "awaken-credential-contract",
  "awaken-dispatch",
  "awaken-dispatch-contract",
+ "awaken-dispatch-erasure",
  "awaken-dispatch-testkit",
  "awaken-environment-contract",
  "awaken-executable-environment-contract",
@@ -1308,6 +1311,7 @@ dependencies = [
  "awaken-dispatch",
  "awaken-dispatch-contract",
  "awaken-dispatch-http",
+ "awaken-lease-contract",
  "awaken-lease-testkit",
  "awaken-runtime-contract",
  "awaken-session-application-contract",
@@ -1358,7 +1362,7 @@ dependencies = [
  "awaken-environment-contract",
  "awaken-lease-testkit",
  "awaken-reliability-testkit",
- "awaken-scoped-migration",
+ "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
  "awaken-sql-storage",
  "awaken-sqlite-pool",
  "awaken-store-conformance",
@@ -1408,6 +1412,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "awaken-environment-command-headers"
+version = "1.0.0"
+dependencies = [
+ "http",
+]
+
+[[package]]
 name = "awaken-environment-contract"
 version = "1.0.0"
 dependencies = [
@@ -1432,7 +1443,7 @@ dependencies = [
  "awaken-reliability-testkit",
  "awaken-runtime-contract",
  "awaken-sandbox-policy-store",
- "awaken-scoped-migration",
+ "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
  "awaken-sql-storage",
  "awaken-sqlite-pool",
  "awaken-sync",
@@ -1498,7 +1509,7 @@ dependencies = [
  "awaken-resource-contract",
  "awaken-resource-store",
  "awaken-runtime-contract",
- "awaken-scoped-migration",
+ "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
  "awaken-service-auth-contract",
  "awaken-sql-storage",
  "awaken-sync",
@@ -1537,7 +1548,7 @@ dependencies = [
  "awaken-outbound-http",
  "awaken-provisioning-contract",
  "awaken-reliability-testkit",
- "awaken-scoped-migration",
+ "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
  "awaken-service-auth-contract",
  "awaken-sql-storage",
  "awaken-sync",
@@ -1786,7 +1797,7 @@ dependencies = [
  "awaken-fs-durability",
  "awaken-reliability-testkit",
  "awaken-resource-contract",
- "awaken-scoped-migration",
+ "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
  "awaken-sql-storage",
  "awaken-sqlite-pool",
  "futures",
@@ -1822,7 +1833,7 @@ dependencies = [
 [[package]]
 name = "awaken-iam-client"
 version = "0.2.0-dev"
-source = "git+https://github.com/awakenworks/awaken-iam.git?rev=894118071039cced27556756d3210916c8cf0b64#894118071039cced27556756d3210916c8cf0b64"
+source = "git+https://github.com/awakenworks/awaken-iam.git?rev=fdf329dbc56a4be99370486d886e4a0bbe157ec7#fdf329dbc56a4be99370486d886e4a0bbe157ec7"
 dependencies = [
  "awaken-iam-contract",
  "awaken-iam-core",
@@ -1839,7 +1850,7 @@ dependencies = [
 [[package]]
 name = "awaken-iam-contract"
 version = "0.2.0-dev"
-source = "git+https://github.com/awakenworks/awaken-iam.git?rev=894118071039cced27556756d3210916c8cf0b64#894118071039cced27556756d3210916c8cf0b64"
+source = "git+https://github.com/awakenworks/awaken-iam.git?rev=fdf329dbc56a4be99370486d886e4a0bbe157ec7#fdf329dbc56a4be99370486d886e4a0bbe157ec7"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -1851,7 +1862,7 @@ dependencies = [
 [[package]]
 name = "awaken-iam-core"
 version = "0.2.0-dev"
-source = "git+https://github.com/awakenworks/awaken-iam.git?rev=894118071039cced27556756d3210916c8cf0b64#894118071039cced27556756d3210916c8cf0b64"
+source = "git+https://github.com/awakenworks/awaken-iam.git?rev=fdf329dbc56a4be99370486d886e4a0bbe157ec7#fdf329dbc56a4be99370486d886e4a0bbe157ec7"
 dependencies = [
  "argon2",
  "awaken-iam-contract",
@@ -1867,7 +1878,7 @@ dependencies = [
 [[package]]
 name = "awaken-iam-host"
 version = "0.2.0-dev"
-source = "git+https://github.com/awakenworks/awaken-iam.git?rev=894118071039cced27556756d3210916c8cf0b64#894118071039cced27556756d3210916c8cf0b64"
+source = "git+https://github.com/awakenworks/awaken-iam.git?rev=fdf329dbc56a4be99370486d886e4a0bbe157ec7#fdf329dbc56a4be99370486d886e4a0bbe157ec7"
 dependencies = [
  "awaken-iam-client",
  "awaken-iam-contract",
@@ -1886,7 +1897,7 @@ dependencies = [
 [[package]]
 name = "awaken-iam-preset"
 version = "0.2.0-dev"
-source = "git+https://github.com/awakenworks/awaken-iam.git?rev=894118071039cced27556756d3210916c8cf0b64#894118071039cced27556756d3210916c8cf0b64"
+source = "git+https://github.com/awakenworks/awaken-iam.git?rev=fdf329dbc56a4be99370486d886e4a0bbe157ec7#fdf329dbc56a4be99370486d886e4a0bbe157ec7"
 dependencies = [
  "awaken-iam-contract",
  "awaken-iam-core",
@@ -1895,7 +1906,7 @@ dependencies = [
 [[package]]
 name = "awaken-iam-server"
 version = "0.2.0-dev"
-source = "git+https://github.com/awakenworks/awaken-iam.git?rev=894118071039cced27556756d3210916c8cf0b64#894118071039cced27556756d3210916c8cf0b64"
+source = "git+https://github.com/awakenworks/awaken-iam.git?rev=fdf329dbc56a4be99370486d886e4a0bbe157ec7#fdf329dbc56a4be99370486d886e4a0bbe157ec7"
 dependencies = [
  "async-trait",
  "atomicwrites",
@@ -1903,7 +1914,7 @@ dependencies = [
  "awaken-iam-contract",
  "awaken-iam-core",
  "awaken-iam-preset",
- "awaken-scoped-migration",
+ "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=1e15e92a7c5c53a16eff00f53427fd5253b90b61)",
  "axum",
  "base64 0.22.1",
  "ed25519-dalek",
@@ -2066,7 +2077,7 @@ dependencies = [
  "awaken-lease-testkit",
  "awaken-reliability-testkit",
  "awaken-resource-contract",
- "awaken-scoped-migration",
+ "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
  "awaken-sql-storage",
  "awaken-sqlite-pool",
  "awaken-sync",
@@ -2099,7 +2110,7 @@ dependencies = [
  "async-trait",
  "awaken-model-catalog",
  "awaken-reliability-testkit",
- "awaken-scoped-migration",
+ "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
  "awaken-sql-storage",
  "awaken-sqlite-pool",
  "serde_json",
@@ -2269,6 +2280,7 @@ dependencies = [
  "awaken-model-catalog",
  "awaken-model-catalog-store",
  "awaken-observability",
+ "awaken-outbound-http",
  "awaken-package-image",
  "awaken-plugin-composition",
  "awaken-protocol-a2a",
@@ -2283,13 +2295,14 @@ dependencies = [
  "awaken-resource-persistence",
  "awaken-resource-reclaimer",
  "awaken-resource-worker-http",
+ "awaken-run-executor-a2a",
  "awaken-runtime",
  "awaken-runtime-contract",
  "awaken-sandbox-container",
  "awaken-sandbox-kubernetes",
  "awaken-sandbox-policy-store",
  "awaken-scenario-host",
- "awaken-scoped-migration",
+ "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
  "awaken-service-auth-contract",
  "awaken-service-lifecycle",
  "awaken-session-application",
@@ -2436,6 +2449,7 @@ dependencies = [
  "awaken-agent-contract",
  "awaken-env-store",
  "awaken-environment-application",
+ "awaken-environment-command-headers",
  "awaken-environment-contract",
  "awaken-executable-environment-catalog",
  "awaken-provisioning-contract",
@@ -2472,6 +2486,7 @@ dependencies = [
  "awaken-dream-application",
  "awaken-env-store",
  "awaken-environment-application",
+ "awaken-environment-command-headers",
  "awaken-environment-contract",
  "awaken-executable-agent-contract",
  "awaken-executable-environment-catalog",
@@ -2699,6 +2714,7 @@ dependencies = [
  "awaken-resource-application",
  "awaken-resource-contract",
  "awaken-resource-store",
+ "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
  "awaken-skill-store",
  "awaken-sql-storage",
  "awaken-time",
@@ -2727,7 +2743,7 @@ dependencies = [
  "async-trait",
  "awaken-reliability-testkit",
  "awaken-resource-contract",
- "awaken-scoped-migration",
+ "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
  "awaken-sql-storage",
  "awaken-sqlite-pool",
  "awaken-store-conformance",
@@ -3127,7 +3143,7 @@ dependencies = [
  "async-trait",
  "awaken-provisioning-contract",
  "awaken-reliability-testkit",
- "awaken-scoped-migration",
+ "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
  "awaken-sql-storage",
  "awaken-sqlite-pool",
  "awaken-sync",
@@ -3143,6 +3159,7 @@ version = "1.0.0"
 dependencies = [
  "async-trait",
  "awaken-acp-catalog",
+ "awaken-acp-contract",
  "awaken-admin-assistant",
  "awaken-admin-config-api",
  "awaken-agent-config",
@@ -3216,6 +3233,7 @@ dependencies = [
  "awaken-session-execution-contract",
  "awaken-session-executor",
  "awaken-session-executor-testkit",
+ "awaken-session-realization",
  "awaken-session-run-delivery",
  "awaken-session-store",
  "awaken-session-types",
@@ -3245,8 +3263,15 @@ dependencies = [
 [[package]]
 name = "awaken-scoped-migration"
 version = "0.1.0-dev"
-source = "git+https://github.com/awakenworks/awaken-foundation.git?rev=36f855b929a3e22133229af2b0e3158281e22e51#36f855b929a3e22133229af2b0e3158281e22e51"
+source = "git+https://github.com/awakenworks/awaken-foundation.git?rev=1e15e92a7c5c53a16eff00f53427fd5253b90b61#1e15e92a7c5c53a16eff00f53427fd5253b90b61"
+replace = "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)"
+
+[[package]]
+name = "awaken-scoped-migration"
+version = "0.1.0-dev"
+source = "git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6#97c03b41fec56d3090632db96a181d67a1c4cbf6"
 dependencies = [
+ "serde",
  "sha2 0.10.9",
  "sqlx",
  "thiserror",
@@ -3297,6 +3322,7 @@ dependencies = [
  "async-trait",
  "awaken-agent-contract",
  "awaken-credential-contract",
+ "awaken-dispatch",
  "awaken-dispatch-contract",
  "awaken-environment-contract",
  "awaken-executable-agent-contract",
@@ -3341,6 +3367,7 @@ dependencies = [
  "awaken-agent-contract",
  "awaken-lease-contract",
  "awaken-runtime-contract",
+ "awaken-session-contract",
  "awaken-session-types",
  "awaken-time",
  "serde",
@@ -3758,7 +3785,7 @@ dependencies = [
  "awaken-reliability-testkit",
  "awaken-resource-contract",
  "awaken-runtime-contract",
- "awaken-scoped-migration",
+ "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
  "awaken-session-application",
  "awaken-session-application-contract",
  "awaken-session-configuration-contract",
@@ -3768,6 +3795,7 @@ dependencies = [
  "awaken-sql-storage",
  "awaken-sqlite-pool",
  "awaken-store-conformance",
+ "awaken-store-postgres",
  "futures-util",
  "proptest",
  "serde",
@@ -3795,7 +3823,7 @@ dependencies = [
  "awaken-fs-durability",
  "awaken-reliability-testkit",
  "awaken-resource-contract",
- "awaken-scoped-migration",
+ "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
  "awaken-sql-storage",
  "awaken-sqlite-pool",
  "awaken-sync",
@@ -3813,6 +3841,7 @@ version = "1.0.0"
 dependencies = [
  "proptest",
  "sqlx",
+ "sqlx-core",
  "thiserror",
  "tokio",
 ]
@@ -3895,7 +3924,7 @@ dependencies = [
  "async-trait",
  "awaken-agent-contract",
  "awaken-reliability-testkit",
- "awaken-scoped-migration",
+ "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
  "awaken-sql-storage",
  "awaken-store-conformance",
  "awaken-store-schema",
@@ -3954,7 +3983,7 @@ name = "awaken-store-schema"
 version = "1.0.0"
 dependencies = [
  "awaken-reliability-testkit",
- "awaken-scoped-migration",
+ "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
  "awaken-sql-storage",
  "sqlx",
  "tokio",
@@ -3967,7 +3996,7 @@ dependencies = [
  "async-trait",
  "awaken-agent-contract",
  "awaken-reliability-testkit",
- "awaken-scoped-migration",
+ "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
  "awaken-sqlite-pool",
  "awaken-store-conformance",
  "awaken-store-schema",
@@ -4054,7 +4083,7 @@ dependencies = [
 [[package]]
 name = "awaken-ui-artifact"
 version = "0.1.0"
-source = "git+https://github.com/awakenworks/awaken-ui.git?rev=15ab31ef4943042ac4795c27f0e82c78586a214e#15ab31ef4943042ac4795c27f0e82c78586a214e"
+source = "git+https://github.com/awakenworks/awaken-ui.git?rev=8e8076df3f92cceb6a3324f5d507d017b600cd80#8e8076df3f92cceb6a3324f5d507d017b600cd80"
 dependencies = [
  "serde",
  "serde_json",
@@ -4100,7 +4129,7 @@ dependencies = [
  "awaken-lease-contract",
  "awaken-lease-testkit",
  "awaken-reliability-testkit",
- "awaken-scoped-migration",
+ "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
  "awaken-session-types",
  "awaken-sql-storage",
  "awaken-sqlite-pool",
@@ -4228,7 +4257,7 @@ dependencies = [
  "awaken-agent-contract",
  "awaken-credential-contract",
  "awaken-reliability-testkit",
- "awaken-scoped-migration",
+ "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
  "awaken-sql-storage",
  "awaken-sqlite-pool",
  "awaken-store-conformance",
@@ -5238,7 +5267,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6428,9 +6457,9 @@ dependencies = [
 
 [[package]]
 name = "kube"
-version = "4.2.0"
+version = "4.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "208d7fe1380066abb194812a8a8e303cb896a33bb3d7b3177b71bd03ff39bf18"
+checksum = "e0a034a7cb6141527e9225e660e48565305b8557f9fb71946d5436aee929d82f"
 dependencies = [
  "k8s-openapi",
  "kube-client",
@@ -6439,9 +6468,9 @@ dependencies = [
 
 [[package]]
 name = "kube-client"
-version = "4.2.0"
+version = "4.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31e940a73033a7c5c7918b5ece7851d84571b58be25e937198da37fa13f116d3"
+checksum = "0dd59e09518478bda46674fb056103318e443a000089b342d32e440a52afe552"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -6476,9 +6505,9 @@ dependencies = [
 
 [[package]]
 name = "kube-core"
-version = "4.2.0"
+version = "4.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9d2353c118cf3462c352ee0b5bd5b0cf17990af456dfd8662d136ff9812eeb4"
+checksum = "10b14df286fa701cd30920fa5251f26d8fcbd0fc54b50e02281cafe0a4505743"
 dependencies = [
  "derive_more",
  "form_urlencoded",
@@ -7624,7 +7653,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8064,7 +8093,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8133,7 +8162,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8673,8 +8702,8 @@ dependencies = [
 
 [[package]]
 name = "sqlx"
-version = "0.9.1"
-source = "git+https://github.com/launchbadge/sqlx.git?rev=4f22dcfd42cbc15ea7a977cb38a39ef0ce6b3be4#4f22dcfd42cbc15ea7a977cb38a39ef0ce6b3be4"
+version = "0.9.0"
+source = "git+https://github.com/transact-rs/sqlx?rev=10462fa4414c6c7f1ed1d39bb31678e3b726878c#10462fa4414c6c7f1ed1d39bb31678e3b726878c"
 dependencies = [
  "sqlx-core",
  "sqlx-macros",
@@ -8685,8 +8714,8 @@ dependencies = [
 
 [[package]]
 name = "sqlx-core"
-version = "0.9.1"
-source = "git+https://github.com/launchbadge/sqlx.git?rev=4f22dcfd42cbc15ea7a977cb38a39ef0ce6b3be4#4f22dcfd42cbc15ea7a977cb38a39ef0ce6b3be4"
+version = "0.9.0"
+source = "git+https://github.com/transact-rs/sqlx?rev=10462fa4414c6c7f1ed1d39bb31678e3b726878c#10462fa4414c6c7f1ed1d39bb31678e3b726878c"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -8721,8 +8750,8 @@ dependencies = [
 
 [[package]]
 name = "sqlx-macros"
-version = "0.9.1"
-source = "git+https://github.com/launchbadge/sqlx.git?rev=4f22dcfd42cbc15ea7a977cb38a39ef0ce6b3be4#4f22dcfd42cbc15ea7a977cb38a39ef0ce6b3be4"
+version = "0.9.0"
+source = "git+https://github.com/transact-rs/sqlx?rev=10462fa4414c6c7f1ed1d39bb31678e3b726878c#10462fa4414c6c7f1ed1d39bb31678e3b726878c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8733,8 +8762,8 @@ dependencies = [
 
 [[package]]
 name = "sqlx-macros-core"
-version = "0.9.1"
-source = "git+https://github.com/launchbadge/sqlx.git?rev=4f22dcfd42cbc15ea7a977cb38a39ef0ce6b3be4#4f22dcfd42cbc15ea7a977cb38a39ef0ce6b3be4"
+version = "0.9.0"
+source = "git+https://github.com/transact-rs/sqlx?rev=10462fa4414c6c7f1ed1d39bb31678e3b726878c#10462fa4414c6c7f1ed1d39bb31678e3b726878c"
 dependencies = [
  "cfg-if",
  "dotenvy",
@@ -8758,8 +8787,8 @@ dependencies = [
 
 [[package]]
 name = "sqlx-mysql"
-version = "0.9.1"
-source = "git+https://github.com/launchbadge/sqlx.git?rev=4f22dcfd42cbc15ea7a977cb38a39ef0ce6b3be4#4f22dcfd42cbc15ea7a977cb38a39ef0ce6b3be4"
+version = "0.9.0"
+source = "git+https://github.com/transact-rs/sqlx?rev=10462fa4414c6c7f1ed1d39bb31678e3b726878c#10462fa4414c6c7f1ed1d39bb31678e3b726878c"
 dependencies = [
  "bitflags 2.13.1",
  "byteorder",
@@ -8784,8 +8813,8 @@ dependencies = [
 
 [[package]]
 name = "sqlx-postgres"
-version = "0.9.1"
-source = "git+https://github.com/launchbadge/sqlx.git?rev=4f22dcfd42cbc15ea7a977cb38a39ef0ce6b3be4#4f22dcfd42cbc15ea7a977cb38a39ef0ce6b3be4"
+version = "0.9.0"
+source = "git+https://github.com/transact-rs/sqlx?rev=10462fa4414c6c7f1ed1d39bb31678e3b726878c#10462fa4414c6c7f1ed1d39bb31678e3b726878c"
 dependencies = [
  "atoi",
  "base64 0.22.1",
@@ -8819,8 +8848,8 @@ dependencies = [
 
 [[package]]
 name = "sqlx-sqlite"
-version = "0.9.1"
-source = "git+https://github.com/launchbadge/sqlx.git?rev=4f22dcfd42cbc15ea7a977cb38a39ef0ce6b3be4#4f22dcfd42cbc15ea7a977cb38a39ef0ce6b3be4"
+version = "0.9.0"
+source = "git+https://github.com/transact-rs/sqlx?rev=10462fa4414c6c7f1ed1d39bb31678e3b726878c#10462fa4414c6c7f1ed1d39bb31678e3b726878c"
 dependencies = [
  "atoi",
  "flume",
@@ -8981,7 +9010,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9853,7 +9882,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

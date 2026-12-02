@@ -1,0 +1,21 @@
+[package]
+name = "awaken-environment-command-headers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Pure HTTP projection of committed Environment command receipts"
+
+[package.metadata.awaken]
+context = "protocol"
+product = "platform"
+bounded_context = "protocols"
+layer = "infrastructure"
+authority = "environment-command-headers"
+separation = "sole-in-layer"
+
+[dependencies]
+http = "1"
+
+[lints]
+workspace = true
