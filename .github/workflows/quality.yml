@@ -9,16 +9,15 @@ on:
       require_sdk_drift:
         type: boolean
         default: false
+  # Opt-in PR execution: ordinary MR pushes stay silent until a maintainer adds
+  # the `run-ci` label on a same-repository PR (or dispatches manually).
   pull_request:
+    types: [labeled]
+  # Opt-in push trigger branch; normal pushes to `main` stay local-hook gated
+  # unless explicitly dispatched via workflow_dispatch or a protected release tag.
   push:
     branches:
-      - main
-  # The full Kani tier includes the harnesses tagged `tier=nightly`, which a
-  # pull request's pr tier leaves out; the nightly run of the full gate below
-  # is the scheduled full formal run.
-  schedule:
-    # UTC: 02:17 Asia/Singapore, outside the single host's development window.
-    - cron: "17 18 * * *"
+      - ci-manual
   workflow_dispatch:
     inputs:
       sdk_qualification:
@@ -173,6 +172,7 @@ jobs:
 
   full_quality:
     needs: dependency_fetch
+    environment: local-runners
     env:
       AWAKEN_STATIC_JOBS: "4"
       AWAKEN_BUILD_WORKLOAD_KIND: qualification

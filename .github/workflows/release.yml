@@ -38,17 +38,18 @@ jobs:
 
   binary_packages:
     needs: quality
+    environment: local-runners
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-22.04
+          - runner: [self-hosted, linux, x64, awaken-full-gate]
             target: x86_64-unknown-linux-gnu
-          - runner: macos-15
+          - runner: [self-hosted, macos, arm64, awaken-mac]
             target: aarch64-apple-darwin
           - runner: macos-15-intel
             target: x86_64-apple-darwin
-          - runner: windows-2025
+          - runner: [self-hosted, windows, x64, awaken-win]
             target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.runner }}
     permissions:
@@ -125,7 +126,8 @@ jobs:
   sandbox_image:
     needs: quality
     if: github.repository == 'awakenworks/awaken' && github.ref_protected == true
-    runs-on: ubuntu-latest
+    environment: local-runners
+    runs-on: [self-hosted, linux, x64, awaken-full-gate]
     permissions:
       contents: read
       packages: write
@@ -382,7 +384,8 @@ jobs:
   management_image:
     needs: binary_packages
     if: github.repository == 'awakenworks/awaken' && github.ref_protected == true
-    runs-on: ubuntu-22.04
+    environment: local-runners
+    runs-on: [self-hosted, linux, x64, awaken-full-gate]
     permissions:
       attestations: write
       contents: read
@@ -510,7 +513,8 @@ jobs:
   runtime_image:
     needs: quality
     if: github.repository == 'awakenworks/awaken' && github.ref_protected == true
-    runs-on: ubuntu-24.04
+    environment: local-runners
+    runs-on: [self-hosted, linux, x64, awaken-full-gate]
     permissions:
       attestations: write
       contents: read
@@ -573,7 +577,8 @@ jobs:
   helm_chart:
     needs: quality
     if: github.repository == 'awakenworks/awaken' && github.ref_protected == true
-    runs-on: ubuntu-24.04
+    environment: local-runners
+    runs-on: [self-hosted, linux, x64, awaken-full-gate]
     permissions:
       contents: read
       packages: write
@@ -624,7 +629,8 @@ jobs:
   github_release:
     needs: [binary_packages, sandbox_image, management_image, runtime_image, helm_chart]
     if: github.repository == 'awakenworks/awaken' && github.ref_protected == true
-    runs-on: ubuntu-24.04
+    environment: local-runners
+    runs-on: [self-hosted, linux, x64, awaken-full-gate]
     permissions:
       attestations: write
       contents: write

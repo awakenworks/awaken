@@ -235,21 +235,40 @@ class DependencyFetchTests(unittest.TestCase):
                   "c=subprocess.Popen([sys.executable,'-u','-c',sys.argv[2]],"
                   "stdout=subprocess.PIPE,text=True); "
                   "ready=c.stdout.readline().strip(); pathlib.Path(sys.argv[1]).write_text(ready); c.wait()")
+        # Accept and read the readiness greeting while the descendant is still
+        # alive; on Windows, terminating the process tree sends TCP RST which
+        # discards unread buffered bytes if accept()/recv() runs after exit.
+        import threading
+        accepted: dict[str, object] = {}
+
+        def _accept_and_read_greeting() -> None:
+            try:
+                conn, _ = witness.accept()
+                conn.settimeout(4)
+                buf = bytearray()
+                while not buf.endswith(b"\n"):
+                    chunk = conn.recv(1)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                accepted["conn"] = conn
+                accepted["greeting"] = bytes(buf)
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                accepted["error"] = exc
+
+        reader = threading.Thread(target=_accept_and_read_greeting, daemon=True)
+        reader.start()
         row = fetch.run([sys.executable, "-u", "-c", parent, str(ready), child],
                         self.root, fetch.clean_environment(), self.root / "owned-timeout.log", timeout=5)
+        reader.join(timeout=5)
         self.assertEqual(row["exit_code"], 124)
         self.assertEqual(ready.read_text(), "ready", "the descendant readiness barrier was not reached")
-        # The held connection must reach EOF after process-tree cleanup. A
-        # listener probing a now-closed Windows port can merely time out.
-        connection, _ = witness.accept()
+        self.assertNotIn("error", accepted, f"witness listener failed: {accepted.get('error')}")
+        self.assertIn("conn", accepted, "the descendant never connected to the witness")
+        connection = accepted["conn"]
         with connection:
+            self.assertEqual(accepted.get("greeting"), b"ready\n")
             connection.settimeout(2)
-            greeting = bytearray()
-            while not greeting.endswith(b"\n"):
-                chunk = connection.recv(1)
-                self.assertTrue(chunk, "the child exited before sending readiness")
-                greeting.extend(chunk)
-            self.assertEqual(greeting, b"ready\n")
             try:
                 survived = connection.recv(1) != b""
             except TimeoutError:
