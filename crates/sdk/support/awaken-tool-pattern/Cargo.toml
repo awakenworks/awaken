@@ -3,6 +3,11 @@ name = "awaken-tool-pattern"
 version = "0.1.0"
 edition = "2024"
 license.workspace = true
+description = "Deterministic tool-name and argument pattern matcher for Awaken policies."
+repository.workspace = true
+homepage.workspace = true
+keywords = ["ai", "agent", "llm", "runtime", "awaken"]
+categories = ["asynchronous", "development-tools"]
 
 [package.metadata.awaken]
 # SDK publishing preparation: tool pattern values and matchers are public API.

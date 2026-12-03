@@ -3,6 +3,11 @@ name = "awaken-agent-contract"
 version = "2.0.0"
 edition.workspace = true
 license.workspace = true
+description = "Neutral agent identity, message, content, and audit contracts for the Awaken SDK."
+repository.workspace = true
+homepage.workspace = true
+keywords = ["ai", "agent", "llm", "runtime", "awaken"]
+categories = ["asynchronous", "development-tools"]
 
 [package.metadata.awaken]
 # Reviewed public API snapshot (public-api/awaken-agent-contract.txt): INVARIANTS G31 run module; the fuzz workspace links it.

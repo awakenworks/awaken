@@ -3,6 +3,11 @@ name = "awaken-ext-goal"
 version = "2.0.0"
 edition.workspace = true
 license.workspace = true
+description = "Goal-driven continuation and budget enforcement extension for Awaken."
+repository.workspace = true
+homepage.workspace = true
+keywords = ["ai", "agent", "llm", "runtime", "awaken"]
+categories = ["asynchronous", "development-tools"]
 
 [package.metadata.awaken]
 # SDK publishing preparation: goal plugin configuration and composition are public API.

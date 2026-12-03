@@ -3,6 +3,11 @@ name = "awaken-runtime"
 version = "2.0.0"
 edition.workspace = true
 license.workspace = true
+description = "Embeddable durable AI agent runtime with typed tools, hooks, permissions, and atomic step commits."
+repository.workspace = true
+homepage.workspace = true
+keywords = ["ai", "agent", "llm", "runtime", "awaken"]
+categories = ["asynchronous", "development-tools"]
 
 [package.metadata.awaken]
 # Reviewed public API snapshot (public-api/awaken-runtime.txt): INVARIANTS G2 runtime-core surface.

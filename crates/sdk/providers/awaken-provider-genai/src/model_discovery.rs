@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use genai::adapter::AdapterKind;
+use crate::AdapterKind;
 
 /// Failure to obtain a complete provider model listing. Callers must not
 /// reconcile a partial response because doing so could falsely mark offerings
@@ -73,7 +73,7 @@ pub async fn discover_model_ids(
                         query.append_pair("key", authentication);
                     }
                 }
-                _ => {}
+                AdapterKind::OpenAI => {}
             }
         }
         let mut request = client.get(page_url);
@@ -83,7 +83,6 @@ pub async fn discover_model_ids(
                 .header("anthropic-version", "2023-06-01"),
             AdapterKind::OpenAI | AdapterKind::Vertex => request.bearer_auth(authentication),
             AdapterKind::Gemini => request,
-            other => return Err(ModelDiscoveryError::Unsupported(other)),
         };
         let response = request
             .send()
@@ -104,7 +103,6 @@ pub async fn discover_model_ids(
         let entries = match adapter {
             AdapterKind::Anthropic | AdapterKind::OpenAI => value.get("data"),
             AdapterKind::Gemini | AdapterKind::Vertex => value.get("models"),
-            other => return Err(ModelDiscoveryError::Unsupported(other)),
         }
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| ModelDiscoveryError::InvalidResponse("missing model array".into()))?;

@@ -10,17 +10,17 @@
 
 use std::sync::Arc;
 
-use awaken_provider_genai::GenaiExecutor;
+use awaken_provider_genai::{AdapterKind, GenaiExecutor};
 use awaken_runtime_contract::llm::{ChatRequest, ChatResponse, LlmExecutor, Result as LlmResult};
-use genai::adapter::AdapterKind;
 
 /// Select the model and its non-streaming executor from one explicit environment.
 pub fn build_executor() -> anyhow::Result<(Arc<dyn LlmExecutor>, String)> {
     let configuration = model_configuration(env_nonempty)?;
-    let genai = GenaiExecutor::with_client_for_adapter(
-        custom_client(configuration.key, configuration.base, configuration.adapter)?,
+    let genai = GenaiExecutor::from_materialized_endpoint(
         configuration.adapter,
-    );
+        configuration.base,
+        configuration.key,
+    )?;
     Ok((Arc::new(NonStreaming(genai)), configuration.model))
 }
 
@@ -103,44 +103,6 @@ impl LlmExecutor for NonStreaming {
 )]
 fn env_nonempty(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
-}
-
-/// A `genai` client that routes every model to one OpenAI- or Anthropic-compatible
-/// endpoint with the given key — the pattern for any compatible gateway.
-fn custom_client(
-    api_key: String,
-    base_url: String,
-    adapter: AdapterKind,
-) -> anyhow::Result<genai::Client> {
-    use genai::ModelIden;
-    use genai::chat::ChatOptions;
-    use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
-    use genai::{Client, ServiceTarget};
-
-    let base_url = if base_url.ends_with('/') {
-        base_url
-    } else {
-        format!("{base_url}/")
-    };
-
-    let resolver = ServiceTargetResolver::from_resolver_fn(
-        move |target: ServiceTarget| -> Result<ServiceTarget, genai::resolver::Error> {
-            let ServiceTarget { model, .. } = target;
-            Ok(ServiceTarget {
-                endpoint: Endpoint::from_owned(base_url.clone()),
-                auth: AuthData::from_single(api_key.clone()),
-                model: ModelIden::new(adapter, model.model_name),
-            })
-        },
-    );
-
-    // A generous default token budget: reasoning models spend tokens thinking
-    // before they emit a tool call, and the provider sends no per-call limit.
-    Client::builder()
-        .with_service_target_resolver(resolver)
-        .with_chat_options(ChatOptions::default().with_max_tokens(8192))
-        .build()
-        .map_err(Into::into)
 }
 
 #[cfg(test)]

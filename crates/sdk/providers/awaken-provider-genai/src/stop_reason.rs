@@ -91,7 +91,7 @@ pub(crate) fn map_responses_terminal_stop_reason(
 /// Map the SDK's stop reason onto the neutral one. A provider-specific reason
 /// the SDK cannot classify (`Other`) fails at this adapter boundary instead of
 /// being erased into `None` and mistaken for a natural end by Runtime.
-pub fn map_stop_reason(reason: &genai::chat::StopReason) -> Result<StopReason> {
+pub(crate) fn map_stop_reason(reason: &genai::chat::StopReason) -> Result<StopReason> {
     project_stop_class(provider_stop_class(reason))
         .ok_or_else(|| Error::Provider("model returned an unclassified stop reason".into()))
 }

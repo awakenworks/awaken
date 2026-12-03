@@ -3,6 +3,11 @@ name = "awaken-conversation"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
+description = "Canonical conversation thread and event log primitives for Awaken."
+repository.workspace = true
+homepage.workspace = true
+keywords = ["ai", "agent", "llm", "runtime", "awaken"]
+categories = ["asynchronous", "development-tools"]
 
 [package.metadata.awaken]
 api_snapshot = true

@@ -10,6 +10,6 @@ Notable changes to `awaken-provider-genai`. Versions follow the [SDK versioning 
 
 ### Breaking
 
-- The `genai` dependency moves to the registry release `0.7.0-rc.8`; the re-exported exhaustive `AdapterKind` gains `Mistral`, `Requesty`, `ApiRoute` and `Heabsy`, and the public `Client` is the registry type.
+- The `genai` dependency upgrades to the stable registry release `0.7.6` and is now fully encapsulated behind `awaken-provider-genai`: `AdapterKind` is an Awaken-owned `#[non_exhaustive]` enum (`OpenAI`, `Anthropic`, `Gemini`, `Vertex`), and `with_client_for_adapter` plus the raw `genai` wire-mapping helpers (`to_genai_request*`, `from_genai_*`, `map_*`) are no longer exported.
 - `GenaiExecutor::effect_scope` and `OpenAiResponsesExecutor::effect_scope` are removed; `provider_model_effect_scope` returns `model_operation::reentry::ModelEffectScope`.
 - Its public API names types of `awaken-agent-contract` 2.0 and `awaken-runtime-contract` 2.0; a caller upgrades them together, because a 1.x type is a different type.

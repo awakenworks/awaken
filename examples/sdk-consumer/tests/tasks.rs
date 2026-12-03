@@ -47,51 +47,19 @@ async fn single_turn_exposes_identity_state_and_committed_output() {
             .any(|message| message.text_content() == "Hello from the SDK")
     );
 
-    // P1 the consumer names Provider's public enum with all 36 default-feature
-    // variants; P2 an endpoint and authentication are explicit. E1 the complete
-    // match compiles and the constructed provider implements the same SDK model
-    // port. The exhaustive compiler check has no catch-all arm: it observes the
-    // documented 2.0 surface without a second enum or adapter. Construction does
-    // not infer, contact the endpoint or alter the DemoModel turn above.
+    // P1 the consumer names Provider's crate-owned public AdapterKind enum
+    // (without exposing third-party genai::* types); P2 an endpoint and
+    // authentication are explicit. E1 the constructed provider implements the
+    // same SDK model port without inferring, contacting the endpoint, or
+    // altering the DemoModel turn above.
     use awaken_provider_genai::{AdapterKind, GenaiExecutor};
     fn accept_provider_variant(adapter: AdapterKind) {
         match adapter {
             AdapterKind::OpenAI
-            | AdapterKind::OpenAIResp
-            | AdapterKind::Gemini
-            | AdapterKind::GeminiIx
             | AdapterKind::Anthropic
-            | AdapterKind::Fireworks
-            | AdapterKind::Together
-            | AdapterKind::Groq
-            | AdapterKind::Aihubmix
-            | AdapterKind::Kimi
-            | AdapterKind::Mimo
-            | AdapterKind::Moonshot
-            | AdapterKind::Nebius
-            | AdapterKind::Xai
-            | AdapterKind::DeepSeek
-            | AdapterKind::Mistral
-            | AdapterKind::Zai
-            | AdapterKind::BigModel
-            | AdapterKind::Aliyun
-            | AdapterKind::QwenCloud
-            | AdapterKind::Baidu
-            | AdapterKind::Cohere
-            | AdapterKind::Ollama
-            | AdapterKind::OllamaCloud
-            | AdapterKind::Omlx
-            | AdapterKind::Vertex
-            | AdapterKind::GithubCopilot
-            | AdapterKind::OpenCodeGo
-            | AdapterKind::BedrockApi
-            | AdapterKind::OpenRouter
-            | AdapterKind::AtlasCloud
-            | AdapterKind::Requesty
-            | AdapterKind::ApiRoute
-            | AdapterKind::Heabsy
-            | AdapterKind::MiniMax
-            | AdapterKind::Custom(_) => {}
+            | AdapterKind::Gemini
+            | AdapterKind::Vertex => {}
+            _ => {}
         }
     }
     accept_provider_variant(AdapterKind::OpenAI);

@@ -3,6 +3,11 @@ name = "awaken-ext-background-task"
 version = "2.0.0"
 edition.workspace = true
 license.workspace = true
+description = "Background task supervision extension for the Awaken embedded agent runtime."
+repository.workspace = true
+homepage.workspace = true
+keywords = ["ai", "agent", "llm", "runtime", "awaken"]
+categories = ["asynchronous", "development-tools"]
 
 [package.metadata.awaken]
 # SDK publishing preparation: the task aggregate and plugin composition are public API.

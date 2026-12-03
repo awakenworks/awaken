@@ -1,15 +1,15 @@
 //! The adapter maps neutral requests onto genai types and routes on the
 //! selected model binding without substituting a different model (G22).
 
-use awaken_agent_contract::agent::content::{
-    ContentBlock, DocumentSource, SearchResultCitations, SearchResultContent,
-};
-use awaken_agent_contract::agent::message::Role;
-use awaken_provider_genai::{
+use crate::{
     AdapterKind, GenaiExecutor, classify_error, from_genai_response, from_genai_tool_call,
     map_assistant_output, map_usage, to_genai_request, to_genai_request_for_adapter,
     to_genai_request_for_provider,
 };
+use awaken_agent_contract::agent::content::{
+    ContentBlock, DocumentSource, SearchResultCitations, SearchResultContent,
+};
+use awaken_agent_contract::agent::message::Role;
 use awaken_runtime_contract::llm::{AssistantOutput, ChatMessage, ChatRequest};
 use awaken_runtime_contract::resolved::{ModelBinding, ToolDescriptor};
 use genai::chat::{
@@ -383,7 +383,7 @@ fn anthropic_signed_thinking_round_trip_preserves_order_and_signature() {
             thought_signatures: None,
         }),
     ]);
-    let model = genai::ModelIden::new(AdapterKind::Anthropic, "deepseek-v4-pro");
+    let model = genai::ModelIden::new(genai::adapter::AdapterKind::Anthropic, "deepseek-v4-pro");
     let neutral = from_genai_response(genai::chat::ChatResponse {
         content: provider,
         reasoning_content: Some("select the fixture\nverify arguments".into()),
@@ -802,7 +802,7 @@ fn usage_maps_and_clamps_missing_or_negative_to_zero() {
 #[test]
 fn executor_constructors_are_available() {
     let _ = GenaiExecutor::from_materialized_endpoint(
-        genai::adapter::AdapterKind::OpenAI,
+        AdapterKind::OpenAI,
         "https://api.openai.com/v1",
         "explicit-test-key",
     )
@@ -1031,7 +1031,7 @@ fn genai_stop_reasons_map_onto_neutral_stop_reasons() {
     // Constraints/invariants: unknown provider reasons cannot be guessed into a
     // terminal class. Decision rules S1-S5 enumerate the known partition; S6 is
     // the fail-closed unknown fallback below.
-    use awaken_provider_genai::map_stop_reason;
+    use crate::map_stop_reason;
     use awaken_runtime_contract::llm::StopReason;
     use genai::chat::StopReason as GenaiStopReason;
 

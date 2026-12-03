@@ -3,6 +3,11 @@ name = "awaken-mcp-server-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Runtime-neutral Model Context Protocol (MCP) server core for Awaken."
+repository.workspace = true
+homepage.workspace = true
+keywords = ["ai", "agent", "llm", "runtime", "awaken"]
+categories = ["asynchronous", "development-tools"]
 
 [package.metadata.awaken]
 api_snapshot = true

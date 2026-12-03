@@ -19,6 +19,7 @@ use awaken_runtime_contract::llm::{
 use awaken_runtime_contract::model_operation::{
     ModelExecutionEvidence, NoDispatchProof, ResponseEnvelope, TerminalReceipt,
 };
+#[cfg(test)]
 use awaken_tool_contract::tool::ToolCall;
 use genai::Client;
 use genai::chat::{
@@ -26,9 +27,29 @@ use genai::chat::{
     Tool as GenaiTool, ToolCall as GenaiToolCall, ToolName, ToolResponse, Usage,
 };
 
-/// The genai wire adapter, re-exported so a consumer selects a provider wire without
-/// naming the model SDK itself (which stays named only in this crate).
-pub use genai::adapter::AdapterKind;
+/// Wire dialect spoken by a materialized provider endpoint.
+///
+/// Owned by this adapter so upgrading or replacing the underlying HTTP/SDK
+/// dependency never leaks third-party types into the SDK public API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AdapterKind {
+    OpenAI,
+    Anthropic,
+    Gemini,
+    Vertex,
+}
+
+impl AdapterKind {
+    pub(crate) fn to_genai(self) -> genai::adapter::AdapterKind {
+        match self {
+            Self::OpenAI => genai::adapter::AdapterKind::OpenAI,
+            Self::Anthropic => genai::adapter::AdapterKind::Anthropic,
+            Self::Gemini => genai::adapter::AdapterKind::Gemini,
+            Self::Vertex => genai::adapter::AdapterKind::Vertex,
+        }
+    }
+}
 
 mod anthropic_content;
 mod effect_scope;
@@ -43,12 +64,14 @@ pub use model_discovery::{ModelDiscoveryError, discover_model_ids};
 mod openai_responses;
 pub use openai_responses::OpenAiResponsesExecutor;
 mod stop_reason;
-pub use stop_reason::map_stop_reason;
+pub(crate) use stop_reason::map_stop_reason;
 mod tool_images;
 pub use tool_images::{
     MAX_TOOL_IMAGE_BYTES_PER_REQUEST, MAX_TOOL_IMAGES_PER_REQUEST, MAX_TOOL_IMAGES_PER_STEP,
     shape_tool_result_images,
 };
+#[cfg(test)]
+mod mapping_tests;
 mod transcript_projection;
 
 use transcript_projection::{
@@ -87,7 +110,7 @@ impl GenaiExecutor {
     /// `genai::Client::default()` reads ambient provider env; naming a
     /// `genai::Client` at all requires a direct `genai` dependency, which
     /// `deny.toml` admits only for this adapter and the devtools example.
-    pub fn with_client_for_adapter(client: Client, adapter: AdapterKind) -> Self {
+    fn with_client_for_adapter(client: Client, adapter: AdapterKind) -> Self {
         Self {
             client,
             adapter: Some(adapter),
@@ -106,7 +129,7 @@ impl GenaiExecutor {
     /// reflected in the two opaque materialized strings; this adapter does not
     /// receive or reconstruct those control-plane facts.
     pub fn from_materialized_endpoint(
-        adapter: genai::adapter::AdapterKind,
+        adapter: AdapterKind,
         base_url: impl Into<String>,
         authentication: impl Into<String>,
     ) -> Result<Self> {
@@ -123,7 +146,7 @@ impl GenaiExecutor {
     /// the same dialect cannot inherit another provider's hosted capabilities.
     pub fn from_materialized_provider_endpoint(
         provider_kind: impl Into<String>,
-        adapter: genai::adapter::AdapterKind,
+        adapter: AdapterKind,
         base_url: impl Into<String>,
         authentication: impl Into<String>,
         unspecified_reasoning: awaken_runtime_contract::UnspecifiedReasoning,
@@ -139,7 +162,7 @@ impl GenaiExecutor {
     }
 
     fn from_materialized_endpoint_with_reasoning(
-        adapter: genai::adapter::AdapterKind,
+        adapter: AdapterKind,
         base_url: impl Into<String>,
         authentication: impl Into<String>,
         unspecified_reasoning: awaken_runtime_contract::UnspecifiedReasoning,
@@ -149,10 +172,11 @@ impl GenaiExecutor {
 
         let authentication = authentication.into();
         let base_url = normalize_provider_base_url(adapter, base_url.into());
+        let genai_adapter = adapter.to_genai();
         let resolver = ServiceTargetResolver::from_resolver_fn(
             move |mut target: ServiceTarget| -> std::result::Result<ServiceTarget, genai::resolver::Error> {
                 target.auth = AuthData::from_single(authentication.clone());
-                target.model = ModelIden::new(adapter, target.model.model_name.clone());
+                target.model = ModelIden::new(genai_adapter, target.model.model_name.clone());
                 target.endpoint = Endpoint::from_owned(base_url.clone());
                 Ok(target)
             },
@@ -600,12 +624,14 @@ pub async fn probe_credential(
 }
 
 /// Map the neutral request onto a `genai::ChatRequest`.
-pub fn to_genai_request(request: &ChatRequest) -> Result<GenaiChatRequest> {
+#[cfg(test)]
+pub(crate) fn to_genai_request(request: &ChatRequest) -> Result<GenaiChatRequest> {
     to_genai_request_with_adapter(request, None, None)
 }
 
 /// Map the neutral request using an explicit provider wire dialect.
-pub fn to_genai_request_for_adapter(
+#[cfg(test)]
+pub(crate) fn to_genai_request_for_adapter(
     request: &ChatRequest,
     adapter: AdapterKind,
 ) -> Result<GenaiChatRequest> {
@@ -614,7 +640,8 @@ pub fn to_genai_request_for_adapter(
 
 /// Map using an exact provider and dialect, enabling only that provider's
 /// explicitly selected hosted-tool projections.
-pub fn to_genai_request_for_provider(
+#[cfg(test)]
+pub(crate) fn to_genai_request_for_provider(
     request: &ChatRequest,
     provider_kind: &str,
     adapter: AdapterKind,
@@ -973,7 +1000,8 @@ fn content_type_for_url(url: &str) -> String {
 }
 
 /// Map a `genai::ToolCall` back into the neutral `ToolCall`.
-pub fn from_genai_tool_call(call: &GenaiToolCall) -> ToolCall {
+#[cfg(test)]
+pub(crate) fn from_genai_tool_call(call: &GenaiToolCall) -> ToolCall {
     ToolCall {
         call_id: call.call_id.clone(),
         tool_id: call.fn_name.clone(),
@@ -994,7 +1022,7 @@ fn normalize_genai_tool_arguments(arguments: &serde_json::Value) -> serde_json::
 }
 
 /// Map a `genai::ChatResponse` onto the neutral `ChatResponse`.
-pub fn from_genai_response(response: genai::chat::ChatResponse) -> Result<ChatResponse> {
+pub(crate) fn from_genai_response(response: genai::chat::ChatResponse) -> Result<ChatResponse> {
     let output = with_reasoning(
         map_assistant_output(&response.content),
         response.reasoning_content.as_deref(),
@@ -1170,7 +1198,7 @@ mod visible_response_tests {
 
 /// Map a provider response onto neutral content blocks, preserving the order of text
 /// and tool requests so an interleaved response (text + tool call + text) survives.
-pub fn map_assistant_output(content: &MessageContent) -> AssistantOutput {
+pub(crate) fn map_assistant_output(content: &MessageContent) -> AssistantOutput {
     let mut blocks = Vec::new();
     let mut parts = content.iter().peekable();
     while let Some(part) = parts.next() {
@@ -1326,7 +1354,7 @@ mod reasoning_projection_tests {
     }
 }
 
-pub fn map_usage(usage: &Usage) -> TokenUsage {
+pub(crate) fn map_usage(usage: &Usage) -> TokenUsage {
     // The prompt-cache breakdown (Anthropic cache_read/cache_creation), when the
     // provider reports it; absent for providers/responses without prompt caching.
     let (cache_read_tokens, cache_creation_tokens) = usage

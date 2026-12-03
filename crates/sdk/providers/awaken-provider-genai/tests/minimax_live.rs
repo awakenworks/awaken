@@ -11,12 +11,9 @@ use std::sync::Mutex;
 
 use awaken_agent_contract::agent::content::ContentBlock;
 use awaken_agent_contract::agent::message::Role;
-use awaken_provider_genai::GenaiExecutor;
+use awaken_provider_genai::{AdapterKind, GenaiExecutor};
 use awaken_runtime_contract::llm::{ChatMessage, ChatRequest, DeltaSink, LlmExecutor};
 use awaken_runtime_contract::resolved::{ModelBinding, ToolDescriptor};
-use genai::adapter::AdapterKind;
-use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
-use genai::{Client, ModelIden, ServiceTarget};
 
 fn model() -> String {
     std::env::var("MINIMAX_MODEL").unwrap_or_else(|_| "MiniMax-M3".to_string())
@@ -29,25 +26,8 @@ fn executor() -> GenaiExecutor {
     let base = std::env::var("MINIMAX_BASE_URL")
         .unwrap_or_else(|_| "https://api.minimaxi.com/anthropic/v1/".to_string());
     let key = std::env::var("MINIMAX_API_KEY").expect("MINIMAX_API_KEY must be set");
-    let resolver = ServiceTargetResolver::from_resolver_fn(
-        move |target: ServiceTarget| -> Result<ServiceTarget, genai::resolver::Error> {
-            let ServiceTarget { model, .. } = target;
-            let endpoint = Endpoint::from_owned(base.clone());
-            let auth = AuthData::from_single(key.clone());
-            // MiniMax speaks the Anthropic wire format.
-            let model = ModelIden::new(AdapterKind::Anthropic, model.model_name);
-            Ok(ServiceTarget {
-                endpoint,
-                auth,
-                model,
-            })
-        },
-    );
-    let client = Client::builder()
-        .with_service_target_resolver(resolver)
-        .build()
-        .expect("explicit client construction");
-    GenaiExecutor::with_client_for_adapter(client, AdapterKind::Anthropic)
+    GenaiExecutor::from_materialized_endpoint(AdapterKind::Anthropic, base, key)
+        .expect("explicit executor construction")
 }
 
 fn binding() -> ModelBinding {

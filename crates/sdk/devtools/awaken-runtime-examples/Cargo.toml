@@ -31,7 +31,6 @@ awaken-ext-builtin-tools = { workspace = true, optional = true }
 awaken-provider-genai = { workspace = true, optional = true }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_28"], optional = true }
 crossterm = { version = "0.28", optional = true }
-genai = { workspace = true, optional = true }
 anyhow = { version = "1", optional = true }
 awaken-time.workspace = true
 
@@ -43,7 +42,6 @@ coding-agent = ["dep:awaken-ext-builtin-tools"]
 coding-agent-tui = [
     "coding-agent",
     "dep:awaken-provider-genai",
-    "dep:genai",
     "dep:ratatui",
     "dep:crossterm",
     "dep:anyhow",

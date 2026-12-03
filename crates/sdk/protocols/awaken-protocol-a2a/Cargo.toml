@@ -3,6 +3,11 @@ name = "awaken-protocol-a2a"
 version = "0.0.0"
 edition.workspace = true
 license.workspace = true
+description = "Agent-to-Agent (A2A) protocol adapter for the Awaken runtime."
+repository.workspace = true
+homepage.workspace = true
+keywords = ["ai", "agent", "llm", "runtime", "awaken"]
+categories = ["asynchronous", "development-tools"]
 
 [lints]
 workspace = true

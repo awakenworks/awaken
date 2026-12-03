@@ -3,6 +3,11 @@ name = "awaken-provider-genai"
 version = "2.0.0"
 edition.workspace = true
 license.workspace = true
+description = "Multi-provider LLM executor adapter backed by genai for the Awaken runtime."
+repository.workspace = true
+homepage.workspace = true
+keywords = ["ai", "agent", "llm", "runtime", "awaken"]
+categories = ["asynchronous", "development-tools"]
 
 [package.metadata.awaken]
 # SDK publishing preparation: the model adapter and explicit client construction are public API.
@@ -15,7 +20,6 @@ authority = "provider-genai"
 separation = "publish"
 
 [dependencies]
-awaken-tool-contract.workspace = true
 awaken-time.workspace = true
 awaken-agent-contract.workspace = true
 awaken-runtime-contract.workspace = true
@@ -46,6 +50,7 @@ tokio = { workspace = true, features = [
     "io-util",
     "test-util",
 ] }
+awaken-tool-contract.workspace = true
 
 [lints]
 workspace = true

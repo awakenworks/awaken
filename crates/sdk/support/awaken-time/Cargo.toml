@@ -4,6 +4,10 @@ description = "The one wall-clock port, the persisted-expiry law and the monoton
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords = ["ai", "agent", "llm", "runtime", "awaken"]
+categories = ["asynchronous", "development-tools"]
 
 [package.metadata.awaken]
 # SDK publishing preparation: clock ports, time values and expiry laws are public API.
