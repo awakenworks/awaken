@@ -25,6 +25,9 @@ export const MARKETING_STORIES = [
   "19-resume-local-session",
   "20-build-call-controlled-agent",
   "21-conversation-materials",
+  "22-connect-frontend-and-sdk",
+  "23-export-agent-as-mcp-server",
+  "24-embedded-rust-sdk",
 ];
 
 // Only these stories contact an operator-authorized external model provider.
@@ -48,6 +51,7 @@ export const LIVE_PROVIDER_STORIES = Object.freeze([
   "19-resume-local-session",
   "20-build-call-controlled-agent",
   "21-conversation-materials",
+  "22-connect-frontend-and-sdk",
 ]);
 
 export const VALUE_STORIES = Object.freeze(["20-build-call-controlled-agent"]);
@@ -60,6 +64,15 @@ export const TUTORIAL_GROUPS = Object.freeze([
   { id: "materials", title: "对话资料与引用", episodes: ["21-conversation-materials"] },
   { id: "inspect", title: "配置与排错", episodes: ["17-inspect-agent-configuration"] },
   { id: "develop", title: "开发接入与恢复", episodes: ["18-backend-sdk-and-revocation", "19-resume-local-session"] },
+  {
+    id: "integrate",
+    title: "协议与 SDK 深度集成",
+    episodes: [
+      "22-connect-frontend-and-sdk",
+      "23-export-agent-as-mcp-server",
+      "24-embedded-rust-sdk",
+    ],
+  },
 ]);
 
 export const ADVANCED_GROUPS = Object.freeze([
@@ -75,6 +88,11 @@ export const ADVANCED_GROUPS = Object.freeze([
 export const RECORDING_COLLECTIONS = Object.freeze({
   standalone: Object.freeze([...VALUE_STORIES, ...TUTORIAL_GROUPS.flatMap(group => group.episodes)]),
   "conversation-inputs": Object.freeze(["21-conversation-materials"]),
+  integration: Object.freeze([
+    "22-connect-frontend-and-sdk",
+    "23-export-agent-as-mcp-server",
+    "24-embedded-rust-sdk",
+  ]),
 });
 
 export function publicationStories(collection = "all") {
@@ -83,15 +101,40 @@ export function publicationStories(collection = "all") {
   return RECORDING_COLLECTIONS[collection];
 }
 
-export const RECORDING_EDITION = "source-preview";
+export const RECORDING_EDITION = "awaken-1.0";
+
+const CHINESE_STORY_SET = new Set([
+  "14-standalone-model-access",
+  "15-policy-agent-from-conversation",
+  "16-refine-test-publish",
+  "17-inspect-agent-configuration",
+  "18-backend-sdk-and-revocation",
+  "19-resume-local-session",
+  "20-build-call-controlled-agent",
+  "21-conversation-materials",
+  "22-connect-frontend-and-sdk",
+  "23-export-agent-as-mcp-server",
+  "24-embedded-rust-sdk",
+]);
+
+export function storyLocale(slug) {
+  if (!MARKETING_STORIES.includes(slug)) throw new Error(`unknown marketing story: ${slug}`);
+  return CHINESE_STORY_SET.has(slug) ? "zh" : "en";
+}
 
 /** One evidence classification for both visible copy and release receipts. */
-export function recordingEvidence(slug, { replay = false } = {}) {
+export function recordingEvidence(slug, { replay = false, locale = storyLocale(slug) } = {}) {
   if (!MARKETING_STORIES.includes(slug)) throw new Error(`unknown marketing story: ${slug}`);
-  if (replay) return { kind: "recorded_run_replay", label: "Historical run replay" };
+  const zh = locale === "zh";
+  if (replay) {
+    return {
+      kind: "recorded_run_replay",
+      label: zh ? "历史运行回放" : "Historical run replay",
+    };
+  }
   return LIVE_PROVIDER_STORIES.includes(slug)
-    ? { kind: "live_model_demo", label: "Live model demo" }
-    : { kind: "controlled_model_demo", label: "Controlled model demo" };
+    ? { kind: "live_model_demo", label: zh ? "真实模型演示" : "Live model demo" }
+    : { kind: "controlled_model_demo", label: zh ? "受控模型演示" : "Controlled model demo" };
 }
 
 export const PRODUCT_PROOFS = [

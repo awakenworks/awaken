@@ -38,7 +38,7 @@ const replayBundle = process.env.AWAKEN_RECORD_REPLAY_BUNDLE
 if (replayBundle && replayBundle.source.story !== slug) throw new Error("Replay source story does not match the selected recording");
 const artifactSlug = replayBundle ? `${slug}-ui-replay` : slug;
 const evidence = recordingEvidence(slug, { replay: Boolean(replayBundle) });
-const provenanceLabel = `Source preview · ${evidence.label}`;
+const provenanceLabel = `Awaken 1.0 · ${evidence.label}`;
 const RESTART_PORT = Number(process.env.AWAKEN_RECORD_RESTART_PORT ?? 38083);
 const OWNED_ORIGIN = `http://127.0.0.1:${RESTART_PORT}`;
 const BACKEND = OWNS_RESTARTABLE_ALL_IN_ONE ? OWNED_ORIGIN : process.env.BACKEND_URL ?? "http://127.0.0.1:38080";

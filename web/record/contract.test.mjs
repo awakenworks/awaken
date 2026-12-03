@@ -8,7 +8,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { SecretField } from "@awaken/ui";
 import { REVIEW_SOURCE, verifyReviewSourceFiles } from "./support/review-source.mjs";
-import { LIVE_PROVIDER_STORIES, MARKETING_STORIES, PRODUCT_PROOFS, RECORDING_EDITION, recordingEvidence } from "./catalog.mjs";
+import { LIVE_PROVIDER_STORIES, MARKETING_STORIES, PRODUCT_PROOFS, RECORDING_EDITION, recordingEvidence, storyLocale } from "./catalog.mjs";
 import { CAPTION_MAX_CPS, VIDEO_QUALITY_FLOOR, captionDuration, cursorMoveDuration, hasVisibleStreamGrowth, inspectVideoProbe, runtimeWaitCuts, videoProbeArgs } from "./support/video-quality.mjs";
 import { readStorySource, validateStory } from "./support/story-source.mjs";
 import { PROOF_PROCESS_OVERHEAD_MS, proofDeadlineMs } from "./support/proof-deadline.mjs";
@@ -37,23 +37,29 @@ test("scheduled feedback shows its upload and binds that exact file before sched
   assert.match(run, /expect\(sessionBody\.title\)\.toBe\(DEPLOYMENT_NAME\)/);
 });
 
-test("every film exposes the catalog-owned preview edition and actual model-evidence boundary", () => {
+test("every film exposes the catalog-owned 1.0 edition and localized model-evidence boundary", () => {
   // DT-EDITION: R1 declared live-provider story -> live-model label/receipt;
   // R2 other marketing story -> controlled-model label/receipt; R3 proof-only
-  // slug -> refuse marketing classification. Both retain source-preview status,
-  // preventing a controlled model or candidate build from implying a stable
-  // release. Actual frames still verify legibility and caption placement.
-  assert.equal(RECORDING_EDITION, "source-preview");
+  // slug -> refuse marketing classification. Labels localize by storyLocale
+  // (en vs zh) so Chinese films never carry an English preview watermark.
+  assert.equal(RECORDING_EDITION, "awaken-1.0");
   // R4 historical transport -> explicit replay classification; R1's ordinary
   // call still selects live evidence and cannot inherit a prior replay mode.
   assert.equal(recordingEvidence("21-conversation-materials", { replay: true }).kind, "recorded_run_replay");
+  assert.equal(recordingEvidence("21-conversation-materials", { replay: true }).label, "历史运行回放");
   assert.equal(recordingEvidence("21-conversation-materials").kind, "live_model_demo");
+  assert.equal(recordingEvidence("21-conversation-materials").label, "真实模型演示");
+  assert.equal(recordingEvidence("00-awaken-agents-overview").label, "Live model demo");
+  assert.equal(recordingEvidence("04-human-controlled-action").label, "Controlled model demo");
+  assert.equal(recordingEvidence("24-embedded-rust-sdk").label, "受控模型演示");
+  assert.equal(storyLocale("00-awaken-agents-overview"), "en");
+  assert.equal(storyLocale("22-connect-frontend-and-sdk"), "zh");
   for (const slug of MARKETING_STORIES) {
     assert.equal(recordingEvidence(slug).kind, LIVE_PROVIDER_STORIES.includes(slug) ? "live_model_demo" : "controlled_model_demo");
   }
   assert.throws(() => recordingEvidence("01-connect-model"), /unknown marketing story/);
   const harness = readFileSync(resolve(here, "harness.mjs"), "utf8");
-  assert.match(harness, /Source preview · \$\{evidence.label\}/);
+  assert.match(harness, /Awaken 1\.0 · \$\{evidence.label\}/);
   assert.match(harness, /provenance\.textContent = provenanceLabel/);
   assert.match(harness, /source_edition: RECORDING_EDITION/);
   assert.match(harness, /evidence_kind: evidence.kind/);

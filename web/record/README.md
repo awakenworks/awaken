@@ -12,8 +12,7 @@ This directory has two deliberately different artifacts:
 technical capability supports a human story that is clear without prior product knowledge.
 A failed assertion produces a diagnostic artifact and exits non-zero.
 
-Current candidate films keep a visible Source preview label and distinguish live
-from controlled model demonstrations through the catalog's existing classification.
+Current 1.0 films keep a visible localized edition label (`Awaken 1.0 · Live model demo` / `Awaken 1.0 · Controlled model demo` for English stories, and `Awaken 1.0 · 真实模型演示` / `Awaken 1.0 · 受控模型演示` for Chinese stories) driven by `catalog.mjs`.
 The same edition/evidence fields enter each story receipt and release admission.
 Content review remains separate from runtime and media checks: a contradictory
 model conclusion requires prompt/test repair and a real retake, never a UI rewrite.
