@@ -1,10 +1,13 @@
 // Run the standalone Embedded Rust SDK consumer suite without deploying the
 // platform server, verifying awaken-runtime, sealed awaken-provider-genai, and
 // durable in-process session continuation alongside the Console protocol view.
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, "../../..");
@@ -43,7 +46,7 @@ export async function run({ page, goto, intro, say, beat, checkpoint, runtimeChe
   });
 
   await runtimeCheckpoint("examples/sdk-consumer passes all embedded runtime, tool, and recovery tests", async () => {
-    const output = execFileSync(
+    const { stdout } = await execFileAsync(
       "cargo",
       ["test", "--manifest-path", "examples/sdk-consumer/Cargo.toml", "--locked", "--offline", "--test", "tasks"],
       {
@@ -51,9 +54,10 @@ export async function run({ page, goto, intro, say, beat, checkpoint, runtimeChe
         env: process.env,
         encoding: "utf8",
         timeout: 240_000,
+        maxBuffer: 10 * 1024 * 1024,
       },
     );
-    expect(output).toMatch(/test result: ok\./);
+    expect(stdout).toMatch(/test result: ok\./);
   });
 
   await beat("外部工程离线编译并全绿通过，零第三方 genai 类型泄露。", page.getByRole("heading").first(), 4400);

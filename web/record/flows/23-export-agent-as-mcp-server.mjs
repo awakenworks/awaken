@@ -1,7 +1,6 @@
 // Export Awaken's controlled MCP Server over Streamable HTTP so external tools
 // (such as Claude Code or Cursor) can discover and call only explicit read-only exports.
 import { BACKEND, requireOk } from "../support/control-plane.mjs";
-import { cardWithHeading } from "../support/ui-locators.mjs";
 import { consoleGuideFromMcpResult } from "../proofs/18-mcp-server-export.mjs";
 
 const TOKEN = process.env.AWAKEN_RECORD_MCP_TOKEN ?? "";
@@ -25,14 +24,14 @@ export async function run({ page, goto, intro, say, beat, checkpoint, aha, expec
     throw new Error("23-export-agent-as-mcp-server requires AWAKEN_RECORD_MCP_TOKEN matching the all-in-one config's mcp_bearer_token");
   }
 
-  await goto("/w/default/protocols");
+  await goto("/w/default/protocols#protocol-mcp");
   await intro(
     "把定义好的 Awaken 能力作为受控 MCP Server 暴露给外部开发工具。",
     "检查 MCP 入口，实测鉴权握手、白名单工具发现与只读调用。",
   );
   await say("教学样例；真实执行 Streamable HTTP MCP 握手、鉴权拒绝与工具调用。", 4600);
 
-  const card = cardWithHeading(page, "MCP Server");
+  const card = page.locator("#protocol-mcp");
   await expect(card).toBeVisible();
   await beat("协议页明确列出 MCP Server 地址与 Bearer 鉴权方式。", card, 4400);
 
