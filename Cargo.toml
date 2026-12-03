@@ -22,7 +22,7 @@ homepage = "https://awakenworks.com"
 # scripts/ci/check_sdk_semver.py). Move it to the release commit when the SDK
 # is published.
 [workspace.metadata.awaken]
-sdk_semver_baseline = "5c70da6e1b6bc40d5a31017ad48caf41749e5599"
+sdk_semver_baseline = "8f6697b0661f161b0ef3583400203d223a1ce2cf"
 
 [workspace.dependencies]
 awaken-object-storage = { path = "crates/platform/storage/awaken-object-storage", version = "1.0.0" }
