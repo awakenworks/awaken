@@ -13,11 +13,15 @@
 # with the reason; revisit an exclusion when its wiring changes. The MCP server,
 # file store, local/namespace providers, and container providers are intentionally
 # included: all are linked into and selected by the production composition.
-#   - awaken-dispatch/src/memory{.rs,/}  in-memory reference implementation
-#     ("executable specification" per its module doc); the server uses the
-#     durable SQLite or PostgreSQL dispatch store.
-#   - awaken-ext-mcp/src/stdio.rs         the server wires the HTTP MCP
-#     transport only; stdio is covered by the crate's own Rust tests.
+#   - awaken-dispatch/src/memory{.rs,/}  in-memory reference implementation and
+#     state-transition core reused by S3 ObjectDispatch (`object.rs` /
+#     `object_router.rs`, also excluded below); the hermetic API E2E runs the
+#     SQLite and PostgreSQL dispatch stores, while in-memory and S3 ObjectDispatch
+#     paths are covered by `awaken-dispatch` and S3 Rust suites.
+#   - Both HTTP and sandbox stdio MCP (`ext-mcp/{stdio,plugin}.rs`,
+#     `run_assembly/stdio_mcp.rs`, `mcp-wire/jsonrpc.rs`) are wired in production
+#     and exercised by deterministic E2E (`mcp_configuration_e2e.mjs`), so they
+#     stay inside the denominator.
 #
 # Usage: scripts/ci/e2e-coverage.sh [--open]   (from the repo root)
 set -euo pipefail
@@ -109,13 +113,6 @@ fi
 #       Library-only PostgreSQL release migration profile exporters
 #                     (`migration_profiles.rs`, `release_profile.rs`) — exported for
 #                     downstream release verification, never called by HTTP routes.
-#       ext-mcp/{stdio,plugin,sensitive}.rs, run_assembly/stdio_mcp.rs + mcp-wire/jsonrpc.rs
-#                      the MCP transport machinery the served path does not execute: the
-#                      host drives the HTTP client's request path via
-#                      `connect_tools`, not the stdio transport, the McpPlugin
-#                      composition API, the sensitive-field marking (a plugin
-#                      concern), or the JSON-RPC peer (stdio + sampling). All are
-#                      covered by ext-mcp's own unit tests.
 #       protocol-acp/error.rs   the provider-error taxonomy (auth/rate-limit/…)
 #                      only fires on a REAL CLI's output; the fake CLI cannot
 #                      inject provider text, so it is unit-tested, not e2e.

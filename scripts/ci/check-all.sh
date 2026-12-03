@@ -135,7 +135,16 @@ declare -A prechecked=()
 
 source scripts/ci/_parallel_checks.sh
 parallel_log_directory=$(mktemp -d "$(dirname "$timing_file")/static-checks.XXXXXX") || exit 1
-parallel_checks_init "${AWAKEN_STATIC_JOBS:-1}" "$parallel_log_directory" || {
+default_static_jobs=4
+if command -v nproc >/dev/null 2>&1; then
+  detected_cpus="$(nproc 2>/dev/null || echo 4)"
+  if [[ "$detected_cpus" =~ ^[0-9]+$ ]] && [ "$detected_cpus" -gt 0 ]; then
+    default_static_jobs=$(( detected_cpus / 4 ))
+    [ "$default_static_jobs" -ge 2 ] || default_static_jobs=2
+    [ "$default_static_jobs" -le 8 ] || default_static_jobs=8
+  fi
+fi
+parallel_checks_init "${AWAKEN_STATIC_JOBS:-$default_static_jobs}" "$parallel_log_directory" || {
   echo "invalid static check concurrency/budget" >&2; exit 2;
 }
 browser_bundle=
@@ -235,7 +244,7 @@ run() {
     echo "the $group group did not start; the lines above name what is missing and the fix" >&2
     exit 1
   fi
-  if [ "$group" = static ] && [ "${1:-}" = python3 ]; then
+  if [ "$group" = static ]; then
     oom_at_submit["$label"]="$(oom_kills)"
     parallel_checks_submit "$label" "$@"
     return 0
