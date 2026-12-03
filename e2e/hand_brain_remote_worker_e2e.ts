@@ -39,13 +39,15 @@ const RULES = CONTAINER
   : TIER === 'namespace' ? { brain: 'W3', hand: 'W4' } : { brain: 'W1', hand: 'W2' };
 const IMAGE = process.env.AWAKEN_TEST_SESSION_IMAGE ?? 'awaken-sandbox:session-e2e';
 
-function buildWorker(): string {
+function buildWorker(snapshotDir: string): string {
+  const suffix = process.platform === 'win32' ? '.exe' : '';
   return cargoExecutable({
     cwd: ROOT,
     packageName: 'awaken-cli',
     targetName: 'hand_brain_lazy_worker',
     targetKind: 'example',
     features: CONTAINER ? [`container-${TIER}`] : [],
+    snapshotDestination: path.join(snapshotDir, `hand_brain_lazy_worker${suffix}`),
   });
 }
 
@@ -168,7 +170,7 @@ export async function runRemoteWorkerScenario(
   let workerOutput = '';
   try {
     await waitForPort(PORT, 180_000, cell);
-    worker = spawn(buildWorker(), [], {
+    worker = spawn(buildWorker(path.join(root, 'bin')), [], {
       cwd: ROOT,
       env: {
         ...process.env,

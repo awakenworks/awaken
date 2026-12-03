@@ -259,7 +259,7 @@ fn removal_command(path: String) -> pc::Command {
             // including their directories. Restore only owner write permission
             // before removing the already-jailed path; without this, an
             // unprivileged container user cannot revoke an old exact projection.
-            "chmod -R u+w -- \"$1\" 2>/dev/null || true; rm -rf -- \"$1\"".into(),
+            "chmod -R -- u+w \"$1\" 2>/dev/null || true; rm -rf -- \"$1\"".into(),
             "awaken-remove-workspace-path".into(),
             path,
         ],
@@ -365,7 +365,7 @@ mod tests {
         assert_eq!(command.argv[1], "-c");
         assert_eq!(
             command.argv[2],
-            "chmod -R u+w -- \"$1\" 2>/dev/null || true; rm -rf -- \"$1\""
+            "chmod -R -- u+w \"$1\" 2>/dev/null || true; rm -rf -- \"$1\""
         );
         assert_eq!(command.argv[4], "/workspace/.skills");
     }

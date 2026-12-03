@@ -1141,7 +1141,27 @@ impl NamespaceProvider {
             )
         };
         let raw_root = crate::sandbox_dir(&self.base, id);
-        let root = IsolatedRoot::new(raw_root.clone());
+        // `/var` is a symlink to `/private/var` on macOS. Match `create_sandbox_inner`
+        // and `adopt_sandbox_inner` by canonicalizing an existing root so FUSE mount
+        // keys compare against the same host path during terminal replay.
+        let canonical_root = match awaken_fs_durability::directory_identity_nofollow(&raw_root) {
+            Ok(raw_identity) => {
+                let canonical = std::fs::canonicalize(&raw_root).map_err(|error| {
+                    pc::SandboxError::backend("prepare_terminal_sandbox_for_effect", error)
+                })?;
+                if awaken_fs_durability::directory_identity_nofollow(&canonical).map_err(
+                    |error| pc::SandboxError::backend("prepare_terminal_sandbox_for_effect", error),
+                )? != raw_identity
+                {
+                    return Err(pc::SandboxError::conflict(
+                        "namespace sandbox root changed identity during terminal replay",
+                    ));
+                }
+                canonical
+            }
+            Err(_) => raw_root.clone(),
+        };
+        let root = IsolatedRoot::new(canonical_root);
         let host_workspace = root
             .resolve(pc::WorkspaceLayout::ROOT)
             .map_err(pc::SandboxError::from)?;

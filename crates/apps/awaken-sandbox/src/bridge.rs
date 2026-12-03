@@ -615,11 +615,16 @@ mod tests {
                 server.abort();
                 assert!(server.await.unwrap_err().is_cancelled());
             } else if cut == "disconnect" {
-                drop(TcpStream::connect(addr).await.unwrap());
+                // Half-close only the write end so libtest's `running 1 test`
+                // stdout banner does not race `to_cli` with EPIPE/ECONNRESET
+                // on `from_cli` before the exit grace timeout fires.
+                let mut peer = TcpStream::connect(addr).await.unwrap();
+                peer.shutdown().await.unwrap();
                 assert!(
                     matches!(server.await.unwrap(), Err(BridgeError::ExitTimeout)),
                     "P3"
                 );
+                drop(peer);
             } else {
                 assert!(
                     matches!(

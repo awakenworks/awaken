@@ -23,16 +23,16 @@ current=$workspace; old_ifs=$IFS; IFS=/
 for part in $subdir; do current="$current/$part"; test ! -L "$current" || exit 65; done
 IFS=$old_ifs
 if [ "$first" = cleanup ]; then
-  chmod -R u+w -- "$stage" 2>/dev/null || true; rm -rf -- "$stage"
+  chmod -R -- u+w "$stage" 2>/dev/null || true; rm -rf -- "$stage"
   exit 0
 fi
 if [ "$first" = publish ]; then
   test -d "$stage" && test ! -L "$stage" || exit 65
   test ! -L "$backup" || exit 65
-  chmod -R u+w -- "$backup" 2>/dev/null || true; rm -rf -- "$backup"
+  chmod -R -- u+w "$backup" 2>/dev/null || true; rm -rf -- "$backup"
   if test -e "$root"; then mv -- "$root" "$backup" || exit 66; fi
   if mv -- "$stage" "$root"; then
-    chmod -R u+w -- "$backup" 2>/dev/null || true; rm -rf -- "$backup"
+    chmod -R -- u+w "$backup" 2>/dev/null || true; rm -rf -- "$backup"
   else
     test ! -e "$backup" || mv -- "$backup" "$root"
     exit 67
@@ -53,10 +53,10 @@ while [ "$#" -gt 0 ]; do
   else
     test -f "$path"; printf %s "$data" | base64 -d >> "$path"
   fi
-  if [ "$executable" = 1 ]; then chmod u+x -- "$path"; fi
+  if [ "$executable" = 1 ]; then chmod -- u+x "$path"; fi
 done
 if [ "$last" = 1 ]; then
-  chmod -R a-w -- "$stage"
+  chmod -R -- a-w "$stage"
 fi
 "#;
 
