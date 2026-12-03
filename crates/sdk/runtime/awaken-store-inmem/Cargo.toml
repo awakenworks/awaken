@@ -1,6 +1,6 @@
 [package]
 name = "awaken-store-inmem"
-version = "2.0.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "In-memory conversation and runtime store implementation for Awaken."

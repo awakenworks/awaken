@@ -1,6 +1,6 @@
 [package]
 name = "awaken-conversation"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Canonical conversation thread and event log primitives for Awaken."

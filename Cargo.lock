@@ -397,7 +397,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-agent-contract"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -723,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-conversation"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1624,7 +1624,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-ext-background-task"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1645,7 +1645,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-ext-builtin-tools"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1674,7 +1674,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-ext-compact"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1686,7 +1686,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-ext-goal"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1700,7 +1700,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-ext-mcp"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1720,7 +1720,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-ext-memory"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1739,7 +1739,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-ext-permission"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1753,7 +1753,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-ext-skills"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1769,7 +1769,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-ext-state-machine"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1964,7 +1964,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-lease-contract"
-version = "1.1.0"
+version = "1.0.0"
 dependencies = [
  "awaken-time",
  "serde",
@@ -2057,7 +2057,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-mcp-wire"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "awaken-time",
@@ -2132,7 +2132,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-observability"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "awaken-runtime-contract",
  "awaken-sync",
@@ -2154,7 +2154,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-outbound-http"
-version = "1.1.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2370,7 +2370,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-protocol-a2a"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -2588,7 +2588,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-protocol-mcp"
-version = "0.0.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -2611,7 +2611,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-provider-genai"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -2846,7 +2846,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-runtime"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -2875,7 +2875,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-runtime-contract"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -3905,7 +3905,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-store-inmem"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -4033,7 +4033,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-tool-contract"
-version = "2.0.0"
+version = "1.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -4048,7 +4048,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-tool-pattern"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "glob-match",
  "regex",
@@ -4091,7 +4091,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-web-policy-contract"
-version = "1.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",

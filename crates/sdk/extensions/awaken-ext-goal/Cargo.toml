@@ -1,6 +1,6 @@
 [package]
 name = "awaken-ext-goal"
-version = "2.0.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Goal-driven continuation and budget enforcement extension for Awaken."

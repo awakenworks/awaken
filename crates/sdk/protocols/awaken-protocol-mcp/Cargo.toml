@@ -1,6 +1,6 @@
 [package]
 name = "awaken-protocol-mcp"
-version = "0.0.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Model Context Protocol (MCP) server transport and adapter for Awaken."

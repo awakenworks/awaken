@@ -1,6 +1,6 @@
 [package]
 name = "awaken-protocol-a2a"
-version = "0.0.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Agent-to-Agent (A2A) protocol adapter for the Awaken runtime."

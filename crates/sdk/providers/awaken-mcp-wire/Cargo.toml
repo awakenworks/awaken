@@ -1,6 +1,6 @@
 [package]
 name = "awaken-mcp-wire"
-version = "0.2.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Wire-level Model Context Protocol (MCP) JSON-RPC and HTTP framing for Awaken."

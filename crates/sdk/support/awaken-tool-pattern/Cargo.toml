@@ -1,6 +1,6 @@
 [package]
 name = "awaken-tool-pattern"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 license.workspace = true
 description = "Deterministic tool-name and argument pattern matcher for Awaken policies."

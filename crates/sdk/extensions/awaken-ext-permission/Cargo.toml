@@ -1,6 +1,6 @@
 [package]
 name = "awaken-ext-permission"
-version = "2.0.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Tool approval, policy evaluation, and permission ticket extension for Awaken."

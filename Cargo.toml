@@ -22,24 +22,24 @@ homepage = "https://awakenworks.com"
 # scripts/ci/check_sdk_semver.py). Move it to the release commit when the SDK
 # is published.
 [workspace.metadata.awaken]
-sdk_semver_baseline = "50b3f3e22dbfe1d91dd6ee6fef8ee8dfc8e15940"
+sdk_semver_baseline = "5c70da6e1b6bc40d5a31017ad48caf41749e5599"
 
 [workspace.dependencies]
 awaken-object-storage = { path = "crates/platform/storage/awaken-object-storage", version = "1.0.0" }
-awaken-conversation = { path = "crates/sdk/runtime/awaken-conversation", version = "0.1.0" }
+awaken-conversation = { path = "crates/sdk/runtime/awaken-conversation", version = "1.0.0" }
 awaken-process-win32 = { path = "crates/sdk/support/awaken-process-win32", version = "1.0.0" }
 awaken-plugin-composition = { path = "crates/apps/awaken-plugin-composition" }
-awaken-web-policy-contract = { path = "crates/sdk/contracts/awaken-web-policy-contract", version = "1.1.0" }
+awaken-web-policy-contract = { path = "crates/sdk/contracts/awaken-web-policy-contract", version = "1.0.0" }
 awaken-ui-artifact = { git = "https://github.com/awakenworks/awaken-ui.git", rev = "8e8076df3f92cceb6a3324f5d507d017b600cd80" }
-awaken-agent-contract = { path = "crates/sdk/contracts/awaken-agent-contract", version = "2.0.0" }
+awaken-agent-contract = { path = "crates/sdk/contracts/awaken-agent-contract", version = "1.0.0" }
 awaken-lease-contract = { path = "crates/sdk/contracts/awaken-lease-contract", version = "1.0.0" }
 awaken-time = { path = "crates/sdk/support/awaken-time", version = "1.0.0" }
 awaken-sync = { path = "crates/sdk/support/awaken-sync", version = "1.0.0" }
 awaken-lease-testkit = { path = "crates/devtools/awaken-lease-testkit" }
 awaken-credential-contract = { path = "crates/platform/credentials/awaken-credential-contract" }
 awaken-data-governance-contract = { path = "crates/platform/governance/awaken-data-governance-contract" }
-awaken-runtime-contract = { path = "crates/sdk/contracts/awaken-runtime-contract", version = "2.0.0" }
-awaken-tool-contract = { path = "crates/sdk/contracts/awaken-tool-contract", version = "2.0.0" }
+awaken-runtime-contract = { path = "crates/sdk/contracts/awaken-runtime-contract", version = "1.0.0" }
+awaken-tool-contract = { path = "crates/sdk/contracts/awaken-tool-contract", version = "1.0.0" }
 awaken-tenancy = { path = "crates/platform/access/awaken-tenancy" }
 awaken-service-lifecycle = { path = "crates/apps/awaken-service-lifecycle" }
 awaken-session-configuration-contract = { path = "crates/platform/session/awaken-session-configuration-contract" }
@@ -61,27 +61,27 @@ awaken-executable-agent-contract = { path = "crates/platform/config/awaken-execu
 awaken-executable-environment-contract = { path = "crates/platform/environment/awaken-executable-environment-contract" }
 awaken-service-auth-contract = { path = "crates/platform/access/awaken-service-auth-contract" }
 awaken-resource-contract = { path = "crates/platform/resources/awaken-resource-contract" }
-awaken-observability = { path = "crates/sdk/support/awaken-observability", version = "2.0.0" }
+awaken-observability = { path = "crates/sdk/support/awaken-observability", version = "1.0.0" }
 awaken-memory-store = { path = "crates/platform/resources/awaken-memory-store" }
 awaken-skill-store = { path = "crates/platform/resources/awaken-skill-store" }
-awaken-runtime = { path = "crates/sdk/runtime/awaken-runtime", version = "2.0.0" }
-awaken-tool-pattern = { path = "crates/sdk/support/awaken-tool-pattern", version = "0.1.0" }
-awaken-provider-genai = { path = "crates/sdk/providers/awaken-provider-genai", version = "2.0.0" }
-awaken-ext-permission = { path = "crates/sdk/extensions/awaken-ext-permission", version = "2.0.0" }
-awaken-outbound-http = { path = "crates/sdk/providers/awaken-outbound-http", version = "1.1.0" }
+awaken-runtime = { path = "crates/sdk/runtime/awaken-runtime", version = "1.0.0" }
+awaken-tool-pattern = { path = "crates/sdk/support/awaken-tool-pattern", version = "1.0.0" }
+awaken-provider-genai = { path = "crates/sdk/providers/awaken-provider-genai", version = "1.0.0" }
+awaken-ext-permission = { path = "crates/sdk/extensions/awaken-ext-permission", version = "1.0.0" }
+awaken-outbound-http = { path = "crates/sdk/providers/awaken-outbound-http", version = "1.0.0" }
 awaken-authority-clock = { path = "crates/platform/fencing/awaken-authority-clock" }
-awaken-mcp-wire = { path = "crates/sdk/providers/awaken-mcp-wire", version = "0.2.0" }
+awaken-mcp-wire = { path = "crates/sdk/providers/awaken-mcp-wire", version = "1.0.0" }
 awaken-mcp-server-core = { path = "crates/sdk/protocols/awaken-mcp-server-core", version = "1.0.0" }
 awaken-mcp-server-testkit = { path = "crates/platform/protocols/awaken-mcp-server-testkit" }
-awaken-ext-mcp = { path = "crates/sdk/extensions/awaken-ext-mcp", version = "0.2.0" }
-awaken-ext-skills = { path = "crates/sdk/extensions/awaken-ext-skills", version = "0.2.0" }
-awaken-ext-goal = { path = "crates/sdk/extensions/awaken-ext-goal", version = "2.0.0" }
-awaken-ext-state-machine = { path = "crates/sdk/extensions/awaken-ext-state-machine", version = "0.2.0" }
-awaken-ext-compact = { path = "crates/sdk/extensions/awaken-ext-compact", version = "2.0.0" }
-awaken-ext-memory = { path = "crates/sdk/extensions/awaken-ext-memory", version = "2.0.0" }
-awaken-ext-builtin-tools = { path = "crates/sdk/extensions/awaken-ext-builtin-tools", version = "2.0.0" }
-awaken-protocol-a2a = { path = "crates/sdk/protocols/awaken-protocol-a2a", version = "0.0.0" }
-awaken-protocol-mcp = { path = "crates/sdk/protocols/awaken-protocol-mcp", version = "0.0.0" }
+awaken-ext-mcp = { path = "crates/sdk/extensions/awaken-ext-mcp", version = "1.0.0" }
+awaken-ext-skills = { path = "crates/sdk/extensions/awaken-ext-skills", version = "1.0.0" }
+awaken-ext-goal = { path = "crates/sdk/extensions/awaken-ext-goal", version = "1.0.0" }
+awaken-ext-state-machine = { path = "crates/sdk/extensions/awaken-ext-state-machine", version = "1.0.0" }
+awaken-ext-compact = { path = "crates/sdk/extensions/awaken-ext-compact", version = "1.0.0" }
+awaken-ext-memory = { path = "crates/sdk/extensions/awaken-ext-memory", version = "1.0.0" }
+awaken-ext-builtin-tools = { path = "crates/sdk/extensions/awaken-ext-builtin-tools", version = "1.0.0" }
+awaken-protocol-a2a = { path = "crates/sdk/protocols/awaken-protocol-a2a", version = "1.0.0" }
+awaken-protocol-mcp = { path = "crates/sdk/protocols/awaken-protocol-mcp", version = "1.0.0" }
 awaken-protocol-ag-ui = { path = "crates/sdk/protocols/awaken-protocol-ag-ui", version = "1.0.0" }
 awaken-protocol-ai-sdk = { path = "crates/sdk/protocols/awaken-protocol-ai-sdk", version = "1.0.0" }
 awaken-environment-command-headers = { path = "crates/platform/protocols/awaken-environment-command-headers" }
@@ -135,14 +135,14 @@ awaken-iam-host = { git = "https://github.com/awakenworks/awaken-iam.git", rev =
 awaken-store-conformance = { path = "crates/platform/committed-truth/awaken-store-conformance" }
 awaken-sql-storage = { path = "crates/platform/storage/awaken-sql-storage" }
 awaken-sqlite-pool = { path = "crates/platform/storage/awaken-sqlite-pool" }
-awaken-store-inmem = { path = "crates/sdk/runtime/awaken-store-inmem", version = "2.0.0" }
+awaken-store-inmem = { path = "crates/sdk/runtime/awaken-store-inmem", version = "1.0.0" }
 awaken-store-fs = { path = "crates/platform/committed-truth/awaken-store-fs" }
 awaken-store-schema = { path = "crates/platform/committed-truth/awaken-store-schema" }
 awaken-store-sqlite = { path = "crates/platform/committed-truth/awaken-store-sqlite" }
 awaken-store-postgres = { path = "crates/platform/committed-truth/awaken-store-postgres" }
 awaken-store-s3 = { path = "crates/platform/committed-truth/awaken-store-s3" }
 awaken-work-store = { path = "crates/platform/environment/awaken-work-store" }
-awaken-ext-background-task = { path = "crates/sdk/extensions/awaken-ext-background-task", version = "2.0.0" }
+awaken-ext-background-task = { path = "crates/sdk/extensions/awaken-ext-background-task", version = "1.0.0" }
 awaken-session-store = { path = "crates/platform/session/awaken-session-store" }
 awaken-resource-store = { path = "crates/platform/resources/awaken-resource-store" }
 awaken-env-store = { path = "crates/platform/environment/awaken-env-store" }

@@ -1,6 +1,6 @@
 [package]
 name = "awaken-ext-background-task"
-version = "2.0.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Background task supervision extension for the Awaken embedded agent runtime."

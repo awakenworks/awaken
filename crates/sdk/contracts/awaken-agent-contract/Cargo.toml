@@ -1,6 +1,6 @@
 [package]
 name = "awaken-agent-contract"
-version = "2.0.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Neutral agent identity, message, content, and audit contracts for the Awaken SDK."

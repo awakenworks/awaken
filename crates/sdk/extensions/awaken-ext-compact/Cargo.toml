@@ -1,6 +1,6 @@
 [package]
 name = "awaken-ext-compact"
-version = "2.0.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Conversation compaction extension for bounded context management in Awaken."

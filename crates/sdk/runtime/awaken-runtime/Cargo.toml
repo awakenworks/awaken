@@ -1,6 +1,6 @@
 [package]
 name = "awaken-runtime"
-version = "2.0.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Embeddable durable AI agent runtime with typed tools, hooks, permissions, and atomic step commits."

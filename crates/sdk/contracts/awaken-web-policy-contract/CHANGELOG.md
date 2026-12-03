@@ -2,7 +2,7 @@
 
 Notable changes to `awaken-web-policy-contract`. Versions follow the [SDK versioning policy](../../../../docs/design/sdk-versioning.md); the first entry is compared with the SDK baseline `50b3f3e22d` (`1.0.0`).
 
-## [1.1.0] - Unreleased
+## [1.0.0] - 2026-12-03
 
 ### Added
 

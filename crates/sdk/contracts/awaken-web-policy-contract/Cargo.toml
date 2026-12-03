@@ -1,6 +1,6 @@
 [package]
 name = "awaken-web-policy-contract"
-version = "1.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Outbound HTTP and web-fetch security policy contracts for Awaken."
