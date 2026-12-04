@@ -61,6 +61,42 @@ pub(super) fn is_quiescent(marker: &RealizationMarker) -> Result<bool, pc::Sandb
     Ok(true)
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn is_quiescent_for_observation(
+    marker: &RealizationMarker,
+    owned_ready_executions: &[ProcessExecutionIdentity],
+) -> Result<bool, pc::SandboxError> {
+    // Only the current Ready realization may hold live scoped processes owned
+    // by this process's retained LocalSandbox wrapper. Non-Ready phases,
+    // rebuild_source participants, and any foreign/untracked execution still
+    // require strict OS quiescence.
+    let allow_owned = marker.phase == RealizationPhase::Ready && !owned_ready_executions.is_empty();
+    for identity in &marker.executions {
+        if allow_owned && owned_ready_executions.contains(identity) {
+            continue;
+        }
+        if !identity
+            .is_quiescent()
+            .map_err(|error| pc::SandboxError::backend("is_quiescent", error))?
+        {
+            return Ok(false);
+        }
+    }
+    for identity in marker
+        .rebuild_source
+        .iter()
+        .flat_map(|source| source.executions.iter())
+    {
+        if !identity
+            .is_quiescent()
+            .map_err(|error| pc::SandboxError::backend("is_quiescent", error))?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub(super) fn require_quiescent(marker: &RealizationMarker) -> Result<(), pc::SandboxError> {
     if is_quiescent(marker)? {
         Ok(())

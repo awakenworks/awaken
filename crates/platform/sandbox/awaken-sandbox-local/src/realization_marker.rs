@@ -1486,6 +1486,8 @@ pub(crate) fn begin_legacy(root: &Path) -> Result<LegacyCreationGuard, pc::Sandb
 }
 
 mod observation;
+#[cfg(target_os = "linux")]
+pub(crate) use observation::observe_adoption_with_owned_executions;
 pub(crate) use observation::{
     TerminalReceiptObservation, observe_adoption, observe_terminal_receipt, verify_adoption,
 };

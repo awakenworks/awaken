@@ -351,3 +351,136 @@ async fn trusted_host_scoped_session_cancelled_stop_retains_hand_and_concurrent_
     terminal_delete(&environment).await;
     assert!(!file.exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "required real Linux helper supplied by the portability supervision gate"]
+async fn trusted_host_scoped_warm_observation_allows_only_owned_live_executions() {
+    // Decision rules for warm vs cold observation over a live scoped Ready root:
+    // O1 cold observation (retained=None) + live scoped process => Provisioning;
+    // O2 warm observation (retained=Some(owner)) + only owner's live tracked
+    //    scoped process => Ready (terminal cleanup can reach stop_bound_processes);
+    // O3 warm observation + foreign/unknown durable execution participant =>
+    //    error (never masked by the retained wrapper);
+    // O4 after stop_bound_processes => cold and warm both observe Ready and
+    //    terminal disposal succeeds.
+    let base = tempfile::tempdir().unwrap();
+    let provider =
+        SandboxEnvironmentProvider::trusted_host_workdir_with_agent_stderr(base.path(), false);
+    let create_fence =
+        pc::SandboxEffectFence::new("create-warm-observe", "owner", "runtime", 1, u64::MAX)
+            .unwrap();
+    let environment = provider
+        .create_effective_for_effect(
+            &spec(),
+            awaken_provisioning_contract::SandboxEffect::Fenced {
+                fence: &create_fence,
+                authority: &awaken_provisioning_contract::test_support::EffectAuthority::new(
+                    &create_fence,
+                ),
+            },
+            None,
+            awaken_session_environment_contract::EnvironmentRealizationKind::Create,
+        )
+        .await
+        .unwrap();
+    let SandboxEnvironment::Workdir { sandbox, .. } = environment.sandbox_environment() else {
+        panic!("TrustedHost Workdir")
+    };
+    sandbox
+        .install_scoped_execution(
+            &deployment_test_binary("AWAKEN_TEST_SCOPED_LAUNCHER"),
+            &deployment_test_binary("AWAKEN_TEST_SCOPED_HELPER"),
+            Arc::new(CurrentAuthority),
+        )
+        .unwrap();
+    let process = sandbox.spawn(command("warm-ready")).await.unwrap();
+    wait_ready(&sandbox.workspace_path().join("workspace/warm-ready")).await;
+    let handle = environment.lifecycle().handle();
+    let terminal_fence =
+        pc::SandboxEffectFence::new("terminal-warm-observe", "owner", "runtime", 1, u64::MAX)
+            .unwrap();
+    let basis = pc::SandboxObservationBasis::Effect {
+        spec: &spec(),
+        effect_fence: &terminal_fence,
+    };
+    assert!(
+        matches!(
+            provider
+                .observe_effective(
+                    &spec(),
+                    &handle,
+                    None,
+                    basis,
+                    pc::SandboxObservationPurpose::TerminalCleanup,
+                )
+                .await
+                .unwrap(),
+            pc::SandboxObservation::Provisioning { .. }
+        ),
+        "O1 cold observation must still wait for live execution participants"
+    );
+    assert_eq!(
+        provider
+            .observe_effective(
+                &spec(),
+                &handle,
+                Some(&environment),
+                basis,
+                pc::SandboxObservationPurpose::TerminalCleanup,
+            )
+            .await
+            .unwrap(),
+        pc::SandboxObservation::Ready,
+        "O2 warm observation must recognize its own tracked live scoped process"
+    );
+    let marker_path = base
+        .path()
+        .join(format!(".{}.awaken-realization.json", spec().scope));
+    let original = std::fs::read(&marker_path).unwrap();
+    let mut with_foreign: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    let mut foreign_entry = with_foreign["executions"][0].clone();
+    foreign_entry["boot_id"] = serde_json::to_value([9_u8; 16]).unwrap();
+    with_foreign["executions"]
+        .as_array_mut()
+        .unwrap()
+        .push(foreign_entry);
+    std::fs::write(&marker_path, serde_json::to_vec(&with_foreign).unwrap()).unwrap();
+    assert!(
+        provider
+            .observe_effective(
+                &spec(),
+                &handle,
+                Some(&environment),
+                basis,
+                pc::SandboxObservationPurpose::TerminalCleanup,
+            )
+            .await
+            .is_err(),
+        "O3 warm observation must never mask a foreign durable participant"
+    );
+    std::fs::write(&marker_path, &original).unwrap();
+    assert_eq!(
+        environment
+            .lifecycle()
+            .stop_bound_processes()
+            .await
+            .unwrap(),
+        EnvironmentStopProof::ExecutionTreeQuiescent,
+    );
+    assert!(process.poll().await.unwrap().is_some());
+    assert_eq!(
+        provider
+            .observe_effective(
+                &spec(),
+                &handle,
+                None,
+                basis,
+                pc::SandboxObservationPurpose::TerminalCleanup,
+            )
+            .await
+            .unwrap(),
+        pc::SandboxObservation::Ready,
+        "O4 cold observation sees Ready once stopped"
+    );
+    terminal_delete(&environment).await;
+}

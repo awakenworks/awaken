@@ -391,6 +391,25 @@ impl LocalSandbox {
         }
         Ok(true)
     }
+
+    /// Exact execution identities currently owned and live in this wrapper's
+    /// scoped execution boundary. Warm observation uses these only to avoid
+    /// mistaking this process's own live processes (such as a resident Hand
+    /// awaiting terminal stop) for a surviving foreign participant from another
+    /// Worker. Cold adoption, checkpointing, and disposal still require strict
+    /// quiescence.
+    pub(crate) fn live_execution_identities(
+        &self,
+    ) -> Result<Vec<awaken_local_process::ProcessExecutionIdentity>, pc::SandboxError> {
+        let Some(ExecutionBinding::Scoped(execution)) = self.execution.get() else {
+            return Ok(Vec::new());
+        };
+        Ok(execution
+            .live_processes()?
+            .into_iter()
+            .map(|process| process.identity().clone())
+            .collect())
+    }
 }
 
 impl ScopedExecution {

@@ -486,12 +486,36 @@ impl SandboxEnvironmentProvider {
         }
         match self {
             Self::Workdir { provider, .. } => {
-                pc::SandboxProvider::observe(
-                    provider,
-                    pc::SandboxAdoption::new(spec, handle),
-                    basis,
-                )
-                .await
+                let retained_sandbox = match retained {
+                    Some(environment) => {
+                        let environment = own_environment(environment)?;
+                        let super::SandboxEnvironment::Workdir { sandbox, .. } = environment else {
+                            return Err(pc::SandboxError::conflict(
+                                "retained Environment belongs to another provider",
+                            ));
+                        };
+                        let retained_handle = environment.handle();
+                        let allow_monotonic_retained =
+                            purpose == pc::SandboxObservationPurpose::Recovery;
+                        if &retained_handle != handle
+                            && !(allow_monotonic_retained
+                                && retained_handle.owned_paths_are_monotonic_to(handle))
+                        {
+                            return Err(pc::SandboxError::conflict(
+                                "retained Environment differs from observed handle",
+                            ));
+                        }
+                        Some(sandbox.as_ref())
+                    }
+                    None => None,
+                };
+                provider
+                    .observe_with_retained(
+                        pc::SandboxAdoption::new(spec, handle),
+                        basis,
+                        retained_sandbox,
+                    )
+                    .await
             }
             Self::Namespace { provider, .. } => {
                 pc::SandboxProvider::observe(

@@ -58,6 +58,28 @@ pub(crate) fn observe_adoption(
         physical_incarnation,
         current_fence,
         None,
+        #[cfg(target_os = "linux")]
+        &[],
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn observe_adoption_with_owned_executions(
+    root: &Path,
+    fingerprint: Option<&pc::SandboxRealizationFingerprint>,
+    handle_fence: Option<&pc::SandboxEffectFence>,
+    physical_incarnation: Option<&str>,
+    current_fence: Option<&pc::SandboxEffectFence>,
+    owned_ready_executions: &[awaken_local_process::ProcessExecutionIdentity],
+) -> Result<pc::SandboxObservation, pc::SandboxError> {
+    observe_adoption_inner(
+        root,
+        fingerprint,
+        handle_fence,
+        physical_incarnation,
+        current_fence,
+        None,
+        owned_ready_executions,
     )
 }
 
@@ -68,6 +90,8 @@ fn observe_adoption_inner(
     physical_incarnation: Option<&str>,
     current_fence: Option<&pc::SandboxEffectFence>,
     lock: Option<&awaken_fs_durability::ExclusiveFileLock>,
+    #[cfg(target_os = "linux")]
+    owned_ready_executions: &[awaken_local_process::ProcessExecutionIdentity],
 ) -> Result<pc::SandboxObservation, pc::SandboxError> {
     let current = match (fingerprint, handle_fence, physical_incarnation) {
         (None, None, None) => None,
@@ -132,8 +156,15 @@ fn observe_adoption_inner(
         Err(error) => return Ok(incompatible(error)),
     };
     // Cold adoption must not race a surviving participant from the old Worker.
-    // Live means retry, unknown means error; neither is physical absence.
-    if !execution_participant::is_quiescent(&marker)? {
+    // Warm observation of a Ready realization owned by this process excludes
+    // only the exact live ScopedProcess identities tracked by that wrapper;
+    // foreign, untracked, or non-Ready participants still block.
+    #[cfg(target_os = "linux")]
+    let quiescent =
+        execution_participant::is_quiescent_for_observation(&marker, owned_ready_executions)?;
+    #[cfg(not(target_os = "linux"))]
+    let quiescent = execution_participant::is_quiescent(&marker)?;
+    if !quiescent {
         return Ok(pc::SandboxObservation::Provisioning { deadline: None });
     }
     match marker.phase {
@@ -235,6 +266,8 @@ pub(crate) fn verify_adoption(
         physical_incarnation,
         current_fence,
         Some(&lock),
+        #[cfg(target_os = "linux")]
+        &[],
     )? {
         pc::SandboxObservation::Ready => match read_marker_locked(root, &lock)? {
             Some(marker) => {
