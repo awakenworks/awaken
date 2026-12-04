@@ -345,6 +345,7 @@ fn open_fd_count_tracks_allocated_handles() {
     let fs = test_fs();
     let a = fs
         .allocate_fh(OpenFile {
+            ino: 2,
             generation: MemoryGeneration::new("m1", 1, sha256_hex("one")),
             buffer: b"one".to_vec(),
             dirty: false,
@@ -352,6 +353,7 @@ fn open_fd_count_tracks_allocated_handles() {
         .unwrap();
     let b = fs
         .allocate_fh(OpenFile {
+            ino: 3,
             generation: MemoryGeneration::new("m2", 1, sha256_hex("two")),
             buffer: b"two".to_vec(),
             dirty: false,
@@ -370,6 +372,7 @@ fn dirty_fd_budget_fails_closed_at_the_limit() {
     for index in 0..MAX_DIRTY_OPEN_FILES {
         let fh = fs
             .allocate_fh(OpenFile {
+                ino: (index + 2) as u64,
                 generation: MemoryGeneration::new(format!("m{index}"), 1, sha256_hex("clean")),
                 buffer: Vec::new(),
                 dirty: false,
@@ -379,6 +382,7 @@ fn dirty_fd_budget_fails_closed_at_the_limit() {
     }
     let blocked = fs
         .allocate_fh(OpenFile {
+            ino: (MAX_DIRTY_OPEN_FILES + 2) as u64,
             generation: MemoryGeneration::new("blocked", 1, sha256_hex("blocked")),
             buffer: Vec::new(),
             dirty: false,
@@ -391,6 +395,23 @@ fn dirty_fd_budget_fails_closed_at_the_limit() {
         ),
         "a new dirty fd past the budget fails closed"
     );
+}
+
+#[test]
+fn getattr_without_fh_reports_live_dirty_buffer_size_before_flush() {
+    let fuse = test_fs();
+    let (fh, ino, created) = fuse.create_file_for_path("/f.md").unwrap();
+    assert_eq!(created.size, 0);
+    fuse.write_fh_bytes(fh, 0, b"replacement").unwrap();
+
+    // Path-based getattr (fh = None) between write and flush must report the live
+    // dirty buffer length so the kernel never resets i_size back to 0.
+    assert_eq!(fuse.getattr_node(ino, None).unwrap().size, 11);
+    assert_eq!(fuse.getattr_node(ino, Some(fh)).unwrap().size, 11);
+
+    fuse.flush_fh(fh).unwrap();
+    fuse.remove_fh(fh);
+    assert_eq!(fuse.getattr_node(ino, None).unwrap().size, 11);
 }
 
 // These drive the real open/write/flush/rename code paths over a live

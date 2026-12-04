@@ -1006,6 +1006,28 @@ async fn unsafe_copy_entries_fail_before_any_durable_mutation() {
             7 => projection.join("z\\alias.md"),
             _ => projection.join("z"),
         };
+        // APFS (macOS) forbids non-UTF-8 filenames in the kernel with EILSEQ,
+        // so S6 cannot be materialized on disk there; verify the OS rejects it
+        // rather than silently skipping, while Linux/other Unix hosts still
+        // exercise the walker's non-UTF-8 guard on disk.
+        if rule == 6 && cfg!(target_os = "macos") {
+            let err = std::fs::write(&invalid, "invalid path").unwrap_err();
+            assert!(
+                matches!(
+                    err.raw_os_error(),
+                    Some(code)
+                        if code == nix::errno::Errno::EILSEQ as i32
+                            || code == nix::errno::Errno::EINVAL as i32
+                ),
+                "macOS filesystem must reject non-UTF-8 filename creation with EILSEQ/EINVAL: {err}"
+            );
+            drop(mount);
+            drop(mounter);
+            drop(repository);
+            settle_repository(&root).await;
+            std::fs::remove_dir_all(root).unwrap();
+            continue;
+        }
         match rule {
             1 => symlink(external.join("secret.md"), &invalid).unwrap(),
             2 => symlink(&external, &invalid).unwrap(),

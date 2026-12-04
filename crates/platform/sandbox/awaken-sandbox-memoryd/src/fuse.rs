@@ -17,6 +17,7 @@ use awaken_sync::{InvariantLock, LeafLock};
 use awaken_time::WallClock;
 
 use awaken_resource_contract::{MemErr, Memory, MemoryFilesystem, MemoryGeneration};
+use fuser::consts::FOPEN_DIRECT_IO;
 use fuser::{
     BackgroundSession, FileAttr, FileType, Filesystem, MountOption, ReplyAttr, ReplyCreate,
     ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyWrite, Request, TimeOrNow,
@@ -350,6 +351,7 @@ struct Node {
 
 #[derive(Clone)]
 struct OpenFile {
+    ino: u64,
     generation: MemoryGeneration,
     buffer: Vec<u8>,
     dirty: bool,
@@ -659,12 +661,14 @@ impl MemoryFuse {
                 None => return Err(FuseError::NotFound(path.to_string())),
             },
         };
+        let (ino, _) = self.intern_memory(&memory)?;
         let mut buffer = memory.content.clone().unwrap_or_default().into_bytes();
         let truncate = flags & O_TRUNC != 0;
         if truncate {
             buffer.clear();
         }
         let fh = self.allocate_fh(OpenFile {
+            ino,
             generation: memory.generation(),
             buffer,
             dirty: false,
@@ -682,12 +686,43 @@ impl MemoryFuse {
             .block_on(self.fs.create_as(&self.store_id, path, "", None))?;
         let (ino, node) = self.intern_memory(&memory)?;
         let fh = self.allocate_fh(OpenFile {
+            ino,
             generation: memory.generation(),
             buffer: Vec::new(),
             dirty: false,
         })?;
         self.cache_put(memory);
         Ok((fh, ino, node))
+    }
+
+    fn getattr_node(&self, ino: u64, fh: Option<u64>) -> Result<Node, FuseError> {
+        let table = self.inodes.lock()?;
+        let mut node = table
+            .by_ino
+            .get(&ino)
+            .cloned()
+            .ok_or_else(|| FuseError::NotFound(format!("inode {ino}")))?;
+        if let Some(fh) = fh
+            && let Some(open) = table.open_files.get(&fh)
+        {
+            node.size = open.buffer.len() as u64;
+            return Ok(node);
+        }
+        // A path-based `getattr` (without `fh`) can run between `write`/`setattr`
+        // and `flush`. Report the most recently dirtied open handle's live buffer
+        // length for this inode so the kernel never resets `i_size` back to the
+        // pre-write size.
+        if let Some(live_size) = table
+            .dirty_order
+            .iter()
+            .rev()
+            .filter_map(|open_fh| table.open_files.get(open_fh))
+            .find(|open| open.ino == ino && open.dirty)
+            .map(|open| open.buffer.len() as u64)
+        {
+            node.size = live_size;
+        }
+        Ok(node)
     }
 
     fn mark_fh_dirty(&self, fh: u64) -> Result<(), FuseError> {
@@ -978,25 +1013,9 @@ impl Filesystem for MemoryFuse {
     }
 
     fn getattr(&mut self, _req: &Request<'_>, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
-        if let Some(fh) = fh {
-            let table = match self.inodes.lock() {
-                Ok(table) => table,
-                Err(poisoned) => {
-                    reply.error(Self::errno(poisoned.into()));
-                    return;
-                }
-            };
-            if let (Some(node), Some(open)) = (table.by_ino.get(&ino), table.open_files.get(&fh)) {
-                let mut node = node.clone();
-                node.size = open.buffer.len() as u64;
-                reply.attr(&TTL, &Self::attr(ino, &node));
-                return;
-            }
-        }
-        if let Some(node) = self.node(ino) {
-            reply.attr(&TTL, &Self::attr(ino, &node));
-        } else {
-            reply.error(ENOENT);
+        match self.getattr_node(ino, fh) {
+            Ok(node) => reply.attr(&TTL, &Self::attr(ino, &node)),
+            Err(error) => reply.error(Self::errno(error)),
         }
     }
 
@@ -1034,7 +1053,7 @@ impl Filesystem for MemoryFuse {
             }
         };
         match self.open_file_for_path(&path, flags) {
-            Ok(fh) => reply.opened(fh, 0),
+            Ok(fh) => reply.opened(fh, FOPEN_DIRECT_IO),
             Err(error) => reply.error(Self::errno(error)),
         }
     }
@@ -1104,7 +1123,9 @@ impl Filesystem for MemoryFuse {
             return;
         };
         match self.create_file_for_path(&path) {
-            Ok((fh, ino, node)) => reply.created(&TTL, &Self::attr(ino, &node), 0, fh, 0),
+            Ok((fh, ino, node)) => {
+                reply.created(&TTL, &Self::attr(ino, &node), 0, fh, FOPEN_DIRECT_IO)
+            }
             Err(error) => reply.error(Self::errno(error)),
         }
     }

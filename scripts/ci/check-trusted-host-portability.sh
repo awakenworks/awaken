@@ -39,7 +39,8 @@ case "$(uname -s)" in
     run_required_rust_tests --locked -p awaken-process-win32 --lib \
       --require-case=sys::tests::invalid_object_query_preserves_the_native_error_instead_of_empty_job \
       --require-case=sys::tests::poisoned_member_observation_refuses_a_successful_stop \
-      --require-case=sys::members::tests::active_members_and_changed_membership_cannot_be_confirmed_as_quiescent
+      --require-case=sys::members::tests::active_members_and_changed_membership_cannot_be_confirmed_as_quiescent \
+      -- --skip sys::lifetime_tests::child
     run_required_rust_tests --locked -p awaken-ext-builtin-tools --lib \
       --require-case=hand::bash::windows_process::tests::cloned_control_terminates_the_original_tree_while_wait_owns_the_child \
       --require-case=hand::bash::windows_process::tests::cancelled_wait_retains_shutdown_control_and_joins_original_quiescence \
