@@ -30,11 +30,28 @@ if [ "$first" = publish ]; then
   test -d "$stage" && test ! -L "$stage" || exit 65
   test ! -L "$backup" || exit 65
   chmod -R -- u+w "$backup" 2>/dev/null || true; rm -rf -- "$backup"
-  if test -e "$root"; then mv -- "$root" "$backup" || exit 66; fi
+  old_ro=0
+  if test -e "$root"; then
+    test ! -L "$root" || exit 65
+    if test -d "$root" && ! test -w "$root"; then
+      old_ro=1
+      chmod -- u+w "$root" || exit 66
+    fi
+    if ! mv -- "$root" "$backup"; then
+      if [ "$old_ro" = 1 ]; then chmod -- a-w "$root" 2>/dev/null || true; fi
+      exit 66
+    fi
+  fi
+  chmod -- u+w "$stage" || exit 67
   if mv -- "$stage" "$root"; then
+    chmod -- a-w "$root" || exit 67
     chmod -R -- u+w "$backup" 2>/dev/null || true; rm -rf -- "$backup"
   else
-    test ! -e "$backup" || mv -- "$backup" "$root"
+    chmod -- a-w "$stage" 2>/dev/null || true
+    if test -e "$backup"; then
+      mv -- "$backup" "$root"
+      if [ "$old_ro" = 1 ]; then chmod -- a-w "$root" 2>/dev/null || true; fi
+    fi
     exit 67
   fi
   exit 0

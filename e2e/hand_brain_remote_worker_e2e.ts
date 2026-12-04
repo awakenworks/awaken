@@ -24,7 +24,9 @@ import { childDirectories, onlyChildDirectory, pass, spawnServer, stopServer, wa
 import { startCalcFixture } from './fixtures/mcp_calc_fixture.mjs';
 import { alwaysAllowMcpAgent } from './fixtures/managed_mcp_session.ts';
 // @ts-expect-error The shared Cargo artifact resolver is intentionally JavaScript.
-import { cargoExecutable } from './cargo_binary.mjs';
+import { cargoExecutable, scenarioHandCompanionPath, SCENARIO_HOST_BIN_ENV } from './cargo_binary.mjs';
+// @ts-expect-error The shared snapshot helper is intentionally JavaScript.
+import { snapshotExecutable } from './executable_snapshot.mjs';
 // @ts-expect-error shared host-capability probe intentionally has no declarations.
 import { requireOrSkipBwrap } from './bwrap_capability.mjs';
 
@@ -41,7 +43,7 @@ const IMAGE = process.env.AWAKEN_TEST_SESSION_IMAGE ?? 'awaken-sandbox:session-e
 
 function buildWorker(snapshotDir: string): string {
   const suffix = process.platform === 'win32' ? '.exe' : '';
-  return cargoExecutable({
+  const workerPath = cargoExecutable({
     cwd: ROOT,
     packageName: 'awaken-cli',
     targetName: 'hand_brain_lazy_worker',
@@ -49,6 +51,21 @@ function buildWorker(snapshotDir: string): string {
     features: CONTAINER ? [`container-${TIER}`] : [],
     snapshotDestination: path.join(snapshotDir, `hand_brain_lazy_worker${suffix}`),
   });
+  const companionDestination = scenarioHandCompanionPath(workerPath);
+  const prebuiltHost = process.env[SCENARIO_HOST_BIN_ENV];
+  const prebuiltCompanion = prebuiltHost ? scenarioHandCompanionPath(prebuiltHost) : undefined;
+  if (prebuiltCompanion && fs.statSync(prebuiltCompanion, { throwIfNoEntry: false })?.isFile()) {
+    snapshotExecutable(prebuiltCompanion, companionDestination);
+  } else {
+    cargoExecutable({
+      cwd: ROOT,
+      packageName: 'awaken-sandbox',
+      targetName: 'awaken-sandbox',
+      features: ['hand'],
+      snapshotDestination: companionDestination,
+    });
+  }
+  return workerPath;
 }
 
 function containerAvailable(): boolean {

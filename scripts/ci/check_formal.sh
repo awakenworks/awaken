@@ -770,6 +770,28 @@ fi
 tlc_queue=()
 tlc_model() {
   local command
+  if [ "${1:-}" = "java" ]; then
+    local has_tmpdir=0 arg tlc_tmpdir="" prev=""
+    for arg in "$@"; do
+      case "$arg" in
+        -Djava.io.tmpdir=*) has_tmpdir=1 ;;
+      esac
+    done
+    if [ "$has_tmpdir" -eq 0 ]; then
+      for arg in "$@"; do
+        if [ "$prev" = "-metadir" ]; then
+          tlc_tmpdir="${arg}-tmp"
+          break
+        fi
+        prev="$arg"
+      done
+      if [ -n "$tlc_tmpdir" ]; then
+        mkdir -p "$tlc_tmpdir"
+        shift
+        set -- java "-Djava.io.tmpdir=$tlc_tmpdir" "$@"
+      fi
+    fi
+  fi
   printf -v command '%q ' "$@"
   tlc_queue+=("$command")
 }
