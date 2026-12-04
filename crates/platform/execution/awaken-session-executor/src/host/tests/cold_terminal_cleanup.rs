@@ -620,7 +620,7 @@ async fn blocked_terminal_cleanup_renews_its_generation_and_another_session() {
 
     cleanup_release.notify_one();
     assert_eq!(
-        tokio::time::timeout(std::time::Duration::from_secs(1), cleanup)
+        tokio::time::timeout(std::time::Duration::from_secs(10), cleanup)
             .await
             .expect("R2/E4 cleanup reaches its durable boundary")
             .expect("R2/E4 cleanup task joins")

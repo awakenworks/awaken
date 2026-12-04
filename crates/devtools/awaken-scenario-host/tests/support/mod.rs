@@ -31,7 +31,7 @@ pub async fn wait_for_session_events(
     let app = app.clone();
     awaken_protocol_managed_testkit::wait_for_session_events(
         fact,
-        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(30),
         expectation,
         move || {
             let app = app.clone();

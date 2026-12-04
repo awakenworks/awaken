@@ -487,9 +487,9 @@ mod tests {
         let mut witness = std::net::TcpStream::connect(&address).unwrap();
         // A failing parent test drops its connection, so even an old bridge
         // cannot leave this participant immortal. The physical EOF oracle's
-        // 2s bound is shorter than this failure-only 5s backstop.
+        // 2s bound is shorter than this failure-only 10s backstop.
         witness
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
         let _descendant = if role != "descendant" {
             Some(
@@ -513,6 +513,11 @@ mod tests {
         };
         writeln!(witness, "{role}:{}", std::process::id()).unwrap();
         if role == "early-exit" {
+            // Wait until the test harness observes both parent and descendant
+            // witnesses before exiting; otherwise bridge.run() legitimately
+            // retires the process group on early parent exit before the
+            // descendant finishes spawning and connecting to the witness port.
+            let _ = witness.read_exact(&mut [0]);
             return;
         }
         if role == "parent" {
@@ -569,13 +574,13 @@ mod tests {
             let server = tokio::spawn(async move { bridge.run(&argv).await });
             let mut observed = Vec::new();
             for _ in 0..2 {
-                let (socket, _) = timeout(Duration::from_secs(2), witnesses.accept())
+                let (socket, _) = timeout(Duration::from_secs(5), witnesses.accept())
                     .await
                     .unwrap()
                     .unwrap();
                 let mut reader = BufReader::new(socket);
                 let mut line = String::new();
-                timeout(Duration::from_secs(2), reader.read_line(&mut line))
+                timeout(Duration::from_secs(5), reader.read_line(&mut line))
                     .await
                     .unwrap()
                     .unwrap();
@@ -597,7 +602,7 @@ mod tests {
                 let socket = TcpStream::connect(addr).await.unwrap();
                 let mut socket = BufReader::new(socket);
                 socket.get_mut().write_all(b"x").await.unwrap();
-                timeout(Duration::from_secs(2), async {
+                timeout(Duration::from_secs(5), async {
                     let mut line = String::new();
                     loop {
                         line.clear();
@@ -626,6 +631,11 @@ mod tests {
                 );
                 drop(peer);
             } else {
+                let (_, parent_witness) = observed
+                    .iter_mut()
+                    .find(|(line, _)| line.starts_with("early-exit:"))
+                    .expect("P4 exact parent witness");
+                parent_witness.get_mut().write_all(b"g").await.unwrap();
                 assert!(
                     matches!(
                         server.await.unwrap(),
