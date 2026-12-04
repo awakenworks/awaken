@@ -149,6 +149,9 @@ jobs:
           version: 11.6.0
       - name: Install the existing ACP E2E dependencies
         run: npm ci --prefix e2e
+      - name: Install workspace Node dependencies
+        if: runner.os != 'Windows'
+        run: pnpm install --frozen-lockfile
       - name: Verify TrustedHost filesystem and native Sandbox contracts
         # Linux must run the real scoped/Session gates; other matrix platforms
         # keep their native portability gates without requesting Linux support.
