@@ -1842,7 +1842,10 @@ NATIVE_REMAINING=$(kubectl -n "$NS" exec postgres-standby-0 -- psql -U postgres 
   "SELECT count(*) FROM runtime_dispatch WHERE run_id = '${NATIVE_RUN_ID}'" | tr -d '[:space:]')
 [ "$NATIVE_REMAINING" = "0" ] \
   || { err "recovered Native dispatch was not settled"; exit 1; }
-kubectl -n "$NS" wait --for=delete "pod/$NATIVE_CRASH_OLD" --timeout=120s
+# Coordinator maintenance scans one worker_registry_worker row per 30s tick
+# round-robin across active and retired rows before releasing process-evidence
+# finalizers, so allow enough ticks for the exited pod to be visited.
+kubectl -n "$NS" wait --for=delete "pod/$NATIVE_CRASH_OLD" --timeout=360s
 NATIVE_NEXT_DELETION=$(kubectl -n "$NS" get pod "$NATIVE_CRASH_NEXT" \
   -o jsonpath='{.metadata.deletionTimestamp}')
 [ -z "$NATIVE_NEXT_DELETION" ] \
@@ -2068,7 +2071,10 @@ IFS='|' read -r CHECKPOINT_IDLE_UID CHECKPOINT_IDLE_RV <<<"$CHECKPOINT_IDLE_META
 [ "$CHECKPOINT_IDLE_UID" = "$NATIVE_INPLACE_UID" ] && [ -n "$CHECKPOINT_IDLE_RV" ] \
   || { err "Q0 auxiliary fixture identity changed"; exit 1; }
 k3d_delete_exact_pod "$CLUSTER" "$NS" "$NATIVE_INPLACE" "$CHECKPOINT_IDLE_UID" "$CHECKPOINT_IDLE_RV"
-kubectl -n "$NS" wait --for=delete "pod/$NATIVE_INPLACE" --timeout=120s
+# Coordinator maintenance scans one worker_registry_worker row per 30s tick
+# round-robin across active and retired rows before releasing process-evidence
+# finalizers, so allow enough ticks for the exited pod to be visited.
+kubectl -n "$NS" wait --for=delete "pod/$NATIVE_INPLACE" --timeout=360s
 create_native_worker_pod "$NATIVE_CHECKPOINT" Always
 kubectl -n "$NS" wait --for=condition=Ready "pod/$NATIVE_CHECKPOINT" --timeout=240s
 CHECKPOINT_A_META=$(kubectl -n "$NS" get pod "$NATIVE_CHECKPOINT" \
