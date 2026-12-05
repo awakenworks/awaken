@@ -105,7 +105,7 @@ impl WorkerExecutionStopSource for StopSource {
         let binding = command.binding();
         let record = self
             .directory
-            .current(&binding.worker().worker_id)
+            .incarnation(binding.worker())
             .await
             .unwrap()
             .unwrap();
@@ -1494,6 +1494,48 @@ async fn stop_admission_rejects_live_replaced_historical_and_noncurrent_subjects
             _ => {}
         }
         let before = f.store.load_physical_attempt(&f.old.run_id).await.unwrap();
+        if rule == "replaced" {
+            // An expired predecessor is atomically closed to Dead when a newer
+            // generation replaces the worker_id slot, so stop admission targets
+            // ONLY the superseded gen=1 binding without touching gen=2.
+            f.stop.release.add_permits(1);
+            assert_eq!(
+                stop_expired_predecessor(
+                    f.store.as_ref(),
+                    f.directory.as_ref(),
+                    f.stop.as_ref(),
+                    Some(&awaken_dispatch::PhysicalAttemptRecoveryRead::new(
+                        f.recovery.as_ref()
+                    )),
+                    &successor,
+                    200
+                )
+                .await
+                .unwrap(),
+                Some(WorkerProcessStopStatus::Unknown),
+                "{rule}"
+            );
+            assert_eq!(
+                *f.stop.calls.lock().unwrap(),
+                vec![f.binding.clone()],
+                "{rule} stops only exact superseded binding"
+            );
+            let current = f
+                .directory
+                .current(&f.binding.worker().worker_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(current.snapshot.identity.incarnation_id, "replacement-boot");
+            assert_eq!(current.snapshot.identity.generation, 2);
+            assert_eq!(current.snapshot.state, WorkerState::Starting);
+            assert_eq!(
+                f.store.load_physical_attempt(&f.old.run_id).await.unwrap(),
+                before,
+                "{rule} unknown stop leaves slot occupied"
+            );
+            continue;
+        }
         assert_eq!(
             stop_expired_predecessor(
                 f.store.as_ref(),
