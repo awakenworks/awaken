@@ -1795,6 +1795,91 @@ async fn activation_failure_projects_only_the_exact_unowned_error() {
         awaken_managed_session_events::activation_failure_projection(&missing_cause, &[]).is_err(),
         "AF7 malformed ownerless failure remains closed"
     );
+
+    // AF12: background Session preparation can fail without a source_run_id
+    // while an already-admitted UserMessage Run is still queued or running.
+    // Publishing ParentTerminal ActivationFailedError before that Run settles
+    // (or before terminal cleanup fences Runtime writers) would insert
+    // session.status_running before the issued session.error
+    // (InsertedBeforeFrontier).
+    let racing_session_id = "activation-ownerless-racing-user-run";
+    let racing_run = RunId("activation-racing-user-run".into());
+    let mut racing = crate::state::tests::sample_persisted(racing_session_id);
+    racing.execution = awaken_session_contract::SessionExecutionState::ActivationFailed;
+    let mut racing_agg = awaken_session_contract::SessionAggregate::try_from(racing).unwrap();
+    racing_agg.assignment().record_failure(
+        "background Session preparation failure".into(),
+        None,
+        100,
+        None,
+    );
+    let mut racing = racing_agg.into_snapshot();
+    racing
+        .event_batches
+        .push(awaken_session_contract::SessionEventBatch {
+            batch_id: "batch-racing-1".into(),
+            events: vec![awaken_session_contract::SessionEventEntry {
+                event: awaken_session_contract::SessionEventCommand::UserMessage {
+                    operation_id: "op-racing-1".into(),
+                    run_id: racing_run.clone(),
+                    content: vec![awaken_agent_contract::agent::content::ContentBlock::text(
+                        "hello racing turn",
+                    )],
+                    data_subject_id: None,
+                },
+                processed: false,
+                processed_at_unix_ms: None,
+                projection_anchor: None,
+                dispatch_settlement: None,
+            }],
+            admitted_revision: awaken_session_types::SessionRevision(1),
+            admission_projection_anchor: Some(
+                awaken_session_contract::SessionEventProjectionAnchor {
+                    source_commit_cursor: 0,
+                },
+            ),
+            idempotency_key: None,
+            request_fingerprint: None,
+            admission_closed: false,
+            traceparent: None,
+            wake_activity_epoch: None,
+        });
+    assert!(
+        matches!(
+            awaken_managed_session_events::activation_failure_projection(&racing, &[]).unwrap(),
+            awaken_managed_session_events::ActivationFailureProjection::AwaitingSourceRun
+        ),
+        "AF12 pre-start admitted UserMessage awaits settlement before ParentTerminal"
+    );
+    let running_only = vec![lifecycle(
+        1,
+        racing_session_id,
+        &racing_run,
+        RunLifecycleEventKind::Running,
+        RunState::Running,
+    )];
+    assert!(
+        matches!(
+            awaken_managed_session_events::activation_failure_projection(&racing, &running_only)
+                .unwrap(),
+            awaken_managed_session_events::ActivationFailureProjection::AwaitingSourceRun
+        ),
+        "AF12 in-flight Running event awaits terminal before ParentTerminal"
+    );
+    let racing_settled = terminal_run(
+        racing_session_id,
+        &racing_run,
+        1,
+        error_state("racing run failed"),
+    );
+    assert!(
+        matches!(
+            awaken_managed_session_events::activation_failure_projection(&racing, &racing_settled)
+                .unwrap(),
+            awaken_managed_session_events::ActivationFailureProjection::Ready { error: Some(_) }
+        ),
+        "AF12 becomes Ready once the racing UserMessage Run reaches Ended"
+    );
 }
 
 #[tokio::test]

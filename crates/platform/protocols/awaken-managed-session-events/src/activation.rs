@@ -7,7 +7,7 @@
 
 use awaken_agent_contract::RunLifecycleEvent;
 use awaken_agent_contract::agent::run::{EndCause, RunState};
-use awaken_session_contract::{PersistedSession, SessionExecutionState};
+use awaken_session_contract::{PersistedSession, SessionEventCommand, SessionExecutionState};
 
 use crate::{
     DerivedSessionEvent, EventIdentity, FactProvenance, ManagedEventType, ProjectionError,
@@ -46,6 +46,9 @@ pub fn activation_failure_projection(
             .find(|event| &event.run_id == run_id && matches!(event.state, RunState::Ended(_)))
     });
     if source.is_some() && source_terminal.is_none() {
+        return Ok(ActivationFailureProjection::AwaitingSourceRun);
+    }
+    if source.is_none() && has_unsettled_session_run(persisted, lifecycle) {
         return Ok(ActivationFailureProjection::AwaitingSourceRun);
     }
     if source_terminal.is_some_and(|event| {
@@ -100,4 +103,40 @@ pub(crate) fn source_realization_fault(
         code: code.to_owned(),
         message: message.to_owned(),
     })
+}
+
+/// Background Session preparation fails without a `failure_source_run_id`, yet
+/// an ordinary User Message batch may already have been admitted before the
+/// root transitioned to `ActivationFailed`. Publishing `ParentTerminal`
+/// `ActivationFailedError` before that Run settles (or before terminal cleanup
+/// fences Runtime writers) would place the terminal error ahead of the racing
+/// Run's `session.status_running`, violating monotonic delivery
+/// (`InsertedBeforeFrontier`).
+fn has_unsettled_session_run(
+    persisted: &PersistedSession,
+    lifecycle: &[RunLifecycleEvent],
+) -> bool {
+    let run_ended = |run_id: &awaken_agent_contract::agent::run::Id| {
+        lifecycle
+            .iter()
+            .any(|event| &event.run_id == run_id && matches!(event.state, RunState::Ended(_)))
+    };
+    if lifecycle.iter().any(|event| !run_ended(&event.run_id)) {
+        return true;
+    }
+    if persisted.terminal_cleanup.runtime_commit_cursor().is_some() {
+        return false;
+    }
+    persisted
+        .event_batches
+        .iter()
+        .filter(|batch| !batch.admission_closed)
+        .flat_map(|batch| batch.events.iter())
+        .any(|entry| {
+            entry.dispatch_settlement.is_none()
+                && matches!(
+                    &entry.event,
+                    SessionEventCommand::UserMessage { run_id, .. } if !run_ended(run_id)
+                )
+        })
 }
