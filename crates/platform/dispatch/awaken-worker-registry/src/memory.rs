@@ -40,17 +40,12 @@ fn register_records(
             .any(|record| record.snapshot.identity.incarnation_id == registration.incarnation_id),
         complete: records.contains_key(&1),
     };
-    let (record, changed) = transition::register(
-        records.last_key_value().map(|(_, record)| record),
-        history,
-        registration,
-        now_ms,
-        ttl_ms,
-    )?;
-    if changed {
-        records.insert(record.snapshot.identity.generation, record.clone());
+    let current = records.last_key_value().map(|(_, record)| record);
+    let outcome = transition::register(current, history, registration, now_ms, ttl_ms)?;
+    for row in outcome.writes {
+        records.insert(row.snapshot.identity.generation, row);
     }
-    Ok(record)
+    Ok(outcome.current)
 }
 
 fn mutate_records(

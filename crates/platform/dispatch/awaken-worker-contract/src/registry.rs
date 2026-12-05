@@ -518,6 +518,23 @@ pub const fn worker_slot_is_replaceable(
     matches!(state, WorkerState::Quiesced | WorkerState::Dead) || expires_at_ms <= now_ms
 }
 
+/// Closed transition for a superseded predecessor incarnation when a fresh
+/// generation atomically replaces it under [`worker_slot_is_replaceable`].
+/// Active expired states (`Starting`, `Ready`, `Draining`) close to `Dead` in
+/// the same transaction so historical `record_process_exit` and
+/// `ensure_worker_closed` succeed; `Quiesced` and `Dead` are preserved.
+#[must_use]
+pub const fn worker_superseded_predecessor_state(
+    same_identity: bool,
+    state: WorkerState,
+) -> Option<WorkerState> {
+    if same_identity || matches!(state, WorkerState::Quiesced | WorkerState::Dead) {
+        None
+    } else {
+        Some(WorkerState::Dead)
+    }
+}
+
 /// Exact targeted retirement uses the same half-open lifetime as replacement
 /// and heartbeat. Applied closes execution authority, never physical execution.
 #[must_use]
@@ -1517,6 +1534,56 @@ fn worker_process_exit_receipt_requires_closed_exact_immutable_history() {
     );
     if existing && !equal {
         assert_ne!(outcome, RegistryMutation::Applied);
+    }
+}
+
+#[cfg(kani)]
+/// @obligation worker.incarnation_generation_fences_stale_processes
+#[kani::proof]
+fn worker_superseded_predecessor_closes_active_states_and_preserves_closed() {
+    let same_identity = kani::any::<bool>();
+    let state = match kani::any::<u8>() % 5 {
+        0 => WorkerState::Starting,
+        1 => WorkerState::Ready,
+        2 => WorkerState::Draining,
+        3 => WorkerState::Quiesced,
+        _ => WorkerState::Dead,
+    };
+    let expires_at_ms = kani::any::<u64>();
+    let now_ms = kani::any::<u64>();
+    kani::assume(worker_slot_is_replaceable(state, expires_at_ms, now_ms));
+
+    let next = worker_superseded_predecessor_state(same_identity, state);
+    let final_state = match next {
+        Some(updated) => updated,
+        None => state,
+    };
+
+    if same_identity {
+        assert_eq!(next, None);
+        kani::cover!(next.is_none());
+    } else {
+        // Every superseded predecessor is guaranteed to be closed (`Quiesced` or `Dead`)
+        // so historical `record_process_exit` is admitted without rewriting already-closed rows.
+        let closed = matches!(final_state, WorkerState::Quiesced | WorkerState::Dead);
+        assert!(closed);
+        assert_eq!(
+            worker_process_exit_admission(true, true, closed, false, false),
+            RegistryMutation::Applied
+        );
+        if matches!(state, WorkerState::Quiesced) {
+            assert_eq!(next, None);
+            assert_eq!(final_state, WorkerState::Quiesced);
+            kani::cover!(final_state == WorkerState::Quiesced);
+        } else if matches!(state, WorkerState::Dead) {
+            assert_eq!(next, None);
+            assert_eq!(final_state, WorkerState::Dead);
+            kani::cover!(next.is_none() && final_state == WorkerState::Dead);
+        } else {
+            assert_eq!(next, Some(WorkerState::Dead));
+            assert_eq!(final_state, WorkerState::Dead);
+            kani::cover!(next == Some(WorkerState::Dead));
+        }
     }
 }
 

@@ -143,6 +143,11 @@ pub(crate) fn converged_registry_bundle() -> Result<MigrationBundle, MigrationEr
                 "retain the original-source retention a draining worker reports",
                 include_str!("migrations/V0005__retain_worker_source_retention.sql").trim(),
             )?,
+            Migration::new(
+                6,
+                "close superseded non-terminal worker incarnations to dead",
+                include_str!("migrations/V0006__close_superseded_worker_incarnations.sql").trim(),
+            )?,
         ],
     )
 }

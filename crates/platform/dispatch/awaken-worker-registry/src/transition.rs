@@ -21,13 +21,22 @@ pub(crate) struct RegistrationHistory {
     pub complete: bool,
 }
 
+/// Single atomic write-set emitted by [`register`]. Every storage adapter
+/// (Memory, SQLite, PostgreSQL) persists `writes` verbatim inside one
+/// transaction rather than re-orchestrating predecessor closure rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RegisterTransition {
+    pub current: RegisteredWorker,
+    pub writes: Vec<RegisteredWorker>,
+}
+
 pub(crate) fn register(
     current: Option<&RegisteredWorker>,
     history: RegistrationHistory,
     registration: WorkerRegistration,
     now_ms: u64,
     ttl_ms: u64,
-) -> Result<(RegisteredWorker, bool), RegistryError> {
+) -> Result<RegisterTransition, RegistryError> {
     if registration.worker_id.trim().is_empty() || registration.incarnation_id.trim().is_empty() {
         return Err(RegistryError::InvalidIdentity);
     }
@@ -46,7 +55,10 @@ pub(crate) fn register(
             if current.create_ledger != registration.create_ledger {
                 return Err(RegistryError::CreateLedgerChanged);
             }
-            return Ok((current.clone(), false));
+            return Ok(RegisterTransition {
+                current: current.clone(),
+                writes: Vec::new(),
+            });
         }
         use awaken_worker_contract::WorkerRegistrationHistoryAdmission;
         match awaken_worker_contract::worker_registration_history_admission(
@@ -88,34 +100,47 @@ pub(crate) fn register(
                 worker_id: registration.worker_id.clone(),
             })?,
     };
-    Ok((
-        RegisteredWorker {
-            snapshot: WorkerSnapshot {
-                identity: WorkerIdentity::new(
-                    registration.worker_id,
-                    registration.incarnation_id,
-                    generation,
-                ),
-                state: WorkerState::Starting,
-                manifest: registration.manifest,
-                capability_fingerprint: fingerprint,
-                in_flight: 0,
-                warm_environment_shapes: Default::default(),
-                credential_observations: Default::default(),
-                acp_capability_observations: Default::default(),
-                expires_at_ms: now_ms.saturating_add(ttl_ms),
-            },
-            heartbeat_sequence: 0,
-            observation_sequence: 0,
-            registered_at_ms: now_ms,
-            heartbeat_at_ms: now_ms,
-            drain_deadline_ms: None,
-            process_exit: None,
-            create_ledger: registration.create_ledger,
-            source_retention: Default::default(),
+    let next = RegisteredWorker {
+        snapshot: WorkerSnapshot {
+            identity: WorkerIdentity::new(
+                registration.worker_id,
+                registration.incarnation_id,
+                generation,
+            ),
+            state: WorkerState::Starting,
+            manifest: registration.manifest,
+            capability_fingerprint: fingerprint,
+            in_flight: 0,
+            warm_environment_shapes: Default::default(),
+            credential_observations: Default::default(),
+            acp_capability_observations: Default::default(),
+            expires_at_ms: now_ms.saturating_add(ttl_ms),
         },
-        true,
-    ))
+        heartbeat_sequence: 0,
+        observation_sequence: 0,
+        registered_at_ms: now_ms,
+        heartbeat_at_ms: now_ms,
+        drain_deadline_ms: None,
+        process_exit: None,
+        create_ledger: registration.create_ledger,
+        source_retention: Default::default(),
+    };
+    let mut writes = Vec::with_capacity(2);
+    if let Some(previous) = current
+        && let Some(next_state) = awaken_worker_contract::worker_superseded_predecessor_state(
+            previous.snapshot.identity == next.snapshot.identity,
+            previous.snapshot.state,
+        )
+    {
+        let mut closed = previous.clone();
+        closed.snapshot.state = next_state;
+        writes.push(closed);
+    }
+    writes.push(next.clone());
+    Ok(RegisterTransition {
+        current: next,
+        writes,
+    })
 }
 
 pub(crate) fn record_process_exit(
@@ -369,20 +394,24 @@ mod tests {
 
     #[test]
     fn live_slot_cannot_be_replaced_but_expired_slot_can() {
-        let (first, _) = register(None, FRESH, registration("boot-1"), 10, 100).unwrap();
+        let first = register(None, FRESH, registration("boot-1"), 10, 100)
+            .unwrap()
+            .current;
         assert!(matches!(
             register(Some(&first), FRESH, registration("boot-2"), 20, 100),
             Err(RegistryError::SlotOccupied { .. })
         ));
-        let (second, changed) =
-            register(Some(&first), FRESH, registration("boot-2"), 111, 100).unwrap();
-        assert!(changed);
-        assert_eq!(second.snapshot.identity.generation, 2);
+        let second = register(Some(&first), FRESH, registration("boot-2"), 111, 100).unwrap();
+        assert_eq!(second.writes.len(), 2);
+        assert_eq!(second.writes[0].snapshot.state, WorkerState::Dead);
+        assert_eq!(second.current.snapshot.identity.generation, 2);
     }
 
     #[test]
     fn exhausted_generation_cannot_be_reused() {
-        let (mut current, _) = register(None, FRESH, registration("boot-1"), 10, 100).unwrap();
+        let mut current = register(None, FRESH, registration("boot-1"), 10, 100)
+            .unwrap()
+            .current;
         current.snapshot.identity.generation = u64::MAX;
         current.snapshot.expires_at_ms = 10;
         assert!(matches!(
@@ -393,7 +422,9 @@ mod tests {
 
     #[test]
     fn drain_is_absorbing_for_heartbeats() {
-        let (first, _) = register(None, FRESH, registration("boot-1"), 10, 100).unwrap();
+        let first = register(None, FRESH, registration("boot-1"), 10, 100)
+            .unwrap()
+            .current;
         let identity = first.snapshot.identity.clone();
         let (draining, _) = begin_drain(Some(&first), &identity, 80);
         let draining = draining.unwrap();
@@ -423,7 +454,9 @@ mod tests {
         // C2 dispatch and Session stores may reclaim ownership; C3 the old
         // process resumes with a higher heartbeat sequence. Effect: reject C3
         // without mutation so the supervisor must register a new generation.
-        let (first, _) = register(None, FRESH, registration("boot-1"), 10, 100).unwrap();
+        let first = register(None, FRESH, registration("boot-1"), 10, 100)
+            .unwrap()
+            .current;
         let identity = first.snapshot.identity.clone();
         let late = WorkerHeartbeat {
             sequence: 1,
@@ -446,7 +479,9 @@ mod tests {
 
     #[test]
     fn heartbeat_replaces_the_live_credential_observation_set() {
-        let (first, _) = register(None, FRESH, registration("boot-1"), 10, 100).unwrap();
+        let first = register(None, FRESH, registration("boot-1"), 10, 100)
+            .unwrap()
+            .current;
         let identity = first.snapshot.identity.clone();
         let credential = awaken_agent_contract::credential::CredentialRef {
             id: "cred:worker".into(),
@@ -505,7 +540,9 @@ mod tests {
         // changes. Effect: C1+C2+C3 rejects without returning a rewritten row,
         // preventing an ABA-visible fence rollback. The ordinary fresh and
         // unchanged rules are covered by the sibling credential-observation test.
-        let (mut current, _) = register(None, FRESH, registration("boot-1"), 10, 100).unwrap();
+        let mut current = register(None, FRESH, registration("boot-1"), 10, 100)
+            .unwrap()
+            .current;
         current.observation_sequence = 9;
         let identity = current.snapshot.identity.clone();
         let observation = awaken_worker_contract::WorkerCredentialObservation::available(
@@ -547,7 +584,9 @@ mod tests {
         // | H1   | 1  | 1  | E1     |
         // | H2   | 1  | 0  | E2     |
         // | H3   | 0  | -  | E2     |
-        let (first, _) = register(None, FRESH, registration("boot-1"), 10, 100).unwrap();
+        let first = register(None, FRESH, registration("boot-1"), 10, 100)
+            .unwrap()
+            .current;
         let identity = first.snapshot.identity.clone();
         let heartbeat_with = |sequence, values: &[&str]| WorkerHeartbeat {
             sequence,
@@ -599,7 +638,9 @@ mod tests {
         // | Q2   | 1  | 1  | 1  | E2     |
         // | Q3   | 1  | 0  | -  | E2     |
         // | Q4   | 0  | 1  | -  | E2     |
-        let (starting, _) = register(None, FRESH, registration("boot-1"), 10, 100).unwrap();
+        let starting = register(None, FRESH, registration("boot-1"), 10, 100)
+            .unwrap()
+            .current;
         let identity = starting.snapshot.identity.clone();
         let (draining, _) = begin_drain(Some(&starting), &identity, 80);
         let draining = draining.unwrap();
@@ -650,8 +691,9 @@ mod tests {
             ),
             "P1"
         );
-        let (current, changed) = register(None, FRESH, registration("boot-1"), 10, 100).unwrap();
-        assert!(changed, "P2");
+        let outcome = register(None, FRESH, registration("boot-1"), 10, 100).unwrap();
+        assert_eq!(outcome.writes.len(), 1, "P2");
+        let current = outcome.current;
         assert_eq!(current.snapshot.state, WorkerState::Starting, "P2");
 
         // A pre-upgrade row persisted before the floor existed.
@@ -686,5 +728,44 @@ mod tests {
         let (next, outcome) = heartbeat(Some(&current), &identity, beat(1), 20, 100).unwrap();
         assert_eq!(outcome, RegistryMutation::Applied, "P5");
         assert_eq!(next.unwrap().snapshot.state, WorkerState::Ready, "P5");
+    }
+
+    #[test]
+    fn close_superseded_predecessor_marks_expired_active_states_dead_and_preserves_closed() {
+        let initial = register(None, FRESH, registration("boot-1"), 10, 100).unwrap();
+        assert_eq!(initial.writes.len(), 1);
+        let first = initial.current;
+
+        // Idempotent retry of same incarnation emits zero writes.
+        let retry = register(Some(&first), FRESH, registration("boot-1"), 20, 100).unwrap();
+        assert!(retry.writes.is_empty());
+        assert_eq!(retry.current, first);
+
+        // Active expired states emit [superseded_dead, next] in one atomic write-set.
+        for active_state in [
+            WorkerState::Starting,
+            WorkerState::Ready,
+            WorkerState::Draining,
+        ] {
+            let mut prev = first.clone();
+            prev.snapshot.state = active_state;
+            let replaced = register(Some(&prev), FRESH, registration("boot-2"), 200, 100).unwrap();
+            assert_eq!(replaced.writes.len(), 2);
+            assert_eq!(
+                replaced.writes[0].snapshot.identity,
+                first.snapshot.identity
+            );
+            assert_eq!(replaced.writes[0].snapshot.state, WorkerState::Dead);
+            assert_eq!(replaced.writes[1], replaced.current);
+            assert_eq!(replaced.current.snapshot.identity.generation, 2);
+        }
+
+        // Already closed states (Quiesced, Dead) are preserved untouched: only [next] is written.
+        for closed_state in [WorkerState::Quiesced, WorkerState::Dead] {
+            let mut prev = first.clone();
+            prev.snapshot.state = closed_state;
+            let replaced = register(Some(&prev), FRESH, registration("boot-2"), 200, 100).unwrap();
+            assert_eq!(replaced.writes, vec![replaced.current]);
+        }
     }
 }
