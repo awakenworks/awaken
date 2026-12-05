@@ -364,7 +364,10 @@ COMMIT"
   fi
   docker exec -i "$receipt_container" iptables-restore --noflush <<<"$payload" || return "$?"
   state=$(k3d_node_network_partition_state "$receipt_container" "$interface" "$direction") || return "$?"
-  [[ "$state" = "$desired" ]]
+  [[ "$state" = "$desired" ]] || {
+    echo "node partition state is '${state:-unknown}' after requesting '$desired'" >&2
+    return 1
+  }
 }
 
 # Community-owned node image preparation. A frozen chart/image is rendered

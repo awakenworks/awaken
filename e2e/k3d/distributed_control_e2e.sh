@@ -1250,13 +1250,26 @@ fi
 
 # N0: place the target Session on a known non-database agent. Otherwise node
 # chaos can miss its Sandbox entirely and pass without exercising reconstruction.
+# Keep the replicated Worker StatefulSet off CHAOS_NODE as well: ADR-0078
+# intentionally retains a Worker's process-evidence finalizer across synthetic
+# Unknown exits after abrupt node loss, which would permanently block
+# statefulset/worker recovery during the post-recovery stages.
 DB_NODES=$(kubectl -n "$NS" get pod -l 'database-role in (primary,standby)' -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}')
+WORKER_NODES=$(kubectl -n "$NS" get pod -l app=worker -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}')
 CHAOS_NODE=""
-while IFS= read -r candidate; do
-  if ! grep -qx "$candidate" <<<"$DB_NODES"; then CHAOS_NODE="$candidate"; break; fi
-done < <(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' \
-  | grep "^k3d-${CLUSTER}-agent-" || true)
+for prefer_without_worker in 1 0; do
+  while IFS= read -r candidate; do
+    if grep -qx "$candidate" <<<"$DB_NODES"; then continue; fi
+    if [ "$prefer_without_worker" = 1 ] && grep -qx "$candidate" <<<"$WORKER_NODES"; then continue; fi
+    CHAOS_NODE="$candidate"
+    break 2
+  done < <(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' \
+    | grep "^k3d-${CLUSTER}-agent-" || true)
+done
 [ -n "$CHAOS_NODE" ] || { err "no non-database agent node available for node chaos"; exit 1; }
+kubectl -n "$NS" patch statefulset worker --type=json \
+  -p "[{\"op\":\"add\",\"path\":\"/spec/template/spec/affinity/nodeAffinity\",\"value\":{\"requiredDuringSchedulingIgnoredDuringExecution\":{\"nodeSelectorTerms\":[{\"matchExpressions\":[{\"key\":\"kubernetes.io/hostname\",\"operator\":\"NotIn\",\"values\":[\"${CHAOS_NODE}\"]}]}]}}}]" >/dev/null
+kubectl -n "$NS" rollout status statefulset/worker --timeout=240s
 CORDONED_NODES=()
 while IFS= read -r candidate; do
   if [ "$candidate" != "$CHAOS_NODE" ]; then
@@ -1521,7 +1534,19 @@ for PARTITION_DIRECTION in ingress egress both; do
   ok "prepared node network identity direction=$PARTITION_DIRECTION receipt=$PARTITIONED_NODE_RECEIPT"
   PARTITIONED_INTERFACE=$(cut -d '|' -f 2 <<<"$PARTITIONED_NODE_RECEIPT")
   PARTITIONED_ROUTES=$(docker exec "$PARTITIONED_NODE" ip -4 route show dev "$PARTITIONED_INTERFACE" | sort)
-  k3d_set_node_network_partition "$CLUSTER" "$PARTITIONED_NODE" "$PARTITIONED_NODE_RECEIPT" blocked "$PARTITION_DIRECTION"
+  # K3S kube-router periodically commits full-table iptables-restore after Pod
+  # rollouts; if a concurrent sync wipes our new filter chain right before the
+  # post-check, retry applying the exact same receipt.
+  for _attempt in 1 2 3; do
+    if k3d_set_node_network_partition "$CLUSTER" "$PARTITIONED_NODE" "$PARTITIONED_NODE_RECEIPT" blocked "$PARTITION_DIRECTION"; then
+      break
+    fi
+    [ "$_attempt" -lt 3 ] || {
+      err "failed to install $PARTITION_DIRECTION network partition on $PARTITIONED_NODE"
+      diagnostics
+      exit 1
+    }
+  done
   for _ in $(seq 1 120); do
     NODE_READY=$(kubectl get node "$PARTITIONED_NODE" \
       -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')
