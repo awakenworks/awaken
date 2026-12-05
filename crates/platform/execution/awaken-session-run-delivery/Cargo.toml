@@ -18,13 +18,13 @@ separation = "isolation"
 # construction. Callers supply the Runtime and attempt capabilities; this
 # crate links no Session realization, Sandbox or credential realization.
 [features]
-nats = ["dep:async-nats", "dep:futures-lite", "dep:serde", "dep:uuid"]
+nats = ["dep:async-nats", "dep:futures-lite", "dep:serde"]
 
 [dependencies]
 async-nats = { version = "0.50", optional = true }
 futures-lite = { version = "2", optional = true }
 serde = { workspace = true, optional = true }
-uuid = { version = "1", features = ["v4", "serde"], optional = true }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
 awaken-sync.workspace = true
 awaken-lease-contract.workspace = true
 awaken-agent-contract.workspace = true
