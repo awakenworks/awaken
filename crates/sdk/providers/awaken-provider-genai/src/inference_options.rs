@@ -28,6 +28,7 @@ pub(crate) fn materialize(
     _streaming: bool,
     unspecified_reasoning: UnspecifiedReasoning,
     adapter: Option<AdapterKind>,
+    provider_kind: Option<&str>,
 ) -> Result<ChatOptions> {
     if request.inference.speed == Some(InferenceSpeed::Fast) {
         return Err(Error::InvalidRequest(
@@ -57,9 +58,14 @@ pub(crate) fn materialize(
             serde_json::json!({ "type": "disabled" }),
         );
     }
-    if is_final_step_request(request) {
+    if is_final_step_request(request) && provider_kind != Some("deepseek") {
         // Reserve the final inference step for a natural text reply while
         // keeping tool schemas visible for cache & typed-protocol parity.
+        // Skip `tool_choice: none` on DeepSeek (deepseek-ai/DeepSeek-V3#1807):
+        // combining `tools` with `tool_choice: "none"` disables DeepSeek's
+        // server-side DSML parser without masking DSML tokens, leaking raw
+        // `<｜｜DSML｜｜tool_calls>` into assistant text. Awaken's MaxSteps
+        // boundary still refuses any attempted tool call without executing it.
         let tool_choice = match adapter {
             Some(AdapterKind::Anthropic) => serde_json::json!({ "type": "none" }),
             _ => serde_json::json!("none"),
@@ -116,6 +122,7 @@ mod tests {
             false,
             UnspecifiedReasoning::ProviderDefault,
             None,
+            None,
         )
         .unwrap();
         assert!(matches!(
@@ -128,6 +135,7 @@ mod tests {
             false,
             UnspecifiedReasoning::ProviderDefault,
             None,
+            None,
         )
         .unwrap();
         assert!(defaults.reasoning_effort.is_none());
@@ -137,8 +145,14 @@ mod tests {
             speed: Some(InferenceSpeed::Fast),
             inference_geo: None,
         });
-        let error =
-            materialize(&fast, false, UnspecifiedReasoning::ProviderDefault, None).unwrap_err();
+        let error = materialize(
+            &fast,
+            false,
+            UnspecifiedReasoning::ProviderDefault,
+            None,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(error.code(), "invalid_request");
 
         let geo = controlled_request(InferenceOptions {
@@ -146,8 +160,14 @@ mod tests {
             speed: None,
             inference_geo: Some(awaken_runtime_contract::agent_bindings::InferenceGeography::Us),
         });
-        let error =
-            materialize(&geo, false, UnspecifiedReasoning::ProviderDefault, None).unwrap_err();
+        let error = materialize(
+            &geo,
+            false,
+            UnspecifiedReasoning::ProviderDefault,
+            None,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(error.code(), "invalid_request");
         assert!(error.to_string().contains("inference_geo `us`"));
     }
@@ -163,6 +183,7 @@ mod tests {
             true,
             UnspecifiedReasoning::Disabled,
             Some(AdapterKind::OpenAI),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -179,6 +200,7 @@ mod tests {
             true,
             UnspecifiedReasoning::Disabled,
             Some(AdapterKind::OpenAI),
+            None,
         )
         .unwrap();
         assert!(reasoned.extra_body.is_none(), "D2");
@@ -226,6 +248,7 @@ mod tests {
             false,
             UnspecifiedReasoning::Disabled,
             Some(AdapterKind::OpenAI),
+            Some("openai"),
         )
         .unwrap();
         assert_eq!(
@@ -241,6 +264,7 @@ mod tests {
             false,
             UnspecifiedReasoning::ProviderDefault,
             Some(AdapterKind::Anthropic),
+            Some("anthropic"),
         )
         .unwrap();
         assert_eq!(
@@ -248,6 +272,74 @@ mod tests {
             Some(serde_json::json!({
                 "tool_choice": { "type": "none" }
             }))
+        );
+
+        // DeepSeek omits `tool_choice: "none"` on final_step (DeepSeek-V3#1807)
+        // while retaining `thinking` overrides and leaving non-DeepSeek intact.
+        let deepseek_disabled_opts = materialize(
+            &req,
+            false,
+            UnspecifiedReasoning::Disabled,
+            Some(AdapterKind::OpenAI),
+            Some("deepseek"),
+        )
+        .unwrap();
+        assert_eq!(
+            deepseek_disabled_opts.extra_body,
+            Some(serde_json::json!({
+                "thinking": { "type": "disabled" }
+            }))
+        );
+
+        let deepseek_default_opts = materialize(
+            &req,
+            false,
+            UnspecifiedReasoning::ProviderDefault,
+            Some(AdapterKind::OpenAI),
+            Some("deepseek"),
+        )
+        .unwrap();
+        assert!(deepseek_default_opts.extra_body.is_none());
+
+        let deepseek_anthropic_opts = materialize(
+            &req,
+            false,
+            UnspecifiedReasoning::ProviderDefault,
+            Some(AdapterKind::Anthropic),
+            Some("deepseek"),
+        )
+        .unwrap();
+        assert!(deepseek_anthropic_opts.extra_body.is_none());
+
+        // Provider identity must come from explicit `provider_kind`, never hostname.
+        let deepseek_bound = GenaiExecutor::from_materialized_provider_endpoint(
+            "deepseek",
+            AdapterKind::OpenAI,
+            "https://api.deepseek.com",
+            "fixture-key",
+            UnspecifiedReasoning::ProviderDefault,
+        )
+        .expect("explicit provider client construction");
+        assert!(
+            deepseek_bound
+                .chat_options(&req, true)
+                .unwrap()
+                .extra_body
+                .is_none()
+        );
+
+        let unbound_endpoint = GenaiExecutor::from_materialized_endpoint(
+            AdapterKind::OpenAI,
+            "https://api.deepseek.com",
+            "fixture-key",
+        )
+        .expect("explicit client construction");
+        assert_eq!(
+            unbound_endpoint
+                .chat_options(&req, true)
+                .unwrap()
+                .extra_body,
+            Some(serde_json::json!({ "tool_choice": "none" }))
         );
     }
 }

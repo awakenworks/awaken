@@ -499,7 +499,13 @@ impl GenaiExecutor {
         request: &ChatRequest,
         streaming: bool,
     ) -> Result<genai::chat::ChatOptions> {
-        inference_options::materialize(request, streaming, self.unspecified_reasoning, self.adapter)
+        inference_options::materialize(
+            request,
+            streaming,
+            self.unspecified_reasoning,
+            self.adapter,
+            self.provider_kind.as_deref(),
+        )
     }
 }
 
@@ -1056,15 +1062,19 @@ fn require_usable_response(response: ChatResponse) -> Result<ChatResponse> {
         ));
     }
     // Some OpenAI-compatible reasoning providers occasionally serialize their
-    // private tool-call wire language as assistant text. Committing that text as
-    // a successful response silently drops the requested side effect. Do not parse
-    // or execute it here: only the SDK's typed ToolCall is trusted. A retryable
-    // provider error lets the canonical run retry policy obtain a structured
-    // response without creating a second provider-specific tool parser.
+    // private tool-call wire language as assistant text (e.g. DeepSeek V3.2
+    // single full-width bar `<｜DSML｜...>` or DeepSeek V4 double full-width bar
+    // `<｜｜DSML｜｜...>`, see deepseek-ai/DeepSeek-V3#1807). Committing that
+    // text as a successful response silently drops the requested side effect.
+    // Do not parse or execute it here: only the SDK's typed ToolCall is trusted.
+    // A retryable provider error lets the canonical run retry policy obtain a
+    // structured response without creating a second provider-specific tool parser.
     // A leaked suffix or truncated invocation can omit the tool_calls opening
-    // tag entirely. Both reserved frame delimiters identify the same fault.
+    // tag entirely. All reserved full-width frame delimiters identify the same fault.
+    const DSML_FRAME_DELIMITERS: &[&str] =
+        &["<｜｜DSML｜｜", "</｜｜DSML｜｜", "<｜DSML｜", "</｜DSML｜"];
     if response.output.tool_calls().is_empty()
-        && ["<｜｜DSML｜｜", "</｜｜DSML｜｜"]
+        && DSML_FRAME_DELIMITERS
             .iter()
             .any(|delimiter| text.contains(delimiter))
     {
@@ -1155,6 +1165,12 @@ mod visible_response_tests {
             "</｜｜DSML｜｜parameter>",
             "<｜｜DSML｜｜",
             "</｜｜DSML｜｜",
+            "<｜DSML｜function_calls><｜DSML｜invoke name=\"publish\">",
+            "<｜DSML｜invoke name=\"read\">",
+            "<｜DSML｜parameter name=\"file_path\">deployment.yaml</｜DSML｜parameter>",
+            "</｜DSML｜function_calls>",
+            "<｜DSML｜",
+            "</｜DSML｜",
         ] {
             let response = ChatResponse {
                 output: AssistantOutput::text(text),

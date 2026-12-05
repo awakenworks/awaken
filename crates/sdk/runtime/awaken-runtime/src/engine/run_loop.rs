@@ -410,7 +410,7 @@ async fn infer_step_attempts(
             request.messages.push(ChatMessage {
                 role: Role::System,
                 content: vec![ContentBlock::text(
-                    "This is the final inference step. NO TOOLS ALLOWED — do NOT emit any tool call even if requested. Reply in plain text only, obey the output contract, and report any incomplete check or blocker.",
+                    "This is the final inference step. NO TOOLS ALLOWED — do NOT emit any tool call even if requested. Reply directly without tool calls, obey the output contract (raw JSON only without markdown fences when JSON is required), and report any incomplete check or blocker.",
                 )],
             });
         }

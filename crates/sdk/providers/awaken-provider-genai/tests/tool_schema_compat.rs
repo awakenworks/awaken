@@ -1042,3 +1042,177 @@ async fn gemini_round_trip_keeps_content_order_and_tool_correlation_on_the_wire(
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn final_step_tool_choice_reaches_wire_except_deepseek() {
+    // Wire-level decision table:
+    // F1 provider_kind=deepseek + final_step -> omit `tool_choice`, retain `tools`
+    //    (deepseek-ai/DeepSeek-V3#1807).
+    // F2 provider_kind=openai + final_step -> `"tool_choice": "none"`, retain `tools`.
+    // F3 provider_kind=anthropic + final_step -> `"tool_choice": {"type": "none"}`, retain `tools`.
+    for (provider_kind, adapter, model, expected_tool_choice) in [
+        ("deepseek", AdapterKind::OpenAI, "deepseek-v4-pro", None),
+        (
+            "openai",
+            AdapterKind::OpenAI,
+            "gpt-5",
+            Some(serde_json::json!("none")),
+        ),
+        (
+            "anthropic",
+            AdapterKind::Anthropic,
+            "claude-sonnet-4-5",
+            Some(serde_json::json!({ "type": "none" })),
+        ),
+    ] {
+        for streaming in [false, true] {
+            let (base_url, payload) = capture_one_request(b"{}".to_vec(), "application/json").await;
+            let executor = GenaiExecutor::from_materialized_provider_endpoint(
+                provider_kind,
+                adapter,
+                base_url,
+                "fixture-secret",
+                UnspecifiedReasoning::ProviderDefault,
+            )
+            .expect("explicit provider client construction");
+            let mut req = request(model, generated_read_descriptor());
+            req.messages.push(ChatMessage {
+                role: Role::System,
+                content: vec![ContentBlock::text(
+                    "This is the final inference step. NO TOOLS ALLOWED — reply in plain text only.",
+                )],
+            });
+            if streaming {
+                let _ = with_budget(
+                    budget(Duration::from_secs(5), Duration::from_secs(5)),
+                    executor.infer_streaming(req, &NoopSink),
+                )
+                .await;
+            } else {
+                let _ = with_budget(
+                    budget(Duration::from_secs(5), Duration::from_secs(5)),
+                    executor.infer(req),
+                )
+                .await;
+            }
+            let body = tokio::time::timeout(Duration::from_secs(5), payload)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                body.get("tool_choice").cloned(),
+                expected_tool_choice,
+                "{provider_kind}/{adapter:?}/streaming={streaming}"
+            );
+            assert!(
+                body["tools"]
+                    .as_array()
+                    .is_some_and(|tools| !tools.is_empty()),
+                "tools must remain present for cache and history parity"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leaked_dsml_response_fails_closed_on_streaming_and_non_streaming_wire() {
+    use awaken_runtime_contract::llm::Error;
+    use awaken_runtime_contract::model_operation::ModelExecutionEvidence;
+
+    for leaked_text in [
+        "\n\n<｜｜DSML｜｜tool_calls>\n<｜｜DSML｜｜invoke name=\"read\">\n<｜｜DSML｜｜parameter name=\"file_path\" string=\"true\">deployment.yaml</｜｜DSML｜｜parameter>\n</｜｜DSML｜｜invoke>\n</｜｜DSML｜｜tool_calls>",
+        "<｜DSML｜function_calls><｜DSML｜invoke name=\"read\"><｜DSML｜parameter name=\"file_path\">deployment.yaml</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>",
+    ] {
+        // Non-streaming OpenAI-compatible JSON body.
+        let json_body = serde_json::to_vec(&serde_json::json!({
+            "id": "chatcmpl-dsml-leak",
+            "object": "chat.completion",
+            "created": 1700000000,
+            "model": "deepseek-v4-pro",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": leaked_text
+                },
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 12,
+                "total_tokens": 22
+            }
+        }))
+        .unwrap();
+        let (base_url, _payload) = capture_one_request(json_body, "application/json").await;
+        let executor = GenaiExecutor::from_materialized_provider_endpoint(
+            "deepseek",
+            AdapterKind::OpenAI,
+            base_url,
+            "fixture-secret",
+            UnspecifiedReasoning::ProviderDefault,
+        )
+        .unwrap();
+        let err = with_budget(
+            budget(Duration::from_secs(5), Duration::from_secs(5)),
+            executor.infer(request("deepseek-v4-pro", generated_read_descriptor())),
+        )
+        .await
+        .expect_err("non-streaming leaked DSML must fail closed");
+        assert!(matches!(err.classification(), Error::InvalidResponse(_)));
+        assert!(err.is_retryable());
+        assert!(matches!(
+            err.execution_evidence(),
+            ModelExecutionEvidence::Terminated(_)
+        ));
+
+        // Streaming OpenAI-compatible SSE body.
+        let chunk_payload = serde_json::json!({
+            "id": "chatcmpl-dsml-leak-stream",
+            "object": "chat.completion.chunk",
+            "created": 1700000000,
+            "model": "deepseek-v4-pro",
+            "choices": [{
+                "index": 0,
+                "delta": { "role": "assistant", "content": leaked_text },
+                "finish_reason": null
+            }]
+        });
+        let end_payload = serde_json::json!({
+            "id": "chatcmpl-dsml-leak-stream",
+            "object": "chat.completion.chunk",
+            "created": 1700000000,
+            "model": "deepseek-v4-pro",
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": "stop"
+            }]
+        });
+        let sse = format!("data: {chunk_payload}\n\ndata: {end_payload}\n\ndata: [DONE]\n\n");
+        let (base_url, _payload) = capture_one_request(sse.into_bytes(), "text/event-stream").await;
+        let executor = GenaiExecutor::from_materialized_provider_endpoint(
+            "deepseek",
+            AdapterKind::OpenAI,
+            base_url,
+            "fixture-secret",
+            UnspecifiedReasoning::ProviderDefault,
+        )
+        .unwrap();
+        let err = with_budget(
+            budget(Duration::from_secs(5), Duration::from_secs(5)),
+            executor.infer_streaming(
+                request("deepseek-v4-pro", generated_read_descriptor()),
+                &NoopSink,
+            ),
+        )
+        .await
+        .expect_err("streaming leaked DSML must fail closed");
+        assert!(matches!(err.classification(), Error::InvalidResponse(_)));
+        assert!(err.is_retryable());
+        assert!(matches!(
+            err.execution_evidence(),
+            ModelExecutionEvidence::Terminated(_)
+        ));
+    }
+}
