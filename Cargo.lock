@@ -1475,6 +1475,7 @@ name = "awaken-eval"
 version = "1.0.0"
 dependencies = [
  "async-trait",
+ "awaken-admin-assistant",
  "awaken-agent-contract",
  "awaken-ext-compact",
  "awaken-ext-goal",
@@ -1490,9 +1491,11 @@ dependencies = [
  "awaken-sync",
  "awaken-time",
  "awaken-tool-contract",
+ "jsonschema",
  "serde",
  "serde_json",
  "sqlx",
+ "tempfile",
  "thiserror",
  "tokio",
  "zip",

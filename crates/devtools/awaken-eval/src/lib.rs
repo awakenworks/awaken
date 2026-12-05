@@ -23,6 +23,7 @@ pub mod replay;
 pub mod skill_candidate;
 pub mod store;
 pub mod transcript_corpus;
+pub mod v1;
 
 use serde::{Deserialize, Serialize};
 

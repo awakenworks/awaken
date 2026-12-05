@@ -4,11 +4,33 @@
 //! calls. Production tool mechanics remain covered by `awaken-ext-memory` tests.
 
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
+use async_trait::async_trait;
+use awaken_agent_contract::agent::content::ContentBlock;
+use awaken_agent_contract::agent::message::{Id as MessageId, Message, Role};
+use awaken_agent_contract::agent::run::{EndCause, Id as RunId, RunState};
+use awaken_agent_contract::agent::thread::Id as ThreadId;
 use awaken_ext_memory::{
-    DEFAULT_MEMORY_INSTRUCTIONS, DEFAULT_SELECTOR_INSTRUCTIONS, parse_indices, select_input,
+    DEFAULT_MEMORY_INSTRUCTIONS, DEFAULT_SELECTOR_INSTRUCTIONS, EXTRACT_PROMPT, Entry,
+    MemoryStoreHandle, WriteMemoryTool, parse_indices, select_input, write_memory_descriptor,
 };
+use awaken_runtime::Runtime;
+use awaken_runtime_contract::activation::RunActivation;
+use awaken_runtime_contract::execution::RunExecutor;
+use awaken_runtime_contract::llm::LlmExecutor;
+use awaken_runtime_contract::resolved::{
+    CatalogFingerprint, ContextPolicy, ModelBinding, ResolvedSpec,
+};
+use awaken_runtime_contract::runtime_context::RuntimeRunContext;
+use awaken_runtime_contract::snapshot::{
+    AgentId, ExecutableAgentSnapshot, ExecutableAgentSnapshotId,
+};
+use awaken_store_inmem::MemoryCommitCoordinator;
+use awaken_sync::LeafLock;
+use awaken_tool_contract::typed::erase;
 use serde::{Deserialize, Serialize};
 
 use crate::acp_runner::ToolFreeAcpRunner;
@@ -363,6 +385,125 @@ async fn run_one(
         latency_ms,
         error,
     }
+}
+
+struct RecordingMemoryStore {
+    writes: LeafLock<Vec<ProposedMemory>>,
+}
+
+#[async_trait]
+impl MemoryStoreHandle for RecordingMemoryStore {
+    async fn write(&self, name: &str, content: &str) -> Result<String, String> {
+        self.writes.lock().push(ProposedMemory {
+            name: name.to_owned(),
+            content: content.to_owned(),
+        });
+        Ok(format!("{name}.md"))
+    }
+
+    async fn entries(&self) -> Result<Vec<Entry>, String> {
+        Ok(self
+            .writes
+            .lock()
+            .iter()
+            .map(|item| Entry {
+                path: PathBuf::from(format!("{}.md", item.name)),
+                content: item.content.clone(),
+                modified: SystemTime::UNIX_EPOCH,
+            })
+            .collect())
+    }
+}
+
+/// Production-parity memory extraction evaluation through the real
+/// [`awaken_runtime::Runtime`], [`WriteMemoryTool`], [`DEFAULT_MEMORY_INSTRUCTIONS`],
+/// and [`EXTRACT_PROMPT`].
+///
+/// Unlike the tool-free ACP screen (`run_acp`), this path exercises real tool
+/// calling and `WriteMemoryTool`'s deterministic implementation-note backstop.
+pub async fn run_extraction_with_runtime_tools(
+    cases: &[ExtractionCase],
+    llm: Arc<dyn LlmExecutor>,
+    clock: Arc<dyn awaken_time::WallClock>,
+) -> Vec<MemoryObservation> {
+    let mut observations = Vec::with_capacity(cases.len());
+    for (sequence, case) in cases.iter().enumerate() {
+        let started = awaken_time::mono::Stopwatch::start();
+        let store = Arc::new(RecordingMemoryStore {
+            writes: LeafLock::new(Vec::new()),
+        });
+        let runtime = Runtime::new()
+            .with_llm(llm.clone())
+            .with_tool(erase(WriteMemoryTool::from_handle(store.clone())));
+        let fingerprint = CatalogFingerprint("memory-extract-runtime-v1".into());
+        let activation = RunActivation::new(
+            RunId(format!("memory-extract-run-{sequence}")),
+            ThreadId(format!("memory-extract-thread-{sequence}")),
+            ExecutableAgentSnapshot {
+                id: ExecutableAgentSnapshotId("memory-extractor-eval".into()),
+                metadata: Default::default(),
+                root_agent_id: AgentId("memory-extractor".into()),
+                resolved_spec: ResolvedSpec {
+                    catalog_fingerprint: fingerprint.clone(),
+                    instructions: DEFAULT_MEMORY_INSTRUCTIONS.into(),
+                    max_steps: Some(6),
+                    delegation_limits: Default::default(),
+                    model_binding: awaken_runtime_contract::resolved::ResolvedModelCandidate::host(
+                        ModelBinding::parse("eval", "runtime", "memory-extractor")
+                            .expect("static eval model binding"),
+                    ),
+                    model_candidates: Vec::new(),
+                    tool_descriptors: vec![write_memory_descriptor()],
+                    plugin_ids: Vec::new(),
+                    plugin_config: Default::default(),
+                    context_policy: ContextPolicy::KeepAll,
+                    tool_presentation: Default::default(),
+                },
+                fingerprint,
+            },
+            vec![
+                Message {
+                    id: MessageId(format!("memory-extract-transcript-{sequence}")),
+                    role: Role::User,
+                    content: vec![ContentBlock::text(case.transcript.clone())],
+                },
+                Message {
+                    id: MessageId(format!("memory-extract-prompt-{sequence}")),
+                    role: Role::User,
+                    content: vec![ContentBlock::text(EXTRACT_PROMPT)],
+                },
+            ],
+        );
+        let commit = Arc::new(MemoryCommitCoordinator::new(clock.clone()));
+        let context = RuntimeRunContext::new().with_commit(commit);
+        let result = tokio::time::timeout(TIMEOUT, runtime.execute(activation, context)).await;
+        let latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        let (output, error) = match result {
+            Ok(Ok(RunState::Ended(EndCause::NaturalEnd))) => {
+                let recorded = store.writes.lock().clone();
+                match serde_json::to_string(&recorded) {
+                    Ok(json) => (json, None),
+                    Err(err) => (String::new(), Some(format!("serialize writes: {err}"))),
+                }
+            }
+            Ok(Ok(other)) => (
+                String::new(),
+                Some(format!("memory extractor run ended in {other:?}")),
+            ),
+            Ok(Err(err)) => (String::new(), Some(err.to_string())),
+            Err(_) => (
+                String::new(),
+                Some("memory extractor runtime timed out".into()),
+            ),
+        };
+        observations.push(MemoryObservation {
+            case_id: case.id.clone(),
+            output,
+            latency_ms,
+            error,
+        });
+    }
+    observations
 }
 
 #[cfg(test)]

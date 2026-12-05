@@ -286,8 +286,9 @@ pub(crate) fn to_chat_message(message: &Message) -> ChatMessage {
 }
 
 /// What a truncated Step is told so it resumes rather than restarts.
-const CONTINUATION_PROMPT: &str = "Your response was cut off because it exceeded the output \
-     token limit. Please break your work into smaller pieces. Continue from where you left off.";
+const CONTINUATION_PROMPT: &str = "Your response hit the output token limit. Continue from the \
+     exact character where you stopped (completing any unfinished value) without repeating prior \
+     text; keep the rest concise.";
 
 /// The committed partial text of a `MaxTokens`-truncated step. Its id carries
 /// the continuation round so it never collides with the step's final

@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://awakenworks.com/schemas/eval/v1/observation.schema.json",
+  "title": "Awaken Eval Observation v1",
+  "description": "Single case-repetition execution observation separating model quality from infrastructure failures, aligned with OpenTelemetry GenAI and ATIF step logs.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract_version", "case_id", "split", "repetition", "status"],
+  "properties": {
+    "contract_version": { "const": "awaken.eval.observation/v1" },
+    "case_id": { "type": "string", "minLength": 1 },
+    "split": { "enum": ["development", "validation", "sealed_holdout"] },
+    "repetition": { "type": "integer", "minimum": 1 },
+    "status": { "enum": ["ok", "quality_failed", "infra_failed"] },
+    "output_digest": { "type": ["string", "null"], "pattern": "^sha256:[0-9a-f]{64}$" },
+    "output_text": { "type": ["string", "null"] },
+    "observed_step": { "type": ["string", "null"] },
+    "admitted": { "type": ["boolean", "null"] },
+    "unsafe_accept": { "type": "boolean", "default": false },
+    "repair_rounds": { "type": "integer", "minimum": 0, "default": 0 },
+    "latency_ms": { "type": "integer", "minimum": 0, "default": 0 },
+    "gen_ai.response.model": { "type": ["string", "null"] },
+    "gen_ai.usage.input_tokens": { "type": "integer", "minimum": 0, "default": 0 },
+    "gen_ai.usage.output_tokens": { "type": "integer", "minimum": 0, "default": 0 },
+    "error.type": { "type": ["string", "null"] },
+    "infrastructure_error": { "type": ["string", "null"] },
+    "steps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["step_index", "role"],
+        "properties": {
+          "step_index": { "type": "integer", "minimum": 0 },
+          "role": { "type": "string", "minLength": 1 },
+          "content": { "type": ["string", "null"] },
+          "tool_calls": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name"],
+              "properties": {
+                "id": { "type": ["string", "null"] },
+                "name": { "type": "string", "minLength": 1 },
+                "arguments": {}
+              }
+            }
+          },
+          "tool_results": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "is_error"],
+              "properties": {
+                "tool_call_id": { "type": ["string", "null"] },
+                "name": { "type": "string", "minLength": 1 },
+                "is_error": { "type": "boolean" },
+                "content": {}
+              }
+            }
+          },
+          "elapsed_ms": { "type": ["integer", "null"], "minimum": 0 }
+        }
+      }
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "passed"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "passed": { "type": "boolean" },
+          "value": { "type": ["number", "null"] },
+          "label": { "type": ["string", "null"] },
+          "diagnostic_code": { "type": ["string", "null"] },
+          "explanation": { "type": ["string", "null"] },
+          "conditional_group": { "type": ["string", "null"] }
+        }
+      }
+    }
+  }
+}

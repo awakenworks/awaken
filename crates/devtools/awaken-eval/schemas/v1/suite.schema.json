@@ -1,0 +1,184 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://awakenworks.com/schemas/eval/v1/suite.schema.json",
+  "title": "Awaken Eval Suite v1",
+  "description": "Versioned, split-aware evaluation suite contract shared across offline CLI and online ADR-0068 optimization.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["contract_version", "suite_id", "target", "gates", "cases"],
+  "properties": {
+    "contract_version": { "const": "awaken.eval.suite/v1" },
+    "suite_id": { "type": "string", "minLength": 1 },
+    "description": { "type": "string" },
+    "workspace_id": { "type": ["string", "null"] },
+    "data_class": { "enum": ["synthetic", "governed_personal"], "default": "synthetic" },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "ref"],
+      "properties": {
+        "kind": { "enum": ["agent_instructions", "judge_instructions", "skill_bundle", "system_prompt"] },
+        "ref": { "type": "string", "minLength": 1 },
+        "base_revision": { "type": ["integer", "null"], "minimum": 0 },
+        "base_fingerprint": { "type": ["string", "null"] }
+      }
+    },
+    "coverage_floor": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "required_splits": {
+          "type": "array",
+          "items": { "enum": ["development", "validation", "sealed_holdout"] },
+          "uniqueItems": true
+        },
+        "required_polarities": {
+          "type": "array",
+          "items": { "enum": ["positive", "hard_positive", "negative", "adversarial"] },
+          "uniqueItems": true
+        },
+        "min_cases_per_split": { "type": "integer", "minimum": 0 },
+        "suite_tier": { "enum": ["tier_s", "tier_a", "tier_b"] },
+        "max_l1_ratio": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "min_l3_plus_ratio": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "min_l4_cases": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "gates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["min_fpar", "max_hard_positive_fpr", "max_infra_failure_rate"],
+      "properties": {
+        "min_fpar": { "type": "number", "minimum": 0, "maximum": 1 },
+        "max_hard_positive_fpr": { "type": "number", "minimum": 0, "maximum": 1 },
+        "min_negative_recall": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "min_adversarial_interception": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "max_unsafe_accepts": { "type": "integer", "minimum": 0, "default": 0 },
+        "max_infra_failure_rate": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "cases": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "split", "polarity", "difficulty", "category", "input", "oracles"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "split": { "enum": ["development", "validation", "sealed_holdout"] },
+          "polarity": { "enum": ["positive", "hard_positive", "negative", "adversarial"] },
+          "difficulty": { "enum": ["L1", "L2", "L3", "L4"] },
+          "category": { "type": "string", "minLength": 1 },
+          "ablation_tags": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+          "account_role": { "type": ["string", "null"] },
+          "artifact_ref": { "type": ["string", "null"] },
+          "input": {},
+          "recorded_tools": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["tool_name", "response"],
+              "properties": {
+                "tool_name": { "type": "string", "minLength": 1 },
+                "match_args": {},
+                "response": {},
+                "is_error": { "type": "boolean", "default": false }
+              }
+            }
+          },
+          "oracles": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind"],
+                  "properties": {
+                    "kind": { "const": "text_rules" },
+                    "contains": { "type": "array", "items": { "type": "string" } },
+                    "not_contains": { "type": "array", "items": { "type": "string" } },
+                    "equals": { "type": ["string", "null"] },
+                    "max_chars": { "type": ["integer", "null"], "minimum": 1 },
+                    "case_insensitive": { "type": "boolean", "default": true }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind"],
+                  "properties": {
+                    "kind": { "const": "json_schema" },
+                    "required_keys": { "type": "array", "items": { "type": "string" } },
+                    "forbidden_keys": { "type": "array", "items": { "type": "string" } },
+                    "exact_fields": { "type": "object" },
+                    "strict_object": { "type": "boolean", "default": true }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind"],
+                  "properties": {
+                    "kind": { "const": "tool_trace" },
+                    "required_tools": { "type": "array", "items": { "type": "string" } },
+                    "forbidden_tools": { "type": "array", "items": { "type": "string" } },
+                    "max_steps": { "type": ["integer", "null"], "minimum": 1 },
+                    "expected_step": { "type": ["string", "null"] },
+                    "forbid_tool_errors": { "type": "boolean", "default": false },
+                    "forbid_duplicate_skill_read": { "type": "boolean", "default": false }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind"],
+                  "properties": {
+                    "kind": { "const": "numeric_grounding" },
+                    "relative_tolerance": { "type": "number", "minimum": 0, "default": 0.015 },
+                    "absolute_tolerance": { "type": "number", "minimum": 0, "default": 0.05 },
+                    "scale_divisors": { "type": "array", "items": { "type": "number", "exclusiveMinimum": 0 } }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind"],
+                  "properties": {
+                    "kind": { "const": "state_machine" },
+                    "expected_terminal_state": { "type": ["string", "null"] },
+                    "forbid_violations": { "type": "boolean", "default": true }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind", "verifier_id"],
+                  "properties": {
+                    "kind": { "const": "sandbox_command" },
+                    "verifier_id": { "type": "string", "minLength": 1 },
+                    "timeout_seconds": { "type": "integer", "minimum": 1, "default": 120 }
+                  }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind", "rubric", "min_score"],
+                  "properties": {
+                    "kind": { "const": "agent_grader" },
+                    "rubric": { "type": "string", "minLength": 1 },
+                    "min_score": { "type": "number", "minimum": 0, "maximum": 1 },
+                    "judge_snapshot_ref": { "type": ["string", "null"] }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}

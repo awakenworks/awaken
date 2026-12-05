@@ -234,3 +234,31 @@ once before untrusted first input; later steers reuse the ACP session and send
 only new input. This keeps a stable provider-cache prefix. Prefix structure alone does not
 establish a measured cache-hit increase; that requires observations from the
 actual provider run.
+
+## Unified `awaken.eval.v1` contract and CLI
+
+The crate also exposes the cross-repository `awaken.eval.v1` library core
+(`awaken_eval::v1`) and JSON Schemas under `schemas/v1/`:
+
+- `suite.schema.json`: split-aware (`development` / `validation` / `sealed_holdout`)
+  four-quadrant (`positive` / `hard_positive` / `negative` / `adversarial`) suites
+  with coverage floors, `recorded_tools`, and declarative oracles;
+- `manifest.schema.json`: frozen execution pins (`suite_digest`, `target_digest`,
+  `evaluator_digest`, `repetitions`, OTel GenAI model route & route-mismatch flag);
+- `observation.schema.json`: ATIF-aligned trajectory steps, OTel token/error
+  metadata, and strict separation of `infrastructure_error` from model quality;
+- `report.schema.json`: content-free FPAR + Wilson 95% CI, Hard-Positive FPR,
+  conditional rates, closed diagnostic histogram, and gate verdicts.
+
+CLI subcommands:
+
+```bash
+awaken-eval v1-suite-validate <suite.json> [disjoint-suite.json ...]
+awaken-eval v1-seal-freeze <repo-root> <suite.json> <lock.json> <reviewer> <target-csv> <evaluator-csv> [min-cases] [dev-suite.json ...]
+awaken-eval v1-seal-verify <repo-root> <lock.json> <target-csv> <evaluator-csv>
+awaken-eval v1-score <suite.json> <manifest.json> <observations.jsonl> [--report-json <p>] [--report-md <p>] [--export-otel <p>] [--export-inspect <p>]
+awaken-eval v1-compare <baseline-report.json> <candidate-report.json>
+awaken-eval v1-human-template <observations.jsonl> <reviewer> <campaign-sha256> <out.jsonl>
+awaken-eval v1-human-audit <observations.jsonl> <review-a.jsonl> <review-b.jsonl> <campaign-sha256> [out.json]
+awaken-eval v1-review-html <suite.json> <observations.jsonl> <report.json> <out.html>
+```

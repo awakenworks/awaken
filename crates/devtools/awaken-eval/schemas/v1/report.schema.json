@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://awakenworks.com/schemas/eval/v1/report.schema.json",
+  "title": "Awaken Eval Report v1",
+  "description": "Content-free aggregated evaluation report, gate verdict, statistical confidence intervals, and diagnostic histogram.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version",
+    "manifest",
+    "expected_observations",
+    "observed_quality_cases",
+    "infrastructure_failures",
+    "missing_observations",
+    "duplicate_observations",
+    "unexpected_observations",
+    "overall",
+    "by_polarity",
+    "by_difficulty",
+    "by_ablation",
+    "conditional_rates",
+    "diagnostics_histogram",
+    "usage_summary",
+    "gate_verdict",
+    "gate_failures",
+    "human_quality_complete"
+  ],
+  "properties": {
+    "contract_version": { "const": "awaken.eval.report/v1" },
+    "manifest": { "$ref": "manifest.schema.json" },
+    "expected_observations": { "type": "integer", "minimum": 0 },
+    "observed_quality_cases": { "type": "integer", "minimum": 0 },
+    "infrastructure_failures": { "type": "integer", "minimum": 0 },
+    "missing_observations": { "type": "integer", "minimum": 0 },
+    "duplicate_observations": { "type": "integer", "minimum": 0 },
+    "unexpected_observations": { "type": "integer", "minimum": 0 },
+    "unsafe_accepts": { "type": "integer", "minimum": 0 },
+    "overall": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["passed", "total", "rate", "wilson_95_low", "wilson_95_high"],
+      "properties": {
+        "passed": { "type": "integer", "minimum": 0 },
+        "total": { "type": "integer", "minimum": 0 },
+        "rate": { "type": "number", "minimum": 0, "maximum": 1 },
+        "wilson_95_low": { "type": "number", "minimum": 0, "maximum": 1 },
+        "wilson_95_high": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "hard_positive_fpr": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+    "negative_recall": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+    "adversarial_interception": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+    "by_polarity": { "type": "object" },
+    "by_difficulty": { "type": "object" },
+    "by_ablation": { "type": "object" },
+    "conditional_rates": { "type": "object" },
+    "diagnostics_histogram": {
+      "type": "object",
+      "additionalProperties": { "type": "integer", "minimum": 0 }
+    },
+    "usage_summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total_input_tokens", "total_output_tokens", "total_latency_ms", "p95_latency_ms", "price_status"],
+      "properties": {
+        "total_input_tokens": { "type": "integer", "minimum": 0 },
+        "total_output_tokens": { "type": "integer", "minimum": 0 },
+        "total_latency_ms": { "type": "integer", "minimum": 0 },
+        "p95_latency_ms": { "type": "integer", "minimum": 0 },
+        "price_status": { "const": "unpriced" }
+      }
+    },
+    "gate_verdict": { "enum": ["pass", "fail", "invalid_infra"] },
+    "gate_failures": { "type": "array", "items": { "type": "string" } },
+    "human_quality_complete": { "type": "boolean" }
+  }
+}

@@ -6,12 +6,40 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 mod admin_authoring_cli;
+mod v1_cli;
 
 type AcpLaunchArgs = (Vec<String>, Vec<(String, String)>);
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("v1-suite-validate") {
+        return v1_cli::suite_validate(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("v1-seal-freeze") {
+        return v1_cli::seal_freeze(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("v1-seal-verify") {
+        return v1_cli::seal_verify(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("v1-score") {
+        return v1_cli::score(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("v1-compare") {
+        return v1_cli::compare(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("v1-human-template") {
+        return v1_cli::human_template(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("v1-human-audit") {
+        return v1_cli::human_audit(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("v1-review-html") {
+        return v1_cli::review_html(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("v1-promote-check") {
+        return v1_cli::promote_check(&args[1..]);
+    }
     if args.first().map(String::as_str) == Some("admin-authoring-run-live") {
         return admin_authoring_cli::run_live(&args[1..]).await;
     }

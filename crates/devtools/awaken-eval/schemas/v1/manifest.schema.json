@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://awakenworks.com/schemas/eval/v1/manifest.schema.json",
+  "title": "Awaken Eval Run Manifest v1",
+  "description": "Frozen execution inputs and OpenTelemetry GenAI aligned model route metadata for one evaluation run.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "contract_version",
+    "run_id",
+    "suite_id",
+    "suite_digest",
+    "split",
+    "target_digest",
+    "evaluator_digest",
+    "runner_mode",
+    "repetitions",
+    "model_route"
+  ],
+  "properties": {
+    "contract_version": { "const": "awaken.eval.manifest/v1" },
+    "run_id": { "type": "string", "minLength": 1 },
+    "workspace_id": { "type": ["string", "null"] },
+    "data_class": { "enum": ["synthetic", "governed_personal"], "default": "synthetic" },
+    "suite_id": { "type": "string", "minLength": 1 },
+    "suite_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "split": { "enum": ["development", "validation", "sealed_holdout"] },
+    "target_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "evaluator_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "source_commit": { "type": ["string", "null"] },
+    "runner_mode": {
+      "enum": [
+        "golden_selfcheck",
+        "deterministic_replay",
+        "screen_tool_free",
+        "sandbox_runtime",
+        "live_integration"
+      ]
+    },
+    "repetitions": { "type": "integer", "minimum": 1, "maximum": 50 },
+    "max_repairs": { "type": "integer", "minimum": 0, "default": 0 },
+    "model_route": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["gen_ai.provider.name", "gen_ai.request.model"],
+      "properties": {
+        "gen_ai.provider.name": { "type": "string", "minLength": 1 },
+        "gen_ai.request.model": { "type": "string", "minLength": 1 },
+        "gen_ai.response.model": { "type": ["string", "null"] },
+        "endpoint": { "type": ["string", "null"] },
+        "temperature": { "type": ["number", "null"] },
+        "reasoning_effort": { "type": ["string", "null"] },
+        "route_mismatch": { "type": "boolean", "default": false }
+      }
+    },
+    "budget": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["max_model_calls", "max_total_tokens", "request_timeout_ms"],
+      "properties": {
+        "max_model_calls": { "type": "integer", "minimum": 1 },
+        "max_total_tokens": { "type": "integer", "minimum": 1 },
+        "request_timeout_ms": { "type": "integer", "minimum": 1 }
+      }
+    }
+  }
+}

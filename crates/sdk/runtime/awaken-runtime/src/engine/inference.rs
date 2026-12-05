@@ -776,8 +776,8 @@ impl DeltaSink for StreamDeltaSink<'_> {
 /// interrupted stream, so the model resumes instead of regenerating. Same intent
 /// as the in-place `MaxTokens` continuation, but for a transient mid-stream drop.
 const STREAM_CONTINUATION_PROMPT: &str = "Your previous response was interrupted \
-    mid-stream. Continue from exactly where you left off, without repeating any \
-    text you already wrote.";
+    mid-stream. Continue from the exact character where you left off (completing any \
+    unfinished value) without repeating any text you already wrote.";
 
 /// The current attempt's captured partial: streamed text plus any tool calls
 /// seen (each with its accumulated-so-far raw argument text, last-wins by id).

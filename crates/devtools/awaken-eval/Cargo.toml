@@ -45,6 +45,9 @@ sqlx = { workspace = true, default-features = false, features = ["runtime-tokio"
 awaken-outbound-http = { workspace = true }
 
 [dev-dependencies]
+awaken-admin-assistant.workspace = true
+jsonschema.workspace = true
+tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 zip.workspace = true
 

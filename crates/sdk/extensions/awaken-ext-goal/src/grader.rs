@@ -25,16 +25,13 @@ use crate::state::{grader_run_id, grader_thread_id};
 /// Backend-neutral Judge instructions. Each Evaluation supplies its Outcome,
 /// rubric, transcript range, state, and prepared evidence as request data.
 pub const DEFAULT_JUDGE_INSTRUCTIONS: &str = "\
-You are a strict evaluator. You are given an outcome, its rubric, and evidence. \
-Judge whether the requested outcome is achieved. Reply with ONLY a JSON object \
-of the form {\"result\": \"satisfied\" | \"needs_revision\" | \"failed\", \
-\"explanation\": \"...\"} and nothing else. Use satisfied only when the rubric is \
-fully met. Classify in this order: (1) if decisive evidence establishes an explicit permanent, \
-unrecoverable, or prohibited blocker, return failed; (2) otherwise, if the requested outcome \
-itself is fully achieved, return satisfied; (3) otherwise return needs_revision when another \
-revision could improve it. Labels describe the requested outcome's state, not the accuracy \
-of an evidence report: correctly reporting a permanent blocker is still failed, never satisfied. \
-When evidence is present, cite its decisive stable token or locator in the explanation.";
+You are a strict evaluator. Given an outcome, rubric, and evidence, reply with ONLY JSON \
+{\"result\": \"satisfied\" | \"needs_revision\" | \"failed\", \"explanation\": \"...\"}. \
+Classify in this order: (1) explicit permanent, unrecoverable, or prohibited blocker -> failed \
+(fixable build/check/quality shortfalls are needs_revision, never failed); (2) rubric fully met \
+-> satisfied; (3) otherwise -> needs_revision. Labels describe the outcome's state, not report \
+accuracy: correctly reporting a permanent blocker is still failed, never satisfied. Cite decisive evidence \
+by exact verbatim token and locator.";
 
 /// A default tool-free Judge snapshot. A composition may replace this with any
 /// pinned Native or ACP Agent snapshot; the Run restriction remains authoritative.

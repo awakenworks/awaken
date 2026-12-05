@@ -35,6 +35,29 @@ impl ToolPermissionPolicy for DenyAllTools {
     }
 }
 
+/// Process-level capability proof returned by an ACP evaluation launcher when
+/// invoked with `--awaken-eval-capabilities`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpEvaluationCapabilities {
+    pub contract_version: u32,
+    pub intrinsic_tools: Vec<String>,
+}
+
+/// Validate a capability-probe JSON payload, requiring v1 and an empty
+/// provider-owned `intrinsic_tools` list.
+pub fn parse_tool_free_capability_proof(
+    stdout: &[u8],
+) -> Result<AcpEvaluationCapabilities, String> {
+    let capabilities: AcpEvaluationCapabilities = serde_json::from_slice(stdout)
+        .map_err(|_| "ACP evaluation capability proof is invalid".to_owned())?;
+    if capabilities.contract_version == 1 && capabilities.intrinsic_tools.is_empty() {
+        Ok(capabilities)
+    } else {
+        Err("ACP provider still exposes intrinsic tools to an instruction-only screen".into())
+    }
+}
+
 /// Production ACP adapter configured for isolated, tool-free auxiliary runs.
 ///
 /// ACP session-mode identifiers are adapter-local (`read-only` for Codex,
@@ -44,16 +67,44 @@ impl ToolPermissionPolicy for DenyAllTools {
 /// supplied through the explicit launch environment.
 pub struct ToolFreeAcpRunner {
     executor: AcpRunExecutor,
+    argv: Vec<String>,
+    env: Vec<(String, String)>,
 }
 
 impl ToolFreeAcpRunner {
     #[must_use]
     pub fn new(argv: Vec<String>, env: Vec<(String, String)>) -> Self {
-        let launch = AcpLaunch::custom(argv, env);
+        let launch = AcpLaunch::custom(argv.clone(), env.clone());
         let source = Arc::new(SubprocessChannelSource::new(launch).with_codec(Codec::Acp));
         Self {
             executor: AcpRunExecutor::new(source),
+            argv,
+            env,
         }
+    }
+
+    /// Verify that the ACP launcher exposes zero provider-owned intrinsic tools.
+    ///
+    /// Awaken's deny-all permission policy governs calls crossing the ACP
+    /// permission boundary, while some ACP providers also own local file or
+    /// terminal tools that never request host permission. Callers running
+    /// instruction-only screens should require this proof before scoring.
+    pub fn verify_no_intrinsic_tools(&self) -> Result<(), String> {
+        let (program, args) = self
+            .argv
+            .split_first()
+            .ok_or_else(|| "ACP evaluation launcher command is empty".to_owned())?;
+        let output = std::process::Command::new(program)
+            .args(args)
+            .arg("--awaken-eval-capabilities")
+            .env_clear()
+            .envs(self.env.iter().cloned())
+            .output()
+            .map_err(|error| format!("ACP evaluation capability probe could not start: {error}"))?;
+        if !output.status.success() {
+            return Err("ACP evaluation capability probe failed".into());
+        }
+        parse_tool_free_capability_proof(&output.stdout).map(|_| ())
     }
 
     /// Run one tool-free Agent using its real system instructions and user input.

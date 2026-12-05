@@ -49,7 +49,8 @@ pub const CODING_TOOLS: &[&str] = &["read", "write", "edit", "glob", "grep", "ba
 const SYSTEM_PROMPT: &str = "\
 You are a coding assistant working in a local repository. Use the tools to read, \
 search, and edit files. Read a file before editing it, make minimal exact edits, \
-and explain what you changed. Prefer `edit` over `write` for existing files.";
+and explain what you changed. Prefer `edit` over `write` for existing files, and \
+prefer `read`, `grep`, and `glob` over `bash` for inspecting or searching files.";
 
 /// The model-visible descriptors for the coding tools, in `CODING_TOOLS` order.
 pub fn coding_tool_descriptors() -> Vec<ToolDescriptor> {
