@@ -48,9 +48,32 @@ impl SessionAgentLauncher {
                     resource_origin: None,
                 },
             )),
-            Self::Workdir(_) | Self::Namespace(_) => Ok(ToolExecutionDomain::Opaque {
-                resource_origin: None,
-            }),
+            Self::Workdir(sandbox) => Ok(sandbox
+                .controlled_process_binding()
+                .and_then(|binding| serde_json::to_string(&binding).ok())
+                .map_or(
+                    ToolExecutionDomain::Opaque {
+                        resource_origin: None,
+                    },
+                    |execution_ref| ToolExecutionDomain::ControlledProcess {
+                        provider_ref: "local-sandbox".into(),
+                        execution_ref,
+                        resource_origin: None,
+                    },
+                )),
+            Self::Namespace(sandbox) => Ok(sandbox
+                .controlled_process_binding()
+                .and_then(|binding| serde_json::to_string(&binding).ok())
+                .map_or(
+                    ToolExecutionDomain::Opaque {
+                        resource_origin: None,
+                    },
+                    |execution_ref| ToolExecutionDomain::ControlledProcess {
+                        provider_ref: "local-sandbox".into(),
+                        execution_ref,
+                        resource_origin: None,
+                    },
+                )),
         }
     }
 

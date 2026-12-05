@@ -306,6 +306,10 @@ pub struct CoordinatorServiceAdapters {
     /// local claim pool installs. A Coordinator whose Sessions run on
     /// registered Workers leaves it absent.
     pub colocated_execution: Option<Box<dyn crate::ColocatedExecution>>,
+    /// Optional pre-assembled [`crate::WorkerTransport`] supplied by the
+    /// composition root (e.g., `WorkerTransport::local_process` for single-host
+    /// SQLite AllInOne, or a product-assembled transport for hosted deployments).
+    pub worker_transport_override: Option<crate::WorkerTransport>,
 }
 
 impl CoordinatorServiceAdapters {
@@ -333,6 +337,12 @@ impl CoordinatorServiceAdapters {
         authenticator: Arc<dyn awaken_worker_transport_security::WorkerRequestAuthenticator>,
     ) -> Self {
         self.worker_authenticator = Some(authenticator);
+        self
+    }
+
+    #[must_use]
+    pub fn with_worker_transport_override(mut self, transport: crate::WorkerTransport) -> Self {
+        self.worker_transport_override = Some(transport);
         self
     }
 

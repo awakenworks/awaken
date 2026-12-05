@@ -72,9 +72,10 @@ pub(super) async fn prepare_runtime_process_with_coordinator_services_and_instal
     ));
     // The process's one wall clock: Worker assertions, stores and every
     // Coordinator component built below judge time with this handle.
-    let worker_transport = worker_transport_security::select(
+    let worker_transport = worker_transport_security::select_with_override(
         deployment,
         coordinator_services.worker_authenticator,
+        coordinator_services.worker_transport_override,
         clock.clone(),
     )
     .await?;

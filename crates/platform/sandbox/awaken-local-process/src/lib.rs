@@ -60,7 +60,9 @@ pub mod podman;
 mod execution_identity;
 #[cfg(windows)]
 mod windows_job;
-pub use execution_identity::{ProcessExecutionIdentity, ProcessNamespaceIdentity};
+pub use execution_identity::{
+    LocalSandboxProcessBinding, ProcessExecutionIdentity, ProcessNamespaceIdentity,
+};
 
 /// One process-lifetime profile shared by Namespace and host-view rendering.
 /// Filesystem and network policy remain the sandbox provider's responsibility.
@@ -269,6 +271,25 @@ impl LocalProcess {
         })
         .await
         .map_err(|_| SandboxError::timeout("private signal group setup timed out"))?
+    }
+
+    /// Synchronously `SIGKILL` this launcher's owned process group and reap
+    /// the direct child before returning. Used by drop guards that must ensure
+    /// a paused launcher (e.g., bubblewrap on `--block-fd`) is completely dead
+    /// before closing its unblock descriptor.
+    #[cfg(unix)]
+    pub fn kill_and_reap_sync(&mut self) {
+        if let Some(group) = self.process_group {
+            let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
+        }
+        let child = self.child.get_mut();
+        let _ = child.start_kill();
+        for _ in 0..250 {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(2)),
+            }
+        }
     }
 
     pub fn take_stderr(&mut self) -> Option<ChildStderr> {

@@ -131,8 +131,8 @@ async fn commit_actual_model_only_result<R>(
         "R1 enrollment must actually commit first"
     );
     assert_eq!(
-        classify_native_attempt_termination(&snapshot).unwrap(),
-        NativeAttemptTermination::AllExecutionStopped,
+        awaken_dispatch::classify_native_attempt_termination(&snapshot).unwrap(),
+        awaken_dispatch::NativeAttemptTermination::AllExecutionStopped,
         "R2 real journal is the classifier's input"
     );
 }

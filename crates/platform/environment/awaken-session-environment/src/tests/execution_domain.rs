@@ -70,3 +70,130 @@ async fn realized_and_deferred_hand_share_the_same_pre_entry_process_domain() {
     assert_eq!(provider.hand_spawns.load(Ordering::SeqCst), 0);
     assert_eq!(provider.resident_channel_opens.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn workdir_without_scoped_execution_stays_opaque_with_zero_hand_spawns() {
+    use awaken_tool_contract::tool_batch::ToolExecutionDomain;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut provider = SandboxEnvironmentProvider::workdir(tmp.path());
+    provider.install_workdir_hand(
+        ScriptedHandFactory::new([ScriptedHandOutcome::Success]),
+        "/usr/local/bin/awaken-sandbox".into(),
+        std::time::Duration::from_secs(60),
+    );
+    let environment = provider
+        .into_provider_roles()
+        .realizer()
+        .create_unattached(&spec())
+        .await
+        .unwrap();
+    let domain = environment
+        .agent_tools()
+        .tool_execution_domain()
+        .await
+        .unwrap();
+    assert_eq!(
+        domain,
+        ToolExecutionDomain::Opaque {
+            resource_origin: None
+        }
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn fenced_namespace_hand_emits_local_sandbox_domain_only_when_egress_denied() {
+    use awaken_tool_contract::tool_batch::ToolExecutionDomain;
+    struct AlwaysLive;
+    impl pc::CurrentExecutionAuthority for AlwaysLive {
+        fn with_current(
+            &self,
+            effect: &mut dyn FnMut(std::time::Duration) -> std::io::Result<()>,
+        ) -> std::io::Result<()> {
+            effect(std::time::Duration::from_secs(60))
+        }
+
+        fn with_current_effect(
+            &self,
+            asserted: &pc::SandboxEffectFence,
+            effect: &mut dyn FnMut(
+                &pc::SandboxEffectFence,
+                std::time::Duration,
+            ) -> std::io::Result<()>,
+        ) -> std::io::Result<()> {
+            effect(asserted, std::time::Duration::from_secs(60))
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ns_probe = awaken_sandbox_local::NamespaceProvider::new(tmp.path());
+    if ns_probe.probe_ready().await.is_err() {
+        return;
+    }
+    let provider = SandboxEnvironmentProvider::namespace_with_agent_stderr(
+        tmp.path(),
+        false,
+        ScriptedHandFactory::new([ScriptedHandOutcome::Success]),
+        "/usr/local/bin/awaken-sandbox",
+        std::time::Duration::from_secs(60),
+    )
+    .into_provider_roles();
+
+    // Isolated (NetworkPolicy::None) + fenced realization => ControlledProcess("local-sandbox").
+    let mut iso_spec = spec();
+    iso_spec.network = pc::NetworkPolicy::None;
+    let fence = pc::SandboxEffectFence::new("op-iso", "owner", "inc-1", 1, 60_000).unwrap();
+    let iso_env = provider
+        .realizer()
+        .create_effective_for_effect(
+            &iso_spec,
+            pc::SandboxEffect::Fenced {
+                fence: &fence,
+                authority: &AlwaysLive,
+            },
+            None,
+            awaken_session_environment_contract::EnvironmentRealizationKind::Create,
+        )
+        .await
+        .unwrap();
+    let iso_domain = iso_env.agent_tools().tool_execution_domain().await.unwrap();
+    assert!(
+        matches!(
+            iso_domain,
+            ToolExecutionDomain::ControlledProcess { ref provider_ref, .. }
+            if provider_ref == "local-sandbox"
+        ),
+        "expected local-sandbox controlled process, got {iso_domain:?}"
+    );
+
+    // Egress-enabled (NetworkPolicy::Unrestricted) => Opaque (fail closed).
+    let mut egress_spec = spec();
+    egress_spec.scope = "egress-scope".into();
+    egress_spec.network = pc::NetworkPolicy::Unrestricted;
+    let egress_fence =
+        pc::SandboxEffectFence::new("op-egress", "owner", "inc-1", 1, 60_000).unwrap();
+    let egress_env = provider
+        .realizer()
+        .create_effective_for_effect(
+            &egress_spec,
+            pc::SandboxEffect::Fenced {
+                fence: &egress_fence,
+                authority: &AlwaysLive,
+            },
+            None,
+            awaken_session_environment_contract::EnvironmentRealizationKind::Create,
+        )
+        .await
+        .unwrap();
+    let egress_domain = egress_env
+        .agent_tools()
+        .tool_execution_domain()
+        .await
+        .unwrap();
+    assert_eq!(
+        egress_domain,
+        ToolExecutionDomain::Opaque {
+            resource_origin: None
+        }
+    );
+}

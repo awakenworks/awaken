@@ -1323,6 +1323,10 @@ if [ "$tlc_available" -eq 1 ]; then
     -metadir "$tlc_state_root/k8s-process-observation" \
     -config formal/tla/K8sProcessObservation.cfg formal/tla/K8sProcessObservation.tla
   tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
+    -workers auto \
+    -metadir "$tlc_state_root/local-instance-recovery" \
+    -config formal/tla/LocalInstanceRecovery.cfg formal/tla/LocalInstanceRecovery.tla
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-run-cancellation" \
     -config formal/tla/SessionRunProtocolCancellation.cfg formal/tla/SessionRunProtocol.tla
   tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \

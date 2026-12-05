@@ -427,6 +427,31 @@ fn role_seal_key(deployment: &ResolvedDeployment) -> Result<Option<[u8; 32]>, St
     }
 }
 
+pub(crate) fn attach_colocated_local_transport(
+    deployment: &ResolvedDeployment,
+    prepared_worker: Option<&Arc<dyn crate::ColocatedWorker>>,
+    coordinator: &mut crate::CoordinatorServiceAdapters,
+    clock: std::sync::Arc<dyn awaken_time::WallClock>,
+) -> Result<(), String> {
+    if coordinator.worker_authenticator.is_some()
+        || coordinator.worker_transport_override.is_some()
+        || !awaken_worker_contract::local_process_exclusivity_admitted(
+            deployment.role == Role::AllInOne,
+            deployment.runtime.dispatch_backend
+                == awaken_deployment_config::DispatchBackend::Sqlite,
+            false,
+            deployment.worker_kubernetes.is_some(),
+        )
+    {
+        return Ok(());
+    }
+    if let Some(worker) = prepared_worker {
+        let auth = crate::worker_transport_security::authenticator(deployment, clock)?;
+        coordinator.worker_transport_override = worker.local_worker_transport(deployment, auth)?;
+    }
+    Ok(())
+}
+
 async fn serve_resolved(
     deployment: ResolvedDeployment,
     seal_key: Option<[u8; 32]>,
@@ -440,35 +465,25 @@ async fn serve_resolved(
     clock: std::sync::Arc<dyn awaken_time::WallClock>,
 ) -> Result<(), String> {
     let process = match role {
-        ServiceRole::AllInOne => match all_in_one_services {
-            Some((managed, coordinator)) => {
-                crate::deployment_process::prepare_runtime_process_with_coordinator_services_and_installations(
-                    &deployment,
-                    Some(seal_key.as_ref().expect("AllInOne owns Control seal key")),
-                    Role::AllInOne,
-                    crate::PublicationModelSupply::PublishedProviders,
-                    (managed, coordinator),
-                    installations,
-                    clock.clone(),
-                )
-                .await?
-            }
-            None => {
-                crate::deployment_process::prepare_runtime_process_with_coordinator_services_and_installations(
-                    &deployment,
-                    Some(seal_key.as_ref().expect("AllInOne owns Control seal key")),
-                    Role::AllInOne,
-                    crate::PublicationModelSupply::PublishedProviders,
-                    (
-                        crate::ManagedServiceAdapters::default(),
-                        crate::CoordinatorServiceAdapters::default(),
-                    ),
-                    installations,
-                    clock.clone(),
-                )
-                .await?
-            }
-        },
+        ServiceRole::AllInOne => {
+            let (managed, mut coordinator) = all_in_one_services.unwrap_or_default();
+            attach_colocated_local_transport(
+                &deployment,
+                prepared_worker.as_ref(),
+                &mut coordinator,
+                clock.clone(),
+            )?;
+            crate::deployment_process::prepare_runtime_process_with_coordinator_services_and_installations(
+                &deployment,
+                Some(seal_key.as_ref().expect("AllInOne owns Control seal key")),
+                Role::AllInOne,
+                crate::PublicationModelSupply::PublishedProviders,
+                (managed, coordinator),
+                installations,
+                clock.clone(),
+            )
+            .await?
+        }
         ServiceRole::Control => {
             crate::control::prepare_control_process_with_installations(
                 &deployment,
@@ -2210,5 +2225,135 @@ control_service_token_file = {token:?}
         );
         assert!(message.contains("already in use"));
         assert!(message.contains("--port"));
+    }
+
+    #[test]
+    fn attach_colocated_local_transport_follows_admission_decision_table() {
+        // Decision table for `attach_colocated_local_transport`:
+        // T1 AllInOne + Sqlite + worker + no injected/override -> calls worker once, installs override
+        // T2 worker_authenticator present -> 0 calls, override stays None
+        // T3 worker_transport_override already present -> 0 calls, existing override preserved
+        // T4 DispatchBackend::Postgres -> 0 calls, override stays None
+        // T5 worker_kubernetes present (even Server mode without trust file) -> 0 calls
+        // T6 prepared_worker absent -> Ok(()), override stays None
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingWorker {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::ColocatedWorker for CountingWorker {
+            async fn validate(
+                &self,
+                _upstream: String,
+                _deployment: &ResolvedDeployment,
+                _inputs: &crate::ColocatedWorkerInputs,
+                _clock: Arc<dyn awaken_time::WallClock>,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+
+            async fn run_incarnation(
+                &self,
+                _upstream: String,
+                _deployment: &ResolvedDeployment,
+                _inputs: &crate::ColocatedWorkerInputs,
+                _clock: Arc<dyn awaken_time::WallClock>,
+                _shutdown: tokio::sync::watch::Receiver<
+                    Option<awaken_worker_contract::WorkerShutdown>,
+                >,
+            ) -> Result<Result<(), String>, String> {
+                Ok(Ok(()))
+            }
+
+            fn local_worker_transport(
+                &self,
+                _deployment: &ResolvedDeployment,
+                authenticator: Arc<
+                    dyn awaken_worker_transport_security::WorkerRequestAuthenticator,
+                >,
+            ) -> Result<Option<crate::WorkerTransport>, String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(crate::WorkerTransport::unbound(authenticator)))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let clock = awaken_time::system_clock();
+        let base_deployment = crate::config::local_test_deployment(dir.path().to_path_buf());
+        let counter = Arc::new(CountingWorker {
+            calls: AtomicUsize::new(0),
+        });
+        let worker: Arc<dyn crate::ColocatedWorker> = counter.clone();
+
+        // T1: AllInOne + Sqlite + worker -> attaches override.
+        let mut coord = crate::CoordinatorServiceAdapters::default();
+        attach_colocated_local_transport(
+            &base_deployment,
+            Some(&worker),
+            &mut coord,
+            clock.clone(),
+        )
+        .expect("T1");
+        assert!(coord.worker_transport_override.is_some(), "T1 override set");
+        assert_eq!(counter.calls.load(Ordering::SeqCst), 1, "T1 called once");
+
+        // T2: worker_authenticator present -> skipped.
+        let auth: Arc<dyn awaken_worker_transport_security::WorkerRequestAuthenticator> =
+            Arc::new(awaken_worker_transport_security::HeaderWorkerAuthenticator);
+        let mut coord =
+            crate::CoordinatorServiceAdapters::default().with_worker_authenticator(auth.clone());
+        attach_colocated_local_transport(
+            &base_deployment,
+            Some(&worker),
+            &mut coord,
+            clock.clone(),
+        )
+        .expect("T2");
+        assert!(coord.worker_transport_override.is_none(), "T2");
+        assert_eq!(counter.calls.load(Ordering::SeqCst), 1, "T2 no extra call");
+
+        // T3: worker_transport_override already present -> skipped.
+        let mut coord = crate::CoordinatorServiceAdapters::default()
+            .with_worker_transport_override(crate::WorkerTransport::unbound(auth));
+        attach_colocated_local_transport(
+            &base_deployment,
+            Some(&worker),
+            &mut coord,
+            clock.clone(),
+        )
+        .expect("T3");
+        assert_eq!(counter.calls.load(Ordering::SeqCst), 1, "T3 no extra call");
+
+        // T4: Postgres dispatch -> skipped.
+        let mut pg = base_deployment.clone();
+        pg.runtime.dispatch_backend = awaken_deployment_config::DispatchBackend::Postgres;
+        let mut coord = crate::CoordinatorServiceAdapters::default();
+        attach_colocated_local_transport(&pg, Some(&worker), &mut coord, clock.clone())
+            .expect("T4");
+        assert!(coord.worker_transport_override.is_none(), "T4");
+        assert_eq!(counter.calls.load(Ordering::SeqCst), 1, "T4 no extra call");
+
+        // T5: worker_kubernetes present (even Server mode with no trust file) -> skipped before auth.
+        let mut k8s = base_deployment.clone();
+        k8s.mode = crate::config::OperatingMode::Server;
+        k8s.worker_kubernetes = Some(crate::config::KubernetesWorkerTransport {
+            namespace: "workers".into(),
+            service_account: "executor".into(),
+            audience: "awaken-worker".into(),
+            provider_id: "cluster".into(),
+            create_control_namespace: "create-control".into(),
+        });
+        let mut coord = crate::CoordinatorServiceAdapters::default();
+        attach_colocated_local_transport(&k8s, Some(&worker), &mut coord, clock.clone())
+            .expect("T5");
+        assert!(coord.worker_transport_override.is_none(), "T5");
+        assert_eq!(counter.calls.load(Ordering::SeqCst), 1, "T5 no extra call");
+
+        // T6: prepared_worker absent -> Ok(()), no override.
+        let mut coord = crate::CoordinatorServiceAdapters::default();
+        attach_colocated_local_transport(&base_deployment, None, &mut coord, clock).expect("T6");
+        assert!(coord.worker_transport_override.is_none(), "T6");
     }
 }
