@@ -286,6 +286,29 @@ impl SandboxEnvironment {
         Ok(())
     }
 
+    /// Ordinary Workdir and Namespace never execute credentialed Repository Git
+    /// operations on the host. Only Container Sandboxes and operator-authorized
+    /// TrustedHost Workdir boundaries may carry credentialed Repository effects.
+    pub(crate) fn allows_credentialed_repository(&self) -> bool {
+        match self {
+            Self::Container { .. } => true,
+            Self::Workdir { sandbox, .. } => sandbox.has_trusted_host_access(),
+            Self::Namespace { .. } => false,
+        }
+    }
+
+    pub(crate) fn check_credentialed_repository(
+        &self,
+        credential: Option<&pc::RepositoryHttpBasicCredential>,
+    ) -> Result<(), pc::SandboxError> {
+        if credential.is_some() && !self.allows_credentialed_repository() {
+            return Err(pc::SandboxError::unsupported(
+                "credentialed Repository effects require a container Sandbox",
+            ));
+        }
+        Ok(())
+    }
+
     /// Fence tool dispatch and hibernate the current sandbox-resident Hand before
     /// changing the live resource projection. Workdir has no process-level path
     /// fidelity and retains its existing host-side structured-tool behavior.

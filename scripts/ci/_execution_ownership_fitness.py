@@ -41,6 +41,9 @@ CONTAINER_REPOSITORY_OWNER = (
 SESSION_REPOSITORY_ADAPTER = (
     "crates/platform/environment/awaken-session-environment/src/repository_realizer.rs"
 )
+SESSION_ENVIRONMENT_OWNER = (
+    "crates/platform/environment/awaken-session-environment/src/environment.rs"
+)
 FORBIDDEN_HOST_ERROR_INFERENCE = (
     '.contains("401")',
     '.contains("auth")',
@@ -288,13 +291,24 @@ def repository_git_boundary_violations(sources: dict[str, str]) -> list[str]:
     adapter = _crate_boundary_workspace.production_rust(
         sources.get(SESSION_REPOSITORY_ADAPTER, "")
     )
-    for required in (
-        "Self::Workdir { .. } | Self::Namespace { .. } if credential.is_some()",
-        "credentialed Repository effects require a container Sandbox",
-    ):
+    for required in ("self.check_credentialed_repository(credential)",):
         if required not in adapter:
             errors.append(
                 f"{SESSION_REPOSITORY_ADAPTER}: credentialed Repository bypass is not closed ({required!r})"
+            )
+    environment = _crate_boundary_workspace.production_rust(
+        sources.get(SESSION_ENVIRONMENT_OWNER, "")
+    )
+    for required in (
+        "fn allows_credentialed_repository(&self) -> bool",
+        "Self::Workdir { sandbox, .. } => sandbox.has_trusted_host_access()",
+        "Self::Namespace { .. } => false",
+        "if credential.is_some() && !self.allows_credentialed_repository()",
+        "credentialed Repository effects require a container Sandbox",
+    ):
+        if required not in environment:
+            errors.append(
+                f"{SESSION_ENVIRONMENT_OWNER}: credentialed Repository boundary is not closed ({required!r})"
             )
     return errors
 
@@ -526,8 +540,9 @@ def selftest() -> None:
     assert runtime_host_boundary_violations(boundary), "B3"
 
     # Repository Git decision table: G1 clone+push use Sandbox processes and a
-    # single control protocol -> accept; G2 host bundle/subprocess transport ->
-    # reject; G3 Workdir/Namespace accept a credential -> reject; G4 moving the
+    # single control protocol, and non-TrustedHost Workdir/Namespace reject
+    # credentials -> accept; G2 host bundle/subprocess transport -> reject;
+    # G3 adapter or environment weakens credential gate -> reject; G4 moving the
     # host Git call to another Session environment module, or G5 into the
     # Runtime Host, still cannot evade the gate.
     git_boundary = {
@@ -535,8 +550,12 @@ def selftest() -> None:
             "publish_sandbox_control_service REPOSITORY_GIT_CREDENTIAL_SOCKET_PATH "
             "run_repository_command( sandbox.spawn_agent_process("
         ),
-        SESSION_REPOSITORY_ADAPTER: (
-            "Self::Workdir { .. } | Self::Namespace { .. } if credential.is_some() "
+        SESSION_REPOSITORY_ADAPTER: "self.check_credentialed_repository(credential)",
+        SESSION_ENVIRONMENT_OWNER: (
+            "fn allows_credentialed_repository(&self) -> bool "
+            "Self::Workdir { sandbox, .. } => sandbox.has_trusted_host_access() "
+            "Self::Namespace { .. } => false "
+            "if credential.is_some() && !self.allows_credentialed_repository() "
             "credentialed Repository effects require a container Sandbox"
         ),
     }
@@ -555,10 +574,10 @@ def selftest() -> None:
     ].replace(" clone_repo_bundle", "")
     git_boundary[SESSION_REPOSITORY_ADAPTER] = "credential accepted"
     assert repository_git_boundary_violations(git_boundary), "G3"
-    git_boundary[SESSION_REPOSITORY_ADAPTER] = (
-        "Self::Workdir { .. } | Self::Namespace { .. } if credential.is_some() "
-        "credentialed Repository effects require a container Sandbox"
-    )
+    git_boundary[SESSION_REPOSITORY_ADAPTER] = "self.check_credentialed_repository(credential)"
+    weakened_env = dict(git_boundary)
+    weakened_env[SESSION_ENVIRONMENT_OWNER] = "fn allows_credentialed_repository(&self) -> bool { true }"
+    assert repository_git_boundary_violations(weakened_env), "G3b"
     git_boundary[
         "crates/platform/environment/awaken-session-environment/src/host_git_bypass.rs"
     ] = 'Command::new("git")'
