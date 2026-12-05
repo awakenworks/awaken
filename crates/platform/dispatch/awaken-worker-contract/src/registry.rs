@@ -535,6 +535,24 @@ pub const fn worker_superseded_predecessor_state(
     }
 }
 
+/// Single-host local process exclusivity (file lock + process instance ID) is
+/// admitted ONLY for uninjected `AllInOne` processes backed by local SQLite
+/// Dispatch without an external Kubernetes Worker orchestrator. Distributed
+/// backends (PostgreSQL) never treat a local file lock or DB advisory lock as
+/// remote OS process-death proof.
+#[must_use]
+pub const fn local_process_exclusivity_admitted(
+    is_all_in_one: bool,
+    is_sqlite_dispatch: bool,
+    has_injected_authenticator: bool,
+    has_kubernetes_worker_config: bool,
+) -> bool {
+    is_all_in_one
+        && is_sqlite_dispatch
+        && !has_injected_authenticator
+        && !has_kubernetes_worker_config
+}
+
 /// Exact targeted retirement uses the same half-open lifetime as replacement
 /// and heartbeat. Applied closes execution authority, never physical execution.
 #[must_use]
@@ -1584,6 +1602,36 @@ fn worker_superseded_predecessor_closes_active_states_and_preserves_closed() {
             assert_eq!(final_state, WorkerState::Dead);
             kani::cover!(next == Some(WorkerState::Dead));
         }
+    }
+}
+
+#[cfg(kani)]
+/// @obligation sandbox.local_instance_recovery_requires_exclusive_lock_and_quiescence
+#[kani::proof]
+fn local_process_exclusivity_admits_only_uninjected_sqlite_all_in_one() {
+    let is_all_in_one = kani::any::<bool>();
+    let is_sqlite_dispatch = kani::any::<bool>();
+    let has_injected_authenticator = kani::any::<bool>();
+    let has_kubernetes_worker_config = kani::any::<bool>();
+
+    let admitted = local_process_exclusivity_admitted(
+        is_all_in_one,
+        is_sqlite_dispatch,
+        has_injected_authenticator,
+        has_kubernetes_worker_config,
+    );
+
+    // Never admit distributed/non-SQLite backends, non-AllInOne roles, injected auth, or K8s.
+    if !is_all_in_one
+        || !is_sqlite_dispatch
+        || has_injected_authenticator
+        || has_kubernetes_worker_config
+    {
+        assert!(!admitted);
+        kani::cover!(!admitted);
+    } else {
+        assert!(admitted);
+        kani::cover!(admitted);
     }
 }
 

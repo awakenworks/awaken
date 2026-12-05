@@ -604,6 +604,8 @@ pub(crate) struct ReadyOperationGuard {
 mod checkpoint_participant;
 pub(crate) use checkpoint_participant::CheckpointParticipantGuard;
 mod execution_participant;
+pub(crate) use execution_participant::controlled_process_binding_for;
+pub use execution_participant::{LocalSandboxProcessBinding, observe_realization_quiescence};
 #[cfg(target_os = "linux")]
 pub(crate) use execution_participant::{begin_execution, verify_execution_quiescence};
 

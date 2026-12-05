@@ -2872,6 +2872,60 @@ async fn cancelled_terminal_observation_retries_the_same_original_closing_slot()
     );
 }
 
+#[tokio::test]
+async fn relinquish_caps_retry_backoff_only_when_predecessor_slot_retires() {
+    // Causes:
+    // C1 predecessor exits AND physical attempt slot retires on relinquish(retry_after_ms=5_000);
+    // C2 predecessor is NOT retired (remains occupied) on relinquish(retry_after_ms=5_000).
+    // Effects:
+    // E1 C1 -> next claim becomes claimable within <= 100ms (capped to <= 50ms);
+    // E2 C2 -> next claim respects the caller's 5_000ms backoff (not immediately claimable).
+    for retires in [true, false] {
+        let directory = Arc::new(MemoryWorkerDirectory::new());
+        let f = Fixture::new(directory.clone(), true, 50, 5_000).await;
+        let probe = AttemptStopProbe::install(&f);
+        if retires {
+            *f.stop.result.lock().unwrap() = Ok(Some("local-exit".into()));
+            *probe.result.lock().unwrap() = Ok(Some("sandbox-quiescent".into()));
+            probe.release.add_permits(1);
+        } else {
+            *f.stop.result.lock().unwrap() = Ok(None);
+        }
+        f.stop.release.add_permits(1);
+
+        let (status, body) = f.relinquish(&f.next, Some(5_000), false).await;
+        assert_eq!(status, reqwest::StatusCode::OK, "retires={retires}: {body}");
+        assert_eq!(
+            f.store
+                .load_physical_attempt(&f.old.run_id)
+                .await
+                .unwrap()
+                .is_none(),
+            retires,
+            "slot retirement mismatch for retires={retires}"
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let snapshot = f
+            .directory
+            .current(&f.worker.worker_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot;
+        let reclaimed = f
+            .store
+            .claim_run_compatible(&f.old.run_id, &snapshot, 60_000)
+            .await
+            .unwrap();
+        assert_eq!(
+            reclaimed.is_some(),
+            retires,
+            "reclaimability after 80ms must match retires={retires}"
+        );
+    }
+}
+
 #[test]
 fn postgres_configuration_contract() {
     // C1 each adapter receives a silent PostgreSQL listener; C2 the child

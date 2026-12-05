@@ -53,19 +53,34 @@ impl pc::Sandbox for NamespaceSandbox {
         command: pc::Command,
     ) -> Result<Box<dyn pc::ProcessHandle>, pc::SandboxError> {
         self.require_root_identity()?;
+        #[cfg(target_os = "linux")]
+        let mut execution_guard = self.begin_tracked_execution()?;
         let stdio = command.stdio;
         let command = self.materialize_command(command).await?;
-        let (mut cmd, launch_info) = self.process_command(&command)?;
+        #[cfg(target_os = "linux")]
+        let with_pre_go_gate = execution_guard.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let with_pre_go_gate = false;
+        let (mut cmd, launch_info) = self.process_command(&command, with_pre_go_gate)?;
         let (out, e) = match stdio {
             pc::Stdio::Inherit => (ProcStdio::inherit(), ProcStdio::inherit()),
             pc::Stdio::Piped => (ProcStdio::piped(), ProcStdio::piped()),
             pc::Stdio::Null => (ProcStdio::null(), ProcStdio::null()),
         };
         cmd.stdout(out).stderr(e);
-        let process = LocalProcess::spawn(&mut cmd)
-            .map_err(|error| pc::SandboxError::backend("spawn", error))?;
+        let pending = launch_info.spawn(&mut cmd, "spawn")?;
         drop(cmd);
-        Ok(Box::new(launch_info.bind(process).await?))
+        #[cfg(target_os = "linux")]
+        let process = if let Some(guard) = execution_guard.as_mut() {
+            pending
+                .bind_with_pre_go_record(|identity| guard.record_execution(identity))
+                .await?
+        } else {
+            pending.bind().await?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let process = pending.bind().await?;
+        Ok(Box::new(process))
     }
 
     async fn attach(

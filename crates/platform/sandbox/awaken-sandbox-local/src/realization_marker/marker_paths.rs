@@ -104,3 +104,35 @@ pub(super) fn acquire(
         }
     })
 }
+
+/// Read-only acquisition that refuses to create missing parent directories.
+/// Returns `Ok(None)` when the marker or its parent does not exist on disk.
+pub(super) fn try_acquire_existing(
+    root: &Path,
+) -> Result<Option<awaken_fs_durability::ExclusiveFileLock>, pc::SandboxError> {
+    let marker = marker_path(root)?;
+    let lock = lock_path(root)?;
+    let Some(parent) = lock.parent() else {
+        return Err(pc::SandboxError::invalid(
+            "sandbox realization lock has no parent",
+        ));
+    };
+    if !parent.is_dir() || !marker.is_file() {
+        return Ok(None);
+    }
+    awaken_fs_durability::try_lock_exclusive(&lock)
+        .map(Some)
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                pc::SandboxError::not_ready(format!(
+                    "sandbox realization `{}` is already being mutated",
+                    root.display()
+                ))
+            } else {
+                pc::SandboxError::backend(
+                    "acquire sandbox realization lock",
+                    format!("`{}`: {error}", lock.display()),
+                )
+            }
+        })
+}

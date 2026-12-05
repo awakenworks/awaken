@@ -1479,3 +1479,449 @@ fn a_parked_fenced_namespace_creation_hands_its_async_worker_to_other_tasks() {
         "E2"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn fenced_namespace_sandbox_records_pidns_identity_and_observes_quiescence() {
+    // Cause/effect decision table:
+    // C1 fenced NamespaceSandbox + NetworkPolicy::None -> controlled_process_binding is Some
+    // C2 fenced NamespaceSandbox + NetworkPolicy::Unrestricted -> None (egress fail-closed)
+    // C3 live bwrap child spawned via spawn_agent -> observe_realization_quiescence is Ok(false)
+    // C4 bwrap child killed & waited -> observe_realization_quiescence is Ok(true)
+    // C5 wrong physical_incarnation or swapped directory inode -> Ok(false)
+    if !bwrap_usable().await {
+        return;
+    }
+    struct AlwaysLive;
+    impl pc::CurrentExecutionAuthority for AlwaysLive {
+        fn with_current(
+            &self,
+            effect: &mut dyn FnMut(std::time::Duration) -> std::io::Result<()>,
+        ) -> std::io::Result<()> {
+            effect(std::time::Duration::from_secs(60))
+        }
+
+        fn with_current_effect(
+            &self,
+            asserted: &pc::SandboxEffectFence,
+            effect: &mut dyn FnMut(
+                &pc::SandboxEffectFence,
+                std::time::Duration,
+            ) -> std::io::Result<()>,
+        ) -> std::io::Result<()> {
+            effect(asserted, std::time::Duration::from_secs(60))
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = NamespaceProvider::new(tmp.path());
+
+    // C2: egress-enabled sandbox MUST NOT expose controlled process binding.
+    let mut egress_spec = ns_spec("ns-egress", Vec::new());
+    egress_spec.network = pc::NetworkPolicy::Unrestricted;
+    let egress_fence =
+        pc::SandboxEffectFence::new("op-egress", "owner", "inc-1", 1, 60_000).unwrap();
+    let egress_sbx = provider
+        .create_sandbox_for_effect(&egress_spec, &egress_fence, None, &AlwaysLive)
+        .await
+        .unwrap();
+    assert!(
+        egress_sbx.controlled_process_binding().is_none(),
+        "C2 egress sandbox must fail closed to None"
+    );
+
+    // C1: NetworkPolicy::None fenced sandbox exposes immutable binding.
+    let mut isolated_spec = ns_spec("ns-isolated", Vec::new());
+    isolated_spec.network = pc::NetworkPolicy::None;
+    let isolated_fence =
+        pc::SandboxEffectFence::new("op-iso", "owner", "inc-1", 1, 60_000).unwrap();
+    let isolated_sbx = provider
+        .create_sandbox_for_effect(&isolated_spec, &isolated_fence, None, &AlwaysLive)
+        .await
+        .unwrap();
+    let binding = isolated_sbx
+        .controlled_process_binding()
+        .expect("C1 isolated fenced NamespaceSandbox must publish controlled binding");
+    assert!(
+        crate::observe_realization_quiescence(&binding, false).unwrap(),
+        "before any spawn, empty execution list is quiescent"
+    );
+
+    // C3: live child (with setsid grandchild) makes quiescence false.
+    let (proc, _channel) = isolated_sbx
+        .spawn_agent(pc::Command::new([
+            "/bin/sh",
+            "-c",
+            "setsid sleep 25 </dev/null >/dev/null 2>&1 & wait",
+        ]))
+        .await
+        .unwrap();
+    assert!(
+        !crate::observe_realization_quiescence(&binding, false).unwrap(),
+        "C3 live bwrap namespace must not be quiescent"
+    );
+
+    // C4: killing bwrap kills entire PID namespace -> quiescent becomes true.
+    proc.signal(pc::Signal::Kill).await.unwrap();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proc.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        crate::observe_realization_quiescence(&binding, false).unwrap(),
+        "C4 exited bwrap namespace must be quiescent"
+    );
+
+    // C5: mismatched physical_incarnation or inode fails closed.
+    let mut wrong_inc = binding.clone();
+    wrong_inc.physical_incarnation = "other-incarnation".into();
+    assert!(
+        !crate::observe_realization_quiescence(&wrong_inc, false).unwrap(),
+        "C5 wrong physical_incarnation must fail closed"
+    );
+    let mut wrong_inode = binding.clone();
+    wrong_inode.inode = binding.inode.wrapping_add(1).max(1);
+    assert!(
+        !crate::observe_realization_quiescence(&wrong_inode, false).unwrap(),
+        "C5 wrong inode must fail closed"
+    );
+
+    // C6: simulated host reboot (foreign boot_id in marker):
+    // - allow_prior_boot=false stays fail-closed (Err);
+    // - allow_prior_boot=true returns Ok(true) and prunes prior-boot entries;
+    // - a subsequent spawn_agent on the same retained sandbox succeeds cleanly.
+    let marker_path = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".awaken-realization.json"))
+        })
+        .expect("realization marker must exist");
+    let mut marker_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&marker_path).unwrap()).unwrap();
+    let boot0 = marker_json["executions"][0]["boot_id"][0].as_u64().unwrap();
+    marker_json["executions"][0]["boot_id"][0] = serde_json::json!((boot0 + 1) % 256);
+    std::fs::write(&marker_path, serde_json::to_vec(&marker_json).unwrap()).unwrap();
+
+    assert!(
+        crate::observe_realization_quiescence(&binding, false).is_err(),
+        "C6 allow_prior_boot=false must fail closed on foreign boot_id"
+    );
+    assert!(
+        crate::observe_realization_quiescence(&binding, true).unwrap(),
+        "C6 allow_prior_boot=true must prove quiescence across host reboot"
+    );
+    let cleaned_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&marker_path).unwrap()).unwrap();
+    assert!(
+        cleaned_json.get("executions").is_none()
+            || cleaned_json["executions"]
+                .as_array()
+                .is_some_and(Vec::is_empty),
+        "C6 prior-boot execution entry must be pruned from marker: {cleaned_json}"
+    );
+    let (next_proc, _next_channel) = isolated_sbx
+        .spawn_agent(pc::Command::new(["/bin/true"]))
+        .await
+        .expect("C6 subsequent spawn_agent after reboot pruning must succeed");
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), next_proc.wait())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn pre_go_gate_blocks_bwrap_exec_until_record_succeeds_and_kills_before_exec_on_failure() {
+    // Cause/effect decision table for NamespaceSandbox `--block-fd` pre-GO gate:
+    // C1 record callback succeeds -> workload has NOT executed while paused in
+    //    callback, and executes only after GO is written.
+    // C2 record callback fails -> bwrap is killed and reaped before closing the
+    //    gate, so zero workload instructions execute (sentinel never created).
+    if !bwrap_usable().await {
+        return;
+    }
+    use pc::ProcessHandle as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = NamespaceProvider::new(tmp.path());
+    let mut spec = ns_spec("ns-pre-go", Vec::new());
+    spec.network = pc::NetworkPolicy::None;
+    let sbx = provider.create_sandbox(&spec).await.unwrap();
+
+    // C2: record callback fails -> sentinel MUST NEVER be created.
+    let denied_sentinel = sbx.workspace_root().root().join("denied-pre-go.txt");
+    let denied_cmd = sbx
+        .materialize_command(pc::Command::new([
+            "/bin/sh",
+            "-c",
+            "printf 'ran' > /workspace/denied-pre-go.txt",
+        ]))
+        .await
+        .unwrap();
+    let (mut cmd, launch_info) = sbx.process_command(&denied_cmd, true).unwrap();
+    let pending = launch_info.spawn(&mut cmd, "test-denied").unwrap();
+    drop(cmd);
+    let err = pending
+        .bind_with_pre_go_record(|identity| {
+            assert!(identity.validate().is_ok());
+            assert!(
+                !denied_sentinel.exists(),
+                "C2 workload must not execute before GO"
+            );
+            Err(pc::SandboxError::gone("injected pre-GO record failure"))
+        })
+        .await
+        .err()
+        .expect("C2 failing record must abort launch");
+    assert!(err.to_string().contains("injected pre-GO record failure"));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !denied_sentinel.exists(),
+        "C2 workload must NEVER execute after pre-GO record failure"
+    );
+
+    // C1: record callback succeeds -> paused during callback, executes after GO.
+    let allowed_sentinel = sbx.workspace_root().root().join("allowed-pre-go.txt");
+    let allowed_cmd = sbx
+        .materialize_command(pc::Command::new([
+            "/bin/sh",
+            "-c",
+            "printf 'ok' > /workspace/allowed-pre-go.txt",
+        ]))
+        .await
+        .unwrap();
+    let (mut cmd, launch_info) = sbx.process_command(&allowed_cmd, true).unwrap();
+    let pending = launch_info.spawn(&mut cmd, "test-allowed").unwrap();
+    drop(cmd);
+    let proc = pending
+        .bind_with_pre_go_record(|identity| {
+            assert!(identity.validate().is_ok());
+            assert!(
+                !allowed_sentinel.exists(),
+                "C1 workload must stay blocked while persisting identity"
+            );
+            Ok(())
+        })
+        .await
+        .expect("C1 succeeding record must release GO");
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proc.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&allowed_sentinel).unwrap(), "ok");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sandbox_spawn_records_execution_participant_before_exec_and_tracks_quiescence() {
+    // Verifies `pc::Sandbox::spawn` (the bash/tool execution path) uses the same
+    // pre-GO `--block-fd` participant recording as `spawn_agent`:
+    // while running -> observe_realization_quiescence == Ok(false);
+    // after exit -> observe_realization_quiescence == Ok(true).
+    if !bwrap_usable().await {
+        return;
+    }
+    use pc::Sandbox as _;
+
+    struct AlwaysLiveAuthority;
+    impl pc::CurrentExecutionAuthority for AlwaysLiveAuthority {
+        fn with_current(
+            &self,
+            effect: &mut dyn FnMut(std::time::Duration) -> std::io::Result<()>,
+        ) -> std::io::Result<()> {
+            effect(std::time::Duration::from_secs(60))
+        }
+        fn with_current_effect(
+            &self,
+            asserted: &pc::SandboxEffectFence,
+            effect: &mut dyn FnMut(
+                &pc::SandboxEffectFence,
+                std::time::Duration,
+            ) -> std::io::Result<()>,
+        ) -> std::io::Result<()> {
+            effect(asserted, std::time::Duration::from_secs(60))
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = NamespaceProvider::new(tmp.path());
+    let mut spec = ns_spec("ns-spawn-quiescence", Vec::new());
+    spec.network = pc::NetworkPolicy::None;
+    let fence = pc::SandboxEffectFence::new("op-spawn", "owner-1", "inc-1", 1, 60_000).unwrap();
+    let sbx = provider
+        .create_sandbox_for_effect(&spec, &fence, None, &AlwaysLiveAuthority)
+        .await
+        .unwrap();
+    let binding = sbx
+        .controlled_process_binding()
+        .expect("fenced NetworkPolicy::None NamespaceSandbox must publish controlled binding");
+
+    let proc = sbx
+        .spawn(pc::Command::new(["/bin/sh", "-c", "sleep 25"]))
+        .await
+        .unwrap();
+    assert!(
+        !crate::observe_realization_quiescence(&binding, true).unwrap(),
+        "live Sandbox::spawn child must report non-quiescent"
+    );
+    proc.signal(pc::Signal::Kill).await.unwrap();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), proc.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        crate::observe_realization_quiescence(&binding, true).unwrap(),
+        "killed Sandbox::spawn child must report quiescent"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn pre_go_gate_cancelled_future_and_nonempty_runtime_roots_preserve_invariants() {
+    // Cause/effect decision table extending `--block-fd` pre-GO coverage:
+    // C3 Future dropped/cancelled while paused in `bind_with_pre_go_record` ->
+    //    `PreGoLaunchGuard::drop` SIGKILLs the bwrap process group BEFORE
+    //    closing `go_gate`, so zero workload instructions execute and the
+    //    bwrap process is terminated.
+    // C4 Non-empty projected runtime roots (`--ro-bind-fd 6` + `--block-fd 7`) ->
+    //    FD numbering never collides and workload runs cleanly with projected
+    //    runtime root visible.
+    if !bwrap_usable().await {
+        return;
+    }
+    use pc::ProcessHandle as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let provider = NamespaceProvider::new(tmp.path());
+    let mut spec = ns_spec("ns-pre-go-cancel-and-roots", Vec::new());
+    spec.network = pc::NetworkPolicy::None;
+    let sbx = provider.create_sandbox(&spec).await.unwrap();
+
+    // C3: Cancel/drop the bind future while bwrap is blocked on `--block-fd`
+    // (simulated by wrapping a report pipe that stalls after bwrap starts,
+    // plus cancelling right after timeout). Verify sentinel is NEVER created
+    // and bwrap exits cleanly.
+    let cancel_sentinel = sbx.workspace_root().root().join("cancelled-pre-go.txt");
+    let cancel_cmd = sbx
+        .materialize_command(pc::Command::new([
+            "/bin/sh",
+            "-c",
+            "printf 'escaped' > /workspace/cancelled-pre-go.txt",
+        ]))
+        .await
+        .unwrap();
+    let (mut cmd, launch_info) = sbx.process_command(&cancel_cmd, true).unwrap();
+    let pending = launch_info.spawn(&mut cmd, "test-cancel-1").unwrap();
+    let bwrap_pid = pending.id();
+    drop(cmd);
+
+    {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let bind_future = async move {
+            let _ = entered_tx.send(());
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            pending.bind_with_pre_go_record(|_| Ok(())).await
+        };
+        tokio::pin!(bind_future);
+        tokio::select! {
+            _ = &mut bind_future => panic!("C3 future must be cancelled before completing"),
+            _ = async {
+                let _ = entered_rx.await;
+                tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            } => {}
+        }
+    }
+    // Explicitly test dropping `bind_with_pre_go_record` itself while suspended
+    // mid-await with real bwrap live and paused on `--block-fd`:
+    let (mut cmd2, launch_info2) = sbx.process_command(&cancel_cmd, true).unwrap();
+    let mut pending2 = launch_info2.spawn(&mut cmd2, "test-cancel-2").unwrap();
+    let bwrap_pid2 = pending2.id();
+    drop(cmd2);
+    let (stalled_report, _keep_peer_open) = tokio::net::UnixStream::pair().unwrap();
+    let real_report = pending2.replace_report_for_test(stalled_report);
+    // Wait until real bwrap actually wrote `--info-fd` and reached `--block-fd`.
+    let mut report_bytes = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(
+        &mut tokio::io::AsyncReadExt::take(real_report, 4096),
+        &mut report_bytes,
+    )
+    .await
+    .unwrap();
+    assert!(!report_bytes.is_empty(), "C3 bwrap reached --block-fd");
+    let cancel_err = tokio::time::timeout(
+        std::time::Duration::from_millis(20),
+        pending2.bind_with_pre_go_record(|_| Ok(())),
+    )
+    .await;
+    assert!(
+        cancel_err.is_err(),
+        "C3 bind_with_pre_go_record was cancelled mid-await"
+    );
+
+    // Wait briefly and verify both cancelled bwrap processes are dead AND
+    // neither executed the workload sentinel!
+    for pid in [bwrap_pid, bwrap_pid2] {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("C3 cancelled bwrap process must exit promptly");
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(
+        !cancel_sentinel.exists(),
+        "C3 cancelled pre-GO launch must NEVER execute workload"
+    );
+
+    // C4: Non-empty projected runtime roots (`PATH` with `.local/bin` style
+    // directory) + `--block-fd` pre-GO gate allocate distinct FDs without
+    // collision and execute cleanly.
+    let fake_runtime_root = tmp.path().join("custom-runtime").join("bin");
+    std::fs::create_dir_all(&fake_runtime_root).unwrap();
+    let marker_file = fake_runtime_root.join("tool-marker.txt");
+    std::fs::write(&marker_file, "runtime-visible").unwrap();
+    let out_sentinel = sbx.workspace_root().root().join("runtime-root-ok.txt");
+    let mut cmd_spec = pc::Command::new([
+        "/bin/sh",
+        "-c",
+        &format!(
+            "cat '{}' > /workspace/runtime-root-ok.txt",
+            marker_file.display()
+        ),
+    ]);
+    cmd_spec.env.push(pc::EnvVar {
+        name: "PATH".into(),
+        value: pc::EnvValue::Inline {
+            value: format!("{}:/usr/bin:/bin", fake_runtime_root.display()),
+        },
+        visibility: pc::EnvVisibility::Process,
+    });
+    let mat_cmd = sbx.materialize_command(cmd_spec).await.unwrap();
+    let (mut cmd4, launch_info4) = sbx.process_command(&mat_cmd, true).unwrap();
+    let pending4 = launch_info4.spawn(&mut cmd4, "test-roots").unwrap();
+    drop(cmd4);
+    let proc4 = pending4
+        .bind_with_pre_go_record(|identity| {
+            assert!(identity.validate().is_ok());
+            assert!(!out_sentinel.exists(), "C4 blocked before GO");
+            Ok(())
+        })
+        .await
+        .expect("C4 non-empty runtime_roots + pre-GO gate must succeed");
+    let status = tokio::time::timeout(std::time::Duration::from_secs(5), proc4.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.code, Some(0), "C4 workload exit code");
+    assert_eq!(
+        std::fs::read_to_string(&out_sentinel).unwrap(),
+        "runtime-visible",
+        "C4 projected runtime root readable inside bwrap"
+    );
+}

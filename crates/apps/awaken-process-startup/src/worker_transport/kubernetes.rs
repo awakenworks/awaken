@@ -6,14 +6,11 @@ use awaken_session_execution_contract::ApplicationError;
 use std::sync::Arc;
 
 use super::WorkerTransport;
-#[cfg(test)]
-use awaken_dispatch::classify_native_attempt_termination;
 use awaken_dispatch::{
     AttemptExecutionBinding, AttemptStopStatus, ClosedAttemptExecution, ClosedWorkerExecution,
     WorkerCreateLedger, WorkerExecutionBindingSource, WorkerExecutionStopSource, WorkerIdentity,
     WorkerProcessStopStatus, WorkerRegistration,
 };
-use awaken_dispatch::{NativeAttemptFootprint, NativeAttemptTermination};
 use awaken_worker_contract::{WorkerRelayTargetError, WorkerRelayTargetObserver};
 use awaken_worker_fleet_kubernetes::{
     EndedRetainedWorkerPod, K8sWorkerCreateLedger, PodProcessBinding, PodProcessObserver,
@@ -79,6 +76,7 @@ pub(super) fn assemble(
             provider_id: provider_id.to_owned(),
         })),
         relay_targets: Some(binding_source),
+        local_process_bound: false,
         create_broker: Some(create_broker),
     })
 }
@@ -708,65 +706,40 @@ impl WorkerExecutionStopSource for KubernetesWorkerStops {
         execution: &ClosedAttemptExecution,
         recovery: &awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot,
     ) -> Result<AttemptStopStatus, ApplicationError> {
-        if !execution.attempt().closing {
-            return Err(ApplicationError::internal(
-                "attempt entry has not durably closed",
-            ));
-        }
-        let footprint = NativeAttemptFootprint::decode(recovery)
-            .map_err(|error| ApplicationError::internal(error.to_string()))?;
-        // Check whether exact process closure could resolve this footprint
-        // before requesting any destructive provider effect. Opaque/legacy
-        // participants (including shared delegation) cannot be proved stopped
-        // by deleting a Session Sandbox, so leave that resource untouched.
-        if footprint.classify(footprint.process_domains()) == NativeAttemptTermination::Unknown {
-            return Ok(AttemptStopStatus::Unknown);
-        }
-        let mut closed = Vec::new();
-        for domain in footprint.process_domains() {
-            if let Some((provider_ref, execution_ref)) = domain.controlled_process_binding() {
-                if closed.iter().any(
-                    |observed: &awaken_tool_contract::tool_batch::ToolExecutionDomain| {
-                        observed.same_containment_as(domain)
-                    },
-                ) {
-                    continue;
+        let stopper = self.stopper.clone();
+        super::close_native_attempt_domains(
+            execution,
+            recovery,
+            move |provider_ref, execution_ref| {
+                let stopper = stopper.clone();
+                let provider_ref = provider_ref.to_owned();
+                let execution_ref = execution_ref.to_owned();
+                async move {
+                    if provider_ref != "kubernetes-sandbox" {
+                        return Ok(false);
+                    }
+                    let binding: PodProcessBinding =
+                        serde_json::from_str(&execution_ref).map_err(|_| {
+                            ApplicationError::internal(
+                                "invalid contained Sandbox process reference",
+                            )
+                        })?;
+                    match stopper
+                        .request_stop(&binding)
+                        .await
+                        .map_err(|error| ApplicationError::unavailable(error.to_string()))?
+                    {
+                        // Sandbox Pods are Never-policy: no in-place successor
+                        // exists, and attempt closure keeps requiring exact exits.
+                        PodProcessTermination::Unknown | PodProcessTermination::Superseded(_) => {
+                            Ok(false)
+                        }
+                        PodProcessTermination::Observed(_) => Ok(true),
+                    }
                 }
-                if provider_ref != "kubernetes-sandbox" {
-                    continue;
-                }
-                let binding: PodProcessBinding =
-                    serde_json::from_str(execution_ref).map_err(|_| {
-                        ApplicationError::internal("invalid contained Sandbox process reference")
-                    })?;
-                match self
-                    .stopper
-                    .request_stop(&binding)
-                    .await
-                    .map_err(|error| ApplicationError::unavailable(error.to_string()))?
-                {
-                    // Sandbox Pods are Never-policy: no in-place successor
-                    // exists, and attempt closure keeps requiring exact exits.
-                    PodProcessTermination::Unknown | PodProcessTermination::Superseded(_) => {}
-                    PodProcessTermination::Observed(_) => closed.push(domain.clone()),
-                }
-            }
-        }
-        match footprint.classify(&closed) {
-            NativeAttemptTermination::Unknown => Ok(AttemptStopStatus::Unknown),
-            NativeAttemptTermination::AllExecutionStopped => execution
-                .observed_all_execution_stopped(format!(
-                    "{};thread-commit:{}",
-                    execution.local_evidence_ref(),
-                    recovery.store_cursor
-                )),
-            NativeAttemptTermination::ControlledExecutionClosed => execution
-                .observed_execution_domain_closed(format!(
-                    "{};thread-commit:{}",
-                    execution.local_evidence_ref(),
-                    recovery.store_cursor
-                )),
-        }
+            },
+        )
+        .await
     }
 }
 
