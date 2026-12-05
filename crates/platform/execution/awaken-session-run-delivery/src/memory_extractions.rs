@@ -5,7 +5,6 @@
 //! Recover Memory intents through their existing controller and process task registry.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use awaken_ext_memory::{
     MemoryExtractionController, MemoryExtractionDriver, MemoryExtractionError,
@@ -13,8 +12,6 @@ use awaken_ext_memory::{
 };
 
 use crate::{BackgroundRuns, BackgroundWorkClass};
-
-static EXTRACTION_OWNER_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Process-owned collaborators for Memory recovery, shared by the embedded
 /// extractor and the Coordinator's Worker-dispatched extractor. This is not an
@@ -36,11 +33,7 @@ impl MemoryExtractions {
             repository,
             background,
             clock,
-            owner: format!(
-                "memory-extractor:{}:{}",
-                std::process::id(),
-                EXTRACTION_OWNER_SEQ.fetch_add(1, Ordering::Relaxed)
-            ),
+            owner: format!("memory-extractor:{}", uuid::Uuid::now_v7()),
         }
     }
 
@@ -96,5 +89,63 @@ impl MemoryExtractions {
             )
             .await;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use awaken_ext_memory::{MemoryExtractionIntent, PutMemoryExtractionOutcome};
+
+    struct NoopExtractionRepo;
+
+    #[async_trait::async_trait]
+    impl MemoryExtractionRepository for NoopExtractionRepo {
+        async fn put_extraction_if_absent(
+            &self,
+            _intent: MemoryExtractionIntent,
+        ) -> Result<PutMemoryExtractionOutcome, MemoryExtractionError> {
+            Ok(PutMemoryExtractionOutcome::Inserted)
+        }
+        async fn get_extraction(
+            &self,
+            _intent_id: &str,
+        ) -> Result<Option<MemoryExtractionIntent>, MemoryExtractionError> {
+            Ok(None)
+        }
+        async fn extraction_cursor(
+            &self,
+            _thread_id: &str,
+        ) -> Result<usize, MemoryExtractionError> {
+            Ok(0)
+        }
+        async fn recoverable_extractions(
+            &self,
+            _limit: usize,
+        ) -> Result<Vec<MemoryExtractionIntent>, MemoryExtractionError> {
+            Ok(Vec::new())
+        }
+        async fn compare_and_swap_extraction(
+            &self,
+            _expected_revision: u64,
+            _next: MemoryExtractionIntent,
+        ) -> Result<(), MemoryExtractionError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn memory_extractions_mint_distinct_uuid_owners() {
+        let repo: Arc<dyn MemoryExtractionRepository> = Arc::new(NoopExtractionRepo);
+        let bg = Arc::new(BackgroundRuns::new());
+        let clock = awaken_time::system_clock();
+        let first = MemoryExtractions::new(repo.clone(), bg.clone(), clock.clone());
+        let second = MemoryExtractions::new(repo, bg, clock);
+        assert_ne!(first.owner, second.owner);
+        let raw = first
+            .owner
+            .strip_prefix("memory-extractor:")
+            .expect("expected prefix");
+        assert!(uuid::Uuid::parse_str(raw).is_ok(), "owner must carry UUID");
     }
 }
