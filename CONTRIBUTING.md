@@ -1,9 +1,47 @@
 # Contributing
 
-This page is the shortest path from a clone to a green change. The gates are
-strict on purpose; this page explains how to follow them cheaply. Every
-command and path below is checked by the guards (links by `check_doc_links.py`,
-commands and their flags by `check_gate_arguments.py`).
+Welcome! Pull requests, bug reports, docs fixes, and platform tests (Linux,
+macOS, and Windows) are all very welcome.
+
+## Quick start for external contributors
+
+You **do not** need PostgreSQL, Kubernetes/k3d, Kani (whose full harnesses can
+peak near 55 GiB RAM), or a multi-hour release gate on your laptop to open a
+PR. The shortest path for a typical contribution is:
+
+1. **Find or open an issue.** Look for [`good first issue`](https://github.com/awakenworks/awaken/labels/good%20first%20issue)
+   or [`help wanted`](https://github.com/awakenworks/awaken/labels/help%20wanted)
+   labels, or open a short issue first if your change spans multiple crates.
+2. **Install the toolchain.** `rustup` automatically picks up the pinned Rust
+   version from [`rust-toolchain.toml`](rust-toolchain.toml). Install
+   `cargo-nextest` as well (Node 22 + pnpm 11.6.0 are only needed for `web/`
+   or SDK JS/TS changes).
+3. **Run the focused check for what you changed:**
+   - Rust crate: `scripts/ci/test.sh -p <crate>` and `cargo fmt --check`
+   - Docs only: `python3 scripts/ci/check_doc_links.py`
+4. **Open a Draft PR early.** If your change unexpectedly touches formal
+   proofs (TLA+/Kani), database migrations, or heavy CI groups (PostgreSQL,
+   k3d, Windows/macOS), check the maintainer-assist box in the PR template —
+   maintainers will gladly help run or co-author those parts with you.
+
+### Where to start
+
+| Area | Example paths | Typical local check | Coordination needed? |
+| --- | --- | --- | --- |
+| CLI UX, docs, examples | `crates/apps/awaken-cli`, [`docs/`](docs/README.md), [`examples/`](examples/README.md) | `scripts/ci/test.sh -p awaken-cli` or `python3 scripts/ci/check_doc_links.py` | Rarely — great first PRs |
+| SDK extensions & Web Console | `crates/sdk/extensions/*`, [`web/`](web/README.md) | `scripts/ci/test.sh -p awaken-ext-builtin-tools` | Rarely — self-contained |
+| Local sandbox & host portability | `crates/platform/sandbox/awaken-sandbox-local` | `scripts/ci/test.sh -p awaken-sandbox-local` | Light — quick check-in on an issue helps |
+| Dispatch fencing, registry & proofs | `crates/platform/dispatch/*`, [`formal/`](formal/README.md) | `scripts/ci/check_formal.sh --tier pr` | Yes — align on design first; maintainers help with proofs |
+
+---
+
+## Maintainer and CI gate reference
+
+Everything below documents the full local setup, gate architecture, baselines,
+and landing workflow used by maintainers and CI. The gates are strict on
+purpose; these sections explain how to follow them cheaply. Every command and
+path below is checked by the guards (links by `check_doc_links.py`, commands
+and their flags by `check_gate_arguments.py`).
 
 ## Setup
 

@@ -295,6 +295,12 @@ agents (Claude Code, Codex, Cursor, Windsurf, Copilot):
 [Documentation](docs/README.md) · [Self-hosting](deploy/README.md) ·
 [Contributing](CONTRIBUTING.md) · [Examples and validation](examples/README.md)
 
+Want to contribute? Start with the [external contributor quick start](CONTRIBUTING.md#quick-start-for-external-contributors)
+and browse [`good first issue`](https://github.com/awakenworks/awaken/labels/good%20first%20issue)
+or [`help wanted`](https://github.com/awakenworks/awaken/labels/help%20wanted).
+You only need single-crate local checks to open a Draft PR — maintainers help
+with formal proofs (TLA+/Kani) and heavy CI suites whenever a change touches them.
+
 Examples, Console snippets and the README code projection share maintained
 sources; `pnpm examples:check` detects stale projections and runs sample checks.
 

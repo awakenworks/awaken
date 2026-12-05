@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: External contributor quick start
+    url: https://github.com/awakenworks/awaken/blob/main/CONTRIBUTING.md#quick-start-for-external-contributors
+    about: Five-minute setup, single-crate checks, and contribution zones
+  - name: Documentation index
+    url: https://github.com/awakenworks/awaken/blob/main/docs/README.md
+    about: Architecture, design docs, and invariants
