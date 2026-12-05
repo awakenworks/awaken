@@ -229,6 +229,17 @@ impl AdmittedExec {
     }
 }
 
+/// Why the container could not be quiesced during disposal or resident freeze.
+enum QuiescenceFailure {
+    /// The runtime explicitly proved the container/Pod is already absent
+    /// (`RuntimeError::NotFound`): no live in-container process remains, though
+    /// in-container reads cannot run.
+    Absent(String),
+    /// Quiescence failed without proving the container absent (the container
+    /// may still be running or stopped in an unverified state).
+    Unquiet(String),
+}
+
 /// Evidence that one environment is closed to new Session work.
 ///
 /// Cleanup reads the workspace — Secret write-back, the Memory harvest — and
@@ -241,7 +252,7 @@ pub(crate) struct DisposalSeal {
     /// Why the container could not be made quiet, when it could not. Sealing
     /// stops new work; only a completed reap stops what was already running,
     /// and a container that cannot exec cannot be asked.
-    unquiet: Option<String>,
+    failure: Option<QuiescenceFailure>,
 }
 
 impl DisposalSeal {
@@ -254,13 +265,33 @@ impl DisposalSeal {
     /// Why reads that run inside the container are not sound, when they are
     /// not. `None` means the container was made quiet and they are.
     pub(crate) fn unquiet(&self) -> Option<&str> {
-        self.unquiet.as_deref()
+        match &self.failure {
+            None => None,
+            Some(QuiescenceFailure::Absent(why) | QuiescenceFailure::Unquiet(why)) => {
+                Some(why.as_str())
+            }
+        }
+    }
+
+    /// Whether the runtime explicitly proved the container is already absent
+    /// (`RuntimeError::NotFound`), meaning no live in-container process remains
+    /// even though in-container reads cannot run.
+    pub(crate) const fn container_absent(&self) -> bool {
+        matches!(self.failure, Some(QuiescenceFailure::Absent(_)))
     }
 
     /// Record that the container could not be quiesced.
     pub(crate) fn with_unquiet_container(self, why: impl Into<String>) -> Self {
         Self {
-            unquiet: Some(why.into()),
+            failure: Some(QuiescenceFailure::Unquiet(why.into())),
+            ..self
+        }
+    }
+
+    /// Record that the runtime proved the container is already absent.
+    pub(crate) fn with_absent_container(self, why: impl Into<String>) -> Self {
+        Self {
+            failure: Some(QuiescenceFailure::Absent(why.into())),
             ..self
         }
     }
@@ -363,7 +394,7 @@ impl ExecAttempts {
     pub(crate) fn seal(&self) -> DisposalSeal {
         DisposalSeal {
             started: self.state.fetch_or(SEALED, Ordering::SeqCst) & !SEALED > 0,
-            unquiet: None,
+            failure: None,
         }
     }
 

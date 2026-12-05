@@ -663,3 +663,163 @@ async fn a_probe_whose_disposal_timed_out_is_reaped_by_the_next_probe_at_its_sco
     assert!(!base.path().join(&scope).exists(), "P3 E3 scope disposed");
     assert!(!stranded.contains(&scope), "P3 E3 strand settled");
 }
+
+/// Models a Container environment whose first disposal removes the physical
+/// environment and reports a skipped in-container harvest (non-404 quiescence
+/// failure), while the subsequent retry on the same handle observes completed
+/// removal and succeeds idempotently.
+struct RemovedWithSkippedHarvestOnce {
+    inner: Arc<dyn EnvironmentLifecycle>,
+    failed_once: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl EnvironmentLifecycle for RemovedWithSkippedHarvestOnce {
+    fn handle(&self) -> pc::SandboxHandle {
+        self.inner.handle()
+    }
+
+    async fn stop_bound_processes(
+        &self,
+    ) -> Result<awaken_session_environment_contract::EnvironmentStopProof, pc::SandboxError> {
+        self.inner.stop_bound_processes().await
+    }
+
+    async fn quiesce(
+        &self,
+    ) -> Result<awaken_session_environment_contract::EnvironmentQuiescenceProof, pc::SandboxError>
+    {
+        self.inner.quiesce().await
+    }
+
+    async fn dispose(&self) -> Result<(), pc::SandboxError> {
+        self.inner.dispose().await?;
+        if !self
+            .failed_once
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(pc::SandboxError::backend(
+                "dispose",
+                "removed the environment but skipped its in-container harvest, \
+                 because the container could not be quiesced: reaping exited with Some(125)",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn acknowledge_memory_reconciliation(
+        &self,
+        effect_fence: &pc::SandboxEffectFence,
+        complete_materializations: &[pc::MemoryMaterializationEvidence],
+        authority: &dyn pc::CurrentExecutionAuthority,
+    ) -> Result<(), pc::SandboxError> {
+        self.inner
+            .acknowledge_memory_reconciliation(effect_fence, complete_materializations, authority)
+            .await
+    }
+
+    async fn prepare_disposal_for_effect(
+        &self,
+        effect_fence: &pc::SandboxEffectFence,
+        authority: &dyn pc::CurrentExecutionAuthority,
+    ) -> Result<pc::SandboxEffectFence, pc::SandboxError> {
+        self.inner
+            .prepare_disposal_for_effect(effect_fence, authority)
+            .await
+    }
+
+    async fn dispose_for_effect(
+        &self,
+        authorization: &pc::SandboxDisposalAuthorization,
+        authority: &dyn pc::CurrentExecutionAuthority,
+    ) -> Result<(), pc::SandboxError> {
+        self.inner
+            .dispose_for_effect(authorization, authority)
+            .await
+    }
+
+    async fn checkpoint_for_effect(
+        &self,
+        request: &pc::SandboxCheckpointCaptureRequest,
+        store: &dyn pc::SandboxCheckpointStore,
+        effect_fence: &pc::SandboxEffectFence,
+        authority: &dyn pc::CurrentExecutionAuthority,
+    ) -> Result<pc::SandboxCheckpointRef, pc::SandboxError> {
+        self.inner
+            .checkpoint_for_effect(request, store, effect_fence, authority)
+            .await
+    }
+
+    async fn cleanup_checkpoint_for_terminal(
+        &self,
+        request: &pc::SandboxCheckpointCaptureRequest,
+        store: &dyn pc::SandboxCheckpointStore,
+        expected_effect_fence: &pc::SandboxEffectFence,
+        terminal_effect_fence: &pc::SandboxEffectFence,
+        authority: &dyn pc::CurrentExecutionAuthority,
+    ) -> Result<(), pc::SandboxError> {
+        self.inner
+            .cleanup_checkpoint_for_terminal(
+                request,
+                store,
+                expected_effect_fence,
+                terminal_effect_fence,
+                authority,
+            )
+            .await
+    }
+}
+
+#[tokio::test]
+async fn a_probe_whose_disposal_removed_the_environment_recovers_on_the_next_reap() {
+    let base = tempfile::tempdir().unwrap();
+    let negotiator = probe_negotiator(
+        base.path(),
+        "probe-dispose-removed-skip",
+        Arc::new(ReadyHandshake),
+    )
+    .await;
+    let argv = probe_argv();
+    let scope =
+        SessionAcpCapabilityNegotiator::probe_scope("probe-dispose-removed-skip", &argv, None);
+    let spec = crate::sandbox_layout::agent_run_sandbox_spec(&scope);
+    let stranded = Arc::clone(&negotiator.probe.stranded);
+
+    let environment = negotiator
+        .probe
+        .provider
+        .realizer()
+        .create_unattached(&spec)
+        .await
+        .expect("probe environment realized");
+    let first_err = stranded
+        .dispose_within(
+            &scope,
+            Arc::new(RemovedWithSkippedHarvestOnce {
+                inner: environment.lifecycle().clone(),
+                failed_once: std::sync::atomic::AtomicBool::new(false),
+            }),
+            negotiator.probe.dispose_bound,
+        )
+        .await
+        .expect_err("first disposal fails closed on skipped harvest");
+    assert!(
+        first_err
+            .to_string()
+            .contains("skipped its in-container harvest"),
+        "{first_err}"
+    );
+    assert!(stranded.contains(&scope), "handle retained after failure");
+    assert!(
+        !base.path().join(&scope).exists(),
+        "physical scope was already removed on first disposal"
+    );
+
+    // Next probe reaps the already-removed handle idempotently, settles the
+    // strand, creates a fresh environment, and verifies capabilities.
+    AcpCapabilityNegotiator::negotiate(&negotiator, &argv, probe_cwd(), None)
+        .await
+        .expect("subsequent probe settles the already-removed strand and recovers");
+    assert!(!base.path().join(&scope).exists());
+    assert!(!stranded.contains(&scope));
+}

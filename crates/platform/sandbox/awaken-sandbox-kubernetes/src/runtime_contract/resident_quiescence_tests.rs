@@ -195,3 +195,63 @@ async fn resident_reaper_requires_exact_protected_identity_before_any_exec() {
         );
     }
 }
+
+#[tokio::test]
+async fn resident_reaper_maps_pod_404_to_not_found_and_503_to_backend() {
+    // Only an explicit HTTP 404 NotFound Status proves Pod absence; a 503 with
+    // "NotFound" in its message remains a non-absence Backend error so disposal
+    // never collapses API unavailability into absence.
+    for (status, reason, expect_not_found) in [
+        (StatusCode::NOT_FOUND, "NotFound", true),
+        (StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", false),
+    ] {
+        let mut runtime = K8sRuntime::for_test("127.0.0.1:1".parse().unwrap());
+        let pod = runtime.pod_for_effect("source", &crate::ephemeral_plan(), None);
+        let name = pod.metadata.name.clone().unwrap();
+        let payload = json!({
+            "kind": "Status",
+            "apiVersion": "v1",
+            "status": "Failure",
+            "reason": reason,
+            "message": format!("pods \"{name}\" not found"),
+            "code": status.as_u16(),
+        });
+        let service = tower::service_fn(move |_request: Request<Body>| {
+            let payload = payload.clone();
+            async move {
+                Ok::<_, std::io::Error>(
+                    Response::builder()
+                        .status(status)
+                        .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                        .unwrap(),
+                )
+            }
+        });
+        runtime.clients.control = Client::new(service, "default");
+        let fingerprint: pc::SandboxRealizationFingerprint =
+            serde_json::from_value(json!("fingerprint")).unwrap();
+        let handle =
+            awaken_sandbox_container::ContainerContinuationHandle::KubernetesContinuationV2 {
+                pod_uid: "original-pod".into(),
+                claim_uid: None,
+            };
+        let expectation = ContainerObservationExpectation {
+            purpose: pc::SandboxObservationPurpose::Recovery,
+            container_id: &name,
+            adoption_fingerprint: Some(&fingerprint),
+            realization_fingerprint: Some(&fingerprint),
+            runtime_handle: Some(&handle),
+            effect_fence: None,
+            retained_attempt: None,
+        };
+        let err = runtime
+            .protect_resident_source(expectation, None)
+            .await
+            .expect_err("absent or unavailable pod cannot pass live resident protection");
+        assert_eq!(
+            matches!(err, RuntimeError::NotFound(_)),
+            expect_not_found,
+            "{status}: {err}"
+        );
+    }
+}

@@ -208,6 +208,16 @@ impl<R: ContainerRuntime + 'static> ContainerSandbox<R> {
                 self.execs.clear_orphans();
                 seal
             }
+            // The runtime explicitly proved the container/Pod is already absent
+            // (for example, Kubernetes HTTP 404 NotFound): no live in-container
+            // process can remain to reap, so clear in-process orphan records
+            // while still marking the seal absent so live quiescence and any
+            // owed in-container harvest (durable credentials or writable native
+            // Memory) still fail or report.
+            Err(error @ awaken_container_contract::RuntimeError::NotFound(_)) => {
+                self.execs.clear_orphans();
+                seal.with_absent_container(error.to_string())
+            }
             // Not an error here, and deliberately so. A container that cannot
             // run the reaper — one whose cgroup is out of memory, say — also
             // cannot be harvested, but it still has to be removed: leaving it

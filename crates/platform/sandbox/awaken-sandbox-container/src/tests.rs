@@ -3268,11 +3268,14 @@ impl ContainerRuntime for FakeRuntime {
     }
     async fn protect_resident_source(
         &self,
-        _: crate::ContainerObservationExpectation<'_>,
+        expectation: crate::ContainerObservationExpectation<'_>,
         _: Option<&pc::SandboxRestorationEvidence>,
     ) -> Result<(), RuntimeError> {
         let mut state = self.st.lock().unwrap();
         state.resident_guard_calls += 1;
+        if !state.alive.contains_key(expectation.container_id) {
+            return Err(RuntimeError::NotFound(expectation.container_id.into()));
+        }
         if !state.resident_quiescence
             || state.resident_guard_fail_at == Some(state.resident_guard_calls)
         {
@@ -7447,12 +7450,14 @@ async fn disposal_reaps_every_exec_edge_and_then_refuses_new_ones() {
      * harvest costs one round of bytes and a leaked container costs the host
      * permanently; E5 the skipped harvest is reported rather than silent.
      * Rules: R1 C1 => E1; R2 C2 => E1; R3 C3 => E2; R4 (C1|C2)+C4 => E3;
-     * R5 C1+C5(stopped) => E4,E5; R6 C1+C6 => E4,E5; R7 C1+C5(absent) => E4,E5.
+     * R5 C1+C5(stopped) => E4,E5; R6 C1+C6 => E4,E5;
+     * R7 C1+C5(absent)+no owed harvest => E4,Ok (no live process remains and
+     * no in-container read was owed).
      *
-     * C5 and C6 converge on purpose: an in-container read needs an exec, and
-     * neither state can run one. They would diverge again the day a harvest
-     * can read a stopped container without exec-ing it — a stopped container
-     * IS quiet, which is the stronger guarantee, not the weaker one.
+     * C5(stopped) and C6 converge on purpose: an in-container read needs an
+     * exec, and neither state can run one. C5(absent) proves no live process
+     * remains; only when durable Secrets or writable native Memory mounts are
+     * owed does absence still fail or report a skipped harvest.
      *
      * R1 is the edge that had no record at all: `Sandbox::spawn` never
      * counted its attempt, so `reap_exec_orphans` read "nothing was started"
@@ -7541,8 +7546,9 @@ async fn disposal_reaps_every_exec_edge_and_then_refuses_new_ones() {
         "R5/E4 and is removed rather than stranded",
     );
 
-    // R7: the container is not merely stopped but absent. Reaping cannot be
-    // asked of what is gone, and its obligation is met a fortiori.
+    // R7: the container is not merely stopped but absent (`RuntimeError::NotFound`).
+    // Reaping cannot be asked of what is gone, no live process remains, and
+    // this mountless environment owes no in-container harvest.
     let runtime = Arc::new(FakeRuntime::default());
     let provider = ContainerProvider::for_test(runtime.clone(), "fixture");
     let sandbox = provider.create_container(&mountless()).await.unwrap();
@@ -7550,10 +7556,19 @@ async fn disposal_reaps_every_exec_edge_and_then_refuses_new_ones() {
         .await
         .expect("R7 process exec starts");
     runtime.st.lock().unwrap().alive.remove("cid-exec-record");
-    let absent = sandbox.dispose().await;
+    sandbox
+        .dispose()
+        .await
+        .expect("R7 absent mountless container disposes cleanly");
     assert!(
-        absent.is_err(),
-        "R7 an absent container also reports the skipped harvest",
+        runtime
+            .st
+            .lock()
+            .unwrap()
+            .removals
+            .iter()
+            .any(|(id, _)| id == "cid-exec-record"),
+        "R7/E4 cleanup removal still completes for remaining provider resources",
     );
 
     // R6: the container refuses to reap, so nothing can promise the workspace
@@ -7599,4 +7614,179 @@ async fn disposal_reaps_every_exec_edge_and_then_refuses_new_ones() {
         sandbox.exec_attempts_sealed(),
         "R3/E3 disposal closed the environment to new attempts",
     );
+}
+
+#[tokio::test]
+async fn disposal_distinguishes_absent_container_from_unquiet_quiescence_failure() {
+    /* Absent-vs-unquiet disposal table.
+     * Causes:
+     *   C1 container is already absent (`RuntimeError::NotFound`);
+     *   C2 quiescence fails with a non-404 error (`RuntimeError::Backend`);
+     *   C3 sandbox owes a durable writable Secret;
+     *   C4 sandbox owes a pending writable native Memory mount;
+     *   C5 sandbox uses resident Hand quiescence;
+     *   C6 disposal is retried on the same handle after removal already completed.
+     * Rules:
+     *   A1 C1+!C3+!C4 (with or without C5) => dispose Ok, orphans cleared, removal runs;
+     *      live `quiesce_resident` still fails closed on C1.
+     *   A2 C1+C3 => dispose Err before removal (durable credential still fails closed).
+     *   A3 C1+C4 => removal runs and dispose Err reports skipped in-container harvest.
+     *   A4 C2+!C3+!C4 => first dispose removes and fails closed (`skipped its in-container harvest`);
+     *      C6 retry on the already-removed handle returns Ok instead of looping on NotFound.
+     */
+    let mountless = |id: &str| {
+        let mut s = spec(id);
+        s.mounts.clear();
+        s.env.clear();
+        s
+    };
+
+    // A1 (resident Hand): absent container with no owed harvest disposes cleanly,
+    // while live `quiesce_resident` still fails closed.
+    let runtime = Arc::new(FakeRuntime::default());
+    let provider = ContainerProvider::for_test(runtime.clone(), "fixture")
+        .with_resident_hand(ResidentHandConfig::new("/opt/awaken-sandbox", 7777).unwrap());
+    let sandbox = provider
+        .create_container(&mountless("absent-resident"))
+        .await
+        .unwrap();
+    sandbox
+        .spawn_agent(pc::Command::new(["sh", "-c", "true"]))
+        .await
+        .unwrap();
+    runtime
+        .st
+        .lock()
+        .unwrap()
+        .alive
+        .remove("cid-absent-resident");
+    assert!(
+        sandbox.quiesce_resident().await.is_err(),
+        "A1 live resident quiescence must still fail closed on NotFound",
+    );
+    sandbox
+        .dispose()
+        .await
+        .expect("A1 absent resident sandbox with no owed harvest disposes cleanly");
+    assert!(
+        runtime
+            .st
+            .lock()
+            .unwrap()
+            .removals
+            .iter()
+            .any(|(id, _)| id == "cid-absent-resident"),
+        "A1 removal still cleans up remaining runtime/staging state",
+    );
+    sandbox
+        .dispose()
+        .await
+        .expect("A1 repeated dispose remains idempotent");
+
+    // A2: absent container with a durable writable Secret still fails closed before removal.
+    let runtime = Arc::new(FakeRuntime::default().with_live_credential(b"rotated"));
+    let broker = Arc::new(RecordingSecretBroker::default());
+    let provider =
+        ContainerProvider::for_test(runtime.clone(), "fixture").with_secret_broker(broker.clone());
+    let sandbox = provider
+        .create_container(&writable_credential_spec("absent-secret"))
+        .await
+        .unwrap();
+    pc::Sandbox::spawn(&sandbox, pc::Command::new(["true"]))
+        .await
+        .unwrap();
+    runtime.st.lock().unwrap().alive.remove("cid-absent-secret");
+    let err = sandbox
+        .dispose()
+        .await
+        .expect_err("A2 absent container with durable writable Secret must fail closed");
+    assert!(
+        err.to_string()
+            .contains("durable credential harvest requires quiescence"),
+        "A2 {err}"
+    );
+    assert!(
+        runtime.st.lock().unwrap().removals.is_empty(),
+        "A2 must not remove before credential harvest settles",
+    );
+
+    // A3: absent container with a pending writable native Memory mount removes and reports skip.
+    let runtime = Arc::new(FakeRuntime::default());
+    let provider = ContainerProvider::for_test(runtime.clone(), "fixture");
+    let sandbox = provider
+        .create_container(&mountless("absent-memory"))
+        .await
+        .unwrap();
+    let staging = tempfile::tempdir().unwrap();
+    let torn_down = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
+    *sandbox.lifecycle.memory.lock().await = Some(vec![crate::StagedMemoryMount {
+        handle: Box::new(FakeMemoryMount {
+            torn_down: torn_down.clone(),
+            fail_teardown: false,
+            teardown_calls: calls,
+            realization: pc::Realization::Copy,
+            response_gate: None,
+        }),
+        host_path: staging.path().join("mem"),
+        mount_path: "/memory/0".into(),
+        access: pc::MountAccess::ReadWrite,
+        materialization: None,
+        native_runtime_volume: true,
+        writeback_prepared: false,
+    }]);
+    pc::Sandbox::spawn(&sandbox, pc::Command::new(["true"]))
+        .await
+        .unwrap();
+    runtime.st.lock().unwrap().alive.remove("cid-absent-memory");
+    let err = sandbox.dispose().await.expect_err(
+        "A3 absent container with pending native Memory mount must report skipped harvest",
+    );
+    assert!(
+        err.to_string().contains("skipped its in-container harvest"),
+        "A3 {err}"
+    );
+    assert!(
+        torn_down.load(Ordering::SeqCst),
+        "A3 dependencies still torn down after removal"
+    );
+
+    // A4 + C6: real non-404 quiescence failure still fails closed on first dispose
+    // while removing the container; retrying dispose on the already-removed handle succeeds.
+    let runtime = Arc::new(FakeRuntime::default());
+    let provider = ContainerProvider::for_test(runtime.clone(), "fixture");
+    let sandbox = provider
+        .create_container(&mountless("unquiet-retry"))
+        .await
+        .unwrap();
+    pc::Sandbox::spawn(&sandbox, pc::Command::new(["true"]))
+        .await
+        .unwrap();
+    runtime.st.lock().unwrap().fail_spawn = true;
+    let first = sandbox
+        .dispose()
+        .await
+        .expect_err("A4 non-404 quiescence failure must still fail closed on first dispose");
+    assert!(
+        first
+            .to_string()
+            .contains("skipped its in-container harvest"),
+        "A4 {first}"
+    );
+    assert!(
+        runtime
+            .st
+            .lock()
+            .unwrap()
+            .removals
+            .iter()
+            .any(|(id, _)| id == "cid-unquiet-retry"),
+        "A4 container was removed on first dispose",
+    );
+    // Container is now absent in the runtime too; retry on the same handle must converge.
+    runtime.st.lock().unwrap().alive.remove("cid-unquiet-retry");
+    sandbox
+        .dispose()
+        .await
+        .expect("A4/C6 retry after completed removal is idempotent");
 }

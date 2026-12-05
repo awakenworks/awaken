@@ -132,11 +132,20 @@ impl<R: ContainerRuntime + 'static> ContainerSandbox<R> {
         // claim. Managed terminal/continuation cleanup carries an effect
         // fence and must use Host terminal-v2 reconciliation plus the explicit
         // acknowledgement port instead of replaying this stale claim.
-        if effect_fence.is_none() {
-            self.harvest_memory_snapshots(&seal).await?;
-        }
+        let skipped_memory_harvest = if effect_fence.is_none() {
+            self.harvest_memory_snapshots(&seal).await?
+        } else {
+            false
+        };
         Ok(match seal.unquiet() {
             None => DisposalHarvest::Complete,
+            // An already-absent container has no live processes left to
+            // quiesce. Once durable credential write-back (checked above) and
+            // writable native Memory harvesting owed no in-container read,
+            // nothing was skipped.
+            Some(_) if seal.container_absent() && !skipped_memory_harvest => {
+                DisposalHarvest::Complete
+            }
             Some(why) => DisposalHarvest::SkippedInContainerReads(why.to_string()),
         })
     }
@@ -145,20 +154,27 @@ impl<R: ContainerRuntime + 'static> ContainerSandbox<R> {
     ///
     /// Takes the seal because this is the read the seal exists for: a live
     /// Session process would otherwise still be mutating these paths while
-    /// they are archived.
+    /// they are archived. Returns `true` when at least one pending writable
+    /// native Memory harvest had to be skipped because the container was not
+    /// quiet.
     async fn harvest_memory_snapshots(
         &self,
         seal: &crate::exec_attempts::DisposalSeal,
-    ) -> Result<(), pc::SandboxError> {
+    ) -> Result<bool, pc::SandboxError> {
+        let mut memory = self.lifecycle.memory.lock().await;
+        let Some(memory) = memory.as_mut() else {
+            return Ok(false);
+        };
         if seal.unquiet().is_some() {
             // Closing admission does not prove old writers stopped. Preserve
             // the previous snapshot; prepare_disposal reports the skipped read.
-            return Ok(());
+            let has_pending = memory.iter().any(|mount| {
+                mount.native_runtime_volume
+                    && mount.access == pc::MountAccess::ReadWrite
+                    && !mount.writeback_prepared
+            });
+            return Ok(has_pending);
         }
-        let mut memory = self.lifecycle.memory.lock().await;
-        let Some(memory) = memory.as_mut() else {
-            return Ok(());
-        };
         for mount in memory.iter_mut().filter(|mount| {
             mount.native_runtime_volume
                 && mount.access == pc::MountAccess::ReadWrite
@@ -168,6 +184,6 @@ impl<R: ContainerRuntime + 'static> ContainerSandbox<R> {
             replace_memory_snapshot(&mount.host_path, &files)?;
             mount.writeback_prepared = true;
         }
-        Ok(())
+        Ok(false)
     }
 }

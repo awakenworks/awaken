@@ -672,6 +672,9 @@ impl ContainerRuntime for DockerRuntime {
         }
         match self.observe(expectation).await? {
             pc::SandboxObservation::Ready => Ok(()),
+            pc::SandboxObservation::DefinitivelyUnavailable { .. } => {
+                Err(RuntimeError::NotFound(expectation.container_id.to_string()))
+            }
             _ => Err(backend(
                 "resident Docker source is not its exact live realization",
             )),

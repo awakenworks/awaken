@@ -1855,6 +1855,15 @@ impl<R: ContainerRuntime + 'static> ContainerSandbox<R> {
     // are no longer a trait obligation or a reachable escape hatch. They stay
     // as this type's own implementation detail, used by its fenced edges.
     pub async fn dispose(&self) -> Result<(), pc::SandboxError> {
+        // Once physical removal and dependency release have already succeeded
+        // on this handle, disposal is idempotent: re-running in-container
+        // quiescence against an already-removed container can only observe
+        // absence and must not turn a completed removal into a permanent retry
+        // failure.
+        if *self.lifecycle.remove_done.lock().await {
+            let _ = self.execs.seal();
+            return Ok(());
+        }
         // Authorization still short-circuits: nothing may be removed without
         // it. A harvest that could not run is a different thing, and is not
         // allowed to keep the object alive — the two failures do not cost the
