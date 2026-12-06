@@ -10,7 +10,15 @@ use crate::DEFAULT_LEASE_MS;
 use crate::session_execution::execution_error;
 use crate::session_worker_resolver::SessionWorkerResolver;
 use awaken_agent_contract::agent::run::{Id as RunId, RunState};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+/// Backoff applied to closed historical Workers whose Create ledger belongs to
+/// a prior provider configuration (e.g. before a sandbox namespace migration)
+/// so the maintenance loop logs once per day instead of spamming every scan.
+const WORKER_EVIDENCE_CONFIG_MISMATCH_BACKOFF_MS: u64 = 24 * 60 * 60 * 1_000;
+const WORKER_LEDGER_CONFIG_CHANGED_MARKER: &str =
+    "Worker Create ledger provider configuration changed";
 
 /// The terminal scan state the coordinator-only maintenance loop drives.
 /// Consumers: the claimed-Run resolver, which scans with it, and the process
@@ -25,6 +33,7 @@ pub struct TerminalReconciliationState {
         Arc<dyn crate::WorkerTerminalReconciliation>,
     )>,
     worker_evidence_after: tokio::sync::Mutex<Option<String>>,
+    worker_evidence_config_mismatch_backoff: tokio::sync::Mutex<HashMap<(String, String), u64>>,
 }
 
 impl TerminalReconciliationState {
@@ -160,6 +169,21 @@ impl SessionWorkerResolver {
                 .worker_id
                 .cmp(&b.snapshot.identity.worker_id)
         });
+        let present_incarnations: HashSet<(String, String)> = records
+            .iter()
+            .map(|r| {
+                (
+                    r.snapshot.identity.worker_id.clone(),
+                    r.snapshot.identity.incarnation_id.clone(),
+                )
+            })
+            .collect();
+        let mut backoff = self
+            .terminal_state
+            .worker_evidence_config_mismatch_backoff
+            .lock()
+            .await;
+        backoff.retain(|key, _| present_incarnations.contains(key));
         let start = after.as_ref().map_or(0, |cursor| {
             records.partition_point(|r| r.snapshot.identity.worker_id <= *cursor)
         });
@@ -169,6 +193,13 @@ impl SessionWorkerResolver {
         for record in records.into_iter().skip(start).take(1) {
             let identity = &record.snapshot.identity;
             *after = Some(identity.worker_id.clone());
+            let key = (identity.worker_id.clone(), identity.incarnation_id.clone());
+            if backoff
+                .get(&key)
+                .is_some_and(|next_retry_at| now < *next_retry_at)
+            {
+                continue;
+            }
             // Ingress closes the exact Registry incarnation before optional
             // provider ownership. This scan owns only cadence and cursor.
             let result = tokio::time::timeout(
@@ -182,11 +213,31 @@ impl SessionWorkerResolver {
             )
             .await;
             match result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::warn!(%error, "exact Worker retention retry pending"),
+                Ok(Ok(())) => {
+                    backoff.remove(&key);
+                }
+                Ok(Err(error)) => {
+                    let message = error.to_string();
+                    if message.contains(WORKER_LEDGER_CONFIG_CHANGED_MARKER) {
+                        backoff.insert(
+                            key,
+                            now.saturating_add(WORKER_EVIDENCE_CONFIG_MISMATCH_BACKOFF_MS),
+                        );
+                        tracing::warn!(
+                            worker_id = %identity.worker_id,
+                            incarnation_id = %identity.incarnation_id,
+                            %error,
+                            backoff_hours = 24,
+                            "historical Worker Create ledger belongs to a prior provider configuration; backing off retention retry"
+                        );
+                    } else {
+                        tracing::warn!(%error, "exact Worker retention retry pending");
+                    }
+                }
                 Err(_) => tracing::warn!("exact Worker retention retry timed out"),
             }
         }
+        drop(backoff);
         // Occupied slots: record each closed incarnation's process end while
         // the provider still reports it. The per-record scan above sees only
         // current incarnations, and a slot's owner may already be historical.

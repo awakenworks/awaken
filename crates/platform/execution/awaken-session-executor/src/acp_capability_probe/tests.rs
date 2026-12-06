@@ -816,10 +816,85 @@ async fn a_probe_whose_disposal_removed_the_environment_recovers_on_the_next_rea
     );
 
     // Next probe reaps the already-removed handle idempotently, settles the
-    // strand, creates a fresh environment, and verifies capabilities.
+    // strand, advances generation to a fresh scope, creates a fresh
+    // environment, and verifies capabilities.
     AcpCapabilityNegotiator::negotiate(&negotiator, &argv, probe_cwd(), None)
         .await
         .expect("subsequent probe settles the already-removed strand and recovers");
+    assert_eq!(negotiator.probe.stranded.current_generation(&scope), 1);
+    let next_scope = SessionAcpCapabilityNegotiator::probe_scope_for_generation(&scope, 1);
+    assert_ne!(next_scope, scope);
     assert!(!base.path().join(&scope).exists());
+    assert!(!base.path().join(&next_scope).exists());
     assert!(!stranded.contains(&scope));
+    assert!(!stranded.contains(&next_scope));
+}
+
+#[tokio::test]
+async fn failed_probe_with_proved_disposal_advances_generation_and_respects_bound() {
+    struct FailOnceHandshake(std::sync::atomic::AtomicBool);
+
+    #[async_trait]
+    impl AcpCapabilityHandshake for FailOnceHandshake {
+        async fn negotiate(
+            &self,
+            _channel: &mut dyn awaken_agent_channel::AgentChannel,
+            _config: &AcpCapabilityProbeConfig,
+        ) -> Result<NegotiatedAcpCapabilities, String> {
+            if !self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Err("transient handshake error".into());
+            }
+            Ok(NegotiatedAcpCapabilities {
+                protocol_version: "1".into(),
+                load_session: true,
+                prompt_image: false,
+                prompt_audio: false,
+                prompt_embedded_context: false,
+                mcp_http: true,
+                mcp_sse: false,
+                session_list: false,
+                modes: Vec::new(),
+                config_options: Vec::new(),
+            })
+        }
+    }
+
+    let base = tempfile::tempdir().unwrap();
+    let negotiator = probe_negotiator(
+        base.path(),
+        "probe-retry-gen",
+        Arc::new(FailOnceHandshake(std::sync::atomic::AtomicBool::new(false))),
+    )
+    .await;
+    let argv = probe_argv();
+    let base_scope = SessionAcpCapabilityNegotiator::probe_scope("probe-retry-gen", &argv, None);
+
+    let err = AcpCapabilityNegotiator::negotiate(&negotiator, &argv, probe_cwd(), None)
+        .await
+        .unwrap_err();
+    assert!(err.contains("transient handshake error"), "{err}");
+    assert_eq!(negotiator.probe.stranded.current_generation(&base_scope), 1);
+    assert!(!base.path().join(&base_scope).exists());
+
+    // Simulate an occupied/retired generation-0 scope: generation-1 succeeds cleanly.
+    std::fs::create_dir(base.path().join(&base_scope)).unwrap();
+    AcpCapabilityNegotiator::negotiate(&negotiator, &argv, probe_cwd(), None)
+        .await
+        .expect("retry uses fresh generation-1 scope");
+    let gen1 = SessionAcpCapabilityNegotiator::probe_scope_for_generation(&base_scope, 1);
+    assert!(!base.path().join(&gen1).exists());
+    assert!(gen1.len() < 63);
+
+    // Exhausting MAX_PROBE_RETRY_GENERATIONS fails closed instead of unbounded ticket churn.
+    let overflow = negotiator
+        .probe
+        .stranded
+        .advance_generation(&base_scope, MAX_PROBE_RETRY_GENERATIONS)
+        .unwrap_err();
+    assert!(
+        overflow
+            .to_string()
+            .contains("exceeded maximum bounded retry generations"),
+        "{overflow}"
+    );
 }

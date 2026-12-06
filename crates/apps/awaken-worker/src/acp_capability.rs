@@ -48,15 +48,20 @@ impl ConfiguredAcpCapabilityTarget {
     }
 }
 
+struct CachedAcpCapabilityTarget {
+    target: ConfiguredAcpCapabilityTarget,
+    verified: tokio::sync::OnceCell<AcpCapabilityObservation>,
+}
+
 pub(crate) struct ConfiguredAcpCapabilityObservationSource {
-    targets: Vec<ConfiguredAcpCapabilityTarget>,
+    // Each target is rebuilt with the Worker/image incarnation, so a verified
+    // target is immutable for that bounded lifetime and is never re-probed if
+    // a sibling target fails.
+    targets: Vec<Arc<CachedAcpCapabilityTarget>>,
     negotiator: Arc<dyn AcpCapabilityNegotiator>,
     cwd: PathBuf,
     /// The Worker's wall clock; each observation is stamped with it.
     clock: Arc<dyn awaken_time::WallClock>,
-    // The source is rebuilt with the Worker/image incarnation, so one complete
-    // successful batch is immutable for exactly that bounded lifetime.
-    successful_observations: tokio::sync::OnceCell<Vec<AcpCapabilityObservation>>,
 }
 
 impl ConfiguredAcpCapabilityObservationSource {
@@ -67,49 +72,70 @@ impl ConfiguredAcpCapabilityObservationSource {
         clock: Arc<dyn awaken_time::WallClock>,
     ) -> Self {
         targets.sort_by(|left, right| left.cli_id.cmp(&right.cli_id));
+        let targets = targets
+            .into_iter()
+            .map(|target| {
+                Arc::new(CachedAcpCapabilityTarget {
+                    target,
+                    verified: tokio::sync::OnceCell::new(),
+                })
+            })
+            .collect();
         Self {
             targets,
             negotiator,
             cwd,
             clock,
-            successful_observations: tokio::sync::OnceCell::new(),
         }
     }
 
     async fn probe_observations(&self) -> Result<Vec<AcpCapabilityObservation>, String> {
+        if let Some(cached) = self
+            .targets
+            .iter()
+            .map(|entry| entry.verified.get().cloned())
+            .collect::<Option<Vec<_>>>()
+        {
+            return Ok(cached);
+        }
         let mut probes = tokio::task::JoinSet::new();
-        for (index, target) in self.targets.iter().cloned().enumerate() {
+        for (index, entry) in self.targets.iter().cloned().enumerate() {
             let negotiator = self.negotiator.clone();
             let cwd = self.cwd.clone();
             let clock = self.clock.clone();
             probes.spawn(async move {
-                let observed_at_ms = awaken_time::WallClockExt::now_ms(clock.as_ref());
-                let observation = match negotiator
-                    .negotiate(&target.argv, &cwd, target.auth_method_id.as_deref())
-                    .await
-                {
-                    Ok(negotiated) => {
-                        let fingerprint = awaken_acp_contract::capability_fingerprint(
-                            &target.cli_id,
-                            &target.adapter_version,
-                            &negotiated,
-                        );
-                        AcpCapabilityObservation::verified(
-                            format!("acp:{}", target.cli_id),
-                            target.adapter_version,
-                            observed_at_ms,
-                            fingerprint,
-                            negotiated,
-                        )
-                        .map_err(|error| error.to_string())?
-                    }
-                    Err(error) => {
-                        return Err(format!(
-                            "acp:{} capability probe failed: {error}",
-                            target.cli_id
-                        ));
-                    }
-                };
+                let observation = entry
+                    .verified
+                    .get_or_try_init(|| async {
+                        let target = &entry.target;
+                        let observed_at_ms = awaken_time::WallClockExt::now_ms(clock.as_ref());
+                        match negotiator
+                            .negotiate(&target.argv, &cwd, target.auth_method_id.as_deref())
+                            .await
+                        {
+                            Ok(negotiated) => {
+                                let fingerprint = awaken_acp_contract::capability_fingerprint(
+                                    &target.cli_id,
+                                    &target.adapter_version,
+                                    &negotiated,
+                                );
+                                AcpCapabilityObservation::verified(
+                                    format!("acp:{}", target.cli_id),
+                                    target.adapter_version.clone(),
+                                    observed_at_ms,
+                                    fingerprint,
+                                    negotiated,
+                                )
+                                .map_err(|error| error.to_string())
+                            }
+                            Err(error) => Err(format!(
+                                "acp:{} capability probe failed: {error}",
+                                target.cli_id
+                            )),
+                        }
+                    })
+                    .await?
+                    .clone();
                 Ok::<_, String>((index, observation))
             });
         }
@@ -118,7 +144,8 @@ impl ConfiguredAcpCapabilityObservationSource {
         while let Some(result) = probes.join_next().await {
             // Returning here drops JoinSet and aborts peer create/dispose
             // futures. Drain the existing batch before returning its first
-            // error; partial observations never initialize the success cell.
+            // error; partial batches are never published, while already
+            // verified targets stay cached in their per-target OnceCell.
             match result
                 .map_err(|error| error.to_string())
                 .and_then(|result| result)
@@ -143,10 +170,7 @@ impl ConfiguredAcpCapabilityObservationSource {
 #[async_trait]
 impl AcpCapabilityObservationSource for ConfiguredAcpCapabilityObservationSource {
     async fn capability_observations(&self) -> Result<Vec<AcpCapabilityObservation>, String> {
-        self.successful_observations
-            .get_or_try_init(|| self.probe_observations())
-            .await
-            .cloned()
+        self.probe_observations().await
     }
 }
 
@@ -474,5 +498,77 @@ mod tests {
         );
         assert_eq!(probe.creates.load(Ordering::SeqCst), 2, "R4-R5");
         assert_eq!(probe.disposes.load(Ordering::SeqCst), 2, "R4-R5");
+    }
+
+    #[tokio::test]
+    async fn partial_batch_failure_retains_verified_peers_and_retries_only_failed_target() {
+        struct SelectiveFlakyProbe {
+            good_creates: AtomicUsize,
+            flaky_creates: AtomicUsize,
+            flaky_failures_left: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl AcpCapabilityNegotiator for SelectiveFlakyProbe {
+            async fn negotiate_command(
+                &self,
+                argv: &awaken_acp_contract::AcpCommand,
+                _cwd: &Path,
+                _auth_method_id: Option<&str>,
+            ) -> Result<NegotiatedAcpCapabilities, String> {
+                match argv.argv[0].as_str() {
+                    "good" => {
+                        self.good_creates.fetch_add(1, Ordering::SeqCst);
+                        Ok(negotiated_capabilities())
+                    }
+                    "flaky" => {
+                        self.flaky_creates.fetch_add(1, Ordering::SeqCst);
+                        let failed = self
+                            .flaky_failures_left
+                            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                                left.checked_sub(1)
+                            })
+                            .is_ok();
+                        if failed {
+                            Err("transient codex dispose failure".into())
+                        } else {
+                            Ok(negotiated_capabilities())
+                        }
+                    }
+                    other => panic!("unexpected target {other}"),
+                }
+            }
+        }
+
+        let probe = Arc::new(SelectiveFlakyProbe {
+            good_creates: AtomicUsize::new(0),
+            flaky_creates: AtomicUsize::new(0),
+            flaky_failures_left: AtomicUsize::new(1),
+        });
+        let source = ConfiguredAcpCapabilityObservationSource::new(
+            vec![
+                configured_target("good", "good"),
+                configured_target("flaky", "flaky"),
+            ],
+            probe.clone(),
+            PathBuf::from("/workspace"),
+            awaken_time::system_clock(),
+        );
+
+        let err = source.capability_observations().await.unwrap_err();
+        assert!(err.contains("acp:flaky capability probe failed"), "{err}");
+        assert_eq!(probe.good_creates.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.flaky_creates.load(Ordering::SeqCst), 1);
+
+        let observations = source.capability_observations().await.unwrap();
+        assert_eq!(observations.len(), 2);
+        assert_eq!(observations[0].backend_ref(), "acp:flaky");
+        assert_eq!(observations[1].backend_ref(), "acp:good");
+        assert_eq!(
+            probe.good_creates.load(Ordering::SeqCst),
+            1,
+            "already verified peer must not recreate its probe environment"
+        );
+        assert_eq!(probe.flaky_creates.load(Ordering::SeqCst), 2);
     }
 }

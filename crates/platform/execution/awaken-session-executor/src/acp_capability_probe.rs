@@ -48,24 +48,15 @@ const PROBE_RECONCILER: &str = "SessionAcpCapabilityNegotiator::probe_scope";
 /// probe at its scope to reap.
 const PROBE_DISPOSE_BOUND: Duration = Duration::from_secs(10);
 
-/// Probe scopes whose environment may still stand with nobody in this process
-/// left to dispose it.
-///
-/// This is an index, not the record: the record is the scope stamped on the
-/// resource itself, and the scope is recomputable from scratch, so losing this
-/// ledger to a restart costs a shortcut and nothing more. It mirrors
-/// `awaken_sandbox_local::AbandonedRealizations`, which stands in the same
-/// relation to the filesystem realization marker. Within one process it also
-/// keeps the exact handle of an environment whose bounded disposal did not
-/// finish, which is the only authority this process has to finish it.
-///
-/// Crate-visible, not public: nothing outside this crate consumes it yet, and
-/// widening the published surface ahead of a consumer is how a narrow API stops
-/// being narrow. Promoting it is a one-word change when an operator endpoint
-/// wants to read the ledger.
+/// Upper bound on retry scope generations per probe input in one Worker
+/// incarnation so a permanently broken CLI cannot exhaust bounded provider
+/// Create ledgers.
+const MAX_PROBE_RETRY_GENERATIONS: u32 = 8;
+
 #[derive(Default)]
 pub(crate) struct StrandedProbeEnvironments {
     scopes: InvariantLock<Vec<StrandedProbe>>,
+    generations: InvariantLock<std::collections::BTreeMap<String, u32>>,
 }
 
 /// One scope this process believes still has an environment standing.
@@ -79,13 +70,52 @@ struct StrandedProbe {
 }
 
 impl StrandedProbeEnvironments {
-    /// The retention handed to [`pc::EffectClaim::durable`]: it records `scope`
-    /// if and only if the claimed probe is dropped before it settles. Built
-    /// before the future, because a retention constructed afterwards would be
-    /// exactly the ordering the claim exists to forbid.
-    fn retain(self: &Arc<Self>, scope: String) -> impl FnOnce() + Send + 'static {
+    /// The retention handed to [`pc::EffectClaim::durable`]: it records the
+    /// active `scope` if and only if the claimed probe is dropped before it
+    /// settles. Built before the future, because a retention constructed
+    /// afterwards would be exactly the ordering the claim exists to forbid.
+    fn retain(
+        self: &Arc<Self>,
+        active_scope: Arc<InvariantLock<String>>,
+    ) -> impl FnOnce() + Send + 'static {
         let ledger = Arc::clone(self);
-        move || ledger.record(scope)
+        move || {
+            if let Ok(scope) = active_scope.lock() {
+                ledger.record(scope.clone());
+            }
+        }
+    }
+
+    fn current_generation(&self, base_scope: &str) -> u32 {
+        self.generations
+            .lock()
+            .ok()
+            .and_then(|map| map.get(base_scope).copied())
+            .unwrap_or(0)
+    }
+
+    fn advance_generation(
+        &self,
+        base_scope: &str,
+        disposed_generation: u32,
+    ) -> Result<u32, pc::SandboxError> {
+        let next = disposed_generation.saturating_add(1);
+        if next > MAX_PROBE_RETRY_GENERATIONS {
+            return Err(pc::SandboxError::backend(
+                "create ACP capability probe environment",
+                format!(
+                    "probe `{base_scope}` exceeded maximum bounded retry generations ({MAX_PROBE_RETRY_GENERATIONS})"
+                ),
+            ));
+        }
+        if let Ok(mut map) = self.generations.lock() {
+            let entry = map.entry(base_scope.to_owned()).or_insert(0);
+            if *entry < next {
+                *entry = next;
+            }
+            return Ok(*entry);
+        }
+        Ok(next)
     }
 
     fn record(&self, scope: String) {
@@ -174,14 +204,12 @@ impl StrandedProbeEnvironments {
     }
 
     /// Before a probe creates at `scope`, finish the disposal an earlier probe
-    /// in this process left unfinished there. Without this, the leftover
-    /// realization occupies the derived scope and every later create is
-    /// refused for want of a durable effect fence, so the capability is never
-    /// verified again in this process. A strand with no retained handle is
-    /// left to the provider's own create decision, which refuses it.
-    async fn reap(&self, scope: &str, bound: Duration) -> Result<(), pc::SandboxError> {
+    /// in this process left unfinished there. Returns `Ok(true)` when a
+    /// retained environment was provably disposed and settled, or `Ok(false)`
+    /// when no retained handle existed at `scope`.
+    async fn reap(&self, scope: &str, bound: Duration) -> Result<bool, pc::SandboxError> {
         let Some(environment) = self.take_environment(scope) else {
-            return Ok(());
+            return Ok(false);
         };
         self.dispose_within(scope, environment, bound)
             .await
@@ -192,7 +220,8 @@ impl StrandedProbeEnvironments {
                          and it is still not gone: {detail}"
                     )
                 })
-            })
+            })?;
+        Ok(true)
     }
 
     /// The ledger, unless its lock is poisoned. The ledger is an index whose
@@ -283,6 +312,19 @@ impl SessionAcpCapabilityNegotiator {
         let hex = digest.trim_start_matches("sha256:");
         format!("acp-capability-probe-{}", &hex[..32])
     }
+
+    /// Derive the physical scope for retry `generation` of `base_scope`.
+    /// Generation 0 preserves the exact canonical scope name; subsequent
+    /// generations after proved disposal receive a distinct, bounded DNS-safe
+    /// suffix so brokered single-create Kubernetes ledgers admit a fresh Pod.
+    #[must_use]
+    pub(crate) fn probe_scope_for_generation(base_scope: &str, generation: u32) -> String {
+        if generation == 0 {
+            base_scope.to_owned()
+        } else {
+            format!("{base_scope}-r{generation}")
+        }
+    }
 }
 
 impl AcpProbe {
@@ -291,7 +333,8 @@ impl AcpProbe {
     /// covers every cancellation point rather than only the create.
     async fn probe(
         &self,
-        scope: &str,
+        base_scope: &str,
+        active_scope: &Arc<InvariantLock<String>>,
         argv: &[String],
         cwd: &Path,
         auth_method_id: Option<&str>,
@@ -299,8 +342,24 @@ impl AcpProbe {
             Result<NegotiatedAcpCapabilities, pc::SandboxError>,
         >,
     ) -> Result<NegotiatedAcpCapabilities, pc::SandboxError> {
-        let spec = crate::sandbox_layout::agent_run_sandbox_spec(scope);
-        self.stranded.reap(scope, self.dispose_bound).await?;
+        let mut generation = self.stranded.current_generation(base_scope);
+        let mut scope =
+            SessionAcpCapabilityNegotiator::probe_scope_for_generation(base_scope, generation);
+        if let Ok(mut current) = active_scope.lock() {
+            *current = scope.clone();
+        }
+        if self.stranded.reap(&scope, self.dispose_bound).await? {
+            // The earlier environment at `scope` was just provably disposed;
+            // advance to a fresh scope generation so one-shot brokered K8s
+            // Create ledgers do not reject the new Create with 503.
+            generation = self.stranded.advance_generation(base_scope, generation)?;
+            scope =
+                SessionAcpCapabilityNegotiator::probe_scope_for_generation(base_scope, generation);
+            if let Ok(mut current) = active_scope.lock() {
+                *current = scope.clone();
+            }
+        }
+        let spec = crate::sandbox_layout::agent_run_sandbox_spec(&scope);
         let environment = self
             .provider
             .realizer()
@@ -311,7 +370,7 @@ impl AcpProbe {
                 // probe's strand occupying it. Say so: "the root is not absent"
                 // sends an operator hunting, the scope plus the reason sends
                 // them straight at the one environment to reconcile.
-                let strand = if self.stranded.contains(scope) {
+                let strand = if self.stranded.contains(&scope) {
                     format!(
                         "; an earlier probe at scope `{scope}` was interrupted and its \
                          environment was never disposed"
@@ -373,8 +432,15 @@ impl AcpProbe {
         // its exact handle rather than waiting for a claim about to settle.
         let dispose = self
             .stranded
-            .dispose_within(scope, environment.lifecycle().clone(), self.dispose_bound)
+            .dispose_within(&scope, environment.lifecycle().clone(), self.dispose_bound)
             .await;
+        if dispose.is_ok() && result.is_err() {
+            // The environment was created, failed negotiation, and is now
+            // provably disposed. Advance generation so the caller's next retry
+            // uses a fresh Create ticket instead of colliding with the retired
+            // broker ticket.
+            let _ = self.stranded.advance_generation(base_scope, generation);
+        }
         match (result, dispose) {
             (Ok(negotiated), Ok(())) => Ok(negotiated),
             (Err(error), _) | (Ok(_), Err(error)) => Err(error),
@@ -397,15 +463,22 @@ impl AcpCapabilityNegotiator for SessionAcpCapabilityNegotiator {
         if self.scope_owner.trim().is_empty() {
             return Err("ACP probe requires its runtime incarnation discovery coordinate".into());
         }
-        let scope = Self::probe_scope(&self.scope_owner, argv, auth_method_id);
-        // The claim is minted from the scope and the ledger before the probe
-        // future is built, so nothing can be polled — and therefore no
+        let base_scope = Self::probe_scope(&self.scope_owner, argv, auth_method_id);
+        let initial_scope = Self::probe_scope_for_generation(
+            &base_scope,
+            self.probe.stranded.current_generation(&base_scope),
+        );
+        let active_scope = Arc::new(InvariantLock::new(initial_scope));
+        // The claim is minted from the active scope and the ledger before the
+        // probe future is built, so nothing can be polled — and therefore no
         // environment or process can exist — before a record names it. The
         // durable half of that record is the scope the provider stamps on the
         // resource; the retention covers the window before that stamp lands,
         // which the stamp itself cannot.
-        let claim =
-            pc::EffectClaim::durable(PROBE_RECONCILER, self.probe.stranded.retain(scope.clone()));
+        let claim = pc::EffectClaim::durable(
+            PROBE_RECONCILER,
+            self.probe.stranded.retain(Arc::clone(&active_scope)),
+        );
         let (mut response, result) = tokio::sync::oneshot::channel();
         let probe = self.probe.clone();
         let argv = argv.to_vec();
@@ -421,7 +494,8 @@ impl AcpCapabilityNegotiator for SessionAcpCapabilityNegotiator {
                     let outcome = pc::ClaimedEffect::new(
                         claim,
                         probe.probe(
-                            &scope,
+                            &base_scope,
+                            &active_scope,
                             &argv,
                             &cwd,
                             auth_method_id.as_deref(),

@@ -69,8 +69,10 @@ pub fn exec_pid_file_prelude() -> String {
            stat=$(cat \"/proc/$$/stat\") || exit 125; \
            stat=${{stat##*) }}; set -- $stat; \
            [ \"$#\" -ge 20 ] || exit 125; shift 19; \
-           printf '%s' \"$1\" > \"$pid_file{EXEC_PID_START_SUFFIX}\" || exit 125; \
-           printf '%s' \"$$\" > \"$pid_file\" || exit 125; \
+           printf '%s' \"$1\" > \"$pid_file{EXEC_PID_START_SUFFIX}.tmp\" || exit 125; \
+           mv -f \"$pid_file{EXEC_PID_START_SUFFIX}.tmp\" \"$pid_file{EXEC_PID_START_SUFFIX}\" || exit 125; \
+           printf '%s' \"$$\" > \"$pid_file.tmp\" || exit 125; \
+           mv -f \"$pid_file.tmp\" \"$pid_file\" || exit 125; \
          }};"
     )
 }
@@ -628,5 +630,9 @@ mod tests {
         assert!(prelude.contains(EXEC_PID_FILE_ENV));
         assert!(prelude.contains("record_exec_identity"));
         assert!(prelude.contains(EXEC_PID_START_SUFFIX));
+        assert!(prelude.contains(&format!(
+            "mv -f \"$pid_file{EXEC_PID_START_SUFFIX}.tmp\" \"$pid_file{EXEC_PID_START_SUFFIX}\""
+        )));
+        assert!(prelude.contains("mv -f \"$pid_file.tmp\" \"$pid_file\""));
     }
 }
