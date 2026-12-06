@@ -52,7 +52,7 @@ spec:
         - name: auth
           secret:
             secretName: {{ .Values.control.existingAuthSecret }}
-            defaultMode: 0400
+            defaultMode: 0440
 {{- end }}
 {{- if and (eq .Values.topology "split") .Values.coordinator.migrate.enabled }}
 ---
@@ -109,5 +109,5 @@ spec:
         - name: auth
           secret:
             secretName: {{ .Values.coordinator.existingAuthSecret }}
-            defaultMode: 0400
+            defaultMode: 0440
 {{- end }}

@@ -100,11 +100,23 @@ spec:
         {{- if .Values.worker.kubernetesIdentity.enabled }}
         - name: worker-identity
           projected:
+            defaultMode: 0440
             sources:
               - serviceAccountToken:
                   path: token
                   audience: {{ .Values.worker.kubernetesIdentity.audience | quote }}
                   expirationSeconds: {{ .Values.worker.kubernetesIdentity.expirationSeconds }}
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+                    - path: name
+                      fieldRef:
+                        fieldPath: metadata.name
+                    - path: uid
+                      fieldRef:
+                        fieldPath: metadata.uid
         {{- end }}
         {{- if .Values.worker.existingTlsSecret }}
         - name: worker-tls
@@ -115,7 +127,7 @@ spec:
         - name: worker-credentials
           secret:
             secretName: {{ .Values.worker.existingCredentialSecret }}
-            defaultMode: 0400
+            defaultMode: 0440
         {{- end }}
       {{- with .Values.worker.nodeSelector }}
       nodeSelector:

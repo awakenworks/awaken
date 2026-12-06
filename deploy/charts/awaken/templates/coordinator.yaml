@@ -108,7 +108,7 @@ spec:
         - name: auth
           secret:
             secretName: {{ $authSecret }}
-            defaultMode: 0400
+            defaultMode: 0440
       {{- with .Values.coordinator.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
