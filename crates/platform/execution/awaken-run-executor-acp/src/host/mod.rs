@@ -121,11 +121,15 @@ pub struct HostAcpAdapters {
     pub negotiator: Arc<dyn AcpCapabilityNegotiator>,
 }
 
+/// Default timeout for host CLI version and login probes (for example
+/// `agy models`, which may perform a cold OAuth token refresh on first run).
+pub const DEFAULT_LOCAL_DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 impl HostAcpAdapters {
     #[must_use]
     pub fn production(handshake: Arc<dyn awaken_acp_contract::AcpCapabilityHandshake>) -> Self {
         Self {
-            discovery: Arc::new(AcpHostDiscovery::local(std::time::Duration::from_secs(10))),
+            discovery: Arc::new(AcpHostDiscovery::local(DEFAULT_LOCAL_DISCOVERY_TIMEOUT)),
             installer: Arc::new(NpmWrapperInstaller),
             negotiator: Arc::new(
                 // Use the same per-step budget as actual ACP turns. Cold

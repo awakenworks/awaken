@@ -299,7 +299,10 @@ pub struct ProviderDriverDescriptor {
     pub auth_setup_guides: Vec<ProviderAuthSetupGuide>,
 }
 
-fn api_key_setup_guides(display_name: &str) -> Vec<ProviderAuthSetupGuide> {
+fn api_key_setup_guides(
+    display_name: &str,
+    key_creation_instruction: &str,
+) -> Vec<ProviderAuthSetupGuide> {
     vec![ProviderAuthSetupGuide {
         auth_method: ProviderAuthMethod::ApiKey,
         title: format!("Connect {display_name} with API Key"),
@@ -308,7 +311,7 @@ fn api_key_setup_guides(display_name: &str) -> Vec<ProviderAuthSetupGuide> {
         ),
         steps: vec![
             ProviderAuthSetupStep {
-                instruction: format!("Generate or copy an API key from {display_name}."),
+                instruction: key_creation_instruction.into(),
                 command: None,
             },
             ProviderAuthSetupStep {
@@ -327,7 +330,7 @@ fn vertex_oauth_setup_guides() -> Vec<ProviderAuthSetupGuide> {
         summary: "Authenticate with Google Cloud OAuth/ADC and specify your GCP `project_id` and `location`.".into(),
         steps: vec![
             ProviderAuthSetupStep {
-                instruction: "Authenticate with Google Cloud Application Default Credentials on the host or configure an OAuth helper.".into(),
+                instruction: "Enable the Vertex AI API in Google Cloud Console (https://console.cloud.google.com/vertex-ai) and authenticate with Application Default Credentials on the host or configure an OAuth helper.".into(),
                 command: Some("gcloud auth application-default login".into()),
             },
             ProviderAuthSetupStep {
@@ -374,7 +377,10 @@ pub fn provider_driver_descriptors() -> Vec<ProviderDriverDescriptor> {
             }],
             supports_model_discovery: true,
             documentation_url: Some("https://docs.anthropic.com/en/api/getting-started".into()),
-            auth_setup_guides: api_key_setup_guides("Anthropic"),
+            auth_setup_guides: api_key_setup_guides(
+                "Anthropic",
+                "Open Anthropic Console → Settings → API keys (https://console.anthropic.com/settings/keys) and create an API key (ensure billing credits are enabled).",
+            ),
         },
         ProviderDriverDescriptor {
             provider_kind: "openai".into(),
@@ -398,7 +404,10 @@ pub fn provider_driver_descriptors() -> Vec<ProviderDriverDescriptor> {
             ],
             supports_model_discovery: true,
             documentation_url: Some("https://developers.openai.com/api/docs".into()),
-            auth_setup_guides: api_key_setup_guides("OpenAI"),
+            auth_setup_guides: api_key_setup_guides(
+                "OpenAI",
+                "Open OpenAI Platform → API keys (https://platform.openai.com/api-keys) and create a secret key (ensure billing credits are enabled for the selected project).",
+            ),
         },
         ProviderDriverDescriptor {
             provider_kind: "openrouter".into(),
@@ -422,7 +431,10 @@ pub fn provider_driver_descriptors() -> Vec<ProviderDriverDescriptor> {
             ],
             supports_model_discovery: true,
             documentation_url: Some("https://openrouter.ai/docs".into()),
-            auth_setup_guides: api_key_setup_guides("OpenRouter"),
+            auth_setup_guides: api_key_setup_guides(
+                "OpenRouter",
+                "Open OpenRouter → Settings → Keys (https://openrouter.ai/settings/keys) and create an API key.",
+            ),
         },
         ProviderDriverDescriptor {
             provider_kind: "deepseek".into(),
@@ -456,7 +468,10 @@ pub fn provider_driver_descriptors() -> Vec<ProviderDriverDescriptor> {
             ],
             supports_model_discovery: true,
             documentation_url: Some("https://api-docs.deepseek.com/".into()),
-            auth_setup_guides: api_key_setup_guides("DeepSeek"),
+            auth_setup_guides: api_key_setup_guides(
+                "DeepSeek",
+                "Open DeepSeek Platform → API keys (https://platform.deepseek.com/api_keys) and create an API key.",
+            ),
         },
         ProviderDriverDescriptor {
             provider_kind: "kimi".into(),
@@ -472,7 +487,10 @@ pub fn provider_driver_descriptors() -> Vec<ProviderDriverDescriptor> {
             }],
             supports_model_discovery: true,
             documentation_url: Some("https://platform.moonshot.ai/docs/guide/agent-support".into()),
-            auth_setup_guides: api_key_setup_guides("Kimi"),
+            auth_setup_guides: api_key_setup_guides(
+                "Kimi",
+                "Open Moonshot / Kimi Console → API Keys (https://platform.moonshot.ai/console/api-keys) and create an API key.",
+            ),
         },
         ProviderDriverDescriptor {
             provider_kind: "gemini".into(),
@@ -488,7 +506,10 @@ pub fn provider_driver_descriptors() -> Vec<ProviderDriverDescriptor> {
             }],
             supports_model_discovery: true,
             documentation_url: Some("https://ai.google.dev/gemini-api/docs".into()),
-            auth_setup_guides: api_key_setup_guides("Google AI Studio"),
+            auth_setup_guides: api_key_setup_guides(
+                "Google AI Studio",
+                "Open Google AI Studio → API keys (https://aistudio.google.com/apikey) and create a Gemini API key.",
+            ),
         },
         ProviderDriverDescriptor {
             provider_kind: "vertex".into(),
@@ -1909,5 +1930,47 @@ mod tests {
             .resolve_offering("gemini-2.5-pro", ApiDialect::Gemini)
             .expect("gemini offering resolves");
         assert_eq!(got.upstream_model.as_deref(), Some("models/gemini-2.5-pro"));
+    }
+
+    #[test]
+    fn every_built_in_provider_descriptor_supplies_verified_key_provisioning_guidance() {
+        let descriptors = provider_driver_descriptors();
+        assert!(!descriptors.is_empty());
+        for descriptor in &descriptors {
+            let doc_url = descriptor.documentation_url.as_deref().unwrap_or_else(|| {
+                panic!(
+                    "provider `{}` must declare documentation_url",
+                    descriptor.provider_kind
+                )
+            });
+            assert!(
+                doc_url.starts_with("https://") && !doc_url.contains('@'),
+                "provider `{}` documentation_url must be a safe HTTPS URL: {doc_url}",
+                descriptor.provider_kind
+            );
+            assert!(
+                !descriptor.auth_setup_guides.is_empty(),
+                "provider `{}` must declare auth_setup_guides",
+                descriptor.provider_kind
+            );
+            for guide in &descriptor.auth_setup_guides {
+                assert!(!guide.title.trim().is_empty());
+                assert!(!guide.summary.trim().is_empty());
+                let first_step = guide.steps.first().unwrap_or_else(|| {
+                    panic!(
+                        "provider `{}` guide `{}` must have at least one step",
+                        descriptor.provider_kind, guide.title
+                    )
+                });
+                assert!(
+                    first_step.instruction.contains("https://")
+                        && !first_step.instruction.contains("http://")
+                        && !first_step.instruction.contains('@'),
+                    "provider `{}` first setup step must include a safe official HTTPS portal URL: {}",
+                    descriptor.provider_kind,
+                    first_step.instruction
+                );
+            }
+        }
     }
 }

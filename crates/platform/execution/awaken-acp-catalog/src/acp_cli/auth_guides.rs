@@ -21,7 +21,7 @@ pub(super) const CLAUDE_GUIDES: &[StaticAuthSetupGuide] = &[
         summary: "Supply an API key and optional custom base URL once; Claude Code and native runs reuse the same Vault credential and route.",
         steps: &[
             StaticAuthSetupStep {
-                instruction: "Create or copy an API key from Anthropic Console (or an Anthropic-compatible gateway such as DeepSeek / Kimi).",
+                instruction: "Open Anthropic Console → Settings → API keys (https://console.anthropic.com/settings/keys) and create an API key (or copy a key from an Anthropic-compatible gateway such as DeepSeek / Kimi).",
                 command: None,
             },
             StaticAuthSetupStep {
@@ -60,7 +60,7 @@ pub(super) const CODEX_GUIDES: &[StaticAuthSetupGuide] = &[
         summary: "Supply an API key and optional custom base URL once; Codex materializes an isolated per-run `.codex/auth.json` and `.codex/config.toml` from Vault.",
         steps: &[
             StaticAuthSetupStep {
-                instruction: "Create an API key in OpenAI (or an OpenAI-Responses compatible provider such as OpenRouter / DeepSeek).",
+                instruction: "Open OpenAI Platform → API keys (https://platform.openai.com/api-keys) and create an API key (or copy a key from an OpenAI-Responses compatible provider such as OpenRouter / DeepSeek).",
                 command: None,
             },
             StaticAuthSetupStep {
@@ -127,7 +127,7 @@ pub(super) const GEMINI_GUIDES: &[StaticAuthSetupGuide] = &[
         summary: "Supply a Gemini API key and optional custom `GOOGLE_GEMINI_BASE_URL` for stateless local or cloud runs.",
         steps: &[
             StaticAuthSetupStep {
-                instruction: "Generate a Gemini API key in Google AI Studio.",
+                instruction: "Open Google AI Studio → API keys (https://aistudio.google.com/apikey) and create a Gemini API key.",
                 command: None,
             },
             StaticAuthSetupStep {

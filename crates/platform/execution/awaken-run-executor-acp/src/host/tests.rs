@@ -409,3 +409,11 @@ async fn startup_retries_only_prompt_free_negotiation_and_permanent_failure_stay
         );
     }
 }
+
+#[test]
+fn default_local_discovery_timeout_covers_cold_oauth_refresh_probes() {
+    assert!(
+        DEFAULT_LOCAL_DISCOVERY_TIMEOUT >= std::time::Duration::from_secs(20),
+        "cold OAuth login probes such as `agy models` need at least 20s"
+    );
+}
