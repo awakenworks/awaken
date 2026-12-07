@@ -250,6 +250,7 @@ pub(super) async fn open_or_restore_session(
                             &config.tool_aliases,
                             config.max_turn_requests,
                             config.system_prompt.as_ref(),
+                            config.system_prompt_namespace.as_deref(),
                         )),
                 )
                 .await?;
@@ -296,6 +297,7 @@ pub(super) async fn open_or_restore_session(
                                     &config.tool_aliases,
                                     config.max_turn_requests,
                                     config.system_prompt.as_ref(),
+                                    config.system_prompt_namespace.as_deref(),
                                 ),
                             },
                         ),
@@ -332,6 +334,7 @@ pub(super) async fn open_or_restore_session(
                             &config.tool_aliases,
                             config.max_turn_requests,
                             config.system_prompt.as_ref(),
+                            config.system_prompt_namespace.as_deref(),
                         ),
                     },
                 ),
@@ -354,6 +357,7 @@ pub(super) fn claude_session_meta(
     aliases: &std::collections::BTreeMap<String, String>,
     max_turns: Option<usize>,
     system_prompt: Option<&serde_json::Value>,
+    system_prompt_namespace: Option<&str>,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
     if aliases.is_empty() && max_turns.is_none() && system_prompt.is_none() {
         return None;
@@ -378,7 +382,14 @@ pub(super) fn claude_session_meta(
         );
     }
     if let Some(system_prompt) = system_prompt {
-        meta.insert("systemPrompt".into(), system_prompt.clone());
+        if let Some(namespace) = system_prompt_namespace {
+            meta.insert(
+                namespace.into(),
+                serde_json::json!({ "systemPrompt": system_prompt }),
+            );
+        } else {
+            meta.insert("systemPrompt".into(), system_prompt.clone());
+        }
     }
     Some(meta)
 }
@@ -807,5 +818,33 @@ mod exhaustive {
                 );
             }
         }
+    }
+
+    #[test]
+    fn namespaced_system_prompt_meta_places_append_under_declared_namespace() {
+        // Cause/effect table:
+        // | Rule | system_prompt | namespace          | _meta layout                              |
+        // | N1   | None          | Some("antigravity")| None                                      |
+        // | N2   | Some(append)  | None               | { "systemPrompt": { "append": ... } }     |
+        // | N3   | Some(append)  | Some("antigravity")| { "antigravity": { "systemPrompt": ... } }|
+        let aliases = std::collections::BTreeMap::new();
+        assert_eq!(
+            claude_session_meta(&aliases, None, None, Some("antigravity")),
+            None,
+            "N1"
+        );
+        let append = serde_json::json!({ "append": "Stay deterministic." });
+        let top = claude_session_meta(&aliases, None, Some(&append), None).expect("N2");
+        assert_eq!(top.get("systemPrompt"), Some(&append), "N2");
+        assert!(top.get("antigravity").is_none(), "N2");
+
+        let namespaced =
+            claude_session_meta(&aliases, None, Some(&append), Some("antigravity")).expect("N3");
+        assert!(namespaced.get("systemPrompt").is_none(), "N3");
+        assert_eq!(
+            namespaced.get("antigravity"),
+            Some(&serde_json::json!({ "systemPrompt": append })),
+            "N3"
+        );
     }
 }

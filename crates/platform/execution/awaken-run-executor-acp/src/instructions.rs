@@ -84,6 +84,7 @@ struct PendingFile {
 pub struct AcpInstructions {
     placement: InstructionsPlacement,
     session_meta: Option<serde_json::Value>,
+    session_meta_namespace: Option<&'static str>,
     pending_file: Option<PendingFile>,
 }
 
@@ -100,6 +101,7 @@ impl AcpInstructions {
         Self {
             placement: InstructionsPlacement::FirstPrompt { reason },
             session_meta: None,
+            session_meta_namespace: None,
             pending_file: None,
         }
     }
@@ -127,10 +129,18 @@ impl AcpInstructions {
         )
     }
 
-    /// `_meta.systemPrompt` to send on every `session/new|load|resume`.
+    /// `_meta.systemPrompt` (or `_meta.<namespace>.systemPrompt`) to send on
+    /// every `session/new|load|resume`.
     #[must_use]
     pub fn session_meta(&self) -> Option<&serde_json::Value> {
         self.session_meta.as_ref()
+    }
+
+    /// Optional `_meta` namespace nesting [`Self::session_meta`] (e.g.
+    /// `Some("antigravity")` produces `_meta.antigravity.systemPrompt`).
+    #[must_use]
+    pub fn session_meta_namespace(&self) -> Option<&'static str> {
+        self.session_meta_namespace
     }
 }
 
@@ -179,6 +189,7 @@ impl AcpLaunch {
             self.instructions = AcpInstructions {
                 placement: InstructionsPlacement::Absent,
                 session_meta: None,
+                session_meta_namespace: None,
                 pending_file: None,
             };
             return Ok(());
@@ -204,6 +215,7 @@ impl AcpLaunch {
         let mut resolved = AcpInstructions {
             placement,
             session_meta: None,
+            session_meta_namespace: None,
             pending_file: None,
         };
         match channel {
@@ -212,6 +224,15 @@ impl AcpLaunch {
                     // The pinned adapter ignores a falsy empty string. A
                     // newline selects custom-prompt mode with no semantic
                     // policy, preserving Clear without restoring the preset.
+                    InstructionsPlacement::SystemReplace => serde_json::Value::String(
+                        if text.trim().is_empty() { "\n" } else { text }.into(),
+                    ),
+                    _ => serde_json::json!({ "append": text }),
+                });
+            }
+            InstructionsChannel::NamespacedSessionMetaSystemPrompt { namespace } => {
+                resolved.session_meta_namespace = Some(namespace);
+                resolved.session_meta = Some(match placement {
                     InstructionsPlacement::SystemReplace => serde_json::Value::String(
                         if text.trim().is_empty() { "\n" } else { text }.into(),
                     ),

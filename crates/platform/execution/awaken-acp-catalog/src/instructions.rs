@@ -9,6 +9,10 @@ pub enum InstructionsChannel {
     /// ACP `session/new|load|resume` `_meta.systemPrompt`: a string replaces
     /// the adapter preset and `{"append": …}` extends it.
     SessionMetaSystemPrompt,
+    /// ACP `session/new|load|resume` `_meta.<namespace>.systemPrompt`: carries
+    /// `{"append": …}` (or replacement string) under an adapter-declared
+    /// namespace (e.g. `_meta.antigravity.systemPrompt`).
+    NamespacedSessionMetaSystemPrompt { namespace: &'static str },
     /// One string key inserted into the adapter's JSON configuration
     /// environment variable.
     JsonConfigKey {

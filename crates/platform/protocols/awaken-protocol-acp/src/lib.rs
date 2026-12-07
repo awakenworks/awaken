@@ -353,9 +353,14 @@ pub struct TurnConfig<'a> {
     /// Project the Run's existing max_steps budget into adapters whose SDK owns
     /// an opaque provider loop (Claude Code supports this as maxTurns).
     pub max_turn_requests: Option<usize>,
-    /// Adapter `_meta.systemPrompt` resent on every `session/new|load|resume`,
+    /// Adapter `_meta.systemPrompt` (or `_meta.<namespace>.systemPrompt` when
+    /// `system_prompt_namespace` is set) resent on every `session/new|load|resume`,
     /// so a relaunched adapter never reverts to its preset prompt.
     pub system_prompt: Option<serde_json::Value>,
+    /// Optional `_meta` namespace nesting `system_prompt` (e.g. `"antigravity"`
+    /// produces `_meta.antigravity.systemPrompt`). `None` emits top-level
+    /// `_meta.systemPrompt`.
+    pub system_prompt_namespace: Option<String>,
     /// Authorizes the agent's mid-turn tool requests (the neutral `ToolPermissionPolicy`
     /// behind an executor adapter).
     pub resolver: &'a dyn PermissionResolver,
@@ -425,6 +430,7 @@ impl<'a> TurnConfig<'a> {
             tool_aliases: Default::default(),
             max_turn_requests: None,
             system_prompt: None,
+            system_prompt_namespace: None,
             mcp_servers: Vec::new(),
             mcp_execution_context: None,
             session_id: None,

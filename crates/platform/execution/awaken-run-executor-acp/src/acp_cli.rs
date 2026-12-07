@@ -7,9 +7,7 @@
 //! [`AcpLaunch`]. Precedence and the fail-closed rules live here once.
 
 use crate::{AcpLaunch, AcpLaunchIdentity, OpenError};
-use awaken_acp_catalog::{
-    AcpCli, BackendModelInterface, ManagedModelInterface, ManagedProviderConfigCodec,
-};
+use awaken_acp_catalog::{AcpCli, BackendModelInterface, ManagedModelInterface};
 use awaken_provisioning_contract as pc;
 use awaken_runtime_contract::resolved::BackendModelSelection;
 
@@ -270,62 +268,17 @@ impl AcpLaunch {
             }
         }
         if let Some(config) = cli.managed_provider_config {
-            let document = match config.codec {
-                ManagedProviderConfigCodec::Codex => {
-                    let mut providers = serde_json::Map::new();
-                    providers.insert(
-                        config.provider_id.to_string(),
-                        serde_json::json!({
-                            "name": "Awaken managed provider",
-                            "base_url": base_url,
-                            "wire_api": config.wire_api,
-                            "requires_openai_auth": config.requires_openai_auth,
-                            "supports_standalone_web_search": native_web_search,
-                        }),
-                    );
-                    let mut document = serde_json::json!({
-                        "model": model,
-                        "model_provider": config.provider_id,
-                        "model_providers": providers,
-                    });
-                    if native_web_search {
-                        document["web_search"] = serde_json::json!("live");
-                    }
-                    document
-                }
-                ManagedProviderConfigCodec::Hermes => serde_json::json!({
-                    "model": { "default": model, "provider": config.provider_id },
-                }),
-                ManagedProviderConfigCodec::OpenCode {
-                    provider_package,
-                    credential_env,
-                } => {
-                    let mut models = serde_json::Map::new();
-                    models.insert(model.clone(), serde_json::json!({"name": model}));
-                    let mut providers = serde_json::Map::new();
-                    providers.insert(
-                        config.provider_id.to_string(),
-                        serde_json::json!({
-                            "npm": provider_package,
-                            "name": "Awaken managed provider",
-                            "options": {
-                                "baseURL": base_url,
-                                "apiKey": format!("{{env:{credential_env}}}"),
-                            },
-                            "models": models,
-                        }),
-                    );
-                    serde_json::json!({
-                        "model": format!("{}/{}", config.provider_id, model),
-                        "provider": providers,
-                    })
-                }
-            };
-            let serialized = serde_json::to_string(&document)
-                .map_err(|error| OpenError(format!("managed_provider_config_invalid: {error}")))?;
+            let rendered = provider_config::render_managed_provider_config(
+                config,
+                base_url,
+                model,
+                context_window,
+                native_web_search,
+            )?;
+            let _ = &rendered.startup_file;
             env.insert(
                 config.config_env.to_string(),
-                inline(config.config_env, serialized),
+                inline(config.config_env, rendered.env_json),
             );
             if !config.provider_env.is_empty() {
                 env.insert(
@@ -380,6 +333,44 @@ impl AcpLaunch {
             runtime_identity: None,
             instructions: crate::AcpInstructions::default(),
         })
+    }
+
+    /// Project a unified semantic `reasoning_effort` (`low` / `medium` / `high` /
+    /// `xhigh` / `max`) onto this CLI's declared `reasoning_effort_channel`
+    /// without overriding an explicit session config option already supplied.
+    pub fn project_reasoning_effort(&mut self, cli: &AcpCli, effort: &str) {
+        let trimmed = effort.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(config_id) = cli.reasoning_effort_channel.option_id() else {
+            return;
+        };
+        if self
+            .session_config_options
+            .iter()
+            .any(|opt| opt.config_id == config_id)
+        {
+            return;
+        }
+        self.session_config_options
+            .push(awaken_protocol_acp::SessionConfigOptionSelection {
+                config_id: config_id.to_owned(),
+                value: trimmed.to_owned(),
+            });
+    }
+
+    /// Apply this CLI's declared unattended permission policy when no explicit
+    /// `session_mode` was selected by the caller.
+    pub fn project_unattended_mode(&mut self, cli: &AcpCli) {
+        if self.session_mode.is_some() {
+            return;
+        }
+        if let awaken_acp_catalog::StaticUnattendedPermissionPolicy::SessionMode(mode_id) =
+            cli.unattended_permission_policy
+        {
+            self.session_mode = Some(mode_id.to_owned());
+        }
     }
 }
 

@@ -259,6 +259,27 @@ pub struct DefaultProtocolEndpoint {
     pub supported_model_ids: Vec<String>,
 }
 
+/// One operator instruction step inside a [`ProviderAuthSetupGuide`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ProviderAuthSetupStep {
+    pub instruction: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+}
+
+/// Secret-free onboarding guide attached to one [`ProviderDriverDescriptor`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ProviderAuthSetupGuide {
+    pub auth_method: ProviderAuthMethod,
+    pub title: String,
+    pub summary: String,
+    pub steps: Vec<ProviderAuthSetupStep>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry_note: Option<String>,
+}
+
 /// One supported provider driver's authoring capabilities. The list returned by
 /// [`provider_driver_descriptors`] is the single source used by API clients to
 /// render provider cards and forms.
@@ -274,6 +295,48 @@ pub struct ProviderDriverDescriptor {
     pub supports_model_discovery: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub documentation_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth_setup_guides: Vec<ProviderAuthSetupGuide>,
+}
+
+fn api_key_setup_guides(display_name: &str) -> Vec<ProviderAuthSetupGuide> {
+    vec![ProviderAuthSetupGuide {
+        auth_method: ProviderAuthMethod::ApiKey,
+        title: format!("Connect {display_name} with API Key"),
+        summary: format!(
+            "Seal your {display_name} API key in Awaken Vault with an optional custom endpoint URL; native `genai` and every dialect-compatible ACP CLI reuse the same connection."
+        ),
+        steps: vec![
+            ProviderAuthSetupStep {
+                instruction: format!("Generate or copy an API key from {display_name}."),
+                command: None,
+            },
+            ProviderAuthSetupStep {
+                instruction: "Paste the API key into `api_key` and optionally override `base_url` for a private gateway or proxy.".into(),
+                command: None,
+            },
+        ],
+        expiry_note: Some("API keys remain valid until rotated or revoked in the provider console.".into()),
+    }]
+}
+
+fn vertex_oauth_setup_guides() -> Vec<ProviderAuthSetupGuide> {
+    vec![ProviderAuthSetupGuide {
+        auth_method: ProviderAuthMethod::OAuth,
+        title: "Connect Google Cloud Vertex AI".into(),
+        summary: "Authenticate with Google Cloud OAuth/ADC and specify your GCP `project_id` and `location`.".into(),
+        steps: vec![
+            ProviderAuthSetupStep {
+                instruction: "Authenticate with Google Cloud Application Default Credentials on the host or configure an OAuth helper.".into(),
+                command: Some("gcloud auth application-default login".into()),
+            },
+            ProviderAuthSetupStep {
+                instruction: "Enter your Google Cloud `project_id` and `location` (e.g. `global` or `us-central1`).".into(),
+                command: None,
+            },
+        ],
+        expiry_note: Some("Short-lived Google OAuth access tokens are refreshed automatically by the configured OAuth helper.".into()),
+    }]
 }
 
 /// Built-in provider-driver descriptors. This is capability metadata only: it
@@ -311,6 +374,7 @@ pub fn provider_driver_descriptors() -> Vec<ProviderDriverDescriptor> {
             }],
             supports_model_discovery: true,
             documentation_url: Some("https://docs.anthropic.com/en/api/getting-started".into()),
+            auth_setup_guides: api_key_setup_guides("Anthropic"),
         },
         ProviderDriverDescriptor {
             provider_kind: "openai".into(),
@@ -334,6 +398,7 @@ pub fn provider_driver_descriptors() -> Vec<ProviderDriverDescriptor> {
             ],
             supports_model_discovery: true,
             documentation_url: Some("https://developers.openai.com/api/docs".into()),
+            auth_setup_guides: api_key_setup_guides("OpenAI"),
         },
         ProviderDriverDescriptor {
             provider_kind: "openrouter".into(),
@@ -357,6 +422,7 @@ pub fn provider_driver_descriptors() -> Vec<ProviderDriverDescriptor> {
             ],
             supports_model_discovery: true,
             documentation_url: Some("https://openrouter.ai/docs".into()),
+            auth_setup_guides: api_key_setup_guides("OpenRouter"),
         },
         ProviderDriverDescriptor {
             provider_kind: "deepseek".into(),
@@ -390,6 +456,7 @@ pub fn provider_driver_descriptors() -> Vec<ProviderDriverDescriptor> {
             ],
             supports_model_discovery: true,
             documentation_url: Some("https://api-docs.deepseek.com/".into()),
+            auth_setup_guides: api_key_setup_guides("DeepSeek"),
         },
         ProviderDriverDescriptor {
             provider_kind: "kimi".into(),
@@ -405,6 +472,7 @@ pub fn provider_driver_descriptors() -> Vec<ProviderDriverDescriptor> {
             }],
             supports_model_discovery: true,
             documentation_url: Some("https://platform.moonshot.ai/docs/guide/agent-support".into()),
+            auth_setup_guides: api_key_setup_guides("Kimi"),
         },
         ProviderDriverDescriptor {
             provider_kind: "gemini".into(),
@@ -420,6 +488,7 @@ pub fn provider_driver_descriptors() -> Vec<ProviderDriverDescriptor> {
             }],
             supports_model_discovery: true,
             documentation_url: Some("https://ai.google.dev/gemini-api/docs".into()),
+            auth_setup_guides: api_key_setup_guides("Google AI Studio"),
         },
         ProviderDriverDescriptor {
             provider_kind: "vertex".into(),
@@ -447,6 +516,7 @@ pub fn provider_driver_descriptors() -> Vec<ProviderDriverDescriptor> {
             default_endpoints: Vec::new(),
             supports_model_discovery: true,
             documentation_url: Some("https://cloud.google.com/vertex-ai/generative-ai/docs".into()),
+            auth_setup_guides: vertex_oauth_setup_guides(),
         },
     ]
 }

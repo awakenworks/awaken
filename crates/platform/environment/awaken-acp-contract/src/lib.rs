@@ -25,12 +25,19 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 mod adapter_policy;
+pub mod auth_guide;
 mod executable;
 mod host_observation;
 pub mod managed_credential;
 mod session;
 mod worker_profile;
 pub use adapter_policy::AcpAdapterPolicy;
+pub use auth_guide::{
+    AcpBackendDescriptor, AuthArtifactHint, AuthSetupGuide, AuthSetupMode, AuthSetupStep,
+    DeploymentScope, McpWireToolNameStyle, ReasoningEffortChannel, StaticAuthArtifactHint,
+    StaticAuthSetupGuide, StaticAuthSetupStep, StaticUnattendedPermissionPolicy,
+    UnattendedPermissionPolicy,
+};
 pub use executable::{AcpExecutableIdentity, AcpExecutableSource, AcpSessionBinding};
 pub use host_observation::{AcpDetectionState, AcpHostObservation, AcpLocalCredentialBinding};
 pub use session::{

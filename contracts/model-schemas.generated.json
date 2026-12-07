@@ -6246,6 +6246,57 @@
           ],
           "type": "string"
         },
+        "ProviderAuthSetupGuide": {
+          "description": "Secret-free onboarding guide attached to one [`ProviderDriverDescriptor`].",
+          "properties": {
+            "auth_method": {
+              "$ref": "#/$defs/ProviderAuthMethod"
+            },
+            "expiry_note": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "steps": {
+              "items": {
+                "$ref": "#/$defs/ProviderAuthSetupStep"
+              },
+              "type": "array"
+            },
+            "summary": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "auth_method",
+            "title",
+            "summary",
+            "steps"
+          ],
+          "type": "object"
+        },
+        "ProviderAuthSetupStep": {
+          "description": "One operator instruction step inside a [`ProviderAuthSetupGuide`].",
+          "properties": {
+            "command": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "instruction": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "instruction"
+          ],
+          "type": "object"
+        },
         "ProviderConfigurationField": {
           "properties": {
             "advanced": {
@@ -6295,6 +6346,12 @@
         "auth_methods": {
           "items": {
             "$ref": "#/$defs/ProviderAuthMethod"
+          },
+          "type": "array"
+        },
+        "auth_setup_guides": {
+          "items": {
+            "$ref": "#/$defs/ProviderAuthSetupGuide"
           },
           "type": "array"
         },

@@ -10,9 +10,16 @@
 use crate::discovery_spec::{
     AcpDiscoverySpec, AcpLoginProbe, AcpLoginRule, AcpProbeCommand, AcpProbePredicate, AcpVersion,
 };
+pub use awaken_acp_contract::{
+    AcpBackendDescriptor, AuthArtifactHint, AuthSetupGuide, AuthSetupMode, AuthSetupStep,
+    DeploymentScope, McpWireToolNameStyle, ReasoningEffortChannel, StaticAuthArtifactHint,
+    StaticAuthSetupGuide, StaticAuthSetupStep, StaticUnattendedPermissionPolicy,
+    UnattendedPermissionPolicy,
+};
 use awaken_credential_contract::CredentialObservationState;
 
 mod acquisition;
+mod auth_guides;
 mod catalog;
 mod image_contract;
 mod managed_delivery;
@@ -188,11 +195,53 @@ pub struct AcpCli {
     pub session_persistence: SessionPersistence,
     /// Env key for the CLI's own auto-compaction window, if it exposes one.
     pub context_window_env: Option<&'static str>,
+    /// Wire tool-name charset expected by this CLI's MCP client.
+    pub mcp_wire_tool_name_style: McpWireToolNameStyle,
+    /// How this CLI enters unattended execution mode without interactive prompts.
+    pub unattended_permission_policy: StaticUnattendedPermissionPolicy,
+    /// Normalized channel for unified semantic `reasoning_effort`, if supported.
+    pub reasoning_effort_channel: ReasoningEffortChannel,
+    /// Declarative, secret-free onboarding guides for local and cloud deployments.
+    pub auth_setup_guides: &'static [StaticAuthSetupGuide],
     /// Static non-secret env defaults for this CLI (lowest precedence).
     pub env: &'static [(&'static str, &'static str)],
 }
 
 impl AcpCli {
+    /// Project this static catalog row into its secret-free wire descriptor.
+    #[must_use]
+    pub fn descriptor(self) -> AcpBackendDescriptor {
+        AcpBackendDescriptor {
+            backend_ref: format!("acp:{}", self.id),
+            cli_id: self.id.to_owned(),
+            display_name: self.display_name.to_owned(),
+            description: self.description.to_owned(),
+            model_api_dialects: self
+                .model_api_dialects
+                .iter()
+                .map(|dialect| (*dialect).to_owned())
+                .collect(),
+            supports_api_key_delivery: self.model_delivery.is_some(),
+            mcp_client_credential_injection: self.mcp_client_credential_injection,
+            mcp_wire_tool_name_style: self.mcp_wire_tool_name_style,
+            unattended_permission_policy: self.unattended_permission_policy.to_owned_policy(),
+            reasoning_effort_option_id: self
+                .reasoning_effort_channel
+                .option_id()
+                .map(str::to_owned),
+            supports_context_window: self.context_window_env.is_some()
+                || matches!(
+                    self.managed_provider_config.map(|cfg| cfg.codec),
+                    Some(ManagedProviderConfigCodec::OpenCode { .. })
+                ),
+            image_baked: !self.image_requirements.is_empty(),
+            auth_setup_guides: self
+                .auth_setup_guides
+                .iter()
+                .map(|guide| guide.to_owned_guide())
+                .collect(),
+        }
+    }
     /// Whether this exact adapter row admits a process-private MCP credential
     /// on its typed ACP `session/new` HTTP field.
     #[must_use]
@@ -302,6 +351,36 @@ pub fn acp_cli(id: &str) -> Option<&'static AcpCli> {
     known_acp_clis().iter().find(|c| c.id == id)
 }
 
+/// Secret-free descriptors for every known ACP CLI, in canonical catalog order.
+#[must_use]
+pub fn acp_backend_descriptors() -> Vec<AcpBackendDescriptor> {
+    known_acp_clis()
+        .iter()
+        .map(|cli| cli.descriptor())
+        .collect()
+}
+
+/// Look up one secret-free ACP backend descriptor by either `cli_id` (`"agy"`)
+/// or full `backend_ref` (`"acp:agy"`).
+#[must_use]
+pub fn acp_backend_descriptor(id_or_ref: &str) -> Option<AcpBackendDescriptor> {
+    let id = id_or_ref.strip_prefix("acp:").unwrap_or(id_or_ref);
+    acp_cli(id).map(|cli| cli.descriptor())
+}
+
+/// Resolve the MCP wire tool-name charset required by an ACP `backend_ref`
+/// (e.g. `"acp:agy"` -> `Underscore`, `"acp:gemini"` -> `Underscore`,
+/// `"acp:codex"` -> `Dotted`). Non-ACP or unknown backends default to `Dotted`.
+#[must_use]
+pub fn mcp_wire_tool_name_style_for_backend(backend_ref: &str) -> McpWireToolNameStyle {
+    let Some(id) = backend_ref.strip_prefix("acp:") else {
+        return McpWireToolNameStyle::Dotted;
+    };
+    acp_cli(id)
+        .map(|cli| cli.mcp_wire_tool_name_style)
+        .unwrap_or(McpWireToolNameStyle::Dotted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,6 +427,81 @@ mod tests {
                 admitted
             );
         }
+    }
+
+    #[test]
+    fn every_known_acp_cli_projects_complete_auth_guides_and_wire_policies() {
+        let descriptors = acp_backend_descriptors();
+        let ids: Vec<&str> = descriptors.iter().map(|d| d.cli_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "claude", "codex", "gemini", "opencode", "hermes", "agy", "openclaw"
+            ]
+        );
+        for d in &descriptors {
+            assert_eq!(d.backend_ref, format!("acp:{}", d.cli_id));
+            assert!(
+                !d.auth_setup_guides.is_empty(),
+                "{} must declare at least one onboarding guide",
+                d.cli_id
+            );
+            assert_eq!(acp_backend_descriptor(&d.backend_ref).as_ref(), Some(d));
+            assert_eq!(acp_backend_descriptor(&d.cli_id).as_ref(), Some(d));
+            for guide in &d.auth_setup_guides {
+                assert!(!guide.title.is_empty());
+                assert!(!guide.steps.is_empty());
+                if let Some(hint) = &guide.artifact_hint {
+                    assert!(hint.additional_properties_allowed);
+                    assert!(!hint.required_fields.is_empty());
+                    assert!(!hint.default_paths.is_empty());
+                }
+            }
+        }
+        assert_eq!(
+            mcp_wire_tool_name_style_for_backend("acp:agy"),
+            McpWireToolNameStyle::Underscore
+        );
+        assert_eq!(
+            mcp_wire_tool_name_style_for_backend("acp:gemini"),
+            McpWireToolNameStyle::Underscore
+        );
+        assert_eq!(
+            mcp_wire_tool_name_style_for_backend("acp:codex"),
+            McpWireToolNameStyle::Dotted
+        );
+        assert_eq!(
+            mcp_wire_tool_name_style_for_backend("genai"),
+            McpWireToolNameStyle::Dotted
+        );
+        let agy = acp_backend_descriptor("acp:agy").unwrap();
+        assert_eq!(
+            agy.reasoning_effort_option_id.as_deref(),
+            Some("thought_level")
+        );
+        assert_eq!(
+            agy.unattended_permission_policy,
+            UnattendedPermissionPolicy::LaunchArgs
+        );
+        assert!(!agy.image_baked);
+        let codex = acp_backend_descriptor("acp:codex").unwrap();
+        assert_eq!(
+            codex.reasoning_effort_option_id.as_deref(),
+            Some("reasoning_effort")
+        );
+        assert_eq!(
+            codex.unattended_permission_policy,
+            UnattendedPermissionPolicy::SessionMode {
+                mode_id: "agent-full-access".into()
+            }
+        );
+        assert!(codex.image_baked);
+        let openclaw = acp_backend_descriptor("acp:openclaw").unwrap();
+        assert!(openclaw.supports_api_key_delivery);
+        assert_eq!(
+            openclaw.model_api_dialects,
+            vec!["open_ai_chat".to_string(), "anthropic_messages".to_string()]
+        );
     }
 }
 

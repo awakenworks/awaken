@@ -17,11 +17,16 @@ mod instructions;
 mod session_blob;
 
 pub use acp_cli::{
-    AcpAcquisition, AcpCli, AcpImageRequirement, BackendModelInterface, CredentialArtifactCodec,
-    CredentialArtifactRequirement, CredentialArtifactSpec, ManagedCredentialDelivery,
-    ManagedModelInterface, ManagedProviderConfigCodec, ManagedProviderConfigDelivery,
-    ModelDelivery, ProviderServerToolRefusal, SessionKey, SessionPersistence, acp_cli,
+    AcpAcquisition, AcpBackendDescriptor, AcpCli, AcpImageRequirement, AuthArtifactHint,
+    AuthSetupGuide, AuthSetupMode, AuthSetupStep, BackendModelInterface, CredentialArtifactCodec,
+    CredentialArtifactRequirement, CredentialArtifactSpec, DeploymentScope,
+    ManagedCredentialDelivery, ManagedModelInterface, ManagedProviderConfigCodec,
+    ManagedProviderConfigDelivery, McpWireToolNameStyle, ModelDelivery, ProviderServerToolRefusal,
+    ReasoningEffortChannel, SessionKey, SessionPersistence, StaticAuthArtifactHint,
+    StaticAuthSetupGuide, StaticAuthSetupStep, StaticUnattendedPermissionPolicy,
+    UnattendedPermissionPolicy, acp_backend_descriptor, acp_backend_descriptors, acp_cli,
     image_runtime_contract_json, known_acp_clis, known_acp_publication_capabilities,
+    mcp_wire_tool_name_style_for_backend,
 };
 pub use adapter_policy::acp_adapter_policy;
 pub use discovery_spec::{

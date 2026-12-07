@@ -1126,6 +1126,31 @@ export interface DefaultProtocolEndpoint {
   [k: string]: unknown;
 }
 /**
+ * Secret-free onboarding guide attached to one [`ProviderDriverDescriptor`].
+ *
+ * This interface was referenced by the generated JSON Schema
+ * via the `definition` "ProviderAuthSetupGuide".
+ */
+export interface ProviderAuthSetupGuide {
+  auth_method: ProviderAuthMethod;
+  expiry_note?: string | null;
+  steps: ProviderAuthSetupStep[];
+  summary: string;
+  title: string;
+  [k: string]: unknown;
+}
+/**
+ * One operator instruction step inside a [`ProviderAuthSetupGuide`].
+ *
+ * This interface was referenced by the generated JSON Schema
+ * via the `definition` "ProviderAuthSetupStep".
+ */
+export interface ProviderAuthSetupStep {
+  command?: string | null;
+  instruction: string;
+  [k: string]: unknown;
+}
+/**
  * This interface was referenced by the generated JSON Schema
  * via the `definition` "ProviderConfigurationField".
  */
@@ -1560,6 +1585,7 @@ export interface ProviderConnectionView {
  */
 export interface ProviderDriverDescriptor {
   auth_methods: ProviderAuthMethod[];
+  auth_setup_guides?: ProviderAuthSetupGuide[];
   configuration_fields: ProviderConfigurationField[];
   default_endpoints: DefaultProtocolEndpoint[];
   display_name: string;

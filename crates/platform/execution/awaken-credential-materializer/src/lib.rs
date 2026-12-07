@@ -17,6 +17,7 @@ use awaken_credential_contract::CredentialEnvelopeValidation;
 mod credential_artifact;
 mod http_credential;
 mod inference;
+mod oauth_artifact_import;
 mod platform_egress;
 mod platform_relay;
 mod secret_broker;
@@ -30,8 +31,10 @@ impl awaken_runtime_contract::llm::DeltaSink for NoopDeltaSink {
     async fn on_text(&self, _: &str) {}
 }
 
+pub use credential_artifact::artifact_input_schema;
 pub use http_credential::materialized_http_credential;
 pub use inference::CredentialInferenceMaterializer;
+pub use oauth_artifact_import::{ArtifactDecodeError, decode_oauth_artifact};
 pub use platform_egress::{
     MediatedMcpRoute, PlatformMcpEgressAllocation, PlatformMcpEgressProvisioner,
     PlatformMcpEgressRequest,

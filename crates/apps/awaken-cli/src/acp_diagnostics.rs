@@ -1,3 +1,6 @@
+// @formal surface exclude=secret_boundary
+// @formal reason: Read-only ACP discovery and secret-free descriptor/schema diagnostics; never opens or materializes credentials.
+// @formal owner crates/platform/execution/awaken-credential-materializer/src/credential_artifact.rs
 //! Read-only discovery and prompt-free inspection of already prepared ACP agents.
 use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
 
@@ -106,10 +109,29 @@ pub async fn local_acp_diagnostics_with_options(
 }
 
 fn diagnostic_rows(observations: &[AcpHostObservation]) -> Vec<serde_json::Value> {
+    let catalog_descriptors = awaken_acp_catalog::acp_backend_descriptors();
     observations
         .iter()
         .filter_map(|observation| {
             let cli = acp_cli(&observation.cli_id)?;
+            let descriptor = catalog_descriptors
+                .iter()
+                .find(|entry| entry.identity().1 == observation.cli_id)
+                .and_then(|entry| {
+                    awaken_acp_catalog::acp_backend_descriptor(entry.identity().0)
+                        .filter(|resolved| resolved == entry)
+                });
+            let artifact_schemas: Vec<serde_json::Value> = descriptor
+                .iter()
+                .flat_map(|entry| entry.auth_setup_guides.iter())
+                .filter_map(|guide| guide.artifact_hint.as_ref())
+                .map(|hint| {
+                    serde_json::json!({
+                        "codec": hint.codec,
+                        "schema": awaken_credential_materializer::artifact_input_schema(hint.codec),
+                    })
+                })
+                .collect();
             Some(serde_json::json!({
                 "id":observation.cli_id, "name":observation.display_name,
                 "supported":true, "detected":observation.detected(),
@@ -117,6 +139,11 @@ fn diagnostic_rows(observations: &[AcpHostObservation]) -> Vec<serde_json::Value
                 "login_state":observation.credential_state.map(credential_state_name),
                 "reason_code":observation.reason_code,
                 "remediation":cli.remediation(observation.reason_code.as_deref()),
+                "descriptor":descriptor,
+                "mcp_wire_tool_name_style":awaken_acp_catalog::mcp_wire_tool_name_style_for_backend(
+                    &format!("acp:{}", observation.cli_id)
+                ),
+                "artifact_schemas":artifact_schemas,
             }))
         })
         .collect()

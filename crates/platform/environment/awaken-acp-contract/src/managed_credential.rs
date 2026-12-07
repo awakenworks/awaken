@@ -4,10 +4,14 @@
 //! this description without importing the process executor or duplicating its
 //! catalog decision.
 
+use serde::{Deserialize, Serialize};
+
 /// Provider-owned credential artifact codecs supported by managed launch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CredentialArtifactCodec {
     CodexAuthJson,
+    AgyOAuthJson,
 }
 
 /// One managed artifact selected from an ACP CLI profile.

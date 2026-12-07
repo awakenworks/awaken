@@ -73,7 +73,7 @@ fn catalog_datum_not_adapter_id_drives_process_private_mcp_auth() {
             })
             .map(|cli| cli.id)
             .collect::<Vec<_>>(),
-        ["claude", "codex"]
+        ["claude", "codex", "agy"]
     );
 
     let mut renamed_declared = *acp_cli("claude").expect("declared row");
@@ -186,6 +186,7 @@ fn registry_holds_the_known_clis_and_unknown_fails_closed() {
     assert!(acp_cli("gemini").is_some());
     assert!(acp_cli("opencode").is_some());
     assert!(acp_cli("hermes").is_some());
+    assert!(acp_cli("agy").is_some());
     assert!(acp_cli("no_such_cli").is_none());
 }
 
@@ -378,6 +379,19 @@ fn backend_owned_model_projection_is_catalog_driven_and_secret_free() {
         .try_project(&exact, None, &[])
         .unwrap_err();
     assert_eq!(error.0, "backend_exact_model_unsupported: opencode", "B5");
+
+    let agy = acp_cli("agy")
+        .unwrap()
+        .try_project(&exact, None, &[])
+        .unwrap();
+    assert_eq!(
+        agy.session_config_options,
+        vec![awaken_protocol_acp::SessionConfigOptionSelection {
+            config_id: "model".into(),
+            value: "model-x".into(),
+        }],
+        "B6"
+    );
 }
 
 // ── Property tests over EVERY catalog row ────────────────────────────────────

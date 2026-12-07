@@ -27,7 +27,11 @@ fn every_catalog_route_delivers_once_and_declares_its_identity_exception() {
             launch.identity = identity;
             launch.project_instructions(cli.instructions, TEXT).unwrap();
             let file = launch.bind_instructions_file("/session/private").unwrap();
-            if cli.id == "gemini" && identity == AcpLaunchIdentity::BackendOwned {
+            if matches!(
+                cli.instructions.append,
+                Some(awaken_acp_catalog::InstructionsChannel::HomeFile { .. })
+            ) && identity == AcpLaunchIdentity::BackendOwned
+            {
                 assert_eq!(
                     launch.instructions.placement(),
                     InstructionsPlacement::FirstPrompt {
@@ -78,6 +82,16 @@ fn every_catalog_route_delivers_once_and_declares_its_identity_exception() {
                         .iter()
                         .any(|entry| entry.name == "HERMES_ENVIRONMENT_HINT"
                             && entry.value == pc::EnvValue::Inline { value: TEXT.into() })
+                );
+            }
+            if cli.id == "agy" {
+                assert_eq!(
+                    launch.instructions.session_meta(),
+                    Some(&serde_json::json!({"append": TEXT}))
+                );
+                assert_eq!(
+                    launch.instructions.session_meta_namespace(),
+                    Some("antigravity")
                 );
             }
         }

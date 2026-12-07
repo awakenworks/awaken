@@ -8,10 +8,110 @@
 //! Hermes must select its model before new/load registers the ACP MCP toolsets.
 
 use crate::{AcpLaunch, AcpLaunchIdentity, OpenError};
-use awaken_acp_catalog::{AcpCli, ManagedProviderConfigCodec};
+use awaken_acp_catalog::{AcpCli, ManagedProviderConfigCodec, ManagedProviderConfigDelivery};
 use awaken_provisioning_contract::EnvValue;
 
+/// Single-pass rendered managed provider route for one ACP CLI.
+///
+/// Both the process environment JSON (`config.config_env`) and any startup
+/// config file (`.codex/config.toml`, `config.yaml`) derive from one codec
+/// projection so route keys and context-window limits cannot drift.
+pub(super) struct RenderedManagedProviderConfig {
+    pub(super) env_json: String,
+    pub(super) startup_file: Option<ProviderConfigFile>,
+}
+
+pub(super) fn render_managed_provider_config(
+    config: ManagedProviderConfigDelivery,
+    base_url: &str,
+    model: &str,
+    context_window: Option<u64>,
+    native_web_search: bool,
+) -> Result<RenderedManagedProviderConfig, OpenError> {
+    let invalid = || OpenError("managed_provider_config_invalid: startup encoding".into());
+    match config.codec {
+        ManagedProviderConfigCodec::Codex => {
+            let route = serde_json::json!({
+                "name": "Awaken managed provider",
+                "base_url": base_url,
+                "wire_api": config.wire_api,
+                "requires_openai_auth": config.requires_openai_auth,
+                "supports_standalone_web_search": native_web_search,
+            });
+            let mut providers = serde_json::Map::new();
+            providers.insert(config.provider_id.to_string(), route);
+            let mut document = serde_json::json!({
+                "model": model,
+                "model_provider": config.provider_id,
+                "model_providers": providers,
+            });
+            if native_web_search {
+                document["web_search"] = serde_json::json!("live");
+            }
+            let env_json = serde_json::to_string(&document)
+                .map_err(|error| OpenError(format!("managed_provider_config_invalid: {error}")))?;
+            let contents = toml::to_string(&document).map_err(|_| invalid())?;
+            Ok(RenderedManagedProviderConfig {
+                env_json,
+                startup_file: Some(ProviderConfigFile {
+                    relative_path: ".codex/config.toml",
+                    contents,
+                }),
+            })
+        }
+        ManagedProviderConfigCodec::Hermes => {
+            let document = serde_json::json!({
+                "model": { "default": model, "provider": config.provider_id },
+            });
+            let env_json = serde_json::to_string(&document)
+                .map_err(|error| OpenError(format!("managed_provider_config_invalid: {error}")))?;
+            Ok(RenderedManagedProviderConfig {
+                env_json: env_json.clone(),
+                startup_file: Some(ProviderConfigFile {
+                    relative_path: "config.yaml",
+                    contents: env_json,
+                }),
+            })
+        }
+        ManagedProviderConfigCodec::OpenCode {
+            provider_package,
+            credential_env,
+        } => {
+            let mut model_entry = serde_json::json!({ "name": model });
+            if let Some(window) = context_window {
+                model_entry["limit"] = serde_json::json!({ "context": window });
+            }
+            let mut models = serde_json::Map::new();
+            models.insert(model.to_string(), model_entry);
+            let mut providers = serde_json::Map::new();
+            providers.insert(
+                config.provider_id.to_string(),
+                serde_json::json!({
+                    "npm": provider_package,
+                    "name": "Awaken managed provider",
+                    "options": {
+                        "baseURL": base_url,
+                        "apiKey": format!("{{env:{credential_env}}}"),
+                    },
+                    "models": models,
+                }),
+            );
+            let document = serde_json::json!({
+                "model": format!("{}/{}", config.provider_id, model),
+                "provider": providers,
+            });
+            let env_json = serde_json::to_string(&document)
+                .map_err(|error| OpenError(format!("managed_provider_config_invalid: {error}")))?;
+            Ok(RenderedManagedProviderConfig {
+                env_json,
+                startup_file: None,
+            })
+        }
+    }
+}
+
 /// A non-secret provider configuration written before the agent is spawned.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderConfigFile {
     /// Relative to the managed Session's private config home.
     pub relative_path: &'static str,
@@ -161,5 +261,96 @@ mod tests {
             launch.provider_config_file(cli).is_err(),
             "missing route fails before spawn"
         );
+    }
+
+    #[test]
+    fn unified_launch_projection_covers_opencode_context_window_reasoning_effort_and_unattended_policy()
+     {
+        // U1: OpenCode receives `limit.context` in OPENCODE_CONFIG_CONTENT.
+        let opencode = acp_cli("opencode").unwrap();
+        let oc_model = ResolvedModel::managed(
+            "https://api.deepseek.com/v1",
+            "deepseek-chat",
+            Some(crate::ProcessSecretRequirement::new("secret://ds")),
+            None,
+        );
+        let oc_launch = AcpLaunch::from_catalog(opencode, &oc_model, Some(131_072), &[]).unwrap();
+        let oc_cfg = oc_launch
+            .env
+            .iter()
+            .find_map(|entry| (entry.name == "OPENCODE_CONFIG_CONTENT").then_some(&entry.value))
+            .and_then(|value| match value {
+                EnvValue::Inline { value } => Some(value.as_str()),
+                _ => None,
+            })
+            .expect("OPENCODE_CONFIG_CONTENT present");
+        let parsed: serde_json::Value = serde_json::from_str(oc_cfg).unwrap();
+        assert_eq!(
+            parsed["provider"]["awaken-managed"]["models"]["deepseek-chat"]["limit"]["context"],
+            131_072,
+            "U1 context_window projected into OpenCode model limit"
+        );
+
+        // U2: unified reasoning_effort projects to `thought_level` on AGY and
+        // `reasoning_effort` on Codex without clobbering explicit overrides.
+        let agy = acp_cli("agy").unwrap();
+        let cap = awaken_protocol_acp::AcpCapabilityExpectation {
+            adapter_id: "agy".into(),
+            adapter_version: "1.5.25".into(),
+            fingerprint: "fp".into(),
+        };
+        let agy_model = ResolvedModel::BackendOwned {
+            model_selection: awaken_runtime_contract::resolved::BackendModelSelection::Exact,
+            model: "gemini-4-carbon".into(),
+            capability: cap,
+            session_configuration: Default::default(),
+        };
+        let mut agy_launch = AcpLaunch::from_catalog(agy, &agy_model, None, &[]).unwrap();
+        agy_launch.project_reasoning_effort(agy, "low");
+        agy_launch.project_reasoning_effort(agy, "high"); // must not overwrite
+        agy_launch.project_unattended_mode(agy); // LaunchArgs -> no session_mode
+        assert!(agy_launch.session_mode.is_none());
+        assert!(
+            agy_launch
+                .session_config_options
+                .iter()
+                .any(|o| o.config_id == "thought_level" && o.value == "low"),
+            "U2 AGY maps unified reasoning_effort to thought_level"
+        );
+        assert!(
+            !agy_launch
+                .session_config_options
+                .iter()
+                .any(|o| o.config_id == "thought_level" && o.value == "high"),
+            "U2 explicit option is preserved"
+        );
+
+        // U3: Claude unattended policy maps to SessionMode("bypassPermissions").
+        let claude = acp_cli("claude").unwrap();
+        let claude_model = ResolvedModel::managed(
+            "https://api.anthropic.com/v1",
+            "claude-sonnet-4-5",
+            Some(crate::ProcessSecretRequirement::new("secret://ant")),
+            None,
+        );
+        let mut claude_launch =
+            AcpLaunch::from_catalog(claude, &claude_model, Some(200_000), &[]).unwrap();
+        claude_launch.project_unattended_mode(claude);
+        assert_eq!(
+            claude_launch.session_mode.as_deref(),
+            Some("bypassPermissions")
+        );
+
+        // U4: OpenClaw managed launch injects OPENAI_BASE_URL + OPENAI_MODEL + ProcessSecret.
+        let openclaw = acp_cli("openclaw").unwrap();
+        let openclaw_launch = AcpLaunch::from_catalog(openclaw, &oc_model, None, &[]).unwrap();
+        assert_eq!(openclaw_launch.argv, vec!["openclaw", "acp"]);
+        assert!(
+            openclaw_launch
+                .env
+                .iter()
+                .any(|e| e.name == "OPENAI_BASE_URL")
+        );
+        assert!(openclaw_launch.env.iter().any(|e| e.name == "OPENAI_MODEL"));
     }
 }

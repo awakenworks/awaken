@@ -1,3 +1,6 @@
+// @formal surface exclude=authorization
+// @formal reason: Pure static ACP CLI catalog rows; runtime authorization and tool permission enforcement live in awaken-run-executor-acp and awaken-protocol-acp.
+// @formal owner crates/platform/execution/awaken-run-executor-acp/src/permission.rs
 //! Data-only rows for the external ACP adapter catalog.
 
 #[cfg_attr(not(test), expect(clippy::wildcard_imports))]
@@ -105,6 +108,12 @@ const CLAUDE: AcpCli = AcpCli {
         keyed_by: SessionKey::Cwd,
     },
     context_window_env: Some("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+    mcp_wire_tool_name_style: McpWireToolNameStyle::Dotted,
+    unattended_permission_policy: StaticUnattendedPermissionPolicy::SessionMode(
+        "bypassPermissions",
+    ),
+    reasoning_effort_channel: ReasoningEffortChannel::None,
+    auth_setup_guides: auth_guides::CLAUDE_GUIDES,
     env: &[],
 };
 
@@ -216,6 +225,12 @@ const CODEX: AcpCli = AcpCli {
     // Codex writes rollout files under `sessions/`, keyed by an internal id.
     session_persistence: SessionPersistence::None,
     context_window_env: None,
+    mcp_wire_tool_name_style: McpWireToolNameStyle::Dotted,
+    unattended_permission_policy: StaticUnattendedPermissionPolicy::SessionMode(
+        "agent-full-access",
+    ),
+    reasoning_effort_channel: ReasoningEffortChannel::SessionConfigOption("reasoning_effort"),
+    auth_setup_guides: auth_guides::CODEX_GUIDES,
     env: &[],
 };
 
@@ -313,6 +328,10 @@ const GEMINI: AcpCli = AcpCli {
         keyed_by: SessionKey::InternalId,
     },
     context_window_env: None,
+    mcp_wire_tool_name_style: McpWireToolNameStyle::Underscore,
+    unattended_permission_policy: StaticUnattendedPermissionPolicy::None,
+    reasoning_effort_channel: ReasoningEffortChannel::None,
+    auth_setup_guides: auth_guides::GEMINI_GUIDES,
     env: &[],
 };
 
@@ -417,6 +436,10 @@ const OPENCODE: AcpCli = AcpCli {
         keyed_by: SessionKey::InternalId,
     },
     context_window_env: None,
+    mcp_wire_tool_name_style: McpWireToolNameStyle::Dotted,
+    unattended_permission_policy: StaticUnattendedPermissionPolicy::None,
+    reasoning_effort_channel: ReasoningEffortChannel::None,
+    auth_setup_guides: auth_guides::OPENCODE_GUIDES,
     env: &[
         ("OPENCODE_DISABLE_AUTOUPDATE", "true"),
         ("OPENCODE_DISABLE_DEFAULT_PLUGINS", "true"),
@@ -513,11 +536,190 @@ const HERMES: AcpCli = AcpCli {
     session_export_excludes: &[".env"],
     session_persistence: SessionPersistence::None,
     context_window_env: Some("HERMES_CONTEXT_WINDOW"),
+    mcp_wire_tool_name_style: McpWireToolNameStyle::Dotted,
+    unattended_permission_policy: StaticUnattendedPermissionPolicy::None,
+    reasoning_effort_channel: ReasoningEffortChannel::None,
+    auth_setup_guides: auth_guides::HERMES_GUIDES,
+    env: &[],
+};
+
+// Google Antigravity CLI (`agy`) exposes a native ACP stdio server (`agy acp --stdio`)
+// with backend-owned Google/Antigravity login, negotiated `model`/`mode`/`thought_level`
+// session config options, HTTP MCP client credential injection, and namespaced
+// `_meta.antigravity.systemPrompt.append` instruction delivery. Because `agy` does not
+// expose a `bypassPermissions` / `agent-full-access` ACP session mode, unattended host
+// runs launch with `--dangerously-skip-permissions` while Awaken enforces sandbox and
+// MCP server-side authorization boundaries. It is a host-installed binary (not baked
+// into container images via npm/pip).
+const AGY: AcpCli = AcpCli {
+    id: "agy",
+    display_name: "Antigravity CLI",
+    description: "Google Antigravity CLI via its native ACP mode. Reads AGENTS.md.",
+    acquisition: AcpAcquisition::Direct {
+        executable: "agy",
+        args: &["acp", "--stdio", "--dangerously-skip-permissions"],
+    },
+    discovery: AcpDiscoverySpec {
+        npm_package: None,
+        version: AcpProbeCommand {
+            executable: "agy",
+            args: &["--version"],
+        },
+        minimum_version: AcpVersion::new(1, 5, 0),
+        login: AcpLoginProbe {
+            command: AcpProbeCommand {
+                executable: "agy",
+                args: &["models"],
+            },
+            rules: &[
+                AcpLoginRule {
+                    predicate: AcpProbePredicate::CombinedOutputContains("not logged in"),
+                    state: CredentialObservationState::LoginRequired,
+                    reason_code: "acp_login_required",
+                },
+                AcpLoginRule {
+                    predicate: AcpProbePredicate::CombinedOutputContains("login required"),
+                    state: CredentialObservationState::LoginRequired,
+                    reason_code: "acp_login_required",
+                },
+                AcpLoginRule {
+                    predicate: AcpProbePredicate::CombinedOutputContains("unauthenticated"),
+                    state: CredentialObservationState::LoginRequired,
+                    reason_code: "acp_login_required",
+                },
+                AcpLoginRule {
+                    predicate: AcpProbePredicate::ExitSuccess,
+                    state: CredentialObservationState::Available,
+                    reason_code: "acp_login_available",
+                },
+            ],
+            remediation: "Run `agy acp --login` or `agy` and complete the Antigravity login flow.",
+        },
+        install_remediation: "Install the Antigravity CLI (`agy`) on PATH, then rerun discovery.",
+    },
+    host_executable_env: None,
+    runtime_version_args: None,
+    incompatible_versions: &[],
+    image_requirements: &[],
+    container_argv: &["agy", "acp", "--stdio", "--dangerously-skip-permissions"],
+    container_probe_argv: None,
+    capability_probe_auth_method_id: None,
+    model_delivery: None,
+    model_api_dialects: &[],
+    backend_model_interface: BackendModelInterface::SessionConfigOption { config_id: "model" },
+    managed_model_interface: ManagedModelInterface::Environment,
+    managed_credential_delivery: ManagedCredentialDelivery::ProcessSecret,
+    managed_provider_config: None,
+    auth_method_id: None,
+    mcp_client_credential_injection: true,
+    supports_tool_aliases: false,
+    instructions: InstructionsDelivery {
+        replace: None,
+        append: Some(InstructionsChannel::NamespacedSessionMetaSystemPrompt {
+            namespace: "antigravity",
+        }),
+    },
+    config_home_env: None,
+    config_home_aliases: &[],
+    memory_entrypoint: "AGENTS.md",
+    session_export_excludes: &[],
+    session_persistence: SessionPersistence::None,
+    context_window_env: None,
+    mcp_wire_tool_name_style: McpWireToolNameStyle::Underscore,
+    unattended_permission_policy: StaticUnattendedPermissionPolicy::LaunchArgs,
+    reasoning_effort_channel: ReasoningEffortChannel::SessionConfigOption("thought_level"),
+    auth_setup_guides: auth_guides::AGY_GUIDES,
+    env: &[],
+};
+
+// OpenClaw exposes a native ACP bridge (`openclaw acp`) backed by its Gateway
+// and auth-profile store (`~/.openclaw/openclaw.json`). Installed on host PATH
+// (not baked into the default npm/pip worker image).
+const OPENCLAW: AcpCli = AcpCli {
+    id: "openclaw",
+    display_name: "OpenClaw",
+    description: "OpenClaw via its native ACP bridge (`openclaw acp`). Reads AGENTS.md.",
+    acquisition: AcpAcquisition::Direct {
+        executable: "openclaw",
+        args: &["acp"],
+    },
+    discovery: AcpDiscoverySpec {
+        npm_package: None,
+        version: AcpProbeCommand {
+            executable: "openclaw",
+            args: &["--version"],
+        },
+        minimum_version: AcpVersion::new(2026, 4, 0),
+        login: AcpLoginProbe {
+            command: AcpProbeCommand {
+                executable: "openclaw",
+                args: &["models", "status", "--json"],
+            },
+            rules: &[
+                AcpLoginRule {
+                    predicate: AcpProbePredicate::CombinedOutputContains(
+                        "\"missingProvidersInUse\": [\n",
+                    ),
+                    state: CredentialObservationState::LoginRequired,
+                    reason_code: "acp_login_required",
+                },
+                AcpLoginRule {
+                    predicate: AcpProbePredicate::CombinedOutputContains("not logged in"),
+                    state: CredentialObservationState::LoginRequired,
+                    reason_code: "acp_login_required",
+                },
+                AcpLoginRule {
+                    predicate: AcpProbePredicate::ExitSuccess,
+                    state: CredentialObservationState::Available,
+                    reason_code: "acp_login_available",
+                },
+            ],
+            remediation: "Run `openclaw configure` or `openclaw models auth` on the worker host.",
+        },
+        install_remediation: "Install OpenClaw (`openclaw`) on PATH, then rerun discovery.",
+    },
+    host_executable_env: None,
+    runtime_version_args: None,
+    incompatible_versions: &[],
+    image_requirements: &[],
+    container_argv: &["openclaw", "acp"],
+    container_probe_argv: None,
+    capability_probe_auth_method_id: None,
+    model_delivery: Some(ModelDelivery {
+        base_url: "OPENAI_BASE_URL",
+        model: "OPENAI_MODEL",
+        credential_env: &["OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+        aliases: &[],
+    }),
+    model_api_dialects: &["open_ai_chat", "anthropic_messages"],
+    backend_model_interface: BackendModelInterface::Unsupported,
+    managed_model_interface: ManagedModelInterface::Environment,
+    managed_credential_delivery: ManagedCredentialDelivery::ProcessSecret,
+    managed_provider_config: None,
+    auth_method_id: None,
+    mcp_client_credential_injection: false,
+    supports_tool_aliases: false,
+    instructions: InstructionsDelivery {
+        replace: None,
+        append: Some(InstructionsChannel::HomeFile {
+            relative_path: "AGENTS.md",
+        }),
+    },
+    config_home_env: Some("OPENCLAW_STATE_DIR"),
+    config_home_aliases: &[],
+    memory_entrypoint: "AGENTS.md",
+    session_export_excludes: &["auth-profiles.json", "openclaw.json"],
+    session_persistence: SessionPersistence::None,
+    context_window_env: None,
+    mcp_wire_tool_name_style: McpWireToolNameStyle::Dotted,
+    unattended_permission_policy: StaticUnattendedPermissionPolicy::None,
+    reasoning_effort_channel: ReasoningEffortChannel::None,
+    auth_setup_guides: auth_guides::OPENCLAW_GUIDES,
     env: &[],
 };
 
 /// The known ACP CLIs. Adding one is a row here — never a branch elsewhere.
 #[must_use]
 pub fn known_acp_clis() -> &'static [AcpCli] {
-    &[CLAUDE, CODEX, GEMINI, OPENCODE, HERMES]
+    &[CLAUDE, CODEX, GEMINI, OPENCODE, HERMES, AGY, OPENCLAW]
 }

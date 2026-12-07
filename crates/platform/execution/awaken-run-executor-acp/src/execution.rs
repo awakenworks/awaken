@@ -953,6 +953,10 @@ impl AcpRunExecutor {
             config.session_mode = session.session_mode.clone();
             config.tool_aliases = session.tool_aliases.clone();
             config.system_prompt = session.instructions.session_meta().cloned();
+            config.system_prompt_namespace = session
+                .instructions
+                .session_meta_namespace()
+                .map(str::to_string);
             let instructions_observer = launch_sink.map(|sink| {
                 instructions::InstructionsLaunchObserver::new(sink, &session.instructions)
             });

@@ -19,6 +19,7 @@ pub struct AcpImageRequirement {
 pub fn image_runtime_contract_json() -> Result<String, serde_json::Error> {
     let runtimes = known_acp_clis()
         .iter()
+        .filter(|cli| !cli.image_requirements.is_empty())
         .map(|cli| {
             let mut executables = std::collections::BTreeSet::new();
             if let Some(executable) = cli.container_argv.first() {
@@ -70,8 +71,20 @@ mod tests {
             serde_json::from_str(&image_runtime_contract_json().expect("generate contract"))
                 .expect("generated JSON parses");
         let runtimes = contract["runtimes"].as_array().expect("runtime rows");
-        assert_eq!(runtimes.len(), known_acp_clis().len(), "I1");
+        let image_backed = known_acp_clis()
+            .iter()
+            .filter(|cli| !cli.image_requirements.is_empty())
+            .collect::<Vec<_>>();
+        assert_eq!(runtimes.len(), image_backed.len(), "I1");
         for cli in known_acp_clis() {
+            if cli.image_requirements.is_empty() {
+                assert!(
+                    runtimes.iter().all(|runtime| runtime["id"] != cli.id),
+                    "I3: host-only row {} must not appear in container image contract",
+                    cli.id
+                );
+                continue;
+            }
             let image = runtimes
                 .iter()
                 .find(|runtime| runtime["id"] == cli.id)
