@@ -113,6 +113,10 @@ fi
 #       Library-only PostgreSQL release migration profile exporters
 #                     (`migration_profiles.rs`, `release_profile.rs`) — exported for
 #                     downstream release verification, never called by HTTP routes.
+#       Library-only downstream-embedder OAuth credential artifact import codec
+#                     (`awaken-credential-materializer/src/oauth_artifact_import.rs`) —
+#                     exported for downstream Vault ingestion facades, never called
+#                     by served HTTP routes; covered by crate unit tests.
 #       protocol-acp/error.rs   the provider-error taxonomy (auth/rate-limit/…)
 #                      only fires on a REAL CLI's output; the fake CLI cannot
 #                      inject provider text, so it is unit-tested, not e2e.

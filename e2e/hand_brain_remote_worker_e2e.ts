@@ -82,15 +82,24 @@ function ensureContainerImage(): void {
   });
 }
 
-function managedContainerIds(): Set<string> {
+function managedContainerIds(ownerPids?: readonly number[]): Set<string> {
   if (!CONTAINER) return new Set();
   const result = spawnSync(
     TIER,
-    ['ps', '-a', '--filter', 'label=awaken.sandbox=1', '--format', '{{.ID}}'],
+    ['ps', '-a', '--filter', 'label=awaken.sandbox=1', '--format', '{{.ID}} {{.Label "awaken.sandbox.owner"}}'],
     { encoding: 'utf8' },
   );
   assert.equal(result.status, 0, `${TIER} lists awaken-managed containers`);
-  return new Set(result.stdout.split('\n').filter(Boolean));
+  const prefixes = ownerPids?.map((pid) => `${pid}-`);
+  const ids = new Set<string>();
+  for (const line of result.stdout.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const [id, owner = ''] = trimmed.split(/\s+/u, 2);
+    if (prefixes && !prefixes.some((prefix) => owner.startsWith(prefix))) continue;
+    ids.add(id);
+  }
+  return ids;
 }
 
 async function sendAndObserveDispatch(
@@ -220,7 +229,10 @@ export async function runRemoteWorkerScenario(
     });
     const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: BASE });
     const calc = { name: 'calc', type: 'url' as const, url: fixture.url };
-    const initialManagedContainers = managedContainerIds();
+    assert.ok(typeof worker.pid === 'number', 'remote Worker exposes its process id');
+    const workerPids = [worker.pid];
+    const scenarioOwnerPids = typeof cell.pid === 'number' ? [worker.pid, cell.pid] : [worker.pid];
+    const initialManagedContainers = managedContainerIds(scenarioOwnerPids);
 
     if (!resourceOnly) {
       const brain = await client.beta.sessions.create({
@@ -251,7 +263,7 @@ export async function runRemoteWorkerScenario(
       assert.equal(brainDispatch.sandbox_bound, false, `${RULES.brain} durable dispatch has no Sandbox binding`);
       assert.equal(
         CONTAINER
-          ? [...managedContainerIds()].some((id) => !initialManagedContainers.has(id))
+          ? [...managedContainerIds(scenarioOwnerPids)].some((id) => !initialManagedContainers.has(id))
           : childDirectories(path.join(workerStorage, 'sandboxes')).length > 0,
         false,
         `${RULES.brain} creates no Worker Sandbox`,
@@ -291,7 +303,7 @@ export async function runRemoteWorkerScenario(
       );
       assert.equal(handDispatch.sandbox_bound, true, `${RULES.hand} Control persists the Worker-created Sandbox binding`);
       if (CONTAINER) {
-        const created = [...managedContainerIds()].filter((id) => !initialManagedContainers.has(id));
+        const created = [...managedContainerIds(workerPids)].filter((id) => !initialManagedContainers.has(id));
         assert.equal(created.length, 1, `${RULES.hand} one managed Sandbox lives on remote Worker`);
       } else {
         onlyChildDirectory(
@@ -335,7 +347,7 @@ export async function runRemoteWorkerScenario(
         ],
         betas: ['skills-2025-10-02'],
       });
-      const beforeResources = managedContainerIds();
+      const beforeResources = managedContainerIds(workerPids);
       const resourceSession = await client.beta.sessions.create({
         agent: {
           id: 'assistant',
@@ -358,7 +370,7 @@ export async function runRemoteWorkerScenario(
       );
       assert.ok(resourceObservation.events.some((event) =>
         event.type === 'agent.tool_result' && JSON.stringify(event.content).includes(fileBytes.toString())));
-      const resourceContainers = [...managedContainerIds()].filter((id) => !beforeResources.has(id));
+      const resourceContainers = [...managedContainerIds(workerPids)].filter((id) => !beforeResources.has(id));
       assert.equal(resourceContainers.length, 1, 'one resource Session container belongs to the Worker');
       assert.equal(execFileSync(TIER, ['exec', resourceContainers[0], 'cat',
         `/mnt/memory/${memoryName}/fact.md`], { encoding: 'utf8' }), 'REMOTE-WORKER-MEMORY-OK');

@@ -121,7 +121,18 @@ jobs:
           python-version: "3.12"
       - name: Begin build observations
         run: python3 scripts/ci/ci_performance.py begin --label trusted_host_portability --github
+      - name: Check local Rust toolchain
+        id: rust_toolchain_check
+        shell: bash
+        run: |
+          if rustc +1.96.0 --version >/dev/null 2>&1; then
+            rustup default 1.96.0 >/dev/null 2>&1 || true
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        if: steps.rust_toolchain_check.outputs.installed != 'true'
         with:
           toolchain: 1.96.0
       - name: Install cargo-nextest
@@ -148,7 +159,7 @@ jobs:
         with:
           version: 11.6.0
       - name: Install the existing ACP E2E dependencies
-        run: npm ci --prefix e2e
+        run: npm ci --prefix e2e --prefer-offline
       - name: Install workspace Node dependencies
         if: runner.os != 'Windows'
         run: pnpm install --frozen-lockfile
@@ -222,7 +233,20 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
+      - name: Check local Rust toolchain
+        id: rust_toolchain_check
+        shell: bash
+        run: |
+          if rustc +1.96.0 --version >/dev/null 2>&1 \
+            && cargo +1.96.0 clippy --version >/dev/null 2>&1 \
+            && rustfmt +1.96.0 --version >/dev/null 2>&1; then
+            rustup default 1.96.0 >/dev/null 2>&1 || true
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        if: steps.rust_toolchain_check.outputs.installed != 'true'
         with:
           toolchain: 1.96.0
           components: clippy,rustfmt
@@ -261,7 +285,7 @@ jobs:
           # fails before any E2E or cluster effect. Never repair C2 with npm
           # install in CI; update the existing lock in the source change.
           pnpm install --frozen-lockfile
-          npm ci --prefix e2e
+          npm ci --prefix e2e --prefer-offline
           pnpm -C web exec playwright install chromium
       - name: Narrow a pull request's Kani run to its pr tier
         # A pull request runs the pr tier over the packages its changes can

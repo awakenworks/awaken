@@ -1,7 +1,7 @@
 version = 1
 
 # One served-process exclusion policy for E2E and combined reports.
-ignore_filename_regex = '''(awaken-store-conformance|awaken-runtime-examples|awaken-eval|awaken-scenario-host|awaken-protocol-managed-testkit)/|awaken-dispatch/src/memory(\.rs|/)|awaken-work-store/src/inmem\.rs|awaken-config-resolver/src/reference_stores\.rs|awaken-credential-vault/src/repo/in_memory\.rs|awaken-protocol-acp/src/(error|real_acp)\.rs|awaken-protocol-managed/src/test_support\.rs|awaken-session-realization/src/test_support\.rs|awaken-credential-vault/src/test_support\.rs|awaken-file-store/src/test_support\.rs|awaken-coordinator/src/(models|coordinator_persistence)\.rs|awaken-dispatch-erasure/src/runtime_persistence\.rs|awaken-dispatch/src/(object|object_router)\.rs|awaken-file-store/src/object\.rs|awaken-container-contract/src/create_metadata\.rs|awaken-session-executor/src/unavailable_worker\.rs|awaken-work-store/src/postgres_participation\.rs|awaken-session-store/src/postgres/participation\.rs|awaken-dispatch/src/postgres_checkpoint/participation\.rs|awaken-store-postgres/src/recovery\.rs|awaken-store-postgres/src/queries/claimed_resource\.rs|awaken-coordinator/src/runtime_authority/(postgres_claimed|nats_wake|object)\.rs|awaken-process-startup/src/process_stores/postgres_participation\.rs|awaken-session-executor/src/coordination/claimed_persistence\.rs|awaken-session-run-delivery/src/session_dispatch_observer/claimed_persistence\.rs|awaken-session-application/src/activity/claimed_repository\.rs|awaken-session-application/src/construction/claimed_persistence\.rs|awaken-credential-store/src/postgres/claimed_resource\.rs|awaken-credential-store/src/sealed/claimed_read\.rs|awaken-file-store/src/(postgres/claimed_resource|independent_scope)\.rs|awaken-resource-store/src/(postgres/claimed_resource|reference_scope)\.rs|awaken-resource-application/src/execution_sources/claimed_effects\.rs|awaken-dispatch-erasure/src/runtime_authority/claimed_recovery\.rs|awaken-dispatch-http/src/worker_dispatch/session_coordination/claimed_activity\.rs|awaken-session-application-contract/src/claimed_persistence/prepared\.rs|awaken-dispatch-execution/src/worker/(local_authority|operator_input/local|reservation_recovery/local_prepared)\.rs|awaken-dispatch-contract/src/commit_epoch/local_operator\.rs|awaken-session-application-contract/src/worker_lease/local_claimed\.rs|/(migration_profiles|release_profile)\.rs$'''
+ignore_filename_regex = '''(awaken-store-conformance|awaken-runtime-examples|awaken-eval|awaken-scenario-host|awaken-protocol-managed-testkit)/|awaken-dispatch/src/memory(\.rs|/)|awaken-work-store/src/inmem\.rs|awaken-config-resolver/src/reference_stores\.rs|awaken-credential-vault/src/repo/in_memory\.rs|awaken-protocol-acp/src/(error|real_acp)\.rs|awaken-protocol-managed/src/test_support\.rs|awaken-session-realization/src/test_support\.rs|awaken-credential-vault/src/test_support\.rs|awaken-file-store/src/test_support\.rs|awaken-coordinator/src/(models|coordinator_persistence)\.rs|awaken-dispatch-erasure/src/runtime_persistence\.rs|awaken-dispatch/src/(object|object_router)\.rs|awaken-file-store/src/object\.rs|awaken-container-contract/src/create_metadata\.rs|awaken-session-executor/src/unavailable_worker\.rs|awaken-work-store/src/postgres_participation\.rs|awaken-session-store/src/postgres/participation\.rs|awaken-dispatch/src/postgres_checkpoint/participation\.rs|awaken-store-postgres/src/recovery\.rs|awaken-store-postgres/src/queries/claimed_resource\.rs|awaken-coordinator/src/runtime_authority/(postgres_claimed|nats_wake|object)\.rs|awaken-process-startup/src/process_stores/postgres_participation\.rs|awaken-session-executor/src/coordination/claimed_persistence\.rs|awaken-session-run-delivery/src/session_dispatch_observer/claimed_persistence\.rs|awaken-session-application/src/activity/claimed_repository\.rs|awaken-session-application/src/construction/claimed_persistence\.rs|awaken-credential-store/src/postgres/claimed_resource\.rs|awaken-credential-store/src/sealed/claimed_read\.rs|awaken-file-store/src/(postgres/claimed_resource|independent_scope)\.rs|awaken-resource-store/src/(postgres/claimed_resource|reference_scope)\.rs|awaken-resource-application/src/execution_sources/claimed_effects\.rs|awaken-dispatch-erasure/src/runtime_authority/claimed_recovery\.rs|awaken-dispatch-http/src/worker_dispatch/session_coordination/claimed_activity\.rs|awaken-session-application-contract/src/claimed_persistence/prepared\.rs|awaken-dispatch-execution/src/worker/(local_authority|operator_input/local|reservation_recovery/local_prepared)\.rs|awaken-dispatch-contract/src/commit_epoch/local_operator\.rs|awaken-session-application-contract/src/worker_lease/local_claimed\.rs|awaken-credential-materializer/src/oauth_artifact_import\.rs|/(migration_profiles|release_profile)\.rs$'''
 
 # Audited zero-hit changed executable lines only. The checker counts a selected
 # line only while its LCOV counter is zero, rejects stale entries, and caps this
@@ -30,12 +30,6 @@ path = "crates/platform/session/awaken-session-application/src/run_observation.r
 ranges = ["100-102", "104-105", "107-111", "113-115", "117-118", "120-121", "123-126", "128", "148", "173", "188", "191", "196-197", "200", "204", "258", "272", "285", "312", "320-321", "325", "349", "361-363"]
 reason = "Observer-dropped, channel-closed, and concurrent lost-committed-Run recovery guards unreachable under normal HTTP streaming."
 evidence = "cargo test -p awaken-session-application (crates/platform/session/awaken-session-application/src/run_observation_tests.rs)"
-
-[[waiver]]
-path = "crates/platform/execution/awaken-run-executor-acp/src/execution.rs"
-ranges = ["1262", "1304", "1336", "1354-1357", "1364-1370", "1372-1376", "1378-1382", "1397-1403", "1405-1411"]
-reason = "ACP step-relaunch failure, operator-input BlockedGap/Fenced/Pending error propagation, and cleanup-incomplete guards."
-evidence = "cargo test -p awaken-run-executor-acp (crates/platform/execution/awaken-run-executor-acp/tests/cross_adapter_fault_acp.rs)"
 
 [[waiver]]
 path = "crates/platform/execution/awaken-session-run-delivery/src/thread_coordination/session_reply_receipt.rs"
@@ -302,12 +296,6 @@ reason = "Expired-file RFC3339 boundary, internal storage-failure 500 mapping, a
 evidence = "cargo test -p awaken-protocol-managed (crates/platform/protocols/awaken-protocol-managed/tests/files_http.rs)"
 
 [[waiver]]
-path = "crates/platform/dispatch/awaken-dispatch-http/src/worker_dispatch/run_dispatch_endpoints.rs"
-ranges = ["156-160", "723-724", "726", "730", "755"]
-reason = "Worker run-dispatch HTTP storage-unavailable and malformed-claim internal error mapping branches."
-evidence = "cargo test -p awaken-dispatch-http (crates/platform/dispatch/awaken-dispatch-http/tests/active_active_postgres.rs)"
-
-[[waiver]]
 path = "crates/platform/session/awaken-session-application/src/event_batches.rs"
 ranges = ["563", "1310-1313", "1353", "1840-1842", "1958"]
 reason = "Event-batch CAS conflict exhaustion and corrupt batch-state recovery guards."
@@ -529,12 +517,6 @@ reason = "Optional direct credential_material_delivery secret-read callback proj
 evidence = "cargo test -p awaken-control (crates/apps/awaken-control/src/model_publication/credential_publication.rs)"
 
 [[waiver]]
-path = "crates/apps/awaken-process-startup/src/service.rs"
-ranges = ["814-817"]
-reason = "Single-listener public-only graceful shutdown branch unused when the served process binds both public and private listeners."
-evidence = "cargo test -p awaken-process-startup (crates/apps/awaken-process-startup/src/service.rs)"
-
-[[waiver]]
 path = "crates/apps/awaken-control/src/authz/tool_review.rs"
 ranges = ["50-52"]
 reason = "Defensive fallback for a tool-review route lacking a HostedRuntime policy entry, unreachable under the static route table."
@@ -545,3 +527,123 @@ path = "crates/platform/dispatch/awaken-dispatch/src/inbox_mutation.rs"
 ranges = ["48-50", "57"]
 reason = "Immutable admitted operator-input refusal and u64 revision-ceiling exhaustion defensive guards in the dispatch inbox mutation kernel."
 evidence = "cargo test -p awaken-dispatch (crates/platform/dispatch/awaken-dispatch/src/inbox_mutation.rs)"
+
+[[waiver]]
+path = "crates/platform/sandbox/awaken-sandbox-local/src/realization_marker/execution_participant.rs"
+ranges = ["64", "72", "100", "103", "111", "115", "120-121", "123", "126", "128", "130", "135-136", "142-146", "148", "150-153", "155-157", "159-166", "168-179"]
+reason = "Host-reboot prior-boot pruning (boot_id change), rebuild_source quiescence, allow_prior_boot=false, and missing/corrupt marker or inode-mismatch defensive guards."
+evidence = "cargo test -p awaken-sandbox-local (crates/platform/sandbox/awaken-sandbox-local/src/namespace/tests.rs)"
+
+[[waiver]]
+path = "crates/platform/execution/awaken-session-mcp/src/mcp/prompt_skills.rs"
+ranges = ["186-194", "197-198", "200", "207-226", "228-229", "241", "243-244", "247-251", "256", "258", "260"]
+reason = "Direct-session MCP prompt-skill XML escaping and tag neutralization; Managed session admission unconditionally rejects prompts_as_skills."
+evidence = "cargo test -p awaken-session-mcp (crates/platform/execution/awaken-session-mcp/src/mcp/prompt_skills.rs)"
+
+[[waiver]]
+path = "crates/apps/awaken-process-startup/src/worker_transport/local_process.rs"
+ranges = ["78", "80", "82", "93-97", "156", "164", "223", "267", "288", "305", "309-310"]
+reason = "OS filesystem/lock error mapping, invalid empty worker_id/prefix constructor guards, and malformed local-sandbox JSON defensive guards."
+evidence = "cargo test -p awaken-process-startup (crates/apps/awaken-process-startup/src/worker_transport/local_process/tests.rs)"
+
+[[waiver]]
+path = "crates/platform/sandbox/awaken-sandbox-local/src/namespace/process.rs"
+ranges = ["127-128", "218-221", "233-234", "259", "262-267"]
+reason = "Pre-GO bubblewrap launch failure, pipe/block-fd setup errors, and drop-guard synchronous rollback paths unreachable on healthy Linux hosts."
+evidence = "cargo test -p awaken-sandbox-local (crates/platform/sandbox/awaken-sandbox-local/src/namespace/tests.rs)"
+
+[[waiver]]
+path = "crates/apps/awaken-process-startup/src/worker_transport_security.rs"
+ranges = ["37", "39-40", "62-67", "79-82"]
+reason = "Incompatible worker_kubernetes plus override refusal, library-injected authenticator path, and non-AllInOne local_process admission guard."
+evidence = "cargo test -p awaken-process-startup (crates/apps/awaken-process-startup/src/worker_transport_security.rs)"
+
+[[waiver]]
+path = "crates/platform/sandbox/awaken-sandbox-local/src/git_transport/command.rs"
+ranges = ["55-57", "65-66", "79-80", "86-88", "1000", "1011"]
+reason = "Defensive validate_local_bare_repository_url preconditions already screened by validate_credentialed_git_transport_with_roots, plus ls-remote error propagation."
+evidence = "cargo test -p awaken-sandbox-local (crates/platform/sandbox/awaken-sandbox-local/src/git_transport.rs)"
+
+[[waiver]]
+path = "crates/platform/sandbox/awaken-local-process/src/lib.rs"
+ranges = ["281-290", "293"]
+reason = "Synchronous kill_and_reap_sync drop-guard rollback executed only when a pre-GO sandbox launcher fails mid-startup."
+evidence = "cargo test -p awaken-local-process (crates/platform/sandbox/awaken-local-process/src/lib.rs)"
+
+[[waiver]]
+path = "crates/platform/sandbox/awaken-sandbox-local/src/realization_marker/marker_paths.rs"
+ranges = ["116-118", "121", "126-127", "129", "132", "134", "137"]
+reason = "Missing lock-parent directory, concurrent WouldBlock mutation contention, and OS exclusive-lock error branches in try_acquire_existing."
+evidence = "cargo test -p awaken-sandbox-local (crates/platform/sandbox/awaken-sandbox-local/src/namespace/tests.rs)"
+
+[[waiver]]
+path = "crates/platform/dispatch/awaken-worker-registry/src/transition.rs"
+ranges = ["58-61", "134-137"]
+reason = "Idempotent same-incarnation re-registration no-op and active-predecessor supersession without prior exit receipt."
+evidence = "cargo test -p awaken-worker-registry (crates/platform/dispatch/awaken-worker-registry/src/memory.rs)"
+
+[[waiver]]
+path = "crates/apps/awaken-cli/src/lib.rs"
+ranges = ["145", "179", "202-203", "205", "208-209"]
+reason = "Relative-path fallback in resolve_stable_sandbox_base, invalid binding validation, outside-base rejection, and OS quiescence backend error."
+evidence = "cargo test -p awaken-cli (crates/apps/awaken-cli/src/lib.rs)"
+
+[[waiver]]
+path = "crates/apps/awaken-process-startup/src/colocated_worker.rs"
+ranges = ["92-98"]
+reason = "Default ColocatedWorkerLauncher::local_worker_transport trait method overridden by awaken-cli in production AllInOne binaries."
+evidence = "cargo test -p awaken-process-startup (crates/apps/awaken-process-startup/src/worker_transport/local_process/tests.rs)"
+
+[[waiver]]
+path = "crates/platform/sandbox/awaken-sandbox-local/src/git_transport.rs"
+ranges = ["60", "137-138", "679", "721"]
+reason = "Library wrapper provision_repo_at and OS Git command failure propagation during pushurl fencing and ls-remote observation."
+evidence = "cargo test -p awaken-sandbox-local (crates/platform/sandbox/awaken-sandbox-local/src/git_transport.rs)"
+
+[[waiver]]
+path = "crates/platform/sandbox/awaken-sandbox-local/src/repository_effect.rs"
+ranges = ["162", "175", "227", "235", "245"]
+reason = "Linux systemd-scoped awaken-sandbox helper repository subprocess transport exercised by sandbox-capabilities rather than SQLite E2E."
+evidence = "cargo test -p awaken-sandbox (crates/apps/awaken-sandbox/tests/linux_scoped/repository.rs)"
+
+[[waiver]]
+path = "crates/apps/awaken-process-startup/src/managed_platform.rs"
+ranges = ["344-347"]
+reason = "Non-AllInOne managed_platform standalone constructor path without local process transport override."
+evidence = "cargo test -p awaken-process-startup (crates/apps/awaken-process-startup/tests/build_script_contract.rs)"
+
+[[waiver]]
+path = "crates/platform/environment/awaken-session-environment/src/provider.rs"
+ranges = ["543-544", "551", "553"]
+reason = "Defensive provider-mismatch and retained-handle-divergence conflict guards in Namespace retained observation."
+evidence = "cargo test -p awaken-session-environment (crates/platform/environment/awaken-session-environment/src/tests/shared_environment.rs)"
+
+[[waiver]]
+path = "crates/platform/sandbox/awaken-local-process/src/execution_identity.rs"
+ranges = ["33", "116", "278"]
+reason = "Linux /proc/sys/kernel/random/boot_id read error and procfs parse failure defensive guards."
+evidence = "cargo test -p awaken-local-process (crates/platform/sandbox/awaken-local-process/src/execution_identity.rs)"
+
+[[waiver]]
+path = "crates/platform/execution/awaken-credential-materializer/src/credential_artifact.rs"
+ranges = ["43-44", "136-175"]
+reason = "AgyOAuthJson artifact encoding is not yet selected by any catalog adapter row (AGY currently uses ProcessSecret delivery)."
+evidence = "cargo test -p awaken-credential-materializer (crates/platform/execution/awaken-credential-materializer/src/credential_artifact.rs)"
+
+[[waiver]]
+path = "crates/platform/execution/awaken-session-executor/src/acp_capability_probe.rs"
+ranges = ["82-85", "88", "96", "104-109", "117-118", "223-224", "315", "320", "324", "360", "373"]
+reason = "Probe cancellation retention drop-handler, MAX_PROBE_RETRY_GENERATIONS overflow, poisoned lock fallback, and stranded-environment reap retry generation advance."
+evidence = "cargo test -p awaken-session-executor (crates/platform/execution/awaken-session-executor/src/acp_capability_probe/tests.rs)"
+
+[[waiver]]
+path = "crates/platform/execution/awaken-run-executor-acp/src/acp_cli.rs"
+ranges = ["338", "341-361", "365-374"]
+reason = "Downstream library launch-projection helpers (project_reasoning_effort, project_unattended_mode) exported for in-process embedders with no served HTTP route caller."
+evidence = "cargo test -p awaken-run-executor-acp (crates/platform/execution/awaken-run-executor-acp/src/acp_cli/provider_config.rs)"
+
+[[waiver]]
+path = "crates/apps/awaken-process-startup/src/config/runtime_settings.rs"
+ranges = ["36"]
+reason = "Non-Linux default SandboxTier::Local branch (macOS/Windows) unreachable during Linux CI E2E execution; covered on macOS/Windows portability jobs and unit tests."
+evidence = "cargo test -p awaken-process-startup (crates/apps/awaken-process-startup/src/config/runtime_settings.rs)"

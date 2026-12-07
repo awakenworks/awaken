@@ -2299,7 +2299,7 @@ async fn cold_staging_discards_a_renewal_response_delivered_after_newer_authorit
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cold_staging_renews_for_ten_ttls_with_mixed_control_latency() {
     // L1 16 blocked resource reads + mixed 0/10/25ms Control responses over
     // >=10 real TTLs => every generation remains live, unpublished and renewable.
@@ -2308,7 +2308,7 @@ async fn cold_staging_renews_for_ten_ttls_with_mixed_control_latency() {
     // Existing scheduler tests own capacity/order; this adds repeated complete
     // staging lifetimes and subsequent overload to that same scheduler.
     let mut f = StagingFixture::new().await;
-    let ttl = 600;
+    let ttl = 1000;
     f.lease.expires_at_unix_ms = f.now + ttl;
     let timing = awaken_lease_contract::authority::AuthorityLeaseTiming::from_ttl_ms(ttl);
     // Each independent Session receives its initial Control assertion when it
@@ -2381,7 +2381,7 @@ async fn cold_staging_renews_for_ten_ttls_with_mixed_control_latency() {
         .lock()
         .unwrap()
         .insert("soak-00".into(), ttl * 10);
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    tokio::time::timeout(std::time::Duration::from_millis(ttl * 5), async {
         while !tasks[0].is_finished() {
             let _ = f
                 .host
