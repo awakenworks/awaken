@@ -205,6 +205,10 @@ pub struct SandboxSettings {
     pub package_local_cache_ttl_secs: u64,
     /// Whether locally launched ACP agents inherit the Worker process stderr.
     pub inherit_agent_stderr: bool,
+    /// Operator-whitelisted host directories containing bare Git repositories
+    /// admitted via `file:///...` on the local Workdir / TrustedHost tier.
+    /// Empty by default (fail-closed).
+    pub allowed_local_repository_roots: Vec<PathBuf>,
 }
 
 /// Deployment-owned object allocation. The adapter uses workload credentials.
@@ -247,6 +251,7 @@ impl Default for SandboxSettings {
             package_image_builder: None,
             package_local_cache_ttl_secs: 7 * 24 * 60 * 60,
             inherit_agent_stderr: false,
+            allowed_local_repository_roots: Vec::new(),
         }
     }
 }

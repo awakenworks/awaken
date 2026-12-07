@@ -29,8 +29,8 @@ use std::sync::Arc;
 use crate::provider::{resolve_source, verify};
 use crate::read_only_tree::materialize_read_only_tree_at;
 use crate::{
-    DiscoveredSkillFile, IsolatedRoot, list_files_at, provision_repo_at, push_repo_to_at,
-    scan_skill_dir_at,
+    DiscoveredSkillFile, IsolatedRoot, list_files_at, provision_repo_at_with_roots,
+    push_repo_to_at, scan_skill_dir_at,
 };
 use awaken_resource_contract::content_id;
 
@@ -431,6 +431,7 @@ pub struct NamespaceProvider {
     memory_mounts: crate::MemoryMountRegistry,
     /// Roots named by a creation claim that was dropped before it settled.
     abandoned: Arc<crate::AbandonedRealizations>,
+    allowed_local_repository_roots: Arc<[PathBuf]>,
 }
 
 impl NamespaceProvider {
@@ -456,7 +457,15 @@ impl NamespaceProvider {
             memory_mounter: Arc::new(awaken_sync::LeafRwLock::new(None)),
             memory_mounts: crate::MemoryMountRegistry::default(),
             abandoned: Arc::default(),
+            allowed_local_repository_roots: Arc::from([]),
         }
+    }
+
+    /// Configure operator-whitelisted host directories for local `file://` bare Git repos.
+    #[must_use]
+    pub fn with_allowed_local_repository_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.allowed_local_repository_roots = Arc::from(roots);
+        self
     }
 
     /// Every sandbox root a cancelled creation left behind on this provider,
@@ -873,12 +882,10 @@ impl NamespaceProvider {
                 realization,
                 terminal_removal: tokio::sync::Mutex::new(None),
                 owned_paths: awaken_sync::LeafLock::new(
-                    spec.mounts
-                        .iter()
-                        .map(|mount| mount.mount_path.clone())
-                        .collect(),
+                    spec.mounts.iter().map(|m| m.mount_path.clone()).collect(),
                 ),
                 adopted_handle: None,
+                allowed_local_repository_roots: Arc::clone(&self.allowed_local_repository_roots),
                 #[cfg(target_os = "linux")]
                 owned_executions: awaken_sync::LeafLock::new(Vec::new()),
             });
@@ -1045,12 +1052,10 @@ impl NamespaceProvider {
             realization,
             terminal_removal: tokio::sync::Mutex::new(None),
             owned_paths: awaken_sync::LeafLock::new(
-                spec.mounts
-                    .iter()
-                    .map(|mount| mount.mount_path.clone())
-                    .collect(),
+                spec.mounts.iter().map(|m| m.mount_path.clone()).collect(),
             ),
             adopted_handle: None,
+            allowed_local_repository_roots: Arc::clone(&self.allowed_local_repository_roots),
             #[cfg(target_os = "linux")]
             owned_executions: awaken_sync::LeafLock::new(Vec::new()),
         })
@@ -1242,6 +1247,7 @@ impl NamespaceProvider {
             terminal_removal: tokio::sync::Mutex::new(Some(removal)),
             owned_paths: awaken_sync::LeafLock::new(owned_paths),
             adopted_handle: None,
+            allowed_local_repository_roots: Arc::clone(&self.allowed_local_repository_roots),
             #[cfg(target_os = "linux")]
             owned_executions: awaken_sync::LeafLock::new(Vec::new()),
         }))
@@ -1416,6 +1422,7 @@ impl NamespaceProvider {
                 handle.owned_paths().unwrap_or_default().to_vec(),
             ),
             adopted_handle: handle.restoration().map(|_| handle.clone()),
+            allowed_local_repository_roots: Arc::clone(&self.allowed_local_repository_roots),
             #[cfg(target_os = "linux")]
             owned_executions: awaken_sync::LeafLock::new(Vec::new()),
         })
@@ -1467,6 +1474,7 @@ pub struct NamespaceSandbox {
     /// Complete Phase-A future restoration wire retained only for pass-through.
     /// Ordinary P/V2 handles remain derived from the provider marker authority.
     adopted_handle: Option<pc::SandboxHandle>,
+    allowed_local_repository_roots: Arc<[PathBuf]>,
     /// Exact execution identities recorded by this wrapper's own live bwrap
     /// launches. Warm observation uses these only to avoid mistaking this
     /// process's own live processes (such as a resident Hand awaiting terminal

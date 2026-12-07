@@ -16,11 +16,14 @@ pub(crate) use command::{GIT_CREDENTIAL_PASSWORD_ENV, GIT_CREDENTIAL_USERNAME_EN
 
 use std::path::{Path, PathBuf};
 
-#[cfg(test)]
-use command::validate_credentialed_git_transport;
+#[cfg(all(test, unix))]
+use command::validate_local_bare_repository_url;
 use command::{
-    credentialed_git_clone, credentialed_git_run_with_alternate, credentialed_git_stdout,
+    credentialed_git_clone_with_roots, credentialed_git_run_with_alternate_and_roots,
+    credentialed_git_stdout_with_roots,
 };
+#[cfg(test)]
+use command::{credentialed_git_stdout, validate_credentialed_git_transport};
 pub(crate) use command::{git_bytes, git_stdout, run_git};
 
 use awaken_fs_durability::publish_directory_noreplace;
@@ -43,6 +46,29 @@ pub(crate) fn provision_repo_at(
     initial_commit: Option<&str>,
     credential: Option<&awaken_provisioning_contract::RepositoryHttpBasicCredential>,
     intent: pc::RepositoryRealizationIntent,
+) -> Result<(), SandboxError> {
+    provision_repo_at_with_roots(
+        root,
+        logical,
+        url,
+        initial_branch,
+        initial_commit,
+        credential,
+        intent,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn provision_repo_at_with_roots(
+    root: &IsolatedRoot,
+    logical: &str,
+    url: &str,
+    initial_branch: Option<&str>,
+    initial_commit: Option<&str>,
+    credential: Option<&awaken_provisioning_contract::RepositoryHttpBasicCredential>,
+    intent: pc::RepositoryRealizationIntent,
+    allowed_local_repository_roots: &[PathBuf],
 ) -> Result<(), SandboxError> {
     let dest = std::path::absolute(jailed_at(root, logical)?)
         .map_err(|error| SandboxError::backend("provision_repo_at", error))?;
@@ -80,7 +106,13 @@ pub(crate) fn provision_repo_at(
     let stage_guard = repository_stage(parent)?;
     let stage = stage_guard.path().to_path_buf();
     let realization = (|| {
-        credentialed_git_clone(url, &stage_guard, initial_branch, credential)?;
+        credentialed_git_clone_with_roots(
+            url,
+            &stage_guard,
+            initial_branch,
+            credential,
+            allowed_local_repository_roots,
+        )?;
         if let Some(commit) = initial_commit {
             if let Some(branch) = initial_branch {
                 // Both frozen expectations must hold. Detaching here would
@@ -94,6 +126,15 @@ pub(crate) fn provision_repo_at(
             // process has exited. Repository filters and checkout behavior never
             // inherit the operation credential.
             run_git(Some(&stage), &["reset", "--hard", "HEAD"])?;
+        }
+        if !allowed_local_repository_roots.is_empty() && url.starts_with("file:") {
+            // Fence direct in-sandbox `git push` against a whitelisted local bare
+            // repository so TrustedHost agents commit locally and publish only
+            // through host-owned CAS `repository_publication`.
+            run_git(
+                Some(&stage),
+                &["remote", "set-url", "--push", "origin", "no_push"],
+            )?;
         }
         if !realized_repository_matches(&stage, url, initial_branch, initial_commit) {
             return Err(SandboxError::conflict(
@@ -527,15 +568,17 @@ fn observed_remote_commit(
     Ok(Some(commit.to_owned()))
 }
 
-fn observe_remote_commit(
+fn observe_remote_commit_with_roots(
     remote_url: &str,
     remote_ref: &str,
     credential: Option<&awaken_provisioning_contract::RepositoryHttpBasicCredential>,
+    allowed_local_repository_roots: &[PathBuf],
 ) -> Result<Option<String>, SandboxError> {
-    let output = credentialed_git_stdout(
+    let output = credentialed_git_stdout_with_roots(
         remote_url,
         &["ls-remote", "--", remote_url, remote_ref],
         credential,
+        allowed_local_repository_roots,
     )?;
     observed_remote_commit(&output, remote_ref)
 }
@@ -612,6 +655,7 @@ pub(crate) fn push_repo_to_at(
     plan: &awaken_provisioning_contract::RepositoryRealizationPlan,
     expectation: &awaken_provisioning_contract::RepositoryPublicationExpectation,
     credential: Option<&awaken_provisioning_contract::RepositoryHttpBasicCredential>,
+    allowed_local_repository_roots: &[PathBuf],
 ) -> Result<pc::RepositoryPublicationReceipt, pc::RepositoryPublicationError> {
     // Every pre-network refusal keeps its class: detached HEAD and a moved
     // branch are conflicts, a malformed expectation is invalid.
@@ -627,8 +671,13 @@ pub(crate) fn push_repo_to_at(
     let dest = jailed_at(root, logical).map_err(unavailable)?;
     let source = repository_publish_source(root, &dest, expectation)?;
     let remote_ref = format!("refs/heads/{}", expectation.branch);
-    let observed =
-        observe_remote_commit(&plan.transport_url, &remote_ref, credential).map_err(unavailable)?;
+    let observed = observe_remote_commit_with_roots(
+        &plan.transport_url,
+        &remote_ref,
+        credential,
+        allowed_local_repository_roots,
+    )
+    .map_err(unavailable)?;
     match admit_repository_publication(expectation, observed.as_deref()) {
         RepositoryPublicationAdmission::Published => {
             return Ok(
@@ -650,7 +699,7 @@ pub(crate) fn push_repo_to_at(
         "refs/heads/awaken-publish:refs/heads/{}",
         expectation.branch
     );
-    let push = credentialed_git_run_with_alternate(
+    let push = credentialed_git_run_with_alternate_and_roots(
         &plan.transport_url,
         &[
             git_dir_arg,
@@ -662,9 +711,15 @@ pub(crate) fn push_repo_to_at(
         ],
         credential,
         &source.objects,
+        allowed_local_repository_roots,
     );
-    let after =
-        observe_remote_commit(&plan.transport_url, &remote_ref, credential).map_err(unavailable)?;
+    let after = observe_remote_commit_with_roots(
+        &plan.transport_url,
+        &remote_ref,
+        credential,
+        allowed_local_repository_roots,
+    )
+    .map_err(unavailable)?;
     match classify_repository_publication_reobservation(
         expectation,
         observed.as_deref(),
@@ -1544,7 +1599,7 @@ mod tests {
             commit,
             expected_prior_commit: None,
         };
-        let error = push_repo_to_at(&root, "repo", &plan, &expectation, None)
+        let error = push_repo_to_at(&root, "repo", &plan, &expectation, None, &[])
             .expect_err("detached HEAD rejects before network");
         // Detached HEAD is observed repository state contradicting the exact
         // publication expectation: a typed, permanent conflict before network.
@@ -1660,7 +1715,7 @@ mod tests {
             },
         ] {
             assert!(matches!(
-                push_repo_to_at(&root, "missing", &plan, &expectation, None),
+                push_repo_to_at(&root, "missing", &plan, &expectation, None, &[]),
                 Err(pc::RepositoryPublicationError::Unavailable(
                     pc::SandboxError::Invalid(_)
                 ))
@@ -1744,7 +1799,7 @@ mod tests {
             transport_url: "ssh://network-must-not-run.invalid/repo".into(),
             ..plan.clone()
         };
-        let error = push_repo_to_at(&root, "repo", &readonly, &expectation, None)
+        let error = push_repo_to_at(&root, "repo", &readonly, &expectation, None, &[])
             .expect_err("P1 read-only fails before transport");
         assert!(matches!(
             error,
@@ -1758,7 +1813,7 @@ mod tests {
             commit: expected_commit.clone(),
             expected_prior_commit: None,
         };
-        let error = push_repo_to_at(&root, "repo", &plan, &wrong_branch, None)
+        let error = push_repo_to_at(&root, "repo", &plan, &wrong_branch, None, &[])
             .expect_err("P2 wrong local branch fails before transport");
         assert!(matches!(
             error,
@@ -1772,7 +1827,7 @@ mod tests {
             commit: "0000000000000000000000000000000000000000".into(),
             expected_prior_commit: None,
         };
-        let error = push_repo_to_at(&root, "repo", &plan, &wrong_commit, None)
+        let error = push_repo_to_at(&root, "repo", &plan, &wrong_commit, None, &[])
             .expect_err("P3 wrong local commit fails before transport");
         assert!(
             matches!(
@@ -1798,6 +1853,7 @@ mod tests {
             &rejected_transport,
             &expectation,
             Some(&credential),
+            &[],
         )
         .expect_err("P4 rejected transport cannot publish");
         let rendered = error.to_string();
@@ -1808,9 +1864,9 @@ mod tests {
         assert!(!rendered.contains("publication-secret-user"), "P4/E6");
         assert!(!rendered.contains("publication-secret-password"), "P4/E6");
 
-        let first = push_repo_to_at(&root, "repo", &plan, &expectation, None)
+        let first = push_repo_to_at(&root, "repo", &plan, &expectation, None, &[])
             .expect("P5 absent ref is published and confirmed");
-        let replay = push_repo_to_at(&root, "repo", &plan, &expectation, None)
+        let replay = push_repo_to_at(&root, "repo", &plan, &expectation, None, &[])
             .expect("P6 current ref is an exact replay");
         assert_eq!(first, replay, "P5/P6 identical receipt");
         first.verify(&plan, &expectation).unwrap();
@@ -1850,10 +1906,10 @@ mod tests {
             .to_owned();
         let mut cas_expectation = expectation.clone();
         cas_expectation.expected_prior_commit = Some(divergent_commit.clone());
-        let cas = push_repo_to_at(&root, "repo", &plan, &cas_expectation, None)
+        let cas = push_repo_to_at(&root, "repo", &plan, &cas_expectation, None, &[])
             .expect("P7 exact prior commit authorizes one CAS update");
         assert_eq!(cas, first, "P7 receipt is independent of create/update");
-        let replay = push_repo_to_at(&root, "repo", &plan, &cas_expectation, None)
+        let replay = push_repo_to_at(&root, "repo", &plan, &cas_expectation, None, &[])
             .expect("P7 exact desired commit is absorbing replay");
         assert_eq!(cas, replay, "P7 replay receipt");
 
@@ -1881,7 +1937,7 @@ mod tests {
             .unwrap()
             .trim()
             .to_owned();
-        let error = push_repo_to_at(&root, "repo", &plan, &cas_expectation, None)
+        let error = push_repo_to_at(&root, "repo", &plan, &cas_expectation, None, &[])
             .expect_err("P8 third remote ref is a permanent stale rejection");
         assert!(matches!(
             error,
@@ -1914,7 +1970,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let error = push_repo_to_at(&root, "repo", &plan, &cas_expectation, None)
+        let error = push_repo_to_at(&root, "repo", &plan, &cas_expectation, None, &[])
             .expect_err("P8 expected prior cannot recreate an absent remote ref");
         assert!(matches!(
             error,
@@ -1945,5 +2001,150 @@ mod tests {
         ] {
             assert!(observed_remote_commit(&malformed, expected_ref).is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn whitelisted_local_bare_repository_enforces_root_fence_bare_only_and_no_direct_push() {
+        // Decision table:
+        // R1 empty whitelist -> fail-closed Invalid
+        // R2 outside whitelist -> Unauthorized
+        // R3 parent traversal `..` -> Invalid
+        // R4 non-bare working directory inside whitelist -> Invalid
+        // R5 bare repo inside whitelist -> clone admitted, origin pushurl=no_push blocks direct agent push, host CAS push succeeds
+        let allowed_root = tempfile::tempdir().unwrap();
+        let outside_root = tempfile::tempdir().unwrap();
+
+        let bare_inside = allowed_root.path().join("team/app.git");
+        std::fs::create_dir_all(&bare_inside).unwrap();
+        run_git(Some(&bare_inside), &["init", "--bare", "-b", "main"]).unwrap();
+
+        let seed = tempfile::tempdir().unwrap();
+        run_git(Some(seed.path()), &["init", "-b", "main"]).unwrap();
+        run_git(Some(seed.path()), &["config", "user.name", "Test"]).unwrap();
+        run_git(
+            Some(seed.path()),
+            &["config", "user.email", "test@example.invalid"],
+        )
+        .unwrap();
+        std::fs::write(seed.path().join("README.md"), b"hello\n").unwrap();
+        run_git(Some(seed.path()), &["add", "README.md"]).unwrap();
+        run_git(Some(seed.path()), &["commit", "-m", "seed"]).unwrap();
+        run_git(
+            Some(seed.path()),
+            &["remote", "add", "origin", bare_inside.to_str().unwrap()],
+        )
+        .unwrap();
+        run_git(Some(seed.path()), &["push", "origin", "main"]).unwrap();
+
+        let bare_outside = outside_root.path().join("foreign.git");
+        std::fs::create_dir_all(&bare_outside).unwrap();
+        run_git(Some(&bare_outside), &["init", "--bare", "-b", "main"]).unwrap();
+
+        let non_bare_inside = allowed_root.path().join("working-tree");
+        std::fs::create_dir_all(&non_bare_inside).unwrap();
+        run_git(Some(&non_bare_inside), &["init", "-b", "main"]).unwrap();
+
+        let inside_url = format!("file://{}", bare_inside.display());
+        let outside_url = format!("file://{}", bare_outside.display());
+        let non_bare_url = format!("file://{}", non_bare_inside.display());
+        let traversal_url = format!("file://{}/../foreign.git", allowed_root.path().display());
+        let roots = vec![allowed_root.path().to_path_buf()];
+
+        assert!(
+            validate_local_bare_repository_url(&inside_url, &[]).is_err(),
+            "R1"
+        );
+        assert!(
+            matches!(
+                validate_local_bare_repository_url(&outside_url, &roots),
+                Err(SandboxError::Unauthorized(_))
+            ),
+            "R2"
+        );
+        assert!(
+            validate_local_bare_repository_url(&traversal_url, &roots).is_err(),
+            "R3"
+        );
+        assert!(
+            validate_local_bare_repository_url(&non_bare_url, &roots).is_err(),
+            "R4"
+        );
+        assert!(
+            validate_local_bare_repository_url(&inside_url, &roots).is_ok(),
+            "R5 validate"
+        );
+
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = IsolatedRoot::new(sandbox.path());
+        provision_repo_at_with_roots(
+            &root,
+            "repo",
+            &inside_url,
+            Some("main"),
+            None,
+            None,
+            pc::RepositoryRealizationIntent::Initialize,
+            &roots,
+        )
+        .unwrap();
+
+        let repo_dir = sandbox.path().join("repo");
+        let push_url =
+            git_stdout(Some(&repo_dir), &["remote", "get-url", "--push", "origin"]).unwrap();
+        assert_eq!(push_url.trim(), "no_push", "R5 pushurl fence");
+
+        run_git(Some(&repo_dir), &["checkout", "-b", "awf/issue-local-1"]).unwrap();
+        run_git(Some(&repo_dir), &["config", "user.name", "Agent"]).unwrap();
+        run_git(
+            Some(&repo_dir),
+            &["config", "user.email", "agent@example.invalid"],
+        )
+        .unwrap();
+        std::fs::write(repo_dir.join("feature.txt"), b"ok\n").unwrap();
+        run_git(Some(&repo_dir), &["add", "feature.txt"]).unwrap();
+        run_git(Some(&repo_dir), &["commit", "-m", "feat: local"]).unwrap();
+        let head = git_stdout(Some(&repo_dir), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        assert!(
+            run_git(Some(&repo_dir), &["push", "origin", "awf/issue-local-1"]).is_err(),
+            "R5 direct agent push must fail closed"
+        );
+
+        let plan = pc::RepositoryRealizationPlan {
+            repository_id: "local-repo".into(),
+            mount_path: "/workspace/repository".into(),
+            source_remote_url: inside_url.clone(),
+            transport_url: inside_url,
+            initial_branch: Some("main".into()),
+            initial_commit: None,
+            access: pc::MountAccess::ReadWrite,
+        };
+        let expectation = pc::RepositoryPublicationExpectation {
+            branch: "awf/issue-local-1".into(),
+            commit: head.clone(),
+            expected_prior_commit: None,
+        };
+        let receipt = push_repo_to_at(&root, "repo", &plan, &expectation, None, &roots).unwrap();
+        assert_eq!(receipt.commit, head);
+
+        let observed = git_stdout(
+            None,
+            &[
+                "--git-dir",
+                bare_inside.to_str().unwrap(),
+                "rev-parse",
+                "refs/heads/awf/issue-local-1",
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            observed.trim(),
+            head,
+            "R5 host CAS push landed on bare repo"
+        );
     }
 }

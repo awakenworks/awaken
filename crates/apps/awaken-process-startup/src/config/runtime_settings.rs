@@ -118,6 +118,7 @@ pub(super) fn resolve(file: &FileConfig, _data_dir: &Path) -> Result<RuntimeSett
         package_image_builder: None,
         package_local_cache_ttl_secs: sandbox_defaults.package_local_cache_ttl_secs,
         inherit_agent_stderr: false,
+        allowed_local_repository_roots: file.local_repo_roots(),
     };
     SandboxPackageSettingsInput {
         k8s_image_pull_secrets: file.k8s_image_pull_secrets.clone().unwrap_or_default(),

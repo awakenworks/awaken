@@ -34,8 +34,8 @@ use awaken_tool_contract::tool::RawTool;
 use crate::FilesystemHandleCodec as _;
 use crate::read_only_tree::materialize_read_only_tree_at;
 use crate::{
-    DiscoveredSkillFile, IsolatedRoot, list_files_at, provision_repo_at, push_repo_to_at,
-    rooted_raw_tools, scan_skill_dir_at,
+    DiscoveredSkillFile, IsolatedRoot, list_files_at, provision_repo_at_with_roots,
+    push_repo_to_at, rooted_raw_tools, scan_skill_dir_at,
 };
 use awaken_resource_contract::content_id;
 
@@ -118,6 +118,7 @@ pub struct LocalProvider {
     base: PathBuf,
     inherit_agent_stderr: bool,
     trusted_host_access: bool,
+    allowed_local_repository_roots: Arc<[PathBuf]>,
     #[cfg(target_os = "linux")]
     execution_deployment: Option<execution::LocalExecutionDeployment>,
     /// In-memory blob seed for `File`/`Resource` mounts (keyed by id).
@@ -142,6 +143,7 @@ impl LocalProvider {
             base: base.into(),
             inherit_agent_stderr: false,
             trusted_host_access: false,
+            allowed_local_repository_roots: Arc::from([]),
             #[cfg(target_os = "linux")]
             execution_deployment: None,
             blobs: Arc::default(),
@@ -237,6 +239,19 @@ impl LocalProvider {
     #[must_use]
     pub fn inherits_agent_stderr(&self) -> bool {
         self.inherit_agent_stderr
+    }
+
+    /// Admit operator-whitelisted local bare Git repositories (`file:///...`)
+    /// under these absolute host root directories. Empty by default (fail-closed).
+    #[must_use]
+    pub fn with_allowed_local_repository_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.allowed_local_repository_roots = Arc::from(roots);
+        self
+    }
+
+    #[must_use]
+    pub fn allowed_local_repository_roots(&self) -> &[PathBuf] {
+        &self.allowed_local_repository_roots
     }
 
     /// Register bytes a `File`/`Resource` mount can resolve to (test/seed helper).
@@ -376,6 +391,7 @@ impl LocalProvider {
             base: self.base.clone(),
             inherit_agent_stderr: self.inherit_agent_stderr,
             trusted_host_access: self.trusted_host_access,
+            allowed_local_repository_roots: Arc::clone(&self.allowed_local_repository_roots),
             #[cfg(target_os = "linux")]
             execution_deployment: self.execution_deployment.clone(),
             blobs: Arc::clone(&self.blobs),
@@ -1173,6 +1189,7 @@ impl LocalProvider {
             deny_egress: false,
             inherit_agent_stderr: self.inherit_agent_stderr,
             trusted_host_access: self.trusted_host_access,
+            allowed_local_repository_roots: Arc::clone(&self.allowed_local_repository_roots),
             base_env: Vec::new(),
             secret_broker: self.secret_broker.clone(),
             realized: Vec::new(),
@@ -1501,6 +1518,7 @@ pub struct LocalSandbox {
     deny_egress: bool,
     inherit_agent_stderr: bool,
     trusted_host_access: bool,
+    allowed_local_repository_roots: Arc<[PathBuf]>,
     base_env: Vec<pc::EnvVar>,
     /// Shared broker installation; only opaque refs are retained in `base_env`.
     secret_broker: Arc<awaken_sync::LeafRwLock<Option<Arc<dyn pc::SecretBroker>>>>,

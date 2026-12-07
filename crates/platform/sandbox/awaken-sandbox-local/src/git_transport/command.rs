@@ -23,7 +23,7 @@
 //! lives here, beneath the caller's exact realization plan. It owns no push policy, remote-write
 //! selection, CAS classification, receipt, queue, or durable state.
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use crate::SandboxError;
 
@@ -39,11 +39,114 @@ pub(super) struct AdmittedGitTransport {
     credential_endpoint: Option<AdmittedGitEndpoint>,
 }
 
+/// Validate one operator-whitelisted local bare Git repository `file://` URL.
+///
+/// Fail-closed rules:
+/// - `allowed_roots` must be non-empty.
+/// - URL must be `file:///...` without host, userinfo, query, fragment, or ASCII whitespace.
+/// - Path must be absolute, contain no `..` components, exist, and canonicalize inside
+///   at least one canonicalized root in `allowed_roots`.
+/// - Target directory must be a bare Git repository (`git rev-parse --is-bare-repository == true`).
+pub(super) fn validate_local_bare_repository_url(
+    url: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<PathBuf, SandboxError> {
+    if allowed_roots.is_empty() {
+        return Err(SandboxError::invalid(
+            "local file:// repository transport is disabled unless allowed_local_repository_roots is configured",
+        ));
+    }
+    if url.bytes().any(|byte| byte.is_ascii_whitespace()) {
+        return Err(SandboxError::invalid(
+            "local repository URL must not contain whitespace",
+        ));
+    }
+    let parsed = url::Url::parse(url).map_err(|_| {
+        SandboxError::invalid("local repository transport must be a valid file:// URL")
+    })?;
+    if parsed.scheme() != "file"
+        || parsed.host().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(SandboxError::invalid(
+            "local repository URL must be a bare file:/// path without host, userinfo, query, or fragment",
+        ));
+    }
+    let path = parsed.to_file_path().map_err(|()| {
+        SandboxError::invalid("local repository file:// URL did not resolve to a local path")
+    })?;
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(SandboxError::invalid(
+            "local repository path must be absolute and contain no parent traversal",
+        ));
+    }
+    let canonical_repo = std::fs::canonicalize(&path).map_err(|_| {
+        SandboxError::not_found(format!(
+            "local repository path `{}` does not exist",
+            path.display()
+        ))
+    })?;
+    let admitted = allowed_roots.iter().any(|root| {
+        root.is_absolute()
+            && std::fs::canonicalize(root)
+                .map(|canonical_root| canonical_repo.starts_with(&canonical_root))
+                .unwrap_or(false)
+    });
+    if !admitted {
+        return Err(SandboxError::unauthorized(format!(
+            "local repository `{}` is outside allowed_local_repository_roots",
+            canonical_repo.display()
+        )));
+    }
+    let bare_check = git_stdout(
+        None,
+        &[
+            "--git-dir",
+            &canonical_repo.to_string_lossy(),
+            "rev-parse",
+            "--is-bare-repository",
+        ],
+    )
+    .map_err(|_| {
+        SandboxError::invalid(format!(
+            "local repository `{}` is not a valid Git repository",
+            canonical_repo.display()
+        ))
+    })?;
+    if bare_check.trim() != "true" {
+        return Err(SandboxError::invalid(format!(
+            "local repository `{}` must be a bare Git repository (git init --bare)",
+            canonical_repo.display()
+        )));
+    }
+    Ok(canonical_repo)
+}
+
+#[cfg(test)]
 pub(super) fn validate_credentialed_git_transport(
     url: &str,
     credential: Option<&awaken_provisioning_contract::RepositoryHttpBasicCredential>,
 ) -> Result<AdmittedGitTransport, SandboxError> {
-    if credential.is_none() && cfg!(any(test, feature = "test-support")) && test_local_path(url) {
+    validate_credentialed_git_transport_with_roots(url, credential, &[])
+}
+
+pub(super) fn validate_credentialed_git_transport_with_roots(
+    url: &str,
+    credential: Option<&awaken_provisioning_contract::RepositoryHttpBasicCredential>,
+    allowed_local_repository_roots: &[PathBuf],
+) -> Result<AdmittedGitTransport, SandboxError> {
+    if credential.is_none()
+        && allowed_local_repository_roots.is_empty()
+        && cfg!(any(test, feature = "test-support"))
+        && test_local_path(url)
+    {
         return Ok(AdmittedGitTransport {
             protocol: "file".into(),
             credential_endpoint: None,
@@ -58,16 +161,27 @@ pub(super) fn validate_credentialed_git_transport(
         }
     };
     if credential.is_none() {
-        if parsed.scheme() == "file"
-            && cfg!(any(test, feature = "test-support"))
-            && parsed.host().is_none()
-            && parsed.username().is_empty()
-            && parsed.password().is_none()
-        {
-            return Ok(AdmittedGitTransport {
-                protocol: "file".into(),
-                credential_endpoint: None,
-            });
+        if parsed.scheme() == "file" {
+            if !allowed_local_repository_roots.is_empty() {
+                validate_local_bare_repository_url(url, allowed_local_repository_roots)?;
+                return Ok(AdmittedGitTransport {
+                    protocol: "file".into(),
+                    credential_endpoint: None,
+                });
+            }
+            if cfg!(any(test, feature = "test-support"))
+                && parsed.host().is_none()
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+            {
+                return Ok(AdmittedGitTransport {
+                    protocol: "file".into(),
+                    credential_endpoint: None,
+                });
+            }
+            return Err(SandboxError::invalid(
+                "local file:// repository transport requires allowed_local_repository_roots",
+            ));
         }
         if parsed.scheme() != "https"
             || !parsed.username().is_empty()
@@ -559,19 +673,21 @@ mod windows_tests {
             .tempdir_in(&parent)
             .unwrap();
         assert_eq!(stage.path().to_string_lossy().encode_utf16().count(), 247);
-        let error = credentialed_git_clone(
+        let error = credentialed_git_clone_with_roots(
             "https://network-must-not-run.invalid/repo",
             &stage,
             None,
             None,
+            &[],
         )
         .expect_err("unsupported working directory rejects before network Git");
         assert!(matches!(error, SandboxError::Unsupported(_)), "{error}");
-        let error = credentialed_git_clone(
+        let error = credentialed_git_clone_with_roots(
             "ssh://network-must-not-run.invalid/repo",
             &stage,
             None,
             None,
+            &[],
         )
         .expect_err("private file transfer must not bypass external transport admission");
         assert!(matches!(error, SandboxError::Invalid(_)), "{error}");
@@ -637,7 +753,7 @@ mod windows_tests {
                 > LEGACY_PATH_LIMIT,
             "R1/C2"
         );
-        credentialed_git_run(
+        credentialed_git_run_inner(
             &url,
             &[
                 "clone",
@@ -646,6 +762,8 @@ mod windows_tests {
                 stage.to_str().unwrap(),
             ],
             None,
+            None,
+            &[],
         )
         .unwrap();
         assert_eq!(
@@ -699,22 +817,19 @@ pub(crate) fn run_git(cwd: Option<&Path>, args: &[impl AsRef<str>]) -> Result<()
     git_run(cwd, &borrowed).map(|_| ())
 }
 
-pub(super) fn credentialed_git_run(
-    url: &str,
-    args: &[impl AsRef<str>],
-    credential: Option<&awaken_provisioning_contract::RepositoryHttpBasicCredential>,
-) -> Result<(), SandboxError> {
-    credentialed_git_run_inner(url, args, credential, None)
-}
-
-pub(super) fn credentialed_git_clone(
+pub(super) fn credentialed_git_clone_with_roots(
     url: &str,
     stage: &tempfile::TempDir,
     initial_branch: Option<&str>,
     credential: Option<&awaken_provisioning_contract::RepositoryHttpBasicCredential>,
+    allowed_local_repository_roots: &[PathBuf],
 ) -> Result<(), SandboxError> {
     // Admit the original endpoint before considering an internal file transfer.
-    validate_credentialed_git_transport(url, credential)?;
+    validate_credentialed_git_transport_with_roots(
+        url,
+        credential,
+        allowed_local_repository_roots,
+    )?;
     let stage_path = std::path::absolute(stage.path())
         .map_err(|error| SandboxError::backend("credentialed_git_clone", error))?;
     #[cfg(windows)]
@@ -736,7 +851,13 @@ pub(super) fn credentialed_git_clone(
         // PATH_MAX - 40, independently of core.longpaths. Unicode paths can
         // cross that budget before their Windows UTF-16 process-directory limit.
         if stage_path.join(".git").to_string_lossy().len() > 220 {
-            return windows_private_clone(url, stage, initial_branch, credential);
+            return windows_private_clone(
+                url,
+                stage,
+                initial_branch,
+                credential,
+                allowed_local_repository_roots,
+            );
         }
     }
     let mut args = vec!["clone", "--no-checkout"];
@@ -750,7 +871,7 @@ pub(super) fn credentialed_git_clone(
     }
     let path = stage_path.to_string_lossy();
     args.extend(["--", url, &path]);
-    credentialed_git_run(url, &args, credential)
+    credentialed_git_run_inner(url, &args, credential, None, allowed_local_repository_roots)
 }
 
 #[cfg(windows)]
@@ -759,6 +880,7 @@ fn windows_private_clone(
     stage: &tempfile::TempDir,
     initial_branch: Option<&str>,
     credential: Option<&awaken_provisioning_contract::RepositoryHttpBasicCredential>,
+    allowed_local_repository_roots: &[PathBuf],
 ) -> Result<(), SandboxError> {
     let stage_path = std::path::absolute(stage.path())
         .map_err(|error| SandboxError::backend("credentialed_git_clone", error))?;
@@ -782,7 +904,13 @@ fn windows_private_clone(
             local.extend(["--branch", branch]);
         }
         network.extend(["--", url, &source]);
-        credentialed_git_run(url, &network, credential)?;
+        credentialed_git_run_inner(
+            url,
+            &network,
+            credential,
+            None,
+            allowed_local_repository_roots,
+        )?;
         local.extend(["--", &source, &target]);
         // This file source is an owned, freshly cloned private repository, not
         // a caller-admitted file URL. Reuse the sanitized network environment
@@ -819,13 +947,20 @@ fn windows_private_clone(
     }
 }
 
-pub(super) fn credentialed_git_run_with_alternate(
+pub(super) fn credentialed_git_run_with_alternate_and_roots(
     url: &str,
     args: &[impl AsRef<str>],
     credential: Option<&awaken_provisioning_contract::RepositoryHttpBasicCredential>,
     alternate_objects: &Path,
+    allowed_local_repository_roots: &[PathBuf],
 ) -> Result<(), SandboxError> {
-    credentialed_git_run_inner(url, args, credential, Some(alternate_objects))
+    credentialed_git_run_inner(
+        url,
+        args,
+        credential,
+        Some(alternate_objects),
+        allowed_local_repository_roots,
+    )
 }
 
 fn credentialed_git_run_inner(
@@ -833,8 +968,13 @@ fn credentialed_git_run_inner(
     args: &[impl AsRef<str>],
     credential: Option<&awaken_provisioning_contract::RepositoryHttpBasicCredential>,
     alternate_objects: Option<&Path>,
+    allowed_local_repository_roots: &[PathBuf],
 ) -> Result<(), SandboxError> {
-    let transport = validate_credentialed_git_transport(url, credential)?;
+    let transport = validate_credentialed_git_transport_with_roots(
+        url,
+        credential,
+        allowed_local_repository_roots,
+    )?;
     let borrowed: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
     git_command_output(
         None,
@@ -849,12 +989,26 @@ fn credentialed_git_run_inner(
     .map(|_| ())
 }
 
+#[cfg(test)]
 pub(super) fn credentialed_git_stdout(
     url: &str,
     args: &[&str],
     credential: Option<&awaken_provisioning_contract::RepositoryHttpBasicCredential>,
 ) -> Result<String, SandboxError> {
-    let transport = validate_credentialed_git_transport(url, credential)?;
+    credentialed_git_stdout_with_roots(url, args, credential, &[])
+}
+
+pub(super) fn credentialed_git_stdout_with_roots(
+    url: &str,
+    args: &[&str],
+    credential: Option<&awaken_provisioning_contract::RepositoryHttpBasicCredential>,
+    allowed_local_repository_roots: &[PathBuf],
+) -> Result<String, SandboxError> {
+    let transport = validate_credentialed_git_transport_with_roots(
+        url,
+        credential,
+        allowed_local_repository_roots,
+    )?;
     Ok(String::from_utf8_lossy(
         &git_command_output(
             None,

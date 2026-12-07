@@ -2,7 +2,7 @@
 // @formal reason: Existing Repository effects retain the provider identity and one shared ownership rule; no proof claim.
 //! Repository realization and publication for this provider.
 
-use super::{LocalSandbox, pc, provision_repo_at, push_repo_to_at};
+use super::{LocalSandbox, pc, provision_repo_at_with_roots, push_repo_to_at};
 use async_trait::async_trait;
 
 #[async_trait]
@@ -34,7 +34,7 @@ impl pc::RepositoryRealizer for LocalSandbox {
             }
         }
         let (branch, commit) = intent.checkout_constraints(plan);
-        provision_repo_at(
+        provision_repo_at_with_roots(
             &self.root,
             &plan.mount_path,
             &plan.transport_url,
@@ -42,6 +42,7 @@ impl pc::RepositoryRealizer for LocalSandbox {
             commit,
             credential,
             intent,
+            &self.allowed_local_repository_roots,
         )?;
         self.reserve_owned_path(&plan.mount_path);
         Ok(())
@@ -89,6 +90,13 @@ impl pc::RepositoryRealizer for LocalSandbox {
                 )),
             };
         }
-        push_repo_to_at(&self.root, &plan.mount_path, plan, expectation, credential)
+        push_repo_to_at(
+            &self.root,
+            &plan.mount_path,
+            plan,
+            expectation,
+            credential,
+            &self.allowed_local_repository_roots,
+        )
     }
 }

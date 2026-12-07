@@ -103,6 +103,22 @@ impl SandboxEnvironmentProvider {
         }
     }
 
+    #[must_use]
+    pub fn with_allowed_local_repository_roots(mut self, roots: Vec<std::path::PathBuf>) -> Self {
+        match &mut self {
+            Self::Workdir { provider, .. } => {
+                let owned = std::mem::replace(provider, LocalProvider::new(""));
+                *provider = owned.with_allowed_local_repository_roots(roots);
+            }
+            Self::Namespace { provider, .. } => {
+                let owned = std::mem::replace(provider, NamespaceProvider::new(""));
+                *provider = owned.with_allowed_local_repository_roots(roots);
+            }
+            Self::Container { .. } => {}
+        }
+        self
+    }
+
     pub fn install_workdir_hand(
         &mut self,
         factory: Arc<dyn HandExecutorFactory>,

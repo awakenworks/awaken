@@ -178,25 +178,29 @@ fn local_tier_provider(
     tier: SandboxTier,
     base: PathBuf,
     inherit_agent_stderr: bool,
+    allowed_local_repository_roots: Vec<PathBuf>,
     hand_factory: Option<Arc<dyn HandExecutorFactory>>,
     namespace_hand_bin: String,
     hand_idle_after: std::time::Duration,
 ) -> Result<Option<SandboxEnvironmentProvider>, String> {
     Ok(match tier {
-        SandboxTier::Local => Some(SandboxEnvironmentProvider::workdir_with_agent_stderr(
-            base,
-            inherit_agent_stderr,
-        )),
+        SandboxTier::Local => Some(
+            SandboxEnvironmentProvider::workdir_with_agent_stderr(base, inherit_agent_stderr)
+                .with_allowed_local_repository_roots(allowed_local_repository_roots),
+        ),
         SandboxTier::Namespace => {
             let hand_factory = hand_factory
                 .ok_or("namespace Session environments require a hand executor factory")?;
-            Some(SandboxEnvironmentProvider::namespace_with_agent_stderr(
-                base,
-                inherit_agent_stderr,
-                hand_factory,
-                namespace_hand_bin,
-                hand_idle_after,
-            ))
+            Some(
+                SandboxEnvironmentProvider::namespace_with_agent_stderr(
+                    base,
+                    inherit_agent_stderr,
+                    hand_factory,
+                    namespace_hand_bin,
+                    hand_idle_after,
+                )
+                .with_allowed_local_repository_roots(allowed_local_repository_roots),
+            )
         }
         SandboxTier::Docker | SandboxTier::Podman | SandboxTier::K8s => None,
     })
@@ -264,6 +268,9 @@ pub async fn select_local_session_environment(
         let mut provider = SandboxEnvironmentProvider::trusted_host_workdir_with_agent_stderr(
             base.join("trusted-host"),
             deployment.sandbox.inherit_agent_stderr,
+        )
+        .with_allowed_local_repository_roots(
+            deployment.sandbox.allowed_local_repository_roots.clone(),
         );
         if let Some(factory) = trusted_hand_factory {
             provider.install_workdir_hand(factory, namespace_hand_bin.clone(), hand_idle_after);
@@ -285,6 +292,7 @@ pub async fn select_local_session_environment(
             tier,
             base,
             deployment.sandbox.inherit_agent_stderr,
+            deployment.sandbox.allowed_local_repository_roots.clone(),
             hand_factory,
             namespace_hand_bin,
             hand_idle_after,

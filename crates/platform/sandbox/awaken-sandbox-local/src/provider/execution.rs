@@ -145,6 +145,7 @@ impl LocalSandbox {
             publication,
             credential,
             intent,
+            &self.allowed_local_repository_roots,
         )
         .encode()?;
         let mut command = pc::MaterializedCommand::new([

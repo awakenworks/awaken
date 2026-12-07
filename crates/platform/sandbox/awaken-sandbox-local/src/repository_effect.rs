@@ -30,6 +30,8 @@ pub(crate) struct Request {
     publication: Option<pc::RepositoryPublicationExpectation>,
     intent: pc::RepositoryRealizationIntent,
     credential: CredentialKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    allowed_local_repository_roots: Vec<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -157,6 +159,7 @@ impl Request {
         publication: Option<&pc::RepositoryPublicationExpectation>,
         credential: Option<&pc::RepositoryHttpBasicCredential>,
         intent: pc::RepositoryRealizationIntent,
+        allowed_local_repository_roots: &[PathBuf],
     ) -> Self {
         Self {
             root: root.into(),
@@ -169,6 +172,7 @@ impl Request {
                 Some(credential) if credential.is_gateway_capability() => CredentialKind::Gateway,
                 Some(_) => CredentialKind::Upstream,
             },
+            allowed_local_repository_roots: allowed_local_repository_roots.to_vec(),
         }
     }
 
@@ -220,7 +224,7 @@ impl Request {
         let root = IsolatedRoot::new(&self.root);
         let (branch, commit) = self.intent.checkout_constraints(&self.plan);
         match &self.publication {
-            None => git_transport::provision_repo_at(
+            None => git_transport::provision_repo_at_with_roots(
                 &root,
                 &self.plan.mount_path,
                 &self.plan.transport_url,
@@ -228,6 +232,7 @@ impl Request {
                 commit,
                 credential.as_ref(),
                 self.intent,
+                &self.allowed_local_repository_roots,
             )
             .map(|_| Outcome::Realized),
             Some(expectation) => Ok(
@@ -237,6 +242,7 @@ impl Request {
                     &self.plan,
                     expectation,
                     credential.as_ref(),
+                    &self.allowed_local_repository_roots,
                 ) {
                     Ok(receipt) => Outcome::Published(receipt),
                     Err(pc::RepositoryPublicationError::Rejected(rejection)) => {
@@ -355,6 +361,7 @@ mod tests {
             None,
             credential,
             pc::RepositoryRealizationIntent::Initialize,
+            &[],
         )
     }
 

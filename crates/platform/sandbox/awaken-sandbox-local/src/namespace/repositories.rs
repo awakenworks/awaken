@@ -2,7 +2,9 @@
 // @formal reason: Repository effects reuse the exact namespace root and shared ownership predicate; no proof claim.
 //! Repository realization and publication in the namespace provider.
 
-use super::{NamespaceSandbox, pc, provision_repo_at, push_repo_to_at, workspace_relative};
+use super::{
+    NamespaceSandbox, pc, provision_repo_at_with_roots, push_repo_to_at, workspace_relative,
+};
 
 impl NamespaceSandbox {
     pub fn provision_repo(
@@ -15,7 +17,7 @@ impl NamespaceSandbox {
         plan.validate_mount_path()?;
         intent.validate_owned_path(plan, Some(&self.owned_paths.lock()))?;
         let (branch, commit) = intent.checkout_constraints(plan);
-        provision_repo_at(
+        provision_repo_at_with_roots(
             &self.workspace_root(),
             workspace_relative(&plan.mount_path),
             &plan.transport_url,
@@ -23,6 +25,7 @@ impl NamespaceSandbox {
             commit,
             credential,
             intent,
+            &self.allowed_local_repository_roots,
         )?;
         self.reserve_owned_path(&plan.mount_path);
         Ok(())
@@ -44,6 +47,7 @@ impl NamespaceSandbox {
             plan,
             expectation,
             credential,
+            &self.allowed_local_repository_roots,
         )
     }
 }

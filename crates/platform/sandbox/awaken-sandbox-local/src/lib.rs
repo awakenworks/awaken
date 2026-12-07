@@ -1138,7 +1138,9 @@ pub use abandoned_realization::AbandonedRealizations;
 pub use auxiliary::LocalAuxiliarySandboxes;
 pub use awaken_local_process::LocalProcess;
 pub use blob_cache::{BlobLru, WorkspaceBlobCache};
-pub(crate) use git_transport::{git_bytes, provision_repo_at, push_repo_to_at, run_git};
+pub(crate) use git_transport::{
+    git_bytes, provision_repo_at, provision_repo_at_with_roots, push_repo_to_at, run_git,
+};
 pub use handle::{
     FilesystemHandleCodec, LocalSandboxHandleV1, LocalSandboxHandleV2, NamespaceProviderKind,
     NamespaceSandboxHandleV1, NamespaceSandboxHandleV2,

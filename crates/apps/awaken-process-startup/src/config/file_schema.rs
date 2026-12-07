@@ -134,6 +134,7 @@ pub(super) struct FileConfig {
     pub(super) package_image_builder: Option<String>,
     pub(super) package_local_cache_ttl_secs: Option<u64>,
     pub(super) sandbox_inherit_agent_stderr: Option<bool>,
+    pub(super) sandbox_allowed_local_repository_roots: Option<Vec<PathBuf>>,
     pub(super) content_capture: Option<String>,
     pub(super) content_redaction: Option<String>,
     pub(super) acp_session_blob_root: Option<PathBuf>,
@@ -146,4 +147,12 @@ pub(super) struct FileConfig {
     pub(super) preview_nats_subject: Option<String>,
     pub(super) dispatch_owner: Option<String>,
     pub(super) dispatch_poll_interval_ms: Option<u64>,
+}
+
+impl FileConfig {
+    pub(super) fn local_repo_roots(&self) -> Vec<PathBuf> {
+        self.sandbox_allowed_local_repository_roots
+            .clone()
+            .unwrap_or_default()
+    }
 }

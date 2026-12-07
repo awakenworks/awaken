@@ -85,7 +85,7 @@ pub fn push_repo_bundle(
     run_git(None, &["clone", "--branch", branch, &bundle_arg, &repo_arg])
         .map_err(pc::RepositoryPublicationError::Unavailable)?;
     let root = IsolatedRoot::new(temp.path());
-    push_repo_to_at(&root, "repo", plan, expectation, credential)
+    push_repo_to_at(&root, "repo", plan, expectation, credential, &[])
 }
 
 #[cfg(test)]
