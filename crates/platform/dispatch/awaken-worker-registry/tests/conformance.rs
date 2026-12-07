@@ -733,3 +733,131 @@ async fn postgres_dependency_reads_do_not_borrow_the_authority_pool() {
     );
     authority.close().await;
 }
+
+#[tokio::test]
+async fn superseded_multi_generation_chain_closes_all_predecessors_and_preserves_rejected_replacements()
+ {
+    // Cross-store conformance for `RegisterTransition { current, writes }`:
+    // M1 3-generation replacement chain: gen=1(Starting, expired) -> gen=2(Ready, expired) ->
+    //    gen=3(Starting, live) atomically closes BOTH gen=1 and gen=2 to Dead while gen=3
+    //    remains Starting, and `record_process_exit` on historical gen=1 still succeeds.
+    // M2 Rejected replacements (`SlotOccupied`, `HistoricalIncarnation`, `ManifestChanged`)
+    //    leave current gen=3 completely unmodified with zero spurious writes.
+    async fn assert_chain(directory: &dyn WorkerDirectory, backend: &str) {
+        let worker_id = format!("chain-{backend}-{}", std::process::id());
+        let g1 = directory
+            .register(registration(&worker_id, "inc-1"), 100, 50)
+            .await
+            .unwrap();
+        assert_eq!(g1.snapshot.identity.generation, 1);
+        assert_eq!(g1.snapshot.state, WorkerState::Starting);
+
+        // Replace expired gen=1 with gen=2 and promote gen=2 to Ready.
+        let g2 = directory
+            .register(registration(&worker_id, "inc-2"), 200, 50)
+            .await
+            .unwrap();
+        assert_eq!(g2.snapshot.identity.generation, 2);
+        let beat = WorkerHeartbeat {
+            sequence: 1,
+            ready: true,
+            in_flight: 0,
+            warm_environment_shapes: Default::default(),
+            credential_observations: Default::default(),
+            acp_capability_observations: Default::default(),
+            source_retention: Default::default(),
+        };
+        assert_eq!(
+            directory
+                .heartbeat(&g2.snapshot.identity, beat, 210, 50)
+                .await
+                .unwrap(),
+            RegistryMutation::Applied
+        );
+
+        // Replace expired Ready gen=2 with gen=3.
+        let g3 = directory
+            .register(registration(&worker_id, "inc-3"), 300, 500)
+            .await
+            .unwrap();
+        assert_eq!(g3.snapshot.identity.generation, 3);
+        assert_eq!(g3.snapshot.state, WorkerState::Starting);
+
+        // M1: Both superseded generations are Dead in retained history; gen=3 is current.
+        let h1 = directory
+            .incarnation(&g1.snapshot.identity)
+            .await
+            .unwrap()
+            .expect("gen=1 retained");
+        let h2 = directory
+            .incarnation(&g2.snapshot.identity)
+            .await
+            .unwrap()
+            .expect("gen=2 retained");
+        assert_eq!(h1.snapshot.state, WorkerState::Dead, "M1 gen=1 Dead");
+        assert_eq!(h2.snapshot.state, WorkerState::Dead, "M1 gen=2 Dead");
+        assert_eq!(
+            directory.current(&worker_id).await.unwrap(),
+            Some(g3.clone()),
+            "M1 gen=3 current"
+        );
+
+        // Recording a process exit receipt on historical gen=1 succeeds even after gen=3 is current.
+        let receipt = awaken_worker_contract::WorkerProcessExit::new(
+            "local-process",
+            "inc-1",
+            "local-process-lock:gen3",
+        )
+        .unwrap();
+        assert_eq!(
+            directory
+                .record_process_exit(&g1.snapshot.identity, receipt.clone())
+                .await
+                .unwrap(),
+            RegistryMutation::Applied,
+            "M1 record_process_exit on gen=1 after gen=3 current"
+        );
+        assert_eq!(
+            directory
+                .incarnation(&g1.snapshot.identity)
+                .await
+                .unwrap()
+                .unwrap()
+                .process_exit,
+            Some(receipt)
+        );
+
+        // M2: Rejected replacements leave gen=3 untouched.
+        assert!(matches!(
+            directory
+                .register(registration(&worker_id, "inc-4"), 350, 500)
+                .await,
+            Err(RegistryError::SlotOccupied { generation: 3, .. })
+        ));
+        assert!(matches!(
+            directory
+                .register(registration(&worker_id, "inc-1"), 350, 500)
+                .await,
+            Err(RegistryError::HistoricalIncarnation { .. })
+        ));
+        let mut changed = registration(&worker_id, "inc-3");
+        changed.manifest.build_digest = "mutated-digest".into();
+        assert!(matches!(
+            directory.register(changed, 350, 500).await,
+            Err(RegistryError::ManifestChanged)
+        ));
+        assert_eq!(
+            directory.current(&worker_id).await.unwrap(),
+            Some(g3),
+            "M2 rejected replacements must not mutate gen=3"
+        );
+    }
+
+    #[cfg(feature = "test-support")]
+    {
+        let memory = MemoryWorkerDirectory::new();
+        assert_chain(&memory, "memory").await;
+    }
+    let sqlite = SqliteWorkerDirectory::open_in_memory().await.unwrap();
+    assert_chain(&sqlite, "sqlite").await;
+}

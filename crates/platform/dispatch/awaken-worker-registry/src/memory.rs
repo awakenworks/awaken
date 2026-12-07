@@ -40,17 +40,12 @@ fn register_records(
             .any(|record| record.snapshot.identity.incarnation_id == registration.incarnation_id),
         complete: records.contains_key(&1),
     };
-    let (record, changed) = transition::register(
-        records.last_key_value().map(|(_, record)| record),
-        history,
-        registration,
-        now_ms,
-        ttl_ms,
-    )?;
-    if changed {
-        records.insert(record.snapshot.identity.generation, record.clone());
+    let current = records.last_key_value().map(|(_, record)| record);
+    let outcome = transition::register(current, history, registration, now_ms, ttl_ms)?;
+    for row in outcome.writes {
+        records.insert(row.snapshot.identity.generation, row);
     }
-    Ok(record)
+    Ok(outcome.current)
 }
 
 fn mutate_records(
@@ -393,49 +388,52 @@ mod loom_tests {
     #[test]
     fn heartbeat_cannot_reopen_a_concurrent_drain() {
         loom::model(|| {
-            let directory = Arc::new(MemoryWorkerDirectory::new());
-            let registered = directory
-                .register_sync(registration("boot-1"), 0, 100)
-                .unwrap();
-            let identity = registered.snapshot.identity;
-            let heartbeat_directory = directory.clone();
-            let heartbeat_identity = identity.clone();
-            let heartbeat = thread::spawn(move || {
-                heartbeat_directory
-                    .heartbeat_sync(
-                        &heartbeat_identity,
-                        WorkerHeartbeat {
-                            sequence: 1,
-                            ready: true,
-                            in_flight: 1,
-                            warm_environment_shapes: Default::default(),
-                            credential_observations: Default::default(),
-                            acp_capability_observations: Default::default(),
-                            source_retention: Default::default(),
-                        },
-                        1,
-                        100,
-                    )
+            let scenario = snapshot_actor(|| {
+                let directory = Arc::new(MemoryWorkerDirectory::new());
+                let registered = directory
+                    .register_sync(registration("boot-1"), 0, 100)
                     .unwrap();
+                let identity = registered.snapshot.identity;
+                let heartbeat_directory = directory.clone();
+                let heartbeat_identity = identity.clone();
+                let heartbeat = snapshot_actor(move || {
+                    heartbeat_directory
+                        .heartbeat_sync(
+                            &heartbeat_identity,
+                            WorkerHeartbeat {
+                                sequence: 1,
+                                ready: true,
+                                in_flight: 1,
+                                warm_environment_shapes: Default::default(),
+                                credential_observations: Default::default(),
+                                acp_capability_observations: Default::default(),
+                                source_retention: Default::default(),
+                            },
+                            1,
+                            100,
+                        )
+                        .unwrap();
+                });
+                let drain_directory = directory.clone();
+                let drain = snapshot_actor(move || {
+                    drain_directory.begin_drain_sync(&identity, 50).unwrap();
+                });
+                heartbeat.join().unwrap();
+                drain.join().unwrap();
+                let workers = directory.workers.lock().unwrap();
+                assert_eq!(
+                    workers
+                        .get("worker")
+                        .unwrap()
+                        .last_key_value()
+                        .unwrap()
+                        .1
+                        .snapshot
+                        .state,
+                    WorkerState::Draining
+                );
             });
-            let drain_directory = directory.clone();
-            let drain = thread::spawn(move || {
-                drain_directory.begin_drain_sync(&identity, 50).unwrap();
-            });
-            heartbeat.join().unwrap();
-            drain.join().unwrap();
-            let workers = directory.workers.lock().unwrap();
-            assert_eq!(
-                workers
-                    .get("worker")
-                    .unwrap()
-                    .last_key_value()
-                    .unwrap()
-                    .1
-                    .snapshot
-                    .state,
-                WorkerState::Draining
-            );
+            scenario.join().unwrap();
         });
     }
 
@@ -447,71 +445,74 @@ mod loom_tests {
         // old heartbeat is rejected. The real mutation mutex and transition
         // functions are used; Registry closure is not process-stop evidence.
         loom::model(|| {
-            let directory = Arc::new(MemoryWorkerDirectory::new());
-            let first = directory
-                .register_sync(registration("boot-1"), 0, 10)
-                .unwrap();
-            let stale_identity = first.snapshot.identity;
-            let heartbeat_directory = directory.clone();
-            let expiry_identity = stale_identity.clone();
-            let heartbeat = thread::spawn(move || {
-                heartbeat_directory
-                    .heartbeat_sync(
-                        &stale_identity,
-                        WorkerHeartbeat {
-                            sequence: 1,
-                            ready: true,
-                            in_flight: 1,
-                            warm_environment_shapes: Default::default(),
-                            credential_observations: Default::default(),
-                            acp_capability_observations: Default::default(),
-                            source_retention: Default::default(),
-                        },
-                        1,
-                        100,
-                    )
-                    .unwrap()
+            let scenario = snapshot_actor(|| {
+                let directory = Arc::new(MemoryWorkerDirectory::new());
+                let first = directory
+                    .register_sync(registration("boot-1"), 0, 10)
+                    .unwrap();
+                let stale_identity = first.snapshot.identity;
+                let heartbeat_directory = directory.clone();
+                let expiry_identity = stale_identity.clone();
+                let heartbeat = snapshot_actor(move || {
+                    heartbeat_directory
+                        .heartbeat_sync(
+                            &stale_identity,
+                            WorkerHeartbeat {
+                                sequence: 1,
+                                ready: true,
+                                in_flight: 1,
+                                warm_environment_shapes: Default::default(),
+                                credential_observations: Default::default(),
+                                acp_capability_observations: Default::default(),
+                                source_retention: Default::default(),
+                            },
+                            1,
+                            100,
+                        )
+                        .unwrap()
+                });
+                let replacement_directory = directory.clone();
+                let replacement = snapshot_actor(move || {
+                    replacement_directory.register_sync(registration("boot-2"), 11, 100)
+                });
+                let expiry_directory = directory.clone();
+                let expiry = snapshot_actor(move || {
+                    expiry_directory
+                        .mutate(&expiry_identity, |current| {
+                            Ok(transition::expire(current, &expiry_identity, 11))
+                        })
+                        .unwrap()
+                });
+                let heartbeat_result = heartbeat.join().unwrap();
+                let replacement_result = replacement.join().unwrap();
+                let expiry_result = expiry.join().unwrap();
+                let workers = directory.workers.lock().unwrap();
+                let current = workers.get("worker").unwrap().last_key_value().unwrap().1;
+                if current.snapshot.identity.incarnation_id == "boot-2" {
+                    assert_eq!(current.snapshot.identity.generation, 2);
+                    assert_eq!(current.heartbeat_sequence, 0);
+                    assert!(matches!(
+                        heartbeat_result,
+                        RegistryMutation::StaleIncarnation | RegistryMutation::InvalidTransition
+                    ));
+                    assert!(matches!(
+                        expiry_result,
+                        RegistryMutation::Applied | RegistryMutation::StaleIncarnation
+                    ));
+                    assert!(replacement_result.is_ok());
+                } else {
+                    assert_eq!(current.snapshot.identity.incarnation_id, "boot-1");
+                    assert_eq!(current.snapshot.identity.generation, 1);
+                    assert_eq!(current.heartbeat_sequence, 1);
+                    assert_eq!(heartbeat_result, RegistryMutation::Applied);
+                    assert_eq!(expiry_result, RegistryMutation::InvalidTransition);
+                    assert!(matches!(
+                        replacement_result,
+                        Err(RegistryError::SlotOccupied { .. })
+                    ));
+                }
             });
-            let replacement_directory = directory.clone();
-            let replacement = thread::spawn(move || {
-                replacement_directory.register_sync(registration("boot-2"), 11, 100)
-            });
-            let expiry_directory = directory.clone();
-            let expiry = thread::spawn(move || {
-                expiry_directory
-                    .mutate(&expiry_identity, |current| {
-                        Ok(transition::expire(current, &expiry_identity, 11))
-                    })
-                    .unwrap()
-            });
-            let heartbeat_result = heartbeat.join().unwrap();
-            let replacement_result = replacement.join().unwrap();
-            let expiry_result = expiry.join().unwrap();
-            let workers = directory.workers.lock().unwrap();
-            let current = workers.get("worker").unwrap().last_key_value().unwrap().1;
-            if current.snapshot.identity.incarnation_id == "boot-2" {
-                assert_eq!(current.snapshot.identity.generation, 2);
-                assert_eq!(current.heartbeat_sequence, 0);
-                assert!(matches!(
-                    heartbeat_result,
-                    RegistryMutation::StaleIncarnation | RegistryMutation::InvalidTransition
-                ));
-                assert!(matches!(
-                    expiry_result,
-                    RegistryMutation::Applied | RegistryMutation::StaleIncarnation
-                ));
-                assert!(replacement_result.is_ok());
-            } else {
-                assert_eq!(current.snapshot.identity.incarnation_id, "boot-1");
-                assert_eq!(current.snapshot.identity.generation, 1);
-                assert_eq!(current.heartbeat_sequence, 1);
-                assert_eq!(heartbeat_result, RegistryMutation::Applied);
-                assert_eq!(expiry_result, RegistryMutation::InvalidTransition);
-                assert!(matches!(
-                    replacement_result,
-                    Err(RegistryError::SlotOccupied { .. })
-                ));
-            }
+            scenario.join().unwrap();
         });
     }
 

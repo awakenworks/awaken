@@ -321,13 +321,13 @@ impl WorkerDirectory for SqliteWorkerDirectory {
             incarnation_seen,
             complete,
         };
-        let (record, changed) =
+        let outcome =
             transition::register(current.as_ref(), history, registration, now_ms, ttl_ms)?;
-        if changed {
-            Self::write(&mut tx, &record).await?;
+        for row in &outcome.writes {
+            Self::write(&mut tx, row).await?;
         }
         tx.commit().await.map_err(persist)?;
-        Ok(record)
+        Ok(outcome.current)
     }
 
     async fn heartbeat(

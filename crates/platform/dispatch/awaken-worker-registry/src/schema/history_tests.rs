@@ -363,3 +363,121 @@ async fn postgres_retained_history_migrates_both_published_streams() {
     }
     admin.close().await;
 }
+
+#[tokio::test]
+async fn sqlite_v6_migration_closes_superseded_active_incarnations_and_preserves_quiesced_and_current()
+ {
+    use awaken_worker_contract::{RegistryMutation, WorkerIncarnationSource, WorkerProcessExit};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("registry.sqlite");
+    let pool = EmbeddedSqlite::file(&db_path).open().await.unwrap();
+    let runner = SqliteMigrationRunner::with_prefix(pool.sqlx().clone(), NS).unwrap();
+    runner
+        .run_bundle(&relational_registry_bundle().unwrap())
+        .await
+        .unwrap();
+    // Apply converged migrations 1..=5 only (simulating a pre-V6 database).
+    let pre_v6 = MigrationBundle::new(
+        CONVERGED_BUNDLE_ID,
+        converged_registry_bundle()
+            .unwrap()
+            .migrations()
+            .iter()
+            .take(5)
+            .cloned()
+            .collect(),
+    )
+    .unwrap();
+    runner.run_bundle(&pre_v6).await.unwrap();
+
+    let manifest = current_manifest();
+    let manifest_json = serde_json::to_string(&manifest).unwrap();
+    let fingerprint = manifest.fingerprint().unwrap();
+    let insert = "INSERT INTO worker_registry_worker (
+         worker_id, incarnation_id, generation, state, manifest_json,
+         capability_fingerprint, in_flight, warm_environment_shapes_json,
+         credential_observations_json, acp_capability_observations_json,
+         expires_at_ms, heartbeat_sequence, observation_sequence,
+         registered_at_ms, heartbeat_at_ms, drain_deadline_ms) VALUES \
+        ($1,$2,$3,$4,$5,$6,0,'[]','[]','[]',150,1,1,100,101,NULL)";
+    for (worker_id, inc, generation, state) in [
+        ("worker-a", "inc-a1", 1_i64, "ready"),
+        ("worker-a", "inc-a2", 2_i64, "ready"),
+        ("worker-b", "inc-b1", 1_i64, "quiesced"),
+        ("worker-b", "inc-b2", 2_i64, "starting"),
+    ] {
+        sqlx::query(insert)
+            .bind(worker_id)
+            .bind(inc)
+            .bind(generation)
+            .bind(state)
+            .bind(&manifest_json)
+            .bind(&fingerprint)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    drop(runner);
+    pool.close().await;
+
+    // Opening with current schema applies V6 and heals pre-existing superseded rows.
+    let store = SqliteWorkerDirectory::open(db_path.to_str().unwrap())
+        .await
+        .unwrap();
+    let a1 = WorkerIdentity::new("worker-a", "inc-a1", 1);
+    let a2 = WorkerIdentity::new("worker-a", "inc-a2", 2);
+    let b1 = WorkerIdentity::new("worker-b", "inc-b1", 1);
+    let b2 = WorkerIdentity::new("worker-b", "inc-b2", 2);
+
+    assert_eq!(
+        store
+            .incarnation(&a1)
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .state,
+        WorkerState::Dead,
+        "superseded active generation must be closed to Dead"
+    );
+    assert_eq!(
+        store
+            .incarnation(&a2)
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .state,
+        WorkerState::Ready,
+        "current generation must stay Ready"
+    );
+    assert_eq!(
+        store
+            .incarnation(&b1)
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .state,
+        WorkerState::Quiesced,
+        "already Quiesced historical generation must be preserved"
+    );
+    assert_eq!(
+        store
+            .incarnation(&b2)
+            .await
+            .unwrap()
+            .unwrap()
+            .snapshot
+            .state,
+        WorkerState::Starting,
+        "current generation must stay Starting"
+    );
+    let receipt = WorkerProcessExit::new("local-process", "inst-1", "inst-2").unwrap();
+    assert_eq!(
+        store.record_process_exit(&a1, receipt).await.unwrap(),
+        RegistryMutation::Applied,
+        "healed historical generation must accept exact process_exit receipt"
+    );
+}
