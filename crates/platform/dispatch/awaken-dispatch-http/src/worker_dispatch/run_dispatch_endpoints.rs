@@ -625,7 +625,27 @@ pub(super) async fn relinquish(
             (Some(_), true) => park_root_session_work(&service, &request.claim).await,
             _ => Ok(()),
         };
-        let relinquished = match (request.retry_after_ms, request.attempt_failed) {
+        // If predecessor stop just retired the occupied physical attempt slot,
+        // cap the deferral deadline so the successor reclaims immediately
+        // instead of sleeping up to the 30s backoff ceiling.
+        let effective_retry_after_ms = match (request.retry_after_ms, request.attempt_failed) {
+            (Some(retry_after_ms), false)
+                if matches!(
+                    observation,
+                    Ok(Some(awaken_dispatch::WorkerProcessStopStatus::Exited(_)))
+                ) && service
+                    .dispatch
+                    .load_physical_attempt(&request.claim.run_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none() =>
+            {
+                Some(retry_after_ms.min(50))
+            }
+            (other, _) => other,
+        };
+        let relinquished = match (effective_retry_after_ms, request.attempt_failed) {
             (Some(retry_after_ms), true) => {
                 service
                     .dispatch

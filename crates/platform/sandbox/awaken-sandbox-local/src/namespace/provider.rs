@@ -102,25 +102,7 @@ impl pc::SandboxProvider for NamespaceProvider {
         adoption: pc::SandboxAdoption<'_>,
         basis: pc::SandboxObservationBasis<'_>,
     ) -> Result<pc::SandboxObservation, pc::SandboxError> {
-        let handle = adoption.handle;
-        handle.namespace_payload(Self::provider_kind())?;
-        let expected_effect_fence = adoption.observation_fence(basis)?;
-        if expected_effect_fence.is_some()
-            && handle.realization_fingerprint()
-                != Some(&pc::SandboxRealizationFingerprint::from_spec(adoption.spec))
-        {
-            return Ok(pc::SandboxObservation::Incompatible {
-                reason: "Namespace sandbox handle does not match the effective observation spec"
-                    .into(),
-            });
-        }
-        crate::realization_marker::observe_adoption(
-            &crate::sandbox_dir(&self.base, &handle.sandbox_id),
-            handle.realization_fingerprint(),
-            handle.filesystem_effect_fence()?,
-            handle.filesystem_physical_incarnation()?.as_deref(),
-            expected_effect_fence,
-        )
+        self.observe_with_retained(adoption, basis, None).await
     }
     async fn adopt_for_effect(
         &self,
@@ -158,6 +140,78 @@ impl pc::SandboxProvider for NamespaceProvider {
     }
     fn restoration(&self) -> pc::SandboxRestoration<'_, std::sync::Arc<dyn pc::Sandbox>> {
         pc::SandboxRestoration::Unsupported
+    }
+}
+
+impl NamespaceProvider {
+    /// Observe one exact durable handle, optionally borrowing the live
+    /// process-local [`NamespaceSandbox`] wrapper already retained by this
+    /// Worker. When `retained` proves exact ownership of the same physical
+    /// realization, its own live tracked bwrap processes do not masquerade as
+    /// surviving participants from another Worker during warm Ready observation.
+    pub async fn observe_with_retained(
+        &self,
+        adoption: pc::SandboxAdoption<'_>,
+        basis: pc::SandboxObservationBasis<'_>,
+        retained: Option<&super::NamespaceSandbox>,
+    ) -> Result<pc::SandboxObservation, pc::SandboxError> {
+        let handle = adoption.handle;
+        handle.namespace_payload(Self::provider_kind())?;
+        let expected_effect_fence = adoption.observation_fence(basis)?;
+        if expected_effect_fence.is_some()
+            && handle.realization_fingerprint()
+                != Some(&pc::SandboxRealizationFingerprint::from_spec(adoption.spec))
+        {
+            return Ok(pc::SandboxObservation::Incompatible {
+                reason: "Namespace sandbox handle does not match the effective observation spec"
+                    .into(),
+            });
+        }
+        let root = crate::sandbox_dir(&self.base, &handle.sandbox_id);
+        let fingerprint = handle.realization_fingerprint();
+        let handle_fence = handle.filesystem_effect_fence()?;
+        let physical_incarnation = handle.filesystem_physical_incarnation()?;
+        #[cfg(target_os = "linux")]
+        {
+            let owned_executions = match retained {
+                Some(sandbox) => {
+                    let same_realization = sandbox.realization_root == root
+                        && sandbox.realization.current().is_some_and(|evidence| {
+                            fingerprint == Some(evidence.fingerprint())
+                                && handle_fence.is_some_and(|fence| {
+                                    evidence.effect_fence().same_effect_identity(fence)
+                                })
+                                && physical_incarnation.as_deref()
+                                    == Some(evidence.physical_incarnation())
+                        });
+                    if same_realization {
+                        sandbox.live_execution_identities()
+                    } else {
+                        Vec::new()
+                    }
+                }
+                None => Vec::new(),
+            };
+            crate::realization_marker::observe_adoption_with_owned_executions(
+                &root,
+                fingerprint,
+                handle_fence,
+                physical_incarnation.as_deref(),
+                expected_effect_fence,
+                &owned_executions,
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = retained;
+            crate::realization_marker::observe_adoption(
+                &root,
+                fingerprint,
+                handle_fence,
+                physical_incarnation.as_deref(),
+                expected_effect_fence,
+            )
+        }
     }
 }
 

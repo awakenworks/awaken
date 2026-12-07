@@ -5,6 +5,36 @@
 
 use serde::{Deserialize, Serialize};
 use std::io;
+use std::path::PathBuf;
+
+/// Immutable anchor identifying one physical local sandbox realization on disk.
+///
+/// Frozen into `ToolExecutionDomain::ControlledProcess` before tool effects
+/// start. Unlike an ephemeral Hand PID, this anchor stays stable across Hand
+/// idle hibernation and points directly at the sandbox's single source of truth
+/// (`realization_marker`), which records every PID-namespace participant
+/// launched inside this realization.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalSandboxProcessBinding {
+    pub root: PathBuf,
+    pub device: u64,
+    pub inode: u64,
+    pub physical_incarnation: String,
+}
+
+impl LocalSandboxProcessBinding {
+    pub fn validate(&self) -> io::Result<()> {
+        if !self.root.is_absolute()
+            || self.inode == 0
+            || self.physical_incarnation.trim().is_empty()
+            || self.physical_incarnation.trim() != self.physical_incarnation
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,6 +73,16 @@ impl ProcessExecutionIdentity {
         self.namespace
     }
 
+    pub fn boot_id(&self) -> [u8; 16] {
+        self.boot_id
+    }
+
+    /// Read the local kernel boot identity. Only meaningful on Linux.
+    #[cfg(target_os = "linux")]
+    pub fn current_boot_id() -> io::Result<[u8; 16]> {
+        linux::current_boot_id()
+    }
+
     /// `Ok(true)` means exact scope absence. A different boot or observer
     /// namespace is unknown, NOT proof that a shared/foreign root is safe.
     /// Errors, permissions and incomplete /proc evidence remain retryable by
@@ -60,6 +100,22 @@ impl ProcessExecutionIdentity {
                 "Linux execution evidence requires its original host observer",
             ))
         }
+    }
+
+    /// `Ok(true)` means either exact scope absence on the current boot, or
+    /// that the local kernel boot identity has changed since capture.
+    ///
+    /// Callers MUST only invoke this when the storage domain is proven to be a
+    /// non-shared single-host filesystem (e.g., guarded by a local kernel
+    /// instance lock): on shared network storage a different boot ID could
+    /// belong to another live host.
+    #[cfg(target_os = "linux")]
+    pub fn is_quiescent_or_prior_boot(&self) -> io::Result<bool> {
+        self.validate()?;
+        if linux::current_boot_id()? != self.boot_id {
+            return Ok(true);
+        }
+        linux::observe(self)
     }
 }
 
@@ -134,6 +190,10 @@ mod linux {
         Ok(result)
     }
 
+    pub(super) fn current_boot_id() -> io::Result<[u8; 16]> {
+        boot_id(&read_bounded("/proc/sys/kernel/random/boot_id")?)
+    }
+
     fn context() -> io::Result<([u8; 16], ProcessNamespaceIdentity)> {
         // /proc is a PID-namespace view, not a globally meaningful PID map.
         // Require the same observer used by pidfd_open, including after restart.
@@ -144,10 +204,7 @@ mod linux {
         }
         let observer = namespace("/proc/self/ns/pid")?;
         validate_observer_hierarchy(&read_bounded("/proc/self/status")?, std::process::id())?;
-        Ok((
-            boot_id(&read_bounded("/proc/sys/kernel/random/boot_id")?)?,
-            observer,
-        ))
+        Ok((current_boot_id()?, observer))
     }
 
     fn validate_observer_hierarchy(status: &str, pid: u32) -> io::Result<()> {
@@ -211,6 +268,21 @@ mod linux {
     }
 
     impl ProcessExecutionIdentity {
+        /// Capture immutable PID-namespace identity for a freshly launched
+        /// descendant init process (for example bubblewrap's `--info-fd`
+        /// `child-pid`). Pins the process via `pidfd_open` and verifies via
+        /// `/proc/self/fdinfo` + `/proc/<pid>/ns/pid` that it is PID 1 of a
+        /// descendant PID namespace before returning.
+        pub fn capture_descendant_init(init_pid: u32) -> io::Result<Self> {
+            if init_pid <= 1 || init_pid > i32::MAX as u32 {
+                return Err(invalid());
+            }
+            let pid = Pid::from_raw(init_pid as i32).ok_or_else(invalid)?;
+            let init = pidfd_open(pid, PidfdFlags::empty()).map_err(io::Error::from)?;
+            let scope = namespace(format!("/proc/{init_pid}/ns/pid"))?;
+            Self::capture(scope, &init)
+        }
+
         pub(crate) fn capture(scope: ProcessNamespaceIdentity, init: &OwnedFd) -> io::Result<Self> {
             let (boot_id, observer) = context().map_err(|error| {
                 io::Error::new(error.kind(), "execution observer context unavailable")

@@ -1624,6 +1624,25 @@ impl LocalSandbox {
         crate::artifacts::scan_outputs(&self.root, root_identity, &self.outputs_path)
     }
 
+    #[cfg(not(target_os = "linux"))]
+    pub fn has_scoped_execution(&self) -> bool {
+        false
+    }
+
+    /// Immutable physical binding for crash-recovery quiescence verification.
+    ///
+    /// Present only on Linux when this Workdir sandbox has scoped PID-namespace
+    /// execution installed, denies network egress, and owns a current fenced
+    /// realization marker.
+    pub fn controlled_process_binding(&self) -> Option<crate::LocalSandboxProcessBinding> {
+        crate::realization_marker::controlled_process_binding_for(
+            self.root.root(),
+            self.realization.current(),
+            self.deny_egress,
+            self.has_scoped_execution(),
+        )
+    }
+
     /// The tool-transparent capability (ADR-0041 amendment): launch an opaque agent
     /// with piped stdio and hand back its [`pc::ProcessHandle`] plus a duplex
     /// [`AgentChannel`] (its stdout+stdin). The bridge drives ACP over the channel

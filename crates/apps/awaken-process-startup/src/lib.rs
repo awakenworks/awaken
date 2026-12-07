@@ -75,7 +75,10 @@ pub use coordinator_execution::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use scenario_runtime::scenario_runtime_authority;
-pub use worker_transport::WorkerTransport;
+pub use worker_transport::{
+    FileLockedInstanceAuthority, LocalInstanceExclusivity, LocalSandboxQuiescenceObserver,
+    WorkerTransport,
+};
 
 use std::sync::Arc;
 
@@ -469,17 +472,25 @@ async fn prepare_all_in_one_process_with_model_supply_on_worker(
         preparation,
         &key,
         workspace,
-        clock,
+        clock.clone(),
     )
     .await
     .unwrap_or_else(|error| panic!("prepare the co-located Worker: {error}"));
+    let mut coordinator_services = CoordinatorServiceAdapters::default();
+    service::attach_colocated_local_transport(
+        &deployment,
+        colocated.as_ref(),
+        &mut coordinator_services,
+        clock,
+    )
+    .unwrap_or_else(|error| panic!("prepare local Worker transport: {error}"));
     let mut prepared = prepare_runtime_process_with_coordinator_services(
         &deployment,
         Some(&key),
         config::Role::AllInOne,
         model_supply,
         managed_services,
-        CoordinatorServiceAdapters::default(),
+        coordinator_services,
     )
     .await
     .unwrap_or_else(|error| panic!("prepare all-in-one process: {error}"));

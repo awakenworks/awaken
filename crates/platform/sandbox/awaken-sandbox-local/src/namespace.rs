@@ -879,6 +879,8 @@ impl NamespaceProvider {
                         .collect(),
                 ),
                 adopted_handle: None,
+                #[cfg(target_os = "linux")]
+                owned_executions: awaken_sync::LeafLock::new(Vec::new()),
             });
         }
         crate::memory_mount::prepare_memory_before_root(&memory_mounts, &realization_guard).await?;
@@ -1049,6 +1051,8 @@ impl NamespaceProvider {
                     .collect(),
             ),
             adopted_handle: None,
+            #[cfg(target_os = "linux")]
+            owned_executions: awaken_sync::LeafLock::new(Vec::new()),
         })
     }
 
@@ -1238,6 +1242,8 @@ impl NamespaceProvider {
             terminal_removal: tokio::sync::Mutex::new(Some(removal)),
             owned_paths: awaken_sync::LeafLock::new(owned_paths),
             adopted_handle: None,
+            #[cfg(target_os = "linux")]
+            owned_executions: awaken_sync::LeafLock::new(Vec::new()),
         }))
     }
 
@@ -1410,6 +1416,8 @@ impl NamespaceProvider {
                 handle.owned_paths().unwrap_or_default().to_vec(),
             ),
             adopted_handle: handle.restoration().map(|_| handle.clone()),
+            #[cfg(target_os = "linux")]
+            owned_executions: awaken_sync::LeafLock::new(Vec::new()),
         })
     }
 }
@@ -1459,6 +1467,13 @@ pub struct NamespaceSandbox {
     /// Complete Phase-A future restoration wire retained only for pass-through.
     /// Ordinary P/V2 handles remain derived from the provider marker authority.
     adopted_handle: Option<pc::SandboxHandle>,
+    /// Exact execution identities recorded by this wrapper's own live bwrap
+    /// launches. Warm observation uses these only to avoid mistaking this
+    /// process's own live processes (such as a resident Hand awaiting terminal
+    /// stop) for surviving foreign participants from another Worker. Cold
+    /// adoption, checkpointing, and disposal still require strict quiescence.
+    #[cfg(target_os = "linux")]
+    owned_executions: awaken_sync::LeafLock<Vec<awaken_local_process::ProcessExecutionIdentity>>,
 }
 
 impl NamespaceSandbox {
@@ -1777,6 +1792,7 @@ impl NamespaceSandbox {
     fn process_command(
         &self,
         command: &pc::MaterializedCommand,
+        with_pre_go_gate: bool,
     ) -> Result<(TokioCommand, process::LaunchInfo), pc::SandboxError> {
         let (argv, runtime_roots) = self.render_argv(command)?;
         #[cfg(target_os = "linux")]
@@ -1791,10 +1807,30 @@ impl NamespaceSandbox {
             Vec::new()
         };
         let mut cmd = TokioCommand::new(awaken_local_process::resolve_operator_launcher(&argv[0])?);
-        let launch_info = process::LaunchInfo::attach(&mut cmd, pinned_roots)?;
+        let launch_info = if with_pre_go_gate {
+            process::LaunchInfo::attach_with_pre_go_gate(&mut cmd, pinned_roots)?
+        } else {
+            process::LaunchInfo::attach(&mut cmd, pinned_roots)?
+        };
         cmd.args(&argv[1..]);
         self.configure_command(&mut cmd, command)?;
         Ok((cmd, launch_info))
+    }
+
+    /// Immutable physical binding for crash-recovery quiescence verification.
+    ///
+    /// Present only on Linux when this sandbox has a fenced realization marker
+    /// AND denies network egress (`NetworkPolicy::None`): bwrap's
+    /// `--unshare-pid --die-with-parent` then confines every descendant to a
+    /// private PID namespace whose participants are durably recorded in the
+    /// realization marker strictly before bubblewrap `execve`s user code.
+    pub fn controlled_process_binding(&self) -> Option<crate::LocalSandboxProcessBinding> {
+        crate::realization_marker::controlled_process_binding_for(
+            self.root.root(),
+            self.realization.current(),
+            self.network == pc::NetworkPolicy::None,
+            true,
+        )
     }
 
     /// The tool-transparent agent launch (ADR-0041 amendment), namespace-tier twin
@@ -1804,13 +1840,58 @@ impl NamespaceSandbox {
     /// while the supervisor polls the handle; the OS confines the process — and,
     /// under [`pc::NetworkPolicy::None`], unshares its network namespace —
     /// regardless of what the agent does.
+    /// Prepare a tracked execution guard for Linux `NetworkPolicy::None`
+    /// fenced realizations so both `Sandbox::spawn` and `spawn_agent` share
+    /// the exact same pre-GO `--block-fd` participant recording contract.
+    #[cfg(target_os = "linux")]
+    fn begin_tracked_execution(
+        &self,
+    ) -> Result<Option<crate::realization_marker::ReadyOperationGuard>, pc::SandboxError> {
+        if self.network != pc::NetworkPolicy::None {
+            return Ok(None);
+        }
+        match self.realization.current() {
+            Some(evidence) => {
+                crate::realization_marker::begin_execution(self.root.root(), evidence).map(Some)
+            }
+            None => Ok(None),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn track_owned_execution(
+        &self,
+        identity: &awaken_local_process::ProcessExecutionIdentity,
+    ) {
+        let mut owned = self.owned_executions.lock();
+        owned.retain(|entry| entry.is_quiescent().ok() != Some(true));
+        if !owned.contains(identity) {
+            owned.push(identity.clone());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn live_execution_identities(
+        &self,
+    ) -> Vec<awaken_local_process::ProcessExecutionIdentity> {
+        let mut owned = self.owned_executions.lock();
+        owned.retain(|entry| entry.is_quiescent().ok() != Some(true));
+        owned.clone()
+    }
+
     pub async fn spawn_agent(
         &self,
         command: pc::Command,
     ) -> Result<(Box<dyn pc::ProcessHandle>, Box<dyn AgentChannel>), pc::SandboxError> {
         self.require_root_identity()?;
+        #[cfg(target_os = "linux")]
+        let mut execution_guard = self.begin_tracked_execution()?;
         let command = self.materialize_command(command).await?;
-        let (mut cmd, launch_info) = self.process_command(&command)?;
+        #[cfg(target_os = "linux")]
+        let with_pre_go_gate = execution_guard.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let with_pre_go_gate = false;
+        let (mut cmd, launch_info) = self.process_command(&command, with_pre_go_gate)?;
         let stderr = if self.inherit_agent_stderr {
             ProcStdio::inherit()
         } else {
@@ -1819,17 +1900,30 @@ impl NamespaceSandbox {
         cmd.stdin(ProcStdio::piped())
             .stdout(ProcStdio::piped())
             .stderr(stderr);
-        let mut process = LocalProcess::spawn(&mut cmd)
-            .map_err(|error| pc::SandboxError::backend("spawn_agent", error))?;
-        drop(cmd); // Close the parent copy of bubblewrap's private report fd.
-        let stdin = process
+        let mut pending = launch_info.spawn(&mut cmd, "spawn_agent")?;
+        drop(cmd); // Close the parent copies of bubblewrap's report and block fds.
+        let stdin = pending
             .take_stdin()
             .ok_or_else(|| pc::SandboxError::backend("spawn_agent", "agent stdin was not piped"))?;
-        let stdout = process.take_stdout().ok_or_else(|| {
+        let stdout = pending.take_stdout().ok_or_else(|| {
             pc::SandboxError::backend("spawn_agent", "agent stdout was not piped")
         })?;
         let channel: Box<dyn AgentChannel> = Box::new(SplitChannel::new(stdout, stdin));
-        Ok((Box::new(launch_info.bind(process).await?), channel))
+        #[cfg(target_os = "linux")]
+        let process = if let Some(guard) = execution_guard.as_mut() {
+            pending
+                .bind_with_pre_go_record(|identity| {
+                    guard.record_execution(identity)?;
+                    self.track_owned_execution(identity);
+                    Ok(())
+                })
+                .await?
+        } else {
+            pending.bind().await?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let process = pending.bind().await?;
+        Ok((Box::new(process), channel))
     }
 }
 

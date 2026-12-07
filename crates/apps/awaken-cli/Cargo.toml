@@ -64,6 +64,8 @@ awaken-tool-relay.workspace = true
 # Session environment, the Memory mount data plane over the Resources source
 # and invalidation bus, and the executor they are installed into.
 awaken-execution-composition.workspace = true
+awaken-local-process.workspace = true
+awaken-sandbox-local.workspace = true
 awaken-sandbox-memoryd.workspace = true
 awaken-resource-contract.workspace = true
 awaken-session-executor.workspace = true

@@ -604,6 +604,8 @@ pub(crate) struct ReadyOperationGuard {
 mod checkpoint_participant;
 pub(crate) use checkpoint_participant::CheckpointParticipantGuard;
 mod execution_participant;
+pub(crate) use execution_participant::controlled_process_binding_for;
+pub use execution_participant::{LocalSandboxProcessBinding, observe_realization_quiescence};
 #[cfg(target_os = "linux")]
 pub(crate) use execution_participant::{begin_execution, verify_execution_quiescence};
 
@@ -1486,10 +1488,12 @@ pub(crate) fn begin_legacy(root: &Path) -> Result<LegacyCreationGuard, pc::Sandb
 }
 
 mod observation;
+#[cfg(any(test, not(target_os = "linux")))]
+pub(crate) use observation::observe_adoption;
 #[cfg(target_os = "linux")]
 pub(crate) use observation::observe_adoption_with_owned_executions;
 pub(crate) use observation::{
-    TerminalReceiptObservation, observe_adoption, observe_terminal_receipt, verify_adoption,
+    TerminalReceiptObservation, observe_terminal_receipt, verify_adoption,
 };
 
 fn validate_ready_operation_marker(

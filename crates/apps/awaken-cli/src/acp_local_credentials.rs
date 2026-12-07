@@ -119,6 +119,8 @@ pub struct PreparedLocalWorker {
     stores: awaken_control::InferenceMaterializationStores,
     process: awaken_process_startup::ColocatedWorkerInputs,
     inference_override: Option<Arc<dyn awaken_inference_endpoint::InferenceExecutorMaterializer>>,
+    instance_exclusivity:
+        Arc<std::sync::OnceLock<Arc<dyn awaken_process_startup::LocalInstanceExclusivity>>>,
     #[cfg(feature = "test-support")]
     checkpoint_store: Option<Arc<dyn awaken_provisioning_contract::SandboxCheckpointStore>>,
 }
@@ -149,6 +151,7 @@ pub(crate) async fn prepare_local_worker_with_workspace(
             stores: prepared.stores,
             process: Default::default(),
             inference_override: None,
+            instance_exclusivity: Arc::new(std::sync::OnceLock::new()),
             #[cfg(feature = "test-support")]
             checkpoint_store: None,
         },
@@ -161,6 +164,7 @@ pub(crate) async fn prepare_local_worker_with_workspace(
             .await,
             process: Default::default(),
             inference_override: None,
+            instance_exclusivity: Arc::new(std::sync::OnceLock::new()),
             #[cfg(feature = "test-support")]
             checkpoint_store: None,
         },
@@ -443,8 +447,25 @@ impl PreparedLocalWorker {
             stores,
             process: Default::default(),
             inference_override: None,
+            instance_exclusivity: Arc::new(std::sync::OnceLock::new()),
             checkpoint_store: None,
         }
+    }
+
+    /// Bind (or reuse) this process's single-host [`LocalInstanceExclusivity`]
+    /// authority so every Worker incarnation built from this preparation
+    /// carries `<24-hex prefix><8-hex seq>` matching `LocalProcessEvidence`.
+    pub(crate) fn get_or_acquire_instance_exclusivity(
+        &self,
+        data_dir: &std::path::Path,
+    ) -> Result<Arc<dyn awaken_process_startup::LocalInstanceExclusivity>, String> {
+        if let Some(existing) = self.instance_exclusivity.get() {
+            return Ok(Arc::clone(existing));
+        }
+        let acquired: Arc<dyn awaken_process_startup::LocalInstanceExclusivity> =
+            Arc::new(awaken_process_startup::FileLockedInstanceAuthority::acquire(data_dir)?);
+        let _ = self.instance_exclusivity.set(Arc::clone(&acquired));
+        Ok(self.instance_exclusivity.get().cloned().unwrap_or(acquired))
     }
 
     /// Test-support: the checkpoint byte custody of this co-located Worker,
@@ -507,6 +528,12 @@ impl PreparedLocalWorker {
             configured_worker_builder(upstream, deployment, credentials, clock, inference)?
                 .with_admin_tools(self.process.admin_tools.clone())
                 .without_admin_surface();
+        if let Some(exclusivity) = self.instance_exclusivity.get() {
+            let incarnation_id = exclusivity.next_incarnation_id()?;
+            builder = builder
+                .with_preselected_incarnation_id(incarnation_id)
+                .map_err(|error| error.to_string())?;
+        }
         if let Some(providers) = &self.process.web_search_providers {
             builder = builder.with_web_search_provider_registry(providers.clone());
         }
@@ -1091,6 +1118,7 @@ mod tests {
                 },
                 process: Default::default(),
                 inference_override: None,
+                instance_exclusivity: Arc::new(std::sync::OnceLock::new()),
                 #[cfg(feature = "test-support")]
                 checkpoint_store: None,
             };
@@ -1290,6 +1318,7 @@ mod tests {
                 stores: stores.clone(),
                 process: Default::default(),
                 inference_override: None,
+                instance_exclusivity: Arc::new(std::sync::OnceLock::new()),
                 #[cfg(feature = "test-support")]
                 checkpoint_store: None,
             };

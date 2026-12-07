@@ -239,10 +239,23 @@ NoReplacementStop == \A request \in stopRequests : request[1] # 2
 \* witness excludes a stopper that permanently rejects an already-exited Pod.
 NoPostExitStopReceipt == stopObservation = 0 \/
     ~\E request \in stopRequests: request[1] = stopObservation /\ request[6]
+\* Shared provider-agnostic termination evidence refinement contract.
+\* Kubernetes retains its multi-host Pod/Finalizer fault domain while proving
+\* that every durable exit receipt satisfies the same laws as local providers.
+EvidenceContract == INSTANCE PhysicalTerminationEvidence WITH
+    Subjects         <- Generations,
+    eBound           <- {g \in Generations : <<g, g>> \in bound},
+    eSubjectAlive    <- [g \in Generations |-> ~CompleteExit(g)],
+    eAdmissionClosed <- closedAdmission,
+    eExitProven      <- durableExitReceipts,
+    eDomainActive    <- [g \in Generations |-> ~CompleteExit(g)],
+    eDomainClosed    <- durableExitReceipts
+
 Safety == TypeOK /\ ExactCompleteObservation /\ BindingMatchesAuthenticatedPod
           /\ StopRequestsAreExactAndRetained /\ AuthenticatedIncarnationIsPod
           /\ StopObservationRequiresClosureAndExit
           /\ DurableExitRequiresExactClosedObservation
           /\ EvidenceReleaseRequiresDurableExit
+          /\ EvidenceContract!Safety
 Spec == Init /\ [][Next]_vars
 =============================================================================

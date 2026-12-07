@@ -44,6 +44,7 @@ pub(super) fn validate_handle_marker(
 }
 
 /// Effect-free observation of one exact durable handle.
+#[cfg(any(test, not(target_os = "linux")))]
 pub(crate) fn observe_adoption(
     root: &Path,
     fingerprint: Option<&pc::SandboxRealizationFingerprint>,

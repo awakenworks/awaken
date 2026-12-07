@@ -83,4 +83,17 @@ pub trait ColocatedWorker: Send + Sync {
         clock: Arc<dyn awaken_time::WallClock>,
         shutdown: tokio::sync::watch::Receiver<Option<WorkerShutdown>>,
     ) -> Result<Result<(), String>, String>;
+
+    /// Optional pre-assembled local [`crate::WorkerTransport`] built by the
+    /// AllInOne launcher (`awaken-cli`) when single-host SQLite local process
+    /// exclusivity is admitted, so `awaken-process-startup` stays decoupled
+    /// from local sandbox crates and avoids passing local observers through
+    /// distributed Coordinator adapters.
+    fn local_worker_transport(
+        &self,
+        _deployment: &ResolvedDeployment,
+        _authenticator: Arc<dyn awaken_worker_transport_security::WorkerRequestAuthenticator>,
+    ) -> Result<Option<crate::WorkerTransport>, String> {
+        Ok(None)
+    }
 }

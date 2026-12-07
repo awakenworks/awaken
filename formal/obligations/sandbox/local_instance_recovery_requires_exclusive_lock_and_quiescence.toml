@@ -1,0 +1,14 @@
+claim_scope = "repository_safety"
+proof_grade = "abstract_model_checked"
+status = "model_linked"
+tcb_assumptions = [
+  "external.container_and_kernel_isolation",
+]
+evidence = [
+  "formal/tla/LocalInstanceRecovery.cfg",
+  "formal/tla/LocalInstanceRecovery.tla",
+]
+production_entrypoints = []
+
+[[bounds]]
+text = '''Bounded single-host AllInOne + SQLite recovery model: three sequential OS process generations (P1..P3) sharing one kernel ExclusiveFileLock on data_dir, encoding a fresh 24-hex OS process prefix plus 8-hex monotonic sequence (<24-hex prefix><8-hex seq>) directly into each co-located Worker incarnation_id (zero sidecar files), one physical attempt across ModelOnly/LocalSandbox/Opaque domains, in-process Worker restarts under the same live OS process prefix, crash/restart races (including successor crash while predecessor sandbox remains live), and adversarial sandbox inode/incarnation ABA replacement. Safety checks single live lock holder, worker exit requiring both Registry closure and strictly different live OS process prefix (so in-process restarts never falsely prove OS process death), never retiring while the owning process or a LocalSandbox PID namespace is live, never retiring Opaque or ReplacedInode attempts, and successor admission only after exact slot retirement. Kani exhaustively checks the transport selection kernel (admitting local process exclusivity only for uninjected AllInOne + SQLite without Kubernetes) and atomic superseded-predecessor closure in the Worker Registry contract. Linux tests exercise real cross-OS-process ExclusiveFileLock SIGKILL release, real bwrap (--unshare-pid --die-with-parent --block-fd) pre-GO participant recording with PendingLaunch synchronous reap on cancellation, real AllInOne loopback HTTP registration and in-process restart, reopened SQLite Dispatch, reboot prior-boot pruning, production FsLocalSandboxQuiescenceObserver path defenses, and the full close_attempt_execution decision matrix. OS flock semantics on local filesystems, Linux kernel PID-namespace tear-down, non-Linux host platforms (Windows/macOS), and universal Rust-to-model refinement remain outside this proof.'''

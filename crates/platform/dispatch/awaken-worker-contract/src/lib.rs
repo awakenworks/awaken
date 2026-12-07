@@ -81,11 +81,12 @@ pub use registry::{
     WorkerObservationPublicationCompletion, WorkerObservationPublicationFence,
     WorkerObservationSource, WorkerProcessEnd, WorkerProcessExit, WorkerRegistration,
     WorkerRegistrationHistoryAdmission, WorkerSnapshot, WorkerState, assignment_recovery_rejection,
-    can_assign, is_local_process_incarnation, process_ready_after_startup,
-    read_closed_incarnation_exit, read_current_incarnation, worker_expiry_admission,
-    worker_heartbeat_admission, worker_observation_sequence_after_heartbeat,
-    worker_process_exit_admission, worker_registration_history_admission,
-    worker_slot_is_replaceable, worker_superseded_predecessor_state,
+    can_assign, is_local_process_incarnation, local_process_exclusivity_admitted,
+    process_ready_after_startup, read_closed_incarnation_exit, read_current_incarnation,
+    worker_expiry_admission, worker_heartbeat_admission,
+    worker_observation_sequence_after_heartbeat, worker_process_exit_admission,
+    worker_registration_history_admission, worker_slot_is_replaceable,
+    worker_superseded_predecessor_state,
 };
 pub use relay_route::{
     WORKER_RELAY_DESTINATION_PATH, WorkerRelayDestination, WorkerRelayTargetError,

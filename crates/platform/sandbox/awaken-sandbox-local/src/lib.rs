@@ -1145,6 +1145,7 @@ pub use handle::{
 };
 pub use namespace::{NamespaceProvider, NamespaceSandbox, bubblewrap_argv, sandbox_exec_argv};
 pub use provider::{LocalProvider, LocalSandbox};
+pub use realization_marker::{LocalSandboxProcessBinding, observe_realization_quiescence};
 pub use repo_bundle::{clone_repo_bundle, push_repo_bundle};
 
 /// A logical path escaped its environment root.

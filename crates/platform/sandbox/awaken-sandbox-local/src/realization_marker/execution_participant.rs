@@ -10,6 +10,175 @@ use awaken_local_process::ProcessExecutionIdentity;
 
 const MAX_EXECUTIONS: usize = 128;
 
+pub use awaken_local_process::LocalSandboxProcessBinding;
+
+/// Unified controlled-process binding projection shared by both
+/// [`crate::LocalSandbox`] and [`crate::NamespaceSandbox`].
+///
+/// Only Linux fenced realizations with egress denied and scoped/PID-namespace
+/// execution publish an immutable [`LocalSandboxProcessBinding`]; every other
+/// configuration fails closed to `None` (`ToolExecutionDomain::Opaque`).
+pub(crate) fn controlled_process_binding_for(
+    root: &Path,
+    evidence: Option<&RealizationEvidence>,
+    deny_egress: bool,
+    scoped_execution: bool,
+) -> Option<LocalSandboxProcessBinding> {
+    #[cfg(target_os = "linux")]
+    {
+        if !deny_egress || !scoped_execution {
+            return None;
+        }
+        let evidence = evidence?;
+        Some(binding_from_evidence(root, evidence))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (root, evidence, deny_egress, scoped_execution);
+        None
+    }
+}
+
+pub(crate) fn binding_from_evidence(
+    root: &Path,
+    evidence: &RealizationEvidence,
+) -> LocalSandboxProcessBinding {
+    let identity = evidence.root_identity();
+    LocalSandboxProcessBinding {
+        root: root.to_path_buf(),
+        device: identity.device,
+        inode: identity.inode,
+        physical_incarnation: evidence.physical_incarnation().to_owned(),
+    }
+}
+
+fn execution_list_quiescent(
+    executions: &[awaken_local_process::ProcessExecutionIdentity],
+    allow_prior_boot: bool,
+) -> Result<bool, pc::SandboxError> {
+    for identity in executions {
+        #[cfg(target_os = "linux")]
+        let quiescent = if allow_prior_boot {
+            identity.is_quiescent_or_prior_boot()
+        } else {
+            identity.is_quiescent()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let quiescent = {
+            let _ = allow_prior_boot;
+            identity.is_quiescent()
+        };
+        if !quiescent.map_err(|error| pc::SandboxError::backend("is_quiescent", error))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Quiescence proof for one frozen [`LocalSandboxProcessBinding`].
+///
+/// Returns `Ok(true)` ONLY when the exact realization marker (matching
+/// `physical_incarnation` and root `device`/`inode`) is observed on disk and
+/// every recorded execution participant is proven absent. Missing directories,
+/// replaced incarnations, or unmatched inodes fail closed (`Ok(false)`) without
+/// creating directories or marker files.
+///
+/// `allow_prior_boot` may be `true` ONLY when the caller independently proves
+/// single-host local filesystem exclusivity (never on shared network storage).
+/// When `allow_prior_boot` is `true` and every recorded participant is proven
+/// quiescent, any stale prior-boot entries are atomically pruned from the
+/// existing marker under the held realization lock so subsequent sandbox
+/// adoption and `record_execution` calls after a host reboot succeed cleanly.
+pub fn observe_realization_quiescence(
+    binding: &LocalSandboxProcessBinding,
+    allow_prior_boot: bool,
+) -> Result<bool, pc::SandboxError> {
+    binding
+        .validate()
+        .map_err(|error| pc::SandboxError::invalid(error.to_string()))?;
+    let Some(lock) = try_acquire_existing(&binding.root)? else {
+        return Ok(false);
+    };
+    let Some(marker) = read_marker_locked(&binding.root, &lock)? else {
+        return Ok(false);
+    };
+    let expected_identity = SerializedDirectoryIdentity {
+        device: binding.device,
+        inode: binding.inode,
+    };
+    if marker.physical_incarnation == binding.physical_incarnation {
+        if marker.root.identity != Some(expected_identity) {
+            return Ok(false);
+        }
+        if marker.phase != RealizationPhase::Removed {
+            let Some(root_leaf) = binding.root.file_name() else {
+                return Ok(false);
+            };
+            let PathEntry::Directory(actual) = lock
+                .classify_sibling_nofollow(Path::new(root_leaf))
+                .map_err(|error| {
+                    pc::SandboxError::backend("observe_realization_quiescence", error)
+                })?
+            else {
+                return Ok(false);
+            };
+            if actual != DirectoryIdentity::from(expected_identity) {
+                return Ok(false);
+            }
+        }
+        if !execution_list_quiescent(&marker.executions, allow_prior_boot)? {
+            return Ok(false);
+        }
+        #[cfg(target_os = "linux")]
+        if allow_prior_boot {
+            let current_boot = ProcessExecutionIdentity::current_boot_id().map_err(|error| {
+                pc::SandboxError::backend("observe_realization_quiescence", error)
+            })?;
+            if marker
+                .executions
+                .iter()
+                .any(|entry| entry.boot_id() != current_boot)
+            {
+                let mut cleaned = marker.clone();
+                cleaned
+                    .executions
+                    .retain(|entry| entry.boot_id() == current_boot);
+                replace_marker_locked(&binding.root, &lock, &marker, &cleaned)?;
+            }
+        }
+        return Ok(true);
+    }
+    if let Some(source) = marker.rebuild_source.as_ref()
+        && source.physical_incarnation == binding.physical_incarnation
+        && source.root.identity == Some(expected_identity)
+    {
+        if !execution_list_quiescent(&source.executions, allow_prior_boot)? {
+            return Ok(false);
+        }
+        #[cfg(target_os = "linux")]
+        if allow_prior_boot {
+            let current_boot = ProcessExecutionIdentity::current_boot_id().map_err(|error| {
+                pc::SandboxError::backend("observe_realization_quiescence", error)
+            })?;
+            if source
+                .executions
+                .iter()
+                .any(|entry| entry.boot_id() != current_boot)
+            {
+                let mut cleaned = marker.clone();
+                if let Some(cleaned_source) = cleaned.rebuild_source.as_mut() {
+                    cleaned_source
+                        .executions
+                        .retain(|entry| entry.boot_id() == current_boot);
+                }
+                replace_marker_locked(&binding.root, &lock, &marker, &cleaned)?;
+            }
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 pub(super) fn validate(marker: &RealizationMarker) -> Result<(), pc::SandboxError> {
     for (phase, executions) in std::iter::once((marker.phase, &marker.executions)).chain(
         marker

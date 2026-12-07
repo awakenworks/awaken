@@ -13,9 +13,19 @@ use crate::config::{OperatingMode, ResolvedDeployment};
 
 pub(super) use crate::WorkerTransport;
 
+#[cfg(test)]
 pub(super) async fn select(
     deployment: &ResolvedDeployment,
     injected: Option<Arc<dyn awaken_worker_transport_security::WorkerRequestAuthenticator>>,
+    clock: Arc<dyn awaken_time::WallClock>,
+) -> Result<WorkerTransport, String> {
+    select_with_override(deployment, injected, None, clock).await
+}
+
+pub(super) async fn select_with_override(
+    deployment: &ResolvedDeployment,
+    injected: Option<Arc<dyn awaken_worker_transport_security::WorkerRequestAuthenticator>>,
+    transport_override: Option<WorkerTransport>,
     clock: Arc<dyn awaken_time::WallClock>,
 ) -> Result<WorkerTransport, String> {
     if let Some(policy) = &deployment.worker_kubernetes {
@@ -24,9 +34,10 @@ pub(super) async fn select(
             deployment.mode,
             deployment.worker_trust_credentials_file.is_some(),
         )?;
-        if injected.is_some() {
+        if injected.is_some() || transport_override.is_some() {
             return Err(
-                "worker_kubernetes cannot be mixed with an injected Worker authenticator".into(),
+                "worker_kubernetes cannot be mixed with an injected Worker authenticator or transport override"
+                    .into(),
             );
         }
         #[cfg(feature = "container-k8s")]
@@ -47,10 +58,32 @@ pub(super) async fn select(
         #[cfg(not(feature = "container-k8s"))]
         unreachable!("configuration validation rejects the missing feature");
     }
-    Ok(WorkerTransport::unbound(match injected {
-        Some(authenticator) => authenticator,
-        None => authenticator(deployment, clock)?,
-    }))
+    if let Some(authenticator) = injected {
+        if transport_override.is_some() {
+            return Err(
+                "injected Worker authenticator cannot be mixed with a transport override".into(),
+            );
+        }
+        return Ok(WorkerTransport::unbound(authenticator));
+    }
+    if let Some(transport) = transport_override {
+        if transport.is_local_process()
+            && !awaken_worker_contract::local_process_exclusivity_admitted(
+                deployment.role == crate::config::Role::AllInOne,
+                deployment.runtime.dispatch_backend
+                    == awaken_deployment_config::DispatchBackend::Sqlite,
+                false,
+                deployment.worker_kubernetes.is_some(),
+            )
+        {
+            return Err(
+                "local_process WorkerTransport is admitted only for single-host SQLite AllInOne deployments"
+                    .into(),
+            );
+        }
+        return Ok(transport);
+    }
+    Ok(WorkerTransport::unbound(authenticator(deployment, clock)?))
 }
 
 fn read_projected_file(path: &Path) -> Result<String, String> {
@@ -62,7 +95,7 @@ fn read_projected_file(path: &Path) -> Result<String, String> {
     })
 }
 
-fn authenticator(
+pub(crate) fn authenticator(
     deployment: &ResolvedDeployment,
     clock: Arc<dyn awaken_time::WallClock>,
 ) -> Result<Arc<dyn awaken_worker_transport_security::WorkerRequestAuthenticator>, String> {

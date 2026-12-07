@@ -5,6 +5,12 @@ use super::{LocalProcess, TokioCommand, pc};
 pub(super) struct LaunchInfo {
     #[cfg(target_os = "linux")]
     report: tokio::net::UnixStream,
+    /// Optional pre-GO gate connected to bubblewrap's `--block-fd`. While held
+    /// open without writing a byte, bubblewrap pauses after reporting its child
+    /// PID namespace init on `--info-fd` and BEFORE `execve`ing the workload,
+    /// allowing the parent to durably record `ProcessExecutionIdentity` first.
+    #[cfg(target_os = "linux")]
+    go_gate: Option<std::os::unix::net::UnixStream>,
 }
 
 impl LaunchInfo {
@@ -15,6 +21,24 @@ impl LaunchInfo {
         command: &mut TokioCommand,
         runtime_roots: Vec<awaken_fs_durability::ProjectionRoot>,
     ) -> Result<Self, pc::SandboxError> {
+        Self::attach_inner(command, runtime_roots, false)
+    }
+
+    /// Attach report + syscall filters PLUS a `--block-fd` pre-GO gate so the
+    /// parent can durably persist `ProcessExecutionIdentity` into
+    /// `realization_marker` strictly before bubblewrap `execve`s user code.
+    pub(super) fn attach_with_pre_go_gate(
+        command: &mut TokioCommand,
+        runtime_roots: Vec<awaken_fs_durability::ProjectionRoot>,
+    ) -> Result<Self, pc::SandboxError> {
+        Self::attach_inner(command, runtime_roots, true)
+    }
+
+    fn attach_inner(
+        command: &mut TokioCommand,
+        runtime_roots: Vec<awaken_fs_durability::ProjectionRoot>,
+        with_pre_go_gate: bool,
+    ) -> Result<Self, pc::SandboxError> {
         #[cfg(target_os = "linux")]
         {
             // LocalProcess::spawn owns process-group and cancellation policy;
@@ -23,66 +47,226 @@ impl LaunchInfo {
                 .map_err(|error| pc::SandboxError::backend("attach", error))?;
             read.set_nonblocking(true)
                 .map_err(|error| pc::SandboxError::backend("attach", error))?;
+            let (go_gate, block_child_fd) = if with_pre_go_gate {
+                let (child_read, parent_write) = std::os::unix::net::UnixStream::pair()
+                    .map_err(|error| pc::SandboxError::backend("attach", error))?;
+                (Some(parent_write), Some(child_read.into()))
+            } else {
+                (None, None)
+            };
             map_launch_fds(
                 command,
                 Some(write.into()),
+                block_child_fd,
                 awaken_local_process::seccomp::SyscallProfile::Namespace,
                 runtime_roots,
             )?;
             Ok(Self {
                 report: tokio::net::UnixStream::from_std(read)
                     .map_err(|error| pc::SandboxError::backend("attach", error))?,
+                go_gate,
             })
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (command, runtime_roots);
+            let _ = (command, runtime_roots, with_pre_go_gate);
             Ok(Self {})
         }
     }
 
+    /// Spawn `command` and immediately bind its `LocalProcess` together with
+    /// this launch's pre-GO `--block-fd` gate under [`PendingLaunch`].
+    pub(super) fn spawn(
+        self,
+        command: &mut TokioCommand,
+        op: &'static str,
+    ) -> Result<PendingLaunch, pc::SandboxError> {
+        let process =
+            LocalProcess::spawn(command).map_err(|error| pc::SandboxError::backend(op, error))?;
+        Ok(PendingLaunch {
+            process: Some(process),
+            #[cfg(target_os = "linux")]
+            report: self.report,
+            #[cfg(target_os = "linux")]
+            go_gate: self.go_gate,
+        })
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) async fn bind(
         self,
         process: LocalProcess,
     ) -> Result<LocalProcess, pc::SandboxError> {
+        PendingLaunch {
+            process: Some(process),
+            report: self.report,
+            go_gate: self.go_gate,
+        }
+        .bind()
+        .await
+    }
+}
+
+/// A spawned bubblewrap launcher whose `LocalProcess` and pre-GO `--block-fd`
+/// gate are owned together under one `Drop` guard. Dropping `PendingLaunch`
+/// before binding completes (on error, panic, or async cancellation) always
+/// `SIGKILL`s and reaps bubblewrap BEFORE closing `--block-fd`, preventing
+/// bubblewrap from treating EOF on `--block-fd` as GO.
+pub(super) struct PendingLaunch {
+    process: Option<LocalProcess>,
+    #[cfg(target_os = "linux")]
+    report: tokio::net::UnixStream,
+    #[cfg(target_os = "linux")]
+    go_gate: Option<std::os::unix::net::UnixStream>,
+}
+
+impl Drop for PendingLaunch {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(mut process) = self.process.take() {
+            process.kill_and_reap_sync();
+            drop(process);
+        }
+        #[cfg(not(unix))]
+        drop(self.process.take());
+        #[cfg(target_os = "linux")]
+        drop(self.go_gate.take());
+    }
+}
+
+impl PendingLaunch {
+    pub(super) fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
+        self.process.as_mut().and_then(LocalProcess::take_stdin)
+    }
+
+    pub(super) fn take_stdout(&mut self) -> Option<tokio::process::ChildStdout> {
+        self.process.as_mut().and_then(LocalProcess::take_stdout)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn id(&self) -> String {
+        use pc::ProcessHandle as _;
+        self.process
+            .as_ref()
+            .map(|p| p.id().to_owned())
+            .unwrap_or_default()
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn replace_report_for_test(
+        &mut self,
+        report: tokio::net::UnixStream,
+    ) -> tokio::net::UnixStream {
+        std::mem::replace(&mut self.report, report)
+    }
+
+    pub(super) async fn bind(self) -> Result<LocalProcess, pc::SandboxError> {
+        self.bind_inner(
+            None::<
+                fn(&awaken_local_process::ProcessExecutionIdentity) -> Result<(), pc::SandboxError>,
+            >,
+        )
+        .await
+    }
+
+    /// Bind bubblewrap's reported PID-namespace init, invoke `record` while
+    /// bubblewrap is paused on `--block-fd` before `execve`, and only then
+    /// release the pre-GO gate. On any failure or async cancellation,
+    /// bubblewrap is killed and reaped BEFORE closing the gate so zero
+    /// workload instructions execute.
+    #[cfg(target_os = "linux")]
+    pub(super) async fn bind_with_pre_go_record<F>(
+        self,
+        record: F,
+    ) -> Result<LocalProcess, pc::SandboxError>
+    where
+        F: FnOnce(&awaken_local_process::ProcessExecutionIdentity) -> Result<(), pc::SandboxError>,
+    {
+        self.bind_inner(Some(record)).await
+    }
+
+    async fn bind_inner<F>(mut self, record: Option<F>) -> Result<LocalProcess, pc::SandboxError>
+    where
+        F: FnOnce(&awaken_local_process::ProcessExecutionIdentity) -> Result<(), pc::SandboxError>,
+    {
         #[cfg(not(target_os = "linux"))]
         {
-            Ok(process)
+            let _ = record;
+            Ok(self
+                .process
+                .take()
+                .expect("PendingLaunch holds process until disarm"))
         }
         #[cfg(target_os = "linux")]
         {
             use pc::ProcessHandle as _;
+            use std::io::Write as _;
             use std::time::Duration;
             use tokio::io::AsyncReadExt as _;
-            let mut process = process;
+
             let binding = async {
                 // bubblewrap closes this fd in both monitor and namespace child
                 // before exec. The application cannot forge the reported identity.
                 let mut bytes = Vec::new();
-                self.report
+                (&mut self.report)
                     .take(4097)
                     .read_to_end(&mut bytes)
                     .await
                     .map_err(|error| pc::SandboxError::backend("bind", error))?;
                 let group = reported_group(&bytes)?;
-                process.bind_private_signal_group(group).await
+                if i32::try_from(group).ok().is_none_or(|g| g <= 1) {
+                    return Err(pc::SandboxError::backend(
+                        "bind_private_signal_group",
+                        "invalid private signal group",
+                    ));
+                }
+                if let Some(record) = record {
+                    // `group` (the new PID-namespace init) already has its
+                    // final start_time_ticks and pid-namespace inode while
+                    // paused on `--block-fd`; `setsid()` (`--new-session`) runs
+                    // only after `--block-fd` is released.
+                    let identity =
+                        awaken_local_process::ProcessExecutionIdentity::capture_descendant_init(
+                            group,
+                        )
+                        .map_err(|error| {
+                            pc::SandboxError::backend("capture_descendant_init", error)
+                        })?;
+                    // Persist execution participant BEFORE releasing `--block-fd`
+                    // so no user code can run without a durable marker record.
+                    record(&identity)?;
+                }
+                if let Some(mut gate) = self.go_gate.take() {
+                    gate.write_all(b"G")
+                        .map_err(|error| pc::SandboxError::backend("release_pre_go_gate", error))?;
+                }
+                self.process
+                    .as_mut()
+                    .expect("PendingLaunch holds process until disarm")
+                    .bind_private_signal_group(group)
+                    .await?;
+                Ok::<(), pc::SandboxError>(())
             };
             let result = tokio::time::timeout(Duration::from_secs(6), binding)
                 .await
                 .map_err(|_| pc::SandboxError::timeout("bubblewrap process report timed out"))
                 .and_then(|result| result);
-            if let Err(cause) = result {
-                // Startup failed before the handle could be published. Reap the
-                // same owned launcher, preserving its original isolation boundary.
-                process.signal(pc::Signal::Kill).await?;
-                tokio::time::timeout(Duration::from_secs(5), process.wait())
-                    .await
-                    .map_err(|_| {
-                        pc::SandboxError::timeout("bubblewrap setup cleanup timed out")
-                    })??;
-                return Err(cause);
+            match result {
+                Ok(()) => Ok(self
+                    .process
+                    .take()
+                    .expect("PendingLaunch holds process until disarm")),
+                Err(cause) => {
+                    // Keep `go_gate` open until the child PID namespace is
+                    // dead and reaped: bwrap treats EOF on `--block-fd` as GO.
+                    if let Some(process) = self.process.as_ref() {
+                        let _ = process.signal(pc::Signal::Kill).await;
+                        let _ = tokio::time::timeout(Duration::from_secs(5), process.wait()).await;
+                    }
+                    drop(self);
+                    Err(cause)
+                }
             }
-            Ok(process)
         }
     }
 }
@@ -96,15 +280,17 @@ pub(crate) fn attach_syscall_profile(
     profile: awaken_local_process::seccomp::SyscallProfile,
     runtime_roots: Vec<awaken_fs_durability::ProjectionRoot>,
 ) -> Result<(), pc::SandboxError> {
-    map_launch_fds(command, None, profile, runtime_roots)
+    map_launch_fds(command, None, None, profile, runtime_roots)
 }
 
-/// Map the report (fd 3) and the compiled programs onto the descriptors the
-/// rendered `--add-seccomp-fd` options name, in one `command-fds` mapping.
+/// Map the report (fd 3), compiled seccomp programs, runtime roots, and
+/// optional pre-GO `--block-fd` onto child descriptors in one `command-fds`
+/// mapping.
 #[cfg(target_os = "linux")]
 fn map_launch_fds(
     command: &mut TokioCommand,
     report: Option<std::os::fd::OwnedFd>,
+    block_fd: Option<std::os::fd::OwnedFd>,
     profile: awaken_local_process::seccomp::SyscallProfile,
     runtime_roots: Vec<awaken_fs_durability::ProjectionRoot>,
 ) -> Result<(), pc::SandboxError> {
@@ -120,7 +306,7 @@ fn map_launch_fds(
             "syscall profile program count does not match the rendered launcher options",
         ));
     }
-    let mut mappings = Vec::with_capacity(filters.len() + 1);
+    let mut mappings = Vec::with_capacity(filters.len() + runtime_roots.len() + 2);
     let with_report = report.is_some();
     if let Some(report) = report {
         mappings.push(FdMapping {
@@ -134,6 +320,7 @@ fn map_launch_fds(
             child_fd,
         });
     }
+    let root_count = runtime_roots.len();
     for (index, root) in runtime_roots.into_iter().enumerate() {
         mappings.push(FdMapping {
             parent_fd: root
@@ -143,12 +330,25 @@ fn map_launch_fds(
             child_fd: runtime_root_fd(index)?,
         });
     }
+    let block_child_fd = if let Some(block_fd) = block_fd {
+        let child_fd = runtime_root_fd(root_count)?;
+        mappings.push(FdMapping {
+            parent_fd: block_fd,
+            child_fd,
+        });
+        Some(child_fd)
+    } else {
+        None
+    };
     command
         .as_std_mut()
         .fd_mappings(mappings)
         .map_err(|error| pc::SandboxError::backend("attach", error))?;
     if with_report {
         command.args(["--info-fd", "3"]);
+    }
+    if let Some(block_child_fd) = block_child_fd {
+        command.args(["--block-fd", &block_child_fd.to_string()]);
     }
     Ok(())
 }
@@ -350,7 +550,10 @@ mod tests {
             let launch = if mode == "cancelled" {
                 LaunchInfo::attach(&mut command, Vec::new()).unwrap()
             } else {
-                LaunchInfo { report }
+                LaunchInfo {
+                    report,
+                    go_gate: None,
+                }
             };
             let process = LocalProcess::spawn(&mut command).unwrap();
             let pid = pc::ProcessHandle::id(&process).to_owned();
