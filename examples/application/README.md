@@ -12,12 +12,21 @@ the same conversation. Awaken stores the history; your application owns its UI.
 
 ## Backend: read a reply, then reuse its Session
 
-In another terminal at the repository root:
+In another terminal at the repository root (Node.js):
 
 ```sh
 export AWAKEN_AGENT_ID=your-published-agent-id
 export AWAKEN_ENVIRONMENT_ID=your-environment-id
+export AWAKEN_API_KEY=your-workspace-service-api-key
 pnpm --filter @awaken/application-example managed -- "Reply with a two-item API review checklist."
+```
+
+Or run the equivalent Python example ([managed.py](managed.py), requires `pip install anthropic`):
+
+```sh
+python3 examples/application/managed.py "Reply with a two-item API review checklist."
+python3 examples/application/managed.py --session "$AWAKEN_SESSION_ID" --history
+python3 examples/application/managed.py --session "$AWAKEN_SESSION_ID" --approve pending-tool-use-id
 ```
 
 The default connection is `http://127.0.0.1:8080`. For another deployment, set
@@ -67,7 +76,8 @@ message and reconnecting cannot silently discard it.
 
 | File | Start here to… |
 |---|---|
-| [managed.mjs](managed.mjs) | Change the message or see the official SDK's create → send → read flow |
+| [managed.mjs](managed.mjs) | Change the message or see the official TypeScript SDK's create → send → read flow |
+| [managed.py](managed.py) | Equivalent Python backend CLI (`anthropic` SDK) with receipt observation and HITL approval (`python3 -m unittest examples/application/test_managed.py`) |
 | [src/Chat.tsx](src/Chat.tsx) | Change the React UI and AI SDK transport |
 | [src/browser-access.ts](src/browser-access.ts) | Inspect same-binding token renewal, history and acknowledged Stop |
 | [server.mjs](server.mjs) | Inspect the backend token exchange and narrow protocol proxy |

@@ -1,0 +1,39 @@
+name: Feature or improvement
+description: Suggest an enhancement to CLI ergonomics, SDKs, tools, docs, or runtime behavior
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - all-in-one / CLI UX
+        - Web Console
+        - Rust or JS/TS SDK & extensions
+        - Sandbox / deployment / cross-platform
+        - Documentation / examples
+        - Core runtime / dispatch / storage
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to accomplish, and what feels missing or awkward today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior or API
+      description: Sketch how you'd like it to work (optional — rough ideas are welcome).
+
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contribution interest (optional)
+      options:
+        - label: I'd like to implement this in a PR once we align on the scope

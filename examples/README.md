@@ -5,7 +5,7 @@ APIs; SDK examples embed Runtime directly in a Rust process.
 
 | Goal | Maintained source | First result |
 |---|---|---|
-| Connect a trusted Node backend | [Application example](application/README.md#backend-read-a-reply-then-reuse-its-session) | A reply and a second message in the same Session |
+| Connect a trusted Node or Python backend | [Application example](application/README.md#backend-read-a-reply-then-reuse-its-session) (`managed.mjs` & `managed.py`) | A reply and a second message in the same Session |
 | Add a React chat | [Browser example](application/README.md#browser-use-the-same-history-through-ai-sdk) | Backend-issued token, streamed answer and history after refresh |
 | Embed Runtime in Rust without model credentials | [Independent consumer](sdk-consumer/README.md) | A committed deterministic reply; its tests cover tools, approval and restart |
 | Learn low-level Runtime assembly | [hello_agent and direct_runtime](../crates/sdk/devtools/awaken-runtime-examples/examples/README.md) | Offline natural terminal state and committed transcript |

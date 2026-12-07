@@ -1,10 +1,12 @@
 {
-  "description": "Self-hostable execution for AI agent applications: persistent sessions, tool permissions and application APIs. Built in Rust.",
+  "description": "Self-hostable, cloud-native runtime for AI agent apps. Built in Rust; use from any language via Managed Agents, AI SDK, MCP & A2A with persistent sessions and tool approvals.",
   "homepage": "https://awakenworks.com/agents",
   "topics": [
     "ai-agents",
     "agent-runtime",
     "self-hosted",
+    "cloud-native",
+    "kubernetes",
     "developer-tools",
     "rust",
     "managed-agents",
@@ -13,6 +15,10 @@
     "mcp",
     "a2a",
     "acp",
-    "human-in-the-loop"
+    "human-in-the-loop",
+    "sandbox",
+    "formal-verification",
+    "opentelemetry",
+    "deepseek"
   ]
 }

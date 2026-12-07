@@ -1,8 +1,31 @@
 # Deploy Awaken
 
-This document is the deployment and operator entry point. Local evaluation is
-owned by the repository [quickstart](../README.md#try-awaken); k3d scenarios are
-distributed verification fixtures rather than a second installation path.
+This document is the deployment and operator entry point. Awaken is
+**local-first and cloud-native ready**: evaluate with a single Rust binary and
+embedded SQLite, or scale out on Kubernetes with split Control, Coordinator,
+database-free Workers, hardened per-Session Sandbox Pods, PostgreSQL, NATS wake
+signals, Vault CSI, OpenTelemetry, and Cosign-signed OCI artifacts. Local
+evaluation is owned by the repository [quickstart](../README.md#try-awaken);
+k3d scenarios are distributed verification fixtures rather than a second
+installation path.
+
+## Deployment topologies at a glance
+
+| Scenario | Topology | Storage & wake | Isolation, auth & security | Entry point |
+|---|---|---|---|---|
+| **1. Local dev / solo evaluation** | **Local All-in-One** (`awaken`) | Embedded SQLite under `~/.awaken` (zero external DB) | Embedded IAM (one-time Setup token); Linux `bwrap` Namespace (macOS and Windows default to host-backed Local) | [Quickstart](../README.md#try-awaken) |
+| **2. Containerized single-user evaluation** | **Docker Compose** (`deploy/compose.yaml`) | Named volume (`awaken-data`) | Non-root signed Management container; Compose preset uses `sandbox_tier = "local"` (single-user evaluation only) | [Docker Compose quickstart](#docker-compose-quickstart) |
+| **3. Small team / single-VM production** | **Hardened single-node All-in-One** (`--config /etc/awaken/config.toml`) | Persistent `data_dir` (SQLite or PostgreSQL) + backed-up `control-seal.key` | TLS reverse proxy, explicit `ai_sdk_browser_origins` for browser UIs, Namespace or Container sandbox (never `local` for shared tenants) | [Process modes](#process-modes) · [Browser AI SDK origin admission](#browser-ai-sdk-origin-admission) |
+| **4. Enterprise / multi-tenant cloud-native** | **Kubernetes Split** (`topology=split`: Control + Coordinator + **database-free Workers**) | Shared PostgreSQL (`awaken database migrate` before rollout) + optional NATS wake + PVCs | Public `bind` / private `internal_bind` split + `NetworkPolicy`, K8s Secret / Vault CSI, hardened per-Session Sandbox Pods via native `kube` API (no SA token, dropped caps, `ownerReference` GC, optional reverse dial), OpenTelemetry | [Helm chart](charts/awaken/README.md) · [Split Worker](#split-worker) · [Split service boundaries](#split-service-boundaries) |
+| **5. Hybrid workstation (local Codex / Claude CLI)** | **Central Control/Coordinator + workstation `awaken-worker`** | Worker stays database-free; Control/Coordinator owns state | `sandbox_trusted_host_enabled = true` + `acp_clis` + `worker_local_credential_bindings_file`; host CLI logins never leave the workstation | [Local host ACP on a split Worker](#local-host-acp-on-a-split-worker) |
+| **6. Embedded inside a Rust process** | **No server daemon** (`awaken-runtime` crate) | Application-supplied store | Process-local boundary owned by the embedding Rust binary | [Rust SDK](../crates/sdk/runtime/awaken-runtime/README.md) |
+
+### Common deployment guardrails
+
+- **Never put secrets in `AWAKEN_*` env vars or Helm `values.yaml`.** Deployment configuration is explicit TOML (`--config` or `~/.awaken/config.toml`), and secrets use file-backed paths (`*_file`) projected via OS permissions, Kubernetes Secrets, or Vault CSI.
+- **Keep browser and backend credentials separate.** Backends use Workspace service API keys over Managed Agents; browsers receive short-lived tokens minted by your backend and require explicit `ai_sdk_browser_origins` for `/v1/ai-sdk`.
+- **Match Sandbox tier to trust boundary.** `sandbox_tier = "local"` runs host child processes with no OS isolation and is strictly for trusted single-user workstations; use Linux Namespace (`bwrap`), Container, or Kubernetes Sandbox Pods for shared or untrusted workloads.
+- **Disable reverse-proxy buffering on SSE routes.** When placing Awaken behind Nginx/Caddy/Ingress for Managed Agents, AI SDK, or AG-UI streaming, set `proxy_buffering off` and long read timeouts (e.g., `3600s`) so event streams flush immediately. See the [self-hosting guide](https://awakenworks.com/docs/agents/how-to/self-host/) and [Kubernetes Helm guide](https://awakenworks.com/docs/agents/how-to/deploy-on-kubernetes/) for copy-paste `systemd`, Nginx, backup/restore, and split-TOML templates.
 
 ## Release artifacts
 
@@ -77,9 +100,11 @@ configuration sources.
 ## Local execution tiers
 
 The default execution adapter follows the host's implemented capability: Linux
-uses bubblewrap Namespace isolation, macOS uses Seatbelt Namespace isolation,
-and Windows uses host-backed Local execution because Awaken has no Windows
-Namespace adapter. Linux Namespace execution needs usable `bwrap`.
+uses bubblewrap (`bwrap`) Namespace isolation, while macOS and Windows default
+to host-backed Local execution (macOS Seatbelt lacks mount-namespace path
+fidelity for default Session realization, and Windows has no Namespace adapter).
+Linux Namespace execution needs usable `bwrap`; use Container or Kubernetes
+Sandbox Pods for OS-isolated workloads on non-Linux hosts.
 `awaken doctor` reports readiness without creating product state;
 `awaken doctor acp` diagnoses supported local ACP runtimes.
 

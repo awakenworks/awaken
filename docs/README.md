@@ -5,9 +5,11 @@ application without first learning the Runtime's internal architecture.
 
 | Your task | Start here | First result |
 |---|---|---|
-| **Self-Hosted Platform:** run an Agent-backed application (TS / Python / Go / Rust) | [Run Awaken locally](../README.md#try-awaken), then [connect your application](../README.md#build-with-awaken) | One published Agent, its durable Session, and a result you can inspect |
+| **Self-Hosted Platform:** run an Agent-backed application (Python / TS / Go / Java / Rust) | [Run Awaken locally](../README.md#try-awaken), then [connect your application](../README.md#build-with-awaken) | One published Agent, its durable Session, and a result you can inspect |
 | **Embedded Rust SDK:** embed execution inside a Rust process (no separate server daemon) | [Runtime SDK](../crates/sdk/runtime/awaken-runtime/README.md) and [independent consumer](../examples/sdk-consumer/README.md) | A runnable Rust application using `awaken-runtime` public imports |
-| **Operations / Kubernetes:** deploy locally, via Docker Compose, or with Helm | [Deployment guide](../deploy/README.md) and [Helm chart](../deploy/charts/awaken/README.md) | An explicit topology, data location, and execution boundary |
+| **Operations / Cloud-Native Kubernetes:** deploy locally, via Docker Compose, or with Helm | [Deployment guide](../deploy/README.md) and [Helm chart](../deploy/charts/awaken/README.md) | An explicit topology, data location, and execution boundary |
+| **Workflows, memory & resources:** configure tool state machines, Dream, Files, MemoryStores, Skills, and schedules | [Tool state machines](design/tool-state-machine.md), [Managed Dream](design/managed-dream.md), [Resources](design/resources-memory-files-skills.md), and [Deployments & webhooks](design/managed-deployments.md) | Declarative execution constraints, persistent resources, and automated runs |
+| **Security, governance & formal proofs:** inspect Vault/AEAD custody, GDPR erasure, and Kani/TLA+ verification | [Credentials & vaults](design/credentials-and-vaults.md), [Authentication](application-authentication.md), and [Formal verification](../formal/README.md) | Explicit trust, isolation, and formal-proof boundaries |
 | **AI coding agents / LLMs:** inspect schemas and repository rules | [AGENTS.md](../AGENTS.md), [OpenAPI](../contracts/openapi.generated.json), [Managed coverage](../contracts/anthropic-managed/operation-coverage.generated.json) | Machine-readable contracts and repo validation rules |
 | **Contributors:** change Awaken itself | [Contributing](../CONTRIBUTING.md), then the design reading path below | The owning component, invariant, and relevant checks |
 
