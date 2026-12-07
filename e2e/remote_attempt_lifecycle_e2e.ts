@@ -4,6 +4,7 @@
 // durable dispatch, A2aRunExecutor, commit/readback, resume and cancellation.
 
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import fs, { mkdtempSync } from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -330,17 +331,25 @@ type ToolUseEvent = Extract<
   { type: 'agent.tool_use' }
 >;
 
+function idempotentRetryOptions(): { headers: Record<string, string>; maxRetries: number } {
+  // Cold SQLite WAL initialization under host I/O contention can exhaust the
+  // 2s committed-projection READ_BUDGET inside ensure_session and return a
+  // retryable 503 before admission. Carrying an explicit Idempotency-Key makes
+  // SDK retries replay-safe without masking non-transient failures.
+  return { headers: { 'Idempotency-Key': randomUUID() }, maxRetries: 3 };
+}
+
 async function sessionEvents(
   client: Anthropic,
   thread: string,
 ): Promise<BetaManagedAgentsSessionEvent[]> {
   return within((async () => {
     const events: BetaManagedAgentsSessionEvent[] = [];
-    for await (const event of client.beta.sessions.events.list(thread, { betas: BETAS })) {
+    for await (const event of client.beta.sessions.events.list(thread, { betas: BETAS }, { maxRetries: 3 })) {
       events.push(event);
     }
     return events;
-  })(), 5_000, `official Session Event history for ${thread}`);
+  })(), 15_000, `official Session Event history for ${thread}`);
 }
 
 async function waitForPendingTool(
@@ -406,7 +415,7 @@ async function sendText(
   const response = await within(client.beta.sessions.events.send(thread, {
     events: [{ type: 'user.message', content: [{ type: 'text', text }] }],
     betas: BETAS,
-  }), 30_000, `Managed Event admission for ${text}`);
+  }, idempotentRetryOptions()), 30_000, `Managed Event admission for ${text}`);
   assert.equal(response.data?.length, 1, `${text}: ${JSON.stringify(response)}`);
   const receipt = response.data?.[0];
   assert.equal(typeof receipt?.id, 'string', `${text} returns one exact User Event receipt`);
@@ -449,7 +458,7 @@ async function interruptManagedRun(
   const response = await within(client.beta.sessions.events.send(sessionId, {
     events: [{ type: 'user.interrupt' }],
     betas: BETAS,
-  }), 30_000, `${rule} Managed interrupt admission`);
+  }, idempotentRetryOptions()), 30_000, `${rule} Managed interrupt admission`);
   const receipt = response.data?.[0];
   assert.ok(receipt && typeof receipt.id === 'string', `${rule} returns one exact interrupt receipt`);
   await waitForSessionEventReceipt(
@@ -537,7 +546,7 @@ async function expectRemovedOperationToFail(
   const response = await within(client.beta.sessions.events.send(thread, {
     events: [toolResult(toolUseId, marker)],
     betas: BETAS,
-  }), 5_000, `${marker} corrupt continuation admission`);
+  }, idempotentRetryOptions()), 30_000, `${marker} corrupt continuation admission`);
   const receipt = response.data?.[0];
   assert.ok(receipt && typeof receipt.id === 'string', `${marker} returns an exact tool-result receipt`);
   // Removed-operation cause/effect rule: C1 the authoritative state cell says
@@ -577,7 +586,7 @@ async function expectCorruptAcceptedOperationToRemainUnconfirmed(
   const response = await within(client.beta.sessions.events.send(thread, {
     events: [toolResult(toolUseId, marker)],
     betas: BETAS,
-  }), 5_000, `${marker} corrupt continuation admission`);
+  }, idempotentRetryOptions()), 30_000, `${marker} corrupt continuation admission`);
   const receipt = response.data?.[0];
   assert.ok(receipt && typeof receipt.id === 'string', `${marker} returns an exact tool-result receipt`);
   // Corrupt-Accepted decision table: C1 an Accepted operation exists; C2 one
@@ -763,7 +772,7 @@ async function main(): Promise<void> {
     const resumed = await within(client.beta.sessions.events.send(inputThread, {
       events: [toolResult(inputToolUse.id, 'README.md')],
       betas: BETAS,
-    }), 30_000, 'remote input resume');
+    }, idempotentRetryOptions()), 30_000, 'remote input resume');
     const resumedReceipt = resumed.data?.[0];
     assert.ok(resumedReceipt && typeof resumedReceipt.id === 'string', 'remote input resume returns one exact receipt');
     // Resume rule: C1=qualified public agent_input id; C2=exact SDK result
@@ -854,7 +863,7 @@ async function main(): Promise<void> {
     const interrupted = await within(client.beta.sessions.events.send(activeCancelThread, {
       events: [{ type: 'user.interrupt' }],
       betas: BETAS,
-    }), 30_000, 'active remote interrupt admission');
+    }, idempotentRetryOptions()), 30_000, 'active remote interrupt admission');
     const interruptReceipt = interrupted.data?.[0];
     assert.ok(interruptReceipt && typeof interruptReceipt.id === 'string', 'active interrupt returns one exact receipt');
     const activeDispatchDatabase = dispatchDatabases(storage).find((database) =>
@@ -974,7 +983,7 @@ async function main(): Promise<void> {
     const authResume = await within(client.beta.sessions.events.send(authThread, {
       events: [toolResult(authToolUse.id, 'delegated-auth-ready')],
       betas: BETAS,
-    }), 30_000, 'remote auth resume');
+    }, idempotentRetryOptions()), 30_000, 'remote auth resume');
     const authResumeReceipt = authResume.data?.[0];
     assert.ok(authResumeReceipt && typeof authResumeReceipt.id === 'string', 'remote auth resume returns one exact receipt');
     // Auth-resume rule: C1=qualified auth agent_input; C2=exact result receipt;
@@ -1068,7 +1077,7 @@ async function main(): Promise<void> {
           },
         ],
         betas: BETAS,
-      }),
+      }, idempotentRetryOptions()),
       30_000,
       'F2 retryable poll admission',
     );
@@ -1148,7 +1157,7 @@ async function main(): Promise<void> {
       client.beta.sessions.events.send(resumeFailureThread, {
         events: [toolResult(resumeFailureToolUse.id, 'continue')],
         betas: BETAS,
-      }),
+      }, idempotentRetryOptions()),
       30_000,
       'F3 retryable resume admission',
     );

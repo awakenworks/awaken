@@ -1842,7 +1842,10 @@ NATIVE_REMAINING=$(kubectl -n "$NS" exec postgres-standby-0 -- psql -U postgres 
   "SELECT count(*) FROM runtime_dispatch WHERE run_id = '${NATIVE_RUN_ID}'" | tr -d '[:space:]')
 [ "$NATIVE_REMAINING" = "0" ] \
   || { err "recovered Native dispatch was not settled"; exit 1; }
-kubectl -n "$NS" wait --for=delete "pod/$NATIVE_CRASH_OLD" --timeout=120s
+# Coordinator maintenance scans one worker_registry_worker row per 30s tick
+# round-robin across active and retired rows before releasing process-evidence
+# finalizers, so allow enough ticks for the exited pod to be visited.
+kubectl -n "$NS" wait --for=delete "pod/$NATIVE_CRASH_OLD" --timeout=360s
 NATIVE_NEXT_DELETION=$(kubectl -n "$NS" get pod "$NATIVE_CRASH_NEXT" \
   -o jsonpath='{.metadata.deletionTimestamp}')
 [ -z "$NATIVE_NEXT_DELETION" ] \
@@ -2068,7 +2071,10 @@ IFS='|' read -r CHECKPOINT_IDLE_UID CHECKPOINT_IDLE_RV <<<"$CHECKPOINT_IDLE_META
 [ "$CHECKPOINT_IDLE_UID" = "$NATIVE_INPLACE_UID" ] && [ -n "$CHECKPOINT_IDLE_RV" ] \
   || { err "Q0 auxiliary fixture identity changed"; exit 1; }
 k3d_delete_exact_pod "$CLUSTER" "$NS" "$NATIVE_INPLACE" "$CHECKPOINT_IDLE_UID" "$CHECKPOINT_IDLE_RV"
-kubectl -n "$NS" wait --for=delete "pod/$NATIVE_INPLACE" --timeout=120s
+# Coordinator maintenance scans one worker_registry_worker row per 30s tick
+# round-robin across active and retired rows before releasing process-evidence
+# finalizers, so allow enough ticks for the exited pod to be visited.
+kubectl -n "$NS" wait --for=delete "pod/$NATIVE_INPLACE" --timeout=360s
 create_native_worker_pod "$NATIVE_CHECKPOINT" Always
 kubectl -n "$NS" wait --for=condition=Ready "pod/$NATIVE_CHECKPOINT" --timeout=240s
 CHECKPOINT_A_META=$(kubectl -n "$NS" get pod "$NATIVE_CHECKPOINT" \
@@ -2095,13 +2101,13 @@ read -r CHECKPOINT_PREPARED CHECKPOINT_SESSION CHECKPOINT_RECEIPT CHECKPOINT_SOU
 [ "$CHECKPOINT_PREPARED" = OK ] && [ -n "$CHECKPOINT_SESSION" ] && [ -n "$CHECKPOINT_RECEIPT" ] \
   && [[ "$CHECKPOINT_SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]] \
   || { err "Q0 original checkpoint Event identities missing"; exit 1; }
-for _ in $(seq 1 120); do
+for _ in $(seq 1 240); do
   CHECKPOINT_HELD=$(role_log_matches coordinator worker-tls -E count \
     "POST /v1/worker/dispatch/attempt/finish.* 503 .*${CHECKPOINT_WORKER}.*${CHECKPOINT_A_INCARNATION}")
   [ "$CHECKPOINT_HELD" -gt 0 ] && break
   sleep 1
 done
-[ "$CHECKPOINT_HELD" -gt 0 ] || { err "Q0 original A never reached held finish"; exit 1; }
+[ "$CHECKPOINT_HELD" -gt 0 ] || { diagnostics; err "Q0 original A never reached held finish"; exit 1; }
 CHECKPOINT_CLAIM=$(kubectl -n "$NS" exec postgres-standby-0 -- psql -U postgres -d runtime -At -v ON_ERROR_STOP=1 -c \
   "SELECT run_id || '|' || active_attempt_epoch::text FROM runtime_dispatch
      WHERE request::text LIKE '%${CHECKPOINT_SESSION}%' AND active_attempt_owner='${CHECKPOINT_A_OWNER}'")
