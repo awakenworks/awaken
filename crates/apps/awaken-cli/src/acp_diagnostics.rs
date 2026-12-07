@@ -2,19 +2,20 @@
 // @formal reason: Read-only ACP discovery and secret-free descriptor/schema diagnostics; never opens or materializes credentials.
 // @formal owner crates/platform/execution/awaken-credential-materializer/src/credential_artifact.rs
 //! Read-only discovery and prompt-free inspection of already prepared ACP agents.
-use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 use awaken_acp_catalog::acp_cli;
 use awaken_acp_contract::AcpHostObservation;
 use awaken_run_executor_acp::host::{
-    AcpHostDiscovery, HostAcpAdapters, diagnostic_summary, discover_selected, prepared_host_command,
+    AcpHostDiscovery, DEFAULT_LOCAL_DISCOVERY_TIMEOUT, HostAcpAdapters, diagnostic_summary,
+    discover_selected, prepared_host_command,
 };
 
 use crate::acp_local_credentials::credential_state_name;
 
 /// Discover local programs without installing adapters or sending prompts.
 pub async fn local_acp_diagnostics(json: bool) -> String {
-    let discovery = AcpHostDiscovery::local(Duration::from_secs(10));
+    let discovery = AcpHostDiscovery::local(DEFAULT_LOCAL_DISCOVERY_TIMEOUT);
     render_diagnostics(&discover_selected(&discovery, None).await, json)
 }
 
