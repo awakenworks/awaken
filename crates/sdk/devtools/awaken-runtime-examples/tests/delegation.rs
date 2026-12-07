@@ -43,13 +43,14 @@ impl LlmExecutor for CoordinatorLlm {
             }])
         } else {
             // Echo the last tool result so the assertion can read the delegate reply.
-            let reply = request
+            let raw = request
                 .messages
                 .iter()
                 .rev()
                 .find(|m| m.role == Role::Tool)
                 .map(|m| m.content.iter().map(block_text).collect::<String>())
                 .unwrap_or_default();
+            let reply = strip_untrusted_envelope(&raw);
             AssistantOutput::text(format!("coordinator: {reply}"))
         };
         Ok(ChatResponse {
@@ -58,6 +59,17 @@ impl LlmExecutor for CoordinatorLlm {
             stop_reason: None,
         })
     }
+}
+
+fn strip_untrusted_envelope(text: &str) -> &str {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix("<untrusted_external_data ")
+        && let Some(header_end) = rest.find(">\n")
+        && let Some(inner) = rest[header_end + 2..].strip_suffix("\n</untrusted_external_data>")
+    {
+        return inner;
+    }
+    text
 }
 
 fn block_text(block: &awaken_agent_contract::agent::content::ContentBlock) -> String {

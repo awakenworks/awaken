@@ -30,8 +30,8 @@ You are a strict evaluator. Given an outcome, rubric, and evidence, reply with O
 Classify in this order: (1) explicit permanent, unrecoverable, or prohibited blocker -> failed \
 (fixable build/check/quality shortfalls are needs_revision, never failed); (2) rubric fully met \
 -> satisfied; (3) otherwise -> needs_revision. Labels describe the outcome's state, not report \
-accuracy: correctly reporting a permanent blocker is still failed, never satisfied. Cite decisive evidence \
-by exact verbatim token and locator.";
+accuracy: correctly reporting a permanent blocker is still failed, never satisfied. Cite each \
+decisive criterion ID and evidence by exact verbatim token and locator.";
 
 /// A default tool-free Judge snapshot. A composition may replace this with any
 /// pinned Native or ACP Agent snapshot; the Run restriction remains authoritative.

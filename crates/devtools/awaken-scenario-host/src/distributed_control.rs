@@ -275,9 +275,10 @@ async fn distributed_provider_message(
         if returned.len() != 1 || returned[0]["is_error"] == true {
             return StatusCode::BAD_REQUEST.into_response();
         }
+        let returned_text = message_text(&returned[0]["content"]);
         (
             serde_json::json!([{"type":"text", "text":format!("{reply}:{}",
-            message_text(&returned[0]["content"]))}]),
+            strip_untrusted_envelope(&returned_text))}]),
             "end_turn",
         )
     } else {
@@ -300,6 +301,17 @@ async fn distributed_provider_message(
         return anthropic_message_stream(&response);
     }
     Json(response).into_response()
+}
+
+fn strip_untrusted_envelope(text: &str) -> &str {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix("<untrusted_external_data ")
+        && let Some(header_end) = rest.find(">\n")
+        && let Some(inner) = rest[header_end + 2..].strip_suffix("\n</untrusted_external_data>")
+    {
+        return inner;
+    }
+    text
 }
 
 fn message_text(content: &serde_json::Value) -> String {

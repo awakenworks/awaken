@@ -232,9 +232,9 @@ pub const SKILL_TOOL_ID: &str = "Skill";
 /// The id of the skill-discovery tool.
 pub const SKILL_LIST_TOOL_ID: &str = "list_skills";
 
-const SKILL_TOOL_SUMMARY: &str = "Activate a skill: inject its instructions into the conversation.\n\nCall `list_skills` first to see what is available, then activate one by id BEFORE doing the work; the skill's instructions are returned as the result. Skills provide specialized, repository-specific procedures and domain knowledge.";
+const SKILL_TOOL_SUMMARY: &str = "Activate a skill to load its instructions before doing the work.\n\nCall `list_skills` first, then call `Skill` ONLY for an exact `id` returned by `list_skills` (never guess or activate unlisted ids). Skip activation for unrelated tasks.";
 
-const LIST_TOOL_SUMMARY: &str = "List the skills available to activate (id, description, when-to-use). Returns metadata only — call `Skill { skill }` to load a skill's full instructions. Use the optional `query` to filter by substring.";
+const LIST_TOOL_SUMMARY: &str = "List available skills (id, description, when-to-use). Returns metadata only; activate a matching `id` with `Skill { skill }` before acting, or omit `Skill` if none match. Optional `query` filters by substring.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

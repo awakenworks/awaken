@@ -86,6 +86,70 @@ fn canonical_url(raw: &str) -> Option<String> {
     matches!(value.scheme(), "http" | "https").then(|| value.to_string())
 }
 
+fn unwrap_untrusted_envelope(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("<untrusted_external_data ")?;
+    let header_end = rest.find(">\n")?;
+    rest[header_end + 2..].strip_suffix("\n</untrusted_external_data>")
+}
+
+fn neutralize_envelope_tags(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let open_pat = "<untrusted_external_data";
+    let close_pat = "</untrusted_external_data";
+    if !lower.contains(open_pat) && !lower.contains(close_pat) {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len() + 16);
+    let bytes = raw.as_bytes();
+    let lower_bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if lower_bytes[i..].starts_with(open_pat.as_bytes())
+            || lower_bytes[i..].starts_with(close_pat.as_bytes())
+        {
+            out.push_str("&lt;");
+            i += 1;
+        } else {
+            let ch = raw[i..].chars().next().expect("valid utf-8 boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn request_view_content_matches(committed: &[ContentBlock], shown: &[ContentBlock]) -> bool {
+    committed.len() == shown.len()
+        && committed.iter().zip(shown.iter()).all(|(c, s)| {
+            if c == s {
+                return true;
+            }
+            match (c, s) {
+                (
+                    ContentBlock::ToolResult {
+                        tool_use_id: id1,
+                        content: content1,
+                        is_error: err1,
+                    },
+                    ContentBlock::ToolResult {
+                        tool_use_id: id2,
+                        content: content2,
+                        is_error: err2,
+                    },
+                ) => id1 == id2 && err1 == err2 && request_view_content_matches(content1, content2),
+                (
+                    ContentBlock::Text {
+                        text: committed_text,
+                    },
+                    ContentBlock::Text { text: shown_text },
+                ) => unwrap_untrusted_envelope(shown_text).is_some_and(|inner| {
+                    inner == committed_text || inner == neutralize_envelope_tags(committed_text)
+                }),
+                _ => false,
+            }
+        })
+}
+
 impl VisibleUrls {
     pub(super) fn load(state: &Store) -> Option<Self> {
         state
@@ -177,10 +241,13 @@ impl VisibleUrls {
             }
             // Context selection/materialization can hide or replace committed
             // data. Refuse ambiguous equal content with no unique message origin.
+            // Request-view untrusted-data envelopes preserve the exact committed
+            // payload without altering durable transcript truth.
             let shown = !self.observed_messages.contains(&message.id.0)
-                && input
-                    .iter()
-                    .any(|shown| shown.role == message.role && shown.content == message.content)
+                && input.iter().any(|shown| {
+                    shown.role == message.role
+                        && request_view_content_matches(&message.content, &shown.content)
+                })
                 && conversation
                     .iter()
                     .filter(|candidate| {

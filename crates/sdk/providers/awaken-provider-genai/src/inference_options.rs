@@ -4,10 +4,22 @@
 // @formal reason: adapter and carries no credential material.
 //! Typed inference-control projection at the final provider adapter boundary.
 
+use crate::AdapterKind;
+use awaken_agent_contract::agent::message::Role;
 use awaken_runtime_contract::UnspecifiedReasoning;
 use awaken_runtime_contract::agent_bindings::{InferenceSpeed, ReasoningEffort};
 use awaken_runtime_contract::llm::{ChatRequest, Error, Result};
 use genai::chat::{ChatOptions, ReasoningEffort as GenaiReasoningEffort};
+
+const FINAL_STEP_SYSTEM_PREFIX: &str = "This is the final inference step.";
+
+fn is_final_step_request(request: &ChatRequest) -> bool {
+    !request.tools.is_empty()
+        && request.messages.iter().rev().any(|message| {
+            message.role == Role::System
+                && message.text_content().starts_with(FINAL_STEP_SYSTEM_PREFIX)
+        })
+}
 
 /// Materialize typed snapshot/request controls into one provider call. A control
 /// the adapter cannot faithfully express is rejected before network I/O.
@@ -15,6 +27,7 @@ pub(crate) fn materialize(
     request: &ChatRequest,
     _streaming: bool,
     unspecified_reasoning: UnspecifiedReasoning,
+    adapter: Option<AdapterKind>,
 ) -> Result<ChatOptions> {
     if request.inference.speed == Some(InferenceSpeed::Fast) {
         return Err(Error::InvalidRequest(
@@ -27,6 +40,7 @@ pub(crate) fn materialize(
         )));
     }
     let mut options = ChatOptions::default();
+    let mut extra = serde_json::Map::new();
     if let Some(effort) = request.inference.effort {
         options = options.with_reasoning_effort(match effort {
             ReasoningEffort::Low => GenaiReasoningEffort::Low,
@@ -38,9 +52,22 @@ pub(crate) fn materialize(
     } else if unspecified_reasoning == UnspecifiedReasoning::Disabled {
         // JSON is intentionally confined to this SDK transport boundary. The
         // control/runtime boundary carries only the closed policy enum.
-        options = options.with_extra_body(serde_json::json!({
-            "thinking": { "type": "disabled" }
-        }));
+        extra.insert(
+            "thinking".to_string(),
+            serde_json::json!({ "type": "disabled" }),
+        );
+    }
+    if is_final_step_request(request) {
+        // Reserve the final inference step for a natural text reply while
+        // keeping tool schemas visible for cache & typed-protocol parity.
+        let tool_choice = match adapter {
+            Some(AdapterKind::Anthropic) => serde_json::json!({ "type": "none" }),
+            _ => serde_json::json!("none"),
+        };
+        extra.insert("tool_choice".to_string(), tool_choice);
+    }
+    if !extra.is_empty() {
+        options = options.with_extra_body(serde_json::Value::Object(extra));
     }
     Ok(options)
 }
@@ -84,7 +111,13 @@ mod tests {
             speed: Some(InferenceSpeed::Standard),
             inference_geo: None,
         });
-        let options = materialize(&standard, false, UnspecifiedReasoning::ProviderDefault).unwrap();
+        let options = materialize(
+            &standard,
+            false,
+            UnspecifiedReasoning::ProviderDefault,
+            None,
+        )
+        .unwrap();
         assert!(matches!(
             options.reasoning_effort,
             Some(GenaiReasoningEffort::High)
@@ -94,6 +127,7 @@ mod tests {
             &controlled_request(Default::default()),
             false,
             UnspecifiedReasoning::ProviderDefault,
+            None,
         )
         .unwrap();
         assert!(defaults.reasoning_effort.is_none());
@@ -103,7 +137,8 @@ mod tests {
             speed: Some(InferenceSpeed::Fast),
             inference_geo: None,
         });
-        let error = materialize(&fast, false, UnspecifiedReasoning::ProviderDefault).unwrap_err();
+        let error =
+            materialize(&fast, false, UnspecifiedReasoning::ProviderDefault, None).unwrap_err();
         assert_eq!(error.code(), "invalid_request");
 
         let geo = controlled_request(InferenceOptions {
@@ -111,7 +146,8 @@ mod tests {
             speed: None,
             inference_geo: Some(awaken_runtime_contract::agent_bindings::InferenceGeography::Us),
         });
-        let error = materialize(&geo, false, UnspecifiedReasoning::ProviderDefault).unwrap_err();
+        let error =
+            materialize(&geo, false, UnspecifiedReasoning::ProviderDefault, None).unwrap_err();
         assert_eq!(error.code(), "invalid_request");
         assert!(error.to_string().contains("inference_geo `us`"));
     }
@@ -126,6 +162,7 @@ mod tests {
             &controlled_request(Default::default()),
             true,
             UnspecifiedReasoning::Disabled,
+            Some(AdapterKind::OpenAI),
         )
         .unwrap();
         assert_eq!(
@@ -141,6 +178,7 @@ mod tests {
             }),
             true,
             UnspecifiedReasoning::Disabled,
+            Some(AdapterKind::OpenAI),
         )
         .unwrap();
         assert!(reasoned.extra_body.is_none(), "D2");
@@ -162,6 +200,54 @@ mod tests {
                 .extra_body
                 .is_none(),
             "D3",
+        );
+    }
+
+    #[test]
+    fn final_step_sets_dialect_appropriate_tool_choice_none() {
+        use awaken_runtime_contract::resolved::ToolDescriptor;
+
+        let mut req = controlled_request(Default::default());
+        req.tools.push(ToolDescriptor::pinned(
+            "builtin:hand",
+            "bash",
+            "Run bash",
+            serde_json::json!({"type": "object"}),
+        ));
+        req.messages.push(ChatMessage {
+            role: Role::System,
+            content: vec![ContentBlock::text(
+                "This is the final inference step. NO TOOLS ALLOWED.",
+            )],
+        });
+
+        let openai_opts = materialize(
+            &req,
+            false,
+            UnspecifiedReasoning::Disabled,
+            Some(AdapterKind::OpenAI),
+        )
+        .unwrap();
+        assert_eq!(
+            openai_opts.extra_body,
+            Some(serde_json::json!({
+                "thinking": { "type": "disabled" },
+                "tool_choice": "none"
+            }))
+        );
+
+        let anthropic_opts = materialize(
+            &req,
+            false,
+            UnspecifiedReasoning::ProviderDefault,
+            Some(AdapterKind::Anthropic),
+        )
+        .unwrap();
+        assert_eq!(
+            anthropic_opts.extra_body,
+            Some(serde_json::json!({
+                "tool_choice": { "type": "none" }
+            }))
         );
     }
 }

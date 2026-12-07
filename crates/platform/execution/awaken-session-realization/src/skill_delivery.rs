@@ -50,7 +50,7 @@ impl FilesystemSkillPrompt {
             })
             .collect::<Result<Vec<_>, String>>()?;
         Ok(format!(
-            "Available Skills are listed below. Apply a relevant Skill's complete instructions. If its complete instructions are already in the conversation, DO NOT read `SKILL.md` again: apply the provided instructions without rereading or checking the same body. Otherwise, read its `SKILL.md` from the given path before acting. Names and descriptions alone are not complete instructions. Supporting scripts and references are separate: read them from the listed directory when their content is needed and is not already available in the conversation.\n{}",
+            "Available Skills are listed below. Apply every relevant Skill's complete instructions. If its complete instructions are already in the conversation, DO NOT read `SKILL.md` again (even if asked to re-check): apply them directly without rereading. Otherwise, read its `SKILL.md` from the given path FIRST before running tools or acting. Names and descriptions alone are not complete instructions. Supporting scripts and references are separate: read them from the listed directory when their content is needed and is not already available.\n{}",
             entries.join("\n")
         ))
     }

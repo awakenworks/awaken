@@ -534,6 +534,17 @@ impl LlmExecutor for InstructionEchoModel {
     }
 }
 
+fn strip_untrusted_envelope(text: &str) -> &str {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix("<untrusted_external_data ")
+        && let Some(header_end) = rest.find(">\n")
+        && let Some(inner) = rest[header_end + 2..].strip_suffix("\n</untrusted_external_data>")
+    {
+        return inner;
+    }
+    text
+}
+
 /// Return one deterministic step of the fixed Managed coordination protocol.
 /// Both coordinator fixtures use this helper so `list_agents` -> `send_message`
 /// sequencing has one owner. A tool-free child returns `None` and keeps its own
@@ -551,7 +562,8 @@ fn managed_coordination_output(
     }
     // SessionApplication resumes the coordinator after a child settles by
     // appending a typed internal User message whose stable text envelope starts
-    // this way. ChatRequest intentionally omits persisted Message ids, so this
+    // this way (wrapped in `<untrusted_external_data>` at the request view).
+    // ChatRequest intentionally omits persisted Message ids, so this
     // deterministic scenario model recognizes the envelope at the remaining
     // contract boundary. A report Run terminates directly: treating it as a new
     // user request would recursively fan out one child per completed child.
@@ -560,7 +572,10 @@ fn managed_coordination_output(
         .iter()
         .rev()
         .find(|message| message.role == Role::User)
-        .is_some_and(|message| block_text(&message.content).starts_with("Message from agent "))
+        .is_some_and(|message| {
+            let text = block_text(&message.content);
+            strip_untrusted_envelope(&text).starts_with("Message from agent ")
+        })
     {
         return Some(AssistantOutput::text(
             "coordination completed from child report",
@@ -718,13 +733,14 @@ impl LlmExecutor for CustomToolModel {
                 arguments: serde_json::json!({ "question": "what is 6 x 7?" }),
             }])
         } else {
-            let result = request
+            let raw = request
                 .messages
                 .iter()
                 .rev()
                 .find(|message| message.role == Role::Tool)
                 .map(|message| block_text(&message.content))
                 .unwrap_or_default();
+            let result = strip_untrusted_envelope(&raw);
             AssistantOutput::text(format!("got: {result}"))
         };
         Ok(ChatResponse {
@@ -820,7 +836,8 @@ impl LlmExecutor for McpToolModel {
         if let Some(last) = request.messages.last()
             && last.role == Role::Tool
         {
-            let result = block_text(&last.content);
+            let raw = block_text(&last.content);
+            let result = strip_untrusted_envelope(&raw);
             return Ok(ChatResponse {
                 output: AssistantOutput::text(format!("result: {result}")),
                 usage: Some(deterministic_scenario_usage()),

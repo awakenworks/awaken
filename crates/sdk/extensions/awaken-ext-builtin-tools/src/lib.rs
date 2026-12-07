@@ -144,7 +144,7 @@ pub fn builtin_tools() -> Vec<BuiltinTool> {
             ToolDescriptor::for_args::<AgentRunArgs>(
                 "builtin:delegation",
                 AGENT_RUN,
-                "Delegate a Run to another Agent",
+                "Delegate a bounded subtask to a listed Agent (`agent_id` from `list_agents`). Delegation never expands permissions: never delegate prohibited or destructive actions. Synthesize partial failures honestly while preserving exact success tokens.",
             )
             .with_kind(ToolKind::AgentDelegation)
             .with_recovery(ToolRecoveryPolicy::durable_request()),

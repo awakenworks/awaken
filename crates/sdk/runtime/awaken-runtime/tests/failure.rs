@@ -428,7 +428,7 @@ async fn max_tokens_truncation_continues_in_place_and_recovers() {
     assert!(
         texts
             .iter()
-            .any(|t| t.starts_with("User:Your response was cut off")),
+            .any(|t| t.starts_with("User:Your response hit the output token limit.")),
         "continuation prompt is committed: {texts:?}"
     );
     assert!(
@@ -528,7 +528,7 @@ async fn reasoning_only_max_tokens_uses_the_same_bounded_continuation_owner() {
                 && message
                     .content
                     .iter()
-                    .any(|block| matches!(block, ContentBlock::Text { text } if text.contains("smaller pieces")))
+                    .any(|block| matches!(block, ContentBlock::Text { text } if text.contains("keep the rest concise")))
         }),
         "Q1/E2 one bounded continuation prompt"
     );
@@ -609,7 +609,7 @@ async fn max_tokens_budget_exhaustion_commits_partial_and_fails_explicitly() {
     assert_eq!(
         texts
             .iter()
-            .filter(|text| text.starts_with("Your response was cut off"))
+            .filter(|text| text.starts_with("Your response hit the output token limit."))
             .count(),
         2,
         "X1/E4: only requests within the budget receive continuation prompts"

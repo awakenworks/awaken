@@ -196,6 +196,17 @@ async fn assert_committed_child_report(host: &ExecutorComponents, thread: &str) 
     );
 }
 
+fn strip_untrusted_envelope(text: &str) -> &str {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix("<untrusted_external_data ")
+        && let Some(header_end) = rest.find(">\n")
+        && let Some(inner) = rest[header_end + 2..].strip_suffix("\n</untrusted_external_data>")
+    {
+        return inner;
+    }
+    text
+}
+
 /// Native A2A fixture kept local to this protocol test. The shared scenario
 /// `DelegatingModel` owns Managed `list_agents`/`send_message`; reusing it here
 /// would merge two distinct protocol contracts back into one compatibility
@@ -215,7 +226,10 @@ impl LlmExecutor for NativeDelegatingModel {
             .find(|message| message.role == Role::Tool)
             .map(|message| awaken_session_executor::block_text(&message.content));
         let output = match result {
-            Some(result) => AssistantOutput::text(format!("delegate said: {result}")),
+            Some(result) => AssistantOutput::text(format!(
+                "delegate said: {}",
+                strip_untrusted_envelope(&result)
+            )),
             None => AssistantOutput::from_tool_calls(vec![ToolCall {
                 call_id: "native-a2a-delegate".into(),
                 tool_id: "agent_run".into(),

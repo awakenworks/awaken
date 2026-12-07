@@ -1687,6 +1687,17 @@ fn bare_session(
     }
 }
 
+fn strip_untrusted_envelope(text: &str) -> &str {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix("<untrusted_external_data ")
+        && let Some(header_end) = rest.find(">\n")
+        && let Some(inner) = rest[header_end + 2..].strip_suffix("\n</untrusted_external_data>")
+    {
+        return inner;
+    }
+    text
+}
+
 /// Calls the client-executed tool `lookup` until it sees a tool result, then ends
 /// by echoing what the result carried — so a test can prove the delivered client
 /// result actually reached the model's next inference.
@@ -1705,7 +1716,9 @@ impl LlmExecutor for ClientLookupModel {
             .filter(|m| m.role == Role::Tool)
             .flat_map(|m| m.content.iter())
             .filter_map(|b| match b {
-                ContentBlock::ToolResult { content, .. } => Some(block_text(content)),
+                ContentBlock::ToolResult { content, .. } => {
+                    Some(strip_untrusted_envelope(&block_text(content)).to_owned())
+                }
                 _ => None,
             })
             .collect::<Vec<_>>()

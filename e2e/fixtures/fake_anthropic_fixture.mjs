@@ -66,9 +66,21 @@ function userMessages(parsed) {
   );
 }
 
+function stripUntrustedEnvelope(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('<untrusted_external_data ') && trimmed.endsWith('\n</untrusted_external_data>')) {
+    const headerEnd = trimmed.indexOf('>\n');
+    if (headerEnd !== -1) {
+      return trimmed.slice(headerEnd + 2, -'\n</untrusted_external_data>'.length);
+    }
+  }
+  return raw;
+}
+
 function lastUserText(parsed) {
   const users = userMessages(parsed);
-  return users.length ? blockText(users[users.length - 1].content) : '';
+  return users.length ? stripUntrustedEnvelope(blockText(users[users.length - 1].content)) : '';
 }
 
 function firstUserText(parsed) {
@@ -136,8 +148,10 @@ function currentRunToolResults(parsed) {
 }
 
 function toolResultText(block) {
-  if (typeof block?.content === 'string') return block.content;
-  return (block?.content ?? []).filter((b) => b.type === 'text').map((b) => b.text).join('');
+  const raw = typeof block?.content === 'string'
+    ? block.content
+    : (block?.content ?? []).filter((b) => b.type === 'text').map((b) => b.text).join('');
+  return stripUntrustedEnvelope(raw);
 }
 
 function latestCoordinatedThreadId(parsed) {

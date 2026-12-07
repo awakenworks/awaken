@@ -499,7 +499,7 @@ impl GenaiExecutor {
         request: &ChatRequest,
         streaming: bool,
     ) -> Result<genai::chat::ChatOptions> {
-        inference_options::materialize(request, streaming, self.unspecified_reasoning)
+        inference_options::materialize(request, streaming, self.unspecified_reasoning, self.adapter)
     }
 }
 
