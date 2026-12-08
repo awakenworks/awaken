@@ -451,6 +451,14 @@ mod tests {
             for guide in &d.auth_setup_guides {
                 assert!(!guide.title.is_empty());
                 assert!(!guide.steps.is_empty());
+                if let Some(doc_url) = guide.documentation_url.as_deref() {
+                    assert!(
+                        doc_url.starts_with("https://") && !doc_url.contains('@'),
+                        "{} guide `{}` documentation_url must be safe HTTPS: {doc_url}",
+                        d.cli_id,
+                        guide.title
+                    );
+                }
                 if let Some(hint) = &guide.artifact_hint {
                     assert!(hint.additional_properties_allowed);
                     assert!(!hint.required_fields.is_empty());
