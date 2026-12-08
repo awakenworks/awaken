@@ -288,6 +288,91 @@ impl SessionListParams {
             || self.created_lt.is_some()
             || self.created_lte.is_some()
     }
+
+    pub(super) fn to_summary_query(
+        &self,
+        workspace_id: &str,
+        private_binding: Option<awaken_session_contract::SessionPrivateBinding>,
+        require_known_created_time: bool,
+    ) -> awaken_session_contract::SessionSummaryQuery {
+        use awaken_session_contract::{
+            SessionPublicStatus, SessionSummaryCursor, SessionSummaryCursorDirection,
+            SessionSummaryOrder, SessionSummaryQuery,
+        };
+        let order = match self.order {
+            SessionListOrder::Asc => SessionSummaryOrder::Asc,
+            SessionListOrder::Desc => SessionSummaryOrder::Desc,
+        };
+        let cursor = self.page.as_ref().map(|cursor| {
+            let created_at_nanos = chrono::DateTime::parse_from_rfc3339(&cursor.created_at)
+                .map(datetime_to_unix_nanos)
+                .unwrap_or(awaken_session_contract::LEGACY_UNRECORDED_EPOCH_NANOS);
+            SessionSummaryCursor::new(
+                match cursor.order {
+                    SessionListOrder::Asc => SessionSummaryOrder::Asc,
+                    SessionListOrder::Desc => SessionSummaryOrder::Desc,
+                },
+                match cursor.direction {
+                    SessionCursorDirection::After => SessionSummaryCursorDirection::After,
+                    SessionCursorDirection::Before => SessionSummaryCursorDirection::Before,
+                },
+                cursor.created_at.clone(),
+                created_at_nanos,
+                awaken_session_types::SessionId::from(cursor.id.as_str()),
+            )
+        });
+        let statuses = self
+            .statuses
+            .iter()
+            .filter_map(|status| match status.as_str() {
+                "idle" => Some(SessionPublicStatus::Idle),
+                "running" => Some(SessionPublicStatus::Running),
+                "rescheduling" => Some(SessionPublicStatus::Rescheduling),
+                "terminated" => Some(SessionPublicStatus::Terminated),
+                _ => None,
+            })
+            .collect();
+        SessionSummaryQuery::for_workspace(workspace_id, self.limit)
+            .with_private_binding(private_binding)
+            .with_include_archived(self.include_archived)
+            .with_agent_id(self.agent_id.clone())
+            .with_agent_version(self.agent_version)
+            .with_deployment_id(self.deployment_id.clone())
+            .with_memory_store_id(self.memory_store_id.clone())
+            .with_statuses(statuses)
+            .with_created_bounds(
+                self.created_gt.map(datetime_to_unix_nanos),
+                self.created_gte.map(datetime_to_unix_nanos),
+                self.created_lt.map(datetime_to_unix_nanos),
+                self.created_lte.map(datetime_to_unix_nanos),
+            )
+            .with_require_known_created_time(require_known_created_time)
+            .with_order(order)
+            .with_cursor(cursor)
+    }
+}
+
+fn datetime_to_unix_nanos(value: chrono::DateTime<chrono::FixedOffset>) -> i128 {
+    i128::from(value.timestamp()) * 1_000_000_000 + i128::from(value.timestamp_subsec_nanos())
+}
+
+pub(super) fn session_list_page_from_index(
+    data: Vec<Session>,
+    has_prev: bool,
+    has_next: bool,
+    params: &SessionListParams,
+) -> SessionListPage {
+    let prev_page = has_prev.then(|| data.first()).flatten().map(|first| {
+        SessionCursor::for_session(params.order, SessionCursorDirection::Before, first).encode()
+    });
+    let next_page = has_next.then(|| data.last()).flatten().map(|last| {
+        SessionCursor::for_session(params.order, SessionCursorDirection::After, last).encode()
+    });
+    SessionListPage {
+        data,
+        next_page,
+        prev_page,
+    }
 }
 
 pub(crate) fn ensure_v2_time_filter_answerable(

@@ -199,6 +199,16 @@ pub trait SessionRootReads: Send + Sync {
         ))
     }
 
+    /// Bounded summary-index query when a dedicated [`SessionSummaryIndex`] is
+    /// installed on the application. `Ok(None)` means no summary index was
+    /// configured and callers retain their full-root collection read path.
+    async fn list_session_summaries(
+        &self,
+        _query: &awaken_session_contract::SessionSummaryQuery,
+    ) -> Result<Option<awaken_session_contract::SessionSummaryPage>, SessionRepositoryError> {
+        Ok(None)
+    }
+
     /// Healthy roots in one Workspace whose MCP attachments reference one
     /// credential source.
     async fn sessions_referencing_credential_source(

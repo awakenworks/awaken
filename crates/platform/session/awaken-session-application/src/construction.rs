@@ -243,6 +243,7 @@ impl SessionApplicationBuilder {
         let crate::SessionPersistence {
             store,
             conditional_publication,
+            summary_index,
             clock,
             environment_binding_sink,
         } = self.persistence;
@@ -258,6 +259,7 @@ impl SessionApplicationBuilder {
         ));
         Ok(self.assembly.assemble(SessionKernel {
             store,
+            summary_index,
             clock,
             mutations,
             lifecycle,
@@ -279,6 +281,7 @@ impl SessionApplicationBuilder {
 /// incarnation and the Event-batch cutover validation it publishes.
 pub(crate) struct SessionKernel {
     pub(crate) store: Arc<dyn crate::SessionStore>,
+    pub(crate) summary_index: Option<Arc<dyn awaken_session_contract::SessionSummaryIndex>>,
     pub(crate) clock: Arc<dyn awaken_time::WallClock>,
     pub(crate) mutations: Arc<crate::SessionMutations>,
     pub(crate) lifecycle: Arc<crate::SessionLifecycle>,
@@ -336,6 +339,7 @@ impl SessionAssembly {
             store,
             #[cfg(not(any(test, feature = "test-support")))]
                 store: _,
+            summary_index: _,
             clock,
             mutations,
             lifecycle,
@@ -567,11 +571,12 @@ impl SessionAssembly {
             self.resource_references.clone(),
             self.resource_files.clone(),
         ));
-        let queries = Arc::new(crate::SessionQueries::new(
-            kernel.store.clone(),
-            &self.runtime,
-            self.profiles.clone(),
-        ));
+        let mut queries =
+            crate::SessionQueries::new(kernel.store.clone(), &self.runtime, self.profiles.clone());
+        if let Some(summary_index) = &kernel.summary_index {
+            queries = queries.with_summary_index(summary_index.clone());
+        }
+        let queries = Arc::new(queries);
         let worker_occupancy = Arc::new(crate::SessionWorkerOccupancy::new(
             kernel.mutations.repository().clone(),
             queries.clone(),
@@ -723,6 +728,7 @@ pub(crate) fn reassemble(
 ) {
     let kernel = || SessionKernel {
         store: application.store.clone(),
+        summary_index: application.queries.summary_index(),
         clock: application.clock.clone(),
         mutations: application.mutations.clone(),
         lifecycle: application.lifecycle.clone(),

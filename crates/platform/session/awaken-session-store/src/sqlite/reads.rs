@@ -119,6 +119,17 @@ impl SessionRepositoryReads for SqliteManagedSessionRepository {
     }
 }
 
+#[async_trait::async_trait]
+impl awaken_session_contract::SessionSummaryIndex for SqliteManagedSessionRepository {
+    async fn list_summaries(
+        &self,
+        query: &awaken_session_contract::SessionSummaryQuery,
+    ) -> Result<awaken_session_contract::SessionSummaryPage, SessionRepositoryError> {
+        let roots = self.scan_workspace(query.workspace_id()).await?;
+        awaken_session_contract::evaluate_session_summaries(query.workspace_id(), roots, query)
+    }
+}
+
 impl SqliteManagedSessionRepository {
     /// Unpaged, fail-closed wrapper for the Workspace-bound index queries.
     fn scoped_scan(workspace_id: &str, sessions: Vec<PersistedSession>) -> SessionScan {

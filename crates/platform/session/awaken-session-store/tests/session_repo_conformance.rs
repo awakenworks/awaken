@@ -689,3 +689,112 @@ fn root_cas_postgres_fixture_absence_and_configured_failure_are_distinct() {
 
 #[path = "session_repo_conformance/mcp_candidate_recovery.rs"]
 mod mcp_candidate_recovery;
+
+#[test]
+fn sqlite_session_summary_index_conforms() {
+    block(async {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("summary-conformance.db");
+        let repo = SqliteManagedSessionRepository::open(db.to_str().unwrap())
+            .await
+            .expect("open SQLite session store");
+        awaken_store_conformance::session_summary_index::run_summary_index_suite(&repo).await;
+    });
+}
+
+#[test]
+fn object_session_summary_index_conforms() {
+    use awaken_object_storage::{
+        PublicationError, SessionObject, SessionObjectStore, SessionObjectUpdate,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct MemObjectStore {
+        objects: Mutex<BTreeMap<String, SessionObject>>,
+        next_ver: Mutex<u64>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionObjectStore for MemObjectStore {
+        async fn load(&self, session_id: &str) -> Result<Option<SessionObject>, PublicationError> {
+            Ok(self.objects.lock().unwrap().get(session_id).cloned())
+        }
+        async fn insert(
+            &self,
+            owner_scope: &str,
+            session_id: &str,
+            update: &SessionObjectUpdate,
+        ) -> Result<bool, PublicationError> {
+            let mut map = self.objects.lock().unwrap();
+            if map.contains_key(session_id) {
+                return Ok(false);
+            }
+            let mut ver = self.next_ver.lock().unwrap();
+            *ver += 1;
+            map.insert(
+                session_id.to_string(),
+                SessionObject {
+                    session_id: session_id.to_string(),
+                    owner_scope: owner_scope.to_string(),
+                    version: format!("v{}", *ver),
+                    payload: Some(update.payload.clone()),
+                    conditions: BTreeMap::new(),
+                },
+            );
+            Ok(true)
+        }
+        async fn replace(
+            &self,
+            observed: &SessionObject,
+            update: &SessionObjectUpdate,
+        ) -> Result<bool, PublicationError> {
+            let mut map = self.objects.lock().unwrap();
+            let Some(current) = map.get(&observed.session_id) else {
+                return Ok(false);
+            };
+            if current.version != observed.version {
+                return Ok(false);
+            }
+            let mut ver = self.next_ver.lock().unwrap();
+            *ver += 1;
+            map.insert(
+                observed.session_id.clone(),
+                SessionObject {
+                    session_id: observed.session_id.clone(),
+                    owner_scope: observed.owner_scope.clone(),
+                    version: format!("v{}", *ver),
+                    payload: Some(update.payload.clone()),
+                    conditions: BTreeMap::new(),
+                },
+            );
+            Ok(true)
+        }
+        async fn list(&self) -> Result<Vec<SessionObject>, PublicationError> {
+            Ok(self.objects.lock().unwrap().values().cloned().collect())
+        }
+    }
+
+    block(async {
+        let store = std::sync::Arc::new(MemObjectStore::default());
+        let repo = awaken_session_store::ObjectManagedSessionRepository::new(store);
+        awaken_store_conformance::session_summary_index::run_summary_index_suite(&repo).await;
+    });
+}
+
+#[test]
+fn postgres_session_summary_index_conforms() {
+    block(async {
+        let Some(url) = awaken_reliability_testkit::postgres_fixture_url() else {
+            return;
+        };
+        let (pool, schema) = owned_postgres_pool(&url, "summary_index").await;
+        let repo = awaken_session_store::PostgresManagedSessionRepository::with_pool(pool.clone())
+            .await
+            .expect("open Postgres session store");
+        awaken_store_conformance::session_summary_index::run_summary_index_suite(&repo).await;
+        drop(repo);
+        close_postgres_pool(pool, &schema).await;
+    });
+}

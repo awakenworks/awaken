@@ -280,6 +280,28 @@ pub(super) fn credential_rollout_target(
     }
 }
 
+/// Paired Coordinator captured-content ports supplied by an external storage adapter.
+#[derive(Clone)]
+pub struct CapturedContentAdapters {
+    pub sink: Arc<dyn awaken_runtime_contract::CaptureSink>,
+    pub eraser: Arc<dyn awaken_data_governance_contract::ContentEraser>,
+}
+
+impl CapturedContentAdapters {
+    #[must_use]
+    pub fn from_shared<T>(store: Arc<T>) -> Self
+    where
+        T: awaken_runtime_contract::CaptureSink
+            + awaken_data_governance_contract::ContentEraser
+            + 'static,
+    {
+        Self {
+            sink: store.clone(),
+            eraser: store,
+        }
+    }
+}
+
 /// Infrastructure adapters for the one canonical Coordinator composition.
 /// Hosted products may replace transport authentication, but cannot replace or
 /// add a Coordinator router.
@@ -287,6 +309,15 @@ pub(super) fn credential_rollout_target(
 pub struct CoordinatorServiceAdapters {
     /// Paired Session and Runtime selection; never independently override their writers.
     pub agent_persistence: Option<awaken_coordinator::ObjectAgentPersistence>,
+    /// Neutral trait-object Agent persistence bundle (mutually exclusive with
+    /// `agent_persistence` and `agent_object_storage`).
+    pub external_agent_persistence: Option<awaken_coordinator::ExternalAgentPersistence>,
+    /// Optional Worker directory override (replaces SQLite/PostgreSQL Worker registry).
+    pub worker_directory: Option<awaken_coordinator::WorkerDirectoryHandle>,
+    /// Optional captured-content store override (replaces SQLite/PostgreSQL capture store).
+    pub captured_content: Option<CapturedContentAdapters>,
+    /// Optional read-only Session summary index for bounded `GET /v1/sessions` queries.
+    pub session_summary_index: Option<Arc<dyn awaken_session_contract::SessionSummaryIndex>>,
     pub relay_destination_authenticator:
         Option<Arc<dyn awaken_service_auth_contract::ServiceRequestAuthenticator>>,
     pub worker_authenticator:
@@ -313,6 +344,39 @@ pub struct CoordinatorServiceAdapters {
 }
 
 impl CoordinatorServiceAdapters {
+    #[must_use]
+    pub fn with_external_agent_persistence(
+        mut self,
+        persistence: awaken_coordinator::ExternalAgentPersistence,
+    ) -> Self {
+        self.external_agent_persistence = Some(persistence);
+        self
+    }
+
+    #[must_use]
+    pub fn with_worker_directory(
+        mut self,
+        worker_directory: awaken_coordinator::WorkerDirectoryHandle,
+    ) -> Self {
+        self.worker_directory = Some(worker_directory);
+        self
+    }
+
+    #[must_use]
+    pub fn with_captured_content(mut self, captured_content: CapturedContentAdapters) -> Self {
+        self.captured_content = Some(captured_content);
+        self
+    }
+
+    #[must_use]
+    pub fn with_session_summary_index(
+        mut self,
+        index: Arc<dyn awaken_session_contract::SessionSummaryIndex>,
+    ) -> Self {
+        self.session_summary_index = Some(index);
+        self
+    }
+
     #[must_use]
     pub fn with_colocated_execution(
         mut self,

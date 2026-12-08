@@ -42,6 +42,13 @@ pub struct RunnableSessions {
     pub resume_after: Option<String>,
 }
 
+/// One bounded page of active Session IDs carrying a publication marker under a prefix.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActiveMarkerPage {
+    pub session_ids: Vec<String>,
+    pub resume_after: Option<String>,
+}
+
 /// Engine SPI. A version fences the whole Session partition, including other
 /// domain components; it is never a local cache version. Errors preserve an
 /// unknown publication outcome. Compare-and-exchange false proves no apply.
@@ -131,6 +138,20 @@ pub trait SessionObjectStore: Send + Sync {
             "immutable identity lookup is unsupported".into(),
         ))
     }
+
+    /// List active Session IDs carrying a publication marker under `marker_prefix`.
+    /// Terminal Sessions clear their active markers so safety and operational
+    /// scans scale with active Sessions rather than total historical Sessions.
+    async fn list_active_marker_sessions(
+        &self,
+        _marker_prefix: &str,
+        _after: Option<&str>,
+        _limit: usize,
+    ) -> Result<ActiveMarkerPage, PublicationError> {
+        Err(PublicationError::NotApplied(
+            "active marker prefix listing is unsupported".into(),
+        ))
+    }
 }
 
 /// Technical publication outcome; domain repositories translate it into their own errors.
@@ -176,4 +197,128 @@ pub fn s3_transport(
     builder
         .build()
         .map(|store| std::sync::Arc::new(store) as std::sync::Arc<dyn object_store::ObjectStore>)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    fn block_on_ready<F: Future>(future: F) -> F::Output {
+        let mut future = pin!(future);
+        let mut cx = Context::from_waker(Waker::noop());
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(output) => output,
+            Poll::Pending => panic!("test future must resolve immediately"),
+        }
+    }
+
+    struct MinimalStore;
+
+    #[async_trait]
+    impl SessionObjectStore for MinimalStore {
+        async fn load(&self, _session_id: &str) -> Result<Option<SessionObject>, PublicationError> {
+            Ok(None)
+        }
+        async fn insert(
+            &self,
+            _owner_scope: &str,
+            _session_id: &str,
+            _update: &SessionObjectUpdate,
+        ) -> Result<bool, PublicationError> {
+            Ok(false)
+        }
+        async fn replace(
+            &self,
+            _observed: &SessionObject,
+            _update: &SessionObjectUpdate,
+        ) -> Result<bool, PublicationError> {
+            Ok(false)
+        }
+        async fn list(&self) -> Result<Vec<SessionObject>, PublicationError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct ActiveIndexStore {
+        entries: BTreeMap<String, Vec<String>>,
+    }
+
+    #[async_trait]
+    impl SessionObjectStore for ActiveIndexStore {
+        async fn load(&self, _session_id: &str) -> Result<Option<SessionObject>, PublicationError> {
+            Ok(None)
+        }
+        async fn insert(
+            &self,
+            _owner_scope: &str,
+            _session_id: &str,
+            _update: &SessionObjectUpdate,
+        ) -> Result<bool, PublicationError> {
+            Ok(false)
+        }
+        async fn replace(
+            &self,
+            _observed: &SessionObject,
+            _update: &SessionObjectUpdate,
+        ) -> Result<bool, PublicationError> {
+            Ok(false)
+        }
+        async fn list(&self) -> Result<Vec<SessionObject>, PublicationError> {
+            Ok(Vec::new())
+        }
+        async fn list_active_marker_sessions(
+            &self,
+            marker_prefix: &str,
+            after: Option<&str>,
+            limit: usize,
+        ) -> Result<ActiveMarkerPage, PublicationError> {
+            let all = self.entries.get(marker_prefix).cloned().unwrap_or_default();
+            let filtered: Vec<String> = all
+                .into_iter()
+                .filter(|id| after.is_none_or(|cursor| id.as_str() > cursor))
+                .collect();
+            let has_more = filtered.len() > limit;
+            let session_ids: Vec<String> = filtered.into_iter().take(limit).collect();
+            let resume_after = has_more.then(|| session_ids.last().cloned()).flatten();
+            Ok(ActiveMarkerPage {
+                session_ids,
+                resume_after,
+            })
+        }
+    }
+
+    #[test]
+    fn default_active_marker_listing_fails_closed_as_not_applied() {
+        let store = MinimalStore;
+        let err = block_on_ready(store.list_active_marker_sessions("active/vault/ws-1/", None, 10))
+            .expect_err("default SPI returns NotApplied");
+        assert!(matches!(err, PublicationError::NotApplied(_)));
+    }
+
+    #[test]
+    fn active_marker_listing_paginates_bounded_session_ids() {
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "active/worker/w-1/".to_string(),
+            vec!["s-1".into(), "s-2".into(), "s-3".into()],
+        );
+        let store = ActiveIndexStore { entries };
+
+        let p1 = block_on_ready(store.list_active_marker_sessions("active/worker/w-1/", None, 2))
+            .unwrap();
+        assert_eq!(p1.session_ids, vec!["s-1", "s-2"]);
+        assert_eq!(p1.resume_after.as_deref(), Some("s-2"));
+
+        let p2 = block_on_ready(store.list_active_marker_sessions(
+            "active/worker/w-1/",
+            p1.resume_after.as_deref(),
+            2,
+        ))
+        .unwrap();
+        assert_eq!(p2.session_ids, vec!["s-3"]);
+        assert_eq!(p2.resume_after, None);
+    }
 }

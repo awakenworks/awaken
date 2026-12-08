@@ -243,7 +243,8 @@ pub(super) struct CoordinatorStores {
     /// Durable home for the Managed Session aggregate and lifecycle outbox.
     pub(super) sessions: Arc<dyn awaken_session_application::SessionStore>,
     pub(super) conditional_sessions:
-        Option<Arc<awaken_session_store::ObjectManagedSessionRepository>>,
+        Option<Arc<dyn awaken_session_contract::SessionConditionalPublication>>,
+    pub(super) summary_index: Option<Arc<dyn awaken_session_contract::SessionSummaryIndex>>,
     /// Coordinator-owned short-lived application capabilities. It shares the
     /// selected Session database but has its own aggregate table and ledger.
     pub(super) application_access:
@@ -455,7 +456,11 @@ pub(super) async fn open_application_access(
 /// bundle resolves backend addresses, but this function acquires only the group
 /// owned by `role`; split Control and Coordinator never share authority stores.
 pub(super) struct ProcessStoreOpenOptions<'a> {
-    pub(super) agent_sessions: Option<Arc<awaken_session_store::ObjectManagedSessionRepository>>,
+    pub(super) agent_sessions: Option<Arc<dyn awaken_session_application::SessionStore>>,
+    pub(super) conditional_sessions:
+        Option<Arc<dyn awaken_session_contract::SessionConditionalPublication>>,
+    pub(super) session_summary_index: Option<Arc<dyn awaken_session_contract::SessionSummaryIndex>>,
+    pub(super) captured_content: Option<crate::CapturedContentAdapters>,
     pub(super) control: awaken_control::ControlStoreConfig,
     pub(super) agent_governance: Option<awaken_control::AgentGovernanceConfig>,
     pub(super) coordinator: config::CoordinatorStoreConfig,
@@ -485,6 +490,9 @@ pub(super) async fn open_process_stores(
         control: cfg,
         agent_governance,
         agent_sessions,
+        conditional_sessions,
+        session_summary_index,
+        captured_content: injected_captured_content,
         coordinator: coordinator_cfg,
         resources,
         postgres_pools,
@@ -601,7 +609,6 @@ pub(super) async fn open_process_stores(
         None
     };
 
-    let conditional_sessions = agent_sessions.clone();
     if let Some(sessions) = agent_sessions {
         let views = session_views
             .as_mut()
@@ -629,7 +636,6 @@ pub(super) async fn open_process_stores(
     };
 
     let coordinator = if role_owns_managed_execution(role) {
-        ensure_store_parent(&coordinator_cfg.captured_content)?;
         let application_access = open_application_access(
             &coordinator_cfg.sessions,
             postgres_schema,
@@ -649,32 +655,46 @@ pub(super) async fn open_process_stores(
         let (capture_sink, captured_content_eraser): (
             Arc<dyn awaken_runtime_contract::CaptureSink>,
             Arc<dyn awaken_data_governance_contract::ContentEraser>,
-        ) = match &coordinator_cfg.captured_content {
-            StoreBackend::Sqlite(p) => {
-                let store = Arc::new(
-                    awaken_captured_content_store::SqliteCapturedContentStore::open(
-                        &path(p),
-                        clock.clone(),
-                    )
-                    .await
-                    .map_err(|error| {
-                        format!("open captured-content SQLite {}: {error}", p.display())
-                    })?,
-                );
-                (store.clone(), store)
-            }
-            StoreBackend::Postgres(url) => {
-                let store = Arc::new(match postgres_schema {
-                    PostgresSchemaMode::Migrate => {
-                        awaken_captured_content_store::PgCapturedContentStore::with_pool(postgres_pools.get(url).await?, clock.clone()).await
-                    }
-                    PostgresSchemaMode::Verify => {
-                        awaken_captured_content_store::PgCapturedContentStore::with_existing_pool(postgres_pools.get(url).await?, clock.clone())
-                            .await
-                    }
+        ) = if let Some(adapters) = injected_captured_content {
+            (adapters.sink, adapters.eraser)
+        } else {
+            ensure_store_parent(&coordinator_cfg.captured_content)?;
+            match &coordinator_cfg.captured_content {
+                StoreBackend::Sqlite(p) => {
+                    let store = Arc::new(
+                        awaken_captured_content_store::SqliteCapturedContentStore::open(
+                            &path(p),
+                            clock.clone(),
+                        )
+                        .await
+                        .map_err(|error| {
+                            format!("open captured-content SQLite {}: {error}", p.display())
+                        })?,
+                    );
+                    (store.clone(), store)
                 }
-                .map_err(|error| format!("connect captured-content Postgres: {error}"))?);
-                (store.clone(), store)
+                StoreBackend::Postgres(url) => {
+                    let store = Arc::new(
+                        match postgres_schema {
+                            PostgresSchemaMode::Migrate => {
+                                awaken_captured_content_store::PgCapturedContentStore::with_pool(
+                                    postgres_pools.get(url).await?,
+                                    clock.clone(),
+                                )
+                                .await
+                            }
+                            PostgresSchemaMode::Verify => {
+                                awaken_captured_content_store::PgCapturedContentStore::with_existing_pool(
+                                    postgres_pools.get(url).await?,
+                                    clock.clone(),
+                                )
+                                .await
+                            }
+                        }
+                        .map_err(|error| format!("connect captured-content Postgres: {error}"))?,
+                    );
+                    (store.clone(), store)
+                }
             }
         };
         let (environment_work, claimed_leases) =
@@ -684,6 +704,7 @@ pub(super) async fn open_process_stores(
                 .ok_or_else(|| "Coordinator stores require Resources application".to_owned())?,
             sessions,
             conditional_sessions,
+            summary_index: session_summary_index,
             application_access,
             deployments,
             memory_extractions,

@@ -656,6 +656,45 @@ async fn list_sessions(
 ) -> Result<Response, WireErr> {
     let version = history_time_version(&headers)?;
     let params = parse_session_list(raw.as_deref())?;
+    let summary_query = params.to_summary_query(
+        &scope,
+        state.private_binding.clone(),
+        matches!(version, HistoryTimeVersion::V2),
+    );
+    if let Some((rows, has_prev, has_next)) =
+        crate::state::list_sessions_page_durable(&state, &scope, &summary_query)
+            .await
+            .map_err(error_response)?
+    {
+        return match version {
+            HistoryTimeVersion::V1 => {
+                let data = rows.into_iter().map(|(session, _)| session).collect();
+                let page =
+                    pagination::session_list_page_from_index(data, has_prev, has_next, &params);
+                Ok(Json(
+                    api_version
+                        .wrap(page)
+                        .with_agent_presentation(state.agent_definition_presentation),
+                )
+                .into_response())
+            }
+            HistoryTimeVersion::V2 => {
+                let times = rows
+                    .iter()
+                    .map(|(session, time)| (session.id.clone(), *time))
+                    .collect();
+                let data = rows.into_iter().map(|(session, _)| session).collect();
+                let page =
+                    pagination::session_list_page_from_index(data, has_prev, has_next, &params);
+                Ok(Json(page.history_time_v2(
+                    &times,
+                    api_version,
+                    state.agent_definition_presentation,
+                ))
+                .into_response())
+            }
+        };
+    }
     match version {
         HistoryTimeVersion::V1 => {
             let data = state

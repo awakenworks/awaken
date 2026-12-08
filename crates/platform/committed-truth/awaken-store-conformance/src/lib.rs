@@ -23,6 +23,7 @@ pub mod physical_admission;
 pub mod resource_lifecycle;
 pub mod resource_registry;
 pub mod session_store;
+pub mod session_summary_index;
 pub mod stream_checkpoint;
 pub mod work_queue;
 pub mod worker_directory;

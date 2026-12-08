@@ -65,7 +65,7 @@ impl SessionPlacementClass {
 
 /// Neutral public execution status of one Session root. Protocol adapters map
 /// it onto their wire vocabulary; none re-derives it from the raw root.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SessionPublicStatus {
     Idle,
     Running,

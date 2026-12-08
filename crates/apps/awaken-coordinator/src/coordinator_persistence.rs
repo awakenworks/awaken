@@ -20,8 +20,10 @@ use awaken_scoped_migration::{
 #[derive(Clone)]
 pub struct CoordinatorPersistence {
     pub worker_directory: WorkerDirectoryHandle,
-    pub agent_sessions:
-        Option<std::sync::Arc<awaken_session_store::ObjectManagedSessionRepository>>,
+    pub agent_sessions: Option<std::sync::Arc<dyn awaken_session_application::SessionStore>>,
+    pub conditional_sessions:
+        Option<std::sync::Arc<dyn awaken_session_contract::SessionConditionalPublication>>,
+    pub summary_index: Option<std::sync::Arc<dyn awaken_session_contract::SessionSummaryIndex>>,
     pub runtime_authority: std::sync::Arc<dyn awaken_dispatch_erasure::RuntimeAuthority>,
     /// Process-owned PostgreSQL authority pool shared by guarded writes and
     /// hosted adapters. Dependency reads use a separate bounded pool selected
@@ -201,7 +203,7 @@ pub async fn open(
     storage: &CoordinatorStorage,
     clock: std::sync::Arc<dyn awaken_time::WallClock>,
 ) -> Result<CoordinatorPersistence, String> {
-    open_with(storage, SchemaAccess::Migrate, clock, None).await
+    open_with(storage, SchemaAccess::Migrate, clock, None, None).await
 }
 
 /// Open Coordinator-owned authorities after verifying externally-applied
@@ -210,7 +212,108 @@ pub async fn open_existing(
     storage: &CoordinatorStorage,
     clock: std::sync::Arc<dyn awaken_time::WallClock>,
 ) -> Result<CoordinatorPersistence, String> {
-    open_with(storage, SchemaAccess::Verify, clock, None).await
+    open_with(storage, SchemaAccess::Verify, clock, None, None).await
+}
+
+/// Lifecycle maintenance installer optionally supplied with an external Agent persistence engine.
+pub type AgentMaintenanceInstaller =
+    std::sync::Arc<dyn Fn(&awaken_service_lifecycle::ServiceLifecycle) + Send + Sync>;
+
+/// Neutral, substrate-independent Agent persistence selection.
+///
+/// External storage engines inject their paired Session store, optional
+/// conditional-publication and summary-index ports, Runtime authority, optional
+/// Worker directory, and optional lifecycle maintenance installer through this
+/// bundle without coupling Coordinator startup to a concrete storage crate.
+#[derive(Clone)]
+pub struct ExternalAgentPersistence {
+    pub sessions: std::sync::Arc<dyn awaken_session_application::SessionStore>,
+    pub conditional_sessions:
+        Option<std::sync::Arc<dyn awaken_session_contract::SessionConditionalPublication>>,
+    pub summary_index: Option<std::sync::Arc<dyn awaken_session_contract::SessionSummaryIndex>>,
+    pub runtime: std::sync::Arc<dyn awaken_dispatch_erasure::RuntimeAuthority>,
+    pub worker_directory: Option<WorkerDirectoryHandle>,
+    pub install_maintenance: Option<AgentMaintenanceInstaller>,
+}
+
+impl ExternalAgentPersistence {
+    #[must_use]
+    pub fn new(
+        sessions: std::sync::Arc<dyn awaken_session_application::SessionStore>,
+        runtime: std::sync::Arc<dyn awaken_dispatch_erasure::RuntimeAuthority>,
+    ) -> Self {
+        Self {
+            sessions,
+            conditional_sessions: None,
+            summary_index: None,
+            runtime,
+            worker_directory: None,
+            install_maintenance: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_conditional_sessions(
+        mut self,
+        conditional_sessions: std::sync::Arc<
+            dyn awaken_session_contract::SessionConditionalPublication,
+        >,
+    ) -> Self {
+        self.conditional_sessions = Some(conditional_sessions);
+        self
+    }
+
+    #[must_use]
+    pub fn with_summary_index(
+        mut self,
+        summary_index: std::sync::Arc<dyn awaken_session_contract::SessionSummaryIndex>,
+    ) -> Self {
+        self.summary_index = Some(summary_index);
+        self
+    }
+
+    #[must_use]
+    pub fn with_worker_directory(mut self, worker_directory: WorkerDirectoryHandle) -> Self {
+        self.worker_directory = Some(worker_directory);
+        self
+    }
+
+    #[must_use]
+    pub fn with_maintenance(mut self, installer: AgentMaintenanceInstaller) -> Self {
+        self.install_maintenance = Some(installer);
+        self
+    }
+
+    pub fn install_maintenance_tasks(
+        &self,
+        lifecycle: &awaken_service_lifecycle::ServiceLifecycle,
+    ) {
+        if let Some(installer) = &self.install_maintenance {
+            installer(lifecycle);
+        }
+    }
+}
+
+impl From<ObjectAgentPersistence> for ExternalAgentPersistence {
+    fn from(agent: ObjectAgentPersistence) -> Self {
+        let sessions: std::sync::Arc<dyn awaken_session_application::SessionStore> =
+            agent.sessions.clone();
+        let conditional_sessions: std::sync::Arc<
+            dyn awaken_session_contract::SessionConditionalPublication,
+        > = agent.sessions.clone();
+        let runtime = agent.runtime_authority();
+        let maintenance_agent = agent;
+        Self {
+            sessions,
+            conditional_sessions: Some(conditional_sessions),
+            summary_index: None,
+            runtime,
+            worker_directory: None,
+            install_maintenance: Some(std::sync::Arc::new(move |lifecycle| {
+                maintenance_agent.install_claim_route_maintenance(lifecycle);
+            })),
+        }
+    }
 }
 
 /// Select the paired Agent engine while retaining independent Worker directory persistence.
@@ -220,26 +323,77 @@ pub async fn open_object_coordinator_persistence(
     agent: ObjectAgentPersistence,
     verify_existing_schema: bool,
 ) -> Result<CoordinatorPersistence, String> {
+    open_external_coordinator_persistence(
+        storage,
+        clock,
+        ExternalAgentPersistence::from(agent),
+        verify_existing_schema,
+    )
+    .await
+}
+
+/// Open Coordinator persistence using a neutral external Agent persistence bundle.
+pub async fn open_external_coordinator_persistence(
+    storage: &CoordinatorStorage,
+    clock: std::sync::Arc<dyn awaken_time::WallClock>,
+    agent: ExternalAgentPersistence,
+    verify_existing_schema: bool,
+) -> Result<CoordinatorPersistence, String> {
     let schema = if verify_existing_schema {
         SchemaAccess::Verify
     } else {
         SchemaAccess::Migrate
     };
-    open_with(storage, schema, clock, Some(agent)).await
+    open_with(storage, schema, clock, Some(agent), None).await
+}
+
+/// Open Coordinator persistence with an optional injected Worker directory override.
+pub async fn open_with_worker_directory(
+    storage: &CoordinatorStorage,
+    clock: std::sync::Arc<dyn awaken_time::WallClock>,
+    verify_existing_schema: bool,
+    worker_directory: Option<WorkerDirectoryHandle>,
+) -> Result<CoordinatorPersistence, String> {
+    let schema = if verify_existing_schema {
+        SchemaAccess::Verify
+    } else {
+        SchemaAccess::Migrate
+    };
+    open_with(storage, schema, clock, None, worker_directory).await
 }
 
 async fn open_with(
     storage: &CoordinatorStorage,
     schema: SchemaAccess,
     clock: std::sync::Arc<dyn awaken_time::WallClock>,
-    agent: Option<ObjectAgentPersistence>,
+    agent: Option<ExternalAgentPersistence>,
+    worker_directory_override: Option<WorkerDirectoryHandle>,
 ) -> Result<CoordinatorPersistence, String> {
     let components = postgres_components(storage);
+    let injected_worker_directory = match (
+        agent
+            .as_ref()
+            .and_then(|item| item.worker_directory.clone()),
+        worker_directory_override,
+    ) {
+        (Some(_), Some(_)) => {
+            return Err(
+                "select either ExternalAgentPersistence::worker_directory or CoordinatorServiceAdapters::worker_directory"
+                    .to_owned(),
+            );
+        }
+        (Some(dir), None) | (None, Some(dir)) => Some(dir),
+        (None, None) => None,
+    };
     let (postgres_pool, postgres_read_pool) = open_postgres_pools(storage).await?;
     let agent_sessions = agent.as_ref().map(|agent| agent.sessions.clone());
+    let conditional_sessions = agent
+        .as_ref()
+        .and_then(|agent| agent.conditional_sessions.clone());
+    let summary_index = agent.as_ref().and_then(|agent| agent.summary_index.clone());
     let runtime_authority: std::sync::Arc<dyn awaken_dispatch_erasure::RuntimeAuthority> =
         if let Some(agent) = agent {
-            agent.runtime_authority()
+            agent.runtime
         } else {
             super::runtime_authority::DurableRuntimeAuthority::open_with_postgres_pools(
                 storage,
@@ -258,7 +412,9 @@ async fn open_with(
             components.exposes_committed_run_feeds()
         );
     }
-    let worker_directory = if components.dispatch {
+    let worker_directory = if let Some(directory) = injected_worker_directory {
+        directory
+    } else if components.dispatch {
         super::worker_registry::open_postgres_pools(
             postgres_pool
                 .clone()
@@ -276,6 +432,8 @@ async fn open_with(
     };
     Ok(CoordinatorPersistence {
         agent_sessions,
+        conditional_sessions,
+        summary_index,
         worker_directory,
         runtime_authority,
         postgres_pool,

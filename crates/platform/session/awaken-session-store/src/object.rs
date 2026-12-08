@@ -899,6 +899,25 @@ impl PreparedParticipantIntents for ObjectManagedSessionRepository {
     }
 }
 
+#[async_trait]
+impl awaken_session_contract::SessionSummaryIndex for ObjectManagedSessionRepository {
+    async fn list_summaries(
+        &self,
+        query: &awaken_session_contract::SessionSummaryQuery,
+    ) -> Result<awaken_session_contract::SessionSummaryPage, SessionRepositoryError> {
+        let scan = self
+            .scan(SessionScanQuery::Workspace {
+                workspace_id: query.workspace_id(),
+            })
+            .await?;
+        awaken_session_contract::evaluate_session_summaries(
+            query.workspace_id(),
+            scan.into_sessions(),
+            query,
+        )
+    }
+}
+
 #[derive(Clone)]
 struct ObjectPublication(Arc<dyn SessionObjectStore>);
 fn publication_error(error: awaken_object_storage::PublicationError) -> SessionRepositoryError {

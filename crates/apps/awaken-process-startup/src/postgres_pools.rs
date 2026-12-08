@@ -214,7 +214,10 @@ mod tests {
         .unwrap();
         let root = tempfile::tempdir().unwrap();
         let stores = crate::open_process_stores(crate::ProcessStoreOpenOptions {
-        agent_sessions: None,
+            agent_sessions: None,
+            conditional_sessions: None,
+            session_summary_index: None,
+            captured_content: None,
             control: awaken_control::ControlStoreConfig::local(root.path()),
             agent_governance: None,
             coordinator: crate::config::CoordinatorStoreConfig {

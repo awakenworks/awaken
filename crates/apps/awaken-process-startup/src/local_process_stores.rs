@@ -68,6 +68,7 @@ pub(super) async fn in_memory_process_stores() -> ProcessStores {
             resources: crate::process_stores::ProcessResources::ephemeral(clock.clone()).await,
             sessions: sessions.clone(),
             conditional_sessions: None,
+            summary_index: None,
             application_access: Arc::new(
                 awaken_coordinator::application_access_store::ApplicationAccessStore::open_in_memory(
                     clock.clone(),
@@ -217,6 +218,9 @@ pub(super) async fn open_local_process_stores(
     .await?;
     open_process_stores(ProcessStoreOpenOptions {
         agent_sessions: None,
+        conditional_sessions: None,
+        session_summary_index: None,
+        captured_content: None,
         control: awaken_control::ControlStoreConfig::local(dir),
         agent_governance: None,
         coordinator: config::CoordinatorStoreConfig {

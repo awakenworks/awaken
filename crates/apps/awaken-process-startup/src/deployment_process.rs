@@ -92,38 +92,104 @@ pub(super) async fn prepare_runtime_process_with_coordinator_services_and_instal
         config::OperatingMode::Server => PostgresSchemaMode::Verify,
     };
     let storage = deployment.runtime.coordinator_storage();
-    let injected_agent = coordinator_services.agent_persistence.take();
-    if injected_agent.is_some() && deployment.agent_object_storage.is_some() {
-        return Err("select either injected Agent persistence or agent_object_storage".into());
+    let injected_object_agent = coordinator_services.agent_persistence.take();
+    let injected_external_agent = coordinator_services.external_agent_persistence.take();
+    let mut injected_worker_directory = coordinator_services.worker_directory.take();
+    let injected_captured_content = coordinator_services.captured_content.take();
+    let mut injected_summary_index = coordinator_services.session_summary_index.take();
+
+    let agent_sources = usize::from(injected_object_agent.is_some())
+        + usize::from(injected_external_agent.is_some())
+        + usize::from(deployment.agent_object_storage.is_some());
+    if agent_sources > 1 {
+        return Err(
+            "select at most one of external_agent_persistence, agent_persistence, or agent_object_storage"
+                .into(),
+        );
     }
-    let agent = match (&deployment.agent_object_storage, injected_agent) {
-        (_, Some(agent)) => Some(agent),
-        (Some(config), None) => Some(awaken_coordinator::object_agent_persistence(
-            config
-                .open(clock.clone())
-                .map_err(|error| error.to_string())?,
-            &config.default_scope,
-        )?),
-        (None, None) => None,
+
+    let external_agent: Option<awaken_coordinator::ExternalAgentPersistence> = match (
+        injected_external_agent,
+        injected_object_agent,
+        &deployment.agent_object_storage,
+    ) {
+        (Some(mut external), None, None) => {
+            if let Some(worker_dir) = injected_worker_directory.take() {
+                if external.worker_directory.is_some() {
+                    return Err(
+                            "select either ExternalAgentPersistence::worker_directory or CoordinatorServiceAdapters::worker_directory"
+                                .into(),
+                        );
+                }
+                external.worker_directory = Some(worker_dir);
+            }
+            if let Some(summary_index) = injected_summary_index.take() {
+                if external.summary_index.is_some() {
+                    return Err(
+                            "select either ExternalAgentPersistence::summary_index or CoordinatorServiceAdapters::session_summary_index"
+                                .into(),
+                        );
+                }
+                external.summary_index = Some(summary_index);
+            }
+            Some(external)
+        }
+        (None, Some(agent), None) => {
+            let mut external = awaken_coordinator::ExternalAgentPersistence::from(agent);
+            if let Some(worker_dir) = injected_worker_directory.take() {
+                external.worker_directory = Some(worker_dir);
+            }
+            if let Some(summary_index) = injected_summary_index.take() {
+                external.summary_index = Some(summary_index);
+            }
+            Some(external)
+        }
+        (None, None, Some(config)) => {
+            let agent = awaken_coordinator::object_agent_persistence(
+                config
+                    .open(clock.clone())
+                    .map_err(|error| error.to_string())?,
+                &config.default_scope,
+            )?;
+            let mut external = awaken_coordinator::ExternalAgentPersistence::from(agent);
+            if let Some(worker_dir) = injected_worker_directory.take() {
+                external.worker_directory = Some(worker_dir);
+            }
+            if let Some(summary_index) = injected_summary_index.take() {
+                external.summary_index = Some(summary_index);
+            }
+            Some(external)
+        }
+        (None, None, None) => None,
+        _ => unreachable!("validated at most one Agent persistence source above"),
     };
-    let persistence = if let Some(agent) = &agent {
-        awaken_coordinator::open_object_coordinator_persistence(
+
+    let (persistence, summary_index_override) = if let Some(external) = &external_agent {
+        let persistence = awaken_coordinator::open_external_coordinator_persistence(
             &storage,
             clock.clone(),
-            agent.clone(),
+            external.clone(),
             deployment.mode == config::OperatingMode::Server,
         )
-        .await?
+        .await?;
+        let index = persistence.summary_index.clone();
+        (persistence, index)
     } else {
-        match deployment.mode {
-            config::OperatingMode::Local => {
-                awaken_coordinator::open_coordinator_persistence(&storage, clock.clone()).await?
-            }
-            config::OperatingMode::Server => {
-                awaken_coordinator::open_existing_coordinator_persistence(&storage, clock.clone())
-                    .await?
-            }
-        }
+        let persistence = if let Some(worker_directory) = injected_worker_directory {
+            awaken_coordinator::open_coordinator_persistence_with_worker_directory(
+                &storage,
+                clock.clone(),
+                deployment.mode == config::OperatingMode::Server,
+                Some(worker_directory),
+            )
+            .await?
+        } else if deployment.mode == config::OperatingMode::Server {
+            awaken_coordinator::open_existing_coordinator_persistence(&storage, clock.clone())
+                .await?
+        } else {
+            awaken_coordinator::open_coordinator_persistence(&storage, clock.clone()).await?
+        };
+        (persistence, injected_summary_index)
     };
     let mut postgres_pools = crate::postgres_pools::ProcessPostgresPools::new(
         deployment.runtime.postgres_max_connections.get(),
@@ -154,6 +220,9 @@ pub(super) async fn prepare_runtime_process_with_coordinator_services_and_instal
     .await?;
     let stores = open_process_stores(ProcessStoreOpenOptions {
         agent_sessions: persistence.agent_sessions.clone(),
+        conditional_sessions: persistence.conditional_sessions.clone(),
+        session_summary_index: summary_index_override,
+        captured_content: injected_captured_content,
         control: deployment.control.clone(),
         agent_governance: deployment.cloud_iam.agent_governance.clone(),
         coordinator: deployment.coordinator.clone(),
@@ -342,8 +411,8 @@ pub(super) async fn prepare_runtime_process_with_coordinator_services_and_instal
         },
     )
     .await?;
-    if let Some(agent) = agent {
-        agent.install_claim_route_maintenance(&prepared.service_lifecycle);
+    if let Some(external) = external_agent {
+        external.install_maintenance_tasks(&prepared.service_lifecycle);
     }
     managed_platform::install_background_services(
         &prepared.service_lifecycle,
@@ -417,6 +486,9 @@ pub(crate) async fn migrate_deployment_schema_prepared(
     {
         open_process_stores(ProcessStoreOpenOptions {
             agent_sessions: None,
+            conditional_sessions: None,
+            session_summary_index: None,
+            captured_content: None,
             control: deployment.control.clone(),
             agent_governance: deployment.cloud_iam.agent_governance.clone(),
             coordinator: deployment.coordinator.clone(),
