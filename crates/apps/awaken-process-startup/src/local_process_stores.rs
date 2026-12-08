@@ -217,6 +217,8 @@ pub(super) async fn open_local_process_stores(
     .await?;
     open_process_stores(ProcessStoreOpenOptions {
         agent_sessions: None,
+        conditional_sessions: None,
+        captured_content: None,
         control: awaken_control::ControlStoreConfig::local(dir),
         agent_governance: None,
         coordinator: config::CoordinatorStoreConfig {

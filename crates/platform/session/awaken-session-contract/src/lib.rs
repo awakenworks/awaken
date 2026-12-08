@@ -91,11 +91,15 @@ pub use event::{
     session_outcome_convenience_id, session_terminated_fact_id,
 };
 pub use repository::{
-    LifecycleOutbox, LifecycleOutboxBatch, LifecycleOutboxCursor, PreparedParticipantIntent,
+    LEGACY_UNRECORDED_EPOCH_MS, LEGACY_UNRECORDED_EPOCH_NANOS, LifecycleOutbox,
+    LifecycleOutboxBatch, LifecycleOutboxCursor, PreparedParticipantIntent,
     PreparedParticipantIntentClaim, PreparedParticipantIntentPhase,
     PreparedParticipantIntentRecord, PreparedParticipantIntents, SessionConditionalPublication,
-    SessionObservedCommit, SessionPredecessor, SessionReconciliation, SessionRepository,
-    SessionRepositoryReads,
+    SessionObservedCommit, SessionPage, SessionPageCursor, SessionPageCursorDirection,
+    SessionPageOrder, SessionPageQuery, SessionPredecessor, SessionReconciliation,
+    SessionRepository, SessionRepositoryReads, evaluate_session_page, legacy_unrecorded_rfc3339,
+    private_binding_canonical_key, session_agent_pin, session_deployment_id,
+    session_effective_created_at_ms, session_effective_created_at_nanos, session_memory_store_ids,
 };
 pub use state::{
     ActivationState, CheckpointReceipt, IdempotencyRecord, MaterializationKind, PersistedSession,

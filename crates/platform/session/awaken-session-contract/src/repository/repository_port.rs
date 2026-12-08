@@ -140,12 +140,35 @@ pub trait SessionRepositoryReads: Send + Sync {
     /// closed with [`SessionRepositoryError::Corrupt`]; this role neither
     /// creates nor clears reconciliation quarantine evidence.
     ///
-    /// Caller: Session listing, Worker ownership observation, Vault references
-    /// and Managed credential rollout.
+    /// Caller: Worker ownership observation, Vault references, and Managed
+    /// credential rollout.
     async fn scan(
         &self,
         query: SessionScanQuery<'_>,
     ) -> Result<SessionScan, SessionRepositoryError>;
+
+    /// Return one bounded, ordered page of visible Sessions matching `query`.
+    ///
+    /// Backends with native secondary indexes (SQLite, PostgreSQL, or decoupled
+    /// cloud repositories) override this to push filtering, ordering, and cursor
+    /// pagination down without scanning every Session in the Workspace.
+    async fn list_page(
+        &self,
+        query: &SessionPageQuery,
+    ) -> Result<SessionPage, SessionRepositoryError> {
+        if let Some(binding) = query.private_binding()
+            && binding.workspace_id() != query.workspace_id()
+        {
+            return Ok(SessionPage::default());
+        }
+        let sessions = self
+            .scan(SessionScanQuery::Workspace {
+                workspace_id: query.workspace_id(),
+            })
+            .await?
+            .into_sessions();
+        evaluate_session_page(query.workspace_id(), sessions, query)
+    }
 
     /// Read deletion evidence only inside its persisted owner partition. None
     /// means no matching tombstone, not proof of non-admission.

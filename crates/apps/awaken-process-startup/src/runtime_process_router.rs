@@ -468,10 +468,11 @@ async fn assemble_execution_stores(
         .await
         .map_err(|error| format!("restore Memory extraction references: {error}"))?;
     let clock = base.stores.clock.clone();
-    let session_persistence = match conditional_sessions {
-        Some(store) => awaken_session_application::SessionPersistence::conditional(store, clock),
-        None => awaken_session_application::SessionPersistence::new(sessions.clone(), clock),
-    };
+    let mut session_persistence =
+        awaken_session_application::SessionPersistence::new(sessions.clone(), clock);
+    if let Some(publication) = conditional_sessions {
+        session_persistence = session_persistence.with_conditional_publication(publication);
+    }
     Ok(ExecutionStores {
         claimed_persistence,
         sessions,

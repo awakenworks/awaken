@@ -100,6 +100,13 @@ impl SessionRepositoryReads for SqliteManagedSessionRepository {
         }
     }
 
+    async fn list_page(
+        &self,
+        query: &awaken_session_contract::SessionPageQuery,
+    ) -> Result<awaken_session_contract::SessionPage, SessionRepositoryError> {
+        crate::catalog_sql::list_page_sqlite(&self.pool, query).await
+    }
+
     async fn deleted_event_admissions(
         &self,
         owner_scope: &str,

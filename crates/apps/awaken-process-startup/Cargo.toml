@@ -295,6 +295,10 @@ name = "snapshot_export_offline"
 required-features = ["test-support"]
 
 [[test]]
+name = "storage_injection_seams"
+required-features = ["test-support"]
+
+[[test]]
 name = "tenancy_isolation_matrix"
 required-features = ["test-support"]
 

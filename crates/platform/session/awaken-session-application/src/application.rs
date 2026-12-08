@@ -169,6 +169,16 @@ impl SessionPersistence {
         persistence
     }
 
+    /// Attach an optional conditional publication role when constructed from trait objects.
+    #[must_use]
+    pub fn with_conditional_publication(
+        mut self,
+        publication: Arc<dyn awaken_session_contract::SessionConditionalPublication>,
+    ) -> Self {
+        self.conditional_publication = Some(publication);
+        self
+    }
+
     #[must_use]
     pub fn environment_binding_sink(&self) -> Arc<dyn SessionEnvironmentBindingSink> {
         self.environment_binding_sink.clone()

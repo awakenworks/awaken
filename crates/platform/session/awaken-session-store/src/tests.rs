@@ -1513,8 +1513,8 @@ async fn sqlite_original_history_converges_without_a_parallel_session_model() {
     .unwrap();
     assert_eq!(
         ledgers,
-        (30, 1),
-        "E1 includes the outbox index after the existing additive tails"
+        (31, 1),
+        "E1 includes the summary index after the existing additive tails"
     );
     let retired_columns: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pragma_table_info('managed_session') WHERE name IN ('agent_id','metadata_json','runtime_json')",
@@ -1629,7 +1629,7 @@ async fn postgres_original_history_converges_with_the_same_domain_effects() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(ledgers, (29, 1), "E1");
+    assert_eq!(ledgers, (30, 1), "E1");
     let retired_columns: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM information_schema.columns \
          WHERE table_schema='t_session_original_upgrade' AND table_name='managed_session' \

@@ -87,11 +87,13 @@ pub use coordinator_component::{
 #[cfg(any(test, feature = "test-support"))]
 pub use coordinator_persistence::open_durable_runtime_authority;
 pub use coordinator_persistence::{
-    CoordinatorPersistence, ObjectAgentPersistence,
-    migrate_postgres_schema as migrate_postgres_coordinator_schema,
+    AgentMaintenanceInstaller, CoordinatorPersistence, ExternalAgentPersistence,
+    ObjectAgentPersistence, migrate_postgres_schema as migrate_postgres_coordinator_schema,
     migrate_postgres_schema_with_pool as migrate_postgres_coordinator_schema_with_pool,
     object_agent_persistence, open as open_coordinator_persistence,
-    open_existing as open_existing_coordinator_persistence, open_object_coordinator_persistence,
+    open_existing as open_existing_coordinator_persistence, open_external_coordinator_persistence,
+    open_object_coordinator_persistence,
+    open_with_worker_directory as open_coordinator_persistence_with_worker_directory,
     postgres_migration_profiles as postgres_coordinator_migration_profiles,
 };
 pub use execution_ports::{

@@ -331,4 +331,11 @@ impl SessionRootReads for SessionQueries {
                     .collect()
             })
     }
+
+    async fn list_sessions_page(
+        &self,
+        query: &awaken_session_contract::SessionPageQuery,
+    ) -> Result<awaken_session_contract::SessionPage, SessionRepositoryError> {
+        self.repository.list_page(query).await
+    }
 }

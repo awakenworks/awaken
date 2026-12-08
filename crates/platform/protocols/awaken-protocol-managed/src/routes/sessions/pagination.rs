@@ -1,5 +1,6 @@
 //! Session-list query parsing, filtering, ordering, and opaque cursors.
 
+#[cfg(test)]
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
@@ -282,14 +283,101 @@ impl SessionListPage {
 }
 
 impl SessionListParams {
+    #[cfg(test)]
     pub(super) fn has_time_predicate(&self) -> bool {
         self.created_gt.is_some()
             || self.created_gte.is_some()
             || self.created_lt.is_some()
             || self.created_lte.is_some()
     }
+
+    pub(super) fn to_page_query(
+        &self,
+        workspace_id: &str,
+        private_binding: Option<awaken_session_contract::SessionPrivateBinding>,
+        require_known_created_time: bool,
+    ) -> awaken_session_contract::SessionPageQuery {
+        use awaken_session_contract::{
+            SessionPageCursor, SessionPageCursorDirection, SessionPageOrder, SessionPageQuery,
+            SessionPublicStatus,
+        };
+        let order = match self.order {
+            SessionListOrder::Asc => SessionPageOrder::Asc,
+            SessionListOrder::Desc => SessionPageOrder::Desc,
+        };
+        let cursor = self.page.as_ref().map(|cursor| {
+            let created_at_nanos = chrono::DateTime::parse_from_rfc3339(&cursor.created_at)
+                .map(datetime_to_unix_nanos)
+                .unwrap_or(awaken_session_contract::LEGACY_UNRECORDED_EPOCH_NANOS);
+            SessionPageCursor::new(
+                match cursor.order {
+                    SessionListOrder::Asc => SessionPageOrder::Asc,
+                    SessionListOrder::Desc => SessionPageOrder::Desc,
+                },
+                match cursor.direction {
+                    SessionCursorDirection::After => SessionPageCursorDirection::After,
+                    SessionCursorDirection::Before => SessionPageCursorDirection::Before,
+                },
+                cursor.created_at.clone(),
+                created_at_nanos,
+                awaken_session_types::SessionId::from(cursor.id.as_str()),
+            )
+        });
+        let statuses = self
+            .statuses
+            .iter()
+            .filter_map(|status| match status.as_str() {
+                "idle" => Some(SessionPublicStatus::Idle),
+                "running" => Some(SessionPublicStatus::Running),
+                "rescheduling" => Some(SessionPublicStatus::Rescheduling),
+                "terminated" => Some(SessionPublicStatus::Terminated),
+                _ => None,
+            })
+            .collect();
+        SessionPageQuery::for_workspace(workspace_id, self.limit)
+            .with_private_binding(private_binding)
+            .with_include_archived(self.include_archived)
+            .with_agent_id(self.agent_id.clone())
+            .with_agent_version(self.agent_version)
+            .with_deployment_id(self.deployment_id.clone())
+            .with_memory_store_id(self.memory_store_id.clone())
+            .with_statuses(statuses)
+            .with_created_bounds(
+                self.created_gt.map(datetime_to_unix_nanos),
+                self.created_gte.map(datetime_to_unix_nanos),
+                self.created_lt.map(datetime_to_unix_nanos),
+                self.created_lte.map(datetime_to_unix_nanos),
+            )
+            .with_require_known_created_time(require_known_created_time)
+            .with_order(order)
+            .with_cursor(cursor)
+    }
 }
 
+fn datetime_to_unix_nanos(value: chrono::DateTime<chrono::FixedOffset>) -> i128 {
+    i128::from(value.timestamp()) * 1_000_000_000 + i128::from(value.timestamp_subsec_nanos())
+}
+
+pub(super) fn session_list_page_from_parts(
+    data: Vec<Session>,
+    has_prev: bool,
+    has_next: bool,
+    params: &SessionListParams,
+) -> SessionListPage {
+    let prev_page = has_prev.then(|| data.first()).flatten().map(|first| {
+        SessionCursor::for_session(params.order, SessionCursorDirection::Before, first).encode()
+    });
+    let next_page = has_next.then(|| data.last()).flatten().map(|last| {
+        SessionCursor::for_session(params.order, SessionCursorDirection::After, last).encode()
+    });
+    SessionListPage {
+        data,
+        next_page,
+        prev_page,
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn ensure_v2_time_filter_answerable(
     rows: &[(Session, crate::state::SessionRootTimeEvidence)],
     params: &SessionListParams,
@@ -306,68 +394,7 @@ pub(crate) fn ensure_v2_time_filter_answerable(
     Ok(())
 }
 
-pub(super) fn session_list_page(
-    mut data: Vec<Session>,
-    params: &SessionListParams,
-) -> Result<SessionListPage, WireErr> {
-    data.retain(|session| session_matches(session, params));
-    data.sort_by(|left, right| session_order(left, right, params.order));
-    let (start, end) = match &params.page {
-        None => (0, params.limit.min(data.len())),
-        Some(cursor) => match cursor.direction {
-            SessionCursorDirection::After => {
-                let start = data.partition_point(|session| {
-                    session_to_cursor_order(session, cursor, params.order) != Ordering::Greater
-                });
-                (start, start.saturating_add(params.limit).min(data.len()))
-            }
-            SessionCursorDirection::Before => {
-                let end = data.partition_point(|session| {
-                    session_to_cursor_order(session, cursor, params.order) == Ordering::Less
-                });
-                (end.saturating_sub(params.limit), end)
-            }
-        },
-    };
-    let page = data[start..end].to_vec();
-    let prev_page = (start > 0).then(|| page.first()).flatten().map(|first| {
-        SessionCursor::for_session(params.order, SessionCursorDirection::Before, first).encode()
-    });
-    let next_page = (end < data.len())
-        .then(|| page.last())
-        .flatten()
-        .map(|last| {
-            SessionCursor::for_session(params.order, SessionCursorDirection::After, last).encode()
-        });
-    Ok(SessionListPage {
-        data: page,
-        next_page,
-        prev_page,
-    })
-}
-
-fn session_order(left: &Session, right: &Session, order: SessionListOrder) -> Ordering {
-    let result =
-        created_at_order(&left.created_at, &right.created_at).then_with(|| left.id.cmp(&right.id));
-    match order {
-        SessionListOrder::Asc => result,
-        SessionListOrder::Desc => result.reverse(),
-    }
-}
-
-fn session_to_cursor_order(
-    session: &Session,
-    cursor: &SessionCursor,
-    order: SessionListOrder,
-) -> Ordering {
-    let result = created_at_order(&session.created_at, &cursor.created_at)
-        .then_with(|| session.id.cmp(&cursor.id));
-    match order {
-        SessionListOrder::Asc => result,
-        SessionListOrder::Desc => result.reverse(),
-    }
-}
-
+#[cfg(test)]
 fn created_at_order(left: &str, right: &str) -> Ordering {
     // The public codec preserves historical spellings by trimming fractional
     // zeros, so lexical order differs from instant order (.9Z > .92Z as text).
@@ -378,31 +405,7 @@ fn created_at_order(left: &str, right: &str) -> Ordering {
     left.cmp(&right)
 }
 
-fn session_matches(session: &Session, params: &SessionListParams) -> bool {
-    if !session_matches_without_time(session, params) {
-        return false;
-    }
-    let Ok(created) = chrono::DateTime::parse_from_rfc3339(&session.created_at) else {
-        return false;
-    };
-    params
-        .created_gt
-        .as_ref()
-        .is_none_or(|bound| created > *bound)
-        && params
-            .created_gte
-            .as_ref()
-            .is_none_or(|bound| created >= *bound)
-        && params
-            .created_lt
-            .as_ref()
-            .is_none_or(|bound| created < *bound)
-        && params
-            .created_lte
-            .as_ref()
-            .is_none_or(|bound| created <= *bound)
-}
-
+#[cfg(test)]
 pub(super) fn session_matches_without_time(session: &Session, params: &SessionListParams) -> bool {
     if !params.include_archived && session.archived_at.is_some() {
         return false;
@@ -453,6 +456,7 @@ mod tests {
         SessionCursor, SessionCursorDirection, SessionListOrder, created_at_order,
         parse_session_list,
     };
+    #[cfg(test)]
     use std::cmp::Ordering;
 
     #[test]

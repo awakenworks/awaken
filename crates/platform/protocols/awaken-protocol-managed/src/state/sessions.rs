@@ -846,6 +846,57 @@ pub(crate) fn session_agent_from_configuration(
     })
 }
 
+/// Bounded collection-page query path for `GET /v1/sessions`.
+///
+/// Delegates filtering, ordering, cursor slicing, and V2 unknown-time checks
+/// directly to [`awaken_session_application::SessionRootReads::list_sessions_page`],
+/// then overlays same-process warm projections and enforces defense-in-depth
+/// visibility and private-binding checks.
+pub(crate) async fn list_sessions_page_durable(
+    state: &ManagedState,
+    scope: &str,
+    query: &awaken_session_contract::SessionPageQuery,
+) -> Result<(Vec<(Session, RootTimeEvidence)>, bool, bool), StateError> {
+    if let Some(binding) = &state.private_binding
+        && binding.workspace_id() != scope
+    {
+        return Err(StateError::NotFound);
+    }
+    let page = state
+        .roles
+        .roots
+        .list_sessions_page(query)
+        .await
+        .map_err(StateError::from)?;
+    let (items, has_prev, has_next) = page.into_parts();
+    let cached = state.sessions.lock()?;
+    let mut out = Vec::with_capacity(items.len());
+    for root in items {
+        if root.is_hidden() {
+            continue;
+        }
+        if awaken_session_contract::SessionPrivateBinding::of(&root)
+            != state.private_binding.as_ref()
+        {
+            continue;
+        }
+        let session_id = root.session_id.clone();
+        if let Some(record) = cached.get(session_id.as_str()) {
+            out.push((record.session_projection(), record.root_time));
+        } else {
+            let evidence = RootTimeEvidence::from(&root);
+            let session = state.rehydrated_session_for(
+                session_id.as_str(),
+                scope,
+                root,
+                SessionRecoveryPurpose::CollectionRead,
+            )?;
+            out.push((session, evidence));
+        }
+    }
+    Ok((out, has_prev, has_next))
+}
+
 /// The one ownership verdict an Event command carries, with its Workspace:
 /// the cached record names the Workspace and the durable root decides.
 pub(crate) async fn owned_session_access(

@@ -77,10 +77,13 @@ fi
 # (2) Alternate-backend / reference / real-provider modules inside LINKED crates,
 #     unreachable from a deterministic e2e by design:
 #       run-ingress/memory.rs   in-memory reference impl (the server uses SQLite).
-#       config-resolver/reference_stores.rs, credential-vault/repo/in_memory.rs &
+#       config-resolver/reference_stores.rs,
+#                     awaken-session-contract/src/repository/reference_eval.rs,
+#                     credential-vault/repo/in_memory.rs &
 #                     awaken-work-store/src/inmem.rs —
-#                     process-local reference adapters used by tests and local
-#                     fixtures; production composition injects durable repositories.
+#                     process-local reference adapters and conformance oracles
+#                     used by tests and local fixtures; production composition
+#                     injects durable SQLite/PostgreSQL repositories.
 #       S3 / Object persistence and NATS wake adapters
 #                     (`awaken-dispatch/src/{object,object_router}.rs`,
 #                     `awaken-file-store/src/object.rs`,

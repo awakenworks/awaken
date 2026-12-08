@@ -249,7 +249,7 @@ impl PostgresManagedSessionRepository {
                 if affected != 1 {
                     return Ok((SessionMutationResult::Conflict { current_revision }, false));
                 }
-                Self::sync_session_indexes(&mut *connection, &replacement).await?;
+                Self::sync_session_indexes(&mut *connection, owner_scope, &replacement).await?;
                 insert_session_revision(&mut *connection, owner_scope, &replacement).await?;
             }
             SessionMutationPayload::Delete(tombstone) => {

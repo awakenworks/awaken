@@ -62,6 +62,7 @@ mod session_update;
 mod sse_refresh;
 pub(crate) use sse_refresh::SessionSseRefresh;
 mod sessions;
+pub(crate) use sessions::list_sessions_page_durable;
 #[cfg(test)]
 pub(crate) mod test_support;
 mod threads;

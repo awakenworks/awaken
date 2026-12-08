@@ -199,6 +199,21 @@ pub trait SessionRootReads: Send + Sync {
         ))
     }
 
+    /// One bounded, ordered page of visible Session roots matching `query`.
+    async fn list_sessions_page(
+        &self,
+        query: &awaken_session_contract::SessionPageQuery,
+    ) -> Result<awaken_session_contract::SessionPage, SessionRepositoryError> {
+        let sessions = match query.private_binding() {
+            Some(binding) if binding.workspace_id() == query.workspace_id() => {
+                self.private_sessions(binding).await?
+            }
+            Some(_) => return Ok(awaken_session_contract::SessionPage::default()),
+            None => self.sessions_by_owner(query.workspace_id()).await?,
+        };
+        awaken_session_contract::evaluate_session_page(query.workspace_id(), sessions, query)
+    }
+
     /// Healthy roots in one Workspace whose MCP attachments reference one
     /// credential source.
     async fn sessions_referencing_credential_source(

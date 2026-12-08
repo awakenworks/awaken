@@ -130,7 +130,8 @@ use hosted_model_publication::{
 use identity::identity_wiring;
 pub use installation_binding::{PreparedDeploymentInstallations, verify_deployment_installations};
 pub use managed_platform::{
-    CoordinatorServiceAdapters, ManagedBackgroundService, ManagedServiceAdapters,
+    CapturedContentAdapters, CoordinatorServiceAdapters, ManagedBackgroundService,
+    ManagedServiceAdapters,
 };
 pub use process_startup::block_on_service;
 use process_startup::{ProcessStartup, local_model_supply};
