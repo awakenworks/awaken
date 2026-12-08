@@ -487,5 +487,10 @@
   "Preview environment": "预览环境",
   "Choose an environment": "选择环境",
   "Tool preview is unavailable": "工具预览暂不可用",
-  "No tools found": "确认无工具"
+  "No tools found": "确认无工具",
+  "Application starter contract": "应用构建契约",
+  "Copy app starter contract": "复制应用构建契约",
+  "Open llms-app-starter.txt": "打开 llms-app-starter.txt",
+  "Give this application-neutral contract (< 12 KB) to any coding Agent to scaffold a full application against Awaken without inventing endpoints or exposing keys.": "将这份应用中立契约（< 12 KB）交给任意 Coding Agent，即可基于 Awaken 从零搭建完整应用，无需猜测接口或泄露密钥。",
+  "Preview application starter contract": "预览应用构建契约"
 }

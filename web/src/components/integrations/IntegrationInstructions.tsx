@@ -3,7 +3,7 @@
 // @formal reason: of existing SDK templates; this component executes no examples.
 import { Button, CopyButton } from "@awaken/ui";
 import { text as uiText } from "../../i18n";
-import { applicationAuthorizationExample, browserIntegrationExample, integrationEnvironment, integrationMarkdown, integrationPrompt, INTEGRATION_RECOVERY, PROTOCOL_CLIENT_DOCS, PROTOCOL_EXPECTED, type IntegrationGuideContext } from "../../lib/integration-guide";
+import { applicationAuthorizationExample, applicationStarterPrompt, appStarterDocsUrl, browserIntegrationExample, integrationEnvironment, integrationMarkdown, integrationPrompt, INTEGRATION_RECOVERY, PROTOCOL_CLIENT_DOCS, PROTOCOL_EXPECTED, type IntegrationGuideContext } from "../../lib/integration-guide";
 import { sdkInstallCommand, sdkPackageSpec, sdkSupportSource } from "../../lib/sdk-examples";
 
 function Code({value,label,copy,className=""}:{value:string;label:string;copy:string;className?:string}) {
@@ -19,6 +19,7 @@ export default function IntegrationInstructions({guide,example}:{guide:Integrati
   const appProtocol=guide.protocol==="ai-sdk"||guide.protocol==="ag-ui"?guide.protocol:undefined;
   const install=`mkdir awaken-${guide.protocol}\ncd awaken-${guide.protocol}\nnpm init -y\n${sdkInstallCommand(guide.protocol)}`;
   const prompt=integrationPrompt(guide);
+  const appStarter=applicationStarterPrompt(guide.locale,guide.baseUrl);
   const support=sdkSupportSource(guide.protocol);
   function download() {
     if (!example) return;
@@ -38,6 +39,17 @@ export default function IntegrationInstructions({guide,example}:{guide:Integrati
       </div>
       <p className="hint">{uiText("Give this prompt and the downloaded guide to your coding Agent. It includes the selected protocol and public coordinates, never credentials.")}</p>
       <details><summary>{uiText("Preview integration prompt")}</summary><pre className="code-block" dir="ltr">{prompt}</pre></details>
+    </section>
+    <section aria-label={uiText("Application starter contract")}>
+      <div className="row" style={{justifyContent:"space-between",flexWrap:"wrap"}}>
+        <h3>{uiText("Application starter contract")}</h3>
+        <div className="row" style={{flexWrap:"wrap"}}>
+          <CopyButton value={appStarter} label={uiText("Copy app starter contract")} copiedLabel={uiText("Copied")} />
+          <a className="ui-button" href={appStarterDocsUrl(guide.locale)} target="_blank" rel="noreferrer">{uiText("Open llms-app-starter.txt")}</a>
+        </div>
+      </div>
+      <p className="hint">{uiText("Give this application-neutral contract (< 12 KB) to any coding Agent to scaffold a full application against Awaken without inventing endpoints or exposing keys.")}</p>
+      <details><summary>{uiText("Preview application starter contract")}</summary><pre className="code-block" dir="ltr">{appStarter}</pre></details>
     </section>
     <p className="hint">{uiText("Use Node.js 22 or newer. Keep .env out of source control.")}</p>
     {["managed","ai-sdk","ag-ui"].includes(guide.protocol)?<p className="hint">{uiText("For Session protocols, publish an Agent, select its exact version and Environment, then copy the personalized guide.")}</p>:null}

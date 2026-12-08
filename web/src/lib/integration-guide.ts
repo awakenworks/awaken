@@ -3,6 +3,8 @@
 // @formal reason: contracts. They issue no credentials and execute no requests.
 import browserAccessSource from "@awaken/application-example/browser-access.ts?raw";
 import browserChatSource from "@awaken/application-example/Chat.tsx?raw";
+import appStarterEn from "../../../docs/llms-app-starter.en.md?raw";
+import appStarterZh from "../../../docs/llms-app-starter.zh.md?raw";
 import { textForLocale, type AgentsLocale } from "../i18n";
 import { PROTOCOLS, type ProtocolId } from "./protocol-guide";
 import { applicationSdkExample, a2aClientExample, managedSdkExample, mcpClientExample, sdkInstallCommand, sdkPackageSpec, sdkSupportSource, type ManagedSdkContext } from "./sdk-examples";
@@ -163,6 +165,20 @@ export function browserIntegrationExample(protocol: "ai-sdk" | "ag-ui"): string 
 `
     : "";
   return browserIntegrationFiles(protocol).map(file => `// ${file.path}\n${file.content}`).join("\n") + usage;
+}
+
+export function appStarterDocsUrl(locale: AgentsLocale): string {
+  const prefix = locale === "zh" ? "/zh" : "";
+  return `https://awakenworks.com${prefix}/llms-app-starter.txt`;
+}
+
+export function applicationStarterPrompt(locale: AgentsLocale, baseUrl = ""): string {
+  const normalized = baseUrl.replace(/\/+$/, "");
+  const body = (locale === "zh" ? appStarterZh : appStarterEn).trim();
+  if (!normalized) return `${body}\n`;
+  return locale === "zh"
+    ? `# 当前部署目标\n- Awaken Base URL: ${normalized}\n\n${body}\n`
+    : `# Deployment target\n- Awaken Base URL: ${normalized}\n\n${body}\n`;
 }
 
 export function integrationPrompt(context: IntegrationGuideContext): string {
