@@ -487,5 +487,10 @@
   "Preview environment": "بيئة المعاينة",
   "Choose an environment": "اختر بيئة",
   "Tool preview is unavailable": "معاينة الأدوات غير متاحة",
-  "No tools found": "لم يتم العثور على أدوات"
+  "No tools found": "لم يتم العثور على أدوات",
+  "Application starter contract": "عقد بناء التطبيق",
+  "Copy app starter contract": "نسخ عقد بناء التطبيق",
+  "Open llms-app-starter.txt": "فتح llms-app-starter.txt",
+  "Give this application-neutral contract (< 12 KB) to any coding Agent to scaffold a full application against Awaken without inventing endpoints or exposing keys.": "قدّم هذا العقد المحايد للتطبيقات (أقل من 12 كيلوبايت) لأي وكيل برمجة لبناء تطبيق كامل على Awaken دون تخمين نقاط النهاية أو كشف المفاتيح.",
+  "Preview application starter contract": "معاينة عقد بناء التطبيق"
 }

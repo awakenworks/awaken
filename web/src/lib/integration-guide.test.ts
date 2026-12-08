@@ -12,7 +12,7 @@ import { HttpAgent } from "@ag-ui/client";
 import canonicalChat from "@awaken/application-example/Chat.tsx?raw";
 import canonicalAccess from "@awaken/application-example/browser-access.ts?raw";
 import { PROTOCOLS } from "./protocol-guide";
-import { applicationAuthorizationExample, browserConnectionOptions, browserIntegrationFiles, browserIntegrationExample, integrationEnvironment, integrationMarkdown, integrationPrompt, protocolExample, type IntegrationGuideContext } from "./integration-guide";
+import { applicationAuthorizationExample, applicationStarterPrompt, appStarterDocsUrl, browserConnectionOptions, browserIntegrationFiles, browserIntegrationExample, integrationEnvironment, integrationMarkdown, integrationPrompt, protocolExample, type IntegrationGuideContext } from "./integration-guide";
 import { a2aClientExample, mcpClientExample, sdkInstallCommand, sdkPackageSpec, sdkSupportSource } from "./sdk-examples";
 
 const require=createRequire(new URL("../../../e2e/package.json",import.meta.url));
@@ -331,4 +331,24 @@ it("the documented AG-UI retry reads history and resends the exact original SDK 
   await conversation.retryOriginal();
   expect(bodies).toHaveLength(2);expect(bodies[1]).toEqual(bodies[0]);
   expect(events).toEqual(["run","read-history","run"]);
+});
+
+describe("application-neutral starter contract", () => {
+  it.each(["en", "zh", "ja", "ar"] as const)("exports compact, canonical, application-neutral contract for %s", (locale) => {
+    expect(appStarterDocsUrl(locale)).toBe(
+      locale === "zh"
+        ? "https://awakenworks.com/zh/llms-app-starter.txt"
+        : "https://awakenworks.com/llms-app-starter.txt",
+    );
+    const prompt = applicationStarterPrompt(locale, "https://agents.example.test///");
+    expect(prompt).toContain("https://agents.example.test");
+    expect(prompt).not.toContain("https://agents.example.test///");
+    expect(prompt).toContain("/v1/sessions");
+    expect(prompt).toContain("/v1/application-access-tokens");
+    expect(prompt).toContain("/v1/ai-sdk/threads");
+    expect(prompt).toContain("SKILL.md");
+    expect(prompt).toContain("user.tool_confirmation");
+    expect(Buffer.byteLength(prompt, "utf8")).toBeLessThan(16_384);
+    expect(prompt).not.toMatch(/豆包|WorkBuddy|Claude Design/i);
+  });
 });

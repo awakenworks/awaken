@@ -83,6 +83,8 @@ implementation. Meta, coverage, status, and wiki documents link to those owners.
 | `design/sandbox-provider-contract.md` | Delegated boundary narrative | Delegated | [Sandbox provider role catalog](adr/0041-sandbox-execution-environment-provider.md#role-catalog) |
 | `design/worker-retirement.md` | Delegated recovery qualification | Delegated | [remote Worker component catalog](design/remote-worker-protocol.md#10-remote-worker-component-catalog) |
 | `application-authentication.md` | Role owner | Required | self |
+| `llms-app-starter.en.md` | Product/downstream mapping | Not required | n/a |
+| `llms-app-starter.zh.md` | Product/downstream mapping | Not required | n/a |
 | `design/anthropic-alignment-and-sessions.md` | Product/downstream mapping | Not required | n/a |
 | `design/managed-dream.md` | Role owner | Required | self |
 | `design/managed-deployments.md` | Role owner | Required | self |

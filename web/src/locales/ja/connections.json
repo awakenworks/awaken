@@ -487,5 +487,10 @@
   "Preview environment": "プレビュー環境",
   "Choose an environment": "環境を選択",
   "Tool preview is unavailable": "ツールのプレビューを利用できません",
-  "No tools found": "ツールは見つかりませんでした"
+  "No tools found": "ツールは見つかりませんでした",
+  "Application starter contract": "アプリケーション構築契約",
+  "Copy app starter contract": "アプリ構築契約をコピー",
+  "Open llms-app-starter.txt": "llms-app-starter.txt を開く",
+  "Give this application-neutral contract (< 12 KB) to any coding Agent to scaffold a full application against Awaken without inventing endpoints or exposing keys.": "このアプリ中立な契約（12 KB 未満）を任意のコーディング Agent に渡すと、エンドポイントを推測したりキーを露出したりせずに Awaken 上で完全なアプリを構築できます。",
+  "Preview application starter contract": "アプリ構築契約をプレビュー"
 }
