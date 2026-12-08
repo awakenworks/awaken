@@ -199,14 +199,19 @@ pub trait SessionRootReads: Send + Sync {
         ))
     }
 
-    /// Bounded summary-index query when a dedicated [`SessionSummaryIndex`] is
-    /// installed on the application. `Ok(None)` means no summary index was
-    /// configured and callers retain their full-root collection read path.
-    async fn list_session_summaries(
+    /// One bounded, ordered page of visible Session roots matching `query`.
+    async fn list_sessions_page(
         &self,
-        _query: &awaken_session_contract::SessionSummaryQuery,
-    ) -> Result<Option<awaken_session_contract::SessionSummaryPage>, SessionRepositoryError> {
-        Ok(None)
+        query: &awaken_session_contract::SessionPageQuery,
+    ) -> Result<awaken_session_contract::SessionPage, SessionRepositoryError> {
+        let sessions = match query.private_binding() {
+            Some(binding) if binding.workspace_id() == query.workspace_id() => {
+                self.private_sessions(binding).await?
+            }
+            Some(_) => return Ok(awaken_session_contract::SessionPage::default()),
+            None => self.sessions_by_owner(query.workspace_id()).await?,
+        };
+        awaken_session_contract::evaluate_session_page(query.workspace_id(), sessions, query)
     }
 
     /// Healthy roots in one Workspace whose MCP attachments reference one

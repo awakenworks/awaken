@@ -100,6 +100,13 @@ impl SessionRepositoryReads for SqliteManagedSessionRepository {
         }
     }
 
+    async fn list_page(
+        &self,
+        query: &awaken_session_contract::SessionPageQuery,
+    ) -> Result<awaken_session_contract::SessionPage, SessionRepositoryError> {
+        crate::catalog_sql::list_page_sqlite(&self.pool, query).await
+    }
+
     async fn deleted_event_admissions(
         &self,
         owner_scope: &str,
@@ -116,17 +123,6 @@ impl SessionRepositoryReads for SqliteManagedSessionRepository {
             .map_err(storage)?
             .map(|(revision, data)| crate::event_admissions::decode(revision, data))
             .transpose()
-    }
-}
-
-#[async_trait::async_trait]
-impl awaken_session_contract::SessionSummaryIndex for SqliteManagedSessionRepository {
-    async fn list_summaries(
-        &self,
-        query: &awaken_session_contract::SessionSummaryQuery,
-    ) -> Result<awaken_session_contract::SessionSummaryPage, SessionRepositoryError> {
-        let roots = self.scan_workspace(query.workspace_id()).await?;
-        awaken_session_contract::evaluate_session_summaries(query.workspace_id(), roots, query)
     }
 }
 

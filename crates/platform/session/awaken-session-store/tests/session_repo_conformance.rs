@@ -691,19 +691,19 @@ fn root_cas_postgres_fixture_absence_and_configured_failure_are_distinct() {
 mod mcp_candidate_recovery;
 
 #[test]
-fn sqlite_session_summary_index_conforms() {
+fn sqlite_session_page_query_conforms() {
     block(async {
         let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("summary-conformance.db");
+        let db = dir.path().join("page-query-conformance.db");
         let repo = SqliteManagedSessionRepository::open(db.to_str().unwrap())
             .await
             .expect("open SQLite session store");
-        awaken_store_conformance::session_summary_index::run_summary_index_suite(&repo).await;
+        awaken_store_conformance::session_page_query::run_page_query_suite(&repo).await;
     });
 }
 
 #[test]
-fn object_session_summary_index_conforms() {
+fn object_session_page_query_conforms() {
     use awaken_object_storage::{
         PublicationError, SessionObject, SessionObjectStore, SessionObjectUpdate,
     };
@@ -779,21 +779,158 @@ fn object_session_summary_index_conforms() {
     block(async {
         let store = std::sync::Arc::new(MemObjectStore::default());
         let repo = awaken_session_store::ObjectManagedSessionRepository::new(store);
-        awaken_store_conformance::session_summary_index::run_summary_index_suite(&repo).await;
+        awaken_store_conformance::session_page_query::run_page_query_suite(&repo).await;
     });
 }
 
 #[test]
-fn postgres_session_summary_index_conforms() {
+fn sqlite_session_catalog_sql_pushdown_and_index_plan_parity() {
+    use awaken_session_contract::{
+        SessionPageCursor, SessionPageCursorDirection, SessionPageOrder, SessionPageQuery,
+        SessionRepositoryReads, evaluate_session_page,
+    };
+    use awaken_session_types::SessionId;
+    use awaken_store_conformance::session_store::{at, create_session, replace_session, session};
+
+    block(async {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("catalog-sql-pushdown.db");
+        let repo = awaken_session_store::SqliteManagedSessionRepository::open(db.to_str().unwrap())
+            .await
+            .unwrap();
+
+        let mut s1 = session("push-s1", "One");
+        s1.created_at_unix_ms = Some(1_700_000_001_000);
+        let s1 = create_session(&repo, "ws-sql", s1, Vec::new()).await;
+
+        let mut s2 = session("push-s2", "Two");
+        s2.created_at_unix_ms = Some(1_700_000_002_000);
+        let s2 = create_session(&repo, "ws-sql", s2, Vec::new()).await;
+
+        let mut s3 = session("push-s3", "Three");
+        s3.created_at_unix_ms = Some(1_700_000_003_000);
+        let mut s3 = create_session(&repo, "ws-sql", s3, Vec::new()).await;
+
+        // 1. Sub-millisecond time bounds & cursors match canonical evaluate_session_page identically.
+        let sub_ms_after_s1 = 1_700_000_001_000_i128 * 1_000_000 + 500_000;
+        let sub_ms_before_s3 = 1_700_000_003_000_i128 * 1_000_000 - 1;
+        let q = SessionPageQuery::for_workspace("ws-sql", 10)
+            .with_order(SessionPageOrder::Asc)
+            .with_created_bounds(Some(sub_ms_after_s1), None, None, Some(sub_ms_before_s3));
+        let sql_page = repo.list_page(&q).await.unwrap();
+        let ref_page =
+            evaluate_session_page("ws-sql", vec![s1.clone(), s2.clone(), s3.clone()], &q).unwrap();
+        assert_eq!(
+            sql_page
+                .items()
+                .iter()
+                .map(|r| r.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ref_page
+                .items()
+                .iter()
+                .map(|r| r.session_id.as_str())
+                .collect::<Vec<_>>(),
+            "sub-ms bounds match reference evaluator exactly"
+        );
+        assert_eq!(sql_page.items().len(), 1);
+        assert_eq!(sql_page.items()[0], s2);
+
+        // Sub-millisecond cursor between s1 and s2 in Asc order yields [s2, s3].
+        let sub_cursor = SessionPageCursor::new(
+            SessionPageOrder::Asc,
+            SessionPageCursorDirection::After,
+            "2023-11-14T22:13:21.0005Z",
+            sub_ms_after_s1,
+            SessionId::from("push-s1"),
+        );
+        let cq = SessionPageQuery::for_workspace("ws-sql", 10)
+            .with_order(SessionPageOrder::Asc)
+            .with_cursor(Some(sub_cursor));
+        let cpage = repo.list_page(&cq).await.unwrap();
+        assert_eq!(
+            cpage
+                .items()
+                .iter()
+                .map(|r| r.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["push-s2", "push-s3"]
+        );
+        assert!(cpage.has_prev() && !cpage.has_next());
+
+        // 2. Archiving s3 atomically updates managed_session_catalog so default list excludes it.
+        s3.archive(at(1_700_000_004), 1_700_000_004_000).unwrap();
+        let s3 = replace_session(&repo, "ws-sql", s3, "k-arch-s3", Vec::new()).await;
+        let active = repo
+            .list_page(&SessionPageQuery::for_workspace("ws-sql", 10))
+            .await
+            .unwrap();
+        assert_eq!(
+            active
+                .items()
+                .iter()
+                .map(|r| r.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["push-s2", "push-s1"]
+        );
+
+        // 3. Marking s2 Deleting (hidden) atomically deletes its managed_session_catalog row.
+        let mut s2_del = s2;
+        s2_del.request_delete("ws-sql", 1_700_000_005).unwrap();
+        let _ = replace_session(&repo, "ws-sql", s2_del, "k-del-s2", Vec::new()).await;
+        let with_arch = repo
+            .list_page(&SessionPageQuery::for_workspace("ws-sql", 10).with_include_archived(true))
+            .await
+            .unwrap();
+        assert_eq!(
+            with_arch
+                .items()
+                .iter()
+                .map(|r| r.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![s3.session_id.as_str(), "push-s1"]
+        );
+
+        // 4. Prove SQLite query planner drives the single-RTT INNER JOIN via the catalog composite index.
+        let plan_pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db.display()))
+            .await
+            .unwrap();
+        let plan_rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN \
+             SELECT m.aggregate_json, m.revision \
+             FROM managed_session_catalog c \
+             INNER JOIN managed_session m ON m.session_id = c.session_id \
+             WHERE c.scope_id = ?1 AND c.private_binding_key IS NULL AND c.is_archived = 0 \
+             ORDER BY c.sort_created_at_ms DESC, c.session_id DESC LIMIT 10",
+        )
+        .bind("ws-sql")
+        .fetch_all(&plan_pool)
+        .await
+        .unwrap();
+        let plan_text = plan_rows
+            .into_iter()
+            .map(|(_, _, _, detail)| detail)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            plan_text.contains("managed_session_catalog_scope_created_idx"),
+            "expected composite catalog index scan, got plan: {plan_text}"
+        );
+        plan_pool.close().await;
+    });
+}
+
+#[test]
+fn postgres_session_page_query_conforms() {
     block(async {
         let Some(url) = awaken_reliability_testkit::postgres_fixture_url() else {
             return;
         };
-        let (pool, schema) = owned_postgres_pool(&url, "summary_index").await;
+        let (pool, schema) = owned_postgres_pool(&url, "page_query").await;
         let repo = awaken_session_store::PostgresManagedSessionRepository::with_pool(pool.clone())
             .await
             .expect("open Postgres session store");
-        awaken_store_conformance::session_summary_index::run_summary_index_suite(&repo).await;
+        awaken_store_conformance::session_page_query::run_page_query_suite(&repo).await;
         drop(repo);
         close_postgres_pool(pool, &schema).await;
     });

@@ -846,98 +846,55 @@ pub(crate) fn session_agent_from_configuration(
     })
 }
 
-/// Bounded summary-index query path for `GET /v1/sessions`.
+/// Bounded collection-page query path for `GET /v1/sessions`.
 ///
-/// When a [`awaken_session_contract::SessionSummaryIndex`] is installed on
-/// the Session application, selects only the bounded page from the index
-/// and hydrates at most `query.limit()` Sessions (using inline roots when
-/// supplied, or loading authoritative roots by ID and failing closed on
-/// scope/private-binding mismatch, deletion, or hidden status).
+/// Delegates filtering, ordering, cursor slicing, and V2 unknown-time checks
+/// directly to [`awaken_session_application::SessionRootReads::list_sessions_page`],
+/// then overlays same-process warm projections and enforces defense-in-depth
+/// visibility and private-binding checks.
 pub(crate) async fn list_sessions_page_durable(
     state: &ManagedState,
     scope: &str,
-    query: &awaken_session_contract::SessionSummaryQuery,
-) -> Result<Option<(Vec<(Session, RootTimeEvidence)>, bool, bool)>, StateError> {
+    query: &awaken_session_contract::SessionPageQuery,
+) -> Result<(Vec<(Session, RootTimeEvidence)>, bool, bool), StateError> {
     if let Some(binding) = &state.private_binding
         && binding.workspace_id() != scope
     {
         return Err(StateError::NotFound);
     }
-    let Some(page) = state
+    let page = state
         .roles
         .roots
-        .list_session_summaries(query)
+        .list_sessions_page(query)
         .await
-        .map_err(StateError::from)?
-    else {
-        return Ok(None);
-    };
+        .map_err(StateError::from)?;
     let (items, has_prev, has_next) = page.into_parts();
+    let cached = state.sessions.lock()?;
     let mut out = Vec::with_capacity(items.len());
-    for entry in items {
-        let (session_id, inline_root) = entry.into_root();
-        if let Some(cached_hit) = {
-            let cached = state.sessions.lock()?;
-            cached
-                .get(session_id.as_str())
-                .map(|record| (record.session_projection(), record.root_time))
-        } {
-            if let Some(binding) = &state.private_binding {
-                let root = match inline_root {
-                    Some(root) => root,
-                    None => match state.roles.roots.session(&session_id).await {
-                        Ok(root) => root,
-                        Err(awaken_session_contract::SessionRepositoryError::NotFound) => {
-                            continue;
-                        }
-                        Err(error) => return Err(StateError::from(error)),
-                    },
-                };
-                if root.is_hidden()
-                    || awaken_session_contract::SessionPrivateBinding::of(&root) != Some(binding)
-                {
-                    continue;
-                }
-            }
-            out.push(cached_hit);
-            continue;
-        }
-        let root = match inline_root {
-            Some(root) => root,
-            None => {
-                let owner = match state.roles.roots.owner(&session_id).await {
-                    Ok(owner) => owner,
-                    Err(awaken_session_application::SessionMutationError::NotFound) => continue,
-                    Err(error) => return Err(StateError::from(error)),
-                };
-                if owner != scope {
-                    continue;
-                }
-                match state.roles.roots.session(&session_id).await {
-                    Ok(root) => root,
-                    Err(awaken_session_contract::SessionRepositoryError::NotFound) => continue,
-                    Err(error) => return Err(StateError::from(error)),
-                }
-            }
-        };
+    for root in items {
         if root.is_hidden() {
             continue;
         }
-        if let Some(binding) = &state.private_binding
-            && awaken_session_contract::SessionPrivateBinding::of(&root) != Some(binding)
+        if awaken_session_contract::SessionPrivateBinding::of(&root)
+            != state.private_binding.as_ref()
         {
             continue;
         }
-        let evidence = RootTimeEvidence::from(&root);
-        let session = state.rehydrated_session_for(
-            session_id.as_str(),
-            scope,
-            root,
-            SessionRecoveryPurpose::CollectionRead,
-        )?;
-        out.push((session, evidence));
+        let session_id = root.session_id.clone();
+        if let Some(record) = cached.get(session_id.as_str()) {
+            out.push((record.session_projection(), record.root_time));
+        } else {
+            let evidence = RootTimeEvidence::from(&root);
+            let session = state.rehydrated_session_for(
+                session_id.as_str(),
+                scope,
+                root,
+                SessionRecoveryPurpose::CollectionRead,
+            )?;
+            out.push((session, evidence));
+        }
     }
-    Ok(Some((out, has_prev, has_next)))
+    Ok((out, has_prev, has_next))
 }
 
 /// The one ownership verdict an Event command carries, with its Workspace:

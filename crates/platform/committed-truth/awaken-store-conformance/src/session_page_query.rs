@@ -1,18 +1,19 @@
 // @formal surface exclude=test_support_crate
 // @formal owner crates/platform/session/awaken-session-store/tests/session_repo_conformance.rs
-// @formal reason: Trait-generic conformance suite for SessionSummaryIndex across every Session store backend.
-//! Trait-generic conformance suite for [`SessionSummaryIndex`].
+// @formal reason: Trait-generic conformance suite for SessionRepositoryReads::list_page across every Session store backend.
+//! Trait-generic conformance suite for [`awaken_session_contract::SessionRepositoryReads::list_page`].
 //!
-//! Verifies workspace isolation, hidden-root exclusion, archive filtering,
-//! multi-dimensional filtering (`status`, `agent_id`, `agent_version`,
-//! `deployment_id`, `memory_store_id`, `created_at` bounds), strict
-//! [`SessionPrivateBinding`] personal ownership isolation, forward/backward
-//! cursor pagination in `Asc`/`Desc` order, and V2 fail-closed unknown time.
+//! Verifies workspace isolation, private-partition isolation (both ordinary
+//! queries excluding private roots and private queries matching only their own
+//! binding), hidden-root exclusion, archive filtering, multi-dimensional
+//! filtering (`status`, `agent_id`, `agent_version`, `deployment_id`,
+//! `memory_store_id`, `created_at` bounds), forward/backward cursor pagination
+//! in `Asc`/`Desc` order, and V2 fail-closed unknown time.
 
 use awaken_session_contract::{
-    PersistedSession, SessionAggregate, SessionMutationPayload, SessionPrivateBinding,
-    SessionPublicStatus, SessionRepository, SessionRepositoryError, SessionSummaryCursor,
-    SessionSummaryCursorDirection, SessionSummaryIndex, SessionSummaryOrder, SessionSummaryQuery,
+    PersistedSession, SessionAggregate, SessionMutationPayload, SessionPageCursor,
+    SessionPageCursorDirection, SessionPageOrder, SessionPageQuery, SessionPrivateBinding,
+    SessionPublicStatus, SessionRepository, SessionRepositoryError,
 };
 use awaken_session_types::SessionRevision;
 
@@ -29,13 +30,13 @@ async fn create_root<S: SessionRepository>(
     store
         .create(owner, root, record(key, &payload), Vec::new())
         .await
-        .expect("create summary-index fixture root");
+        .expect("create page-query fixture root");
 }
 
-/// Run the full [`SessionSummaryIndex`] conformance matrix against one fresh backend.
-pub async fn run_summary_index_suite<S>(store: &S)
+/// Run the full [`SessionRepository::list_page`] conformance matrix against one fresh backend.
+pub async fn run_page_query_suite<S>(store: &S)
 where
-    S: SessionRepository + SessionSummaryIndex + Sync,
+    S: SessionRepository + Sync,
 {
     // T1: Workspace isolation + T2 hidden exclusion + T3 archive filter +
     // T4 multi-dimensional filters + T5 private binding + T6 pagination + T7 V2 unknown time.
@@ -132,13 +133,13 @@ where
     s_legacy.updated_at_unix_ms = None;
     create_root(store, "ws-a", s_legacy, "k-legacy").await;
 
-    // T1 + T2 + T3: default workspace query excludes foreign, hidden, and archived rows.
-    let base_q = SessionSummaryQuery::for_workspace("ws-a", 50);
-    let base_page = store.list_summaries(&base_q).await.expect("base page");
+    // T1 + T2 + T3 + T5: default workspace query excludes foreign, private, hidden, and archived rows.
+    let base_q = SessionPageQuery::for_workspace("ws-a", 50);
+    let base_page = store.list_page(&base_q).await.expect("base page");
     let ids: Vec<&str> = base_page
         .items()
         .iter()
-        .map(|r| r.session_id().as_str())
+        .map(|r| r.session_id.as_str())
         .collect();
     assert!(!ids.contains(&"sum-foreign"), "T1 workspace isolation");
     assert!(!ids.contains(&"sum-s5-hidden"), "T2 hidden excluded");
@@ -146,29 +147,33 @@ where
         !ids.contains(&"sum-s4-arch"),
         "T3 archived excluded by default"
     );
+    assert!(
+        !ids.contains(&"sum-alice") && !ids.contains(&"sum-bob"),
+        "T5 ordinary workspace list never leaks private-binding roots"
+    );
     assert!(ids.contains(&"sum-s1") && ids.contains(&"sum-s2") && ids.contains(&"sum-s3"));
 
     // T3: include_archived=true returns archived row too.
-    let arch_q = SessionSummaryQuery::for_workspace("ws-a", 50).with_include_archived(true);
-    let arch_page = store.list_summaries(&arch_q).await.expect("arch page");
+    let arch_q = SessionPageQuery::for_workspace("ws-a", 50).with_include_archived(true);
+    let arch_page = store.list_page(&arch_q).await.expect("arch page");
     assert!(
         arch_page
             .items()
             .iter()
-            .any(|r| r.session_id().as_str() == "sum-s4-arch"),
+            .any(|r| r.session_id.as_str() == "sum-s4-arch"),
         "T3 archived included when requested"
     );
 
     // T4: deployment_id + status filter isolates sum-s1 exactly.
-    let filter_q = SessionSummaryQuery::for_workspace("ws-a", 10)
+    let filter_q = SessionPageQuery::for_workspace("ws-a", 10)
         .with_deployment_id(Some("dep-alpha".into()))
         .with_status(SessionPublicStatus::Running);
-    let filter_page = store.list_summaries(&filter_q).await.expect("filter page");
+    let filter_page = store.list_page(&filter_q).await.expect("filter page");
     assert_eq!(
         filter_page
             .items()
             .iter()
-            .map(|r| r.session_id().as_str())
+            .map(|r| r.session_id.as_str())
             .collect::<Vec<_>>(),
         vec!["sum-s1"],
         "T4 deployment_id + status filter"
@@ -176,34 +181,33 @@ where
 
     // T5: private_binding isolates Alice vs Bob and rejects mismatched workspace.
     let alice_q =
-        SessionSummaryQuery::for_workspace("ws-a", 10).with_private_binding(Some(alice.clone()));
-    let alice_page = store.list_summaries(&alice_q).await.expect("alice page");
+        SessionPageQuery::for_workspace("ws-a", 10).with_private_binding(Some(alice.clone()));
+    let alice_page = store.list_page(&alice_q).await.expect("alice page");
     assert_eq!(
         alice_page
             .items()
             .iter()
-            .map(|r| r.session_id().as_str())
+            .map(|r| r.session_id.as_str())
             .collect::<Vec<_>>(),
         vec!["sum-alice"],
         "T5 Alice sees only Alice's private Session"
     );
-    let wrong_ws_q =
-        SessionSummaryQuery::for_workspace("ws-b", 10).with_private_binding(Some(alice));
+    let wrong_ws_q = SessionPageQuery::for_workspace("ws-b", 10).with_private_binding(Some(alice));
     let wrong_ws_page = store
-        .list_summaries(&wrong_ws_q)
+        .list_page(&wrong_ws_q)
         .await
         .expect("mismatched workspace fails closed");
     assert!(wrong_ws_page.items().is_empty(), "T5 workspace mismatch");
 
     // T6: forward & backward cursor pagination over [sum-s1, sum-s2, sum-s3].
-    let p1_q = SessionSummaryQuery::for_workspace("ws-a", 2)
+    let p1_q = SessionPageQuery::for_workspace("ws-a", 2)
         .with_created_bounds(None, None, None, Some(1_700_000_002_000_i128 * 1_000_000))
-        .with_order(SessionSummaryOrder::Desc);
-    let p1 = store.list_summaries(&p1_q).await.expect("p1");
+        .with_order(SessionPageOrder::Desc);
+    let p1 = store.list_page(&p1_q).await.expect("p1");
     assert_eq!(
         p1.items()
             .iter()
-            .map(|r| r.session_id().as_str())
+            .map(|r| r.session_id.as_str())
             .collect::<Vec<_>>(),
         vec!["sum-s3", "sum-s2"],
         "T6 Desc page 1 tie-breaks sum-s3 before sum-s2"
@@ -212,32 +216,32 @@ where
 
     let p2_q = p1_q
         .clone()
-        .with_cursor(Some(SessionSummaryCursor::from_record(
-            SessionSummaryOrder::Desc,
-            SessionSummaryCursorDirection::After,
+        .with_cursor(Some(SessionPageCursor::from_session(
+            SessionPageOrder::Desc,
+            SessionPageCursorDirection::After,
             p1.items().last().unwrap(),
         )));
-    let p2 = store.list_summaries(&p2_q).await.expect("p2");
+    let p2 = store.list_page(&p2_q).await.expect("p2");
     assert_eq!(
         p2.items()
             .iter()
-            .map(|r| r.session_id().as_str())
+            .map(|r| r.session_id.as_str())
             .collect::<Vec<_>>(),
         vec!["sum-s1"],
         "T6 Desc page 2"
     );
     assert!(p2.has_prev() && !p2.has_next(), "T6 p2 flags");
 
-    let back_q = p1_q.with_cursor(Some(SessionSummaryCursor::from_record(
-        SessionSummaryOrder::Desc,
-        SessionSummaryCursorDirection::Before,
+    let back_q = p1_q.with_cursor(Some(SessionPageCursor::from_session(
+        SessionPageOrder::Desc,
+        SessionPageCursorDirection::Before,
         p2.items().first().unwrap(),
     )));
-    let back = store.list_summaries(&back_q).await.expect("back");
+    let back = store.list_page(&back_q).await.expect("back");
     assert_eq!(
         back.items()
             .iter()
-            .map(|r| r.session_id().as_str())
+            .map(|r| r.session_id.as_str())
             .collect::<Vec<_>>(),
         vec!["sum-s3", "sum-s2"],
         "T6 Before cursor restores exact page 1"
@@ -246,11 +250,11 @@ where
 
     // T7: V2 require_known_created_time fails closed when unknown-time row matches non-time filters,
     // and succeeds when non-time filter excludes the unknown-time row.
-    let v2_fail_q = SessionSummaryQuery::for_workspace("ws-a", 10)
+    let v2_fail_q = SessionPageQuery::for_workspace("ws-a", 10)
         .with_require_known_created_time(true)
         .with_created_bounds(None, Some(1_700_000_000_000_i128 * 1_000_000), None, None);
     let err = store
-        .list_summaries(&v2_fail_q)
+        .list_page(&v2_fail_q)
         .await
         .expect_err("T7 unknown-time Terminated row intersects unfiltered V2 time query");
     assert!(
@@ -260,14 +264,14 @@ where
 
     let v2_ok_q = v2_fail_q.with_status(SessionPublicStatus::Running);
     let v2_ok = store
-        .list_summaries(&v2_ok_q)
+        .list_page(&v2_ok_q)
         .await
         .expect("T7 status=Running excludes legacy Terminated unknown-time row");
     assert_eq!(
         v2_ok
             .items()
             .iter()
-            .map(|r| r.session_id().as_str())
+            .map(|r| r.session_id.as_str())
             .collect::<Vec<_>>(),
         vec!["sum-s1"]
     );

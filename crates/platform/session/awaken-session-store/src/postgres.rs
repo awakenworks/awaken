@@ -358,12 +358,12 @@ impl PostgresManagedSessionRepository {
             .map_err(storage)?;
         // Pre-convergence only runs before the PostgreSQL replay bundle exists.
         let query = if sync_indexes {
-            "SELECT session_id, revision,
+            "SELECT session_id, scope_id, revision,
                     managed_session_expand(session_id, revision, aggregate_json) AS aggregate_json,
                     managed_session_is_compact(aggregate_json) AS compact
              FROM managed_session ORDER BY session_id"
         } else {
-            "SELECT session_id, aggregate_json, revision, FALSE AS compact
+            "SELECT session_id, scope_id, aggregate_json, revision, FALSE AS compact
              FROM managed_session ORDER BY session_id"
         };
         let rows = sqlx::query(query)
@@ -372,6 +372,7 @@ impl PostgresManagedSessionRepository {
             .map_err(storage)?;
         for row in rows {
             let stored_session_id: String = row.try_get("session_id").map_err(storage)?;
+            let scope_id: String = row.try_get("scope_id").map_err(storage)?;
             let aggregate_json: Option<String> = row.try_get("aggregate_json").map_err(storage)?;
             let compact: bool = row.try_get("compact").map_err(storage)?;
             let (session, canonical) = normalize_published_row(
@@ -401,7 +402,7 @@ impl PostgresManagedSessionRepository {
                 .map_err(storage)?;
             }
             if sync_indexes {
-                Self::sync_session_indexes(&mut tx, &session).await?;
+                Self::sync_session_indexes(&mut tx, &scope_id, &session).await?;
             }
         }
         tx.commit().await.map_err(storage)
@@ -409,6 +410,7 @@ impl PostgresManagedSessionRepository {
 
     async fn sync_session_indexes(
         tx: &mut sqlx::PgConnection,
+        owner_scope: &str,
         session: &PersistedSession,
     ) -> Result<(), SessionRepositoryError> {
         sqlx::query("DELETE FROM managed_session_vault_reference WHERE session_id = $1")
@@ -428,6 +430,7 @@ impl PostgresManagedSessionRepository {
             .map_err(storage)?;
         }
         Self::sync_credential_source_index(tx, session).await?;
+        crate::catalog_sql::sync_postgres(tx, owner_scope, session).await?;
         let obligation = worker_obligation_index(session);
         if session.needs_reconciliation() {
             sqlx::query(
@@ -514,7 +517,7 @@ impl PostgresManagedSessionRepository {
             let cursor = keyset_predicate("root.session_id", "$1::text", after.is_some());
             let limit = RECOVERY_BATCH_SIZE;
             let sql = format!(
-                "SELECT root.session_id, root.revision,
+                "SELECT root.session_id, root.scope_id, root.revision,
                         managed_session_expand(root.session_id, root.revision, root.aggregate_json) AS aggregate_json,
                         managed_session_is_compact(root.aggregate_json) AS compact, \
                         work.observed_revision, work.worker_owner, \
@@ -527,10 +530,25 @@ impl PostgresManagedSessionRepository {
                         ARRAY(SELECT ref.credential_source_id \
                               FROM managed_session_credential_source_reference ref \
                               WHERE ref.session_id = root.session_id \
-                              ORDER BY ref.credential_source_id) AS credential_sources \
+                              ORDER BY ref.credential_source_id) AS credential_sources, \
+                        ARRAY(SELECT ref.memory_store_id \
+                              FROM managed_session_memory_store_reference ref \
+                              WHERE ref.session_id = root.session_id \
+                              ORDER BY ref.memory_store_id) AS memory_stores, \
+                        catalog.scope_id AS catalog_scope_id, \
+                        catalog.sort_created_at_ms AS catalog_sort_created_at_ms, \
+                        catalog.created_at_known::bigint AS catalog_created_at_known, \
+                        catalog.is_archived::bigint AS catalog_is_archived, \
+                        catalog.status AS catalog_status, \
+                        catalog.agent_id AS catalog_agent_id, \
+                        catalog.agent_version AS catalog_agent_version, \
+                        catalog.deployment_id AS catalog_deployment_id, \
+                        catalog.private_binding_key AS catalog_private_binding_key \
                  FROM managed_session root \
                  LEFT JOIN managed_session_reconciliation_work work \
                    ON work.session_id = root.session_id \
+                 LEFT JOIN managed_session_catalog catalog \
+                   ON catalog.session_id = root.session_id \
                  WHERE {cursor} \
                  ORDER BY root.session_id LIMIT {limit}",
             );
@@ -629,6 +647,70 @@ impl PostgresManagedSessionRepository {
                 {
                     return Err(corrupt(
                         "managed Session credential-source index requires operational migration rebuild",
+                    ));
+                }
+                let actual_memory_stores: Vec<String> =
+                    row.try_get("memory_stores").map_err(storage)?;
+                let expected_memory_stores: Vec<String> =
+                    awaken_session_contract::session_memory_store_ids(&session)
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect();
+                if actual_memory_stores != expected_memory_stores {
+                    return Err(corrupt(
+                        "managed Session memory-store reference index requires operational migration rebuild",
+                    ));
+                }
+                let root_scope_id: String = row.try_get("scope_id").map_err(storage)?;
+                let catalog_scope: Option<String> =
+                    row.try_get("catalog_scope_id").map_err(storage)?;
+                let expected_catalog =
+                    crate::catalog_sql::expected_catalog_row(&root_scope_id, &session)?;
+                let catalog_matches = match (catalog_scope, expected_catalog) {
+                    (None, None) => true,
+                    (Some(scope), Some(expected)) => {
+                        scope == expected.scope_id
+                            && row
+                                .try_get::<Option<i64>, _>("catalog_sort_created_at_ms")
+                                .map_err(storage)?
+                                == Some(expected.sort_created_at_ms)
+                            && row
+                                .try_get::<Option<i64>, _>("catalog_created_at_known")
+                                .map_err(storage)?
+                                == Some(expected.created_at_known)
+                            && row
+                                .try_get::<Option<i64>, _>("catalog_is_archived")
+                                .map_err(storage)?
+                                == Some(expected.is_archived)
+                            && row
+                                .try_get::<Option<String>, _>("catalog_status")
+                                .map_err(storage)?
+                                .as_deref()
+                                == Some(expected.status)
+                            && row
+                                .try_get::<Option<String>, _>("catalog_agent_id")
+                                .map_err(storage)?
+                                .as_deref()
+                                == expected.agent_id
+                            && row
+                                .try_get::<Option<i64>, _>("catalog_agent_version")
+                                .map_err(storage)?
+                                == expected.agent_version
+                            && row
+                                .try_get::<Option<String>, _>("catalog_deployment_id")
+                                .map_err(storage)?
+                                .as_deref()
+                                == expected.deployment_id
+                            && row
+                                .try_get::<Option<String>, _>("catalog_private_binding_key")
+                                .map_err(storage)?
+                                == expected.private_binding_key
+                    }
+                    _ => false,
+                };
+                if !catalog_matches {
+                    return Err(corrupt(
+                        "managed Session catalog index requires operational migration rebuild",
                     ));
                 }
                 after = Some(stored_session_id);
@@ -985,6 +1067,13 @@ impl SessionRepositoryReads for PostgresManagedSessionRepository {
         }
     }
 
+    async fn list_page(
+        &self,
+        query: &awaken_session_contract::SessionPageQuery,
+    ) -> Result<awaken_session_contract::SessionPage, SessionRepositoryError> {
+        crate::catalog_sql::list_page_postgres(&self.pool, query).await
+    }
+
     async fn deleted_event_admissions(
         &self,
         owner_scope: &str,
@@ -1126,7 +1215,7 @@ impl SessionRepository for PostgresManagedSessionRepository {
                 ));
             }
             Self::adopt_creation_intent(&mut tx, session.session_id.as_str()).await?;
-            Self::sync_session_indexes(&mut tx, &session).await?;
+            Self::sync_session_indexes(&mut tx, owner_scope, &session).await?;
             sqlx::query(
                 "UPDATE managed_session
                  SET aggregate_json = managed_session_write_document(session_id, revision, aggregate_json)
@@ -1467,17 +1556,6 @@ impl PostgresManagedSessionRepository {
             .map_err(corrupt)
         })
         .collect()
-    }
-}
-
-#[async_trait::async_trait]
-impl awaken_session_contract::SessionSummaryIndex for PostgresManagedSessionRepository {
-    async fn list_summaries(
-        &self,
-        query: &awaken_session_contract::SessionSummaryQuery,
-    ) -> Result<awaken_session_contract::SessionSummaryPage, SessionRepositoryError> {
-        let roots = self.scan_workspace(query.workspace_id()).await?;
-        awaken_session_contract::evaluate_session_summaries(query.workspace_id(), roots, query)
     }
 }
 

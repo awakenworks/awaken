@@ -11,7 +11,7 @@ use awaken_coordinator::{
 use awaken_deployment_config::{CoordinatorStorage, DeploymentConfig};
 use awaken_dispatch_erasure::{AnyCoordinatorDispatch, ReferenceAuthority};
 use awaken_service_lifecycle::ServiceLifecycle;
-use awaken_session_contract::{SessionSummaryIndex, SessionSummaryQuery};
+use awaken_session_contract::SessionPageQuery;
 use awaken_session_store::SqliteManagedSessionRepository;
 use awaken_worker_registry::{MemoryWorkerDirectory, WorkerDirectory, WorkerRegistration};
 
@@ -33,7 +33,7 @@ async fn open_external_coordinator_persistence_wires_all_injected_ports_without_
     // Cause/effect: CoordinatorStorage has NO storage_dir and NO database_url
     // (which normally fails closed when opening SQLite/PG worker registry),
     // yet ExternalAgentPersistence supplies every neutral port + worker_directory
-    // + summary_index + lifecycle maintenance installer.
+    // + lifecycle maintenance installer.
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("ext-sessions.db");
     let sessions = Arc::new(
@@ -51,7 +51,6 @@ async fn open_external_coordinator_persistence_wires_all_injected_ports_without_
     let cancelled_hook = cancelled.clone();
 
     let external = ExternalAgentPersistence::new(sessions.clone(), runtime.clone())
-        .with_summary_index(sessions.clone())
         .with_worker_directory(worker_dir.clone())
         .with_maintenance(Arc::new(move |lifecycle: &ServiceLifecycle| {
             let started = started_hook.clone();
@@ -74,12 +73,9 @@ async fn open_external_coordinator_persistence_wires_all_injected_ports_without_
     .expect("injected worker_directory bypasses SQLite storage_dir requirement");
 
     assert!(opened.postgres_pool.is_none(), "no Postgres pool opened");
-    assert!(opened.agent_sessions.is_some(), "sessions handle preserved");
-    let summary_index: Arc<dyn SessionSummaryIndex> = opened
-        .summary_index
-        .expect("summary_index handle preserved");
-    let empty_page = summary_index
-        .list_summaries(&SessionSummaryQuery::for_workspace("ws-1", 10))
+    let opened_sessions = opened.agent_sessions.expect("sessions handle preserved");
+    let empty_page = opened_sessions
+        .list_page(&SessionPageQuery::for_workspace("ws-1", 10))
         .await
         .unwrap();
     assert!(empty_page.items().is_empty());

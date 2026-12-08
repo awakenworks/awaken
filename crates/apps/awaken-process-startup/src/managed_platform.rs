@@ -316,8 +316,6 @@ pub struct CoordinatorServiceAdapters {
     pub worker_directory: Option<awaken_coordinator::WorkerDirectoryHandle>,
     /// Optional captured-content store override (replaces SQLite/PostgreSQL capture store).
     pub captured_content: Option<CapturedContentAdapters>,
-    /// Optional read-only Session summary index for bounded `GET /v1/sessions` queries.
-    pub session_summary_index: Option<Arc<dyn awaken_session_contract::SessionSummaryIndex>>,
     pub relay_destination_authenticator:
         Option<Arc<dyn awaken_service_auth_contract::ServiceRequestAuthenticator>>,
     pub worker_authenticator:
@@ -365,15 +363,6 @@ impl CoordinatorServiceAdapters {
     #[must_use]
     pub fn with_captured_content(mut self, captured_content: CapturedContentAdapters) -> Self {
         self.captured_content = Some(captured_content);
-        self
-    }
-
-    #[must_use]
-    pub fn with_session_summary_index(
-        mut self,
-        index: Arc<dyn awaken_session_contract::SessionSummaryIndex>,
-    ) -> Self {
-        self.session_summary_index = Some(index);
         self
     }
 

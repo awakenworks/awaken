@@ -136,7 +136,6 @@ pub struct SessionPersistence {
     store: Arc<dyn crate::SessionStore>,
     conditional_publication:
         Option<Arc<dyn awaken_session_contract::SessionConditionalPublication>>,
-    summary_index: Option<Arc<dyn awaken_session_contract::SessionSummaryIndex>>,
     clock: Arc<dyn awaken_time::WallClock>,
     environment_binding_sink: Arc<dyn SessionEnvironmentBindingSink>,
 }
@@ -153,7 +152,6 @@ impl SessionPersistence {
         Self {
             store,
             conditional_publication: None,
-            summary_index: None,
             clock,
             environment_binding_sink,
         }
@@ -178,16 +176,6 @@ impl SessionPersistence {
         publication: Arc<dyn awaken_session_contract::SessionConditionalPublication>,
     ) -> Self {
         self.conditional_publication = Some(publication);
-        self
-    }
-
-    /// Attach a dedicated read-only summary index for bounded Session collection queries.
-    #[must_use]
-    pub fn with_summary_index(
-        mut self,
-        index: Arc<dyn awaken_session_contract::SessionSummaryIndex>,
-    ) -> Self {
-        self.summary_index = Some(index);
         self
     }
 

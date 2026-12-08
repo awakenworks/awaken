@@ -641,13 +641,13 @@ impl SqliteManagedSessionRepository {
         // The final pass decodes each root once and atomically repairs all its
         // projections under the same writer fence as byte normalization.
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(storage)?;
-        let rows = sqlx::query_as::<_, (String, Option<String>, i64)>(
-            "SELECT session_id,aggregate_json,revision FROM managed_session ORDER BY session_id",
+        let rows = sqlx::query_as::<_, (String, String, Option<String>, i64)>(
+            "SELECT session_id,scope_id,aggregate_json,revision FROM managed_session ORDER BY session_id",
         )
         .fetch_all(&mut *tx)
         .await
         .map_err(storage)?;
-        for (stored_session_id, aggregate_json, revision) in rows {
+        for (stored_session_id, scope_id, aggregate_json, revision) in rows {
             let (session, canonical) =
                 normalize_published_row(&stored_session_id, aggregate_json, revision)
                     .map_err(corrupt)?;
@@ -663,7 +663,7 @@ impl SqliteManagedSessionRepository {
                 .map_err(storage)?;
             }
             if sync_indexes {
-                Self::sync_session_indexes(&mut tx, &session).await?;
+                Self::sync_session_indexes(&mut tx, &scope_id, &session).await?;
             }
         }
         tx.commit().await.map_err(storage)
@@ -671,6 +671,7 @@ impl SqliteManagedSessionRepository {
 
     async fn sync_session_indexes(
         tx: &mut SqliteConnection,
+        owner_scope: &str,
         session: &PersistedSession,
     ) -> Result<(), SessionRepositoryError> {
         sqlx::query("DELETE FROM managed_session_vault_reference WHERE session_id = ?1")
@@ -690,6 +691,7 @@ impl SqliteManagedSessionRepository {
             .map_err(storage)?;
         }
         Self::sync_credential_source_index(tx, session).await?;
+        crate::catalog_sql::sync_sqlite(tx, owner_scope, session).await?;
         let obligation = worker_obligation_index(session);
         if session.needs_reconciliation() {
             sqlx::query(
@@ -972,7 +974,7 @@ impl SessionRepository for SqliteManagedSessionRepository {
                 ));
             }
             Self::adopt_creation_intent(&mut tx, session.session_id.as_str()).await?;
-            Self::sync_session_indexes(&mut tx, &session).await?;
+            Self::sync_session_indexes(&mut tx, owner_scope, &session).await?;
             sqlx::query(
                 "INSERT INTO managed_session_idempotency
                 (session_id, idempotency_key, payload_hash, committed_revision)
@@ -1141,7 +1143,7 @@ impl SessionRepository for SqliteManagedSessionRepository {
                     if affected != 1 {
                         return Ok(SessionMutationResult::Conflict { current_revision });
                     }
-                    Self::sync_session_indexes(&mut tx, &replacement).await?;
+                    Self::sync_session_indexes(&mut tx, owner_scope, &replacement).await?;
                 }
                 SessionMutationPayload::Delete(tombstone) => {
                     let affected = sqlx::query(

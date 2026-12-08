@@ -73,7 +73,6 @@ mod projection_evidence;
 /// ```
 pub struct SessionQueries {
     repository: Arc<dyn SessionRepositoryReads>,
-    summary_index: Option<Arc<dyn awaken_session_contract::SessionSummaryIndex>>,
     projection: Arc<dyn SessionProjectionSource>,
     thread_reads: Arc<dyn ThreadReads>,
     capabilities: Arc<dyn CapabilityRuntime>,
@@ -199,28 +198,11 @@ impl SessionQueries {
     ) -> Self {
         Self {
             repository,
-            summary_index: None,
             projection: selected.projection_handle(),
             thread_reads: selected.thread_reads.clone(),
             capabilities: selected.capability.clone(),
             profiles,
         }
-    }
-
-    #[must_use]
-    pub fn with_summary_index(
-        mut self,
-        index: Arc<dyn awaken_session_contract::SessionSummaryIndex>,
-    ) -> Self {
-        self.summary_index = Some(index);
-        self
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn summary_index(
-        &self,
-    ) -> Option<Arc<dyn awaken_session_contract::SessionSummaryIndex>> {
-        self.summary_index.clone()
     }
 
     #[must_use]
@@ -350,13 +332,10 @@ impl SessionRootReads for SessionQueries {
             })
     }
 
-    async fn list_session_summaries(
+    async fn list_sessions_page(
         &self,
-        query: &awaken_session_contract::SessionSummaryQuery,
-    ) -> Result<Option<awaken_session_contract::SessionSummaryPage>, SessionRepositoryError> {
-        let Some(index) = &self.summary_index else {
-            return Ok(None);
-        };
-        index.list_summaries(query).await.map(Some)
+        query: &awaken_session_contract::SessionPageQuery,
+    ) -> Result<awaken_session_contract::SessionPage, SessionRepositoryError> {
+        self.repository.list_page(query).await
     }
 }

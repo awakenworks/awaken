@@ -322,6 +322,46 @@ fn append_current_tail(
                  ON {prefix}_lifecycle_outbox (created_at, fact_id)",
         )?);
     }
+    let catalog_version = migrations
+        .last()
+        .expect("Session schema tail is nonempty")
+        .version()
+        + 1;
+    migrations.push(Migration::new(
+        catalog_version,
+        "index visible Session catalog predicates and MemoryStore resource references",
+        "CREATE TABLE {prefix}_session_memory_store_reference (\
+             session_id TEXT NOT NULL \
+                 REFERENCES {prefix}_session(session_id) ON DELETE CASCADE, \
+             memory_store_id TEXT NOT NULL, \
+             PRIMARY KEY (session_id, memory_store_id)); \
+         CREATE INDEX {prefix}_session_memory_store_reference_lookup_idx \
+             ON {prefix}_session_memory_store_reference (memory_store_id, session_id); \
+         CREATE TABLE {prefix}_session_catalog (\
+             session_id TEXT PRIMARY KEY \
+                 REFERENCES {prefix}_session(session_id) ON DELETE CASCADE, \
+             scope_id TEXT NOT NULL CHECK (length(scope_id) > 0), \
+             sort_created_at_ms BIGINT NOT NULL, \
+             created_at_known INTEGER NOT NULL CHECK (created_at_known IN (0, 1)), \
+             is_archived INTEGER NOT NULL DEFAULT 0 CHECK (is_archived IN (0, 1)), \
+             status TEXT NOT NULL \
+                 CHECK (status IN ('idle', 'running', 'rescheduling', 'terminated')), \
+             agent_id TEXT, \
+             agent_version BIGINT, \
+             deployment_id TEXT, \
+             private_binding_key TEXT); \
+         CREATE INDEX {prefix}_session_catalog_scope_created_idx \
+             ON {prefix}_session_catalog (scope_id, sort_created_at_ms, session_id); \
+         CREATE INDEX {prefix}_session_catalog_scope_status_idx \
+             ON {prefix}_session_catalog (scope_id, status, sort_created_at_ms, session_id); \
+         CREATE INDEX {prefix}_session_catalog_scope_deployment_idx \
+             ON {prefix}_session_catalog (scope_id, deployment_id, sort_created_at_ms, session_id) \
+             WHERE deployment_id IS NOT NULL; \
+         CREATE INDEX {prefix}_session_catalog_private_idx \
+             ON {prefix}_session_catalog (\
+                 scope_id, private_binding_key, sort_created_at_ms, session_id) \
+             WHERE private_binding_key IS NOT NULL",
+    )?);
     MigrationBundle::new(bundle.bundle_id(), migrations)
 }
 
@@ -355,7 +395,7 @@ mod tests {
                 .iter()
                 .map(awaken_scoped_migration::Migration::version)
                 .collect::<Vec<_>>(),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         );
         let sql = bundle.migrations()[0].sql_for(awaken_scoped_migration::Dialect::Sqlite);
         for retired in [
@@ -549,7 +589,7 @@ mod tests {
         );
         assert_eq!(
             original.complete.migrations().last().unwrap().version(),
-            30,
+            31,
             "E2"
         );
         let compacted_receipts = BTreeMap::from([
@@ -572,7 +612,7 @@ mod tests {
         );
         assert_eq!(
             compacted.complete.migrations().last().unwrap().version(),
-            28,
+            29,
             "E3"
         );
         // H1-H3/E7: release metadata and live PostgreSQL select the same

@@ -58,7 +58,7 @@ pub use content_capture::get_session_content_capture;
 pub use diagnostics::{run_evidence_at, session_timeline};
 pub use event_admission::close_event_admission;
 pub use execution_evidence::get_session_execution_evidence;
-use pagination::{parse_session_list, session_list_page};
+use pagination::parse_session_list;
 pub use transcript_history::list_thread_messages;
 
 const SESSION_TIME_VERSION: &str = "x-awaken-session-time-version";
@@ -656,70 +656,33 @@ async fn list_sessions(
 ) -> Result<Response, WireErr> {
     let version = history_time_version(&headers)?;
     let params = parse_session_list(raw.as_deref())?;
-    let summary_query = params.to_summary_query(
+    let page_query = params.to_page_query(
         &scope,
         state.private_binding.clone(),
         matches!(version, HistoryTimeVersion::V2),
     );
-    if let Some((rows, has_prev, has_next)) =
-        crate::state::list_sessions_page_durable(&state, &scope, &summary_query)
+    let (rows, has_prev, has_next) =
+        crate::state::list_sessions_page_durable(&state, &scope, &page_query)
             .await
-            .map_err(error_response)?
-    {
-        return match version {
-            HistoryTimeVersion::V1 => {
-                let data = rows.into_iter().map(|(session, _)| session).collect();
-                let page =
-                    pagination::session_list_page_from_index(data, has_prev, has_next, &params);
-                Ok(Json(
-                    api_version
-                        .wrap(page)
-                        .with_agent_presentation(state.agent_definition_presentation),
-                )
-                .into_response())
-            }
-            HistoryTimeVersion::V2 => {
-                let times = rows
-                    .iter()
-                    .map(|(session, time)| (session.id.clone(), *time))
-                    .collect();
-                let data = rows.into_iter().map(|(session, _)| session).collect();
-                let page =
-                    pagination::session_list_page_from_index(data, has_prev, has_next, &params);
-                Ok(Json(page.history_time_v2(
-                    &times,
-                    api_version,
-                    state.agent_definition_presentation,
-                ))
-                .into_response())
-            }
-        };
-    }
+            .map_err(error_response)?;
     match version {
         HistoryTimeVersion::V1 => {
-            let data = state
-                .list_sessions_scoped_durable(&scope)
-                .await
-                .map_err(error_response)?;
+            let data = rows.into_iter().map(|(session, _)| session).collect();
+            let page = pagination::session_list_page_from_parts(data, has_prev, has_next, &params);
             Ok(Json(
                 api_version
-                    .wrap(session_list_page(data, &params)?)
+                    .wrap(page)
                     .with_agent_presentation(state.agent_definition_presentation),
             )
             .into_response())
         }
         HistoryTimeVersion::V2 => {
-            let rows = state
-                .list_sessions_scoped_durable_with_time(&scope)
-                .await
-                .map_err(error_response)?;
-            pagination::ensure_v2_time_filter_answerable(&rows, &params)?;
             let times = rows
                 .iter()
                 .map(|(session, time)| (session.id.clone(), *time))
                 .collect();
             let data = rows.into_iter().map(|(session, _)| session).collect();
-            let page = session_list_page(data, &params)?;
+            let page = pagination::session_list_page_from_parts(data, has_prev, has_next, &params);
             Ok(
                 Json(page.history_time_v2(
                     &times,

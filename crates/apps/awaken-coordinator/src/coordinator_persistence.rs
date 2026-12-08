@@ -23,7 +23,6 @@ pub struct CoordinatorPersistence {
     pub agent_sessions: Option<std::sync::Arc<dyn awaken_session_application::SessionStore>>,
     pub conditional_sessions:
         Option<std::sync::Arc<dyn awaken_session_contract::SessionConditionalPublication>>,
-    pub summary_index: Option<std::sync::Arc<dyn awaken_session_contract::SessionSummaryIndex>>,
     pub runtime_authority: std::sync::Arc<dyn awaken_dispatch_erasure::RuntimeAuthority>,
     /// Process-owned PostgreSQL authority pool shared by guarded writes and
     /// hosted adapters. Dependency reads use a separate bounded pool selected
@@ -222,15 +221,14 @@ pub type AgentMaintenanceInstaller =
 /// Neutral, substrate-independent Agent persistence selection.
 ///
 /// External storage engines inject their paired Session store, optional
-/// conditional-publication and summary-index ports, Runtime authority, optional
-/// Worker directory, and optional lifecycle maintenance installer through this
-/// bundle without coupling Coordinator startup to a concrete storage crate.
+/// conditional-publication port, Runtime authority, optional Worker directory,
+/// and optional lifecycle maintenance installer through this bundle without
+/// coupling Coordinator startup to a concrete storage crate.
 #[derive(Clone)]
 pub struct ExternalAgentPersistence {
     pub sessions: std::sync::Arc<dyn awaken_session_application::SessionStore>,
     pub conditional_sessions:
         Option<std::sync::Arc<dyn awaken_session_contract::SessionConditionalPublication>>,
-    pub summary_index: Option<std::sync::Arc<dyn awaken_session_contract::SessionSummaryIndex>>,
     pub runtime: std::sync::Arc<dyn awaken_dispatch_erasure::RuntimeAuthority>,
     pub worker_directory: Option<WorkerDirectoryHandle>,
     pub install_maintenance: Option<AgentMaintenanceInstaller>,
@@ -245,7 +243,6 @@ impl ExternalAgentPersistence {
         Self {
             sessions,
             conditional_sessions: None,
-            summary_index: None,
             runtime,
             worker_directory: None,
             install_maintenance: None,
@@ -260,15 +257,6 @@ impl ExternalAgentPersistence {
         >,
     ) -> Self {
         self.conditional_sessions = Some(conditional_sessions);
-        self
-    }
-
-    #[must_use]
-    pub fn with_summary_index(
-        mut self,
-        summary_index: std::sync::Arc<dyn awaken_session_contract::SessionSummaryIndex>,
-    ) -> Self {
-        self.summary_index = Some(summary_index);
         self
     }
 
@@ -306,7 +294,6 @@ impl From<ObjectAgentPersistence> for ExternalAgentPersistence {
         Self {
             sessions,
             conditional_sessions: Some(conditional_sessions),
-            summary_index: None,
             runtime,
             worker_directory: None,
             install_maintenance: Some(std::sync::Arc::new(move |lifecycle| {
@@ -390,7 +377,6 @@ async fn open_with(
     let conditional_sessions = agent
         .as_ref()
         .and_then(|agent| agent.conditional_sessions.clone());
-    let summary_index = agent.as_ref().and_then(|agent| agent.summary_index.clone());
     let runtime_authority: std::sync::Arc<dyn awaken_dispatch_erasure::RuntimeAuthority> =
         if let Some(agent) = agent {
             agent.runtime
@@ -433,7 +419,6 @@ async fn open_with(
     Ok(CoordinatorPersistence {
         agent_sessions,
         conditional_sessions,
-        summary_index,
         worker_directory,
         runtime_authority,
         postgres_pool,

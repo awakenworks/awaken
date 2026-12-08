@@ -312,7 +312,6 @@ async fn prepare_control_process_with_model_supply_and_installations(
     let stores = open_process_stores(ProcessStoreOpenOptions {
         agent_sessions: None,
         conditional_sessions: None,
-        session_summary_index: None,
         captured_content: None,
         control: deployment.control.clone(),
         agent_governance: deployment.cloud_iam.agent_governance.clone(),

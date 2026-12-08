@@ -244,7 +244,6 @@ pub(super) struct CoordinatorStores {
     pub(super) sessions: Arc<dyn awaken_session_application::SessionStore>,
     pub(super) conditional_sessions:
         Option<Arc<dyn awaken_session_contract::SessionConditionalPublication>>,
-    pub(super) summary_index: Option<Arc<dyn awaken_session_contract::SessionSummaryIndex>>,
     /// Coordinator-owned short-lived application capabilities. It shares the
     /// selected Session database but has its own aggregate table and ledger.
     pub(super) application_access:
@@ -459,7 +458,6 @@ pub(super) struct ProcessStoreOpenOptions<'a> {
     pub(super) agent_sessions: Option<Arc<dyn awaken_session_application::SessionStore>>,
     pub(super) conditional_sessions:
         Option<Arc<dyn awaken_session_contract::SessionConditionalPublication>>,
-    pub(super) session_summary_index: Option<Arc<dyn awaken_session_contract::SessionSummaryIndex>>,
     pub(super) captured_content: Option<crate::CapturedContentAdapters>,
     pub(super) control: awaken_control::ControlStoreConfig,
     pub(super) agent_governance: Option<awaken_control::AgentGovernanceConfig>,
@@ -491,7 +489,6 @@ pub(super) async fn open_process_stores(
         agent_governance,
         agent_sessions,
         conditional_sessions,
-        session_summary_index,
         captured_content: injected_captured_content,
         coordinator: coordinator_cfg,
         resources,
@@ -704,7 +701,6 @@ pub(super) async fn open_process_stores(
                 .ok_or_else(|| "Coordinator stores require Resources application".to_owned())?,
             sessions,
             conditional_sessions,
-            summary_index: session_summary_index,
             application_access,
             deployments,
             memory_extractions,

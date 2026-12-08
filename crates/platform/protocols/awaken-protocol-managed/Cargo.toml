@@ -142,7 +142,7 @@ name = "session_resources"
 required-features = ["test-support"]
 
 [[test]]
-name = "session_summary_index_http"
+name = "session_page_query_http"
 required-features = ["test-support"]
 
 [[test]]

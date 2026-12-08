@@ -1,9 +1,8 @@
-//! Integration tests for neutral storage and query-index injection seams in
+//! Integration tests for neutral storage injection seams in
 //! `awaken-process-startup`:
 //! - `CoordinatorServiceAdapters::external_agent_persistence`
 //! - `CoordinatorServiceAdapters::worker_directory`
 //! - `CoordinatorServiceAdapters::captured_content`
-//! - `CoordinatorServiceAdapters::session_summary_index`
 //! - Fail-closed mutual-exclusion rules across conflicting overrides.
 
 use std::sync::Arc;
@@ -19,28 +18,196 @@ use awaken_process_startup::{
     migrate_deployment_schema, prepare_all_in_one_process_with_services,
 };
 use awaken_session_contract::{
-    SessionRepositoryError, SessionSummaryIndex, SessionSummaryPage, SessionSummaryQuery,
+    DeletedSessionEventAdmissions, IdempotencyRecord, LifecycleOutbox, ManagedLifecycleFact,
+    PersistedSession, PreparedParticipantIntent, PreparedParticipantIntentClaim,
+    PreparedParticipantIntentRecord, PreparedParticipantIntents, SessionCreateResult,
+    SessionEnvironmentPhase, SessionMutation, SessionMutationResult, SessionPage, SessionPageQuery,
+    SessionReconciliation, SessionRepository, SessionRepositoryError, SessionRepositoryReads,
+    SessionScan, SessionScanCursor, SessionScanQuery,
 };
 use awaken_session_store::SqliteManagedSessionRepository;
+use awaken_session_types::SessionId;
 use awaken_worker_registry::{MemoryWorkerDirectory, WorkerDirectory};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
 use tower::ServiceExt as _;
 
-struct CountingSummaryIndex {
+struct CountingSessionStore {
     inner: Arc<SqliteManagedSessionRepository>,
-    calls: AtomicUsize,
+    list_page_calls: AtomicUsize,
+    scan_calls: AtomicUsize,
 }
 
 #[async_trait]
-impl SessionSummaryIndex for CountingSummaryIndex {
-    async fn list_summaries(
+impl SessionRepositoryReads for CountingSessionStore {
+    async fn get(
         &self,
-        query: &SessionSummaryQuery,
-    ) -> Result<SessionSummaryPage, SessionRepositoryError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.list_summaries(query).await
+        session_id: &SessionId,
+    ) -> Result<PersistedSession, SessionRepositoryError> {
+        self.inner.get(session_id).await
+    }
+
+    async fn owner(&self, session_id: &SessionId) -> Result<String, SessionRepositoryError> {
+        self.inner.owner(session_id).await
+    }
+
+    async fn workspace_content_is_public(
+        &self,
+        owner_scope: &str,
+        session_id: &SessionId,
+    ) -> Result<bool, SessionRepositoryError> {
+        self.inner
+            .workspace_content_is_public(owner_scope, session_id)
+            .await
+    }
+
+    async fn scan(
+        &self,
+        query: SessionScanQuery<'_>,
+    ) -> Result<SessionScan, SessionRepositoryError> {
+        self.scan_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.scan(query).await
+    }
+
+    async fn list_page(
+        &self,
+        query: &SessionPageQuery,
+    ) -> Result<SessionPage, SessionRepositoryError> {
+        self.list_page_calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.list_page(query).await
+    }
+
+    async fn deleted_event_admissions(
+        &self,
+        owner_scope: &str,
+        session_id: &SessionId,
+    ) -> Result<Option<DeletedSessionEventAdmissions>, SessionRepositoryError> {
+        self.inner
+            .deleted_event_admissions(owner_scope, session_id)
+            .await
+    }
+}
+
+#[async_trait]
+impl SessionReconciliation for CountingSessionStore {
+    async fn reconciliation_scan(
+        &self,
+        cursor: Option<&SessionScanCursor>,
+    ) -> Result<SessionScan, SessionRepositoryError> {
+        self.inner.reconciliation_scan(cursor).await
+    }
+}
+
+#[async_trait]
+impl SessionRepository for CountingSessionStore {
+    async fn create(
+        &self,
+        owner_scope: &str,
+        root: PersistedSession,
+        idempotency: IdempotencyRecord,
+        outbox: Vec<ManagedLifecycleFact>,
+    ) -> Result<SessionCreateResult, SessionRepositoryError> {
+        self.inner
+            .create(owner_scope, root, idempotency, outbox)
+            .await
+    }
+
+    async fn replay_create(
+        &self,
+        owner_scope: &str,
+        session_id: &SessionId,
+        idempotency: &IdempotencyRecord,
+    ) -> Result<Option<PersistedSession>, SessionRepositoryError> {
+        self.inner
+            .replay_create(owner_scope, session_id, idempotency)
+            .await
+    }
+
+    async fn commit(
+        &self,
+        owner_scope: &str,
+        mutation: SessionMutation,
+    ) -> Result<SessionMutationResult, SessionRepositoryError> {
+        self.inner.commit(owner_scope, mutation).await
+    }
+
+    async fn idempotency_receipt(
+        &self,
+        session_id: &SessionId,
+        key: &str,
+    ) -> Result<Option<awaken_session_contract::SessionIdempotencyReceipt>, SessionRepositoryError>
+    {
+        self.inner.idempotency_receipt(session_id, key).await
+    }
+
+    async fn count_environment_phase(
+        &self,
+        phase: SessionEnvironmentPhase,
+    ) -> Result<u64, SessionRepositoryError> {
+        self.inner.count_environment_phase(phase).await
+    }
+}
+
+#[async_trait]
+impl LifecycleOutbox for CountingSessionStore {
+    async fn append_lifecycle(
+        &self,
+        fact: ManagedLifecycleFact,
+    ) -> Result<(), SessionRepositoryError> {
+        self.inner.append_lifecycle(fact).await
+    }
+
+    async fn pending_lifecycle(&self) -> Result<Vec<ManagedLifecycleFact>, SessionRepositoryError> {
+        self.inner.pending_lifecycle().await
+    }
+
+    async fn complete_lifecycle(&self, fact_id: &str) -> Result<(), SessionRepositoryError> {
+        self.inner.complete_lifecycle(fact_id).await
+    }
+}
+
+#[async_trait]
+impl PreparedParticipantIntents for CountingSessionStore {
+    async fn record_creation_intent(
+        &self,
+        owner_scope: &str,
+        session_id: &SessionId,
+        repository_id: &str,
+        lease_expires_at_unix_ms: u64,
+    ) -> Result<PreparedParticipantIntentRecord, SessionRepositoryError> {
+        self.inner
+            .record_creation_intent(
+                owner_scope,
+                session_id,
+                repository_id,
+                lease_expires_at_unix_ms,
+            )
+            .await
+    }
+
+    async fn claim_creation_abort(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<PreparedParticipantIntentClaim, SessionRepositoryError> {
+        self.inner.claim_creation_abort(session_id).await
+    }
+
+    async fn complete_creation_abort(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<(), SessionRepositoryError> {
+        self.inner.complete_creation_abort(session_id).await
+    }
+
+    async fn recoverable_creation_intents(
+        &self,
+        now_unix_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<PreparedParticipantIntent>, SessionRepositoryError> {
+        self.inner
+            .recoverable_creation_intents(now_unix_ms, limit)
+            .await
     }
 }
 
@@ -69,9 +236,6 @@ async fn external_agent_persistence_and_captured_content_overrides_wire_end_to_e
         .await
         .expect("initialize local installation");
 
-    // After installation init, redirect captured_content and runtime storage_dir
-    // to directories that do NOT exist; injected CapturedContentAdapters and
-    // ExternalAgentPersistence::worker_directory must prevent touching either.
     let uncreated_capture_dir = ext_dir.path().join("must-not-be-created-capture");
     deployment.coordinator.captured_content =
         awaken_control::StoreBackend::Sqlite(uncreated_capture_dir.join("captured_content.db"));
@@ -84,9 +248,10 @@ async fn external_agent_persistence_and_captured_content_overrides_wire_end_to_e
             .await
             .unwrap(),
     );
-    let summary_index = Arc::new(CountingSummaryIndex {
-        inner: external_sessions.clone(),
-        calls: AtomicUsize::new(0),
+    let counting_sessions = Arc::new(CountingSessionStore {
+        inner: external_sessions,
+        list_page_calls: AtomicUsize::new(0),
+        scan_calls: AtomicUsize::new(0),
     });
     let worker_directory: Arc<dyn WorkerDirectory> = Arc::new(MemoryWorkerDirectory::new());
     let capture_store = Arc::new(InMemoryCapturedContentStore::new(
@@ -96,10 +261,9 @@ async fn external_agent_persistence_and_captured_content_overrides_wire_end_to_e
     let maintenance_started = Arc::new(AtomicBool::new(false));
     let maintenance_started_clone = maintenance_started.clone();
     let external = ExternalAgentPersistence::new(
-        external_sessions,
+        counting_sessions.clone(),
         reference_runtime(awaken_time::system_clock()),
     )
-    .with_summary_index(summary_index.clone())
     .with_worker_directory(worker_directory)
     .with_maintenance(Arc::new(move |lifecycle| {
         let flag = maintenance_started_clone.clone();
@@ -131,8 +295,10 @@ async fn external_agent_persistence_and_captured_content_overrides_wire_end_to_e
     );
 
     // Hit GET /v1/sessions through the assembled public router with the
-    // bootstrapped admin bearer token and prove the injected SessionSummaryIndex
-    // serves the query.
+    // bootstrapped admin bearer token and prove the single injected
+    // SessionRepository serves the query via list_page without scanning.
+    counting_sessions.list_page_calls.store(0, Ordering::SeqCst);
+    counting_sessions.scan_calls.store(0, Ordering::SeqCst);
     let admin_token = std::fs::read_to_string(root.path().join("admin-token"))
         .expect("read bootstrapped admin-token");
     let req = Request::builder()
@@ -147,9 +313,14 @@ async fn external_agent_persistence_and_captured_content_overrides_wire_end_to_e
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["data"].as_array().unwrap().len(), 0);
     assert_eq!(
-        summary_index.calls.load(Ordering::SeqCst),
+        counting_sessions.list_page_calls.load(Ordering::SeqCst),
         1,
-        "GET /v1/sessions routed through injected SessionSummaryIndex"
+        "GET /v1/sessions routed through injected SessionRepository::list_page"
+    );
+    assert_eq!(
+        counting_sessions.scan_calls.load(Ordering::SeqCst),
+        0,
+        "GET /v1/sessions must not scan the workspace"
     );
 
     tokio::task::yield_now().await;
@@ -165,8 +336,7 @@ async fn external_agent_persistence_and_captured_content_overrides_wire_end_to_e
 }
 
 #[tokio::test]
-async fn startup_rejects_conflicting_agent_persistence_worker_directory_and_summary_index_overrides()
- {
+async fn startup_rejects_conflicting_agent_persistence_and_worker_directory_overrides() {
     let root = tempfile::tempdir().unwrap();
     let ext_dir = tempfile::tempdir().unwrap();
     let mut deployment = local_deployment(root.path().to_path_buf());
@@ -217,7 +387,7 @@ async fn startup_rejects_conflicting_agent_persistence_worker_directory_and_summ
     let worker_dir_a: Arc<dyn WorkerDirectory> = Arc::new(MemoryWorkerDirectory::new());
     let worker_dir_b: Arc<dyn WorkerDirectory> = Arc::new(MemoryWorkerDirectory::new());
     let external_with_wd =
-        ExternalAgentPersistence::new(sessions.clone(), reference_runtime(clock.clone()))
+        ExternalAgentPersistence::new(sessions.clone(), reference_runtime(clock))
             .with_worker_directory(worker_dir_a);
     let err2 = match prepare_all_in_one_process_with_services(
         &deployment,
@@ -235,27 +405,5 @@ async fn startup_rejects_conflicting_agent_persistence_worker_directory_and_summ
     assert!(
         err2.contains("worker_directory"),
         "unexpected Case 2 error: {err2}"
-    );
-
-    // Case 3: summary_index supplied on BOTH ExternalAgentPersistence and CoordinatorServiceAdapters -> rejected.
-    let external_with_idx =
-        ExternalAgentPersistence::new(sessions.clone(), reference_runtime(clock))
-            .with_summary_index(sessions.clone());
-    let err3 = match prepare_all_in_one_process_with_services(
-        &deployment,
-        &key,
-        ManagedServiceAdapters::default(),
-        CoordinatorServiceAdapters::default()
-            .with_external_agent_persistence(external_with_idx)
-            .with_session_summary_index(sessions),
-    )
-    .await
-    {
-        Ok(_) => panic!("Case 3 must reject duplicate session_summary_index override"),
-        Err(error) => error,
-    };
-    assert!(
-        err3.contains("summary_index"),
-        "unexpected Case 3 error: {err3}"
     );
 }

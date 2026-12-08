@@ -432,7 +432,6 @@ async fn assemble_execution_stores(
         resources: _,
         sessions,
         conditional_sessions,
-        summary_index,
         application_access,
         deployments: _,
         dream_process_store,
@@ -473,9 +472,6 @@ async fn assemble_execution_stores(
         awaken_session_application::SessionPersistence::new(sessions.clone(), clock);
     if let Some(publication) = conditional_sessions {
         session_persistence = session_persistence.with_conditional_publication(publication);
-    }
-    if let Some(index) = summary_index {
-        session_persistence = session_persistence.with_summary_index(index);
     }
     Ok(ExecutionStores {
         claimed_persistence,

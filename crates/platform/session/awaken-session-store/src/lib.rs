@@ -45,6 +45,7 @@ pub use awaken_object_storage::{
     ImmutableSessionRecord, SessionObject, SessionObjectStore, SessionObjectUpdate,
 };
 pub use object::ObjectManagedSessionRepository;
+mod catalog_sql;
 mod content_visibility;
 mod creation_intents;
 mod deployments;
