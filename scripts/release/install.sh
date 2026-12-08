@@ -116,5 +116,13 @@ staged=
 echo "installed $expected and its sandbox companion at $install_dir"
 case ":${PATH:-}:" in
   *:"$install_dir":*) ;;
-  *) echo "add $install_dir to PATH to run awaken from any directory" ;;
+  *)
+    echo "add $install_dir to PATH to run awaken from any directory:"
+    echo "  export PATH=\"$install_dir:\$PATH\""
+    ;;
 esac
+echo ""
+echo "Next steps:"
+echo "  1. Start locally and open the Console:  awaken"
+echo "  2. Headless / SSH server mode:          awaken --no-browser"
+echo "  3. Verify environment readiness:        awaken doctor"

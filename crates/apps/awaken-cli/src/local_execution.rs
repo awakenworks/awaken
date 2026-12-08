@@ -3,7 +3,7 @@
 
 use crate::with_platform_memory_data_plane;
 use awaken_execution_composition::{
-    ContainerTierPolicy, local_auxiliary_sandboxes, with_acp_from_deployment,
+    ContainerTierPolicy, local_auxiliary_sandboxes_for_deployment, with_acp_from_deployment,
     with_session_environment_from_deployment, with_session_environment_from_deployment_at,
 };
 use awaken_process_startup::{
@@ -224,7 +224,7 @@ async fn install_platform(
         }
     };
     let host = with_acp_from_deployment(host, deployment, credentials, None)
-        .with_auxiliary_sandboxes(local_auxiliary_sandboxes());
+        .with_auxiliary_sandboxes(local_auxiliary_sandboxes_for_deployment(deployment));
     Ok(with_platform_memory_data_plane(
         host,
         deployment.sandbox_tier,

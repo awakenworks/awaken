@@ -60,13 +60,67 @@ impl LocalAuxiliarySandboxes {
     }
 }
 
+/// RAII wrapper over one ephemeral auxiliary [`LocalSandbox`]. Auxiliary runs
+/// carry no durable Session effect fence; removing their exclusive directory on
+/// drop keeps local All-in-One and temp roots free of leaked directories.
+struct EphemeralAuxiliarySandbox {
+    sandbox: LocalSandbox,
+    owned_dir: PathBuf,
+}
+
+impl RootedToolSandbox for EphemeralAuxiliarySandbox {
+    fn rooted_tools(&self) -> Vec<Arc<dyn RawTool>> {
+        self.sandbox.rooted_tools()
+    }
+}
+
+impl Drop for EphemeralAuxiliarySandbox {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.owned_dir);
+    }
+}
+
+struct ScopedAuxiliaryProvider {
+    base: PathBuf,
+    purpose: String,
+    provider_sequence: u64,
+    call_sequence: AtomicU64,
+}
+
+#[async_trait]
+impl AuxiliarySandboxProvider for ScopedAuxiliaryProvider {
+    async fn create_rooted_sandbox(
+        &self,
+        spec: &pc::SandboxSpec,
+    ) -> Result<Box<dyn RootedToolSandbox>, pc::SandboxError> {
+        let call = self.call_sequence.fetch_add(1, Ordering::SeqCst);
+        let owned_dir = self.base.join(format!(
+            "{}-{}-{}-{}",
+            std::process::id(),
+            self.purpose,
+            self.provider_sequence,
+            call
+        ));
+        let provider = LocalProvider::new(owned_dir.clone());
+        match provider.create_sandbox(spec).await {
+            Ok(sandbox) => Ok(Box::new(EphemeralAuxiliarySandbox { sandbox, owned_dir })),
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&owned_dir);
+                Err(error)
+            }
+        }
+    }
+}
+
 impl AuxiliarySandboxFactory for LocalAuxiliarySandboxes {
     fn provider(&self, purpose: &str) -> Arc<dyn AuxiliarySandboxProvider> {
-        let sequence = self.sequence.fetch_add(1, Ordering::SeqCst);
-        let root = self
-            .base
-            .join(format!("{}-{purpose}-{sequence}", std::process::id()));
-        Arc::new(LocalProvider::new(root))
+        let provider_sequence = self.sequence.fetch_add(1, Ordering::SeqCst);
+        Arc::new(ScopedAuxiliaryProvider {
+            base: self.base.clone(),
+            purpose: purpose.to_owned(),
+            provider_sequence,
+            call_sequence: AtomicU64::new(0),
+        })
     }
 }
 
@@ -138,5 +192,37 @@ mod tests {
             .count();
         assert_eq!(roots, 2, "A1 one fresh root per minted provider");
         drop((a, b));
+        let remaining = std::fs::read_dir(base.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .count();
+        assert_eq!(remaining, 0, "A3 ephemeral auxiliary roots reclaim on drop");
+    }
+
+    #[tokio::test]
+    async fn single_provider_isolates_concurrent_auxiliary_sandboxes_and_reclaims_each_on_drop() {
+        // Decision table: S1 two concurrent calls on one purpose provider =>
+        // distinct directories on disk; S2 dropping only the first removes its
+        // directory while preserving the second; S3 dropping the second leaves
+        // zero leftover directories or lock files under base.
+        let base = tempfile::tempdir().unwrap();
+        let factory = LocalAuxiliarySandboxes::new(base.path());
+        let shared = factory.provider("mem");
+        let spec = aux_spec();
+
+        let first = shared.create_rooted_sandbox(&spec).await.unwrap();
+        let second = shared.create_rooted_sandbox(&spec).await.unwrap();
+        let live_entries = || {
+            std::fs::read_dir(base.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .count()
+        };
+        assert_eq!(live_entries(), 2, "S1 two isolated roots");
+        drop(first);
+        assert_eq!(live_entries(), 1, "S2 first reclaimed, second preserved");
+        assert!(!second.rooted_tools().is_empty(), "S2 second stays usable");
+        drop(second);
+        assert_eq!(live_entries(), 0, "S3 zero leaked auxiliary roots");
     }
 }

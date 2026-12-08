@@ -63,6 +63,21 @@ pub fn local_auxiliary_sandboxes()
     Arc::new(awaken_sandbox_local::LocalAuxiliarySandboxes::in_process_temp_dir())
 }
 
+/// Deployment-scoped auxiliary-run sandboxes: when a local deployment owns a
+/// `storage_dir` (`data_dir`), place ephemeral auxiliary Workdir roots inside
+/// `<storage_dir>/runtime/auxiliary` instead of leaking into system `$TMPDIR`.
+#[must_use]
+pub fn local_auxiliary_sandboxes_for_deployment(
+    deployment: &DeploymentConfig,
+) -> Arc<dyn awaken_session_environment_contract::AuxiliarySandboxFactory> {
+    match &deployment.storage_dir {
+        Some(storage_dir) => Arc::new(awaken_sandbox_local::LocalAuxiliarySandboxes::new(
+            storage_dir.join("runtime").join("auxiliary"),
+        )),
+        None => local_auxiliary_sandboxes(),
+    }
+}
+
 /// Install the complete result of the canonical container builder, after a
 /// downstream composition may have decorated its provider, as the Host's
 /// authoritative Session provider: the container environment over it with the
@@ -387,3 +402,55 @@ pub fn with_acp_from_deployment(
 
 mod tool_export;
 pub use tool_export::SessionToolExporter;
+
+#[cfg(test)]
+mod auxiliary_root_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn deployment_auxiliary_sandboxes_root_under_storage_dir_and_reclaim_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut deployment = DeploymentConfig::ephemeral();
+        deployment.storage_dir = Some(dir.path().to_path_buf());
+        let factory = local_auxiliary_sandboxes_for_deployment(&deployment);
+        let provider = factory.provider("compact");
+        let spec = awaken_provisioning_contract::SandboxSpec {
+            process_tree_supervision: false,
+            scope: "aux-compact".into(),
+            isolation: awaken_provisioning_contract::IsolationClass::Workdir,
+            environment: None,
+            command: Vec::new(),
+            deny_tool_egress: false,
+            mounts: Vec::new(),
+            env: Vec::new(),
+            packages: Default::default(),
+            network: awaken_provisioning_contract::NetworkPolicy::Unrestricted,
+            outputs_path: awaken_provisioning_contract::WorkspaceLayout::OUTPUTS_ROOT.into(),
+            requests: Default::default(),
+            limits: Default::default(),
+            filesystem_continuity: awaken_provisioning_contract::FilesystemContinuity::Retained,
+            lease_ttl_secs: None,
+            control_services: Default::default(),
+        };
+
+        let aux_root = dir.path().join("runtime").join("auxiliary");
+        let sandbox = provider.create_rooted_sandbox(&spec).await.unwrap();
+        assert!(aux_root.is_dir(), "auxiliary root lives inside storage_dir");
+        assert_eq!(
+            std::fs::read_dir(&aux_root)
+                .unwrap()
+                .filter_map(Result::ok)
+                .count(),
+            1
+        );
+        drop(sandbox);
+        assert_eq!(
+            std::fs::read_dir(&aux_root)
+                .unwrap()
+                .filter_map(Result::ok)
+                .count(),
+            0,
+            "ephemeral auxiliary directory is reclaimed on drop"
+        );
+    }
+}

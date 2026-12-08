@@ -63,11 +63,36 @@ pub struct SandboxExecutionPolicy {
 }
 
 impl SandboxExecutionPolicy {
-    /// Validate cross-field trust invariants before a version enters any store.
+    /// Validate cross-field trust, identity, resource-bound, and idle-retention
+    /// invariants before a version enters any store or binds an Environment.
     /// Trusted-host access is an exact execution choice, so combining it with a
     /// Namespace/Container requirement would otherwise admit two contradictory
     /// provider selections.
     pub fn validate(&self) -> Result<(), SandboxExecutionPolicyError> {
+        let id = self.id.0.as_str();
+        if id.is_empty()
+            || id.trim() != id
+            || id.contains('/')
+            || id.contains('\\')
+            || id.contains("..")
+            || id.chars().any(char::is_control)
+        {
+            return Err(SandboxExecutionPolicyError::Invalid(
+                "sandbox execution policy id must be a non-empty trimmed path segment".into(),
+            ));
+        }
+        if let Some(resource) = self
+            .config
+            .requests
+            .first_limit_violation(&self.config.limits)
+        {
+            return Err(SandboxExecutionPolicyError::Invalid(format!(
+                "{resource} request exceeds limit"
+            )));
+        }
+        self.idle_retention
+            .validate()
+            .map_err(|message| SandboxExecutionPolicyError::Invalid(message.into()))?;
         if self.config.host_access == crate::HostAccessPolicy::TrustedHost {
             if self.config.isolation != Some(crate::IsolationClass::Workdir) {
                 return Err(SandboxExecutionPolicyError::Invalid(
@@ -260,6 +285,134 @@ mod tests {
                 }
                 .validate()
                 .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn sandbox_execution_policy_validates_id_resource_bounds_and_idle_retention() {
+        // Cause/effect graph:
+        // C1 policy id: valid segment vs empty / untrimmed / slash / traversal / control char;
+        // C2 resource requests vs limits: requests <= limits vs requests > limits per dimension;
+        // C3 idle_retention: Resident vs CheckpointAndRelease (valid vs invalid bounds/format).
+        // Effects: E1 valid combinations pass `validate()`; E2 any invalid arm fails with `Invalid`.
+        let valid_policy = || SandboxExecutionPolicy {
+            id: SandboxExecutionPolicyId("env-sandbox.v1".into()),
+            version: SandboxExecutionPolicyVersion::INITIAL,
+            config: crate::SandboxOverride {
+                requests: crate::ResourceRequests {
+                    cpu_millis: Some(500),
+                    memory_bytes: Some(256 * 1024 * 1024),
+                    disk_bytes: Some(512 * 1024 * 1024),
+                },
+                limits: crate::ResourceLimits {
+                    cpu_millis: Some(1000),
+                    memory_bytes: Some(512 * 1024 * 1024),
+                    disk_bytes: Some(1024 * 1024 * 1024),
+                    pids: Some(64),
+                },
+                ..Default::default()
+            },
+            provisioning: SandboxProvisioning::OnToolUse,
+            idle_retention: SandboxIdleRetentionPolicy {
+                mode: crate::SandboxIdleRetentionMode::CheckpointAndRelease,
+                checkpoint_after_secs: 60,
+                retention_secs: 3600,
+                expiry_behavior: Default::default(),
+                max_checkpoint_bytes: 64 * 1024 * 1024,
+                max_checkpoint_duration_secs: 30,
+                checkpoint_format: "awaken-fs-tar-v1".into(),
+            },
+            disabled: false,
+        };
+        assert!(valid_policy().validate().is_ok(), "E1 baseline valid");
+
+        for bad_id in [
+            "",
+            "   ",
+            " leading",
+            "trailing ",
+            "a/b",
+            "a\\b",
+            "..",
+            "bad\nid",
+        ] {
+            let mut policy = valid_policy();
+            policy.id = SandboxExecutionPolicyId(bad_id.into());
+            assert!(
+                matches!(
+                    policy.validate(),
+                    Err(SandboxExecutionPolicyError::Invalid(_))
+                ),
+                "C1 bad id {bad_id:?}"
+            );
+        }
+
+        for (label, mutate) in [
+            (
+                "cpu",
+                Box::new(|p: &mut SandboxExecutionPolicy| {
+                    p.config.requests.cpu_millis = Some(2000);
+                }) as Box<dyn FnOnce(&mut SandboxExecutionPolicy)>,
+            ),
+            (
+                "memory",
+                Box::new(|p: &mut SandboxExecutionPolicy| {
+                    p.config.requests.memory_bytes = Some(1024 * 1024 * 1024);
+                }),
+            ),
+            (
+                "disk",
+                Box::new(|p: &mut SandboxExecutionPolicy| {
+                    p.config.requests.disk_bytes = Some(2 * 1024 * 1024 * 1024);
+                }),
+            ),
+        ] {
+            let mut policy = valid_policy();
+            mutate(&mut policy);
+            assert!(
+                matches!(
+                    policy.validate(),
+                    Err(SandboxExecutionPolicyError::Invalid(message)) if message.contains(label)
+                ),
+                "C2 {label} request > limit must fail closed"
+            );
+        }
+
+        for (label, mutate) in [
+            (
+                "zero checkpoint_after_secs",
+                Box::new(|p: &mut SandboxExecutionPolicy| {
+                    p.idle_retention.checkpoint_after_secs = 0;
+                }) as Box<dyn FnOnce(&mut SandboxExecutionPolicy)>,
+            ),
+            (
+                "retention <= checkpoint_after",
+                Box::new(|p: &mut SandboxExecutionPolicy| {
+                    p.idle_retention.retention_secs = p.idle_retention.checkpoint_after_secs;
+                }),
+            ),
+            (
+                "zero max_checkpoint_bytes",
+                Box::new(|p: &mut SandboxExecutionPolicy| {
+                    p.idle_retention.max_checkpoint_bytes = 0;
+                }),
+            ),
+            (
+                "blank checkpoint_format",
+                Box::new(|p: &mut SandboxExecutionPolicy| {
+                    p.idle_retention.checkpoint_format = "   ".into();
+                }),
+            ),
+        ] {
+            let mut policy = valid_policy();
+            mutate(&mut policy);
+            assert!(
+                matches!(
+                    policy.validate(),
+                    Err(SandboxExecutionPolicyError::Invalid(_))
+                ),
+                "C3 {label} must fail closed"
             );
         }
     }

@@ -12,7 +12,7 @@ import { InlineNotice, Button, Card, SegmentedControl as Segmented } from "@awak
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
-import { api, ApiClientError, IdempotencyScope, ws } from "../lib/api/client";
+import { api, ApiClientError, BUILTIN_LOCAL_ENVIRONMENT_ID, IdempotencyScope, ws } from "../lib/api/client";
 import { assertRequestWorkspace } from "../lib/agent-session-preparation";
 import { useUnsavedGuard } from "../lib/useUnsavedGuard";
 import type {
@@ -146,13 +146,24 @@ function CreateModal({ onClose }: { onClose: () => void }) {
     policyReady: boolean;
     uncertain: boolean;
   } | undefined>(undefined);
+  const effectiveProvisioning = resolveEnvironmentProvisioning(placement, provisioning);
+  const handlePlacementChange = (next: "cloud" | "self_hosted") => {
+    setPlacement(next);
+    setProvisioning((current) => resolveEnvironmentProvisioning(next, current));
+  };
   const create = useMutation({
     mutationFn: async () => {
       if (!attempt.current) {
-        assertSandboxProvisioningPlacement(placement, provisioning);
-        const intent = { name: name || "environment", description, config: buildEnvironmentConfig(placement, net, hosts, packages, allowMcpServers, allowPackageManagers), provisioning };
+        const nextProvisioning = resolveEnvironmentProvisioning(placement, provisioning);
+        assertSandboxProvisioningPlacement(placement, nextProvisioning);
+        const intent = {
+          name: normalizeEnvironmentName(name),
+          description,
+          config: buildEnvironmentConfig(placement, net, hosts, packages, allowMcpServers, allowPackageManagers),
+          provisioning: nextProvisioning,
+        };
         const commandId = identity.current.headersFor(intent)["idempotency-key"];
-        const policy = buildDeferredSandboxPolicy(commandId, placement, provisioning);
+        const policy = buildDeferredSandboxPolicy(commandId, placement, nextProvisioning);
         attempt.current = { scope: ws("/v1/"), input: {
           command_id: commandId, name: intent.name, description, config: intent.config,
           ...(policy ? { sandbox_policy: { policy_id: policy.id, version: 1 } } : {}),
@@ -203,7 +214,7 @@ function CreateModal({ onClose }: { onClose: () => void }) {
   const originalUnavailable = Boolean(committed && !committed.revision);
   const unconfirmed = create.isError && Boolean(attempt.current);
   const locked = create.isPending || unconfirmed;
-  const dirty = Boolean(name || description || placement !== "cloud" || net !== "unrestricted" || hosts || !allowMcpServers || !allowPackageManagers || provisioning !== "eager" || hasPackageRequirements(packages));
+  const dirty = Boolean(name.trim() || description || placement !== "cloud" || net !== "unrestricted" || hosts || !allowMcpServers || !allowPackageManagers || effectiveProvisioning !== "eager" || hasPackageRequirements(packages));
   useUnsavedGuard(locked || dirty, uiText("Your Environment request is not confirmed. Keep it here to continue."));
   const requestClose = () => {
     if (create.isPending || (unconfirmed && !committed)) return false;
@@ -233,7 +244,7 @@ function CreateModal({ onClose }: { onClose: () => void }) {
               { value: "self_hosted", label: uiText("self-hosted") },
             ]}
             value={placement}
-            onChange={setPlacement}
+            onChange={handlePlacementChange}
           />
           <span className="mut">
             {(placement === "cloud" ? uiText("Managed by your configured Awaken Agents deployment.") : uiText("Your own worker polls the work queue."))}
@@ -321,6 +332,12 @@ function EditModal({ environment, onClose }: { environment: Environment; onClose
     }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["environments", app.workspaceId] });
+      void qc.invalidateQueries({
+        queryKey: [
+          "environment-sandbox-policy",
+          ws(`/v1/awaken/environments/${encodeURIComponent(environment.id)}/sandbox-execution-policy`),
+        ],
+      });
       onClose();
     },
   });
@@ -353,6 +370,7 @@ function EditModal({ environment, onClose }: { environment: Environment; onClose
         <fieldset disabled={update.isPending || unconfirmed} style={{ border: 0, padding: 0, margin: 0 }} className="stack">
         <div className="grid-2"><TextField label={uiText("Name")} value={name} onChange={(event) => setName(event.target.value)} /><TextField label={uiText("Description")} value={description} onChange={(event) => setDescription(event.target.value)} /></div>
         <div className="ui-field"><label>{uiText("Placement")}</label><Segmented value={placement} onChange={setPlacement} options={[{ value: "cloud", label: uiText("cloud") }, { value: "self_hosted", label: uiText("self-hosted") }]} /></div>
+        <div className="ui-field"><label>{uiText("Sandbox creation")}</label><div><SandboxTiming id={environment.id} /></div></div>
         {placement === "cloud" && <>
           <div className="ui-field"><label>{uiText("Networking")}</label><Segmented value={net} onChange={setNet} options={[{ value: "unrestricted", label: uiText("unrestricted") }, { value: "limited", label: uiText("limited") }]} />
           {net === "limited" && <><TextField label={uiText("Allowed hosts")} mono value={hosts} onChange={(event) => setHosts(event.target.value)} /><label className="row"><input type="checkbox" checked={allowMcpServers} onChange={(event) => setAllowMcpServers(event.target.checked)} />{uiText("Allow configured MCP servers")}</label><label className="row"><input type="checkbox" checked={allowPackageManagers} onChange={(event) => setAllowPackageManagers(event.target.checked)} />{uiText("Allow public package registries")}</label></>}</div>
@@ -446,18 +464,22 @@ function EnvironmentsWorkspace() {
                 <td data-label={uiText("Sandbox creation")}><SandboxTiming id={e.id} /></td>
                 <td data-label={uiText("Queue")}>{(e.archived_at ? <span className="mut">—</span> : <EnvQueue id={e.id} />)}</td>
                 <td className="responsive-table-actions" style={{ textAlign: "right" }}>
-                  {e.id !== "env_local" && <Button variant="ghost" onClick={() => setEditing(e)}>{uiText("Edit")}</Button>}
-                  {(e.archived_at ? (
+                  {e.id === BUILTIN_LOCAL_ENVIRONMENT_ID ? (
+                    <Pill tone="neutral">{uiText("Local · built-in")}</Pill>
+                  ) : e.archived_at ? (
                     <Pill tone="neutral">{uiText("archived")}</Pill>
                   ) : (
-                    <Button
-                      variant="ghost"
-                      disabled={archive.variables === e.id && (archive.isPending || (archive.isError && environmentCommandNeedsRead(archive.error)))}
-                      onClick={() => void archiveEnvironment(e.id)}
-                    >
-                      {(archive.isPending && archive.variables === e.id ? uiText("Archiving…") : uiText("Archive"))}
-                    </Button>
-                  ))}
+                    <>
+                      <Button variant="ghost" onClick={() => setEditing(e)}>{uiText("Edit")}</Button>
+                      <Button
+                        variant="ghost"
+                        disabled={archive.variables === e.id && (archive.isPending || (archive.isError && environmentCommandNeedsRead(archive.error)))}
+                        onClick={() => void archiveEnvironment(e.id)}
+                      >
+                        {(archive.isPending && archive.variables === e.id ? uiText("Archiving…") : uiText("Archive"))}
+                      </Button>
+                    </>
+                  )}
                 </td>
               </tr>
             ))}
@@ -476,6 +498,23 @@ function EnvironmentsWorkspace() {
       {editing && <EditModal environment={editing} onClose={() => setEditing(null)} />}
     </>
   );
+}
+
+export function resolveEnvironmentProvisioning(
+  placement: "cloud" | "self_hosted",
+  provisioning: SandboxProvisioning,
+): SandboxProvisioning {
+  return placement === "self_hosted" ? provisioning : "eager";
+}
+
+export function normalizeEnvironmentName(name: string, fallback = "environment"): string {
+  return name.trim() || fallback;
+}
+
+export function canMutateEnvironment(
+  environment: Pick<Environment, "id" | "archived_at">,
+): boolean {
+  return environment.id !== BUILTIN_LOCAL_ENVIRONMENT_ID && !environment.archived_at;
 }
 
 export function buildDeferredSandboxPolicy(

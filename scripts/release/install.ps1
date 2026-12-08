@@ -89,8 +89,14 @@ try {
     Write-Host "installed awaken $($Version.Substring(1)) and its sandbox companion at $InstallDir"
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     if (($userPath -split ';') -notcontains $InstallDir) {
-        Write-Host "add $InstallDir to your user PATH to run awaken from any directory"
+        Write-Host "add $InstallDir to your user PATH to run awaken from any directory:"
+        Write-Host "  `$env:Path = `"$InstallDir;`$env:Path`""
     }
+    Write-Host ""
+    Write-Host "Next steps:"
+    Write-Host "  1. Start locally and open the Console:  awaken.exe"
+    Write-Host "  2. Headless / server mode:              awaken.exe --no-browser"
+    Write-Host "  3. Verify environment readiness:        awaken.exe doctor"
 }
 finally {
     if ($null -ne $stagedAwaken -and (Test-Path -LiteralPath $stagedAwaken)) {
