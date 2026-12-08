@@ -277,6 +277,29 @@ function knownContainer(shortId: string, ...sets: Set<string>[]): boolean {
   return sets.some((set) => [...set].some((id) => id.startsWith(shortId)));
 }
 
+function ownedLiveContainers(ownerPids: ReadonlySet<number>): string[] {
+  const prefixes = [...ownerPids].map((pid) => `${pid}-`);
+  const output = execFileSync(
+    'docker',
+    [
+      'ps',
+      '--filter', 'label=awaken.sandbox=1',
+      '--filter', `ancestor=${IMAGE}`,
+      '--format', '{{.ID}} {{.Label "awaken.sandbox.owner"}}',
+    ],
+    { encoding: 'utf8' },
+  );
+  const ids: string[] = [];
+  for (const line of output.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const [id, owner = ''] = trimmed.split(/\s+/u, 2);
+    if (!prefixes.some((prefix) => owner.startsWith(prefix))) continue;
+    ids.push(id);
+  }
+  return ids;
+}
+
 async function main(): Promise<void> {
   // Test design (Session Environment recovery faults). Causes: C1=a real
   // container-backed Session has one closed `container_v4` durable handle;
@@ -300,14 +323,10 @@ async function main(): Promise<void> {
   ensureImage();
   const storage = mkdtempSync(path.join(tmpdir(), 'awaken-session-recovery-fault-'));
   const binary = buildBrain();
-  const preexistingContainers = new Set(
-    execFileSync(
-      'docker',
-      ['ps', '-q', '--filter', 'label=awaken.sandbox=1', '--filter', `ancestor=${IMAGE}`],
-      { encoding: 'utf8' },
-    ).trim().split(/\s+/).filter(Boolean),
-  );
+  const ownerPids = new Set<number>();
   let brain = spawnBrain(binary, storage);
+  assert.ok(brain.pid, 'initial scenario host exposes a process id');
+  ownerPids.add(brain.pid);
   const containers = new Set<string>();
   try {
     await waitForPort(PORT, 180_000, brain as any);
@@ -369,17 +388,14 @@ async function main(): Promise<void> {
     execFileSync('docker', ['rm', '-f', deleted], { stdio: 'ignore' });
 
     brain = spawnBrain(binary, storage);
+    assert.ok(brain.pid, 'restarted scenario host exposes a process id');
+    ownerPids.add(brain.pid);
     await waitForPort(PORT, 180_000, brain as any);
     for (const [name, sessionId] of cases) {
       await expectRestoreFailure(client, sessionId, name);
-      const afterFault = execFileSync(
-        'docker',
-        ['ps', '-q', '--filter', 'label=awaken.sandbox=1', '--filter', `ancestor=${IMAGE}`],
-        { encoding: 'utf8' },
-      ).trim().split(/\s+/).filter(Boolean);
+      const afterFault = ownedLiveContainers(ownerPids);
       assert.ok(
-        afterFault.every((containerId) =>
-          knownContainer(containerId, containers, preexistingContainers)),
+        afterFault.every((containerId) => knownContainer(containerId, containers)),
         `${name} recovery created an unrelated replacement container: ${afterFault}`,
       );
     }
@@ -387,13 +403,9 @@ async function main(): Promise<void> {
     // A corrupt durable identity must not be "recovered" by creating an unrelated
     // replacement container. The original four live containers remain the only
     // possible physical resources (one was stopped and one was deleted above).
-    const live = execFileSync(
-      'docker',
-      ['ps', '-q', '--filter', 'label=awaken.sandbox=1', '--filter', `ancestor=${IMAGE}`],
-      { encoding: 'utf8' },
-    ).trim().split(/\s+/).filter(Boolean);
+    const live = ownedLiveContainers(ownerPids);
     assert.ok(
-      live.every((containerId) => knownContainer(containerId, containers, preexistingContainers)),
+      live.every((containerId) => knownContainer(containerId, containers)),
       `restore failures created no replacement containers: ${live}`,
     );
 
