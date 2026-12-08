@@ -273,6 +273,32 @@ mod sandbox_observer_tests {
         assert!(resolved.ends_with("relative-sandboxes"));
     }
 
+    #[test]
+    fn all_in_one_sandbox_base_agrees_with_deployment_config_session_sandbox_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut deployment = awaken_process_startup::config::local_test_deployment_at(
+            dir.path().to_path_buf(),
+            awaken_time::system_clock(),
+        );
+        // Default local All-in-One: storage_dir = Some(data_dir), sandbox_dir = None.
+        let observer_base = resolve_stable_sandbox_base(&deployment).unwrap();
+        let executor_base = awaken_deployment_config::session_sandbox_base(&deployment.runtime);
+        assert_eq!(observer_base, dir.path().join("sandboxes"));
+        assert_eq!(executor_base, observer_base);
+
+        // Explicit absolute sandbox_dir override: both owners resolve identically.
+        let explicit = dir.path().join("archived-sandboxes");
+        deployment.runtime.sandbox_dir = Some(explicit.clone());
+        assert_eq!(
+            resolve_stable_sandbox_base(&deployment),
+            Some(explicit.clone())
+        );
+        assert_eq!(
+            awaken_deployment_config::session_sandbox_base(&deployment.runtime),
+            explicit
+        );
+    }
+
     #[tokio::test]
     async fn prepared_local_worker_shares_exclusivity_lock_and_mints_distinct_incarnations() {
         // Causes: C1 single-host AllInOne SQLite deployment invokes `local_worker_transport`;

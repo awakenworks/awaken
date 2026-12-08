@@ -877,4 +877,357 @@ mod tests {
             assert_eq!(response.status(), status, "{rule}");
         }
     }
+
+    #[tokio::test]
+    async fn environment_to_sandbox_policy_lifecycle_decision_table() {
+        // Cause/effect graph for the full Environment -> Sandbox policy boundary:
+        // C1 invalid policy authoring (empty/slash id, requests > limits, invalid idle_retention) -> 422;
+        // C2 built-in env_local GET projects eager default (200) and POST bind refuses (409);
+        // C3 disabled policy bind -> 422 with no Environment mutation;
+        // C4 trusted_host policy bound to cloud Environment or update switching self_hosted->cloud -> 422;
+        // C5 version pinning: bind v1 (on_tool_use), publish v2 (eager), env stays on v1 until explicit rebind to v2;
+        // C6 archived Environment: bind refuses (409) while GET preserves the frozen binding (200).
+        let store =
+            Arc::new(awaken_sandbox_policy_store::InMemorySandboxExecutionPolicyStore::default());
+        let envs = Arc::new(awaken_env_store::InMemoryEnvRegistry::new(
+            awaken_time::system_clock(),
+        ));
+        let catalog = Arc::new(ExecutableEnvironmentCatalog::new());
+        let application = Arc::new(EnvironmentApplication::new(
+            envs.clone(),
+            Arc::new(LocalExecutableEnvironmentRegistrar::new(catalog)),
+            store.clone(),
+        ));
+        let app = environment_extensions_router(application.clone(), Some(store.clone()));
+        let post = |uri: &str, body: serde_json::Value| {
+            Request::post(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap()
+        };
+        let get = |uri: &str| Request::get(uri).body(Body::empty()).unwrap();
+
+        // C1: invalid policy payloads fail closed with 422 before persistence.
+        for (label, payload) in [
+            ("empty id", serde_json::json!({"id": "", "config": {}})),
+            (
+                "slash id",
+                serde_json::json!({"id": "bad/id", "config": {}}),
+            ),
+            (
+                "requests > limits",
+                serde_json::json!({
+                    "id": "impossible-bounds",
+                    "config": {
+                        "requests": {"cpu_millis": 1000},
+                        "limits": {"cpu_millis": 250}
+                    }
+                }),
+            ),
+            (
+                "invalid idle_retention",
+                serde_json::json!({
+                    "id": "bad-retention",
+                    "config": {},
+                    "idle_retention": {
+                        "mode": "checkpoint_and_release",
+                        "checkpoint_after_secs": 60,
+                        "retention_secs": 30,
+                        "max_checkpoint_bytes": 1024,
+                        "max_checkpoint_duration_secs": 10,
+                        "checkpoint_format": "awaken-fs-tar-v1"
+                    }
+                }),
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(post("/v1/awaken/sandbox-execution-policies", payload))
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "C1 {label}"
+            );
+        }
+
+        // C2: built-in env_local projects eager default and refuses policy mutation.
+        let local_get = app
+            .clone()
+            .oneshot(get(
+                "/v1/awaken/environments/env_local/sandbox-execution-policy",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(local_get.status(), StatusCode::OK, "C2 GET env_local");
+        let local_body: SandboxPolicyBindingOutput =
+            serde_json::from_slice(&to_bytes(local_get.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            local_body,
+            SandboxPolicyBindingOutput {
+                environment_id: "env_local".into(),
+                policy_id: None,
+                version: None,
+                provisioning: awaken_provisioning_contract::SandboxProvisioning::Eager,
+            }
+        );
+
+        // Create active v1 (on_tool_use), disabled policy, and trusted_host policy.
+        for (label, payload) in [
+            (
+                "v1 lazy",
+                serde_json::json!({
+                    "id": "lifecycle-policy",
+                    "config": {"isolation": "namespace"},
+                    "provisioning": "on_tool_use"
+                }),
+            ),
+            (
+                "disabled",
+                serde_json::json!({
+                    "id": "disabled-policy",
+                    "config": {},
+                    "disabled": true
+                }),
+            ),
+            (
+                "trusted host",
+                serde_json::json!({
+                    "id": "trusted-only",
+                    "config": {"isolation": "workdir", "host_access": "trusted_host"}
+                }),
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(post("/v1/awaken/sandbox-execution-policies", payload))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::CREATED, "seed {label}");
+        }
+
+        let local_bind = app
+            .clone()
+            .oneshot(post(
+                "/v1/awaken/environments/env_local/sandbox-execution-policy",
+                serde_json::json!({"policy_id": "lifecycle-policy", "version": 1}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            local_bind.status(),
+            StatusCode::CONFLICT,
+            "C2 bind env_local"
+        );
+
+        // Create one self-hosted and one cloud Environment.
+        let self_hosted_env = application
+            .create(awaken_environment_contract::CreateEnvironmentCommand {
+                command_id: "cmd-sh".into(),
+                name: "self-hosted".into(),
+                description: None,
+                metadata: Default::default(),
+                scope: None,
+                config: awaken_environment_contract::EnvironmentConfig::SelfHosted,
+                sandbox_policy: None,
+            })
+            .await
+            .unwrap();
+        let cloud_env = application
+            .create(awaken_environment_contract::CreateEnvironmentCommand {
+                command_id: "cmd-cloud".into(),
+                name: "cloud".into(),
+                description: None,
+                metadata: Default::default(),
+                scope: None,
+                config: awaken_environment_contract::EnvironmentConfig::Cloud {
+                    networking: awaken_environment_contract::EnvironmentNetworking::Unrestricted {},
+                    packages: Default::default(),
+                },
+                sandbox_policy: None,
+            })
+            .await
+            .unwrap();
+
+        // C3: disabled policy cannot be bound.
+        let disabled_bind = app
+            .clone()
+            .oneshot(post(
+                &format!(
+                    "/v1/awaken/environments/{}/sandbox-execution-policy",
+                    self_hosted_env.id
+                ),
+                serde_json::json!({"policy_id": "disabled-policy", "version": 1}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            disabled_bind.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "C3 disabled policy"
+        );
+
+        // C4: trusted_host cannot bind to cloud, and self_hosted+trusted_host cannot switch to cloud.
+        let cloud_trusted = app
+            .clone()
+            .oneshot(post(
+                &format!(
+                    "/v1/awaken/environments/{}/sandbox-execution-policy",
+                    cloud_env.id
+                ),
+                serde_json::json!({"policy_id": "trusted-only", "version": 1}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            cloud_trusted.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "C4 cloud + trusted_host bind"
+        );
+        let sh_trusted = app
+            .clone()
+            .oneshot(post(
+                &format!(
+                    "/v1/awaken/environments/{}/sandbox-execution-policy",
+                    self_hosted_env.id
+                ),
+                serde_json::json!({"policy_id": "trusted-only", "version": 1}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            sh_trusted.status(),
+            StatusCode::OK,
+            "C4 self_hosted + trusted_host bind"
+        );
+        let switch_to_cloud = application
+            .update(
+                &self_hosted_env.id,
+                awaken_environment_contract::EnvUpdate {
+                    config: Some(awaken_environment_contract::EnvironmentConfigMutation::Replace(
+                        awaken_environment_contract::EnvironmentConfig::Cloud {
+                            networking:
+                                awaken_environment_contract::EnvironmentNetworking::Unrestricted {},
+                            packages: Default::default(),
+                        },
+                    )),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                switch_to_cloud,
+                Err(EnvironmentApplicationError::Policy(
+                    SandboxExecutionPolicyError::Invalid(_)
+                ))
+            ),
+            "C4 switching self_hosted+trusted_host to cloud must fail closed: {switch_to_cloud:?}"
+        );
+
+        // C5: pin v1 (on_tool_use), publish v2 (eager), confirm pin stays v1 until rebind.
+        let bind_v1 = app
+            .clone()
+            .oneshot(post(
+                &format!(
+                    "/v1/awaken/environments/{}/sandbox-execution-policy",
+                    self_hosted_env.id
+                ),
+                serde_json::json!({"policy_id": "lifecycle-policy", "version": 1}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(bind_v1.status(), StatusCode::OK, "C5 bind v1");
+        let publish_v2 = app
+            .clone()
+            .oneshot(post(
+                "/v1/awaken/sandbox-execution-policies/lifecycle-policy/versions",
+                serde_json::json!({
+                    "expected_current": 1,
+                    "config": {"isolation": "namespace", "limits": {"cpu_millis": 500}},
+                    "provisioning": "eager"
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(publish_v2.status(), StatusCode::OK, "C5 publish v2");
+        let pinned_v1: SandboxPolicyBindingOutput = serde_json::from_slice(
+            &to_bytes(
+                app.clone()
+                    .oneshot(get(&format!(
+                        "/v1/awaken/environments/{}/sandbox-execution-policy",
+                        self_hosted_env.id
+                    )))
+                    .await
+                    .unwrap()
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pinned_v1.version, Some(1), "C5 stays pinned at v1");
+        assert_eq!(
+            pinned_v1.provisioning,
+            awaken_provisioning_contract::SandboxProvisioning::OnToolUse
+        );
+
+        let rebind_v2 = app
+            .clone()
+            .oneshot(post(
+                &format!(
+                    "/v1/awaken/environments/{}/sandbox-execution-policy",
+                    self_hosted_env.id
+                ),
+                serde_json::json!({"policy_id": "lifecycle-policy", "version": 2}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rebind_v2.status(), StatusCode::OK, "C5 rebind v2");
+        let projected_v2: SandboxPolicyBindingOutput =
+            serde_json::from_slice(&to_bytes(rebind_v2.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(projected_v2.version, Some(2));
+        assert_eq!(
+            projected_v2.provisioning,
+            awaken_provisioning_contract::SandboxProvisioning::Eager
+        );
+
+        // C6: archive freezes binding — further rebinds return 409 while GET stays readable.
+        application.archive(&self_hosted_env.id).await.unwrap();
+        let archived_bind = app
+            .clone()
+            .oneshot(post(
+                &format!(
+                    "/v1/awaken/environments/{}/sandbox-execution-policy",
+                    self_hosted_env.id
+                ),
+                serde_json::json!({"policy_id": "lifecycle-policy", "version": 1}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            archived_bind.status(),
+            StatusCode::CONFLICT,
+            "C6 archived bind"
+        );
+        let archived_get = app
+            .oneshot(get(&format!(
+                "/v1/awaken/environments/{}/sandbox-execution-policy",
+                self_hosted_env.id
+            )))
+            .await
+            .unwrap();
+        assert_eq!(archived_get.status(), StatusCode::OK, "C6 archived GET");
+        let archived_binding: SandboxPolicyBindingOutput = serde_json::from_slice(
+            &to_bytes(archived_get.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(archived_binding.version, Some(2), "C6 archived retains v2");
+    }
 }

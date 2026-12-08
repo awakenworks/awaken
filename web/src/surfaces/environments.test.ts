@@ -1,7 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { ApiClientError } from "../lib/api/client";
 import { readFileSync } from "node:fs";
-import { buildDeferredSandboxPolicy, buildEnvironmentConfig, buildEnvironmentUpdateConfig, isolationLabel, networkingLabel, environmentCommandNeedsRead } from "./environments";
+import {
+  buildDeferredSandboxPolicy,
+  buildEnvironmentConfig,
+  buildEnvironmentUpdateConfig,
+  canMutateEnvironment,
+  environmentCommandNeedsRead,
+  isolationLabel,
+  networkingLabel,
+  normalizeEnvironmentName,
+  resolveEnvironmentProvisioning,
+} from "./environments";
 
 const environmentSource = readFileSync(new URL("./environments.tsx", import.meta.url), "utf8");
 
@@ -91,5 +101,34 @@ describe("unkeyed Environment recovery", () => {
     const committed = new ApiClientError(409, "conflict", "detail");
     committed.environmentCommit = { id: "env_original" };
     expect(environmentCommandNeedsRead(committed)).toBe(true);
+  });
+});
+
+describe("Environment-to-Sandbox UI state guards", () => {
+  it("resets deferred Sandbox provisioning when switching placement back to cloud", () => {
+    expect(resolveEnvironmentProvisioning("self_hosted", "on_tool_use")).toBe("on_tool_use");
+    expect(resolveEnvironmentProvisioning("self_hosted", "eager")).toBe("eager");
+    expect(resolveEnvironmentProvisioning("cloud", "on_tool_use")).toBe("eager");
+    expect(resolveEnvironmentProvisioning("cloud", "eager")).toBe("eager");
+  });
+
+  it("normalizes blank and whitespace-only names to a safe fallback", () => {
+    expect(normalizeEnvironmentName("")).toBe("environment");
+    expect(normalizeEnvironmentName("   \t  ")).toBe("environment");
+    expect(normalizeEnvironmentName("  prod-sandbox  ")).toBe("prod-sandbox");
+    expect(normalizeEnvironmentName("   ", "existing")).toBe("existing");
+  });
+
+  it("blocks mutation actions on built-in env_local and archived Environments", () => {
+    expect(canMutateEnvironment({ id: "env_local", archived_at: null })).toBe(false);
+    expect(canMutateEnvironment({ id: "env_1", archived_at: "2026-12-09T00:00:00Z" })).toBe(false);
+    expect(canMutateEnvironment({ id: "env_1", archived_at: null })).toBe(true);
+  });
+
+  it("wires placement reset, built-in archive guard, and SandboxTiming visibility in EditModal", () => {
+    expect(environmentSource).toContain("handlePlacementChange");
+    expect(environmentSource).toContain("BUILTIN_LOCAL_ENVIRONMENT_ID");
+    expect(environmentSource).toContain("Local · built-in");
+    expect(environmentSource).toContain("<SandboxTiming id={environment.id} />");
   });
 });
