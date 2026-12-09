@@ -73,6 +73,17 @@ pub(super) async fn export_from_postgres_urls(
     result
 }
 
+/// Open a PostgreSQL `REPEATABLE READ READ ONLY` transaction so every schema
+/// query, workspace binding read, skill scan, and table export against one
+/// database reads from a single consistent MVCC snapshot.
+pub(super) async fn begin_pg_export_snapshot_tx(
+    pool: &sqlx::PgPool,
+) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, String> {
+    pool.begin_with("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await
+        .map_err(|error| format!("begin REPEATABLE READ snapshot tx on PostgreSQL: {error}"))
+}
+
 /// Core PostgreSQL + `ObjectFileStore` export over caller-owned pools (constant-memory streaming).
 pub(super) async fn export_from_postgres_pools(
     pools: &BTreeMap<String, sqlx::PgPool>,
@@ -89,11 +100,12 @@ pub(super) async fn export_from_postgres_pools(
     let mut platform_workspace_id: Option<String> = None;
 
     for pool in pools.values() {
-        let schema = inspect_pg_schema(pool).await?;
+        let mut tx = begin_pg_export_snapshot_tx(pool).await?;
+        let schema = inspect_pg_schema(&mut *tx).await?;
 
         // Read authoritative platform_workspace_id from awaken_installation_binding if present.
         if schema.contains_key("awaken_installation_binding")
-            && let Some(bound_ws) = read_pg_bound_workspace_id(pool).await?
+            && let Some(bound_ws) = read_pg_bound_workspace_id(&mut *tx).await?
         {
             if let Some(existing) = &platform_workspace_id {
                 if existing != &bound_ws {
@@ -111,7 +123,7 @@ pub(super) async fn export_from_postgres_pools(
             let mut row_stream = sqlx::query(
                 "SELECT workspace_id, id, data FROM skill_store_aggregate ORDER BY workspace_id, id",
             )
-            .fetch(pool);
+            .fetch(&mut *tx);
             while let Some(row) = row_stream
                 .try_next()
                 .await
@@ -164,9 +176,13 @@ pub(super) async fn export_from_postgres_pools(
             if col_infos.is_empty() {
                 continue;
             }
-            let entry = export_pg_table(pool, table, &col_infos, &mut writer).await?;
+            let entry = export_pg_table(&mut tx, table, &col_infos, &mut writer).await?;
             table_entries.push(entry);
         }
+
+        tx.commit().await.map_err(|error| {
+            format!("commit REPEATABLE READ snapshot tx on PostgreSQL: {error}")
+        })?;
     }
 
     // Export external ObjectFileStore blobs one blob at a time (FM3 bidirectional support).
@@ -220,6 +236,7 @@ pub(super) async fn export_from_postgres_pools(
     if json {
         return serde_json::to_string_pretty(&serde_json::json!({
             "source_backend": "postgres",
+            "snapshot_isolation": "repeatable_read_read_only",
             "output": output,
             "platform_workspace_id": platform_workspace_id,
             "tables": table_entries.len(),
@@ -232,7 +249,7 @@ pub(super) async fn export_from_postgres_pools(
     }
 
     Ok(format!(
-        "Exported portable logical snapshot to {}\n  source        : postgres\n  workspace id  : {}\n  tables        : {}\n  rows          : {}\n  skills        : {}\n  object blobs  : {}",
+        "Exported portable logical snapshot to {}\n  source        : postgres\n  snapshot      : repeatable read read-only MVCC transaction\n  workspace id  : {}\n  tables        : {}\n  rows          : {}\n  skills        : {}\n  object blobs  : {}",
         output.display(),
         platform_workspace_id.as_deref().unwrap_or("(none)"),
         table_entries.len(),
@@ -243,7 +260,7 @@ pub(super) async fn export_from_postgres_pools(
 }
 
 async fn export_pg_table(
-    pool: &sqlx::PgPool,
+    conn: &mut sqlx::PgConnection,
     table: &str,
     col_infos: &[&PgColumnInfo],
     writer: &mut ExportArchiveWriter,
@@ -272,7 +289,7 @@ async fn export_pg_table(
     let mut row_count = 0u64;
     {
         // Audited: table and column names verified directly against `information_schema.columns`.
-        let mut row_stream = sqlx::query(sqlx::AssertSqlSafe(select_sql)).fetch(pool);
+        let mut row_stream = sqlx::query(sqlx::AssertSqlSafe(select_sql)).fetch(conn);
         while let Some(row) = row_stream
             .try_next()
             .await
@@ -1010,11 +1027,14 @@ pub(super) fn verify_pg_workspace_binding(
     Ok(())
 }
 
-async fn read_pg_bound_workspace_id(pool: &sqlx::PgPool) -> Result<Option<String>, String> {
+async fn read_pg_bound_workspace_id<'e, E>(executor: E) -> Result<Option<String>, String>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     let rows = sqlx::query(
         "SELECT platform_workspace_id FROM awaken_installation_binding ORDER BY singleton",
     )
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await
     .map_err(|error| format!("read awaken_installation_binding: {error}"))?;
     if rows.len() > 1 {
@@ -1038,16 +1058,19 @@ async fn close_pg_pools(pools: BTreeMap<String, sqlx::PgPool>) {
     }
 }
 
-async fn inspect_pg_schema(
-    pool: &sqlx::PgPool,
-) -> Result<BTreeMap<String, BTreeMap<String, PgColumnInfo>>, String> {
+async fn inspect_pg_schema<'e, E>(
+    executor: E,
+) -> Result<BTreeMap<String, BTreeMap<String, PgColumnInfo>>, String>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     let rows = sqlx::query(
         "SELECT table_name, column_name, data_type, udt_name, is_nullable, is_identity \
          FROM information_schema.columns \
          WHERE table_schema = current_schema() \
          ORDER BY table_name, ordinal_position",
     )
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await
     .map_err(|error| format!("inspect PostgreSQL information_schema.columns: {error}"))?;
 

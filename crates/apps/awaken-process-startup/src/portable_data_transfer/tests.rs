@@ -1008,7 +1008,62 @@ async fn live_postgres_bidirectional_transfer_with_object_file_store_and_fm5_fm7
     .unwrap_err();
     assert!(dup_err.starts_with("target_not_empty:"), "{dup_err}");
 
-    // 7. Reverse export: PostgreSQL + ObjectFileStore -> portable zip -> SQLite Layout v2!
+    // 7. Verify REPEATABLE READ READ ONLY MVCC snapshot isolation on PostgreSQL directly,
+    // then run reverse export: PostgreSQL + ObjectFileStore -> portable zip -> SQLite Layout v2!
+    {
+        sqlx::query("CREATE TEMP TABLE IF NOT EXISTS _noop_check (id INT)")
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        let mut snap_tx = postgres_io::begin_pg_export_snapshot_tx(&pg_pool)
+            .await
+            .unwrap();
+        let isolation: String = sqlx::query_scalar("SHOW transaction_isolation")
+            .fetch_one(&mut *snap_tx)
+            .await
+            .unwrap();
+        let read_only: String = sqlx::query_scalar("SHOW transaction_read_only")
+            .fetch_one(&mut *snap_tx)
+            .await
+            .unwrap();
+        assert_eq!(isolation, "repeatable read");
+        assert_eq!(read_only, "on");
+
+        let count_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM file_store_blob")
+            .fetch_one(&mut *snap_tx)
+            .await
+            .unwrap();
+        // Concurrent writer commits outside the snapshot tx; snapshot must not observe it.
+        sqlx::query("INSERT INTO file_store_blob (id, bytes, size) VALUES ($1, $2, $3)")
+            .bind("concurrent_mvcc_probe_blob")
+            .bind(&b"probe"[..])
+            .bind(5_i64)
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+        let count_in_snap: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM file_store_blob")
+            .fetch_one(&mut *snap_tx)
+            .await
+            .unwrap();
+        assert_eq!(
+            count_in_snap, count_before,
+            "REPEATABLE READ snapshot must isolate concurrent committed writes"
+        );
+        // Read-only enforcement: writing inside snapshot tx must fail closed.
+        assert!(
+            sqlx::query("DELETE FROM file_store_blob WHERE id = 'concurrent_mvcc_probe_blob'")
+                .execute(&mut *snap_tx)
+                .await
+                .is_err()
+        );
+        snap_tx.rollback().await.unwrap();
+        sqlx::query("DELETE FROM file_store_blob WHERE id = $1")
+            .bind("concurrent_mvcc_probe_blob")
+            .execute(&pg_pool)
+            .await
+            .unwrap();
+    }
+
     let pg_exported = export_from_postgres_pools(
         &pools_map,
         Some(object_store_port.clone()),
@@ -1020,6 +1075,10 @@ async fn live_postgres_bidirectional_transfer_with_object_file_store_and_fm5_fm7
     .unwrap();
     assert!(pg_exported.contains("\"object_blobs\": 1"), "{pg_exported}");
     assert!(pg_exported.contains("\"skills\": 1"), "{pg_exported}");
+    assert!(
+        pg_exported.contains("\"snapshot_isolation\": \"repeatable_read_read_only\""),
+        "PG export must run in REPEATABLE READ READ ONLY snapshot tx: {pg_exported}"
+    );
 
     import_portable_data(
         &pg_export_zip,
