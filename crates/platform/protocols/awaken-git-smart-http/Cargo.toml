@@ -1,0 +1,44 @@
+[package]
+name = "awaken-git-smart-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared Git Smart-HTTP proxy protocol, pkt-line ref fence, remote/local backends, and bare-repository atomic merge_cas with per-branch merge queue"
+
+[lints]
+workspace = true
+
+[package.metadata.awaken]
+context = "protocol"
+product = "platform"
+bounded_context = "protocols"
+layer = "interface"
+authority = "git-smart-http"
+separation = "protocol"
+protocol = "git-smart-http"
+
+[features]
+default = ["axum-router", "remote-http", "local-bare"]
+axum-router = ["dep:axum", "dep:base64", "dep:bytes", "dep:http"]
+remote-http = ["dep:awaken-outbound-http", "dep:reqwest", "dep:bytes"]
+local-bare = ["dep:serde_json", "dep:bytes"]
+
+[dependencies]
+async-trait.workspace = true
+awaken-outbound-http = { workspace = true, optional = true }
+awaken-sync.workspace = true
+awaken-time.workspace = true
+axum = { workspace = true, optional = true }
+base64 = { version = "0.22", optional = true }
+bytes = { version = "1", optional = true }
+getrandom = "0.2"
+http = { version = "1", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, optional = true }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["process", "io-util", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }

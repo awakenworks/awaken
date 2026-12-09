@@ -42,6 +42,10 @@ deny = [
         # The MCP relay is a reverse proxy: it forwards a caller-chosen method,
         # header set and raw body, none of which the JSON client models.
         "awaken-session-mcp",
+        # The Git Smart-HTTP proxy forwards binary pack bodies and Git-specific
+        # content-types (`application/x-git-*-request`); construction still uses
+        # the authority's `awaken_outbound_http::rustls_client_builder`.
+        "awaken-git-smart-http",
         # Second transport authority, for the Worker-to-Coordinator plane: owns
         # the signed `RequestBuilder` seam and the private-CA client, and takes
         # its provider selection from awaken-outbound-http.

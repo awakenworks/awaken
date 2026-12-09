@@ -1837,6 +1837,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "awaken-git-smart-http"
+version = "1.0.0"
+dependencies = [
+ "async-trait",
+ "awaken-outbound-http",
+ "awaken-sync",
+ "awaken-time",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "getrandom 0.2.17",
+ "http",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "awaken-iam-client"
 version = "0.2.0-dev"
 source = "git+https://github.com/awakenworks/awaken-iam.git?rev=fdf329dbc56a4be99370486d886e4a0bbe157ec7#fdf329dbc56a4be99370486d886e4a0bbe157ec7"
