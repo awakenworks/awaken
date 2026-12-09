@@ -1191,6 +1191,10 @@ async function main() {
       created_at_unix_ms: Date.now(), expires_at_unix_ms: Date.now() + 3_600_000, retired: false,
     }));
     fs.writeFileSync(path.join(expiredDir, 'cp-corrupt.meta.json'), '{not-json');
+    fs.writeFileSync(path.join(expiredDir, 'cp-orphan.meta.json'), JSON.stringify({
+      schema: 1, digest: 'abc', metadata_digest: 'def', size_bytes: 10,
+      created_at_unix_ms: Date.now(), expires_at_unix_ms: Date.now() + 3_600_000, retired: false,
+    }));
     fs.writeFileSync(path.join(expiredDir, 'abandoned.tmp.99999.0'), 'stale-legacy-tmp');
     fs.writeFileSync(path.join(expiredDir, '.cp-live.99999.0.tmp'), 'stale-atomic-write-tmp');
     const staleRuntimeFile = path.join(v1Dir, 'runtime', 'stale-scratch.tmp');
@@ -1203,13 +1207,17 @@ async function main() {
       runAwaken(bin, home, ['data', 'prune', '--dry-run', '--json', '--older-than-days', '0', '--data-dir', v1Dir]),
       'offline prune dry-run',
     ).stdout);
-    assert.ok(pruneDry.pruned_checkpoints >= 2, `expected expired+retired checkpoints in dry-run: ${JSON.stringify(pruneDry)}`);
+    assert.ok(pruneDry.pruned_checkpoints >= 4, `expected expired+retired+corrupt+orphan checkpoints in dry-run: ${JSON.stringify(pruneDry)}`);
     const pruneReal = JSON.parse(assertOk(
       runAwaken(bin, home, ['data', 'prune', '--json', '--older-than-days=0', `--data-dir=${v1Dir}`]),
       'offline prune real json',
     ).stdout);
-    assert.ok(pruneReal.pruned_checkpoints >= 2);
+    assert.ok(pruneReal.pruned_checkpoints >= 4, `expected expired+retired+corrupt+orphan reclaimed: ${JSON.stringify(pruneReal)}`);
     assert.equal(fs.existsSync(path.join(expiredDir, 'cp-expired')), false, 'expired checkpoint deleted');
+    assert.equal(fs.existsSync(path.join(expiredDir, 'cp-corrupt.meta.json')), false, 'corrupt checkpoint sidecar self-healed');
+    assert.equal(fs.existsSync(path.join(expiredDir, 'cp-orphan.meta.json')), false, 'orphan checkpoint sidecar self-healed');
+    assert.equal(fs.existsSync(path.join(expiredDir, 'cp-live')), true, 'healthy live checkpoint payload preserved');
+    assert.equal(fs.existsSync(path.join(expiredDir, 'cp-live.meta.json')), true, 'healthy live checkpoint sidecar preserved');
     assert.equal(fs.existsSync(path.join(expiredDir, 'abandoned.tmp.99999.0')), false, 'legacy .tmp. deleted');
     assert.equal(fs.existsSync(path.join(expiredDir, '.cp-live.99999.0.tmp')), false, 'FM8 atomic_write .tmp deleted');
     assertOk(

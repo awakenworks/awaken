@@ -68,7 +68,7 @@ impl FsCheckpointStore {
                 } else if path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(is_stale_temp_name)
+                    .is_some_and(awaken_deployment_config::is_stale_checkpoint_temp_name)
                     && std::fs::remove_file(&path).is_ok()
                 {
                     *removed += 1;
@@ -116,10 +116,6 @@ impl FsCheckpointStore {
             )),
         }
     }
-}
-
-fn is_stale_temp_name(name: &str) -> bool {
-    (name.starts_with('.') && name.ends_with(".tmp")) || name.contains(".tmp.")
 }
 
 fn is_digest_id(value: &str) -> bool {

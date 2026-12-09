@@ -247,10 +247,6 @@ fn count_immediate_dirs(dir: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-fn is_stale_checkpoint_temp_name(name: &str) -> bool {
-    (name.starts_with('.') && name.ends_with(".tmp")) || name.contains(".tmp.")
-}
-
 fn count_checkpoint_meta(dir: &Path) -> (u64, u64) {
     let mut count = 0u64;
     let mut bytes = 0u64;
@@ -268,16 +264,17 @@ fn count_checkpoint_meta(dir: &Path) -> (u64, u64) {
                 stack.push(path);
             } else if meta.is_file() {
                 bytes = bytes.saturating_add(meta.len());
-                if path
+                if let Some(stem) = path
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.ends_with(".meta.json"))
+                    .and_then(|name| name.strip_suffix(".meta.json"))
                 {
-                    let retired = fs::read(&path)
-                        .ok()
-                        .and_then(|raw| serde_json::from_slice::<CheckpointMetaView>(&raw).ok())
-                        .is_some_and(|view| view.retired);
-                    if !retired {
+                    let live = path.with_file_name(stem).is_file()
+                        && fs::read(&path)
+                            .ok()
+                            .and_then(|raw| serde_json::from_slice::<CheckpointMetaView>(&raw).ok())
+                            .is_some_and(|view| !view.retired);
+                    if live {
                         count += 1;
                     }
                 }
@@ -833,15 +830,20 @@ async fn prune_data(
             let Some(stem) = name.strip_suffix(".meta.json") else {
                 continue;
             };
-            let Ok(raw) = fs::read(&path) else {
-                continue;
+            let payload = path.with_file_name(stem);
+            let payload_present = payload.is_file();
+            let prunable = match fs::read(&path)
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<CheckpointMetaView>(&raw).ok())
+            {
+                Some(parsed) => {
+                    let expired =
+                        parsed.expires_at_unix_ms > 0 && parsed.expires_at_unix_ms <= now_ms;
+                    parsed.retired || expired || !payload_present
+                }
+                None => true,
             };
-            let Ok(parsed) = serde_json::from_slice::<CheckpointMetaView>(&raw) else {
-                continue;
-            };
-            let expired = parsed.expires_at_unix_ms > 0 && parsed.expires_at_unix_ms <= now_ms;
-            if parsed.retired || expired {
-                let payload = path.with_file_name(stem);
+            if prunable {
                 let bytes = file_size(&path) + file_size(&payload);
                 pruned_checkpoints += 1;
                 reclaimed_checkpoint_bytes = reclaimed_checkpoint_bytes.saturating_add(bytes);
@@ -870,7 +872,7 @@ async fn prune_data(
                         } else if path
                             .file_name()
                             .and_then(|n| n.to_str())
-                            .is_some_and(is_stale_checkpoint_temp_name)
+                            .is_some_and(awaken_deployment_config::is_stale_checkpoint_temp_name)
                         {
                             let _ = fs::remove_file(&path);
                         }
@@ -1498,6 +1500,70 @@ mod tests {
         assert!(cp_dir.join("active").is_file());
         assert!(!aux.exists());
         assert!(sbx.join("important.txt").is_file());
+        assert_eq!(count_checkpoint_meta(&layout.checkpoints_dir()).0, 1);
+    }
+
+    #[tokio::test]
+    async fn prune_reclaims_orphan_and_corrupt_checkpoint_sidecars_and_status_excludes_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = LocalDataLayout::new(dir.path(), LayoutVersion::V2Structured);
+        layout.ensure_directories().unwrap();
+
+        let cp_dir = layout.checkpoints_dir().join("v1/scopes/heal");
+        fs::create_dir_all(&cp_dir).unwrap();
+
+        // 1. Healthy live checkpoint (must be counted and preserved).
+        fs::write(cp_dir.join("active"), b"live-bytes").unwrap();
+        fs::write(
+            cp_dir.join("active.meta.json"),
+            r#"{"expires_at_unix_ms": 99999, "retired": false}"#,
+        )
+        .unwrap();
+
+        // 2. Orphan sidecar: unexpired, non-retired, but payload is missing.
+        let orphan_meta = cp_dir.join("orphan.meta.json");
+        fs::write(
+            &orphan_meta,
+            r#"{"expires_at_unix_ms": 99999, "retired": false}"#,
+        )
+        .unwrap();
+
+        // 3. Corrupt sidecar with leftover payload.
+        let corrupt_payload = cp_dir.join("corrupt");
+        let corrupt_meta = cp_dir.join("corrupt.meta.json");
+        fs::write(&corrupt_payload, b"unverified-payload").unwrap();
+        fs::write(&corrupt_meta, b"{not-valid-json").unwrap();
+
+        // 4. Corrupt sidecar without payload.
+        let corrupt_only_meta = cp_dir.join("corrupt_only.meta.json");
+        fs::write(&corrupt_only_meta, b"truncated").unwrap();
+
+        // Status must count only live non-retired checkpoints with valid metadata + payload.
+        assert_eq!(count_checkpoint_meta(&layout.checkpoints_dir()).0, 1);
+
+        // Dry-run counts all 3 broken sidecars without mutating disk.
+        let dry = prune_data(&layout, true, 30, true, 10_000).await.unwrap();
+        assert!(
+            dry.contains("\"pruned_checkpoints\": 3"),
+            "dry-run must report 3 prunable orphan/corrupt checkpoints: {dry}"
+        );
+        assert!(orphan_meta.is_file());
+        assert!(corrupt_meta.is_file());
+        assert!(corrupt_payload.is_file());
+        assert!(corrupt_only_meta.is_file());
+
+        // Real prune self-heals all 3 broken sidecars while preserving the healthy checkpoint.
+        let real = prune_data(&layout, false, 30, true, 10_000).await.unwrap();
+        assert!(
+            real.contains("\"pruned_checkpoints\": 3"),
+            "real prune must reclaim 3 orphan/corrupt checkpoints: {real}"
+        );
+        assert!(!orphan_meta.exists());
+        assert!(!corrupt_meta.exists());
+        assert!(!corrupt_payload.exists());
+        assert!(!corrupt_only_meta.exists());
+        assert!(cp_dir.join("active").is_file());
+        assert!(cp_dir.join("active.meta.json").is_file());
         assert_eq!(count_checkpoint_meta(&layout.checkpoints_dir()).0, 1);
     }
 

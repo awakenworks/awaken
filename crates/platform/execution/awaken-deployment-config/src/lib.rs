@@ -39,6 +39,14 @@ pub fn mint_local_workspace() -> String {
     format!("workspace_local_{:x}_{nonce}", std::process::id())
 }
 
+/// Return `true` when `name` is a crashed staging temporary filename produced
+/// by local filesystem checkpoint writes (`.{target}.{pid}.{seq}.tmp` or legacy
+/// `*.tmp.*`), and must never match committed payloads or `.meta.json` sidecars.
+#[must_use]
+pub fn is_stale_checkpoint_temp_name(name: &str) -> bool {
+    (name.starts_with('.') && name.ends_with(".tmp")) || name.contains(".tmp.")
+}
+
 mod coordinator_storage;
 mod execution_topology;
 mod process_environment;
@@ -1498,5 +1506,14 @@ mod tests {
             cfg.durable_needs_persistence_error(false).is_some(),
             "a postgres COMMIT store must not be mistaken for a persistent DISPATCH queue"
         );
+    }
+
+    #[test]
+    fn stale_checkpoint_temp_name_matches_atomic_and_legacy_staging_files_only() {
+        assert!(is_stale_checkpoint_temp_name(".abc123.42.0.tmp"));
+        assert!(is_stale_checkpoint_temp_name("abc123.tmp.42.0"));
+        assert!(!is_stale_checkpoint_temp_name("abc123"));
+        assert!(!is_stale_checkpoint_temp_name("abc123.meta.json"));
+        assert!(!is_stale_checkpoint_temp_name("checkpoint.tmp"));
     }
 }
