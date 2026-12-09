@@ -6,6 +6,14 @@
 //! Shared filesystem durability. Directory flush remains available by default;
 //! the original native filesystem component is enabled only by `native-fs`.
 
+#[cfg(feature = "local-file-url")]
+mod local_file_url;
+#[cfg(feature = "local-file-url")]
+pub use local_file_url::{
+    LocalFileUrlError, parse_local_file_url, resolve_local_file_url_within_allowed_roots,
+    resolve_path_within_allowed_roots,
+};
+
 // Native capability selection is compile-time only. An original FS consumer
 // requests native-fs in its dependency; no missing-feature runtime fallback.
 #[cfg(feature = "native-fs")]

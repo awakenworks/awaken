@@ -111,6 +111,7 @@ EXTERNAL_PROTOCOLS: dict[str, str] = {
     "mcp": "Model Context Protocol",
     "managed-agents": "Anthropic Managed Agents API",
     "awaken-http": "Awaken HTTP extensions under /v1/awaken",
+    "git-smart-http": "Git Smart-HTTP transfer protocol",
 }
 
 # Crates without a checkable reason when the rule was adopted. Only shrinks.

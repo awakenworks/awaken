@@ -85,6 +85,7 @@ awaken-protocol-mcp = { path = "crates/sdk/protocols/awaken-protocol-mcp", versi
 awaken-protocol-ag-ui = { path = "crates/sdk/protocols/awaken-protocol-ag-ui", version = "1.0.0" }
 awaken-protocol-ai-sdk = { path = "crates/sdk/protocols/awaken-protocol-ai-sdk", version = "1.0.0" }
 awaken-environment-command-headers = { path = "crates/platform/protocols/awaken-environment-command-headers" }
+awaken-git-smart-http = { path = "crates/platform/protocols/awaken-git-smart-http" }
 awaken-protocol-managed = { path = "crates/platform/protocols/awaken-protocol-managed" }
 awaken-protocol-managed-testkit = { path = "crates/devtools/awaken-protocol-managed-testkit" }
 awaken-session-executor-testkit = { path = "crates/devtools/awaken-session-executor-testkit", default-features = false }

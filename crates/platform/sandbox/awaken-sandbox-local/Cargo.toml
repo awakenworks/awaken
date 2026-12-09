@@ -28,7 +28,7 @@ awaken-session-environment-contract.workspace = true
 awaken-provisioning-contract.workspace = true
 awaken-resource-contract.workspace = true
 awaken-local-process.workspace = true
-awaken-fs-durability = { workspace = true, features = ["native-fs"] }
+awaken-fs-durability = { workspace = true, features = ["native-fs", "local-file-url"] }
 awaken-agent-channel.workspace = true
 awaken-sandbox-control.workspace = true
 awaken-sandbox-control-transport.workspace = true
