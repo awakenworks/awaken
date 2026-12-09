@@ -23,7 +23,9 @@
 //! lives here, beneath the caller's exact realization plan. It owns no push policy, remote-write
 //! selection, CAS classification, receipt, queue, or durable state.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
+
+use awaken_fs_durability::{LocalFileUrlError, resolve_local_file_url_within_allowed_roots};
 
 use crate::SandboxError;
 
@@ -51,60 +53,22 @@ pub(super) fn validate_local_bare_repository_url(
     url: &str,
     allowed_roots: &[PathBuf],
 ) -> Result<PathBuf, SandboxError> {
-    if allowed_roots.is_empty() {
-        return Err(SandboxError::invalid(
-            "local file:// repository transport is disabled unless allowed_local_repository_roots is configured",
-        ));
-    }
-    if url.bytes().any(|byte| byte.is_ascii_whitespace()) {
-        return Err(SandboxError::invalid(
-            "local repository URL must not contain whitespace",
-        ));
-    }
-    let parsed = url::Url::parse(url).map_err(|_| {
-        SandboxError::invalid("local repository transport must be a valid file:// URL")
-    })?;
-    if parsed.scheme() != "file"
-        || parsed.host().is_some()
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return Err(SandboxError::invalid(
-            "local repository URL must be a bare file:/// path without host, userinfo, query, or fragment",
-        ));
-    }
-    let path = parsed.to_file_path().map_err(|()| {
-        SandboxError::invalid("local repository file:// URL did not resolve to a local path")
-    })?;
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|component| matches!(component, Component::ParentDir))
-    {
-        return Err(SandboxError::invalid(
-            "local repository path must be absolute and contain no parent traversal",
-        ));
-    }
-    let canonical_repo = std::fs::canonicalize(&path).map_err(|_| {
-        SandboxError::not_found(format!(
-            "local repository path `{}` does not exist",
-            path.display()
-        ))
-    })?;
-    let admitted = allowed_roots.iter().any(|root| {
-        root.is_absolute()
-            && std::fs::canonicalize(root)
-                .map(|canonical_root| canonical_repo.starts_with(&canonical_root))
-                .unwrap_or(false)
-    });
-    if !admitted {
-        return Err(SandboxError::unauthorized(format!(
-            "local repository `{}` is outside allowed_local_repository_roots",
-            canonical_repo.display()
-        )));
-    }
+    let canonical_repo =
+        resolve_local_file_url_within_allowed_roots(url, allowed_roots).map_err(|error| {
+            match error {
+                LocalFileUrlError::Disabled => SandboxError::invalid(
+                    "local file:// repository transport is disabled unless allowed_local_repository_roots is configured",
+                ),
+                LocalFileUrlError::Invalid(reason) => SandboxError::invalid(reason),
+                LocalFileUrlError::NotFound(reason) => SandboxError::not_found(reason),
+                LocalFileUrlError::OutsideAllowedRoots(path) => SandboxError::unauthorized(
+                    format!(
+                        "local repository `{}` is outside allowed_local_repository_roots",
+                        path.display()
+                    ),
+                ),
+            }
+        })?;
     let bare_check = git_stdout(
         None,
         &[

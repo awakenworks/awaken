@@ -16,6 +16,7 @@ isolates = ["cap-std", "rustix", "windows-sys"]
 [dependencies]
 cap-std = { version = "4", optional = true }
 rustix = { version = "1", features = ["fs"], optional = true }
+url = { workspace = true, optional = true }
 
 [target.'cfg(not(any(target_os = "linux", target_os = "macos")))'.dependencies]
 same-file = { version = "1.0.6", optional = true }
@@ -30,6 +31,7 @@ tempfile = "3"
 
 [features]
 default = []
+local-file-url = ["dep:url"]
 native-fs = [
     "dep:cap-std",
     "dep:rustix",

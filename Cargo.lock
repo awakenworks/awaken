@@ -1826,6 +1826,7 @@ dependencies = [
  "rustix 1.1.6",
  "same-file",
  "tempfile",
+ "url",
  "windows-sys 0.61.2",
 ]
 
@@ -1841,6 +1842,7 @@ name = "awaken-git-smart-http"
 version = "1.0.0"
 dependencies = [
  "async-trait",
+ "awaken-fs-durability",
  "awaken-outbound-http",
  "awaken-sync",
  "awaken-time",

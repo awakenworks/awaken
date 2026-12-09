@@ -21,10 +21,11 @@ protocol = "git-smart-http"
 default = ["axum-router", "remote-http", "local-bare"]
 axum-router = ["dep:axum", "dep:base64", "dep:bytes", "dep:http"]
 remote-http = ["dep:awaken-outbound-http", "dep:reqwest", "dep:bytes"]
-local-bare = ["dep:serde_json", "dep:bytes"]
+local-bare = ["dep:serde_json", "dep:bytes", "dep:awaken-fs-durability"]
 
 [dependencies]
 async-trait.workspace = true
+awaken-fs-durability = { workspace = true, features = ["local-file-url"], optional = true }
 awaken-outbound-http = { workspace = true, optional = true }
 awaken-sync.workspace = true
 awaken-time.workspace = true

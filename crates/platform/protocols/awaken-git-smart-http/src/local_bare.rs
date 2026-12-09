@@ -13,12 +13,15 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use awaken_fs_durability::{
+    LocalFileUrlError, parse_local_file_url, resolve_path_within_allowed_roots,
+};
 use awaken_sync::LeafLock;
 use serde_json::{Value, json};
 
@@ -126,33 +129,8 @@ impl LocalBareGitEngine {
                 "local_git egress is disabled: allowed_local_repository_roots is empty".into(),
             );
         }
-        let Some(raw_path) = url.strip_prefix("file://") else {
-            return Err("local_git repository_url must use the file:/// scheme".into());
-        };
-        if !raw_path.starts_with('/') {
-            return Err(
-                "local_git repository_url must be an absolute local file:/// path without a host"
-                    .into(),
-            );
-        }
-        if raw_path.contains('?')
-            || raw_path.contains('#')
-            || raw_path.contains('\0')
-            || raw_path.chars().any(char::is_whitespace)
-            || raw_path.chars().any(char::is_control)
-        {
-            return Err("local_git repository_url contains forbidden characters".into());
-        }
-        let path = Path::new(raw_path);
-        if path
-            .components()
-            .any(|component| matches!(component, Component::ParentDir))
-        {
-            return Err(
-                "local_git repository_url must not contain parent-directory traversal".into(),
-            );
-        }
-        self.validate_bare_repo_path(path, timeout)
+        let path = parse_local_file_url(url).map_err(|error| format!("local_git {error}"))?;
+        self.validate_bare_repo_path(&path, timeout)
     }
 
     /// Validate that a host filesystem path is a bare Git repository inside
@@ -162,24 +140,19 @@ impl LocalBareGitEngine {
         path: &Path,
         timeout: Duration,
     ) -> Result<PathBuf, String> {
-        if self.policy.allowed_roots.is_empty() {
-            return Err(
-                "local_git egress is disabled: allowed_local_repository_roots is empty".into(),
-            );
-        }
-        let canonical_repo = std::fs::canonicalize(path)
-            .map_err(|error| format!("local_git repository path could not be resolved: {error}"))?;
-        let admitted = self.policy.allowed_roots.iter().any(|root| {
-            std::fs::canonicalize(root)
-                .map(|canonical_root| canonical_repo.starts_with(&canonical_root))
-                .unwrap_or(false)
-        });
-        if !admitted {
-            return Err(
-                "local_git repository_url is outside deployment allowed_local_repository_roots"
-                    .into(),
-            );
-        }
+        let canonical_repo = resolve_path_within_allowed_roots(path, &self.policy.allowed_roots)
+            .map_err(|error| match error {
+                LocalFileUrlError::Disabled => {
+                    "local_git egress is disabled: allowed_local_repository_roots is empty".into()
+                }
+                LocalFileUrlError::OutsideAllowedRoots(_) => {
+                    "local_git repository_url is outside deployment allowed_local_repository_roots"
+                        .into()
+                }
+                LocalFileUrlError::Invalid(reason) | LocalFileUrlError::NotFound(reason) => {
+                    format!("local_git {reason}")
+                }
+            })?;
         let is_bare = self.run_git(
             &canonical_repo,
             &["rev-parse", "--is-bare-repository"],
@@ -1240,4 +1213,69 @@ fn validate_commit_sha(field: &str, sha: &str) -> Result<(), String> {
 
 fn is_full_sha(sha: &str) -> bool {
     is_hex_oid(sha) && sha.len() == 40
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn init_bare_repo(path: &Path) {
+        std::fs::create_dir_all(path).unwrap();
+        let status = Command::new("git")
+            .args(["init", "--bare"])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git init --bare failed");
+    }
+
+    #[test]
+    fn local_bare_validator_handles_percent_encoding_traversal_controls_and_relative_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let spaced_repo = dir.path().join("my repo.git");
+        init_bare_repo(&spaced_repo);
+
+        let backend =
+            LocalBareGitEngine::new(LocalGitPolicy::new(vec![dir.path().to_path_buf()])).unwrap();
+        let timeout = Duration::from_secs(5);
+
+        // Percent-encoded space in valid file:/// URL must resolve cleanly.
+        let encoded_url = format!("file://{}/my%20repo.git", dir.path().display());
+        let resolved = backend
+            .validate_local_bare_repository_url(&encoded_url, timeout)
+            .expect("valid percent-encoded file:/// bare repo URL must be accepted");
+        assert_eq!(resolved, std::fs::canonicalize(&spaced_repo).unwrap());
+
+        // Percent-encoded control/NUL characters and parent traversal must fail closed.
+        let nul_url = format!("file://{}/my%00repo.git", dir.path().display());
+        assert!(
+            backend
+                .validate_local_bare_repository_url(&nul_url, timeout)
+                .is_err()
+        );
+        let traversal_encoded = format!("file://{}/sub/%2e%2e/my%20repo.git", dir.path().display());
+        assert!(
+            backend
+                .validate_local_bare_repository_url(&traversal_encoded, timeout)
+                .is_err()
+        );
+
+        // validate_bare_repo_path must reject `..` traversal components even if target is inside root.
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let dotdot_path = sub.join("..").join("my repo.git");
+        assert!(
+            backend
+                .validate_bare_repo_path(&dotdot_path, timeout)
+                .is_err(),
+            "parent-directory traversal path must be rejected"
+        );
+
+        // Relative allowed_roots are rejected fail-closed at construction time.
+        assert!(
+            LocalBareGitEngine::new(LocalGitPolicy::new(vec![PathBuf::from(".")])).is_err(),
+            "relative allowed_root must be rejected"
+        );
+    }
 }

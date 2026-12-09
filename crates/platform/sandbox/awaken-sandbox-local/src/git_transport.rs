@@ -2075,6 +2075,33 @@ mod tests {
             "R5 validate"
         );
 
+        // Control characters / percent-encoded NUL must be rejected as Invalid,
+        // never reaching filesystem canonicalize as NotFound.
+        let raw_ctrl_url = format!("file://{}/repo\x07.git", allowed_root.path().display());
+        assert!(
+            matches!(
+                validate_local_bare_repository_url(&raw_ctrl_url, &roots),
+                Err(SandboxError::Invalid(_))
+            ),
+            "raw ASCII control char must fail as Invalid"
+        );
+        let pct_nul_url = format!("file://{}/repo%00.git", allowed_root.path().display());
+        assert!(
+            matches!(
+                validate_local_bare_repository_url(&pct_nul_url, &roots),
+                Err(SandboxError::Invalid(_))
+            ),
+            "percent-encoded NUL must fail as Invalid"
+        );
+        let spaced_bare = allowed_root.path().join("spaced repo.git");
+        std::fs::create_dir_all(&spaced_bare).unwrap();
+        run_git(Some(&spaced_bare), &["init", "--bare"]).unwrap();
+        let spaced_url = format!("file://{}/spaced%20repo.git", allowed_root.path().display());
+        assert!(
+            validate_local_bare_repository_url(&spaced_url, &roots).is_ok(),
+            "percent-encoded space in valid bare repo path must succeed"
+        );
+
         let sandbox = tempfile::tempdir().unwrap();
         let root = IsolatedRoot::new(sandbox.path());
         provision_repo_at_with_roots(
