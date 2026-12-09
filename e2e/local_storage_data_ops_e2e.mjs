@@ -962,8 +962,6 @@ async function main() {
       false,
       'tampered checkpoint must never silently degrade to an empty workspace and emit agent.message',
     );
-    // Restore original bytes so subsequent archive/export checksums stay valid before cleanup
-    fs.writeFileSync(tamperCp.dataPath, originalPayload);
 
     // 3c. Retired checkpoint sidecar (`retired: true`) must fail closed with not_found
     const retiredMeta = JSON.parse(fs.readFileSync(retiredCp.metaPath, 'utf8'));
@@ -1007,17 +1005,60 @@ async function main() {
       false,
       'missing checkpoint payload must not produce agent.message',
     );
-    // Clean up faulted test sessions and their fault-injected checkpoint sidecars
-    // so subsequent `--include-checkpoints` export only sees intact checkpoints.
+    // Regression proof (Item 1): deleting `Restoring` sessions (with pending = Restore)
+    // transitions them to Terminated and must converge through real Worker cold terminal
+    // cleanup without failing `EnvironmentMaterializationMismatch` ("inconsistent with
+    // its root"), retiring their checkpoints on disk so subsequent `--include-checkpoints`
+    // export succeeds without any manual sidecar deletion.
     for (const s of [tamperCp.session, retiredCp.session, missingCp.session]) {
       const del = await jsonReq(base2, 'DELETE', `/v1/sessions/${s.id}`, undefined, { 'anthropic-beta': BETAS.join(',') });
       assert.ok(del.status >= 200 && del.status < 300, `delete fault session ${s.id}: ${del.status}`);
     }
-    for (const cp of [tamperCp, retiredCp, missingCp]) {
-      fs.rmSync(cp.dataPath, { force: true });
-      fs.rmSync(cp.metaPath, { force: true });
+    for (const [label, cp] of [['tamper', tamperCp], ['retired', retiredCp], ['missing', missingCp]]) {
+      const escapedId = cp.session.id.replaceAll("'", "''");
+      const converged = await waitForValue(
+        () => {
+          const rows = sqliteQuery(
+            v2SessionsDb,
+            `SELECT aggregate_json FROM managed_session WHERE session_id = '${escapedId}'`,
+          );
+          const metaRetired = fs.existsSync(cp.metaPath)
+            ? Boolean(JSON.parse(fs.readFileSync(cp.metaPath, 'utf8')).retired)
+            : true;
+          const dataGone = !fs.existsSync(cp.dataPath);
+          if (!rows.length) {
+            return { found: false, envPhase: null, cleanupPhase: null, pending: null, metaRetired, dataGone };
+          }
+          const parsed = JSON.parse(rows[0][0]);
+          const agg = parsed?.aggregate ?? parsed ?? {};
+          return {
+            found: true,
+            envPhase: agg?.environment?.phase ?? null,
+            cleanupPhase: agg?.terminal_cleanup?.phase ?? null,
+            pending: agg?.environment_materialization?.pending ?? null,
+            metaRetired,
+            dataGone,
+          };
+        },
+        (s) => s.metaRetired
+          && s.dataGone
+          && (!s.found || (
+            s.envPhase === 'unmaterialized'
+            && s.cleanupPhase === 'completed'
+            && s.pending === null
+          )),
+        `${label} faulted Restoring session to converge terminal cleanup`,
+        { timeoutMs: 60_000, pollMs: 250 },
+      );
+      assert.equal(converged.metaRetired, true, `${label}: checkpoint sidecar must be retired by worker`);
+      assert.equal(converged.dataGone, true, `${label}: checkpoint payload must be deleted by worker`);
+      if (converged.found) {
+        assert.equal(converged.envPhase, 'unmaterialized', `${label}: environment must be unmaterialized`);
+        assert.equal(converged.cleanupPhase, 'completed', `${label}: terminal_cleanup must be completed`);
+        assert.equal(converged.pending, null, `${label}: pending restore must be cleared`);
+      }
     }
-    pass('Intersection 2: FsCheckpointStore tamper, retired sidecar, and missing payload fail closed');
+    pass('Intersection 2: FsCheckpointStore tamper, retired sidecar, and missing payload fail closed and converge cold cleanup');
 
     // FM1 regression guard: running-instance `awaken data prune` must fail BEFORE deleting expired checkpoints
     const fm1GuardDir = path.join(checkpointDir, 'v1', 'scopes', 'fm1-guard');

@@ -1022,6 +1022,9 @@ impl PersistedSession {
         if changed {
             self.resources.complete_terminal_release(release_reason);
             if retirement.next() == crate::state::SessionEnvironmentStep::Unmaterialized {
+                if let Some(facts) = self.environment_materialization.as_deref_mut() {
+                    facts.clear_disposed_restore_pending();
+                }
                 self.environment = crate::state::SessionEnvironmentState::Unmaterialized;
             }
         }

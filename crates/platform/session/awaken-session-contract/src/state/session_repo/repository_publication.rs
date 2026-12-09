@@ -217,7 +217,7 @@ impl PersistedSession {
         Ok(SessionWorkerObligation::None)
     }
 
-    pub(super) fn has_verified_completed_cleanup(&self) -> bool {
+    pub(crate) fn has_verified_completed_cleanup(&self) -> bool {
         self.verified_terminal_cleanup()
             .is_ok_and(crate::state::SessionCleanupOperation::is_completed)
     }
