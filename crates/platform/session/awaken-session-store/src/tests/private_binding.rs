@@ -283,3 +283,110 @@ async fn postgres_content_visibility_does_not_promote_an_older_writers_unknown_t
         .unwrap();
     admin.close().await;
 }
+
+#[tokio::test]
+async fn sqlite_private_binding_list_page_isolates_distinct_bindings_and_cursors() {
+    use awaken_session_contract::{
+        SessionPageCursor, SessionPageCursorDirection, SessionPageOrder, SessionPageQuery,
+        SessionRepositoryReads as _, private_binding_canonical_key,
+        session_effective_created_at_nanos,
+    };
+
+    let (_directory, path) = temp_database("private-binding-pagination.db");
+    let repo = SqliteManagedSessionRepository::open(&path).await.unwrap();
+
+    // Two distinct private bindings whose raw concatenation would collide without
+    // length-prefixed netstring framing (`"org-a" + "desk-1"` vs `"org-a-desk" + "1"`).
+    let binding_a = SessionPrivateBinding::new(
+        "org-a".into(),
+        "desk-1".into(),
+        "alice".into(),
+        "ws_a".into(),
+        1,
+    )
+    .unwrap();
+    let binding_b = SessionPrivateBinding::new(
+        "org-a-desk".into(),
+        "1".into(),
+        "alice".into(),
+        "ws_a".into(),
+        1,
+    )
+    .unwrap();
+    assert_ne!(
+        private_binding_canonical_key(&binding_a),
+        private_binding_canonical_key(&binding_b)
+    );
+
+    // Seed: 1 ordinary session, 2 sessions under binding_a, 1 session under binding_b.
+    let mut pub_seed = sample("ordinary-1");
+    pub_seed.created_at_unix_ms = Some(1_000);
+    create_fixture(&repo, "ws_a", pub_seed, Vec::new()).await;
+
+    let mut a1 = binding_a.clone().bind_fresh(sample("priv-a-1")).unwrap();
+    a1.created_at_unix_ms = Some(2_000);
+    let a1_saved = create_fixture(&repo, "ws_a", a1, Vec::new()).await;
+
+    let mut a2 = binding_a.clone().bind_fresh(sample("priv-a-2")).unwrap();
+    a2.created_at_unix_ms = Some(3_000);
+    let a2_saved = create_fixture(&repo, "ws_a", a2, Vec::new()).await;
+
+    let mut b1 = binding_b.clone().bind_fresh(sample("priv-b-1")).unwrap();
+    b1.created_at_unix_ms = Some(4_000);
+    create_fixture(&repo, "ws_a", b1, Vec::new()).await;
+
+    // Ordinary query sees ONLY the ordinary session.
+    let ordinary_page = repo
+        .list_page(&SessionPageQuery::for_workspace("ws_a", 10))
+        .await
+        .unwrap();
+    assert_eq!(ordinary_page.items().len(), 1);
+    assert_eq!(ordinary_page.items()[0].session_id.as_str(), "ordinary-1");
+
+    // Private query for binding_a with limit=1 paginates strictly within binding_a (Desc).
+    let page1 = repo
+        .list_page(
+            &SessionPageQuery::for_workspace("ws_a", 1)
+                .with_private_binding(Some(binding_a.clone()))
+                .with_order(SessionPageOrder::Desc),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page1.items().len(), 1);
+    assert_eq!(page1.items()[0].session_id, a2_saved.session_id);
+    assert!(!page1.has_prev());
+    assert!(page1.has_next());
+
+    let after_cursor = SessionPageCursor::new(
+        SessionPageOrder::Desc,
+        SessionPageCursorDirection::After,
+        "1970-01-01T00:00:03Z",
+        session_effective_created_at_nanos(&a2_saved),
+        a2_saved.session_id.clone(),
+    );
+    let page2 = repo
+        .list_page(
+            &SessionPageQuery::for_workspace("ws_a", 1)
+                .with_private_binding(Some(binding_a.clone()))
+                .with_order(SessionPageOrder::Desc)
+                .with_cursor(Some(after_cursor)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page2.items().len(), 1);
+    assert_eq!(page2.items()[0].session_id, a1_saved.session_id);
+    assert!(page2.has_prev());
+    assert!(!page2.has_next());
+
+    // Private query for binding_b sees ONLY priv-b-1.
+    let page_b = repo
+        .list_page(
+            &SessionPageQuery::for_workspace("ws_a", 10).with_private_binding(Some(binding_b)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page_b.items().len(), 1);
+    assert_eq!(page_b.items()[0].session_id.as_str(), "priv-b-1");
+
+    close_repository(repo).await;
+}
