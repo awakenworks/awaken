@@ -1585,3 +1585,67 @@ fn live_postgres_bidirectional_transfer_fixture_admission() {
         "portable_data_transfer::tests::live_postgres_bidirectional_transfer_with_object_file_store_and_fm5_fm7_guards",
     );
 }
+
+#[tokio::test]
+async fn import_to_sqlite_rejects_foreign_key_violation_and_leaves_target_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive_path = dir.path().join("fk-violation.zip");
+    let fk_row = b"[{\"s\":\"sesn_missing_parent\"},{\"s\":\"vault_orphan\"}]\n";
+    {
+        let file = fs::File::create(&archive_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        let manifest = ExportManifest {
+            schema: EXPORT_SCHEMA_VERSION,
+            source_backend: "sqlite".into(),
+            source_layout_version: Some(2),
+            created_at_unix_ms: 1,
+            platform_workspace_id: Some("ws_fk_test".into()),
+            includes_seal_key: false,
+            has_sealed_credentials: false,
+            seal_key_fingerprint: None,
+            seal_key_sha256: None,
+            tables: vec![ExportTableEntry {
+                domain: "sessions".into(),
+                table: "managed_session_vault_reference".into(),
+                columns: vec!["session_id".into(), "vault_id".into()],
+                row_count: 1,
+                path: "tables/sessions/managed_session_vault_reference.jsonl".into(),
+                sha256: content_id(fk_row),
+            }],
+            skills: vec![],
+            object_blobs: vec![],
+            checkpoints: vec![],
+        };
+        zip.start_file(EXPORT_MANIFEST_FILE, opts).unwrap();
+        zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+            .unwrap();
+        zip.start_file(
+            "tables/sessions/managed_session_vault_reference.jsonl",
+            opts,
+        )
+        .unwrap();
+        zip.write_all(fk_row).unwrap();
+        zip.finish().unwrap();
+    }
+
+    let target_dir = dir.path().join("fk-target");
+    let clock = awaken_time::system_clock();
+    let err = import_portable_data(
+        &archive_path,
+        ImportTarget::SqliteDir(target_dir.clone()),
+        false,
+        false,
+        clock,
+    )
+    .await
+    .expect_err("import_to_sqlite must reject foreign key violation");
+    assert!(
+        err.contains("foreign_key_check") || err.contains("foreign key"),
+        "expected foreign_key_check error, got: {err}"
+    );
+    assert!(
+        !target_dir.exists(),
+        "failed import_to_sqlite must leave target_dir absent so retry does not hit target_not_empty"
+    );
+}

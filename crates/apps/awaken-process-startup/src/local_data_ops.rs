@@ -128,7 +128,7 @@ pub async fn run(command: DataCommand, clock: Arc<dyn WallClock>) -> Result<Stri
             )
             .await
         }
-        DataCommand::Restore { input, data_dir } => restore_data(&input, &data_dir),
+        DataCommand::Restore { input, data_dir } => restore_data(&input, &data_dir).await,
         DataCommand::Prune {
             dry_run,
             older_than_days,
@@ -765,7 +765,98 @@ fn validate_archive_rel_path(path: &str) -> Result<PathBuf, String> {
     Ok(safe)
 }
 
-fn restore_data(input: &Path, target_dir: &Path) -> Result<String, String> {
+pub(crate) fn create_sibling_staging_dir(
+    target_dir: &Path,
+    label: &str,
+) -> Result<PathBuf, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = target_dir
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|error| format!("create staging parent {}: {error}", parent.display()))?;
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staging = parent.join(format!(
+        ".awaken-{label}-stage-{}-{seq}",
+        std::process::id()
+    ));
+    if staging.exists() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    fs::create_dir_all(&staging)
+        .map_err(|error| format!("create staging dir {}: {error}", staging.display()))?;
+    Ok(staging)
+}
+
+pub(crate) fn commit_staged_directory(staging: &Path, target_dir: &Path) -> Result<(), String> {
+    if target_dir.exists() {
+        let non_empty = fs::read_dir(target_dir)
+            .map_err(|error| format!("inspect target {}: {error}", target_dir.display()))?
+            .next()
+            .is_some();
+        if non_empty {
+            return Err(format!(
+                "target_not_empty: target directory {} became non-empty before commit",
+                target_dir.display()
+            ));
+        }
+        fs::remove_dir(target_dir)
+            .map_err(|error| format!("replace empty target {}: {error}", target_dir.display()))?;
+    }
+    fs::rename(staging, target_dir).map_err(|error| {
+        format!(
+            "commit staged directory {} -> {}: {error}",
+            staging.display(),
+            target_dir.display()
+        )
+    })?;
+    if let Some(parent) = target_dir
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        let _ = awaken_fs_durability::sync_directory(parent);
+    }
+    Ok(())
+}
+
+async fn verify_restored_sqlite_database(db_path: &Path) -> Result<(), String> {
+    let pool = EmbeddedSqlite::read_only(db_path)
+        .open()
+        .await
+        .map_err(|error| format!("open restored sqlite {}: {error}", db_path.display()))?;
+    let check_result = async {
+        let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_one(&pool)
+            .await
+            .map_err(|error| format!("integrity_check {}: {error}", db_path.display()))?;
+        if integrity != "ok" {
+            return Err(format!(
+                "SQLite integrity_check failed on {}: {integrity}",
+                db_path.display()
+            ));
+        }
+        let fk_violations = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&pool)
+            .await
+            .map_err(|error| format!("foreign_key_check {}: {error}", db_path.display()))?;
+        if !fk_violations.is_empty() {
+            return Err(format!(
+                "SQLite foreign_key_check failed on {} ({} violation(s))",
+                db_path.display(),
+                fk_violations.len()
+            ));
+        }
+        Ok(())
+    }
+    .await;
+    pool.close().await;
+    check_result
+}
+
+async fn restore_data(input: &Path, target_dir: &Path) -> Result<String, String> {
     if target_dir.exists() {
         let non_empty = fs::read_dir(target_dir)
             .map_err(|error| format!("inspect target {}: {error}", target_dir.display()))?
@@ -815,7 +906,7 @@ fn restore_data(input: &Path, target_dir: &Path) -> Result<String, String> {
     }
 
     // Pass 1 (constant memory): verify every declared path, size, and BLAKE3 digest
-    // before creating anything in `target_dir`.
+    // before creating anything on disk.
     let mut verified_paths: Vec<(&str, PathBuf)> = Vec::with_capacity(manifest.files.len());
     let mut buf = vec![0u8; 64 * 1024];
     for entry in &manifest.files {
@@ -844,37 +935,58 @@ fn restore_data(input: &Path, target_dir: &Path) -> Result<String, String> {
         verified_paths.push((entry.path.as_str(), rel));
     }
 
-    // Pass 2 (constant memory): stream every verified entry straight to disk.
-    fs::create_dir_all(target_dir)
-        .map_err(|error| format!("create target {}: {error}", target_dir.display()))?;
-    for (archive_path, rel) in &verified_paths {
-        let dest = target_dir.join(rel);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("create {}: {error}", parent.display()))?;
+    // Pass 2 (constant memory): stream every verified entry into a sibling staging
+    // directory, run PRAGMA integrity_check + foreign_key_check on every SQLite DB,
+    // and atomically rename into `target_dir` only after every check succeeds.
+    let staging = create_sibling_staging_dir(target_dir, "restore")?;
+    let staged_result = async {
+        let mut restored_dbs = Vec::new();
+        for (archive_path, rel) in &verified_paths {
+            let dest = staging.join(rel);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|error| format!("create {}: {error}", parent.display()))?;
+            }
+            let mut zip_entry = archive
+                .by_name(archive_path)
+                .map_err(|error| format!("reopen archive entry {archive_path}: {error}"))?;
+            let mut out_file = fs::File::create(&dest)
+                .map_err(|error| format!("create {}: {error}", dest.display()))?;
+            io::copy(&mut zip_entry, &mut out_file)
+                .map_err(|error| format!("write {}: {error}", dest.display()))?;
+            out_file
+                .sync_all()
+                .map_err(|error| format!("fsync {}: {error}", dest.display()))?;
+            #[cfg(unix)]
+            if rel
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name == "control-seal.key")
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o600));
+            }
+            if rel
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".db") || name.ends_with(".sqlite"))
+            {
+                restored_dbs.push(dest);
+            }
         }
-        let mut zip_entry = archive
-            .by_name(archive_path)
-            .map_err(|error| format!("reopen archive entry {archive_path}: {error}"))?;
-        let mut out_file = fs::File::create(&dest)
-            .map_err(|error| format!("create {}: {error}", dest.display()))?;
-        io::copy(&mut zip_entry, &mut out_file)
-            .map_err(|error| format!("write {}: {error}", dest.display()))?;
-        out_file
-            .sync_all()
-            .map_err(|error| format!("fsync {}: {error}", dest.display()))?;
-        #[cfg(unix)]
-        if rel
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name == "control-seal.key")
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o600));
+        for db_path in &restored_dbs {
+            verify_restored_sqlite_database(db_path).await?;
         }
+        let layout = LocalDataLayout::new(&staging, layout_version);
+        layout.ensure_directories()?;
+        commit_staged_directory(&staging, target_dir)?;
+        Ok::<(), String>(())
     }
-    let layout = LocalDataLayout::new(target_dir, layout_version);
-    layout.ensure_directories()?;
+    .await;
+    if let Err(error) = staged_result {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
+    }
 
     let seal_hint = if manifest.includes_seal_key {
         "Restored control-seal.key from archive."
@@ -885,7 +997,7 @@ fn restore_data(input: &Path, target_dir: &Path) -> Result<String, String> {
         "Restored {} verified files into {} (layout {}).\n{seal_hint}",
         verified_paths.len(),
         target_dir.display(),
-        layout.version().as_str(),
+        layout_version.as_str(),
     ))
 }
 
@@ -1508,7 +1620,7 @@ mod tests {
 
         // Restore into a fresh empty directory.
         let restored_dir = root.path().join("restored");
-        restore_data(&archive_path, &restored_dir).unwrap();
+        restore_data(&archive_path, &restored_dir).await.unwrap();
         assert!(restored_dir.join("sessions.db").is_file());
         assert!(restored_dir.join("skills/demo/SKILL.md").is_file());
         assert_eq!(
@@ -1523,6 +1635,7 @@ mod tests {
         // Refuses non-empty target directory.
         assert!(
             restore_data(&archive_path, &restored_dir)
+                .await
                 .unwrap_err()
                 .contains("non-empty")
         );
@@ -1928,8 +2041,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fm6_restore_rejects_tampered_digest_and_zip_slip_with_zero_writes() {
+    #[tokio::test]
+    async fn fm6_restore_rejects_tampered_digest_and_zip_slip_with_zero_writes() {
         let root = tempfile::tempdir().unwrap();
 
         // Case A: tampered payload digest
@@ -1959,7 +2072,7 @@ mod tests {
             zip.finish().unwrap();
         }
         let target_a = root.path().join("target-a");
-        let err_a = restore_data(&tampered_zip, &target_a).unwrap_err();
+        let err_a = restore_data(&tampered_zip, &target_a).await.unwrap_err();
         assert!(
             err_a.starts_with("export_digest_mismatch:"),
             "FM6 tampered digest: {err_a}"
@@ -1992,7 +2105,7 @@ mod tests {
             zip.finish().unwrap();
         }
         let target_b = root.path().join("target-b");
-        let err_b = restore_data(&slip_zip, &target_b).unwrap_err();
+        let err_b = restore_data(&slip_zip, &target_b).await.unwrap_err();
         assert!(
             err_b.starts_with("archive_unsafe_path:"),
             "FM6 zip-slip: {err_b}"
@@ -2063,6 +2176,50 @@ mod tests {
                 "archives/checkpoints/v1/scopes/a/live.meta.json".to_owned(),
             ],
             "archive --include-checkpoints must include only committed non-retired live checkpoints"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_rejects_corrupt_sqlite_pages_and_leaves_target_clean() {
+        let root = tempfile::tempdir().unwrap();
+        let bad_zip = root.path().join("corrupt-db-valid-digest.zip");
+        let corrupt_db_bytes = b"not-a-valid-sqlite-database-file-bytes";
+        {
+            let file = fs::File::create(&bad_zip).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            let manifest = ArchiveManifest {
+                schema: ARCHIVE_SCHEMA_VERSION,
+                layout_version: 2,
+                created_at_unix_ms: 1,
+                includes_seal_key: false,
+                includes_checkpoints: false,
+                files: vec![ArchiveFileEntry {
+                    path: "state/control.db".into(),
+                    sha256: awaken_resource_contract::content_id(corrupt_db_bytes),
+                    size_bytes: corrupt_db_bytes.len() as u64,
+                }],
+            };
+            zip.start_file(ARCHIVE_MANIFEST_FILE, opts).unwrap();
+            zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+                .unwrap();
+            zip.start_file("state/control.db", opts).unwrap();
+            zip.write_all(corrupt_db_bytes).unwrap();
+            zip.finish().unwrap();
+        }
+        let target_dir = root.path().join("restored-clean");
+        let err = restore_data(&bad_zip, &target_dir)
+            .await
+            .expect_err("restore must reject archive containing corrupt SQLite pages");
+        assert!(
+            err.contains("integrity_check")
+                || err.contains("sqlite")
+                || err.contains("not a database"),
+            "unexpected restore error: {err}"
+        );
+        assert!(
+            !target_dir.exists(),
+            "failed restore must not leave half-written target_dir behind"
         );
     }
 }

@@ -529,366 +529,403 @@ pub(super) async fn import_to_sqlite(
         ));
     }
 
-    let layout = LocalDataLayout::new(target_dir, LayoutVersion::V2Structured);
-    layout.ensure_directories()?;
+    // Stage the entire SQLite Layout v2 materialization into a sibling temp
+    // directory and atomically commit to `target_dir` only after every DB
+    // passes PRAGMA integrity_check + foreign_key_check and all artifacts land.
+    let staging = crate::local_data_ops::create_sibling_staging_dir(target_dir, "import")?;
+    let staged_result = async {
+        let layout = LocalDataLayout::new(&staging, LayoutVersion::V2Structured);
+        layout.ensure_directories()?;
 
-    // Initialize canonical Layout v2 schemas through the real store openers (zero ad-hoc DDL).
-    let init_key = [0x11u8; 32];
-    {
-        let mut postgres_pools = crate::postgres_pools::ProcessPostgresPools::new(1);
-        let resources = crate::process_stores::ProcessResources::open(
-            ResourceStoreBackend::EmbeddedConsolidated {
-                db_path: layout.resources_db(),
-                skills_dir: layout.skills_dir(),
-            },
-            crate::PostgresSchemaMode::Migrate,
-            clock.clone(),
-            &mut postgres_pools,
-        )
-        .await?;
-        let stores = crate::open_process_stores(crate::ProcessStoreOpenOptions {
-            agent_sessions: None,
-            conditional_sessions: None,
-            captured_content: None,
-            control: layout.control_store_config(None, None, None, None, None, None),
-            agent_governance: None,
-            coordinator: crate::config::CoordinatorStoreConfig {
-                sessions: awaken_control::StoreBackend::Sqlite(layout.sessions_db()),
-                captured_content: awaken_control::StoreBackend::Sqlite(
-                    layout.captured_content_db(),
-                ),
-            },
-            resources: Some(resources),
-            postgres_pools: &mut postgres_pools,
-            workspace_root: layout.identity_dir(),
-            platform_workspace: archive.manifest.platform_workspace_id.clone(),
-            publish_local_workspace: archive.manifest.platform_workspace_id.is_some(),
-            seal_key: Some(&init_key),
-            role: crate::config::Role::AllInOne,
-            postgres_schema: crate::PostgresSchemaMode::Migrate,
-            clock: clock.clone(),
-        })
-        .await?;
-        drop(stores);
-        let env_images = awaken_environment_image_build::open_sqlite_environment_image_build_store(
-            layout.environment_images_db(),
-        )
-        .await
-        .map_err(|error| format!("initialize environment image build schema: {error}"))?;
-        drop(env_images);
-    }
-    if archive
-        .manifest
-        .tables
-        .iter()
-        .any(|t| t.domain == "dispatch")
-    {
-        let dispatch_str = layout
-            .dispatch_db()
-            .to_str()
-            .ok_or_else(|| "non-UTF-8 dispatch.db path".to_owned())?
-            .to_owned();
-        let dispatch_store =
-            awaken_dispatch::SqliteDispatchStore::open(&dispatch_str, clock.clone())
+        // Initialize canonical Layout v2 schemas through the real store openers (zero ad-hoc DDL).
+        let init_key = [0x11u8; 32];
+        {
+            let mut postgres_pools = crate::postgres_pools::ProcessPostgresPools::new(1);
+            let resources = crate::process_stores::ProcessResources::open(
+                ResourceStoreBackend::EmbeddedConsolidated {
+                    db_path: layout.resources_db(),
+                    skills_dir: layout.skills_dir(),
+                },
+                crate::PostgresSchemaMode::Migrate,
+                clock.clone(),
+                &mut postgres_pools,
+            )
+            .await?;
+            let stores = crate::open_process_stores(crate::ProcessStoreOpenOptions {
+                agent_sessions: None,
+                conditional_sessions: None,
+                captured_content: None,
+                control: layout.control_store_config(None, None, None, None, None, None),
+                agent_governance: None,
+                coordinator: crate::config::CoordinatorStoreConfig {
+                    sessions: awaken_control::StoreBackend::Sqlite(layout.sessions_db()),
+                    captured_content: awaken_control::StoreBackend::Sqlite(
+                        layout.captured_content_db(),
+                    ),
+                },
+                resources: Some(resources),
+                postgres_pools: &mut postgres_pools,
+                workspace_root: layout.identity_dir(),
+                platform_workspace: archive.manifest.platform_workspace_id.clone(),
+                publish_local_workspace: archive.manifest.platform_workspace_id.is_some(),
+                seal_key: Some(&init_key),
+                role: crate::config::Role::AllInOne,
+                postgres_schema: crate::PostgresSchemaMode::Migrate,
+                clock: clock.clone(),
+            })
+            .await?;
+            drop(stores);
+            let env_images =
+                awaken_environment_image_build::open_sqlite_environment_image_build_store(
+                    layout.environment_images_db(),
+                )
                 .await
-                .map_err(|error| format!("initialize dispatch.db schema: {error}"))?;
-        drop(dispatch_store);
-    }
-    if archive.manifest.tables.iter().any(|t| t.domain == "iam") {
-        let ws = archive
-            .manifest
-            .platform_workspace_id
-            .as_deref()
-            .unwrap_or("workspace_local_import");
-        let iam = awaken_control::embedded_iam_for_tenant_in_layout(
-            &layout.iam_dir(),
-            &layout.identity_dir(),
-            "local",
-            ws,
-            Box::new(awaken_iam_core::EntitlementEngine::unlicensed()),
-            clock,
-        )?;
-        drop(iam);
-        let _ = fs::remove_file(layout.admin_token_file());
-    }
-
-    // Discover the exact owning Layout v2 SQLite file for every canonical table
-    // from `sqlite_master` (symmetric with `postgres_io` routing via
-    // `information_schema.columns`, immune to table-prefix drift).
-    let mut table_owner_db: BTreeMap<String, PathBuf> = BTreeMap::new();
-    for (_, candidate_db) in layout.sqlite_database_files() {
-        if !candidate_db.is_file() {
-            continue;
+                .map_err(|error| format!("initialize environment image build schema: {error}"))?;
+            drop(env_images);
         }
-        let pool = EmbeddedSqlite::read_only(&candidate_db)
-            .open()
+        if archive
+            .manifest
+            .tables
+            .iter()
+            .any(|t| t.domain == "dispatch")
+        {
+            let dispatch_str = layout
+                .dispatch_db()
+                .to_str()
+                .ok_or_else(|| "non-UTF-8 dispatch.db path".to_owned())?
+                .to_owned();
+            let dispatch_store =
+                awaken_dispatch::SqliteDispatchStore::open(&dispatch_str, clock.clone())
+                    .await
+                    .map_err(|error| format!("initialize dispatch.db schema: {error}"))?;
+            drop(dispatch_store);
+        }
+        if archive.manifest.tables.iter().any(|t| t.domain == "iam") {
+            let ws = archive
+                .manifest
+                .platform_workspace_id
+                .as_deref()
+                .unwrap_or("workspace_local_import");
+            let iam = awaken_control::embedded_iam_for_tenant_in_layout(
+                &layout.iam_dir(),
+                &layout.identity_dir(),
+                "local",
+                ws,
+                Box::new(awaken_iam_core::EntitlementEngine::unlicensed()),
+                clock,
+            )?;
+            drop(iam);
+            let _ = fs::remove_file(layout.admin_token_file());
+        }
+
+        // Discover the exact owning Layout v2 SQLite file for every canonical table
+        // from `sqlite_master` (symmetric with `postgres_io` routing via
+        // `information_schema.columns`, immune to table-prefix drift).
+        let mut table_owner_db: BTreeMap<String, PathBuf> = BTreeMap::new();
+        for (_, candidate_db) in layout.sqlite_database_files() {
+            if !candidate_db.is_file() {
+                continue;
+            }
+            let pool = EmbeddedSqlite::read_only(&candidate_db)
+                .open()
+                .await
+                .map_err(|error| {
+                    format!("inspect tables in {}: {error}", candidate_db.display())
+                })?;
+            let names: Vec<String> = sqlx::query_scalar(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL",
+            )
+            .fetch_all(&pool)
             .await
-            .map_err(|error| format!("inspect tables in {}: {error}", candidate_db.display()))?;
-        let names: Vec<String> = sqlx::query_scalar(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL",
-        )
-        .fetch_all(&pool)
-        .await
-        .map_err(|error| format!("list tables in {}: {error}", candidate_db.display()))?;
-        pool.close().await;
-        for name in names {
-            if !is_ledger_or_internal_table(&name) {
-                table_owner_db
-                    .entry(name)
-                    .or_insert_with(|| candidate_db.clone());
+            .map_err(|error| format!("list tables in {}: {error}", candidate_db.display()))?;
+            pool.close().await;
+            for name in names {
+                if !is_ledger_or_internal_table(&name) {
+                    table_owner_db
+                        .entry(name)
+                        .or_insert_with(|| candidate_db.clone());
+                }
             }
         }
-    }
 
-    let mut by_db: BTreeMap<PathBuf, Vec<&ExportTableEntry>> = BTreeMap::new();
-    for entry in &archive.manifest.tables {
-        if let Some(owner_db) = table_owner_db.get(&entry.table) {
-            by_db.entry(owner_db.clone()).or_default().push(entry);
-        } else if super::is_postgres_only_table(&entry.table) {
-            continue;
-        } else {
-            return Err(format!(
-                "schema_table_missing: Layout v2 SQLite target {} has no canonical table {:?}",
-                target_dir.display(),
-                entry.table
-            ));
-        }
-    }
-
-    for (db_path, entries) in &by_db {
-        let pool = EmbeddedSqlite::file(db_path)
-            .open()
-            .await
-            .map_err(|error| format!("open {} for import: {error}", db_path.display()))?;
-        let mut conn = pool
-            .acquire()
-            .await
-            .map_err(|error| format!("acquire SQLite connection {}: {error}", db_path.display()))?;
-        sqlx::query("PRAGMA foreign_keys = OFF")
-            .execute(&mut *conn)
-            .await
-            .map_err(|error| format!("disable foreign_keys on {}: {error}", db_path.display()))?;
-
-        // Check every table exists and build column intersections (handles PG-only
-        // additive columns like `control_config_publication.seq` when importing from PG).
-        let mut target_columns_by_table: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
-        for entry in entries {
-            let exists: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-            )
-            .bind(&entry.table)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(|error| {
-                format!(
-                    "check table {} in {}: {error}",
-                    entry.table,
-                    db_path.display()
-                )
-            })?;
-            if exists == 0 {
-                if super::is_postgres_only_table(&entry.table) {
-                    continue;
-                }
+        let mut by_db: BTreeMap<PathBuf, Vec<&ExportTableEntry>> = BTreeMap::new();
+        for entry in &archive.manifest.tables {
+            if let Some(owner_db) = table_owner_db.get(&entry.table) {
+                by_db.entry(owner_db.clone()).or_default().push(entry);
+            } else if super::is_postgres_only_table(&entry.table) {
+                continue;
+            } else {
                 return Err(format!(
-                    "schema_table_missing: SQLite target {} is missing canonical table {:?}",
-                    db_path.display(),
+                    "schema_table_missing: Layout v2 SQLite target {} has no canonical table {:?}",
+                    target_dir.display(),
                     entry.table
                 ));
             }
-            let pragma_sql = format!("PRAGMA table_info({})", quote_ident(&entry.table));
-            // Audited: `entry.table` verified in `sqlite_master`.
-            let col_rows = sqlx::query(sqlx::AssertSqlSafe(pragma_sql))
-                .fetch_all(&mut *conn)
-                .await
-                .map_err(|error| format!("inspect SQLite columns for {}: {error}", entry.table))?;
-            let cols: BTreeSet<String> = col_rows
-                .iter()
-                .map(|r| r.try_get::<String, _>("name"))
-                .collect::<Result<_, _>>()
-                .map_err(|error| {
-                    format!("decode SQLite column names for {}: {error}", entry.table)
-                })?;
-            target_columns_by_table.insert(entry.table.as_str(), cols);
-
-            if entry.domain == "iam"
-                || (is_preseeded_migration_table(&entry.table) && entry.row_count > 0)
-            {
-                let clear_sql = format!("DELETE FROM {}", quote_ident(&entry.table));
-                // Audited: `entry.table` verified in `sqlite_master`.
-                sqlx::query(sqlx::AssertSqlSafe(clear_sql))
-                    .execute(&mut *conn)
-                    .await
-                    .map_err(|error| format!("clear bootstrap rows in {}: {error}", entry.table))?;
-            }
         }
 
-        sqlx::query("BEGIN IMMEDIATE")
-            .execute(&mut *conn)
-            .await
-            .map_err(|error| format!("begin SQLite import tx on {}: {error}", db_path.display()))?;
+        for (db_path, entries) in &by_db {
+            let pool = EmbeddedSqlite::file(db_path)
+                .open()
+                .await
+                .map_err(|error| format!("open {} for import: {error}", db_path.display()))?;
+            let mut conn = pool.acquire().await.map_err(|error| {
+                format!("acquire SQLite connection {}: {error}", db_path.display())
+            })?;
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&mut *conn)
+                .await
+                .map_err(|error| {
+                    format!("disable foreign_keys on {}: {error}", db_path.display())
+                })?;
 
-        let tx_result: Result<(), String> = async {
+            // Check every table exists and build column intersections (handles PG-only
+            // additive columns like `control_config_publication.seq` when importing from PG).
+            let mut target_columns_by_table: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
             for entry in entries {
-                let Some(sqlite_cols) = target_columns_by_table.get(entry.table.as_str()) else {
-                    continue;
-                };
-                if entry.row_count == 0 {
-                    continue;
-                }
-                let projected: Vec<(usize, &String)> = entry
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, col)| sqlite_cols.contains(col.as_str()))
-                    .collect();
-                if projected.is_empty() {
-                    continue;
-                }
-                let col_list = projected
-                    .iter()
-                    .map(|(_, c)| quote_ident(c))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let placeholders = (1..=projected.len())
-                    .map(|idx| format!("?{idx}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let verb = if is_trigger_populated_table(&entry.table) {
-                    "INSERT OR IGNORE INTO"
-                } else {
-                    "INSERT INTO"
-                };
-                let insert_sql = format!(
-                    "{verb} {} ({col_list}) VALUES ({placeholders})",
-                    quote_ident(&entry.table)
-                );
-                // Stream rows through a bounded 64-row channel (constant memory).
-                let mut rx = archive.stream_table_rows(entry);
-                while let Some(row_res) = rx.recv().await {
-                    let row = row_res?;
-                    // Audited: verified `sqlite_master` identifiers + parameterized bindings.
-                    let mut query = sqlx::query(sqlx::AssertSqlSafe(insert_sql.as_str()));
-                    for &(col_idx, _) in &projected {
-                        query = bind_sqlite_value(query, &row[col_idx])?;
+                let exists: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                )
+                .bind(&entry.table)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(|error| {
+                    format!(
+                        "check table {} in {}: {error}",
+                        entry.table,
+                        db_path.display()
+                    )
+                })?;
+                if exists == 0 {
+                    if super::is_postgres_only_table(&entry.table) {
+                        continue;
                     }
-                    query
+                    return Err(format!(
+                        "schema_table_missing: SQLite target {} is missing canonical table {:?}",
+                        db_path.display(),
+                        entry.table
+                    ));
+                }
+                let pragma_sql = format!("PRAGMA table_info({})", quote_ident(&entry.table));
+                // Audited: `entry.table` verified in `sqlite_master`.
+                let col_rows = sqlx::query(sqlx::AssertSqlSafe(pragma_sql))
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(|error| {
+                        format!("inspect SQLite columns for {}: {error}", entry.table)
+                    })?;
+                let cols: BTreeSet<String> = col_rows
+                    .iter()
+                    .map(|r| r.try_get::<String, _>("name"))
+                    .collect::<Result<_, _>>()
+                    .map_err(|error| {
+                        format!("decode SQLite column names for {}: {error}", entry.table)
+                    })?;
+                target_columns_by_table.insert(entry.table.as_str(), cols);
+
+                if entry.domain == "iam"
+                    || (is_preseeded_migration_table(&entry.table) && entry.row_count > 0)
+                {
+                    let clear_sql = format!("DELETE FROM {}", quote_ident(&entry.table));
+                    // Audited: `entry.table` verified in `sqlite_master`.
+                    sqlx::query(sqlx::AssertSqlSafe(clear_sql))
                         .execute(&mut *conn)
                         .await
-                        .map_err(|error| format!("insert into {}: {error}", entry.table))?;
+                        .map_err(|error| {
+                            format!("clear bootstrap rows in {}: {error}", entry.table)
+                        })?;
                 }
             }
-            Ok(())
-        }
-        .await;
 
-        if let Err(error) = tx_result {
-            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-            drop(conn);
-            pool.close().await;
-            return Err(error);
-        }
+            sqlx::query("BEGIN IMMEDIATE")
+                .execute(&mut *conn)
+                .await
+                .map_err(|error| {
+                    format!("begin SQLite import tx on {}: {error}", db_path.display())
+                })?;
 
-        sqlx::query("COMMIT")
-            .execute(&mut *conn)
-            .await
-            .map_err(|error| {
-                format!("commit SQLite import tx on {}: {error}", db_path.display())
-            })?;
-        sqlx::query("PRAGMA foreign_keys = ON")
-            .execute(&mut *conn)
-            .await
-            .map_err(|error| format!("re-enable foreign_keys on {}: {error}", db_path.display()))?;
-        let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(|error| format!("integrity_check {}: {error}", db_path.display()))?;
-        if integrity != "ok" {
-            return Err(format!(
-                "SQLite integrity check failed on {}: {integrity}",
-                db_path.display()
-            ));
-        }
-        drop(conn);
-        pool.close().await;
-    }
+            let tx_result: Result<(), String> = async {
+                for entry in entries {
+                    let Some(sqlite_cols) = target_columns_by_table.get(entry.table.as_str())
+                    else {
+                        continue;
+                    };
+                    if entry.row_count == 0 {
+                        continue;
+                    }
+                    let projected: Vec<(usize, &String)> = entry
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, col)| sqlite_cols.contains(col.as_str()))
+                        .collect();
+                    if projected.is_empty() {
+                        continue;
+                    }
+                    let col_list = projected
+                        .iter()
+                        .map(|(_, c)| quote_ident(c))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let placeholders = (1..=projected.len())
+                        .map(|idx| format!("?{idx}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let verb = if is_trigger_populated_table(&entry.table) {
+                        "INSERT OR IGNORE INTO"
+                    } else {
+                        "INSERT INTO"
+                    };
+                    let insert_sql = format!(
+                        "{verb} {} ({col_list}) VALUES ({placeholders})",
+                        quote_ident(&entry.table)
+                    );
+                    // Stream rows through a bounded 64-row channel (constant memory).
+                    let mut rx = archive.stream_table_rows(entry);
+                    while let Some(row_res) = rx.recv().await {
+                        let row = row_res?;
+                        // Audited: verified `sqlite_master` identifiers + parameterized bindings.
+                        let mut query = sqlx::query(sqlx::AssertSqlSafe(insert_sql.as_str()));
+                        for &(col_idx, _) in &projected {
+                            query = bind_sqlite_value(query, &row[col_idx])?;
+                        }
+                        query
+                            .execute(&mut *conn)
+                            .await
+                            .map_err(|error| format!("insert into {}: {error}", entry.table))?;
+                    }
+                }
+                Ok(())
+            }
+            .await;
 
-    // Materialize exported external ObjectFileStore blobs one blob at a time (FM3).
-    if !archive.manifest.object_blobs.is_empty() {
-        let pool = EmbeddedSqlite::file(layout.resources_db())
-            .open()
-            .await
-            .map_err(|error| format!("open resources.db for object blobs: {error}"))?;
-        let mut tx = pool
-            .begin()
-            .await
-            .map_err(|error| format!("begin blob import tx: {error}"))?;
-        for blob in &archive.manifest.object_blobs {
-            let bytes = archive.read_object_blob(blob)?;
-            let computed = content_id(&bytes);
-            if computed != blob.blob_id {
+            if let Err(error) = tx_result {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                drop(conn);
+                pool.close().await;
+                return Err(error);
+            }
+
+            sqlx::query("COMMIT")
+                .execute(&mut *conn)
+                .await
+                .map_err(|error| {
+                    format!("commit SQLite import tx on {}: {error}", db_path.display())
+                })?;
+            sqlx::query("PRAGMA foreign_keys = ON")
+                .execute(&mut *conn)
+                .await
+                .map_err(|error| {
+                    format!("re-enable foreign_keys on {}: {error}", db_path.display())
+                })?;
+            let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(|error| format!("integrity_check {}: {error}", db_path.display()))?;
+            if integrity != "ok" {
                 return Err(format!(
-                    "export_digest_mismatch: blob {} BLAKE3 digest mismatch (got {computed})",
-                    blob.blob_id
+                    "SQLite integrity check failed on {}: {integrity}",
+                    db_path.display()
                 ));
             }
-            sqlx::query(
-                "INSERT OR IGNORE INTO file_store_blob (id, bytes, size) VALUES (?1, ?2, ?3)",
-            )
-            .bind(&blob.blob_id)
-            .bind(bytes.as_slice())
-            .bind(bytes.len() as i64)
-            .execute(&mut *tx)
-            .await
-            .map_err(|error| {
-                format!("insert blob {} into file_store_blob: {error}", blob.blob_id)
-            })?;
+            let fk_violations = sqlx::query("PRAGMA foreign_key_check")
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(|error| format!("foreign_key_check {}: {error}", db_path.display()))?;
+            if !fk_violations.is_empty() {
+                return Err(format!(
+                    "SQLite foreign_key_check failed on {} ({} violation(s))",
+                    db_path.display(),
+                    fk_violations.len()
+                ));
+            }
+            drop(conn);
+            pool.close().await;
         }
-        tx.commit()
-            .await
-            .map_err(|error| format!("commit blob import tx: {error}"))?;
-        pool.close().await;
-    }
 
-    // Restore exported Skill aggregates one at a time into FsSkillStore's hex-encoded layout.
-    for skill in &archive.manifest.skills {
-        let body = archive.read_skill_body(skill)?;
-        let ws_dir = layout
-            .skills_dir()
-            .join(hex_encode_utf8(&skill.workspace_id));
-        fs::create_dir_all(&ws_dir)
-            .map_err(|error| format!("create skill dir {}: {error}", ws_dir.display()))?;
-        let dest = ws_dir.join(format!("{}.json", hex_encode_utf8(&skill.skill_id)));
-        fs::write(&dest, body.as_bytes())
-            .map_err(|error| format!("write skill {}: {error}", dest.display()))?;
-    }
-
-    // Stream exported checkpoints directly from ZIP to archives/checkpoints/ (FM8).
-    for cp in &archive.manifest.checkpoints {
-        let data_dest = layout.checkpoints_dir().join(&cp.checkpoint_id);
-        let meta_dest = layout
-            .checkpoints_dir()
-            .join(format!("{}.meta.json", cp.checkpoint_id));
-        archive.extract_checkpoint_to_files(cp, &data_dest, &meta_dest)?;
-    }
-
-    if let Some(workspace_id) = &archive.manifest.platform_workspace_id {
-        fs::write(layout.workspace_id_file(), workspace_id)
-            .map_err(|error| format!("write platform-workspace-id: {error}"))?;
-    } else {
-        let _ = fs::remove_file(layout.workspace_id_file());
-    }
-    if let Some(bytes) = &archive.seal_key_bytes {
-        let dest = layout.seal_key_file();
-        fs::write(&dest, bytes)
-            .map_err(|error| format!("write seal key {}: {error}", dest.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o600));
+        // Materialize exported external ObjectFileStore blobs one blob at a time (FM3).
+        if !archive.manifest.object_blobs.is_empty() {
+            let pool = EmbeddedSqlite::file(layout.resources_db())
+                .open()
+                .await
+                .map_err(|error| format!("open resources.db for object blobs: {error}"))?;
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|error| format!("begin blob import tx: {error}"))?;
+            for blob in &archive.manifest.object_blobs {
+                let bytes = archive.read_object_blob(blob)?;
+                let computed = content_id(&bytes);
+                if computed != blob.blob_id {
+                    return Err(format!(
+                        "export_digest_mismatch: blob {} BLAKE3 digest mismatch (got {computed})",
+                        blob.blob_id
+                    ));
+                }
+                sqlx::query(
+                    "INSERT OR IGNORE INTO file_store_blob (id, bytes, size) VALUES (?1, ?2, ?3)",
+                )
+                .bind(&blob.blob_id)
+                .bind(bytes.as_slice())
+                .bind(bytes.len() as i64)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| {
+                    format!("insert blob {} into file_store_blob: {error}", blob.blob_id)
+                })?;
+            }
+            tx.commit()
+                .await
+                .map_err(|error| format!("commit blob import tx: {error}"))?;
+            pool.close().await;
         }
+
+        // Restore exported Skill aggregates one at a time into FsSkillStore's hex-encoded layout.
+        for skill in &archive.manifest.skills {
+            let body = archive.read_skill_body(skill)?;
+            let ws_dir = layout
+                .skills_dir()
+                .join(hex_encode_utf8(&skill.workspace_id));
+            fs::create_dir_all(&ws_dir)
+                .map_err(|error| format!("create skill dir {}: {error}", ws_dir.display()))?;
+            let dest = ws_dir.join(format!("{}.json", hex_encode_utf8(&skill.skill_id)));
+            fs::write(&dest, body.as_bytes())
+                .map_err(|error| format!("write skill {}: {error}", dest.display()))?;
+        }
+
+        // Stream exported checkpoints directly from ZIP to archives/checkpoints/ (FM8).
+        for cp in &archive.manifest.checkpoints {
+            let data_dest = layout.checkpoints_dir().join(&cp.checkpoint_id);
+            let meta_dest = layout
+                .checkpoints_dir()
+                .join(format!("{}.meta.json", cp.checkpoint_id));
+            archive.extract_checkpoint_to_files(cp, &data_dest, &meta_dest)?;
+        }
+
+        if let Some(workspace_id) = &archive.manifest.platform_workspace_id {
+            fs::write(layout.workspace_id_file(), workspace_id)
+                .map_err(|error| format!("write platform-workspace-id: {error}"))?;
+        } else {
+            let _ = fs::remove_file(layout.workspace_id_file());
+        }
+        if let Some(bytes) = &archive.seal_key_bytes {
+            let dest = layout.seal_key_file();
+            fs::write(&dest, bytes)
+                .map_err(|error| format!("write seal key {}: {error}", dest.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o600));
+            }
+        }
+        layout.write_manifest()?;
+        crate::local_data_ops::commit_staged_directory(&staging, target_dir)?;
+        Ok::<(), String>(())
     }
-    layout.write_manifest()?;
+    .await;
+    if let Err(error) = staged_result {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
+    }
 
     if json {
         return serde_json::to_string_pretty(&serde_json::json!({
