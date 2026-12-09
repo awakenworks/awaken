@@ -695,6 +695,31 @@ impl DeploymentConfig {
         Ok(())
     }
 
+    /// Single source of truth for checkpoint custody mutual-exclusion and
+    /// sandbox tier compatibility, reused by process startup (`doctor`/config
+    /// resolution) and `awaken-execution-composition` host assembly.
+    pub fn validate_checkpoint_configuration(&self) -> Result<(), String> {
+        if self.sandbox.checkpoint_s3.is_some() && self.sandbox.checkpoint_local_dir.is_some() {
+            return Err(
+                "sandbox_checkpoint_s3 and sandbox_checkpoint_local are mutually exclusive".into(),
+            );
+        }
+        if self.sandbox.checkpoint_s3.is_some() && self.sandbox_tier != SandboxTier::Local {
+            return Err("sandbox_checkpoint_s3 currently requires the Local Sandbox tier".into());
+        }
+        if self.sandbox.checkpoint_local_dir.is_some()
+            && !matches!(
+                self.sandbox_tier,
+                SandboxTier::Local | SandboxTier::Namespace
+            )
+        {
+            return Err(
+                "sandbox_checkpoint_local requires the Local or Namespace Sandbox tier".into(),
+            );
+        }
+        Ok(())
+    }
+
     /// Whether this installation may realize the exact host-identity boundary.
     /// Selecting the Local tier is itself an explicit operator choice; other
     /// tiers require the independent opt-in so a cloud Worker cannot inherit
@@ -1515,5 +1540,47 @@ mod tests {
         assert!(!is_stale_checkpoint_temp_name("abc123"));
         assert!(!is_stale_checkpoint_temp_name("abc123.meta.json"));
         assert!(!is_stale_checkpoint_temp_name("checkpoint.tmp"));
+    }
+
+    #[test]
+    fn checkpoint_configuration_validation_enforces_mutex_and_tier_decision_table() {
+        let s3 = SandboxCheckpointS3Config {
+            bucket: "cp-bucket".into(),
+            region: "us-east-1".into(),
+            prefix: String::new(),
+        };
+        for tier in [
+            SandboxTier::Local,
+            SandboxTier::Namespace,
+            SandboxTier::Docker,
+            SandboxTier::Podman,
+            SandboxTier::K8s,
+        ] {
+            let mut none_cfg = base();
+            none_cfg.sandbox_tier = tier;
+            assert_eq!(none_cfg.validate_checkpoint_configuration(), Ok(()));
+
+            let mut both_cfg = base();
+            both_cfg.sandbox_tier = tier;
+            both_cfg.sandbox.checkpoint_s3 = Some(s3.clone());
+            both_cfg.sandbox.checkpoint_local_dir = Some(PathBuf::from("/tmp/cp"));
+            assert!(both_cfg.validate_checkpoint_configuration().is_err());
+
+            let mut s3_cfg = base();
+            s3_cfg.sandbox_tier = tier;
+            s3_cfg.sandbox.checkpoint_s3 = Some(s3.clone());
+            assert_eq!(
+                s3_cfg.validate_checkpoint_configuration().is_ok(),
+                tier == SandboxTier::Local
+            );
+
+            let mut local_cfg = base();
+            local_cfg.sandbox_tier = tier;
+            local_cfg.sandbox.checkpoint_local_dir = Some(PathBuf::from("/tmp/cp"));
+            assert_eq!(
+                local_cfg.validate_checkpoint_configuration().is_ok(),
+                matches!(tier, SandboxTier::Local | SandboxTier::Namespace)
+            );
+        }
     }
 }

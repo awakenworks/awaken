@@ -86,7 +86,8 @@ struct ArchiveManifest {
 #[serde(deny_unknown_fields)]
 struct ArchiveFileEntry {
     path: String,
-    sha256: String,
+    #[serde(alias = "sha256")]
+    blake3: String,
     size_bytes: u64,
 }
 
@@ -360,7 +361,10 @@ fn status_report(layout: &LocalDataLayout, json: bool) -> Result<String, String>
     ))
 }
 
-async fn vacuum_sqlite_snapshot(source: &Path, destination: &Path) -> Result<(), String> {
+pub(crate) async fn vacuum_sqlite_snapshot(
+    source: &Path,
+    destination: &Path,
+) -> Result<(), String> {
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| format!("create snapshot directory {}: {error}", parent.display()))?;
@@ -657,7 +661,7 @@ async fn archive_data(
             }
             manifest_entries.push(ArchiveFileEntry {
                 path: archive_path.to_owned(),
-                sha256: hasher.finalize().to_hex().to_string(),
+                blake3: hasher.finalize().to_hex().to_string(),
                 size_bytes,
             });
             Ok(())
@@ -751,7 +755,7 @@ async fn archive_data(
     build
 }
 
-fn validate_archive_rel_path(path: &str) -> Result<PathBuf, String> {
+pub(crate) fn validate_archive_rel_path(path: &str) -> Result<PathBuf, String> {
     if path.is_empty() || path.starts_with('/') || path.contains('\\') {
         return Err(format!("archive_unsafe_path: unsafe archive path {path:?}"));
     }
@@ -926,7 +930,7 @@ async fn restore_data(input: &Path, target_dir: &Path) -> Result<String, String>
             hasher.update(&buf[..read]);
             size_bytes = size_bytes.saturating_add(read as u64);
         }
-        if size_bytes != entry.size_bytes || hasher.finalize().to_hex().as_str() != entry.sha256 {
+        if size_bytes != entry.size_bytes || hasher.finalize().to_hex().as_str() != entry.blake3 {
             return Err(format!(
                 "export_digest_mismatch: integrity check failed for archive entry {}",
                 entry.path
@@ -2059,7 +2063,7 @@ mod tests {
                 includes_checkpoints: false,
                 files: vec![ArchiveFileEntry {
                     path: "identity/platform-workspace-id".into(),
-                    sha256: awaken_resource_contract::content_id(b"original-ws"),
+                    blake3: awaken_resource_contract::content_id(b"original-ws"),
                     size_bytes: 11,
                 }],
             };
@@ -2093,7 +2097,7 @@ mod tests {
                 includes_checkpoints: false,
                 files: vec![ArchiveFileEntry {
                     path: "../escape.txt".into(),
-                    sha256: awaken_resource_contract::content_id(b"evil"),
+                    blake3: awaken_resource_contract::content_id(b"evil"),
                     size_bytes: 4,
                 }],
             };
@@ -2196,7 +2200,7 @@ mod tests {
                 includes_checkpoints: false,
                 files: vec![ArchiveFileEntry {
                     path: "state/control.db".into(),
-                    sha256: awaken_resource_contract::content_id(corrupt_db_bytes),
+                    blake3: awaken_resource_contract::content_id(corrupt_db_bytes),
                     size_bytes: corrupt_db_bytes.len() as u64,
                 }],
             };
@@ -2220,6 +2224,71 @@ mod tests {
         assert!(
             !target_dir.exists(),
             "failed restore must not leave half-written target_dir behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn archive_manifest_writes_blake3_field_and_restores_legacy_sha256_alias() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("src");
+        let layout = LocalDataLayout::new(&data_dir, LayoutVersion::V2Structured);
+        layout.ensure_directories().unwrap();
+        layout.write_manifest().unwrap();
+        fs::write(layout.workspace_id_file(), "ws_blake3_test").unwrap();
+
+        let archive_path = root.path().join("modern.zip");
+        archive_data(&layout, &archive_path, false, false, false, 10_000)
+            .await
+            .unwrap();
+
+        // Modern archive manifest must expose honest `blake3` field (not misleading `sha256`).
+        let mut zip = zip::ZipArchive::new(fs::File::open(&archive_path).unwrap()).unwrap();
+        let mut raw_manifest = String::new();
+        zip.by_name(ARCHIVE_MANIFEST_FILE)
+            .unwrap()
+            .read_to_string(&mut raw_manifest)
+            .unwrap();
+        assert!(
+            raw_manifest.contains("\"blake3\""),
+            "manifest must serialize blake3 field: {raw_manifest}"
+        );
+        assert!(
+            !raw_manifest.contains("\"sha256\""),
+            "manifest must not emit misleading sha256 key: {raw_manifest}"
+        );
+
+        // Legacy archive manifest using `"sha256"` key must still restore cleanly.
+        let legacy_zip = root.path().join("legacy.zip");
+        let ws_bytes = b"ws_legacy_alias";
+        {
+            let file = fs::File::create(&legacy_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            let legacy_manifest = serde_json::json!({
+                "schema": ARCHIVE_SCHEMA_VERSION,
+                "layout_version": 2,
+                "created_at_unix_ms": 1,
+                "includes_seal_key": false,
+                "includes_checkpoints": false,
+                "files": [{
+                    "path": "identity/platform-workspace-id",
+                    "sha256": awaken_resource_contract::content_id(ws_bytes),
+                    "size_bytes": ws_bytes.len(),
+                }],
+            });
+            zw.start_file(ARCHIVE_MANIFEST_FILE, opts).unwrap();
+            zw.write_all(&serde_json::to_vec(&legacy_manifest).unwrap())
+                .unwrap();
+            zw.start_file("identity/platform-workspace-id", opts)
+                .unwrap();
+            zw.write_all(ws_bytes).unwrap();
+            zw.finish().unwrap();
+        }
+        let restored = root.path().join("restored-legacy");
+        restore_data(&legacy_zip, &restored).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(restored.join("identity/platform-workspace-id")).unwrap(),
+            "ws_legacy_alias"
         );
     }
 }

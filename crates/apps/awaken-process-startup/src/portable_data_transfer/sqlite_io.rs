@@ -76,7 +76,7 @@ pub(super) async fn export_from_sqlite(
         let snap_path = staging
             .path()
             .join(format!("{}.sqlite", rel_label.replace('/', "_")));
-        snapshot_sqlite_read_only(&db_path, &snap_path).await?;
+        crate::local_data_ops::vacuum_sqlite_snapshot(&db_path, &snap_path).await?;
         let exported =
             export_sqlite_file(&snap_path, domain, &mut seen_tables, &mut writer).await?;
         table_entries.extend(exported);
@@ -195,24 +195,6 @@ pub(super) async fn export_from_sqlite(
         checkpoint_entries.len(),
         seal_line,
     ))
-}
-
-async fn snapshot_sqlite_read_only(source: &Path, destination: &Path) -> Result<(), String> {
-    let dest_str = destination
-        .to_str()
-        .ok_or_else(|| format!("non-UTF-8 snapshot destination: {}", destination.display()))?;
-    let pool = EmbeddedSqlite::read_only(source)
-        .open()
-        .await
-        .map_err(|error| format!("open {} read-only: {error}", source.display()))?;
-    let result = sqlx::query("VACUUM INTO ?1")
-        .bind(dest_str)
-        .execute(&pool)
-        .await;
-    pool.close().await;
-    result
-        .map(|_| ())
-        .map_err(|error| format!("VACUUM INTO snapshot of {}: {error}", source.display()))
 }
 
 async fn export_sqlite_file(

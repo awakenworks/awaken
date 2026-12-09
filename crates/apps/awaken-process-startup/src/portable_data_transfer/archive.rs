@@ -436,16 +436,7 @@ pub(super) fn seal_key_fingerprint(raw_bytes: &[u8]) -> String {
 }
 
 pub(super) fn validate_archive_rel_path(rel: &str) -> Result<(), String> {
-    let path = Path::new(rel);
-    if rel.is_empty() || path.is_absolute() || rel.contains('\\') {
-        return Err(format!("archive_unsafe_path: unsafe archive path {rel:?}"));
-    }
-    for component in path.components() {
-        if !matches!(component, std::path::Component::Normal(_)) {
-            return Err(format!("archive_unsafe_path: unsafe archive path {rel:?}"));
-        }
-    }
-    Ok(())
+    crate::local_data_ops::validate_archive_rel_path(rel).map(|_| ())
 }
 
 /// Pass 1 (constant memory): verify manifest schema, every entry path against

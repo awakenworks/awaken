@@ -1295,7 +1295,7 @@ with zipfile.ZipFile(sys.argv[1], 'r') as zin, zipfile.ZipFile(sys.argv[2], 'w')
         if info.filename == 'manifest.json':
             m = json.loads(data)
             if m.get('files'):
-                m['files'][0]['sha256'] = '00' * 32
+                m['files'][0]['blake3'] = '00' * 32
             data = json.dumps(m).encode()
         zout.writestr(info, data)
 `);

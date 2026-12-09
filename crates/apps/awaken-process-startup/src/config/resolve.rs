@@ -381,22 +381,7 @@ impl ResolvedDeployment {
                 "sandbox checkpoint custody requires a process that executes Sessions".into(),
             );
         }
-        if runtime.sandbox.checkpoint_s3.is_some()
-            && runtime.sandbox_tier != awaken_deployment_config::SandboxTier::Local
-        {
-            return Err("sandbox_checkpoint_s3 currently requires the Local Sandbox tier".into());
-        }
-        if runtime.sandbox.checkpoint_local_dir.is_some()
-            && !matches!(
-                runtime.sandbox_tier,
-                awaken_deployment_config::SandboxTier::Local
-                    | awaken_deployment_config::SandboxTier::Namespace
-            )
-        {
-            return Err(
-                "sandbox_checkpoint_local requires the Local or Namespace Sandbox tier".into(),
-            );
-        }
+        runtime.validate_checkpoint_configuration()?;
         if role == Role::Worker {
             // The registered Worker receives durable claims through its injected
             // HTTP dispatch store. Everything it owns locally is ephemeral

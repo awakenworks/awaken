@@ -244,40 +244,18 @@ pub async fn with_session_environment_from_deployment_at(
     let host =
         select_local_session_environment(host, deployment, hand_factory, namespace_hand_path)
             .await?;
+    deployment.validate_checkpoint_configuration()?;
     let host = match (
         &deployment.sandbox.checkpoint_s3,
         &deployment.sandbox.checkpoint_local_dir,
     ) {
-        (Some(_), Some(_)) => {
-            return Err(
-                "sandbox_checkpoint_s3 and sandbox_checkpoint_local are mutually exclusive".into(),
-            );
-        }
-        (Some(config), None) => {
-            if deployment.sandbox_tier != awaken_deployment_config::SandboxTier::Local {
-                return Err(
-                    "sandbox_checkpoint_s3 currently requires the Local Sandbox tier".into(),
-                );
-            }
-            host.with_environment_checkpoint_store(Arc::new(
-                checkpoint_s3::S3CheckpointStore::from_config(config)?,
-            ))
-        }
-        (None, Some(dir)) => {
-            if !matches!(
-                deployment.sandbox_tier,
-                awaken_deployment_config::SandboxTier::Local
-                    | awaken_deployment_config::SandboxTier::Namespace
-            ) {
-                return Err(
-                    "sandbox_checkpoint_local requires the Local or Namespace Sandbox tier".into(),
-                );
-            }
-            host.with_environment_checkpoint_store(Arc::new(
-                checkpoint_fs::FsCheckpointStore::open(dir)?,
-            ))
-        }
-        (None, None) => host,
+        (Some(config), None) => host.with_environment_checkpoint_store(Arc::new(
+            checkpoint_s3::S3CheckpointStore::from_config(config)?,
+        )),
+        (None, Some(dir)) => host.with_environment_checkpoint_store(Arc::new(
+            checkpoint_fs::FsCheckpointStore::open(dir)?,
+        )),
+        (None, None) | (Some(_), Some(_)) => host,
     };
     Ok(if deployment.acp.is_some() {
         with_backend_owned_environment(host, deployment)
