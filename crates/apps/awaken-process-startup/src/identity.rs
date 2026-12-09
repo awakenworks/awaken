@@ -95,21 +95,18 @@ fn identity_wiring_blocking(
 ) -> Result<IdentityWiring, String> {
     match deployment.identity_mode {
         ManagementIdentityMode::SelfManaged => {
-            let iam = match entitlement_provider {
-                Some(provider) => awaken_control::embedded_iam_for_tenant_with_entitlements(
-                    &deployment.data_dir,
-                    &deployment.org_id,
-                    platform_workspace,
-                    provider,
-                    clock,
-                ),
-                None => awaken_control::embedded_iam_for_tenant(
-                    &deployment.data_dir,
-                    &deployment.org_id,
-                    platform_workspace,
-                    clock,
-                ),
-            }?;
+            let iam_dir = deployment.data_layout.iam_dir();
+            let identity_dir = deployment.data_layout.identity_dir();
+            let entitlements = entitlement_provider
+                .unwrap_or_else(|| Box::new(awaken_iam_core::EntitlementEngine::unlicensed()));
+            let iam = awaken_control::embedded_iam_for_tenant_in_layout(
+                &iam_dir,
+                &identity_dir,
+                &deployment.org_id,
+                platform_workspace,
+                entitlements,
+                clock,
+            )?;
             for workspace_id in &deployment.iam_workspaces {
                 iam.register_workspace(workspace_id)?;
             }

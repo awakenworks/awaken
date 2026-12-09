@@ -50,9 +50,12 @@ mod hosted_model_publication;
 mod identity;
 mod installation_binding;
 pub mod local_console;
+pub mod local_data_ops;
+pub use local_data_ops::DataCommand;
 #[cfg(any(test, feature = "test-support"))]
 mod local_process_stores;
 mod observation_reconcile;
+mod portable_data_transfer;
 mod postgres_pools;
 mod process_admin;
 mod process_startup;

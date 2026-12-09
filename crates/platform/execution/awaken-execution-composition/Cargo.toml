@@ -56,6 +56,8 @@ awaken-session-environment-contract.workspace = true
 # The sandbox-backed Session environment adapters this composition selects.
 awaken-session-environment.workspace = true
 async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 # The Namespace companion check and tier probe run at startup.
 tokio = { workspace = true, features = ["process", "time", "io-util", "sync"] }
 tracing = "0.1"
@@ -82,7 +84,6 @@ awaken-session-executor-testkit = { workspace = true, features = ["host"] }
 awaken-agent-contract.workspace = true
 awaken-credential-vault = { workspace = true, features = ["test-support"] }
 tempfile = "3"
-serde_json.workspace = true
 awaken-data-governance-contract.workspace = true
 
 [lints]

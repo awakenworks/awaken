@@ -282,6 +282,7 @@ fn checkpoint_custody_belongs_to_a_process_that_executes_sessions() {
     };
     let all_in_one = resolve(
         FileConfig {
+            sandbox_tier: Some("local".into()),
             sandbox_checkpoint_s3: custody(),
             ..Default::default()
         },
@@ -290,6 +291,7 @@ fn checkpoint_custody_belongs_to_a_process_that_executes_sessions() {
     assert!(all_in_one.runtime.sandbox.checkpoint_s3.is_some(), "K1");
     let worker = resolve(
         FileConfig {
+            sandbox_tier: Some("local".into()),
             sandbox_checkpoint_s3: custody(),
             ..Default::default()
         },
@@ -333,5 +335,41 @@ fn checkpoint_custody_belongs_to_a_process_that_executes_sessions() {
         )
         .unwrap_err();
         assert!(error.contains("executes Sessions"), "{rule}: {error}");
+    }
+
+    // Tier compatibility matrix at config authority (so `awaken doctor --config`
+    // and `awaken serve` fail closed identically before host assembly).
+    let s3_non_local = crate::config::resolve_test_file(
+        ConfigOverrides::default(),
+        Some(PathBuf::from("/home/dev")),
+        PathBuf::from("/home/dev/.awaken/config.toml"),
+        FileConfig {
+            sandbox_tier: Some("namespace".into()),
+            sandbox_checkpoint_s3: custody(),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        s3_non_local.contains("sandbox_checkpoint_s3 currently requires the Local Sandbox tier"),
+        "{s3_non_local}"
+    );
+
+    for tier in ["docker", "podman", "k8s"] {
+        let err = crate::config::resolve_test_file(
+            ConfigOverrides::default(),
+            Some(PathBuf::from("/home/dev")),
+            PathBuf::from("/home/dev/.awaken/config.toml"),
+            FileConfig {
+                sandbox_tier: Some(tier.into()),
+                sandbox_checkpoint_local: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("sandbox_checkpoint_local requires the Local or Namespace Sandbox tier"),
+            "{tier}: {err}"
+        );
     }
 }

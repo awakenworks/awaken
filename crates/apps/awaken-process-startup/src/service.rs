@@ -1520,14 +1520,14 @@ mod tests {
                 Arc::new(UnreachableColocatedWorker),
             )
         };
-        let marker = data_dir.join("platform-workspace-id");
+        let marker = data_dir.join("identity").join("platform-workspace-id");
         let reached_worker = "the continuity fence did not precede co-located Worker preparation";
 
         let error = start().await.expect_err("SF1 the Worker refuses");
         assert_eq!(error, reached_worker, "SF1 startup reached the Worker");
         let first = std::fs::read_to_string(&marker).expect("SF1 identity published");
         awaken_session_store::SqliteManagedSessionRepository::verify_existing(
-            &data_dir.join("sessions.db").to_string_lossy(),
+            &data_dir.join("state").join("sessions.db").to_string_lossy(),
         )
         .await
         .expect("SF1 canonical Session store");
@@ -1599,14 +1599,21 @@ mod tests {
         .await
         .expect("LM1 ordinary migration initializes a Local first start");
         assert!(
-            !std::fs::read_to_string(first_start_dir.join("platform-workspace-id"))
-                .expect("LM1 identity published")
-                .trim()
-                .is_empty(),
+            !std::fs::read_to_string(
+                first_start_dir
+                    .join("identity")
+                    .join("platform-workspace-id")
+            )
+            .expect("LM1 identity published")
+            .trim()
+            .is_empty(),
             "LM1/E1"
         );
         awaken_session_store::SqliteManagedSessionRepository::verify_existing(
-            &first_start_dir.join("sessions.db").to_string_lossy(),
+            &first_start_dir
+                .join("state")
+                .join("sessions.db")
+                .to_string_lossy(),
         )
         .await
         .expect("LM1/E1 canonical Session store");
@@ -1638,11 +1645,11 @@ mod tests {
         })
         .await
         .expect("LM2 explicit initialization");
-        let marker = data_dir.join("platform-workspace-id");
+        let marker = data_dir.join("identity").join("platform-workspace-id");
         let workspace = std::fs::read_to_string(&marker).expect("LM2 identity published");
         assert!(!workspace.trim().is_empty(), "LM2/E2 exact identity");
         awaken_session_store::SqliteManagedSessionRepository::verify_existing(
-            &data_dir.join("sessions.db").to_string_lossy(),
+            &data_dir.join("state").join("sessions.db").to_string_lossy(),
         )
         .await
         .expect("LM2/E2 canonical Session store");
@@ -1656,7 +1663,7 @@ mod tests {
             "LM3/E3"
         );
 
-        let session_file = data_dir.join("sessions.db");
+        let session_file = data_dir.join("state").join("sessions.db");
         // awaken-allow(wait): LM5 deletes the exact Session authority only after the
         // dropped migration pool's last SQLite connection has closed. Windows
         // refuses deletion while that handle remains open; no elapsed sleep or
@@ -1677,7 +1684,10 @@ mod tests {
             error.starts_with("session_storage_missing:"),
             "LM5: {error}"
         );
-        assert!(!data_dir.join("sessions.db").exists(), "LM5 zero writes");
+        assert!(
+            !data_dir.join("state").join("sessions.db").exists(),
+            "LM5 zero writes"
+        );
         migrate_service_with_request(DatabaseMigrateArgs {
             initialization_reference: Some("recover-local-2048".into()),
             ..deleted
@@ -1705,13 +1715,14 @@ mod tests {
         .await
         .expect("LM6 explicit exact-identity initialization");
         assert_eq!(
-            std::fs::read_to_string(expected_dir.join("platform-workspace-id")).unwrap(),
+            std::fs::read_to_string(expected_dir.join("identity").join("platform-workspace-id"))
+                .unwrap(),
             "workspace-expected",
             "LM6/E6"
         );
 
         let failed_dir = root.path().join("late-failure");
-        std::fs::create_dir_all(failed_dir.join("captured_content.db")).unwrap();
+        std::fs::create_dir_all(failed_dir.join("state").join("captured_content.db")).unwrap();
         let failed_config = write_local_config(root.path(), "late-failure", &failed_dir, None);
         let error = migrate_service_with_request(DatabaseMigrateArgs {
             config_path: Some(failed_config),
@@ -1722,11 +1733,14 @@ mod tests {
         .expect_err("LM4 late owned-store failure");
         assert!(error.contains("captured-content SQLite"), "LM4: {error}");
         assert!(
-            failed_dir.join("sessions.db").exists(),
+            failed_dir.join("state").join("sessions.db").exists(),
             "LM4 store-first evidence"
         );
         assert!(
-            !failed_dir.join("platform-workspace-id").exists(),
+            !failed_dir
+                .join("identity")
+                .join("platform-workspace-id")
+                .exists(),
             "LM4/E4 marker is published last"
         );
     }

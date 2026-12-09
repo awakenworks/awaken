@@ -39,6 +39,14 @@ pub fn mint_local_workspace() -> String {
     format!("workspace_local_{:x}_{nonce}", std::process::id())
 }
 
+/// Return `true` when `name` is a crashed staging temporary filename produced
+/// by local filesystem checkpoint writes (`.{target}.{pid}.{seq}.tmp` or legacy
+/// `*.tmp.*`), and must never match committed payloads or `.meta.json` sidecars.
+#[must_use]
+pub fn is_stale_checkpoint_temp_name(name: &str) -> bool {
+    (name.starts_with('.') && name.ends_with(".tmp")) || name.contains(".tmp.")
+}
+
 mod coordinator_storage;
 mod execution_topology;
 mod process_environment;
@@ -127,6 +135,10 @@ impl std::str::FromStr for SandboxTier {
 pub struct SandboxSettings {
     /// Object storage for policy-managed Sandbox filesystem checkpoints.
     pub checkpoint_s3: Option<SandboxCheckpointS3Config>,
+    /// Local filesystem directory for single-host Sandbox filesystem
+    /// checkpoints (`FsCheckpointStore`, ADR-0109). Mutually exclusive with
+    /// `checkpoint_s3`.
+    pub checkpoint_local_dir: Option<PathBuf>,
     /// Allow exact `trusted_host` Environment policies on this installation.
     /// Workers advertise the matching backend only when this operator-owned
     /// switch is enabled; hosted installations therefore fail closed by default.
@@ -211,6 +223,15 @@ pub struct SandboxSettings {
     pub allowed_local_repository_roots: Vec<PathBuf>,
 }
 
+impl SandboxSettings {
+    /// Whether this deployment configures policy-managed Sandbox checkpoint
+    /// byte custody (either remote S3 or local filesystem).
+    #[must_use]
+    pub fn has_checkpoint_custody(&self) -> bool {
+        self.checkpoint_s3.is_some() || self.checkpoint_local_dir.is_some()
+    }
+}
+
 /// Deployment-owned object allocation. The adapter uses workload credentials.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -224,6 +245,7 @@ impl Default for SandboxSettings {
     fn default() -> Self {
         Self {
             checkpoint_s3: None,
+            checkpoint_local_dir: None,
             trusted_host_enabled: false,
             trusted_host_scoped_execution: false,
             allow_local_fallback: false,
@@ -668,6 +690,31 @@ impl DeploymentConfig {
             return Err(
                 "TrustedHost scoped execution requires Linux and an enabled TrustedHost backend"
                     .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Single source of truth for checkpoint custody mutual-exclusion and
+    /// sandbox tier compatibility, reused by process startup (`doctor`/config
+    /// resolution) and `awaken-execution-composition` host assembly.
+    pub fn validate_checkpoint_configuration(&self) -> Result<(), String> {
+        if self.sandbox.checkpoint_s3.is_some() && self.sandbox.checkpoint_local_dir.is_some() {
+            return Err(
+                "sandbox_checkpoint_s3 and sandbox_checkpoint_local are mutually exclusive".into(),
+            );
+        }
+        if self.sandbox.checkpoint_s3.is_some() && self.sandbox_tier != SandboxTier::Local {
+            return Err("sandbox_checkpoint_s3 currently requires the Local Sandbox tier".into());
+        }
+        if self.sandbox.checkpoint_local_dir.is_some()
+            && !matches!(
+                self.sandbox_tier,
+                SandboxTier::Local | SandboxTier::Namespace
+            )
+        {
+            return Err(
+                "sandbox_checkpoint_local requires the Local or Namespace Sandbox tier".into(),
             );
         }
         Ok(())
@@ -1484,5 +1531,56 @@ mod tests {
             cfg.durable_needs_persistence_error(false).is_some(),
             "a postgres COMMIT store must not be mistaken for a persistent DISPATCH queue"
         );
+    }
+
+    #[test]
+    fn stale_checkpoint_temp_name_matches_atomic_and_legacy_staging_files_only() {
+        assert!(is_stale_checkpoint_temp_name(".abc123.42.0.tmp"));
+        assert!(is_stale_checkpoint_temp_name("abc123.tmp.42.0"));
+        assert!(!is_stale_checkpoint_temp_name("abc123"));
+        assert!(!is_stale_checkpoint_temp_name("abc123.meta.json"));
+        assert!(!is_stale_checkpoint_temp_name("checkpoint.tmp"));
+    }
+
+    #[test]
+    fn checkpoint_configuration_validation_enforces_mutex_and_tier_decision_table() {
+        let s3 = SandboxCheckpointS3Config {
+            bucket: "cp-bucket".into(),
+            region: "us-east-1".into(),
+            prefix: String::new(),
+        };
+        for tier in [
+            SandboxTier::Local,
+            SandboxTier::Namespace,
+            SandboxTier::Docker,
+            SandboxTier::Podman,
+            SandboxTier::K8s,
+        ] {
+            let mut none_cfg = base();
+            none_cfg.sandbox_tier = tier;
+            assert_eq!(none_cfg.validate_checkpoint_configuration(), Ok(()));
+
+            let mut both_cfg = base();
+            both_cfg.sandbox_tier = tier;
+            both_cfg.sandbox.checkpoint_s3 = Some(s3.clone());
+            both_cfg.sandbox.checkpoint_local_dir = Some(PathBuf::from("/tmp/cp"));
+            assert!(both_cfg.validate_checkpoint_configuration().is_err());
+
+            let mut s3_cfg = base();
+            s3_cfg.sandbox_tier = tier;
+            s3_cfg.sandbox.checkpoint_s3 = Some(s3.clone());
+            assert_eq!(
+                s3_cfg.validate_checkpoint_configuration().is_ok(),
+                tier == SandboxTier::Local
+            );
+
+            let mut local_cfg = base();
+            local_cfg.sandbox_tier = tier;
+            local_cfg.sandbox.checkpoint_local_dir = Some(PathBuf::from("/tmp/cp"));
+            assert_eq!(
+                local_cfg.validate_checkpoint_configuration().is_ok(),
+                matches!(tier, SandboxTier::Local | SandboxTier::Namespace)
+            );
+        }
     }
 }

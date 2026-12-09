@@ -18,6 +18,7 @@ use awaken_deployment_config::{ContentRedaction, PackageImageBuilder};
 use awaken_deployment_config::{DispatchBackend, StoreKind, Wake};
 mod browser_access;
 mod cloud_iam;
+mod data_layout;
 mod deployment;
 mod file_schema;
 mod file_support;
@@ -33,6 +34,7 @@ mod worker_bootstrap;
 mod workspace_data;
 
 pub use cloud_iam::CloudIamConfig;
+pub(crate) use data_layout::{LAYOUT_MANIFEST_FILE, LayoutVersion, LocalDataLayout};
 pub use deployment::{
     CloudModelMode, ConfigOverrides, CoordinatorStoreConfig, OperatingMode, ResolvedDeployment,
     ResourceStoreBackend,
@@ -337,7 +339,7 @@ mod tests {
         assert_eq!(config.data_dir, PathBuf::from("/home/dev/.awaken"));
         assert_eq!(
             config.runtime.storage_dir.as_deref(),
-            Some(config.data_dir.as_path())
+            Some(config.data_dir.join("state").as_path())
         );
         assert!(config.runtime.durable);
         assert!(matches!(config.seal_key, SealKeySource::LocalFile(_)));

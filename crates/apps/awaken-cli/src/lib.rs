@@ -141,6 +141,9 @@ impl ColocatedWorker for PreparedLocalWorker {
         authenticator: Arc<dyn awaken_worker_transport_security::WorkerRequestAuthenticator>,
     ) -> Result<Option<awaken_process_startup::WorkerTransport>, String> {
         let exclusivity = self.get_or_acquire_instance_exclusivity(&deployment.data_dir)?;
+        // Exclusivity proves no prior AllInOne process holds this data_dir, so
+        // crash leftovers under ephemeral runtime scratch dirs are safe to reap.
+        cleanup_ephemeral_runtime_dirs(&deployment.data_dir);
         let Some(sandbox_base) = resolve_stable_sandbox_base(deployment) else {
             return Err("resolve stable local sandbox base directory".into());
         };
@@ -153,6 +156,30 @@ impl ColocatedWorker for PreparedLocalWorker {
             &deployment.worker.worker_id,
         )
         .map(Some)
+    }
+}
+
+/// Reap crash-leftover ephemeral scratch directories (`runtime/auxiliary`,
+/// `runtime/acp-probe`, legacy `acp-probe`) once `.awaken-instance.lock` is
+/// held. Never touches `sandboxes/`, authoritative SQLite databases, or
+/// identity files.
+fn cleanup_ephemeral_runtime_dirs(data_dir: &std::path::Path) {
+    for scratch in [
+        data_dir.join("runtime").join("auxiliary"),
+        data_dir.join("runtime").join("acp-probe"),
+        data_dir.join("acp-probe"),
+    ] {
+        let Ok(entries) = std::fs::read_dir(&scratch) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
     }
 }
 
@@ -296,6 +323,27 @@ mod sandbox_observer_tests {
         assert_eq!(
             awaken_deployment_config::session_sandbox_base(&deployment.runtime),
             explicit
+        );
+    }
+
+    #[test]
+    fn cleanup_ephemeral_runtime_dirs_reaps_crash_leftovers_without_touching_sandboxes() {
+        let dir = tempfile::tempdir().unwrap();
+        let aux_orphan = dir.path().join("runtime/auxiliary/999-compact-0");
+        let probe_orphan = dir.path().join("acp-probe/stale");
+        let live_sandbox = dir.path().join("sandboxes/sesn_live");
+        std::fs::create_dir_all(&aux_orphan).unwrap();
+        std::fs::create_dir_all(&probe_orphan).unwrap();
+        std::fs::create_dir_all(&live_sandbox).unwrap();
+        std::fs::write(live_sandbox.join("work.txt"), "keep").unwrap();
+
+        cleanup_ephemeral_runtime_dirs(dir.path());
+
+        assert!(!aux_orphan.exists(), "auxiliary crash leftover reaped");
+        assert!(!probe_orphan.exists(), "acp-probe crash leftover reaped");
+        assert!(
+            live_sandbox.join("work.txt").is_file(),
+            "active sandboxes must never be touched by ephemeral sweep"
         );
     }
 

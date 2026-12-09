@@ -216,3 +216,4 @@ implementation. Meta, coverage, status, and wiki documents link to those owners.
 | `adr/0106-claimed-mcp-credential-preparation.md` | Role owner | Required | self |
 | `adr/0107-exact-run-command-recovery.md` | Role owner | Required | self |
 | `adr/0108-attempt-bound-session-capabilities.md` | Decision record; exact attempt binding and canonical Session tool projection | Not required | n/a |
+| `adr/0109-local-all-in-one-data-layout-archival-and-sqlite-consolidation.md` | Decision record; local All-in-One four-layer data layout, six-database SQLite consolidation, `FsCheckpointStore`, and `awaken data` CLI | Not required | n/a |

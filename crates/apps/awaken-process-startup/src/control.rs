@@ -320,7 +320,7 @@ async fn prepare_control_process_with_model_supply_and_installations(
         // opens no File, Memory, Skill-content, or lifecycle authority.
         resources: None,
         postgres_pools: &mut postgres_pools,
-        workspace_root: deployment.data_dir.clone(),
+        workspace_root: deployment.data_layout.identity_dir(),
         platform_workspace,
         publish_local_workspace,
         seal_key: Some(key),

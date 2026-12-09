@@ -131,6 +131,17 @@ impl SessionEnvironmentMaterialization {
             || self.expired_generation_is_unmaterialized(environment)
     }
 
+    /// Clear an in-flight Restore target after verified terminal cleanup
+    /// disposal has retired the Environment to `Unmaterialized`, preserving
+    /// immutable `origin` and `restore_admission_version` history.
+    pub(crate) fn clear_disposed_restore_pending(&mut self) {
+        if self.pending().is_some_and(|intent| {
+            matches!(intent.kind(), SessionEnvironmentEffectKind::Restore { .. })
+        }) {
+            self.pending = None;
+        }
+    }
+
     pub(crate) fn begin_tracked_restore(&mut self) {
         self.restore_admission_version = Some(1);
     }
@@ -311,6 +322,31 @@ impl SessionEnvironmentMaterialization {
                 facts.expired_generation_is_unmaterialized(&replacement.environment)
             });
         if expired_generation_retired {
+            return Ok(());
+        }
+        let terminal_restore_disposed = session.is_terminal()
+            && replacement.is_terminal()
+            && matches!(
+                session.environment,
+                super::SessionEnvironmentState::Restoring { .. }
+            )
+            && matches!(
+                replacement.environment,
+                super::SessionEnvironmentState::Unmaterialized
+            )
+            && replacement.has_verified_completed_cleanup()
+            && before.is_some_and(|facts| {
+                facts.pending().is_some_and(|intent| {
+                    matches!(intent.kind(), SessionEnvironmentEffectKind::Restore { .. })
+                })
+            })
+            && after.is_some_and(|facts| {
+                facts.pending().is_none()
+                    && facts.origin() == before.and_then(Self::origin)
+                    && facts.restore_admission_version
+                        == before.and_then(|before| before.restore_admission_version)
+            });
+        if terminal_restore_disposed {
             return Ok(());
         }
         let restore_started = matches!((&session.environment, &replacement.environment),

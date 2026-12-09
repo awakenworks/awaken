@@ -778,6 +778,170 @@ fn restoring_rejects_target_free_legacy_completion_without_mutation() {
 }
 
 #[test]
+fn terminal_cleanup_disposal_of_restoring_session_clears_pending_restore_and_validates() {
+    use crate::state::{
+        SandboxCheckpointRef, SandboxGeneration, SessionCleanupDisposalReceipt,
+        SessionCleanupPreparation, SessionEnvironmentEffectIntent, SessionEnvironmentEffectKind,
+        SessionEnvironmentMaterialization, SessionEnvironmentOperation, SessionEnvironmentState,
+        SessionExecutionState, SessionId, SessionRealizationLease, SessionTerminalCleanupEffect,
+    };
+
+    let session_id = "restoring-terminal-cleanup";
+    let workspace_id = "workspace";
+    let lease = SessionRealizationLease {
+        owner: "worker-a".into(),
+        runtime_incarnation: "worker-a:boot".into(),
+        epoch: 2,
+        expires_at_unix_ms: u64::MAX,
+    };
+    let mut aggregate = session(session_id, SessionRevision(1));
+    let crate::state::SessionBaselineState::Preparing(intent) = aggregate.baseline.clone() else {
+        unreachable!("fixture starts Preparing")
+    };
+    let frozen = intent.finalize().expect("fixture baseline").baseline;
+    let env_fp = frozen.environment.config_fingerprint.0.clone();
+    aggregate.baseline = crate::state::SessionBaselineState::Frozen(frozen);
+
+    let generation = SandboxGeneration::new(
+        &SessionId::from(session_id),
+        1,
+        90_000,
+        env_fp.clone(),
+        "restoring-img-fp",
+    );
+    let checkpoint = SandboxCheckpointRef {
+        id: "v1/scopes/a/sessions/b/sandboxes/c/checkpoints/d".into(),
+        format: "awaken-fs-tar-v1".into(),
+        digest: "restoring-digest".into(),
+        size_bytes: 12,
+        created_at_unix_ms: 1,
+        expires_at_unix_ms: 90_000,
+        environment_fingerprint: generation.environment_fingerprint().to_owned(),
+        base_image_fingerprint: generation.base_image_fingerprint().to_owned(),
+        excluded_mounts: Vec::new(),
+        suspend_effect_id: "suspend-1".into(),
+    };
+    let operation = SessionEnvironmentOperation::new(
+        workspace_id,
+        &SessionId::from(session_id),
+        "restore",
+        &generation,
+        1,
+        Some(lease.clone()),
+        Some(&checkpoint),
+    );
+    let origin_intent = SessionEnvironmentEffectIntent::new(
+        SessionId::from(session_id),
+        SessionEnvironmentEffectKind::Create,
+        Some(lease.clone()),
+    )
+    .for_environment(env_fp.clone());
+    let restore_intent = SessionEnvironmentEffectIntent::new(
+        SessionId::from(session_id),
+        SessionEnvironmentEffectKind::Restore {
+            operation: Box::new(operation.clone()),
+            checkpoint_id: checkpoint.id.clone(),
+        },
+        Some(lease.clone()),
+    )
+    .for_environment(env_fp);
+
+    aggregate.execution = SessionExecutionState::Terminated;
+    aggregate.realization = Some(lease.clone());
+    aggregate.environment = SessionEnvironmentState::Restoring {
+        operation: operation.clone(),
+        checkpoint: checkpoint.clone(),
+        generation,
+    };
+    aggregate.environment_materialization = Some(Box::new(
+        serde_json::from_value(serde_json::json!({
+            "restore_admission_version": 1,
+            "origin": origin_intent,
+            "pending": restore_intent,
+        }))
+        .unwrap(),
+    ));
+    assert_eq!(validate_aggregate_state(&aggregate), Ok(()));
+
+    assert!(aggregate.ensure_terminal_cleanup_fence());
+    assert!(aggregate.freeze_terminal_cleanup_targets([], 0, 0).unwrap());
+    let mut prep_cmd = aggregate
+        .terminal_cleanup
+        .pending_preparation_commands(&aggregate.session_id)
+        .unwrap()
+        .pop()
+        .unwrap();
+    prep_cmd.restore_target = aggregate
+        .environment
+        .restoring_request(workspace_id, &aggregate.session_id);
+    let prep_effect = SessionTerminalCleanupEffect::new(prep_cmd, lease.clone());
+    let _provider_prep = aggregate
+        .authorize_terminal_cleanup_effect(&prep_effect)
+        .unwrap();
+    let preparation = SessionCleanupPreparation::try_new(
+        &prep_effect,
+        prep_effect.sandbox_effect_fence().unwrap(),
+        Vec::new(),
+    )
+    .unwrap();
+    let repo_prep = crate::state::SessionCleanupRepositoryPreparation::new(
+        &aggregate.session_id,
+        workspace_id,
+        &aggregate.resources,
+    )
+    .unwrap();
+    assert!(
+        aggregate
+            .record_terminal_cleanup_preparation(workspace_id, &lease, preparation, Some(repo_prep))
+            .unwrap()
+    );
+
+    let before_disposal = aggregate.clone();
+    assert_eq!(validate_aggregate_state(&before_disposal), Ok(()));
+
+    let disposal_cmd = terminal_disposal_command(&before_disposal).unwrap();
+    let disposal_receipt = SessionCleanupDisposalReceipt::new(&disposal_cmd);
+    let mut after_disposal = before_disposal.clone();
+    assert!(
+        after_disposal
+            .record_terminal_cleanup_disposal(workspace_id, &lease, disposal_receipt, "released")
+            .unwrap()
+    );
+    assert!(matches!(
+        after_disposal.environment,
+        SessionEnvironmentState::Unmaterialized
+    ));
+    assert!(after_disposal.terminal_cleanup.is_completed());
+    assert_eq!(
+        validate_aggregate_state(&after_disposal),
+        Ok(()),
+        "disposed Restoring session must pass intrinsic aggregate validation"
+    );
+    assert_eq!(
+        SessionEnvironmentMaterialization::validate_replacement(&before_disposal, &after_disposal),
+        Ok(()),
+        "disposed Restoring session must pass replacement validation"
+    );
+    let after_mat = after_disposal
+        .environment_materialization
+        .as_deref()
+        .expect("materialization history retained");
+    assert_eq!(after_mat.origin(), Some(&origin_intent));
+    assert!(after_mat.pending().is_none());
+    assert!(after_mat.tracks_restore_materialization());
+
+    // Negative guard: forged clearing of pending Restore without completed cleanup is rejected.
+    let mut forged = before_disposal.clone();
+    forged.environment = SessionEnvironmentState::Unmaterialized;
+    forged.environment_materialization = after_disposal.environment_materialization.clone();
+    assert_eq!(
+        SessionEnvironmentMaterialization::validate_replacement(&before_disposal, &forged),
+        Err(SessionMutationValidationError::EnvironmentMaterializationChanged),
+        "clearing pending Restore without verified completed cleanup must fail closed"
+    );
+}
+
+#[test]
 fn terminal_provider_predecessor_survives_renewal_and_both_root_cas_orders() {
     // Provider-predecessor decision table TP1. Causes: C1 work assertion is
     // initial A or retry D; C2 the provider durably prepared C and returns C

@@ -107,6 +107,13 @@ async fn run(command: Command) -> Result<(), String> {
         Command::DatabaseMigrate(args) => {
             awaken_process_startup::migrate_service_with_request(args).await
         }
+        Command::Data(args) => {
+            let output =
+                awaken_process_startup::local_data_ops::run(args, awaken_time::system_clock())
+                    .await?;
+            println!("{output}");
+            Ok(())
+        }
         Command::ControlIamProfile => print_json(
             &awaken_control::workspace_authorization_profile(),
             "Workspace IAM profile",

@@ -35,6 +35,17 @@ impl ProcessResources {
                     .await
                     .map_err(|error| error.to_string())
             }
+            config::ResourceStoreBackend::EmbeddedConsolidated {
+                db_path,
+                skills_dir,
+            } => awaken_resource_persistence::open_embedded_consolidated(
+                &db_path,
+                &skills_dir,
+                clock,
+                invalidator.clone(),
+            )
+            .await
+            .map_err(|error| error.to_string()),
             config::ResourceStoreBackend::Postgres(url) => {
                 awaken_resource_persistence::open_postgres_with_pool(
                     postgres_pools.get(&url).await?,

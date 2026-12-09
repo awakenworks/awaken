@@ -205,7 +205,7 @@ pub(super) async fn prepare_runtime_process_with_coordinator_services_and_instal
         coordinator: deployment.coordinator.clone(),
         resources: Some(resources),
         postgres_pools: &mut postgres_pools,
-        workspace_root: deployment.data_dir.clone(),
+        workspace_root: deployment.data_layout.identity_dir(),
         platform_workspace,
         publish_local_workspace,
         seal_key: key,
@@ -470,7 +470,7 @@ pub(crate) async fn migrate_deployment_schema_prepared(
             coordinator: deployment.coordinator.clone(),
             resources,
             postgres_pools: &mut postgres_pools,
-            workspace_root: deployment.data_dir.clone(),
+            workspace_root: deployment.data_layout.identity_dir(),
             platform_workspace,
             publish_local_workspace,
             seal_key: key,
@@ -501,31 +501,34 @@ pub(crate) async fn migrate_deployment_schema_prepared(
             .await?;
         }
     }
-    if let Some(root) = first_start_root {
-        announce_local_first_start(&root)?;
+    if let Some(data_dir) = first_start_root {
+        announce_local_first_start(&data_dir, &deployment.data_layout.identity_dir())?;
     }
     Ok(())
 }
 
 /// Name the data directory and the Workspace a first start just created, so a
 /// mistyped or unexpected data directory is noticed instead of silently used.
-fn announce_local_first_start(root: &std::path::Path) -> Result<(), String> {
-    let workspace = awaken_installation_workspace::read_at(root)
+fn announce_local_first_start(
+    data_dir: &std::path::Path,
+    identity_dir: &std::path::Path,
+) -> Result<(), String> {
+    let workspace = awaken_installation_workspace::read_at(identity_dir)
         .map_err(|error| {
             format!(
                 "platform_workspace_unavailable: inspect identity under {}: {error}",
-                root.display()
+                identity_dir.display()
             )
         })?
         .ok_or_else(|| {
             format!(
                 "local_installation_changed: first-start initialization under {} published no platform-workspace-id",
-                root.display()
+                identity_dir.display()
             )
         })?;
     eprintln!(
         "\n  New local installation (first start)\n  Data       {}\n  Workspace  {workspace}\n  This data directory was empty, so Awaken initialized it. If you expected existing\n  data, stop Awaken and point data_dir or --data-dir at it; nothing else was changed.\n",
-        root.display()
+        data_dir.display()
     );
     Ok(())
 }
