@@ -3,6 +3,7 @@
 mod creation_intents;
 mod lifecycle_outbox;
 mod page_query;
+mod reference_eval;
 mod repository_port;
 
 pub(crate) use crate::state::*;
