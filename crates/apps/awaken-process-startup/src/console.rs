@@ -591,9 +591,11 @@ fn parse_data_args(args: &[String]) -> Result<Command, String> {
         "export" => {
             let mut output = None;
             let mut include_seal_key = false;
+            let mut include_checkpoints = false;
             let mut json = false;
             let mut config_path = None;
             let mut data_dir = None;
+            let mut database_url_file = None;
             let mut index = 0;
             while index < rest.len() {
                 match rest[index].as_str() {
@@ -605,6 +607,7 @@ fn parse_data_args(args: &[String]) -> Result<Command, String> {
                         output = Some(parse_path(Some(&value[9..]), "--output")?);
                     }
                     "--include-seal-key" => include_seal_key = true,
+                    "--include-checkpoints" => include_checkpoints = true,
                     "--json" => json = true,
                     "--config" => {
                         index += 1;
@@ -624,17 +627,43 @@ fn parse_data_args(args: &[String]) -> Result<Command, String> {
                     value if value.starts_with("--data-dir=") => {
                         data_dir = Some(parse_path(Some(&value[11..]), "--data-dir")?);
                     }
+                    "--database-url-file" => {
+                        index += 1;
+                        database_url_file = Some(parse_path(
+                            rest.get(index).map(String::as_str),
+                            "--database-url-file",
+                        )?);
+                    }
+                    value if value.starts_with("--database-url-file=") => {
+                        database_url_file =
+                            Some(parse_path(Some(&value[20..]), "--database-url-file")?);
+                    }
                     other => return Err(format!("unexpected data export argument {other:?}")),
                 }
                 index += 1;
             }
             let output = output.ok_or_else(|| "data export requires --output <PATH>".to_owned())?;
+            let source = match (database_url_file, config_path, data_dir) {
+                (Some(url_file), None, None) => {
+                    crate::local_data_ops::ExportSource::PostgresUrlFile(url_file)
+                }
+                (Some(_), _, _) => {
+                    return Err(
+                        "data export cannot combine --database-url-file with --config or --data-dir"
+                            .to_owned(),
+                    );
+                }
+                (None, config_path, data_dir) => crate::local_data_ops::ExportSource::SqliteLocal {
+                    config_path,
+                    data_dir,
+                },
+            };
             Ok(Command::Data(crate::local_data_ops::DataCommand::Export {
                 output,
+                source,
                 include_seal_key,
+                include_checkpoints,
                 json,
-                config_path,
-                data_dir,
             }))
         }
         "import" => {
@@ -789,7 +818,7 @@ fn is_help(value: &str) -> bool {
 
 pub fn print_help() {
     println!(
-        "Awaken\n\nUSAGE:\n    awaken [COMMAND] [OPTIONS]\n\nRunning `awaken` without a command is the same as `awaken all-in-one`.\nLocal startup defaults to embedded IAM and BYOK; Cloud access is explicitly selected.\n\nCOMMANDS:\n    console                         Reopen and authorize the running local console (no restart)\n    all-in-one                      Run Control, Coordinator, and the local Worker together\n    control                         Run only the authoring and publication service\n    coordinator                     Run only Session, Run, Dispatch, and Worker coordination\n    control iam profile             Print the compiled Workspace IAM profile\n    control iam profile runtime     Print the compiled Hosted Runtime IAM profile\n    control surface profile runtime Print the hosted Control-to-Coordinator route profile\n    database migrate                Verify installation identity, apply deployment schema migrations, and exit\n                                    (a Local all-in-one with an empty data directory initializes itself)\n    data status [--json]            Inspect local data layout, SQLite state, checkpoints, and disk usage\n    data archive --output PATH      Create a consistent SQLite VACUUM INTO backup archive (excludes sandboxes & secrets by default)\n    data restore --input PATH --data-dir PATH\n                                    Restore an archive into a verified empty target directory\n    data prune [--dry-run] [--older-than-days N]\n                                    Reclaim expired local checkpoints and orphaned runtime scratch directories (requires stopped instance)\n    data migrate-layout             Convert a stopped Layout v1 flat data directory into Layout v2 4-layer / 6-DB layout\n    data export --output PATH       Export a backend-neutral logical snapshot (JSONL tables + Skills + SHA-256 manifest)\n    data import --input PATH (--data-dir PATH | --database-url-file PATH | --config PATH) [--dry-run]\n                                    Import a portable snapshot into an empty Layout v2 SQLite dir or pre-migrated PostgreSQL database\n    doctor [--json]                 Check configuration, storage, and listener readiness\n    doctor acp [--json] [--probe] [--config PATH]\n                                    Discover local agents; optionally negotiate an installed adapter\n    config [--json]                 Print effective, redacted configuration\n    version                         Print the installed version\n\nOPTIONS:\n    --config PATH                  Read typed configuration from PATH\n    --port PORT                    Override the listen port\n    --data-dir PATH                Override the persistent data root (default ~/.awaken; also database migrate / data)\n    --no-browser                   Do not open the browser; console prints a one-time handoff\n    --path PATH                    Console-only target page (default /)\n    --token-file PATH              Console-only current Org administrator credential file\n    --identity-mode MODE           no-login, self-managed, or awaken-cloud\n    --cloud-models MODE            disabled or enabled (requires awaken-cloud identity)\n    --initialize-installation      Database-migrate-only first-install switch\n    --initialization-reference REF Required operator reference authorizing initialization\n    --adopt-unbound-existing       Database-migrate-only legacy adoption switch\n    --adoption-reference REF       Required operator reference authorizing legacy adoption\n    -h, --help                     Print this help\n\nThe execution service is the separate `awaken-worker` binary."
+        "Awaken\n\nUSAGE:\n    awaken [COMMAND] [OPTIONS]\n\nRunning `awaken` without a command is the same as `awaken all-in-one`.\nLocal startup defaults to embedded IAM and BYOK; Cloud access is explicitly selected.\n\nCOMMANDS:\n    console                         Reopen and authorize the running local console (no restart)\n    all-in-one                      Run Control, Coordinator, and the local Worker together\n    control                         Run only the authoring and publication service\n    coordinator                     Run only Session, Run, Dispatch, and Worker coordination\n    control iam profile             Print the compiled Workspace IAM profile\n    control iam profile runtime     Print the compiled Hosted Runtime IAM profile\n    control surface profile runtime Print the hosted Control-to-Coordinator route profile\n    database migrate                Verify installation identity, apply deployment schema migrations, and exit\n                                    (a Local all-in-one with an empty data directory initializes itself)\n    data status [--json]            Inspect local data layout, SQLite state, checkpoints, and disk usage\n    data archive --output PATH      Physical local SQLite backup (VACUUM INTO .db pages; same-backend fast restore)\n    data restore --input PATH --data-dir PATH\n                                    Restore a physical SQLite archive into a verified empty target directory\n    data prune [--dry-run] [--older-than-days N]\n                                    Reclaim expired local checkpoints and orphaned runtime scratch directories (requires stopped instance)\n    data migrate-layout             Convert a stopped Layout v1 flat data directory into Layout v2 4-layer / 6-DB layout\n    data export --output PATH [--data-dir PATH | --config PATH | --database-url-file PATH]\n                                    Portable cross-backend logical snapshot (SQLite or PostgreSQL + ObjectFileStore + Skills)\n    data import --input PATH (--data-dir PATH | --database-url-file PATH | --config PATH) [--dry-run]\n                                    Import a portable snapshot into an empty Layout v2 SQLite dir or pre-migrated PostgreSQL (+ ObjectFileStore)\n    doctor [--json]                 Check configuration, storage, and listener readiness\n    doctor acp [--json] [--probe] [--config PATH]\n                                    Discover local agents; optionally negotiate an installed adapter\n    config [--json]                 Print effective, redacted configuration\n    version                         Print the installed version\n\nOPTIONS:\n    --config PATH                  Read typed configuration from PATH\n    --port PORT                    Override the listen port\n    --data-dir PATH                Override the persistent data root (default ~/.awaken; also database migrate / data)\n    --no-browser                   Do not open the browser; console prints a one-time handoff\n    --path PATH                    Console-only target page (default /)\n    --token-file PATH              Console-only current Org administrator credential file\n    --identity-mode MODE           no-login, self-managed, or awaken-cloud\n    --cloud-models MODE            disabled or enabled (requires awaken-cloud identity)\n    --initialize-installation      Database-migrate-only first-install switch\n    --initialization-reference REF Required operator reference authorizing initialization\n    --adopt-unbound-existing       Database-migrate-only legacy adoption switch\n    --adoption-reference REF       Required operator reference authorizing legacy adoption\n    -h, --help                     Print this help\n\nThe execution service is the separate `awaken-worker` binary."
     );
 }
 
@@ -1256,6 +1285,7 @@ mod tests {
                     "export",
                     "--output=/tmp/export.zip",
                     "--include-seal-key",
+                    "--include-checkpoints",
                     "--json",
                     "--data-dir",
                     "/tmp/a",
@@ -1265,10 +1295,34 @@ mod tests {
             .unwrap(),
             Command::Data(DataCommand::Export {
                 output: "/tmp/export.zip".into(),
+                source: crate::local_data_ops::ExportSource::SqliteLocal {
+                    config_path: None,
+                    data_dir: Some("/tmp/a".into()),
+                },
                 include_seal_key: true,
+                include_checkpoints: true,
                 json: true,
-                config_path: None,
-                data_dir: Some("/tmp/a".into()),
+            })
+        );
+        assert_eq!(
+            parse_args(
+                [
+                    "data",
+                    "export",
+                    "--output=/tmp/pg-export.zip",
+                    "--database-url-file=/etc/awaken/pg.url",
+                ]
+                .map(String::from)
+            )
+            .unwrap(),
+            Command::Data(DataCommand::Export {
+                output: "/tmp/pg-export.zip".into(),
+                source: crate::local_data_ops::ExportSource::PostgresUrlFile(
+                    "/etc/awaken/pg.url".into()
+                ),
+                include_seal_key: false,
+                include_checkpoints: false,
+                json: false,
             })
         );
         assert_eq!(

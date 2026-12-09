@@ -20,7 +20,7 @@ use zip::write::SimpleFileOptions;
 use crate::config::{
     ConfigOverrides, LAYOUT_MANIFEST_FILE, LayoutVersion, LocalDataLayout, ResolvedDeployment,
 };
-pub use crate::portable_data_transfer::ImportTarget;
+pub use crate::portable_data_transfer::{ExportSource, ImportTarget};
 use crate::worker_transport::FileLockedInstanceAuthority;
 
 const ARCHIVE_MANIFEST_FILE: &str = "manifest.json";
@@ -57,10 +57,10 @@ pub enum DataCommand {
     },
     Export {
         output: PathBuf,
+        source: ExportSource,
         include_seal_key: bool,
+        include_checkpoints: bool,
         json: bool,
-        config_path: Option<PathBuf>,
-        data_dir: Option<PathBuf>,
     },
     Import {
         input: PathBuf,
@@ -145,18 +145,18 @@ pub async fn run(command: DataCommand, clock: Arc<dyn WallClock>) -> Result<Stri
         }
         DataCommand::Export {
             output,
+            source,
             include_seal_key,
+            include_checkpoints,
             json,
-            config_path,
-            data_dir,
         } => {
-            let layout = resolve_target_layout(config_path, data_dir, clock.clone())?;
-            crate::portable_data_transfer::export_local_data(
-                &layout,
+            crate::portable_data_transfer::export_portable_data(
+                source,
                 &output,
                 include_seal_key,
+                include_checkpoints,
                 json,
-                clock.now_ms(),
+                clock,
             )
             .await
         }
@@ -561,12 +561,12 @@ async fn archive_data(
 
 fn validate_archive_rel_path(path: &str) -> Result<PathBuf, String> {
     if path.is_empty() || path.starts_with('/') || path.contains('\\') {
-        return Err(format!("unsafe archive path {path:?}"));
+        return Err(format!("archive_unsafe_path: unsafe archive path {path:?}"));
     }
     let mut safe = PathBuf::new();
     for segment in path.split('/') {
         if segment.is_empty() || segment == "." || segment == ".." {
-            return Err(format!("unsafe archive path {path:?}"));
+            return Err(format!("archive_unsafe_path: unsafe archive path {path:?}"));
         }
         safe.push(segment);
     }
@@ -581,7 +581,7 @@ fn restore_data(input: &Path, target_dir: &Path) -> Result<String, String> {
             .is_some();
         if non_empty {
             return Err(format!(
-                "refusing to restore into non-empty directory {}",
+                "target_not_empty: refusing to restore into non-empty directory {}",
                 target_dir.display()
             ));
         }
@@ -635,7 +635,7 @@ fn restore_data(input: &Path, target_dir: &Path) -> Result<String, String> {
             .map_err(|error| format!("extract {}: {error}", entry.path))?;
         if bytes.len() as u64 != entry.size_bytes || content_id(&bytes) != entry.sha256 {
             return Err(format!(
-                "integrity check failed for archive entry {}",
+                "export_digest_mismatch: integrity check failed for archive entry {}",
                 entry.path
             ));
         }
@@ -727,13 +727,43 @@ async fn prune_data(
     }
 
     // Offline-only sweeps (runtime scratch + SQLite WAL truncation) require the
-    // exclusive instance lock so we never race a live Awaken server.
-    let offline_lock = FileLockedInstanceAuthority::acquire(layout.root()).ok();
+    // Hold the exclusive instance lock before mutating runtime scratch,
+    // checkpoints, or SQLite WAL files (FM1). `--dry-run` remains read-only.
+    let offline_lock = match FileLockedInstanceAuthority::acquire(layout.root()) {
+        Ok(lock) => Some(lock),
+        Err(error) if !dry_run => {
+            return Err(format!(
+                "instance_lock_held: stop the running Awaken instance before pruning {}: {error}",
+                layout.root().display()
+            ));
+        }
+        Err(_) => None,
+    };
     let offline_swept = offline_lock.is_some();
     let mut reclaimed_runtime_bytes = 0u64;
     let mut checkpointed_dbs = 0u64;
 
     if offline_lock.is_some() {
+        // Sweep any stale `.tmp.*` crash leftovers under checkpoints_dir (FM8).
+        if !dry_run && layout.checkpoints_dir().is_dir() {
+            let mut cp_stack = vec![layout.checkpoints_dir()];
+            while let Some(dir) = cp_stack.pop() {
+                if let Ok(entries) = fs::read_dir(&dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.is_dir() {
+                            cp_stack.push(path);
+                        } else if path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.contains(".tmp."))
+                        {
+                            let _ = fs::remove_file(&path);
+                        }
+                    }
+                }
+            }
+        }
         for scratch in [
             layout.auxiliary_dir(),
             layout.runtime_dir().join("acp-probe"),
@@ -1006,6 +1036,25 @@ fn remove_sqlite_and_wal(path: &Path) {
     }
 }
 
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|error| format!("create {}: {error}", dst.display()))?;
+    let entries = fs::read_dir(src).map_err(|error| format!("read {}: {error}", src.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("read entry in {}: {error}", src.display()))?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&from)
+            .map_err(|error| format!("stat {}: {error}", from.display()))?;
+        if meta.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if meta.is_file() {
+            fs::copy(&from, &to)
+                .map_err(|error| format!("copy {} to {}: {error}", from.display(), to.display()))?;
+        }
+    }
+    Ok(())
+}
+
 async fn migrate_layout_v1_to_v2(root: &Path) -> Result<String, String> {
     let current = LocalDataLayout::resolve(root, None)?;
     if current.version() == LayoutVersion::V2Structured {
@@ -1014,82 +1063,166 @@ async fn migrate_layout_v1_to_v2(root: &Path) -> Result<String, String> {
             root.display()
         ));
     }
-    // Hold the exclusive OS lock so no running server can race the migration.
-    let _lock = FileLockedInstanceAuthority::acquire(root)?;
+    // Hold the exclusive OS lock so no running server can race the migration (FM1).
+    let _lock = FileLockedInstanceAuthority::acquire(root).map_err(|error| {
+        format!(
+            "instance_lock_held: stop the running Awaken instance before migrating {}: {error}",
+            root.display()
+        )
+    })?;
 
-    // 1. Pre-flight integrity & WAL checkpoint on every existing V1 SQLite DB.
+    // 1. Pre-flight integrity & WAL checkpoint on every existing V1 SQLite DB
+    //    BEFORE creating any V2 directories (FM2: zero mutation on failure).
     for (_, path) in current.sqlite_database_files() {
         if path.is_file() {
             sqlite_integrity_and_checkpoint(&path).await?;
         }
     }
 
-    let v2 = LocalDataLayout::new(root, LayoutVersion::V2Structured);
-    fs::create_dir_all(v2.identity_dir())
-        .map_err(|error| format!("create identity dir: {error}"))?;
-    fs::create_dir_all(v2.state_dir()).map_err(|error| format!("create state dir: {error}"))?;
-    fs::create_dir_all(v2.sandboxes_dir())
-        .map_err(|error| format!("create sandboxes dir: {error}"))?;
-    fs::create_dir_all(v2.checkpoints_dir())
-        .map_err(|error| format!("create checkpoints dir: {error}"))?;
-    fs::create_dir_all(v2.backups_dir()).map_err(|error| format!("create backups dir: {error}"))?;
-    fs::create_dir_all(v2.auxiliary_dir())
-        .map_err(|error| format!("create runtime/auxiliary dir: {error}"))?;
-    fs::create_dir_all(v2.logs_dir())
-        .map_err(|error| format!("create runtime/logs dir: {error}"))?;
+    // 2. Stage ALL V2 state inside a hidden staging directory so any failure
+    //    before the atomic commit point leaves the V1 root untouched (FM2).
+    let staging_root = root.join(format!(".v2-migrate-staging-{}", std::process::id()));
+    if staging_root.exists() {
+        let _ = fs::remove_dir_all(&staging_root);
+    }
+    let staged = LocalDataLayout::new(&staging_root, LayoutVersion::V2Structured);
+    let build_result: Result<(usize, usize, usize), String> = async {
+        fs::create_dir_all(staged.identity_dir())
+            .map_err(|error| format!("create staged identity dir: {error}"))?;
+        fs::create_dir_all(staged.state_dir())
+            .map_err(|error| format!("create staged state dir: {error}"))?;
 
-    // 2. Consolidate Control (6 -> 1) and Resources (3 -> 1) SQLite DBs.
-    let control_sources = [
+        let control_sources = [
+            root.join("catalog.db"),
+            root.join("credential.db"),
+            root.join("config.db"),
+            root.join("admin.db"),
+            root.join("data_subject.db"),
+            root.join("environments.db"),
+        ];
+        let merged_control =
+            merge_sqlite_databases(&control_sources, &staged.state_dir().join("control.db"))
+                .await?;
+
+        let resource_sources = [
+            root.join("resources.db"),
+            root.join("memory_fs.db"),
+            root.join("files.db"),
+        ];
+        let merged_resources =
+            merge_sqlite_databases(&resource_sources, &staged.resources_db()).await?;
+
+        let session_sources = [root.join("sessions.db"), root.join("environment_images.db")];
+        let merged_sessions =
+            merge_sqlite_databases(&session_sources, &staged.sessions_db()).await?;
+
+        // Copy standalone DBs and identity files into staging and verify DB integrity.
+        for (from, to, is_sqlite) in [
+            (root.join("iam.sqlite"), staged.iam_db(), true),
+            (root.join("dispatch.db"), staged.dispatch_db(), true),
+            (
+                root.join("captured_content.db"),
+                staged.captured_content_db(),
+                true,
+            ),
+            (
+                root.join("platform-workspace-id"),
+                staged.workspace_id_file(),
+                false,
+            ),
+            (root.join("control-seal.key"), staged.seal_key_file(), false),
+            (
+                root.join(crate::ADMIN_TOKEN_FILE),
+                staged.admin_token_file(),
+                false,
+            ),
+        ] {
+            if from.is_file() {
+                fs::copy(&from, &to).map_err(|error| {
+                    format!("stage {} to {}: {error}", from.display(), to.display())
+                })?;
+                if is_sqlite {
+                    sqlite_integrity_and_checkpoint(&to).await?;
+                }
+                #[cfg(unix)]
+                if !is_sqlite
+                    && from
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n == "control-seal.key" || n == crate::ADMIN_TOKEN_FILE)
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = fs::set_permissions(&to, fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+        let old_skills = root.join("skills");
+        if old_skills.is_dir() {
+            copy_dir_recursive(&old_skills, &staged.skills_dir())?;
+        }
+        Ok((merged_control, merged_resources, merged_sessions))
+    }
+    .await;
+
+    let (merged_control, merged_resources, merged_sessions) = match build_result {
+        Ok(counts) => counts,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&staging_root);
+            return Err(error);
+        }
+    };
+
+    // 3. Promote staged `state/` and `identity/` into root, then atomically
+    //    commit `layout.toml` (version = 2) BEFORE removing any V1 source files.
+    let v2 = LocalDataLayout::new(root, LayoutVersion::V2Structured);
+    for dir in [
+        v2.sandboxes_dir(),
+        v2.checkpoints_dir(),
+        v2.backups_dir(),
+        v2.auxiliary_dir(),
+        v2.logs_dir(),
+    ] {
+        fs::create_dir_all(&dir)
+            .map_err(|error| format!("create v2 directory {}: {error}", dir.display()))?;
+    }
+    fs::rename(staged.state_dir(), v2.state_dir()).map_err(|error| {
+        let _ = fs::remove_dir_all(&staging_root);
+        format!("commit state directory: {error}")
+    })?;
+    fs::rename(staged.identity_dir(), v2.identity_dir()).map_err(|error| {
+        let _ = fs::remove_dir_all(&staging_root);
+        format!("commit identity directory: {error}")
+    })?;
+    let _ = fs::remove_dir_all(&staging_root);
+
+    // Atomic layout.toml commit point: from here onward Layout v2 is authoritative.
+    v2.write_manifest()?;
+
+    // 4. Clean superseded V1 source files only AFTER layout.toml is committed.
+    for source in [
         root.join("catalog.db"),
         root.join("credential.db"),
         root.join("config.db"),
         root.join("admin.db"),
         root.join("data_subject.db"),
         root.join("environments.db"),
-    ];
-    let merged_control =
-        merge_sqlite_databases(&control_sources, &v2.state_dir().join("control.db")).await?;
-
-    let resource_sources = [
         root.join("resources.db"),
         root.join("memory_fs.db"),
         root.join("files.db"),
-    ];
-    let merged_resources = merge_sqlite_databases(&resource_sources, &v2.resources_db()).await?;
-
-    // Also consolidate optional environment_images.db into sessions.db if both exist.
-    let session_sources = [root.join("sessions.db"), root.join("environment_images.db")];
-    let merged_sessions = merge_sqlite_databases(&session_sources, &v2.sessions_db()).await?;
-
-    // 3. Move standalone DBs, skills, and identity files.
-    for (from, to) in [
-        (root.join("iam.sqlite"), v2.iam_db()),
-        (root.join("dispatch.db"), v2.dispatch_db()),
-        (root.join("captured_content.db"), v2.captured_content_db()),
-        (root.join("platform-workspace-id"), v2.workspace_id_file()),
-        (root.join("control-seal.key"), v2.seal_key_file()),
-        (root.join(crate::ADMIN_TOKEN_FILE), v2.admin_token_file()),
+        root.join("sessions.db"),
+        root.join("environment_images.db"),
+        root.join("iam.sqlite"),
+        root.join("dispatch.db"),
+        root.join("captured_content.db"),
+        root.join("platform-workspace-id"),
+        root.join("control-seal.key"),
+        root.join(crate::ADMIN_TOKEN_FILE),
     ] {
-        if from.is_file() && !to.exists() {
-            fs::rename(&from, &to)
-                .map_err(|error| format!("move {} to {}: {error}", from.display(), to.display()))?;
-            remove_sqlite_and_wal(&from);
-        }
+        remove_sqlite_and_wal(&source);
     }
     let old_skills = root.join("skills");
-    if old_skills.is_dir() && !v2.skills_dir().exists() {
-        fs::rename(&old_skills, v2.skills_dir())
-            .map_err(|error| format!("move skills directory: {error}"))?;
-    }
-
-    // 4. Write layout.toml (version = 2) before removing superseded V1 DBs.
-    v2.write_manifest()?;
-    for source in control_sources
-        .iter()
-        .chain(resource_sources.iter())
-        .chain(session_sources.iter())
-    {
-        remove_sqlite_and_wal(source);
+    if old_skills.is_dir() {
+        let _ = fs::remove_dir_all(&old_skills);
     }
 
     Ok(format!(
@@ -1370,5 +1503,129 @@ mod tests {
         assert_eq!(v2_stores.platform_workspace, v1_workspace);
         assert!(v2_stores.control.is_some());
         assert!(v2_stores.coordinator.is_some());
+    }
+
+    #[tokio::test]
+    async fn fm1_active_instance_lock_refuses_prune_and_migrate_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_sqlite_table(&dir.path().join("sessions.db"), "managed_session", "live").await;
+        let _active_server_lock = FileLockedInstanceAuthority::acquire(dir.path()).unwrap();
+
+        let layout = LocalDataLayout::resolve(dir.path(), None).unwrap();
+        let prune_err = prune_data(&layout, false, 7, false, 10_000)
+            .await
+            .unwrap_err();
+        assert!(
+            prune_err.starts_with("instance_lock_held:"),
+            "FM1 prune must fail closed while lock is held: {prune_err}"
+        );
+
+        let migrate_err = migrate_layout_v1_to_v2(dir.path()).await.unwrap_err();
+        assert!(
+            migrate_err.starts_with("instance_lock_held:"),
+            "FM1 migrate must fail closed while lock is held: {migrate_err}"
+        );
+        assert!(!dir.path().join("layout.toml").exists());
+        assert!(dir.path().join("sessions.db").is_file());
+    }
+
+    #[tokio::test]
+    async fn fm2_corrupt_v1_source_leaves_v1_directory_completely_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_sqlite_table(&dir.path().join("catalog.db"), "catalog_provider", "ok").await;
+        fs::write(dir.path().join("environments.db"), b"not-a-valid-sqlite-db").unwrap();
+        fs::write(dir.path().join("platform-workspace-id"), "ws_intact").unwrap();
+
+        let err = migrate_layout_v1_to_v2(dir.path()).await.unwrap_err();
+        assert!(!err.is_empty());
+
+        // Original V1 layout must remain 100% intact with zero V2 residue.
+        assert!(!dir.path().join("layout.toml").exists());
+        assert!(!dir.path().join("state").exists());
+        assert!(!dir.path().join("identity").exists());
+        assert!(dir.path().join("catalog.db").is_file());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("platform-workspace-id")).unwrap(),
+            "ws_intact"
+        );
+        assert_eq!(
+            LocalDataLayout::resolve(dir.path(), None)
+                .unwrap()
+                .version(),
+            LayoutVersion::V1Flat
+        );
+    }
+
+    #[test]
+    fn fm6_restore_rejects_tampered_digest_and_zip_slip_with_zero_writes() {
+        let root = tempfile::tempdir().unwrap();
+
+        // Case A: tampered payload digest
+        let tampered_zip = root.path().join("tampered.zip");
+        {
+            let file = fs::File::create(&tampered_zip).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            let manifest = ArchiveManifest {
+                schema: ARCHIVE_SCHEMA_VERSION,
+                layout_version: 2,
+                created_at_unix_ms: 1,
+                includes_seal_key: false,
+                includes_checkpoints: false,
+                files: vec![ArchiveFileEntry {
+                    path: "identity/platform-workspace-id".into(),
+                    sha256: content_id(b"original-ws"),
+                    size_bytes: 11,
+                }],
+            };
+            zip.start_file(ARCHIVE_MANIFEST_FILE, opts).unwrap();
+            zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+                .unwrap();
+            zip.start_file("identity/platform-workspace-id", opts)
+                .unwrap();
+            zip.write_all(b"tampered-ws").unwrap();
+            zip.finish().unwrap();
+        }
+        let target_a = root.path().join("target-a");
+        let err_a = restore_data(&tampered_zip, &target_a).unwrap_err();
+        assert!(
+            err_a.starts_with("export_digest_mismatch:"),
+            "FM6 tampered digest: {err_a}"
+        );
+        assert!(!target_a.exists());
+
+        // Case B: zip-slip traversal path in manifest
+        let slip_zip = root.path().join("slip.zip");
+        {
+            let file = fs::File::create(&slip_zip).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            let manifest = ArchiveManifest {
+                schema: ARCHIVE_SCHEMA_VERSION,
+                layout_version: 2,
+                created_at_unix_ms: 1,
+                includes_seal_key: false,
+                includes_checkpoints: false,
+                files: vec![ArchiveFileEntry {
+                    path: "../escape.txt".into(),
+                    sha256: content_id(b"evil"),
+                    size_bytes: 4,
+                }],
+            };
+            zip.start_file(ARCHIVE_MANIFEST_FILE, opts).unwrap();
+            zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+                .unwrap();
+            zip.start_file("../escape.txt", opts).unwrap();
+            zip.write_all(b"evil").unwrap();
+            zip.finish().unwrap();
+        }
+        let target_b = root.path().join("target-b");
+        let err_b = restore_data(&slip_zip, &target_b).unwrap_err();
+        assert!(
+            err_b.starts_with("archive_unsafe_path:"),
+            "FM6 zip-slip: {err_b}"
+        );
+        assert!(!target_b.exists());
+        assert!(!root.path().join("escape.txt").exists());
     }
 }

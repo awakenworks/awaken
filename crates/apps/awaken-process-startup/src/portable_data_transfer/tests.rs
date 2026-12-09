@@ -1,0 +1,1119 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write as _;
+use std::sync::{Arc, Mutex};
+
+use awaken_resource_contract::{FileStore, FileStoreError, content_id};
+use base64::Engine as _;
+use zip::write::SimpleFileOptions;
+
+use super::archive::{
+    EXPORT_MANIFEST_FILE, EXPORT_SCHEMA_VERSION, ExportBlobEntry, ExportManifest, ExportSkillEntry,
+    ExportTableEntry, PortableValue, load_and_verify_export_archive,
+};
+use super::postgres_io::{
+    PgColumnInfo, TypedPgValue, collect_blobs_for_object_store, convert_cell_for_pg,
+    export_from_postgres_pools, import_to_postgres_pools, pg_column_placeholder,
+    topological_sort_tables, verify_pg_workspace_binding,
+};
+use super::*;
+use crate::config::{LayoutVersion, LocalDataLayout, ResourceStoreBackend};
+
+/// Deterministic in-memory `FileStore` enforcing BLAKE3 content addressing and
+/// sorted listing, used to exercise the `ResourceStoreBackend::PostgresObject`
+/// transfer seam (FM3) without network credentials.
+#[derive(Default)]
+struct InMemoryObjectFileStore {
+    blobs: Mutex<BTreeMap<String, Vec<u8>>>,
+}
+
+#[async_trait::async_trait]
+impl FileStore for InMemoryObjectFileStore {
+    fn prepare_file_store(
+        self: Arc<Self>,
+        _resource: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Arc<dyn FileStore>, FileStoreError> {
+        Ok(self)
+    }
+
+    async fn put(&self, bytes: &[u8]) -> Result<String, FileStoreError> {
+        let id = content_id(bytes);
+        self.blobs
+            .lock()
+            .unwrap()
+            .insert(id.clone(), bytes.to_vec());
+        Ok(id)
+    }
+
+    async fn get(&self, id: &str) -> Result<Option<Vec<u8>>, FileStoreError> {
+        Ok(self.blobs.lock().unwrap().get(id).cloned())
+    }
+
+    async fn list(&self) -> Result<Vec<String>, FileStoreError> {
+        Ok(self.blobs.lock().unwrap().keys().cloned().collect())
+    }
+
+    async fn delete(&self, id: &str) -> Result<bool, FileStoreError> {
+        Ok(self.blobs.lock().unwrap().remove(id).is_some())
+    }
+}
+
+fn pg_col(name: &str, data_type: &str, is_nullable: bool) -> PgColumnInfo {
+    PgColumnInfo {
+        name: name.to_owned(),
+        data_type: data_type.to_owned(),
+        udt_name: data_type.to_owned(),
+        is_nullable,
+        is_identity: false,
+    }
+}
+
+#[test]
+fn topological_sort_orders_parents_before_children_deterministically() {
+    let tables = vec![
+        "child_b".into(),
+        "grandchild".into(),
+        "parent".into(),
+        "child_a".into(),
+        "standalone".into(),
+    ];
+    let edges = vec![
+        ("child_a".into(), "parent".into()),
+        ("child_b".into(), "parent".into()),
+        ("grandchild".into(), "child_b".into()),
+    ];
+    let ordered = topological_sort_tables(&tables, &edges);
+    let pos = |name: &str| ordered.iter().position(|t| t == name).unwrap();
+    assert!(pos("parent") < pos("child_a"));
+    assert!(pos("parent") < pos("child_b"));
+    assert!(pos("child_b") < pos("grandchild"));
+    assert_eq!(ordered.len(), 5);
+}
+
+#[test]
+fn pg_type_conversion_handles_sqlite_to_postgres_dialect_mappings_and_fails_closed() {
+    assert_eq!(
+        convert_cell_for_pg(
+            &PortableValue::Int { i: 1 },
+            &pg_col("flag", "boolean", false)
+        )
+        .unwrap(),
+        TypedPgValue::Bool(Some(true))
+    );
+    assert_eq!(
+        convert_cell_for_pg(
+            &PortableValue::Int { i: 0 },
+            &pg_col("flag", "boolean", false)
+        )
+        .unwrap(),
+        TypedPgValue::Bool(Some(false))
+    );
+    assert!(
+        convert_cell_for_pg(
+            &PortableValue::Int { i: 2 },
+            &pg_col("flag", "boolean", false)
+        )
+        .is_err()
+    );
+
+    let jsonb_col = pg_col("data", "jsonb", false);
+    assert_eq!(pg_column_placeholder(3, &jsonb_col), "$3::jsonb");
+    assert_eq!(
+        convert_cell_for_pg(
+            &PortableValue::Text {
+                s: r#"{"a":1}"#.into()
+            },
+            &jsonb_col
+        )
+        .unwrap(),
+        TypedPgValue::Text(Some(r#"{"a":1}"#.into()))
+    );
+    assert!(
+        convert_cell_for_pg(
+            &PortableValue::Text {
+                s: "not-json".into()
+            },
+            &jsonb_col
+        )
+        .is_err()
+    );
+
+    let ts_col = pg_col("created_at", "timestamp with time zone", false);
+    assert_eq!(pg_column_placeholder(1, &ts_col), "$1::timestamptz");
+    assert_eq!(
+        convert_cell_for_pg(
+            &PortableValue::Text {
+                s: "2026-12-09 10:30:00".into()
+            },
+            &ts_col
+        )
+        .unwrap(),
+        TypedPgValue::Text(Some("2026-12-09T10:30:00Z".into()))
+    );
+
+    let blob_col = pg_col("payload", "bytea", false);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(b"\x00\xffhello");
+    assert_eq!(
+        convert_cell_for_pg(&PortableValue::Blob { b: b64 }, &blob_col).unwrap(),
+        TypedPgValue::Bytes(Some(b"\x00\xffhello".to_vec()))
+    );
+
+    assert!(convert_cell_for_pg(&PortableValue::Null, &pg_col("x", "bigint", false)).is_err());
+    assert_eq!(
+        convert_cell_for_pg(&PortableValue::Null, &pg_col("x", "bigint", true)).unwrap(),
+        TypedPgValue::Int64(None)
+    );
+}
+
+#[test]
+fn fm5_verify_pg_workspace_binding_fails_closed_on_mismatch() {
+    verify_pg_workspace_binding(Some("ws_a"), Some("ws_a")).unwrap();
+    verify_pg_workspace_binding(None, Some("ws_a")).unwrap();
+    verify_pg_workspace_binding(Some("ws_a"), None).unwrap();
+    let err = verify_pg_workspace_binding(Some("ws_a"), Some("ws_b")).unwrap_err();
+    assert!(
+        err.starts_with("workspace_identity_mismatch:"),
+        "FM5 must fail closed with structured prefix: {err}"
+    );
+}
+
+#[test]
+fn fm6_adversarial_export_archive_rejects_tampering_and_zip_slip() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Tampered JSONL table entry -> export_digest_mismatch
+    let tampered_table = dir.path().join("tampered-table.zip");
+    {
+        let file = fs::File::create(&tampered_table).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        let manifest = ExportManifest {
+            schema: EXPORT_SCHEMA_VERSION,
+            source_backend: "sqlite".into(),
+            source_layout_version: Some(2),
+            created_at_unix_ms: 1,
+            platform_workspace_id: None,
+            includes_seal_key: false,
+            has_sealed_credentials: false,
+            seal_key_fingerprint: None,
+            seal_key_sha256: None,
+            tables: vec![ExportTableEntry {
+                domain: "control".into(),
+                table: "t".into(),
+                columns: vec!["id".into()],
+                row_count: 1,
+                path: "tables/control/t.jsonl".into(),
+                sha256: content_id(b"[{\"i\":1}]\n"),
+            }],
+            skills: vec![],
+            object_blobs: vec![],
+            checkpoints: vec![],
+        };
+        zip.start_file(EXPORT_MANIFEST_FILE, opts).unwrap();
+        zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+            .unwrap();
+        zip.start_file("tables/control/t.jsonl", opts).unwrap();
+        zip.write_all(b"[{\"i\":2}]\n").unwrap();
+        zip.finish().unwrap();
+    }
+    let err = load_and_verify_export_archive(&tampered_table)
+        .err()
+        .expect("must reject tampered table");
+    assert!(err.starts_with("export_digest_mismatch:"), "{err}");
+
+    // 2. Zip-slip path traversal in blob entry -> archive_unsafe_path
+    let zip_slip = dir.path().join("zip-slip.zip");
+    {
+        let file = fs::File::create(&zip_slip).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        let manifest = ExportManifest {
+            schema: EXPORT_SCHEMA_VERSION,
+            source_backend: "postgres".into(),
+            source_layout_version: None,
+            created_at_unix_ms: 1,
+            platform_workspace_id: None,
+            includes_seal_key: false,
+            has_sealed_credentials: false,
+            seal_key_fingerprint: None,
+            seal_key_sha256: None,
+            tables: vec![],
+            skills: vec![],
+            object_blobs: vec![ExportBlobEntry {
+                blob_id: content_id(b"evil"),
+                size_bytes: 4,
+                path: "../outside.bin".into(),
+                sha256: content_id(b"evil"),
+            }],
+            checkpoints: vec![],
+        };
+        zip.start_file(EXPORT_MANIFEST_FILE, opts).unwrap();
+        zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+            .unwrap();
+        zip.start_file("../outside.bin", opts).unwrap();
+        zip.write_all(b"evil").unwrap();
+        zip.finish().unwrap();
+    }
+    let err = load_and_verify_export_archive(&zip_slip)
+        .err()
+        .expect("must reject zip-slip");
+    assert!(err.starts_with("archive_unsafe_path:"), "{err}");
+
+    // 3. Tampered skill JSON -> export_digest_mismatch
+    let tampered_skill = dir.path().join("tampered-skill.zip");
+    {
+        let file = fs::File::create(&tampered_skill).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        let manifest = ExportManifest {
+            schema: EXPORT_SCHEMA_VERSION,
+            source_backend: "sqlite".into(),
+            source_layout_version: Some(2),
+            created_at_unix_ms: 1,
+            platform_workspace_id: None,
+            includes_seal_key: false,
+            has_sealed_credentials: false,
+            seal_key_fingerprint: None,
+            seal_key_sha256: None,
+            tables: vec![],
+            skills: vec![ExportSkillEntry {
+                workspace_id: "ws".into(),
+                skill_id: "s".into(),
+                path: "skills/ws/s.json".into(),
+                sha256: content_id(b"{}"),
+            }],
+            object_blobs: vec![],
+            checkpoints: vec![],
+        };
+        zip.start_file(EXPORT_MANIFEST_FILE, opts).unwrap();
+        zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+            .unwrap();
+        zip.start_file("skills/ws/s.json", opts).unwrap();
+        zip.write_all(b"{\"tampered\":true}").unwrap();
+        zip.finish().unwrap();
+    }
+    let err = load_and_verify_export_archive(&tampered_skill)
+        .err()
+        .expect("must reject tampered skill");
+    assert!(err.starts_with("export_digest_mismatch:"), "{err}");
+}
+
+#[tokio::test]
+async fn multi_domain_sqlite_export_and_import_preserves_catalog_aead_secrets_memory_files_skills_and_checkpoints()
+ {
+    // Comprehensive 6-domain + FM3/FM4/FM8 proof:
+    // Control Catalog + AEAD Sealed Credential + Memory + Binary File + Skill + Local Checkpoint
+    // -> export -> dry-run -> import -> reopen ALL real stores -> decrypt AEAD secret + verify bytes.
+    let root = tempfile::tempdir().unwrap();
+    let src_dir = root.path().join("src-v2");
+    let dst_with_key = root.path().join("dst-with-key");
+    let dst_without_key = root.path().join("dst-without-key");
+    let archive_with_key = root.path().join("portable-with-key.zip");
+    let archive_without_key = root.path().join("portable-without-key.zip");
+    let key = [0x55u8; 32];
+    let key_hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    let clock = awaken_time::system_clock();
+
+    let src_layout = LocalDataLayout::new(&src_dir, LayoutVersion::V2Structured);
+    src_layout.ensure_directories().unwrap();
+    fs::write(src_layout.seal_key_file(), &key_hex).unwrap();
+    let ws_id = "workspace_local_multi_domain_fmeca".to_owned();
+    let binary_payload = b"\x00\x01\xffawaken-binary-file-evidence".to_vec();
+    let uploaded_blob_id;
+    let secret_ref = awaken_credential_vault::SecretRef("cred-secret-fm4".into());
+
+    {
+        let mut postgres_pools = crate::postgres_pools::ProcessPostgresPools::new(1);
+        let resources = crate::process_stores::ProcessResources::open(
+            ResourceStoreBackend::EmbeddedConsolidated {
+                db_path: src_layout.resources_db(),
+                skills_dir: src_layout.skills_dir(),
+            },
+            crate::PostgresSchemaMode::Migrate,
+            clock.clone(),
+            &mut postgres_pools,
+        )
+        .await
+        .unwrap();
+
+        // Memory + Binary File + Real Skill
+        resources
+            .application
+            .memory_stores()
+            .create(awaken_resource_contract::CreateMemoryStoreCommand {
+                workspace_id: ws_id.clone(),
+                id: Some("mem-fmeca".into()),
+                name: "FMECA Memory".into(),
+                description: "round-trip test".into(),
+                metadata: Default::default(),
+                initial_state: awaken_resource_contract::ResourceState::Active,
+                retention_policy: Default::default(),
+            })
+            .await
+            .unwrap();
+        resources
+            .application
+            .authorities()
+            .memory_writer()
+            .create("mem-fmeca", "/notes/hello.md", "memory survives transfer")
+            .await
+            .unwrap();
+        let file = resources
+            .application
+            .files()
+            .create_uploaded_file(
+                &ws_id,
+                "evidence.bin".into(),
+                "application/octet-stream".into(),
+                &binary_payload,
+            )
+            .await
+            .unwrap();
+        uploaded_blob_id = file.blob_id;
+
+        let skill_files = vec![awaken_resource_contract::SkillBundleFile {
+            path: "SKILL.md".into(),
+            content: b"---\ndescription: fmeca fixture\n---\nFMECA skill".to_vec(),
+            executable: false,
+        }];
+        resources
+            .application
+            .authorities()
+            .skill_store()
+            .create(
+                awaken_resource_contract::SkillDefinition {
+                    id: "fmeca-skill".into(),
+                    workspace_id: ws_id.clone(),
+                    display_title: Some("FMECA Skill".into()),
+                    latest_version: 1,
+                    last_version: 1,
+                    timestamps: Default::default(),
+                },
+                awaken_resource_contract::SkillVersion {
+                    id: "fmeca-skill-v1".into(),
+                    skill_id: "fmeca-skill".into(),
+                    version: 1,
+                    name: "fmeca-skill".into(),
+                    description: "fmeca fixture".into(),
+                    directory: "/skills/fmeca-skill".into(),
+                    bundle_sha256: awaken_resource_contract::skill_bundle_sha256(&skill_files),
+                    files: skill_files,
+                    created_unix_nanos: 1,
+                },
+            )
+            .await
+            .unwrap();
+
+        let stores = crate::open_process_stores(crate::ProcessStoreOpenOptions {
+            agent_sessions: None,
+            conditional_sessions: None,
+            captured_content: None,
+            control: src_layout.control_store_config(None, None, None, None, None, None),
+            agent_governance: None,
+            coordinator: crate::config::CoordinatorStoreConfig {
+                sessions: awaken_control::StoreBackend::Sqlite(src_layout.sessions_db()),
+                captured_content: awaken_control::StoreBackend::Sqlite(
+                    src_layout.captured_content_db(),
+                ),
+            },
+            resources: Some(resources),
+            postgres_pools: &mut postgres_pools,
+            workspace_root: src_layout.identity_dir(),
+            platform_workspace: Some(ws_id.clone()),
+            publish_local_workspace: true,
+            seal_key: Some(&key),
+            role: crate::config::Role::AllInOne,
+            postgres_schema: crate::PostgresSchemaMode::Migrate,
+            clock: clock.clone(),
+        })
+        .await
+        .unwrap();
+
+        let control = stores.control.as_ref().unwrap();
+        control
+            .catalog
+            .put_provider(awaken_model_catalog::Provider {
+                id: awaken_model_catalog::ProviderId::new("fmeca-openai"),
+                slug: "fmeca-openai".into(),
+                display_name: "FMECA OpenAI".into(),
+                version: 1,
+            })
+            .await
+            .unwrap();
+        // FM4: Write a real AEAD-sealed secret into Control's SecretStore.
+        control
+            .secrets
+            .put(&secret_ref, "sk-fm4-top-secret-value".to_owned().into())
+            .await
+            .unwrap();
+        drop(stores);
+    }
+
+    // Plant one local checkpoint (FM8) and a secret admin-token (must NEVER be exported).
+    let cp_rel = "v1/scopes/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sessions/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/sandboxes/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc/checkpoints/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    let cp_bytes = b"checkpoint-tar-payload-v1";
+    let cp_data = src_layout.checkpoints_dir().join(cp_rel);
+    fs::create_dir_all(cp_data.parent().unwrap()).unwrap();
+    fs::write(&cp_data, cp_bytes).unwrap();
+    fs::write(
+        src_layout
+            .checkpoints_dir()
+            .join(format!("{cp_rel}.meta.json")),
+        serde_json::json!({
+            "schema": 1,
+            "digest": content_id(cp_bytes),
+            "metadata_digest": "deadbeef",
+            "size_bytes": cp_bytes.len(),
+            "created_at_unix_ms": 1000,
+            "expires_at_unix_ms": 99999,
+            "retired": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(src_layout.admin_token_file(), "never-export-this-token").unwrap();
+
+    // Export WITHOUT seal key -> FM4 must report has_sealed_credentials=true + fingerprint + warning.
+    let export_no_key = export_portable_data(
+        ExportSource::SqliteLocal {
+            config_path: None,
+            data_dir: Some(src_dir.clone()),
+        },
+        &archive_without_key,
+        false,
+        false,
+        true,
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+    let export_no_key_json: serde_json::Value = serde_json::from_str(&export_no_key).unwrap();
+    assert_eq!(export_no_key_json["has_sealed_credentials"], true);
+    assert_eq!(export_no_key_json["includes_seal_key"], false);
+    assert!(
+        export_no_key_json["seal_key_fingerprint"]
+            .as_str()
+            .is_some()
+    );
+
+    // FM3 unit proof: collect_blobs_for_object_store extracts exact BLAKE3 binary blob from SQLite export.
+    let verified_no_key = load_and_verify_export_archive(&archive_without_key).unwrap();
+    let extracted_blobs = collect_blobs_for_object_store(&verified_no_key).unwrap();
+    assert_eq!(
+        extracted_blobs.get(&uploaded_blob_id),
+        Some(&binary_payload)
+    );
+
+    // Dry-run import without key emits seal_key_warning=true and writes nothing.
+    let dry_no_key = import_portable_data(
+        &archive_without_key,
+        ImportTarget::SqliteDir(dst_without_key.clone()),
+        true,
+        true,
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+    let dry_no_key_json: serde_json::Value = serde_json::from_str(&dry_no_key).unwrap();
+    assert_eq!(dry_no_key_json["seal_key_warning"], true);
+    assert!(!dst_without_key.exists());
+
+    // Export WITH seal key + checkpoints -> import into dst_with_key.
+    let export_full = export_portable_data(
+        ExportSource::SqliteLocal {
+            config_path: None,
+            data_dir: Some(src_dir.clone()),
+        },
+        &archive_with_key,
+        true,
+        true,
+        true,
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+    let export_full_json: serde_json::Value = serde_json::from_str(&export_full).unwrap();
+    assert_eq!(export_full_json["checkpoints"], 1);
+    assert_eq!(export_full_json["skills"], 1);
+    assert_eq!(export_full_json["includes_seal_key"], true);
+
+    let imported_full = import_portable_data(
+        &archive_with_key,
+        ImportTarget::SqliteDir(dst_with_key.clone()),
+        false,
+        true,
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+    let imported_json: serde_json::Value = serde_json::from_str(&imported_full).unwrap();
+    assert_eq!(imported_json["checkpoints"], 1);
+    assert_eq!(imported_json["seal_key_warning"], false);
+
+    // Reopen ALL real stores in dst_with_key and verify every domain + decrypted secret + checkpoint!
+    let dst_layout = LocalDataLayout::resolve(&dst_with_key, None).unwrap();
+    assert_eq!(dst_layout.version(), LayoutVersion::V2Structured);
+    assert!(!dst_layout.admin_token_file().exists());
+    assert_eq!(
+        fs::read_to_string(dst_layout.seal_key_file()).unwrap(),
+        key_hex
+    );
+    assert_eq!(
+        fs::read(dst_layout.checkpoints_dir().join(cp_rel)).unwrap(),
+        cp_bytes
+    );
+
+    let mut postgres_pools = crate::postgres_pools::ProcessPostgresPools::new(1);
+    let resources = crate::process_stores::ProcessResources::open(
+        ResourceStoreBackend::EmbeddedConsolidated {
+            db_path: dst_layout.resources_db(),
+            skills_dir: dst_layout.skills_dir(),
+        },
+        crate::PostgresSchemaMode::Migrate,
+        clock.clone(),
+        &mut postgres_pools,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        resources
+            .application
+            .authorities()
+            .file_store()
+            .get(&uploaded_blob_id)
+            .await
+            .unwrap()
+            .unwrap(),
+        binary_payload
+    );
+    assert_eq!(
+        resources
+            .application
+            .authorities()
+            .skill_store()
+            .version(&ws_id, "fmeca-skill", 1)
+            .await
+            .unwrap()
+            .unwrap()
+            .skill_md(),
+        Some(b"---\ndescription: fmeca fixture\n---\nFMECA skill".as_slice())
+    );
+    assert!(
+        resources
+            .application
+            .memory_stores()
+            .get(&ws_id, "mem-fmeca")
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let reopened = crate::open_process_stores(crate::ProcessStoreOpenOptions {
+        agent_sessions: None,
+        conditional_sessions: None,
+        captured_content: None,
+        control: dst_layout.control_store_config(None, None, None, None, None, None),
+        agent_governance: None,
+        coordinator: crate::config::CoordinatorStoreConfig {
+            sessions: awaken_control::StoreBackend::Sqlite(dst_layout.sessions_db()),
+            captured_content: awaken_control::StoreBackend::Sqlite(
+                dst_layout.captured_content_db(),
+            ),
+        },
+        resources: Some(resources),
+        postgres_pools: &mut postgres_pools,
+        workspace_root: dst_layout.identity_dir(),
+        platform_workspace: None,
+        publish_local_workspace: true,
+        seal_key: Some(&key),
+        role: crate::config::Role::AllInOne,
+        postgres_schema: crate::PostgresSchemaMode::Migrate,
+        clock,
+    })
+    .await
+    .unwrap();
+
+    let control = reopened.control.as_ref().unwrap();
+    let provider = control
+        .catalog
+        .get_provider(&awaken_model_catalog::ProviderId::new("fmeca-openai"))
+        .await
+        .unwrap();
+    assert_eq!(provider.display_name, "FMECA OpenAI");
+    // FM4: AEAD secret decrypts identically using the transferred seal key!
+    let decrypted = control.secrets.get(&secret_ref).await.unwrap();
+    assert_eq!(decrypted.expose_secret(), "sk-fm4-top-secret-value");
+
+    // Non-empty target fails closed with structured prefix.
+    let err = import_portable_data(
+        &archive_with_key,
+        ImportTarget::SqliteDir(dst_with_key),
+        false,
+        false,
+        awaken_time::system_clock(),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.starts_with("target_not_empty:"), "{err}");
+}
+
+/// Live PostgreSQL + ObjectFileStore bidirectional round-trip (FM3, FM4, FM5, FM7).
+/// Runs whenever `AWAKEN_TEST_DATABASE_URL` is configured.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_postgres_bidirectional_transfer_with_object_file_store_and_fm5_fm7_guards() {
+    let Some(base_url) = awaken_reliability_testkit::postgres_fixture_url() else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let src_dir = root.path().join("src-sqlite");
+    let rt_sqlite_dir = root.path().join("roundtrip-sqlite");
+    let sqlite_export_zip = root.path().join("sqlite-to-pg.zip");
+    let pg_export_zip = root.path().join("pg-to-sqlite.zip");
+    let key = [0x66u8; 32];
+    let clock = awaken_time::system_clock();
+    let unique = uuid::Uuid::new_v4().simple().to_string();
+    let ws_id = format!("workspace_pg_live_{unique}");
+    let schema_name = format!("portable_transfer_{}", &unique[..12]);
+    let binary_payload = b"\x00\xfe\xedlive-postgres-object-blob".to_vec();
+    let secret_ref = awaken_credential_vault::SecretRef(format!("pg-secret-{unique}"));
+    let uploaded_blob_id;
+
+    // 1. Seed a real Layout v2 SQLite installation across Control + AEAD Secret + Resources + Binary File + Skill.
+    let src_layout = LocalDataLayout::new(&src_dir, LayoutVersion::V2Structured);
+    src_layout.ensure_directories().unwrap();
+    {
+        let mut pg_pools = crate::postgres_pools::ProcessPostgresPools::new(1);
+        let resources = crate::process_stores::ProcessResources::open(
+            ResourceStoreBackend::EmbeddedConsolidated {
+                db_path: src_layout.resources_db(),
+                skills_dir: src_layout.skills_dir(),
+            },
+            crate::PostgresSchemaMode::Migrate,
+            clock.clone(),
+            &mut pg_pools,
+        )
+        .await
+        .unwrap();
+        let file = resources
+            .application
+            .files()
+            .create_uploaded_file(
+                &ws_id,
+                "live-pg.bin".into(),
+                "application/octet-stream".into(),
+                &binary_payload,
+            )
+            .await
+            .unwrap();
+        uploaded_blob_id = file.blob_id;
+        let skill_files = vec![awaken_resource_contract::SkillBundleFile {
+            path: "SKILL.md".into(),
+            content: b"---\ndescription: pg live\n---\nPG skill".to_vec(),
+            executable: false,
+        }];
+        resources
+            .application
+            .authorities()
+            .skill_store()
+            .create(
+                awaken_resource_contract::SkillDefinition {
+                    id: "pg-skill".into(),
+                    workspace_id: ws_id.clone(),
+                    display_title: Some("PG Live Skill".into()),
+                    latest_version: 1,
+                    last_version: 1,
+                    timestamps: Default::default(),
+                },
+                awaken_resource_contract::SkillVersion {
+                    id: "pg-skill-v1".into(),
+                    skill_id: "pg-skill".into(),
+                    version: 1,
+                    name: "pg-skill".into(),
+                    description: "pg live".into(),
+                    directory: "/skills/pg-skill".into(),
+                    bundle_sha256: awaken_resource_contract::skill_bundle_sha256(&skill_files),
+                    files: skill_files,
+                    created_unix_nanos: 1,
+                },
+            )
+            .await
+            .unwrap();
+
+        let stores = crate::open_process_stores(crate::ProcessStoreOpenOptions {
+            agent_sessions: None,
+            conditional_sessions: None,
+            captured_content: None,
+            control: src_layout.control_store_config(None, None, None, None, None, None),
+            agent_governance: None,
+            coordinator: crate::config::CoordinatorStoreConfig {
+                sessions: awaken_control::StoreBackend::Sqlite(src_layout.sessions_db()),
+                captured_content: awaken_control::StoreBackend::Sqlite(
+                    src_layout.captured_content_db(),
+                ),
+            },
+            resources: Some(resources),
+            postgres_pools: &mut pg_pools,
+            workspace_root: src_layout.identity_dir(),
+            platform_workspace: Some(ws_id.clone()),
+            publish_local_workspace: true,
+            seal_key: Some(&key),
+            role: crate::config::Role::AllInOne,
+            postgres_schema: crate::PostgresSchemaMode::Migrate,
+            clock: clock.clone(),
+        })
+        .await
+        .unwrap();
+        let control = stores.control.as_ref().unwrap();
+        control
+            .catalog
+            .put_provider(awaken_model_catalog::Provider {
+                id: awaken_model_catalog::ProviderId::new("pg-live-provider"),
+                slug: "pg-live-provider".into(),
+                display_name: "PG Live Provider".into(),
+                version: 1,
+            })
+            .await
+            .unwrap();
+        control
+            .secrets
+            .put(&secret_ref, "sk-pg-live-secret".to_owned().into())
+            .await
+            .unwrap();
+        drop(stores);
+    }
+
+    // Export portable snapshot from SQLite.
+    export_portable_data(
+        ExportSource::SqliteLocal {
+            config_path: None,
+            data_dir: Some(src_dir.clone()),
+        },
+        &sqlite_export_zip,
+        false,
+        false,
+        true,
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+
+    // 2. Provision an isolated PostgreSQL schema and migrate canonical schemas into it.
+    let admin_pool = awaken_sql_storage::postgres_pool_options()
+        .connect(&base_url)
+        .await
+        .unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA \"{schema_name}\""
+    )))
+    .execute(&admin_pool)
+    .await
+    .unwrap();
+
+    let sep = if base_url.contains('?') { '&' } else { '?' };
+    let scoped_url = format!("{base_url}{sep}options=-c%20search_path%3D{schema_name}");
+    let pg_pool = awaken_sql_storage::postgres_pool_options()
+        .connect(&scoped_url)
+        .await
+        .unwrap();
+
+    // Migrate all real PG Control + Coordinator + Resources tables into `schema_name`.
+    let object_store = Arc::new(InMemoryObjectFileStore::default());
+    let object_store_port: Arc<dyn FileStore> = object_store.clone();
+    {
+        let mut pools = crate::postgres_pools::ProcessPostgresPools::new(4);
+        let pg_resources = awaken_resource_persistence::open_postgres_with_pool(
+            pg_pool.clone(),
+            awaken_resource_persistence::SchemaMode::Migrate,
+            Some(object_store_port.clone()),
+            clock.clone(),
+            Arc::new(awaken_resource_contract::LocalInvalidator::new(64)),
+        )
+        .await
+        .unwrap();
+        let pg_stores = crate::open_process_stores(crate::ProcessStoreOpenOptions {
+            agent_sessions: None,
+            conditional_sessions: None,
+            captured_content: None,
+            control: awaken_control::ControlStoreConfig {
+                catalog: awaken_control::StoreBackend::Postgres(scoped_url.clone()),
+                credential: awaken_control::StoreBackend::Postgres(scoped_url.clone()),
+                config: awaken_control::StoreBackend::Postgres(scoped_url.clone()),
+                admin: awaken_control::StoreBackend::Postgres(scoped_url.clone()),
+                data_subject: awaken_control::StoreBackend::Postgres(scoped_url.clone()),
+                environment: awaken_control::StoreBackend::Postgres(scoped_url.clone()),
+            },
+            agent_governance: None,
+            coordinator: crate::config::CoordinatorStoreConfig {
+                sessions: awaken_control::StoreBackend::Postgres(scoped_url.clone()),
+                captured_content: awaken_control::StoreBackend::Postgres(scoped_url.clone()),
+            },
+            resources: Some(crate::process_stores::ProcessResources {
+                application: pg_resources,
+                invalidator: Arc::new(awaken_resource_contract::LocalInvalidator::new(64)),
+            }),
+            postgres_pools: &mut pools,
+            workspace_root: root.path().join("pg-meta"),
+            platform_workspace: Some(ws_id.clone()),
+            publish_local_workspace: false,
+            seal_key: Some(&key),
+            role: crate::config::Role::AllInOne,
+            postgres_schema: crate::PostgresSchemaMode::Migrate,
+            clock: clock.clone(),
+        })
+        .await
+        .unwrap();
+        drop(pg_stores);
+    }
+
+    // Seed `awaken_installation_binding` with a MISMATCHED workspace first to prove FM5 on live PG!
+    sqlx::query(
+        "CREATE TABLE awaken_installation_binding (\
+            singleton SMALLINT PRIMARY KEY CHECK (singleton = 1), \
+            platform_workspace_id TEXT NOT NULL, \
+            binding_origin TEXT NOT NULL, \
+            operator_reference TEXT NOT NULL\
+        )",
+    )
+    .execute(&pg_pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO awaken_installation_binding (singleton, platform_workspace_id, binding_origin, operator_reference) \
+         VALUES (1, 'wrong-workspace-fm5', 'fresh_initialization', 'test-fm5')",
+    )
+    .execute(&pg_pool)
+    .await
+    .unwrap();
+
+    let verified = load_and_verify_export_archive(&sqlite_export_zip).unwrap();
+    let domain_urls = single_postgres_domain_map(&scoped_url);
+    let pools_map = BTreeMap::from([(scoped_url.clone(), pg_pool.clone())]);
+
+    // FM5 live proof: mismatched PG installation binding fails closed BEFORE any write.
+    let fm5_err = import_to_postgres_pools(
+        &verified,
+        &domain_urls,
+        &pools_map,
+        Some(object_store_port.clone()),
+        false,
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        fm5_err.starts_with("workspace_identity_mismatch:"),
+        "FM5 live PG mismatch must fail closed: {fm5_err}"
+    );
+    assert!(object_store.list().await.unwrap().is_empty());
+
+    // Bind PG to the matching workspace ID so normal import & reverse export carry it.
+    sqlx::query(
+        "UPDATE awaken_installation_binding SET platform_workspace_id = $1 WHERE singleton = 1",
+    )
+    .bind(&ws_id)
+    .execute(&pg_pool)
+    .await
+    .unwrap();
+
+    // 3. Dry-run PG + ObjectFileStore import writes zero bytes.
+    let dry = import_to_postgres_pools(
+        &verified,
+        &domain_urls,
+        &pools_map,
+        Some(object_store_port.clone()),
+        true,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(dry.contains("\"dry_run\": true"), "{dry}");
+    assert!(object_store.list().await.unwrap().is_empty());
+
+    // 4. Real PG + ObjectFileStore import (FM3: blobs go to ObjectFileStore, NOT PG file_store_blob!).
+    let imported = import_to_postgres_pools(
+        &verified,
+        &domain_urls,
+        &pools_map,
+        Some(object_store_port.clone()),
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(
+        imported.contains("\"uses_object_file_store\": true"),
+        "{imported}"
+    );
+    assert_eq!(
+        object_store.get(&uploaded_blob_id).await.unwrap(),
+        Some(binary_payload.clone())
+    );
+    let pg_blob_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM file_store_blob")
+        .fetch_one(&pg_pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        pg_blob_rows, 0,
+        "FM3: PostgresObject must not duplicate blobs in PG"
+    );
+
+    // 5. Reopen PostgreSQL Resources in SchemaMode::Verify and verify Skill + File bytes!
+    let reopened_pg_res = awaken_resource_persistence::open_postgres_with_pool(
+        pg_pool.clone(),
+        awaken_resource_persistence::SchemaMode::Verify,
+        Some(object_store_port.clone()),
+        clock.clone(),
+        Arc::new(awaken_resource_contract::LocalInvalidator::new(64)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        reopened_pg_res
+            .authorities()
+            .file_store()
+            .get(&uploaded_blob_id)
+            .await
+            .unwrap(),
+        Some(binary_payload.clone())
+    );
+    assert_eq!(
+        reopened_pg_res
+            .authorities()
+            .skill_store()
+            .version(&ws_id, "pg-skill", 1)
+            .await
+            .unwrap()
+            .unwrap()
+            .skill_md(),
+        Some(b"---\ndescription: pg live\n---\nPG skill".as_slice())
+    );
+
+    // 6. Second import into now-non-empty PG refuses fail-closed with target_not_empty.
+    let dup_err = import_to_postgres_pools(
+        &verified,
+        &domain_urls,
+        &pools_map,
+        Some(object_store_port.clone()),
+        false,
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(dup_err.starts_with("target_not_empty:"), "{dup_err}");
+
+    // 7. Reverse export: PostgreSQL + ObjectFileStore -> portable zip -> SQLite Layout v2!
+    let pg_exported = export_from_postgres_pools(
+        &pools_map,
+        Some(object_store_port.clone()),
+        &pg_export_zip,
+        true,
+        99_999,
+    )
+    .await
+    .unwrap();
+    assert!(pg_exported.contains("\"object_blobs\": 1"), "{pg_exported}");
+    assert!(pg_exported.contains("\"skills\": 1"), "{pg_exported}");
+
+    import_portable_data(
+        &pg_export_zip,
+        ImportTarget::SqliteDir(rt_sqlite_dir.clone()),
+        false,
+        true,
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+
+    // 8. Reopen final SQLite Layout v2 and verify Provider, AEAD Secret, Binary File, and Skill!
+    let rt_layout = LocalDataLayout::resolve(&rt_sqlite_dir, None).unwrap();
+    let mut pools = crate::postgres_pools::ProcessPostgresPools::new(1);
+    let rt_resources = crate::process_stores::ProcessResources::open(
+        ResourceStoreBackend::EmbeddedConsolidated {
+            db_path: rt_layout.resources_db(),
+            skills_dir: rt_layout.skills_dir(),
+        },
+        crate::PostgresSchemaMode::Migrate,
+        clock.clone(),
+        &mut pools,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rt_resources
+            .application
+            .authorities()
+            .file_store()
+            .get(&uploaded_blob_id)
+            .await
+            .unwrap(),
+        Some(binary_payload)
+    );
+    assert_eq!(
+        rt_resources
+            .application
+            .authorities()
+            .skill_store()
+            .version(&ws_id, "pg-skill", 1)
+            .await
+            .unwrap()
+            .unwrap()
+            .skill_md(),
+        Some(b"---\ndescription: pg live\n---\nPG skill".as_slice())
+    );
+    let rt_stores = crate::open_process_stores(crate::ProcessStoreOpenOptions {
+        agent_sessions: None,
+        conditional_sessions: None,
+        captured_content: None,
+        control: rt_layout.control_store_config(None, None, None, None, None, None),
+        agent_governance: None,
+        coordinator: crate::config::CoordinatorStoreConfig {
+            sessions: awaken_control::StoreBackend::Sqlite(rt_layout.sessions_db()),
+            captured_content: awaken_control::StoreBackend::Sqlite(rt_layout.captured_content_db()),
+        },
+        resources: Some(rt_resources),
+        postgres_pools: &mut pools,
+        workspace_root: rt_layout.identity_dir(),
+        platform_workspace: Some(ws_id),
+        publish_local_workspace: true,
+        seal_key: Some(&key),
+        role: crate::config::Role::AllInOne,
+        postgres_schema: crate::PostgresSchemaMode::Migrate,
+        clock,
+    })
+    .await
+    .unwrap();
+    let rt_control = rt_stores.control.as_ref().unwrap();
+    assert_eq!(
+        rt_control
+            .catalog
+            .get_provider(&awaken_model_catalog::ProviderId::new("pg-live-provider"))
+            .await
+            .unwrap()
+            .display_name,
+        "PG Live Provider"
+    );
+    assert_eq!(
+        rt_control
+            .secrets
+            .get(&secret_ref)
+            .await
+            .unwrap()
+            .expose_secret(),
+        "sk-pg-live-secret"
+    );
+
+    pg_pool.close().await;
+    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP SCHEMA IF EXISTS \"{schema_name}\" CASCADE"
+    )))
+    .execute(&admin_pool)
+    .await;
+    admin_pool.close().await;
+}
+
+#[test]
+fn live_postgres_bidirectional_transfer_fixture_admission() {
+    awaken_reliability_testkit::assert_postgres_fixture_child_contract(
+        "portable_data_transfer::tests::live_postgres_bidirectional_transfer_with_object_file_store_and_fm5_fm7_guards",
+    );
+}

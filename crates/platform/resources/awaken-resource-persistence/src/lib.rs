@@ -286,6 +286,16 @@ pub async fn open_postgres_with_object_store(
     open_postgres_with_pool_and_object_store(pool, schema, object, clock, invalidator).await
 }
 
+/// Construct the configured object-storage [`FileStore`] adapter for
+/// cross-backend data transfer and verification without exposing backend crates.
+pub fn open_object_file_store(
+    object: ObjectBackingConfig,
+) -> Result<Arc<dyn awaken_resource_contract::FileStore>, ResourcePersistenceError> {
+    let files = awaken_file_store::object::ObjectFileStore::from_config(object)
+        .map_err(|error| ResourcePersistenceError::File(error.to_string()))?;
+    Ok(Arc::new(files))
+}
+
 /// Inject the process metadata pool while selecting the existing object-byte adapter.
 pub async fn open_postgres_with_pool_and_object_store(
     pool: sqlx::PgPool,

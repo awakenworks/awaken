@@ -208,13 +208,30 @@ impl LocalDataLayout {
     }
 
     pub(crate) fn write_manifest(&self) -> Result<(), String> {
+        use std::io::Write as _;
         let manifest_path = self.root.join(LAYOUT_MANIFEST_FILE);
+        let temp_path = self.root.join(format!(
+            ".{LAYOUT_MANIFEST_FILE}.tmp.{}",
+            std::process::id()
+        ));
         let body = toml::to_string(&LayoutManifest {
             version: self.version.number(),
         })
         .map_err(|error| format!("encode {}: {error}", manifest_path.display()))?;
-        fs::write(&manifest_path, body)
-            .map_err(|error| format!("write {}: {error}", manifest_path.display()))
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = fs::File::create(&temp_path)?;
+            file.write_all(body.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&temp_path);
+            return Err(format!("write {}: {error}", manifest_path.display()));
+        }
+        fs::rename(&temp_path, &manifest_path).map_err(|error| {
+            let _ = fs::remove_file(&temp_path);
+            format!("commit {}: {error}", manifest_path.display())
+        })
     }
 
     #[must_use]

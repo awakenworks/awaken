@@ -56,6 +56,74 @@ impl FsCheckpointStore {
         &self.root
     }
 
+    /// Reclaim any crashed `.tmp.*` staging files left beneath `self.root`
+    /// without touching committed checkpoint objects or `.meta.json` sidecars
+    /// (ADR-0109 FM8).
+    pub fn sweep_stale_temps(&self) -> usize {
+        fn walk(dir: &Path, removed: &mut usize) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, removed);
+                } else if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains(".tmp."))
+                    && std::fs::remove_file(&path).is_ok()
+                {
+                    *removed += 1;
+                }
+            }
+        }
+        let mut removed = 0usize;
+        walk(&self.root, &mut removed);
+        removed
+    }
+
+    /// Enumerate all non-retired checkpoint IDs stored under `self.root` in
+    /// deterministic ascending order for portable cross-backend inspection.
+    pub fn list_live_ids(&self) -> Result<Vec<String>, SandboxError> {
+        fn walk(root: &Path, dir: &Path, ids: &mut Vec<String>) -> Result<(), SandboxError> {
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(SandboxError::backend("list local checkpoints", error)),
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(root, &path, ids)?;
+                } else if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".meta.json"))
+                {
+                    let Some(meta) = read_sidecar(&path)? else {
+                        continue;
+                    };
+                    if meta.retired {
+                        continue;
+                    }
+                    let rel = path.strip_prefix(root).map_err(|error| {
+                        SandboxError::backend("relativize checkpoint path", error)
+                    })?;
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    if let Some(id) = rel_str.strip_suffix(".meta.json") {
+                        ids.push(id.to_owned());
+                    }
+                }
+            }
+            Ok(())
+        }
+        let mut ids = Vec::new();
+        walk(&self.root, &self.root, &mut ids)?;
+        ids.sort();
+        Ok(ids)
+    }
+
     fn resolve_paths(&self, id: &str) -> Result<(PathBuf, PathBuf), SandboxError> {
         let parts = id.split('/').collect::<Vec<_>>();
         match parts.as_slice() {
@@ -374,5 +442,39 @@ mod tests {
                 SandboxError::Invalid(_)
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn fm8_corrupt_sidecar_missing_payload_and_stale_tmp_are_handled_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsCheckpointStore::open(dir.path()).unwrap();
+        let meta = sample_metadata();
+        let stored = store.put(&meta, b"good-checkpoint".to_vec()).await.unwrap();
+        assert_eq!(store.list_live_ids().unwrap(), vec![stored.id.clone()]);
+
+        // Plant a simulated crash `.tmp.` leftover beside the object; sweep reclaims it
+        // without touching the committed object or its sidecar.
+        let (data_path, meta_path) = store.resolve_paths(&stored.id).unwrap();
+        let stale_tmp = data_path.with_file_name("abandoned.tmp.99999.0");
+        std::fs::write(&stale_tmp, b"partial-crash-write").unwrap();
+        assert_eq!(store.sweep_stale_temps(), 1);
+        assert!(!stale_tmp.exists());
+        assert_eq!(store.get(&stored.id).await.unwrap(), b"good-checkpoint");
+
+        // Missing payload with intact sidecar fails closed with NotFound.
+        std::fs::remove_file(&data_path).unwrap();
+        assert!(matches!(
+            store.get(&stored.id).await.unwrap_err(),
+            SandboxError::NotFound(_)
+        ));
+        std::fs::write(&data_path, b"good-checkpoint").unwrap();
+
+        // Corrupt/truncated sidecar JSON fails closed on both get and list_live_ids.
+        std::fs::write(&meta_path, b"{truncated-json").unwrap();
+        assert!(matches!(
+            store.get(&stored.id).await.unwrap_err(),
+            SandboxError::Backend { .. }
+        ));
+        assert!(store.list_live_ids().is_err());
     }
 }

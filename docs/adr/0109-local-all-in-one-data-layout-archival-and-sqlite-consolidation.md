@@ -116,6 +116,22 @@ Layout v1 and Layout v2:
   advancement, and `FsSkillStore -> skill_store_aggregate` transfer inside
   atomic transactions) or an empty local Layout v2 SQLite target.
 
+## FMECA (Failure Mode, Effects, and Criticality Analysis)
+
+Every destructive or cross-backend data lifecycle operation enforces explicit
+failure-mode guards with stable machine-readable error prefixes:
+
+| ID | Failure mode | Effect if unmitigated | Criticality | Mitigation & enforcer |
+|---|---|---|---|---|
+| **FM1** | Running `prune` or `migrate-layout` while an Awaken server holds `.awaken-instance.lock` | Concurrent SQLite write corruption or deletion of active runtime files | Critical | Acquire exclusive OS file lock (`FileLockedInstanceAuthority`); fail closed with `instance_lock_held:` (tested by `fm1_active_instance_lock_refuses_prune_and_migrate_layout`). |
+| **FM2** | Crash or corrupt V1 DB midway through `migrate-layout` | Half-moved directory neither valid V1 nor valid V2 (`ambiguous` startup refusal) | Critical | Stage all consolidated V2 DBs, standalone copies, and `skills/` inside `.v2-migrate-staging-<pid>/` with full `PRAGMA integrity_check` before moving anything; atomically commit `layout.toml` via temp+`sync_all`+rename before deleting V1 files (tested by `fm2_corrupt_v1_source_leaves_v1_directory_completely_untouched`). |
+| **FM3** | Importing into `ResourceStoreBackend::PostgresObject` (PG metadata + S3/GCS `ObjectFileStore`) without uploading blobs | `file_store_file` rows point at missing objects, causing 404 on every File read | Critical | Detect `PostgresObject` and stream `file_store_blob` / `object_blobs` bytes through `FileStore::put` (BLAKE3 verified) BEFORE committing PG metadata; reverse export reads `ObjectFileStore` into `object_blobs` (tested by `fm3_object_file_store_*` and `live_postgres_bidirectional_transfer_with_object_file_store_and_fm5_fm7_guards`). |
+| **FM4** | Migrating sealed credentials without pairing `control-seal.key` | Ciphertext rows import cleanly but fail AEAD decryption at runtime | High | Record non-secret `seal_key_fingerprint` (first 16 hex chars of SHA-256) and `has_sealed_credentials` in `export-manifest.json`; emit explicit warning when sealed credentials are transferred without key material (tested by `multi_domain_sqlite_export_and_import_preserves_catalog_aead_secrets_memory_files_skills_and_checkpoints`). |
+| **FM5** | Exporting workspace A and importing into a PostgreSQL target bound to workspace B | Target refuses startup with `platform_workspace_mismatch` after import | High | Verify `awaken_installation_binding.platform_workspace_id` matches `export-manifest.json` before writing any row; fail closed with `workspace_identity_mismatch:` (tested by `fm5_verify_pg_workspace_binding_fails_closed_on_mismatch`). |
+| **FM6** | Tampered zip archive, zip-slip `../` path, or malformed JSONL row | Silent data corruption or arbitrary file write outside target dir | High | Verify all manifest paths (`archive_unsafe_path:`) and SHA-256 digests (`export_digest_mismatch:`) across every table, skill, blob, checkpoint, and seal key before creating target files (tested by `fm6_*`). |
+| **FM7** | Mid-import SQL constraint, type conversion, or non-empty target failure | Partially populated target database | High | Pre-flight empty-table check (`target_not_empty:`), full row type validation (`type_conversion_failed:`), FK topological ordering, `SET CONSTRAINTS ALL DEFERRED`, sequence advancement, and atomic single-transaction commit/rollback per database. |
+| **FM8** | Crash during `FsCheckpointStore::put` or corrupted `.meta.json` / payload | Unusable checkpoint or silent stale read | Medium | Atomic temp+`sync_all`+rename writes, `sweep_stale_temps()` reclamation of `.tmp.*` leftovers, and fail-closed SHA-256 verification on read (tested by `fm8_corrupt_sidecar_missing_payload_and_stale_tmp_are_handled_safely`). |
+
 ## Consequences
 
 - Local All-in-One installations gain hot-consistent backups, single-host
