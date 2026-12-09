@@ -8,20 +8,22 @@
 //! tests run the exact same code path.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
 use awaken_resource_contract::{FileStore, content_id};
 use base64::Engine as _;
+use futures_util::TryStreamExt as _;
 use sqlx::Row as _;
 
 use super::archive::{
-    EXPORT_SCHEMA_VERSION, ExportBlobEntry, ExportManifest, ExportSkillEntry, ExportStagingDir,
-    ExportTableEntry, PortableValue, VerifiedExportArchive, write_export_archive,
+    EXPORT_SCHEMA_VERSION, ExportArchiveWriter, ExportBlobEntry, ExportManifest, ExportSkillEntry,
+    ExportTableEntry, PortableValue, VerifiedExportArchive,
 };
 use super::{
-    domain_for_pg_table, hex_encode_utf8, is_credential_table, is_ledger_or_internal_table,
-    is_postgres_only_table, is_preseeded_migration_table, is_trigger_populated_table, quote_ident,
+    TableTransferClass, classify_table, domain_for_pg_table, hex_encode_utf8, is_credential_table,
+    is_preseeded_migration_table, is_trigger_populated_table, quote_ident,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,7 +73,7 @@ pub(super) async fn export_from_postgres_urls(
     result
 }
 
-/// Core PostgreSQL + `ObjectFileStore` export over caller-owned pools.
+/// Core PostgreSQL + `ObjectFileStore` export over caller-owned pools (constant-memory streaming).
 pub(super) async fn export_from_postgres_pools(
     pools: &BTreeMap<String, sqlx::PgPool>,
     object_file_store: Option<Arc<dyn FileStore>>,
@@ -79,11 +81,10 @@ pub(super) async fn export_from_postgres_pools(
     json: bool,
     now_ms: u64,
 ) -> Result<String, String> {
-    let staging = ExportStagingDir::create(now_ms)?;
+    let mut writer = ExportArchiveWriter::create(output, now_ms)?;
     let mut table_entries = Vec::new();
     let mut skill_entries = Vec::new();
     let mut blob_entries = Vec::new();
-    let mut staged_files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut seen_tables = BTreeSet::new();
     let mut platform_workspace_id: Option<String> = None;
 
@@ -105,15 +106,17 @@ pub(super) async fn export_from_postgres_pools(
             }
         }
 
-        // Export PgSkillStore rows into canonical `skills/<hex(ws)>/<hex(skill)>.json` entries.
+        // Stream PgSkillStore rows into canonical `skills/<hex(ws)>/<hex(skill)>.json` entries.
         if schema.contains_key("skill_store_aggregate") {
-            let rows = sqlx::query(
+            let mut row_stream = sqlx::query(
                 "SELECT workspace_id, id, data FROM skill_store_aggregate ORDER BY workspace_id, id",
             )
-            .fetch_all(pool)
-            .await
-            .map_err(|error| format!("export skill_store_aggregate: {error}"))?;
-            for row in rows {
+            .fetch(pool);
+            while let Some(row) = row_stream
+                .try_next()
+                .await
+                .map_err(|error| format!("export skill_store_aggregate: {error}"))?
+            {
                 let ws: String = row
                     .try_get("workspace_id")
                     .map_err(|error| format!("decode skill workspace_id: {error}"))?;
@@ -123,33 +126,36 @@ pub(super) async fn export_from_postgres_pools(
                 let data: String = row
                     .try_get("data")
                     .map_err(|error| format!("decode skill data: {error}"))?;
-                let bytes = data.into_bytes();
-                let sha256 = content_id(&bytes);
                 let archive_path = format!(
                     "skills/{}/{}.json",
                     hex_encode_utf8(&ws),
                     hex_encode_utf8(&id)
                 );
+                let (sha256, _) = writer.write_bytes_entry(&archive_path, data.as_bytes())?;
                 skill_entries.push(ExportSkillEntry {
                     workspace_id: ws,
                     skill_id: id,
-                    path: archive_path.clone(),
+                    path: archive_path,
                     sha256,
                 });
-                staged_files.push((archive_path, bytes));
             }
         }
 
         for (table, cols) in &schema {
-            if is_ledger_or_internal_table(table)
-                || is_postgres_only_table(table)
-                || table == "skill_store_aggregate"
-            {
-                continue;
-            }
-            // When exporting from PostgresObject, external FileStore owns blob bytes.
-            if table == "file_store_blob" && object_file_store.is_some() {
-                continue;
+            match classify_table(table) {
+                Some(
+                    TableTransferClass::LedgerOrInternal
+                    | TableTransferClass::PostgresOnly
+                    | TableTransferClass::SkillAggregate,
+                ) => continue,
+                // When exporting from PostgresObject, external FileStore owns blob bytes.
+                Some(TableTransferClass::FileBlob) if object_file_store.is_some() => continue,
+                Some(
+                    TableTransferClass::FileBlob
+                    | TableTransferClass::Credential(_)
+                    | TableTransferClass::DomainData(_),
+                )
+                | None => {}
             }
             if !seen_tables.insert(table.clone()) {
                 continue;
@@ -158,13 +164,12 @@ pub(super) async fn export_from_postgres_pools(
             if col_infos.is_empty() {
                 continue;
             }
-            let (entry, bytes) = export_pg_table(pool, table, &col_infos).await?;
-            staged_files.push((entry.path.clone(), bytes));
+            let entry = export_pg_table(pool, table, &col_infos, &mut writer).await?;
             table_entries.push(entry);
         }
     }
 
-    // Export external ObjectFileStore blobs (FM3 bidirectional support).
+    // Export external ObjectFileStore blobs one blob at a time (FM3 bidirectional support).
     if let Some(file_store) = object_file_store {
         let blob_ids = file_store
             .list()
@@ -178,15 +183,15 @@ pub(super) async fn export_from_postgres_pools(
                 .ok_or_else(|| {
                     format!("object_store_error: listed blob {blob_id} disappeared during export")
                 })?;
-            let sha256 = content_id(&bytes);
             let archive_path = format!("blobs/{}.bin", hex_encode_utf8(&blob_id));
+            let (sha256, size_bytes) = writer.write_bytes_entry(&archive_path, &bytes)?;
+            drop(bytes);
             blob_entries.push(ExportBlobEntry {
                 blob_id,
-                size_bytes: bytes.len() as u64,
-                path: archive_path.clone(),
+                size_bytes,
+                path: archive_path,
                 sha256,
             });
-            staged_files.push((archive_path, bytes));
         }
     }
 
@@ -210,7 +215,7 @@ pub(super) async fn export_from_postgres_pools(
         checkpoints: Vec::new(),
     };
 
-    write_export_archive(output, &staging, &manifest, &staged_files)?;
+    writer.finish(&manifest)?;
 
     if json {
         return serde_json::to_string_pretty(&serde_json::json!({
@@ -241,7 +246,8 @@ async fn export_pg_table(
     pool: &sqlx::PgPool,
     table: &str,
     col_infos: &[&PgColumnInfo],
-) -> Result<(ExportTableEntry, Vec<u8>), String> {
+    writer: &mut ExportArchiveWriter,
+) -> Result<ExportTableEntry, String> {
     // Select each column cast to a wire-safe representation (`::text` for json/jsonb/timestamptz/uuid)
     // so `sqlx` decodes every PostgreSQL type losslessly without extra feature crates.
     let select_exprs: Vec<String> = col_infos
@@ -260,36 +266,39 @@ async fn export_pg_table(
         select_exprs.join(", "),
         quote_ident(table)
     );
-    // Audited: table and column names verified directly against `information_schema.columns`.
-    let rows = sqlx::query(sqlx::AssertSqlSafe(select_sql))
-        .fetch_all(pool)
-        .await
-        .map_err(|error| format!("select rows from PostgreSQL table {table}: {error}"))?;
-
-    let mut jsonl = Vec::new();
-    for row in &rows {
-        let mut cells = Vec::with_capacity(col_infos.len());
-        for (idx, col) in col_infos.iter().enumerate() {
-            cells.push(read_pg_cell(row, idx, table, col)?);
-        }
-        let encoded = serde_json::to_vec(&cells)
-            .map_err(|error| format!("encode row for {table}: {error}"))?;
-        jsonl.extend_from_slice(&encoded);
-        jsonl.push(b'\n');
-    }
-
     let domain = domain_for_pg_table(table);
-    let sha256 = content_id(&jsonl);
     let archive_path = format!("tables/{domain}/{table}.jsonl");
-    let entry = ExportTableEntry {
+    let mut entry_writer = writer.start_entry(&archive_path)?;
+    let mut row_count = 0u64;
+    {
+        // Audited: table and column names verified directly against `information_schema.columns`.
+        let mut row_stream = sqlx::query(sqlx::AssertSqlSafe(select_sql)).fetch(pool);
+        while let Some(row) = row_stream
+            .try_next()
+            .await
+            .map_err(|error| format!("select rows from PostgreSQL table {table}: {error}"))?
+        {
+            let mut cells = Vec::with_capacity(col_infos.len());
+            for (idx, col) in col_infos.iter().enumerate() {
+                cells.push(read_pg_cell(&row, idx, table, col)?);
+            }
+            serde_json::to_writer(&mut entry_writer, &cells)
+                .map_err(|error| format!("encode row for {table}: {error}"))?;
+            entry_writer
+                .write_all(b"\n")
+                .map_err(|error| format!("write row newline for {table}: {error}"))?;
+            row_count += 1;
+        }
+    }
+    let (sha256, _) = entry_writer.finish();
+    Ok(ExportTableEntry {
         domain: domain.to_owned(),
         table: table.to_owned(),
         columns: col_infos.iter().map(|c| c.name.clone()).collect(),
-        row_count: rows.len() as u64,
+        row_count,
         path: archive_path,
         sha256,
-    };
-    Ok((entry, jsonl))
+    })
 }
 
 fn read_pg_cell(
@@ -423,11 +432,11 @@ pub(super) async fn import_to_postgres_pools(
         fk_edges_by_url.insert(url.clone(), fks);
     }
 
-    // Collect all file blobs destined for external ObjectFileStore when configured (FM3).
-    let external_blobs = if object_file_store.is_some() {
-        collect_blobs_for_object_store(archive)?
+    // Stream-validate all file blobs destined for external ObjectFileStore when configured (FM3).
+    let external_blob_count = if object_file_store.is_some() {
+        validate_blobs_for_object_store(archive).await?
     } else {
-        BTreeMap::new()
+        0
     };
 
     // Route every exported table to the exact PG target database that owns it.
@@ -478,7 +487,7 @@ pub(super) async fn import_to_postgres_pools(
     }
 
     // Locate `skill_store_aggregate` target if archive carries skills.
-    let skill_target_url = if archive.skill_bodies.is_empty() {
+    let skill_target_url = if archive.manifest.skills.is_empty() {
         None
     } else {
         locate_pg_table_url(domain_urls, &schemas, "resources", "skill_store_aggregate").ok_or_else(
@@ -491,18 +500,21 @@ pub(super) async fn import_to_postgres_pools(
     };
 
     // Locate `file_store_blob` target if archive carries external `object_blobs` AND target is plain PG.
-    let pg_blob_target_url = if object_file_store.is_none() && !archive.object_blobs.is_empty() {
+    let pg_blob_target_url = if object_file_store.is_none()
+        && !archive.manifest.object_blobs.is_empty()
+    {
         locate_pg_table_url(domain_urls, &schemas, "resources", "file_store_blob")
-            .ok_or_else(|| {
-                "schema_table_missing: archive contains object blobs but PostgreSQL target is missing `file_store_blob`"
-                    .to_owned()
-            })?
-            .into()
+                .ok_or_else(|| {
+                    "schema_table_missing: archive contains object blobs but PostgreSQL target is missing `file_store_blob`"
+                        .to_owned()
+                })?
+                .into()
     } else {
         None
     };
 
-    // Pre-flight verification: non-empty refusal + full typed value validation across ALL rows.
+    // Pre-flight verification (constant memory): non-empty refusal + full streamed
+    // typed value validation across ALL rows before writing anything.
     let mut prepared_by_url: BTreeMap<String, Vec<PreparedPgTable<'_>>> = BTreeMap::new();
     let mut total_tables = 0usize;
     let mut total_rows = 0u64;
@@ -548,30 +560,29 @@ pub(super) async fn import_to_postgres_pools(
                 target_cols.push(info.clone());
             }
 
-            let raw_rows = &archive.table_rows[&entry.table];
-            let mut converted_rows = Vec::with_capacity(raw_rows.len());
-            for (row_idx, raw_row) in raw_rows.iter().enumerate() {
-                let mut typed = Vec::with_capacity(target_cols.len());
-                for (cell, col_info) in raw_row.iter().zip(&target_cols) {
-                    let converted = convert_cell_for_pg(cell, col_info).map_err(|error| {
-                        format!(
-                            "type_conversion_failed: table {} row {} column {}: {error}",
-                            entry.table,
-                            row_idx + 1,
-                            col_info.name
-                        )
-                    })?;
-                    typed.push(converted);
+            // Stream-validate every cell's PG type conversion without retaining rows in memory.
+            let mut validated_rows = 0u64;
+            if entry.row_count > 0 {
+                let mut rx = archive.stream_table_rows(entry);
+                while let Some(row_res) = rx.recv().await {
+                    let raw_row = row_res?;
+                    validated_rows += 1;
+                    for (cell, col_info) in raw_row.iter().zip(&target_cols) {
+                        let _ = convert_cell_for_pg(cell, col_info).map_err(|error| {
+                            format!(
+                                "type_conversion_failed: table {} row {validated_rows} column {}: {error}",
+                                entry.table, col_info.name
+                            )
+                        })?;
+                    }
                 }
-                converted_rows.push(typed);
             }
 
             total_tables += 1;
-            total_rows += converted_rows.len() as u64;
+            total_rows += validated_rows;
             prepared_tables.push(PreparedPgTable {
                 entry,
                 target_cols,
-                rows: converted_rows,
                 identity_cols: pg_cols
                     .values()
                     .filter(|c| c.is_identity)
@@ -614,20 +625,10 @@ pub(super) async fn import_to_postgres_pools(
     }
 
     if !dry_run {
-        // 1. Write content-addressed blobs to ObjectFileStore FIRST (idempotent by BLAKE3 ID;
-        //    if PG commit later fails, unreferenced blobs are harmless and safe to retry/GC,
-        //    whereas committing PG metadata before uploading blobs would cause 404s!).
+        // 1. Stream content-addressed blobs to ObjectFileStore FIRST, one blob at a time
+        //    (idempotent by BLAKE3 ID; committing PG metadata before uploading blobs would cause 404s).
         if let Some(ref fs_store) = object_file_store {
-            for (expected_id, bytes) in &external_blobs {
-                let actual_id = fs_store.put(bytes).await.map_err(|error| {
-                    format!("object_store_error: upload blob {expected_id}: {error}")
-                })?;
-                if actual_id != *expected_id {
-                    return Err(format!(
-                        "export_digest_mismatch: ObjectFileStore content id {actual_id} != expected {expected_id}"
-                    ));
-                }
-            }
+            let _ = stream_blobs_to_object_store(archive, fs_store.as_ref()).await?;
         }
 
         // 2. Commit PostgreSQL tables, sequences, skills, and inline blobs atomically per DB.
@@ -643,7 +644,7 @@ pub(super) async fn import_to_postgres_pools(
                 .map_err(|error| format!("defer PostgreSQL constraints: {error}"))?;
 
             for table in prepared_tables {
-                if is_preseeded_migration_table(&table.entry.table) && !table.rows.is_empty() {
+                if is_preseeded_migration_table(&table.entry.table) && table.entry.row_count > 0 {
                     let clear_sql = format!("DELETE FROM {}", quote_ident(&table.entry.table));
                     // Audited: verified `information_schema.columns` table name.
                     sqlx::query(sqlx::AssertSqlSafe(clear_sql))
@@ -653,39 +654,54 @@ pub(super) async fn import_to_postgres_pools(
                             format!("clear seed row in {}: {error}", table.entry.table)
                         })?;
                 }
-                let col_list = table
-                    .target_cols
-                    .iter()
-                    .map(|c| quote_ident(&c.name))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let placeholders = table
-                    .target_cols
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, col)| pg_column_placeholder(idx + 1, col))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let conflict_clause = if is_trigger_populated_table(&table.entry.table) {
-                    " ON CONFLICT DO NOTHING"
-                } else {
-                    ""
-                };
-                let insert_sql = format!(
-                    "INSERT INTO {} ({col_list}) VALUES ({placeholders}){conflict_clause}",
-                    quote_ident(&table.entry.table)
-                );
+                if table.entry.row_count > 0 {
+                    let col_list = table
+                        .target_cols
+                        .iter()
+                        .map(|c| quote_ident(&c.name))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let placeholders = table
+                        .target_cols
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, col)| pg_column_placeholder(idx + 1, col))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let conflict_clause = if is_trigger_populated_table(&table.entry.table) {
+                        " ON CONFLICT DO NOTHING"
+                    } else {
+                        ""
+                    };
+                    let insert_sql = format!(
+                        "INSERT INTO {} ({col_list}) VALUES ({placeholders}){conflict_clause}",
+                        quote_ident(&table.entry.table)
+                    );
 
-                for row in &table.rows {
-                    // Audited: verified `information_schema` identifiers + typed SQL parameters.
-                    let mut query = sqlx::query(sqlx::AssertSqlSafe(insert_sql.as_str()));
-                    for cell in row {
-                        query = bind_pg_value(query, cell);
+                    // Stream rows through a bounded 64-row channel (constant memory).
+                    let mut rx = archive.stream_table_rows(table.entry);
+                    let mut row_idx = 0u64;
+                    while let Some(row_res) = rx.recv().await {
+                        let raw_row = row_res?;
+                        row_idx += 1;
+                        let mut typed = Vec::with_capacity(table.target_cols.len());
+                        for (cell, col_info) in raw_row.iter().zip(&table.target_cols) {
+                            typed.push(convert_cell_for_pg(cell, col_info).map_err(|error| {
+                                format!(
+                                    "type_conversion_failed: table {} row {row_idx} column {}: {error}",
+                                    table.entry.table, col_info.name
+                                )
+                            })?);
+                        }
+                        // Audited: verified `information_schema` identifiers + typed SQL parameters.
+                        let mut query = sqlx::query(sqlx::AssertSqlSafe(insert_sql.as_str()));
+                        for cell in &typed {
+                            query = bind_pg_value(query, cell);
+                        }
+                        query.execute(&mut *tx).await.map_err(|error| {
+                            format!("insert into {}: {error}", table.entry.table)
+                        })?;
                     }
-                    query
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(|error| format!("insert into {}: {error}", table.entry.table))?;
                 }
 
                 for identity_col in &table.identity_cols {
@@ -714,33 +730,41 @@ pub(super) async fn import_to_postgres_pools(
             }
 
             if skill_target_url.as_deref() == Some(url.as_str()) {
-                for ((workspace_id, skill_id), body) in &archive.skill_bodies {
+                for skill in &archive.manifest.skills {
+                    let body = archive.read_skill_body(skill)?;
                     sqlx::query(
                         "INSERT INTO skill_store_aggregate (workspace_id, id, data) VALUES ($1, $2, $3)",
                     )
-                    .bind(workspace_id)
-                    .bind(skill_id)
-                    .bind(body)
+                    .bind(&skill.workspace_id)
+                    .bind(&skill.skill_id)
+                    .bind(&body)
                     .execute(&mut *tx)
                     .await
                     .map_err(|error| {
-                        format!("import skill {workspace_id}/{skill_id} into PostgreSQL: {error}")
+                        format!(
+                            "import skill {}/{} into PostgreSQL: {error}",
+                            skill.workspace_id, skill.skill_id
+                        )
                     })?;
                 }
             }
 
             if pg_blob_target_url.as_deref() == Some(url.as_str()) {
-                for (blob_id, bytes) in &archive.object_blobs {
+                for blob in &archive.manifest.object_blobs {
+                    let bytes = archive.read_object_blob(blob)?;
                     sqlx::query(
                         "INSERT INTO file_store_blob (id, bytes, size) VALUES ($1, $2, $3)",
                     )
-                    .bind(blob_id)
+                    .bind(&blob.blob_id)
                     .bind(bytes.as_slice())
                     .bind(bytes.len() as i64)
                     .execute(&mut *tx)
                     .await
                     .map_err(|error| {
-                        format!("import blob {blob_id} into PostgreSQL file_store_blob: {error}")
+                        format!(
+                            "import blob {} into PostgreSQL file_store_blob: {error}",
+                            blob.blob_id
+                        )
                     })?;
                 }
             }
@@ -753,9 +777,9 @@ pub(super) async fn import_to_postgres_pools(
 
     let seal_key_warning = archive.manifest.has_sealed_credentials;
     let uploaded_blobs = if object_file_store.is_some() {
-        external_blobs.len()
+        external_blob_count
     } else {
-        archive.object_blobs.len()
+        archive.manifest.object_blobs.len()
     };
 
     if json {
@@ -765,7 +789,7 @@ pub(super) async fn import_to_postgres_pools(
             "databases": pools.len(),
             "tables": total_tables,
             "rows": total_rows,
-            "skills": archive.skill_bodies.len(),
+            "skills": archive.manifest.skills.len(),
             "object_blobs": uploaded_blobs,
             "uses_object_file_store": object_file_store.is_some(),
             "platform_workspace_id": archive.manifest.platform_workspace_id,
@@ -786,7 +810,7 @@ pub(super) async fn import_to_postgres_pools(
         pools.len(),
         total_tables,
         total_rows,
-        archive.skill_bodies.len(),
+        archive.manifest.skills.len(),
         uploaded_blobs,
         if object_file_store.is_some() {
             " (via ObjectFileStore)"
@@ -821,7 +845,6 @@ pub(super) async fn import_to_postgres_pools(
 struct PreparedPgTable<'a> {
     entry: &'a ExportTableEntry,
     target_cols: Vec<PgColumnInfo>,
-    rows: Vec<Vec<TypedPgValue>>,
     identity_cols: Vec<String>,
 }
 
@@ -843,12 +866,50 @@ fn locate_pg_table_url(
         .find_map(|(url, schema)| schema.contains_key(table_name).then_some(url.clone()))
 }
 
-/// Extract all `(blob_id, bytes)` pairs from either `object_blobs` or exported
-/// `file_store_blob` rows so they can be written through `ObjectFileStore` (FM3).
-pub(super) fn collect_blobs_for_object_store(
-    archive: &VerifiedExportArchive,
-) -> Result<BTreeMap<String, Vec<u8>>, String> {
-    let mut blobs = archive.object_blobs.clone();
+fn decode_file_store_blob_row(
+    row: &[PortableValue],
+    id_idx: usize,
+    bytes_idx: usize,
+) -> Result<(String, Vec<u8>), String> {
+    let blob_id = match &row[id_idx] {
+        PortableValue::Text { s } => s.clone(),
+        other => {
+            return Err(format!(
+                "type_conversion_failed: file_store_blob.id expected text, got {other:?}"
+            ));
+        }
+    };
+    let bytes = match &row[bytes_idx] {
+        PortableValue::Blob { b } => base64::engine::general_purpose::STANDARD
+            .decode(b)
+            .map_err(|error| {
+                format!("type_conversion_failed: decode file_store_blob.bytes: {error}")
+            })?,
+        PortableValue::Text { s } => s.as_bytes().to_vec(),
+        other => {
+            return Err(format!(
+                "type_conversion_failed: file_store_blob.bytes expected blob, got {other:?}"
+            ));
+        }
+    };
+    let computed = content_id(&bytes);
+    if computed != blob_id {
+        return Err(format!(
+            "export_digest_mismatch: file_store_blob {blob_id} BLAKE3 digest mismatch (got {computed})"
+        ));
+    }
+    Ok((blob_id, bytes))
+}
+
+/// Stream-verify all blobs destined for `ObjectFileStore` without retaining
+/// them in memory, returning the distinct blob count (FM3).
+async fn validate_blobs_for_object_store(archive: &VerifiedExportArchive) -> Result<usize, String> {
+    let mut ids: BTreeSet<String> = archive
+        .manifest
+        .object_blobs
+        .iter()
+        .map(|b| b.blob_id.clone())
+        .collect();
     if let Some(entry) = archive
         .manifest
         .tables
@@ -865,38 +926,72 @@ pub(super) fn collect_blobs_for_object_store(
             .iter()
             .position(|c| c == "bytes")
             .ok_or_else(|| "file_store_blob export missing `bytes` column".to_owned())?;
-        for row in &archive.table_rows["file_store_blob"] {
-            let blob_id = match &row[id_idx] {
-                PortableValue::Text { s } => s.clone(),
-                other => {
-                    return Err(format!(
-                        "type_conversion_failed: file_store_blob.id expected text, got {other:?}"
-                    ));
-                }
-            };
-            let bytes = match &row[bytes_idx] {
-                PortableValue::Blob { b } => base64::engine::general_purpose::STANDARD
-                    .decode(b)
-                    .map_err(|error| {
-                        format!("type_conversion_failed: decode file_store_blob.bytes: {error}")
-                    })?,
-                PortableValue::Text { s } => s.as_bytes().to_vec(),
-                other => {
-                    return Err(format!(
-                        "type_conversion_failed: file_store_blob.bytes expected blob, got {other:?}"
-                    ));
-                }
-            };
-            let computed = content_id(&bytes);
-            if computed != blob_id {
-                return Err(format!(
-                    "export_digest_mismatch: file_store_blob {blob_id} BLAKE3 digest mismatch (got {computed})"
-                ));
-            }
-            blobs.insert(blob_id, bytes);
+        let mut rx = archive.stream_table_rows(entry);
+        while let Some(row_res) = rx.recv().await {
+            let row = row_res?;
+            let (blob_id, _bytes) = decode_file_store_blob_row(&row, id_idx, bytes_idx)?;
+            ids.insert(blob_id);
         }
     }
-    Ok(blobs)
+    Ok(ids.len())
+}
+
+/// Stream every blob from `object_blobs` and exported `file_store_blob` rows
+/// into `ObjectFileStore`, holding at most one blob in memory at a time (FM3).
+pub(super) async fn stream_blobs_to_object_store(
+    archive: &VerifiedExportArchive,
+    file_store: &dyn FileStore,
+) -> Result<usize, String> {
+    let mut uploaded: BTreeSet<String> = BTreeSet::new();
+    for blob in &archive.manifest.object_blobs {
+        let bytes = archive.read_object_blob(blob)?;
+        let actual_id = file_store.put(&bytes).await.map_err(|error| {
+            format!("object_store_error: upload blob {}: {error}", blob.blob_id)
+        })?;
+        if actual_id != blob.blob_id {
+            return Err(format!(
+                "export_digest_mismatch: ObjectFileStore content id {actual_id} != expected {}",
+                blob.blob_id
+            ));
+        }
+        uploaded.insert(actual_id);
+    }
+    if let Some(entry) = archive
+        .manifest
+        .tables
+        .iter()
+        .find(|e| e.table == "file_store_blob")
+    {
+        let id_idx = entry
+            .columns
+            .iter()
+            .position(|c| c == "id")
+            .ok_or_else(|| "file_store_blob export missing `id` column".to_owned())?;
+        let bytes_idx = entry
+            .columns
+            .iter()
+            .position(|c| c == "bytes")
+            .ok_or_else(|| "file_store_blob export missing `bytes` column".to_owned())?;
+        let mut rx = archive.stream_table_rows(entry);
+        while let Some(row_res) = rx.recv().await {
+            let row = row_res?;
+            let (blob_id, bytes) = decode_file_store_blob_row(&row, id_idx, bytes_idx)?;
+            if uploaded.contains(&blob_id) {
+                continue;
+            }
+            let actual_id = file_store
+                .put(&bytes)
+                .await
+                .map_err(|error| format!("object_store_error: upload blob {blob_id}: {error}"))?;
+            if actual_id != blob_id {
+                return Err(format!(
+                    "export_digest_mismatch: ObjectFileStore content id {actual_id} != expected {blob_id}"
+                ));
+            }
+            uploaded.insert(actual_id);
+        }
+    }
+    Ok(uploaded.len())
 }
 
 /// FM5: Fail closed if exported `platform_workspace_id` conflicts with the

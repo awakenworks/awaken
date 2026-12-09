@@ -1,22 +1,28 @@
 // @formal surface requirement=assembly.binary_roles.role_assembly
-// @formal reason: Pure portable logical snapshot archive codec (manifest schema, SHA-256 digest
-// @formal reason: verification, zip-slip path validation) shared by SQLite, PostgreSQL, and
-// @formal reason: ObjectFileStore sources and sinks under ADR-0109.
-//! Pure portable snapshot archive format, manifest verification, and path
-//! validation shared by all transfer sources and sinks.
+// @formal reason: Streaming constant-memory portable logical snapshot archive codec (manifest
+// @formal reason: schema, BLAKE3 digest verification, zip-slip validation, bounded row streams)
+// @formal reason: shared by SQLite, PostgreSQL, and ObjectFileStore transfer under ADR-0109.
+//! Pure streaming portable snapshot archive format, manifest verification, and
+//! path validation shared by all transfer sources and sinks.
+//!
+//! Both export (`ExportArchiveWriter`) and import (`VerifiedExportArchive`) use
+//! fixed-size buffers and bounded channels so multi-gigabyte tables, blobs, and
+//! checkpoints never accumulate in memory.
 
-use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::{self, BufRead as _, BufReader, BufWriter, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use awaken_resource_contract::content_id;
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 use zip::write::SimpleFileOptions;
 
 pub(super) const EXPORT_MANIFEST_FILE: &str = "export-manifest.json";
 pub(super) const EXPORT_SCHEMA_VERSION: u32 = 1;
 pub(super) const SEAL_KEY_ARCHIVE_PATH: &str = "identity/control-seal.key";
+const STREAM_BUF_BYTES: usize = 64 * 1024;
+const ROW_STREAM_CHANNEL_CAPACITY: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,13 +96,310 @@ pub(super) enum PortableValue {
     Blob { b: String },
 }
 
+/// Disk-backed verified portable archive handle.
+///
+/// Pass 1 (`load_and_verify_export_archive`) stream-verifies every declared
+/// path, row count, JSON syntax, and BLAKE3 digest with constant RAM. Pass 2
+/// reads tables, skills, blobs, and checkpoints on demand from `archive_path`.
 pub(super) struct VerifiedExportArchive {
+    archive_path: PathBuf,
     pub(super) manifest: ExportManifest,
-    pub(super) table_rows: BTreeMap<String, Vec<Vec<PortableValue>>>,
-    pub(super) skill_bodies: BTreeMap<(String, String), String>,
-    pub(super) object_blobs: BTreeMap<String, Vec<u8>>,
-    pub(super) checkpoints: BTreeMap<String, (Vec<u8>, Vec<u8>)>,
     pub(super) seal_key_bytes: Option<Vec<u8>>,
+}
+
+impl VerifiedExportArchive {
+    /// Stream rows of one verified table through a bounded channel (constant memory).
+    pub(super) fn stream_table_rows(
+        &self,
+        entry: &ExportTableEntry,
+    ) -> mpsc::Receiver<Result<Vec<PortableValue>, String>> {
+        let (tx, rx) = mpsc::channel(ROW_STREAM_CHANNEL_CAPACITY);
+        let archive_path = self.archive_path.clone();
+        let entry_path = entry.path.clone();
+        let table_name = entry.table.clone();
+        let expected_cols = entry.columns.len();
+        tokio::task::spawn_blocking(move || {
+            let result: Result<(), String> = (|| {
+                let file = fs::File::open(&archive_path)
+                    .map_err(|error| format!("open {}: {error}", archive_path.display()))?;
+                let mut zip = zip::ZipArchive::new(file).map_err(|error| {
+                    format!("read zip archive {}: {error}", archive_path.display())
+                })?;
+                let zip_entry = zip
+                    .by_name(&entry_path)
+                    .map_err(|error| format!("missing archive entry {entry_path}: {error}"))?;
+                let mut reader = BufReader::with_capacity(STREAM_BUF_BYTES, zip_entry);
+                let mut line = String::new();
+                let mut line_no = 0usize;
+                loop {
+                    line.clear();
+                    let bytes_read = reader
+                        .read_line(&mut line)
+                        .map_err(|error| format!("read {entry_path}: {error}"))?;
+                    if bytes_read == 0 {
+                        break;
+                    }
+                    line_no += 1;
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let row: Vec<PortableValue> =
+                        serde_json::from_str(trimmed).map_err(|error| {
+                            format!("parse {entry_path}:{line_no} for table {table_name}: {error}")
+                        })?;
+                    if row.len() != expected_cols {
+                        return Err(format!(
+                            "column count mismatch in {entry_path}:{line_no} for table {table_name}: expected {expected_cols}, got {}",
+                            row.len()
+                        ));
+                    }
+                    if tx.blocking_send(Ok(row)).is_err() {
+                        // Consumer stopped early (e.g. error); exit promptly.
+                        return Ok(());
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(err) = result {
+                let _ = tx.blocking_send(Err(err));
+            }
+        });
+        rx
+    }
+
+    /// Read one verified skill aggregate JSON body on demand.
+    pub(super) fn read_skill_body(&self, skill: &ExportSkillEntry) -> Result<String, String> {
+        let mut zip = self.open_zip()?;
+        let bytes = read_zip_bytes(&mut zip, &skill.path)?;
+        let digest = content_id(&bytes);
+        if digest != skill.sha256 {
+            return Err(format!(
+                "export_digest_mismatch: skill {} expected {}, got {digest}",
+                skill.path, skill.sha256
+            ));
+        }
+        String::from_utf8(bytes)
+            .map_err(|error| format!("non-UTF-8 skill aggregate {}: {error}", skill.path))
+    }
+
+    /// Read one verified external object blob on demand (at most 1 blob in RAM).
+    pub(super) fn read_object_blob(&self, blob: &ExportBlobEntry) -> Result<Vec<u8>, String> {
+        let mut zip = self.open_zip()?;
+        let bytes = read_zip_bytes(&mut zip, &blob.path)?;
+        let digest = content_id(&bytes);
+        if digest != blob.sha256 || bytes.len() as u64 != blob.size_bytes {
+            return Err(format!(
+                "export_digest_mismatch: blob {} expected {} ({} bytes), got {digest} ({} bytes)",
+                blob.path,
+                blob.sha256,
+                blob.size_bytes,
+                bytes.len()
+            ));
+        }
+        Ok(bytes)
+    }
+
+    /// Stream one verified checkpoint payload + metadata pair directly to disk (constant memory).
+    pub(super) fn extract_checkpoint_to_files(
+        &self,
+        cp: &ExportCheckpointEntry,
+        data_dest: &Path,
+        meta_dest: &Path,
+    ) -> Result<(), String> {
+        let mut zip = self.open_zip()?;
+        if let Some(parent) = data_dest.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("create checkpoint dir {}: {error}", parent.display()))?;
+        }
+        stream_zip_entry_to_file(&mut zip, &cp.data_path, data_dest, &cp.data_sha256)?;
+        stream_zip_entry_to_file(&mut zip, &cp.meta_path, meta_dest, &cp.meta_sha256)?;
+        Ok(())
+    }
+
+    fn open_zip(&self) -> Result<zip::ZipArchive<fs::File>, String> {
+        let file = fs::File::open(&self.archive_path)
+            .map_err(|error| format!("open {}: {error}", self.archive_path.display()))?;
+        zip::ZipArchive::new(file)
+            .map_err(|error| format!("read zip archive {}: {error}", self.archive_path.display()))
+    }
+}
+
+/// Crash-safe streaming ZIP writer that computes BLAKE3 digests on the fly
+/// without buffering entries in memory, writes `export-manifest.json` last,
+/// fsyncs, and atomically renames into place.
+pub(super) struct ExportArchiveWriter {
+    output: PathBuf,
+    temp_path: PathBuf,
+    zip: Option<zip::ZipWriter<BufWriter<fs::File>>>,
+    options: SimpleFileOptions,
+}
+
+impl ExportArchiveWriter {
+    pub(super) fn create(output: &Path, now_ms: u64) -> Result<Self, String> {
+        if output.exists() {
+            return Err(format!(
+                "target_not_empty: refusing to overwrite existing export archive {}",
+                output.display()
+            ));
+        }
+        if let Some(parent) = output.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("create export parent {}: {error}", parent.display()))?;
+        }
+        let parent = output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = output
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("export.zip");
+        let temp_path = parent.join(format!(
+            ".{file_name}.tmp-{}-{now_ms}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let file = fs::File::create(&temp_path).map_err(|error| {
+            format!(
+                "create temporary export archive {}: {error}",
+                temp_path.display()
+            )
+        })?;
+        let zip = zip::ZipWriter::new(BufWriter::with_capacity(STREAM_BUF_BYTES, file));
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        Ok(Self {
+            output: output.to_path_buf(),
+            temp_path,
+            zip: Some(zip),
+            options,
+        })
+    }
+
+    /// Start one streamed ZIP entry and return a BLAKE3 hashing writer over it.
+    pub(super) fn start_entry<'a>(
+        &'a mut self,
+        archive_path: &str,
+    ) -> Result<HashingZipEntry<'a>, String> {
+        validate_archive_rel_path(archive_path)?;
+        let zip = self
+            .zip
+            .as_mut()
+            .ok_or_else(|| "export archive writer already finalized".to_owned())?;
+        zip.start_file(archive_path, self.options)
+            .map_err(|error| format!("start zip entry {archive_path}: {error}"))?;
+        Ok(HashingZipEntry {
+            zip,
+            hasher: blake3::Hasher::new(),
+            bytes_written: 0,
+        })
+    }
+
+    /// Write a single in-memory payload (e.g., skill JSON, seal key, single blob) and return `(blake3, len)`.
+    pub(super) fn write_bytes_entry(
+        &mut self,
+        archive_path: &str,
+        bytes: &[u8],
+    ) -> Result<(String, u64), String> {
+        let mut entry = self.start_entry(archive_path)?;
+        entry
+            .write_all(bytes)
+            .map_err(|error| format!("write zip entry {archive_path}: {error}"))?;
+        Ok(entry.finish())
+    }
+
+    /// Stream an arbitrary disk file into the archive with a fixed 64 KiB buffer, returning `(blake3, len)`.
+    pub(super) fn stream_file_entry(
+        &mut self,
+        archive_path: &str,
+        disk_path: &Path,
+    ) -> Result<(String, u64), String> {
+        let mut file = fs::File::open(disk_path)
+            .map_err(|error| format!("open {} for export: {error}", disk_path.display()))?;
+        let mut entry = self.start_entry(archive_path)?;
+        let mut buf = vec![0u8; STREAM_BUF_BYTES];
+        loop {
+            let read = file
+                .read(&mut buf)
+                .map_err(|error| format!("read {} for export: {error}", disk_path.display()))?;
+            if read == 0 {
+                break;
+            }
+            entry
+                .write_all(&buf[..read])
+                .map_err(|error| format!("write zip entry {archive_path}: {error}"))?;
+        }
+        Ok(entry.finish())
+    }
+
+    /// Write `export-manifest.json`, finalize the ZIP, fsync, and atomically commit `output`.
+    pub(super) fn finish(mut self, manifest: &ExportManifest) -> Result<(), String> {
+        let mut zip = self
+            .zip
+            .take()
+            .ok_or_else(|| "export archive writer already finalized".to_owned())?;
+        let manifest_bytes = serde_json::to_vec_pretty(manifest)
+            .map_err(|error| format!("encode export manifest: {error}"))?;
+        zip.start_file(EXPORT_MANIFEST_FILE, self.options)
+            .map_err(|error| format!("write {EXPORT_MANIFEST_FILE}: {error}"))?;
+        zip.write_all(&manifest_bytes)
+            .map_err(|error| format!("write {EXPORT_MANIFEST_FILE}: {error}"))?;
+        let mut buffered = zip
+            .finish()
+            .map_err(|error| format!("finalize export archive: {error}"))?;
+        buffered
+            .flush()
+            .map_err(|error| format!("flush export archive: {error}"))?;
+        let file = buffered
+            .into_inner()
+            .map_err(|error| format!("unwrap export archive file: {}", error.error()))?;
+        file.sync_all()
+            .map_err(|error| format!("fsync export archive: {error}"))?;
+        drop(file);
+        fs::rename(&self.temp_path, &self.output)
+            .map_err(|error| format!("commit export archive {}: {error}", self.output.display()))?;
+        Ok(())
+    }
+}
+
+impl Drop for ExportArchiveWriter {
+    fn drop(&mut self) {
+        if self.zip.is_some() {
+            let _ = self.zip.take();
+            let _ = fs::remove_file(&self.temp_path);
+        }
+    }
+}
+
+pub(super) struct HashingZipEntry<'a> {
+    zip: &'a mut zip::ZipWriter<BufWriter<fs::File>>,
+    hasher: blake3::Hasher,
+    bytes_written: u64,
+}
+
+impl HashingZipEntry<'_> {
+    pub(super) fn finish(self) -> (String, u64) {
+        (
+            self.hasher.finalize().to_hex().to_string(),
+            self.bytes_written,
+        )
+    }
+}
+
+impl io::Write for HashingZipEntry<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.zip.write(buf)?;
+        self.hasher.update(&buf[..written]);
+        self.bytes_written = self.bytes_written.saturating_add(written as u64);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.zip.flush()
+    }
 }
 
 pub(super) struct ExportStagingDir {
@@ -145,56 +448,9 @@ pub(super) fn validate_archive_rel_path(rel: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn write_export_archive(
-    output: &Path,
-    staging: &ExportStagingDir,
-    manifest: &ExportManifest,
-    staged_files: &[(String, Vec<u8>)],
-) -> Result<(), String> {
-    if output.exists() {
-        return Err(format!(
-            "target_not_empty: refusing to overwrite existing export archive {}",
-            output.display()
-        ));
-    }
-    if let Some(parent) = output.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("create export parent {}: {error}", parent.display()))?;
-    }
-
-    let tmp_output = staging.path().join("export.zip");
-    {
-        let file = fs::File::create(&tmp_output).map_err(|error| {
-            format!("create temporary export {}: {error}", tmp_output.display())
-        })?;
-        let mut zip = zip::ZipWriter::new(file);
-        let options =
-            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        let manifest_bytes = serde_json::to_vec_pretty(manifest)
-            .map_err(|error| format!("encode export manifest: {error}"))?;
-        zip.start_file(EXPORT_MANIFEST_FILE, options)
-            .map_err(|error| format!("write {EXPORT_MANIFEST_FILE}: {error}"))?;
-        zip.write_all(&manifest_bytes)
-            .map_err(|error| format!("write {EXPORT_MANIFEST_FILE}: {error}"))?;
-
-        for (archive_path, bytes) in staged_files {
-            validate_archive_rel_path(archive_path)?;
-            zip.start_file(archive_path, options)
-                .map_err(|error| format!("start zip entry {archive_path}: {error}"))?;
-            zip.write_all(bytes)
-                .map_err(|error| format!("write zip entry {archive_path}: {error}"))?;
-        }
-        zip.finish()
-            .map_err(|error| format!("finalize export archive: {error}"))?;
-    }
-
-    fs::copy(&tmp_output, output)
-        .map_err(|error| format!("write export archive {}: {error}", output.display()))?;
-    Ok(())
-}
-
+/// Pass 1 (constant memory): verify manifest schema, every entry path against
+/// zip-slip, every table JSONL line & row count, every skill/checkpoint JSON
+/// validity, and every BLAKE3 digest without buffering full entries in RAM.
 pub(super) fn load_and_verify_export_archive(
     input: &Path,
 ) -> Result<VerifiedExportArchive, String> {
@@ -224,116 +480,121 @@ pub(super) fn load_and_verify_export_archive(
         ));
     }
 
-    let mut table_rows = BTreeMap::new();
+    // 1. Stream-verify every table JSONL entry (1 line in RAM at a time).
     for entry in &manifest.tables {
         validate_archive_rel_path(&entry.path)?;
-        let bytes = read_zip_bytes(&mut zip, &entry.path)?;
-        let digest = content_id(&bytes);
-        if digest != entry.sha256 {
-            return Err(format!(
-                "export_digest_mismatch: {} expected {}, got {}",
-                entry.path, entry.sha256, digest
-            ));
-        }
-        let text = String::from_utf8(bytes)
-            .map_err(|error| format!("non-UTF-8 table export {}: {error}", entry.path))?;
-        let mut rows = Vec::with_capacity(usize::try_from(entry.row_count).unwrap_or(0));
-        for (line_no, line) in text.lines().enumerate() {
-            if line.trim().is_empty() {
+        let zip_entry = zip
+            .by_name(&entry.path)
+            .map_err(|error| format!("missing archive entry {}: {error}", entry.path))?;
+        let mut reader = BufReader::with_capacity(STREAM_BUF_BYTES, zip_entry);
+        let mut hasher = blake3::Hasher::new();
+        let mut raw_line = Vec::new();
+        let mut row_count = 0u64;
+        let mut line_no = 0usize;
+        loop {
+            raw_line.clear();
+            let n = reader
+                .read_until(b'\n', &mut raw_line)
+                .map_err(|error| format!("read archive entry {}: {error}", entry.path))?;
+            if n == 0 {
+                break;
+            }
+            line_no += 1;
+            hasher.update(&raw_line);
+            let text = std::str::from_utf8(&raw_line)
+                .map_err(|error| format!("non-UTF-8 table export {}: {error}", entry.path))?;
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
                 continue;
             }
-            let row: Vec<PortableValue> = serde_json::from_str(line).map_err(|error| {
+            let row: Vec<PortableValue> = serde_json::from_str(trimmed).map_err(|error| {
                 format!(
                     "parse {}:{} for table {}: {error}",
-                    entry.path,
-                    line_no + 1,
-                    entry.table
+                    entry.path, line_no, entry.table
                 )
             })?;
             if row.len() != entry.columns.len() {
                 return Err(format!(
                     "column count mismatch in {}:{} for table {}: expected {}, got {}",
                     entry.path,
-                    line_no + 1,
+                    line_no,
                     entry.table,
                     entry.columns.len(),
                     row.len()
                 ));
             }
-            rows.push(row);
+            row_count += 1;
         }
-        if rows.len() as u64 != entry.row_count {
+        let digest = hasher.finalize().to_hex().to_string();
+        if digest != entry.sha256 {
             return Err(format!(
-                "export_digest_mismatch: row count mismatch for {}: manifest declares {}, archive contains {}",
-                entry.table,
-                entry.row_count,
-                rows.len()
+                "export_digest_mismatch: {} expected {}, got {digest}",
+                entry.path, entry.sha256
             ));
         }
-        table_rows.insert(entry.table.clone(), rows);
+        if row_count != entry.row_count {
+            return Err(format!(
+                "export_digest_mismatch: row count mismatch for {}: manifest declares {}, archive contains {row_count}",
+                entry.table, entry.row_count
+            ));
+        }
     }
 
-    let mut skill_bodies = BTreeMap::new();
+    // 2. Verify every skill aggregate JSON entry (discard body after verification).
     for skill in &manifest.skills {
         validate_archive_rel_path(&skill.path)?;
         let bytes = read_zip_bytes(&mut zip, &skill.path)?;
         let digest = content_id(&bytes);
         if digest != skill.sha256 {
             return Err(format!(
-                "export_digest_mismatch: skill {} expected {}, got {}",
-                skill.path, skill.sha256, digest
+                "export_digest_mismatch: skill {} expected {}, got {digest}",
+                skill.path, skill.sha256
             ));
         }
-        let body = String::from_utf8(bytes)
+        let body = std::str::from_utf8(&bytes)
             .map_err(|error| format!("non-UTF-8 skill aggregate {}: {error}", skill.path))?;
-        let _: serde_json::Value = serde_json::from_str(&body)
+        let _: serde_json::Value = serde_json::from_str(body)
             .map_err(|error| format!("invalid skill JSON {}: {error}", skill.path))?;
-        skill_bodies.insert((skill.workspace_id.clone(), skill.skill_id.clone()), body);
     }
 
-    let mut object_blobs = BTreeMap::new();
+    // 3. Stream-verify every object blob with a fixed 64 KiB buffer.
+    let mut scratch = vec![0u8; STREAM_BUF_BYTES];
     for blob in &manifest.object_blobs {
         validate_archive_rel_path(&blob.path)?;
-        let bytes = read_zip_bytes(&mut zip, &blob.path)?;
-        let digest = content_id(&bytes);
-        if digest != blob.sha256 || bytes.len() as u64 != blob.size_bytes {
+        let (digest, size_bytes) = hash_zip_entry(&mut zip, &blob.path, &mut scratch)?;
+        if digest != blob.sha256 || size_bytes != blob.size_bytes {
             return Err(format!(
-                "export_digest_mismatch: blob {} expected {} ({} bytes), got {} ({} bytes)",
-                blob.path,
-                blob.sha256,
-                blob.size_bytes,
-                digest,
-                bytes.len()
+                "export_digest_mismatch: blob {} expected {} ({} bytes), got {digest} ({size_bytes} bytes)",
+                blob.path, blob.sha256, blob.size_bytes
             ));
         }
-        object_blobs.insert(blob.blob_id.clone(), bytes);
     }
 
-    let mut checkpoints = BTreeMap::new();
+    // 4. Stream-verify every checkpoint payload (64 KiB buffer) + metadata JSON.
     for cp in &manifest.checkpoints {
         validate_archive_rel_path(&cp.checkpoint_id)?;
         validate_archive_rel_path(&cp.data_path)?;
         validate_archive_rel_path(&cp.meta_path)?;
-        let data_bytes = read_zip_bytes(&mut zip, &cp.data_path)?;
-        if content_id(&data_bytes) != cp.data_sha256 {
+        let (data_digest, _) = hash_zip_entry(&mut zip, &cp.data_path, &mut scratch)?;
+        if data_digest != cp.data_sha256 {
             return Err(format!(
-                "export_digest_mismatch: checkpoint payload {} failed SHA-256 verification",
+                "export_digest_mismatch: checkpoint payload {} failed BLAKE3 verification",
                 cp.data_path
             ));
         }
         let meta_bytes = read_zip_bytes(&mut zip, &cp.meta_path)?;
         if content_id(&meta_bytes) != cp.meta_sha256 {
             return Err(format!(
-                "export_digest_mismatch: checkpoint metadata {} failed SHA-256 verification",
+                "export_digest_mismatch: checkpoint metadata {} failed BLAKE3 verification",
                 cp.meta_path
             ));
         }
         let _: serde_json::Value = serde_json::from_slice(&meta_bytes).map_err(|error| {
             format!("invalid checkpoint metadata JSON {}: {error}", cp.meta_path)
         })?;
-        checkpoints.insert(cp.checkpoint_id.clone(), (data_bytes, meta_bytes));
     }
 
+    // 5. Verify optional 32-byte seal key.
     let seal_key_bytes = if let Some(expected_sha) = &manifest.seal_key_sha256 {
         let bytes = read_zip_bytes(&mut zip, SEAL_KEY_ARCHIVE_PATH)?;
         let actual_sha = content_id(&bytes);
@@ -348,13 +609,70 @@ pub(super) fn load_and_verify_export_archive(
     };
 
     Ok(VerifiedExportArchive {
+        archive_path: input.to_path_buf(),
         manifest,
-        table_rows,
-        skill_bodies,
-        object_blobs,
-        checkpoints,
         seal_key_bytes,
     })
+}
+
+fn hash_zip_entry(
+    zip: &mut zip::ZipArchive<fs::File>,
+    path: &str,
+    buf: &mut [u8],
+) -> Result<(String, u64), String> {
+    let mut entry = zip
+        .by_name(path)
+        .map_err(|error| format!("missing archive entry {path}: {error}"))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut size = 0u64;
+    loop {
+        let read = entry
+            .read(buf)
+            .map_err(|error| format!("read archive entry {path}: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+        size = size.saturating_add(read as u64);
+    }
+    Ok((hasher.finalize().to_hex().to_string(), size))
+}
+
+fn stream_zip_entry_to_file(
+    zip: &mut zip::ZipArchive<fs::File>,
+    archive_path: &str,
+    dest: &Path,
+    expected_digest: &str,
+) -> Result<(), String> {
+    let mut entry = zip
+        .by_name(archive_path)
+        .map_err(|error| format!("missing archive entry {archive_path}: {error}"))?;
+    let mut out =
+        fs::File::create(dest).map_err(|error| format!("create {}: {error}", dest.display()))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; STREAM_BUF_BYTES];
+    loop {
+        let read = entry
+            .read(&mut buf)
+            .map_err(|error| format!("read archive entry {archive_path}: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        let chunk = &buf[..read];
+        hasher.update(chunk);
+        out.write_all(chunk)
+            .map_err(|error| format!("write {}: {error}", dest.display()))?;
+    }
+    out.sync_all()
+        .map_err(|error| format!("fsync {}: {error}", dest.display()))?;
+    let actual = hasher.finalize().to_hex().to_string();
+    if actual != expected_digest {
+        let _ = fs::remove_file(dest);
+        return Err(format!(
+            "export_digest_mismatch: {archive_path} changed during extraction (expected {expected_digest}, got {actual})"
+        ));
+    }
+    Ok(())
 }
 
 fn read_zip_bytes(zip: &mut zip::ZipArchive<fs::File>, path: &str) -> Result<Vec<u8>, String> {

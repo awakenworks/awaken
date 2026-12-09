@@ -12,8 +12,8 @@ use super::archive::{
     ExportTableEntry, PortableValue, load_and_verify_export_archive,
 };
 use super::postgres_io::{
-    PgColumnInfo, TypedPgValue, collect_blobs_for_object_store, convert_cell_for_pg,
-    export_from_postgres_pools, import_to_postgres_pools, pg_column_placeholder,
+    PgColumnInfo, TypedPgValue, convert_cell_for_pg, export_from_postgres_pools,
+    import_to_postgres_pools, pg_column_placeholder, stream_blobs_to_object_store,
     topological_sort_tables, verify_pg_workspace_binding,
 };
 use super::*;
@@ -482,6 +482,7 @@ async fn multi_domain_sqlite_export_and_import_preserves_catalog_aead_secrets_me
         &archive_without_key,
         false,
         false,
+        false,
         true,
         clock.clone(),
     )
@@ -496,12 +497,16 @@ async fn multi_domain_sqlite_export_and_import_preserves_catalog_aead_secrets_me
             .is_some()
     );
 
-    // FM3 unit proof: collect_blobs_for_object_store extracts exact BLAKE3 binary blob from SQLite export.
+    // FM3 unit proof: stream_blobs_to_object_store streams exact BLAKE3 binary blob from SQLite export.
     let verified_no_key = load_and_verify_export_archive(&archive_without_key).unwrap();
-    let extracted_blobs = collect_blobs_for_object_store(&verified_no_key).unwrap();
+    let probe_store = InMemoryObjectFileStore::default();
+    let streamed_count = stream_blobs_to_object_store(&verified_no_key, &probe_store)
+        .await
+        .unwrap();
+    assert_eq!(streamed_count, 1);
     assert_eq!(
-        extracted_blobs.get(&uploaded_blob_id),
-        Some(&binary_payload)
+        probe_store.get(&uploaded_blob_id).await.unwrap(),
+        Some(binary_payload.clone())
     );
 
     // Dry-run import without key emits seal_key_warning=true and writes nothing.
@@ -527,6 +532,7 @@ async fn multi_domain_sqlite_export_and_import_preserves_catalog_aead_secrets_me
         &archive_with_key,
         true,
         true,
+        false,
         true,
         clock.clone(),
     )
@@ -789,6 +795,7 @@ async fn live_postgres_bidirectional_transfer_with_object_file_store_and_fm5_fm7
             data_dir: Some(src_dir.clone()),
         },
         &sqlite_export_zip,
+        false,
         false,
         false,
         true,
@@ -1102,6 +1109,27 @@ async fn live_postgres_bidirectional_transfer_with_object_file_store_and_fm5_fm7
         "sk-pg-live-secret"
     );
 
+    // P1-B PG exhaustiveness check: every real PostgreSQL table created by canonical
+    // migrations must be explicitly classified by `classify_table` (zero silent drift).
+    let pg_tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name FROM information_schema.tables \
+         WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' \
+         ORDER BY table_name",
+    )
+    .fetch_all(&pg_pool)
+    .await
+    .unwrap();
+    let mut unclassified_pg = Vec::new();
+    for table in &pg_tables {
+        if classify_table(table).is_none() {
+            unclassified_pg.push(table.clone());
+        }
+    }
+    assert!(
+        unclassified_pg.is_empty(),
+        "P1-B PG schema completeness contract failed: unclassified PostgreSQL tables: {unclassified_pg:?}"
+    );
+
     pg_pool.close().await;
     let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP SCHEMA IF EXISTS \"{schema_name}\" CASCADE"
@@ -1109,6 +1137,446 @@ async fn live_postgres_bidirectional_transfer_with_object_file_store_and_fm5_fm7
     .execute(&admin_pool)
     .await;
     admin_pool.close().await;
+}
+
+#[tokio::test]
+async fn fm1_export_refuses_running_instance_by_default_and_allows_explicit_online() {
+    let root = tempfile::tempdir().unwrap();
+    let src_dir = root.path().join("live-src");
+    let layout = LocalDataLayout::new(&src_dir, LayoutVersion::V2Structured);
+    layout.ensure_directories().unwrap();
+    layout.write_manifest().unwrap();
+    let pool = awaken_sqlite_pool::EmbeddedSqlite::file(layout.state_dir().join("control.db"))
+        .open()
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE export_lock_probe (id TEXT PRIMARY KEY)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO export_lock_probe (id) VALUES ('live_1')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let _active_lock =
+        crate::worker_transport::FileLockedInstanceAuthority::acquire(&src_dir).unwrap();
+    let clock = awaken_time::system_clock();
+
+    let blocked = root.path().join("blocked-export.zip");
+    let err = export_portable_data(
+        ExportSource::SqliteLocal {
+            config_path: None,
+            data_dir: Some(src_dir.clone()),
+        },
+        &blocked,
+        false,
+        false,
+        false,
+        true,
+        clock.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.starts_with("instance_lock_held:"),
+        "FM1 export must fail closed by default when instance lock is held: {err}"
+    );
+    assert!(!blocked.exists());
+
+    let online = root.path().join("online-export.zip");
+    let report = export_portable_data(
+        ExportSource::SqliteLocal {
+            config_path: None,
+            data_dir: Some(src_dir),
+        },
+        &online,
+        false,
+        false,
+        true,
+        true,
+        clock,
+    )
+    .await
+    .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(parsed["online_snapshot"], true);
+    assert!(online.is_file());
+}
+
+#[tokio::test]
+async fn p1_exhaustive_schema_classification_contract_covers_all_canonical_tables() {
+    use sqlx::Row as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let data_dir = root.path().join("schema-audit");
+    let layout = LocalDataLayout::new(&data_dir, LayoutVersion::V2Structured);
+    layout.ensure_directories().unwrap();
+    let clock = awaken_time::system_clock();
+    let key = [0x33u8; 32];
+
+    // Initialize every real Layout v2 SQLite store across all 6 domain DBs.
+    {
+        let mut pools = crate::postgres_pools::ProcessPostgresPools::new(1);
+        let resources = crate::process_stores::ProcessResources::open(
+            ResourceStoreBackend::EmbeddedConsolidated {
+                db_path: layout.resources_db(),
+                skills_dir: layout.skills_dir(),
+            },
+            crate::PostgresSchemaMode::Migrate,
+            clock.clone(),
+            &mut pools,
+        )
+        .await
+        .unwrap();
+        let stores = crate::open_process_stores(crate::ProcessStoreOpenOptions {
+            agent_sessions: None,
+            conditional_sessions: None,
+            captured_content: None,
+            control: layout.control_store_config(None, None, None, None, None, None),
+            agent_governance: None,
+            coordinator: crate::config::CoordinatorStoreConfig {
+                sessions: awaken_control::StoreBackend::Sqlite(layout.sessions_db()),
+                captured_content: awaken_control::StoreBackend::Sqlite(
+                    layout.captured_content_db(),
+                ),
+            },
+            resources: Some(resources),
+            postgres_pools: &mut pools,
+            workspace_root: layout.identity_dir(),
+            platform_workspace: Some("ws_schema_contract".into()),
+            publish_local_workspace: true,
+            seal_key: Some(&key),
+            role: crate::config::Role::AllInOne,
+            postgres_schema: crate::PostgresSchemaMode::Migrate,
+            clock: clock.clone(),
+        })
+        .await
+        .unwrap();
+        drop(stores);
+    }
+    let dispatch = awaken_dispatch::SqliteDispatchStore::open(
+        layout.dispatch_db().to_str().unwrap(),
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+    drop(dispatch);
+    let iam = awaken_control::embedded_iam_for_tenant_in_layout(
+        &layout.iam_dir(),
+        &layout.identity_dir(),
+        "local",
+        "ws_schema_contract",
+        Box::new(awaken_iam_core::EntitlementEngine::unlicensed()),
+        clock,
+    )
+    .unwrap();
+    drop(iam);
+
+    // Audited allowlist of tables whose columns contain `secret`/`credential`/`private_key`
+    // substrings but are NOT sealed by `control-seal.key` (e.g. embedded IAM password/token
+    // auth tables or non-AEAD metadata references). Any new AEAD secret table MUST match
+    // `is_credential_table`, not be silently added here.
+    let non_aead_secret_like_allowlist: std::collections::BTreeSet<&str> = [
+        "iam_users",
+        "iam_api_keys",
+        "iam_oauth_clients",
+        "iam_sessions",
+        "iam_signing_keys",
+        "iam_refresh_tokens",
+    ]
+    .into_iter()
+    .collect();
+
+    let mut unclassified = Vec::new();
+    let mut domain_mismatches = Vec::new();
+    let mut missing_credential_markers = Vec::new();
+    let mut total_tables_audited = 0usize;
+
+    for (rel_label, db_path) in layout.sqlite_database_files() {
+        assert!(
+            db_path.is_file(),
+            "expected canonical Layout v2 DB {}",
+            db_path.display()
+        );
+        let expected_domain = domain_for_sqlite_label(rel_label);
+        let pool = awaken_sqlite_pool::EmbeddedSqlite::read_only(&db_path)
+            .open()
+            .await
+            .unwrap();
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL ORDER BY name",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+
+        for table in tables {
+            total_tables_audited += 1;
+            match classify_table(&table) {
+                None => unclassified.push(format!("{expected_domain}:{table}")),
+                Some(TableTransferClass::LedgerOrInternal | TableTransferClass::PostgresOnly) => {}
+                Some(TableTransferClass::SkillAggregate | TableTransferClass::FileBlob) => {
+                    if expected_domain != "resources" {
+                        domain_mismatches.push(format!(
+                            "{table}: owned by {expected_domain}, classified as resources"
+                        ));
+                    }
+                }
+                Some(
+                    TableTransferClass::DomainData(classified_domain)
+                    | TableTransferClass::Credential(classified_domain),
+                ) => {
+                    if classified_domain != expected_domain {
+                        domain_mismatches.push(format!(
+                            "{table}: owned by {expected_domain}, classified as {classified_domain}"
+                        ));
+                    }
+                }
+            }
+
+            if is_ledger_or_internal_table(&table) {
+                continue;
+            }
+            let pragma_sql = format!("PRAGMA table_info({})", quote_ident(&table));
+            let col_rows = sqlx::query(sqlx::AssertSqlSafe(pragma_sql))
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            let mut looks_sensitive = table.contains("ciphertext")
+                || table.contains("sealed")
+                || table.contains("secret")
+                || table.contains("credential")
+                || table.contains("private_key");
+            for col_row in col_rows {
+                let col_name: String = col_row.try_get("name").unwrap();
+                let lower = col_name.to_ascii_lowercase();
+                if lower.contains("ciphertext")
+                    || lower.contains("sealed_")
+                    || lower.contains("encrypted_")
+                    || lower.contains("private_key")
+                {
+                    looks_sensitive = true;
+                }
+            }
+            if looks_sensitive
+                && !is_credential_table(&table)
+                && !non_aead_secret_like_allowlist.contains(table.as_str())
+            {
+                missing_credential_markers.push(format!("{expected_domain}:{table}"));
+            }
+        }
+        pool.close().await;
+    }
+
+    assert!(
+        total_tables_audited >= 30,
+        "expected >= 30 canonical Layout v2 tables audited, got {total_tables_audited}"
+    );
+    assert!(
+        unclassified.is_empty(),
+        "P1-B contract failed: unclassified canonical tables (update `explicit_domain_for_table`): {unclassified:?}"
+    );
+    assert!(
+        domain_mismatches.is_empty(),
+        "P1-B contract failed: domain classification mismatches between Layout v2 DB owner and `explicit_domain_for_table`: {domain_mismatches:?}"
+    );
+    assert!(
+        missing_credential_markers.is_empty(),
+        "P1-B FM4 contract failed: sensitive/ciphertext tables missing `is_credential_table` coverage: {missing_credential_markers:?}"
+    );
+}
+
+#[tokio::test]
+async fn p2_streaming_export_and_import_handles_large_batches_and_multi_megabyte_payloads() {
+    let root = tempfile::tempdir().unwrap();
+    let src_dir = root.path().join("stream-src");
+    let dst_dir = root.path().join("stream-dst");
+    let archive_path = root.path().join("stream-export.zip");
+    let clock = awaken_time::system_clock();
+    let key = [0x99u8; 32];
+
+    let src_layout = LocalDataLayout::new(&src_dir, LayoutVersion::V2Structured);
+    src_layout.ensure_directories().unwrap();
+
+    // Seed 160 catalog providers (>2x the 64-row streaming channel capacity),
+    // a 2 MiB binary file blob, and a 512 KiB checkpoint payload.
+    let large_blob: Vec<u8> = (0..(2 * 1024 * 1024))
+        .map(|i| ((i * 31 + 17) & 0xff) as u8)
+        .collect();
+    let large_blob_id: String;
+    {
+        let mut pools = crate::postgres_pools::ProcessPostgresPools::new(1);
+        let resources = crate::process_stores::ProcessResources::open(
+            ResourceStoreBackend::EmbeddedConsolidated {
+                db_path: src_layout.resources_db(),
+                skills_dir: src_layout.skills_dir(),
+            },
+            crate::PostgresSchemaMode::Migrate,
+            clock.clone(),
+            &mut pools,
+        )
+        .await
+        .unwrap();
+        large_blob_id = resources
+            .application
+            .authorities()
+            .file_store()
+            .put(&large_blob)
+            .await
+            .unwrap();
+        let stores = crate::open_process_stores(crate::ProcessStoreOpenOptions {
+            agent_sessions: None,
+            conditional_sessions: None,
+            captured_content: None,
+            control: src_layout.control_store_config(None, None, None, None, None, None),
+            agent_governance: None,
+            coordinator: crate::config::CoordinatorStoreConfig {
+                sessions: awaken_control::StoreBackend::Sqlite(src_layout.sessions_db()),
+                captured_content: awaken_control::StoreBackend::Sqlite(
+                    src_layout.captured_content_db(),
+                ),
+            },
+            resources: Some(resources),
+            postgres_pools: &mut pools,
+            workspace_root: src_layout.identity_dir(),
+            platform_workspace: Some("ws_stream_p2".into()),
+            publish_local_workspace: true,
+            seal_key: Some(&key),
+            role: crate::config::Role::AllInOne,
+            postgres_schema: crate::PostgresSchemaMode::Migrate,
+            clock: clock.clone(),
+        })
+        .await
+        .unwrap();
+        let catalog = &stores.control.as_ref().unwrap().catalog;
+        for idx in 0..160u32 {
+            let slug = format!("stream-provider-{idx:03}");
+            catalog
+                .put_provider(awaken_model_catalog::Provider {
+                    id: awaken_model_catalog::ProviderId::new(&slug),
+                    slug: slug.clone(),
+                    display_name: format!("Stream Provider {idx}"),
+                    version: 1,
+                })
+                .await
+                .unwrap();
+        }
+        drop(stores);
+    }
+    src_layout.write_manifest().unwrap();
+
+    let cp_rel = "v1/scopes/1111111111111111111111111111111111111111111111111111111111111111/sessions/2222222222222222222222222222222222222222222222222222222222222222/sandboxes/3333333333333333333333333333333333333333333333333333333333333333/checkpoints/4444444444444444444444444444444444444444444444444444444444444444";
+    let cp_bytes: Vec<u8> = (0..(512 * 1024))
+        .map(|i| ((i * 13 + 7) & 0xff) as u8)
+        .collect();
+    let cp_data = src_layout.checkpoints_dir().join(cp_rel);
+    fs::create_dir_all(cp_data.parent().unwrap()).unwrap();
+    fs::write(&cp_data, &cp_bytes).unwrap();
+    fs::write(
+        src_layout
+            .checkpoints_dir()
+            .join(format!("{cp_rel}.meta.json")),
+        serde_json::json!({
+            "digest": content_id(&cp_bytes),
+            "size_bytes": cp_bytes.len(),
+            "retired": false
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Stream-export -> Pass 1 verify -> Stream-import -> Verify byte-for-byte integrity!
+    export_portable_data(
+        ExportSource::SqliteLocal {
+            config_path: None,
+            data_dir: Some(src_dir),
+        },
+        &archive_path,
+        false,
+        true,
+        false,
+        true,
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+
+    import_portable_data(
+        &archive_path,
+        ImportTarget::SqliteDir(dst_dir.clone()),
+        false,
+        true,
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+
+    let dst_layout = LocalDataLayout::resolve(&dst_dir, None).unwrap();
+    assert_eq!(
+        fs::read(dst_layout.checkpoints_dir().join(cp_rel)).unwrap(),
+        cp_bytes
+    );
+
+    let mut pools = crate::postgres_pools::ProcessPostgresPools::new(1);
+    let dst_resources = crate::process_stores::ProcessResources::open(
+        ResourceStoreBackend::EmbeddedConsolidated {
+            db_path: dst_layout.resources_db(),
+            skills_dir: dst_layout.skills_dir(),
+        },
+        crate::PostgresSchemaMode::Migrate,
+        clock.clone(),
+        &mut pools,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        dst_resources
+            .application
+            .authorities()
+            .file_store()
+            .get(&large_blob_id)
+            .await
+            .unwrap(),
+        Some(large_blob)
+    );
+    let dst_stores = crate::open_process_stores(crate::ProcessStoreOpenOptions {
+        agent_sessions: None,
+        conditional_sessions: None,
+        captured_content: None,
+        control: dst_layout.control_store_config(None, None, None, None, None, None),
+        agent_governance: None,
+        coordinator: crate::config::CoordinatorStoreConfig {
+            sessions: awaken_control::StoreBackend::Sqlite(dst_layout.sessions_db()),
+            captured_content: awaken_control::StoreBackend::Sqlite(
+                dst_layout.captured_content_db(),
+            ),
+        },
+        resources: Some(dst_resources),
+        postgres_pools: &mut pools,
+        workspace_root: dst_layout.identity_dir(),
+        platform_workspace: Some("ws_stream_p2".into()),
+        publish_local_workspace: true,
+        seal_key: Some(&key),
+        role: crate::config::Role::AllInOne,
+        postgres_schema: crate::PostgresSchemaMode::Migrate,
+        clock,
+    })
+    .await
+    .unwrap();
+    let dst_catalog = &dst_stores.control.as_ref().unwrap().catalog;
+    for idx in [0u32, 63, 64, 127, 159] {
+        let slug = format!("stream-provider-{idx:03}");
+        assert_eq!(
+            dst_catalog
+                .get_provider(&awaken_model_catalog::ProviderId::new(&slug))
+                .await
+                .unwrap()
+                .display_name,
+            format!("Stream Provider {idx}")
+        );
+    }
 }
 
 #[test]

@@ -1,11 +1,12 @@
 // @formal surface requirement=assembly.binary_roles.role_assembly
-// @formal reason: Local SQLite source and sink for portable logical snapshots (ADR-0109); uses
-// @formal reason: read-only VACUUM INTO snapshots on export, canonical store openers (zero DDL)
-// @formal reason: on import, and FsSkillStore hex-encoded path translation.
-//! SQLite source and Layout v2 SQLite sink for portable data transfer.
+// @formal reason: Streaming local SQLite source and Layout v2 sink for portable logical snapshots
+// @formal reason: (ADR-0109); enforces default instance-lock fencing (with --online opt-in),
+// @formal reason: read-only VACUUM INTO snapshots, constant-memory row streaming, and zero DDL.
+//! Streaming SQLite source and Layout v2 SQLite sink for portable data transfer.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,14 +14,16 @@ use awaken_resource_contract::content_id;
 use awaken_sqlite_pool::EmbeddedSqlite;
 use awaken_time::WallClock;
 use base64::Engine as _;
+use futures_util::TryStreamExt as _;
 use sqlx::{Row as _, TypeInfo as _, ValueRef as _};
 
 use crate::config::{LayoutVersion, LocalDataLayout, ResourceStoreBackend};
+use crate::worker_transport::FileLockedInstanceAuthority;
 
 use super::archive::{
-    EXPORT_SCHEMA_VERSION, ExportCheckpointEntry, ExportManifest, ExportSkillEntry,
-    ExportStagingDir, ExportTableEntry, PortableValue, SEAL_KEY_ARCHIVE_PATH,
-    VerifiedExportArchive, seal_key_fingerprint, write_export_archive,
+    EXPORT_SCHEMA_VERSION, ExportArchiveWriter, ExportCheckpointEntry, ExportManifest,
+    ExportSkillEntry, ExportStagingDir, ExportTableEntry, PortableValue, SEAL_KEY_ARCHIVE_PATH,
+    VerifiedExportArchive, seal_key_fingerprint,
 };
 use super::{
     domain_for_sqlite_label, hex_decode_utf8, hex_encode_utf8, is_credential_table,
@@ -33,12 +36,36 @@ pub(super) async fn export_from_sqlite(
     output: &Path,
     include_seal_key: bool,
     include_checkpoints: bool,
+    allow_online: bool,
     json: bool,
     now_ms: u64,
 ) -> Result<String, String> {
+    if !layout.root().is_dir() {
+        return Err(format!(
+            "data directory {} does not exist",
+            layout.root().display()
+        ));
+    }
+    // FM1 / cross-database consistency: hold the exclusive instance lock by default
+    // so all 6 SQLite domain databases are exported at one quiescent boundary.
+    // Callers may opt into point-in-time per-database VACUUM INTO snapshots via `--online`.
+    let offline_lock = match FileLockedInstanceAuthority::acquire(layout.root()) {
+        Ok(lock) => Some(lock),
+        Err(error) if !allow_online => {
+            return Err(format!(
+                "instance_lock_held: stop the running Awaken instance before exporting {} \
+                 (or pass --online to explicitly allow per-database snapshots while running; \
+                 cross-database writes during export are not globally atomic): {error}",
+                layout.root().display()
+            ));
+        }
+        Err(_) => None,
+    };
+    let online_snapshot = offline_lock.is_none();
+
     let staging = ExportStagingDir::create(now_ms)?;
+    let mut writer = ExportArchiveWriter::create(output, now_ms)?;
     let mut table_entries = Vec::new();
-    let mut staged_files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut seen_tables = BTreeSet::new();
 
     for (rel_label, db_path) in layout.sqlite_database_files() {
@@ -50,22 +77,22 @@ pub(super) async fn export_from_sqlite(
             .path()
             .join(format!("{}.sqlite", rel_label.replace('/', "_")));
         snapshot_sqlite_read_only(&db_path, &snap_path).await?;
-        let exported = export_sqlite_file(&snap_path, domain, &mut seen_tables).await?;
-        for (entry, bytes) in exported {
-            staged_files.push((entry.path.clone(), bytes));
-            table_entries.push(entry);
-        }
+        let exported =
+            export_sqlite_file(&snap_path, domain, &mut seen_tables, &mut writer).await?;
+        table_entries.extend(exported);
+        // Reclaim per-DB staging snapshot immediately once streamed into ZIP.
+        let _ = fs::remove_file(&snap_path);
     }
 
     let mut skill_entries = Vec::new();
-    collect_skill_aggregates(&layout.skills_dir(), &mut skill_entries, &mut staged_files)?;
+    stream_skill_aggregates(&layout.skills_dir(), &mut skill_entries, &mut writer)?;
 
     let mut checkpoint_entries = Vec::new();
     if include_checkpoints {
-        collect_local_checkpoints(
+        stream_local_checkpoints(
             &layout.checkpoints_dir(),
             &mut checkpoint_entries,
-            &mut staged_files,
+            &mut writer,
         )?;
     }
 
@@ -90,8 +117,7 @@ pub(super) async fn export_from_sqlite(
             .map_err(|error| format!("read {}: {error}", seal_file.display()))?;
         let fp = Some(seal_key_fingerprint(&bytes));
         if include_seal_key {
-            let sha = content_id(&bytes);
-            staged_files.push((SEAL_KEY_ARCHIVE_PATH.to_owned(), bytes));
+            let (sha, _) = writer.write_bytes_entry(SEAL_KEY_ARCHIVE_PATH, &bytes)?;
             (fp, Some(sha))
         } else {
             (fp, None)
@@ -117,13 +143,15 @@ pub(super) async fn export_from_sqlite(
         checkpoints: checkpoint_entries.clone(),
     };
 
-    write_export_archive(output, &staging, &manifest, &staged_files)?;
+    writer.finish(&manifest)?;
+    drop(offline_lock);
 
     if json {
         return serde_json::to_string_pretty(&serde_json::json!({
             "source_backend": "sqlite",
             "output": output,
             "source_layout": layout.version().as_str(),
+            "online_snapshot": online_snapshot,
             "platform_workspace_id": platform_workspace_id,
             "tables": table_entries.len(),
             "rows": total_rows,
@@ -149,11 +177,17 @@ pub(super) async fn export_from_sqlite(
     } else {
         "excluded (use --include-seal-key to bundle)".to_owned()
     };
+    let mode_line = if online_snapshot {
+        "online (--online: per-database VACUUM INTO snapshot; cross-DB writes during export are not globally atomic)"
+    } else {
+        "offline (exclusive instance lock held across all domain databases)"
+    };
 
     Ok(format!(
-        "Exported portable logical snapshot to {}\n  source        : sqlite ({})\n  workspace id  : {}\n  tables        : {}\n  rows          : {}\n  skills        : {}\n  checkpoints   : {}\n  seal key      : {}\n  excluded      : admin-token, active sandboxes, runtime scratch",
+        "Exported portable logical snapshot to {}\n  source        : sqlite ({})\n  mode          : {}\n  workspace id  : {}\n  tables        : {}\n  rows          : {}\n  skills        : {}\n  checkpoints   : {}\n  seal key      : {}\n  excluded      : admin-token, active sandboxes, runtime scratch",
         output.display(),
         layout.version().as_str(),
+        mode_line,
         platform_workspace_id.as_deref().unwrap_or("(none)"),
         table_entries.len(),
         total_rows,
@@ -185,7 +219,8 @@ async fn export_sqlite_file(
     sqlite_path: &Path,
     domain: &str,
     seen_tables: &mut BTreeSet<String>,
-) -> Result<Vec<(ExportTableEntry, Vec<u8>)>, String> {
+    writer: &mut ExportArchiveWriter,
+) -> Result<Vec<ExportTableEntry>, String> {
     let pool = EmbeddedSqlite::read_only(sqlite_path)
         .open()
         .await
@@ -232,36 +267,37 @@ async fn export_sqlite_file(
             .join(", ");
         // Audited: `col_list` and `quoted_table` are verified `sqlite_master` identifiers.
         let select_sql = format!("SELECT {col_list} FROM {quoted_table}");
-        let rows = sqlx::query(sqlx::AssertSqlSafe(select_sql))
-            .fetch_all(&pool)
-            .await
-            .map_err(|error| format!("select rows from {table}: {error}"))?;
-
-        let mut jsonl = Vec::new();
-        for row in &rows {
-            let mut cells = Vec::with_capacity(columns.len());
-            for idx in 0..columns.len() {
-                cells.push(read_sqlite_cell(row, idx, &table)?);
-            }
-            let encoded = serde_json::to_vec(&cells)
-                .map_err(|error| format!("encode row for {table}: {error}"))?;
-            jsonl.extend_from_slice(&encoded);
-            jsonl.push(b'\n');
-        }
-
-        let sha256 = content_id(&jsonl);
         let archive_path = format!("tables/{domain}/{table}.jsonl");
-        out.push((
-            ExportTableEntry {
-                domain: domain.to_owned(),
-                table,
-                columns,
-                row_count: rows.len() as u64,
-                path: archive_path,
-                sha256,
-            },
-            jsonl,
-        ));
+        let mut entry_writer = writer.start_entry(&archive_path)?;
+        let mut row_count = 0u64;
+        {
+            let mut row_stream = sqlx::query(sqlx::AssertSqlSafe(select_sql)).fetch(&pool);
+            while let Some(row) = row_stream
+                .try_next()
+                .await
+                .map_err(|error| format!("select rows from {table}: {error}"))?
+            {
+                let mut cells = Vec::with_capacity(columns.len());
+                for idx in 0..columns.len() {
+                    cells.push(read_sqlite_cell(&row, idx, &table)?);
+                }
+                serde_json::to_writer(&mut entry_writer, &cells)
+                    .map_err(|error| format!("encode row for {table}: {error}"))?;
+                entry_writer
+                    .write_all(b"\n")
+                    .map_err(|error| format!("write row newline for {table}: {error}"))?;
+                row_count += 1;
+            }
+        }
+        let (sha256, _) = entry_writer.finish();
+        out.push(ExportTableEntry {
+            domain: domain.to_owned(),
+            table,
+            columns,
+            row_count,
+            path: archive_path,
+            sha256,
+        });
     }
 
     pool.close().await;
@@ -309,10 +345,10 @@ fn read_sqlite_cell(
     }
 }
 
-fn collect_skill_aggregates(
+fn stream_skill_aggregates(
     skills_dir: &Path,
     entries: &mut Vec<ExportSkillEntry>,
-    staged_files: &mut Vec<(String, Vec<u8>)>,
+    writer: &mut ExportArchiveWriter,
 ) -> Result<(), String> {
     if !skills_dir.is_dir() {
         return Ok(());
@@ -349,24 +385,23 @@ fn collect_skill_aggregates(
                 .map_err(|error| format!("read {}: {error}", skill_file.display()))?;
             let _: serde_json::Value = serde_json::from_slice(&bytes)
                 .map_err(|error| format!("parse skill JSON {}: {error}", skill_file.display()))?;
-            let sha256 = content_id(&bytes);
             let archive_path = format!("skills/{ws_hex}/{skill_hex}.json");
+            let (sha256, _) = writer.write_bytes_entry(&archive_path, &bytes)?;
             entries.push(ExportSkillEntry {
                 workspace_id: workspace_id.clone(),
                 skill_id,
-                path: archive_path.clone(),
+                path: archive_path,
                 sha256,
             });
-            staged_files.push((archive_path, bytes));
         }
     }
     Ok(())
 }
 
-fn collect_local_checkpoints(
+fn stream_local_checkpoints(
     checkpoints_dir: &Path,
     entries: &mut Vec<ExportCheckpointEntry>,
-    staged_files: &mut Vec<(String, Vec<u8>)>,
+    writer: &mut ExportArchiveWriter,
 ) -> Result<(), String> {
     if !checkpoints_dir.is_dir() {
         return Ok(());
@@ -419,28 +454,25 @@ fn collect_local_checkpoints(
                 "export_digest_mismatch: missing checkpoint payload for {checkpoint_id}"
             ));
         }
-        let data_bytes = fs::read(&data_path)
-            .map_err(|error| format!("read checkpoint payload {}: {error}", data_path.display()))?;
-        let data_sha256 = content_id(&data_bytes);
+        let archive_data = format!("checkpoints/{checkpoint_id}");
+        let archive_meta = format!("checkpoints/{checkpoint_id}.meta.json");
+        // Stream checkpoint payload directly from disk into ZIP (constant 64 KiB RAM).
+        let (data_sha256, _) = writer.stream_file_entry(&archive_data, &data_path)?;
         if let Some(expected_digest) = parsed.get("digest").and_then(serde_json::Value::as_str)
             && expected_digest != data_sha256
         {
             return Err(format!(
-                "export_digest_mismatch: local checkpoint {checkpoint_id} failed SHA-256 verification"
+                "export_digest_mismatch: local checkpoint {checkpoint_id} failed BLAKE3 verification"
             ));
         }
-        let meta_sha256 = content_id(&meta_bytes);
-        let archive_data = format!("checkpoints/{checkpoint_id}");
-        let archive_meta = format!("checkpoints/{checkpoint_id}.meta.json");
+        let (meta_sha256, _) = writer.write_bytes_entry(&archive_meta, &meta_bytes)?;
         entries.push(ExportCheckpointEntry {
             checkpoint_id: checkpoint_id.to_owned(),
-            data_path: archive_data.clone(),
+            data_path: archive_data,
             data_sha256,
-            meta_path: archive_meta.clone(),
+            meta_path: archive_meta,
             meta_sha256,
         });
-        staged_files.push((archive_data, data_bytes));
-        staged_files.push((archive_meta, meta_bytes));
     }
     Ok(())
 }
@@ -477,9 +509,9 @@ pub(super) async fn import_to_sqlite(
                 "dry_run": true,
                 "tables": total_tables,
                 "rows": total_rows,
-                "skills": archive.skill_bodies.len(),
-                "object_blobs": archive.object_blobs.len(),
-                "checkpoints": archive.checkpoints.len(),
+                "skills": archive.manifest.skills.len(),
+                "object_blobs": archive.manifest.object_blobs.len(),
+                "checkpoints": archive.manifest.checkpoints.len(),
                 "platform_workspace_id": archive.manifest.platform_workspace_id,
                 "seal_key_fingerprint": archive.manifest.seal_key_fingerprint,
                 "seal_key_warning": seal_key_warning,
@@ -491,9 +523,9 @@ pub(super) async fn import_to_sqlite(
             target_dir.display(),
             total_tables,
             total_rows,
-            archive.skill_bodies.len(),
-            archive.object_blobs.len(),
-            archive.checkpoints.len(),
+            archive.manifest.skills.len(),
+            archive.manifest.object_blobs.len(),
+            archive.manifest.checkpoints.len(),
         ));
     }
 
@@ -649,7 +681,6 @@ pub(super) async fn import_to_sqlite(
                 )
             })?;
             if exists == 0 {
-                // Skip PG-only internal storage helper tables when importing from PostgreSQL.
                 if super::is_postgres_only_table(&entry.table) {
                     continue;
                 }
@@ -675,8 +706,7 @@ pub(super) async fn import_to_sqlite(
             target_columns_by_table.insert(entry.table.as_str(), cols);
 
             if entry.domain == "iam"
-                || (is_preseeded_migration_table(&entry.table)
-                    && !archive.table_rows[&entry.table].is_empty())
+                || (is_preseeded_migration_table(&entry.table) && entry.row_count > 0)
             {
                 let clear_sql = format!("DELETE FROM {}", quote_ident(&entry.table));
                 // Audited: `entry.table` verified in `sqlite_master`.
@@ -697,8 +727,7 @@ pub(super) async fn import_to_sqlite(
                 let Some(sqlite_cols) = target_columns_by_table.get(entry.table.as_str()) else {
                     continue;
                 };
-                let rows = &archive.table_rows[&entry.table];
-                if rows.is_empty() {
+                if entry.row_count == 0 {
                     continue;
                 }
                 let projected: Vec<(usize, &String)> = entry
@@ -728,7 +757,10 @@ pub(super) async fn import_to_sqlite(
                     "{verb} {} ({col_list}) VALUES ({placeholders})",
                     quote_ident(&entry.table)
                 );
-                for row in rows {
+                // Stream rows through a bounded 64-row channel (constant memory).
+                let mut rx = archive.stream_table_rows(entry);
+                while let Some(row_res) = rx.recv().await {
+                    let row = row_res?;
                     // Audited: verified `sqlite_master` identifiers + parameterized bindings.
                     let mut query = sqlx::query(sqlx::AssertSqlSafe(insert_sql.as_str()));
                     for &(col_idx, _) in &projected {
@@ -775,8 +807,8 @@ pub(super) async fn import_to_sqlite(
         pool.close().await;
     }
 
-    // Materialize any exported external ObjectFileStore blobs into SQLite `file_store_blob` (FM3).
-    if !archive.object_blobs.is_empty() {
+    // Materialize exported external ObjectFileStore blobs one blob at a time (FM3).
+    if !archive.manifest.object_blobs.is_empty() {
         let pool = EmbeddedSqlite::file(layout.resources_db())
             .open()
             .await
@@ -785,22 +817,26 @@ pub(super) async fn import_to_sqlite(
             .begin()
             .await
             .map_err(|error| format!("begin blob import tx: {error}"))?;
-        for (blob_id, bytes) in &archive.object_blobs {
-            let computed = content_id(bytes);
-            if computed != *blob_id {
+        for blob in &archive.manifest.object_blobs {
+            let bytes = archive.read_object_blob(blob)?;
+            let computed = content_id(&bytes);
+            if computed != blob.blob_id {
                 return Err(format!(
-                    "export_digest_mismatch: blob {blob_id} BLAKE3 digest mismatch (got {computed})"
+                    "export_digest_mismatch: blob {} BLAKE3 digest mismatch (got {computed})",
+                    blob.blob_id
                 ));
             }
             sqlx::query(
                 "INSERT OR IGNORE INTO file_store_blob (id, bytes, size) VALUES (?1, ?2, ?3)",
             )
-            .bind(blob_id)
+            .bind(&blob.blob_id)
             .bind(bytes.as_slice())
             .bind(bytes.len() as i64)
             .execute(&mut *tx)
             .await
-            .map_err(|error| format!("insert blob {blob_id} into file_store_blob: {error}"))?;
+            .map_err(|error| {
+                format!("insert blob {} into file_store_blob: {error}", blob.blob_id)
+            })?;
         }
         tx.commit()
             .await
@@ -808,29 +844,26 @@ pub(super) async fn import_to_sqlite(
         pool.close().await;
     }
 
-    // Restore exported Skill aggregates into FsSkillStore's hex-encoded layout.
-    for ((workspace_id, skill_id), body) in &archive.skill_bodies {
-        let ws_dir = layout.skills_dir().join(hex_encode_utf8(workspace_id));
+    // Restore exported Skill aggregates one at a time into FsSkillStore's hex-encoded layout.
+    for skill in &archive.manifest.skills {
+        let body = archive.read_skill_body(skill)?;
+        let ws_dir = layout
+            .skills_dir()
+            .join(hex_encode_utf8(&skill.workspace_id));
         fs::create_dir_all(&ws_dir)
             .map_err(|error| format!("create skill dir {}: {error}", ws_dir.display()))?;
-        let dest = ws_dir.join(format!("{}.json", hex_encode_utf8(skill_id)));
+        let dest = ws_dir.join(format!("{}.json", hex_encode_utf8(&skill.skill_id)));
         fs::write(&dest, body.as_bytes())
             .map_err(|error| format!("write skill {}: {error}", dest.display()))?;
     }
 
-    // Restore exported checkpoints into archives/checkpoints/ (FM8).
-    for (cp_id, (data_bytes, meta_bytes)) in &archive.checkpoints {
-        let data_dest = layout.checkpoints_dir().join(cp_id);
-        let meta_dest = layout.checkpoints_dir().join(format!("{cp_id}.meta.json"));
-        if let Some(parent) = data_dest.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("create checkpoint dir {}: {error}", parent.display()))?;
-        }
-        fs::write(&data_dest, data_bytes)
-            .map_err(|error| format!("write checkpoint {}: {error}", data_dest.display()))?;
-        fs::write(&meta_dest, meta_bytes).map_err(|error| {
-            format!("write checkpoint metadata {}: {error}", meta_dest.display())
-        })?;
+    // Stream exported checkpoints directly from ZIP to archives/checkpoints/ (FM8).
+    for cp in &archive.manifest.checkpoints {
+        let data_dest = layout.checkpoints_dir().join(&cp.checkpoint_id);
+        let meta_dest = layout
+            .checkpoints_dir()
+            .join(format!("{}.meta.json", cp.checkpoint_id));
+        archive.extract_checkpoint_to_files(cp, &data_dest, &meta_dest)?;
     }
 
     if let Some(workspace_id) = &archive.manifest.platform_workspace_id {
@@ -859,9 +892,9 @@ pub(super) async fn import_to_sqlite(
             "dry_run": false,
             "tables": total_tables,
             "rows": total_rows,
-            "skills": archive.skill_bodies.len(),
-            "object_blobs": archive.object_blobs.len(),
-            "checkpoints": archive.checkpoints.len(),
+            "skills": archive.manifest.skills.len(),
+            "object_blobs": archive.manifest.object_blobs.len(),
+            "checkpoints": archive.manifest.checkpoints.len(),
             "platform_workspace_id": archive.manifest.platform_workspace_id,
             "seal_key_fingerprint": archive.manifest.seal_key_fingerprint,
             "seal_key_warning": seal_key_warning,
@@ -874,9 +907,9 @@ pub(super) async fn import_to_sqlite(
         target_dir.display(),
         total_tables,
         total_rows,
-        archive.skill_bodies.len(),
-        archive.object_blobs.len(),
-        archive.checkpoints.len(),
+        archive.manifest.skills.len(),
+        archive.manifest.object_blobs.len(),
+        archive.manifest.checkpoints.len(),
         archive
             .manifest
             .platform_workspace_id

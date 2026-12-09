@@ -7,11 +7,10 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::{self, BufWriter, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use awaken_resource_contract::content_id;
 use awaken_sqlite_pool::EmbeddedSqlite;
 use awaken_time::{WallClock, WallClockExt as _};
 use serde::{Deserialize, Serialize};
@@ -37,6 +36,7 @@ pub enum DataCommand {
         output: PathBuf,
         include_checkpoints: bool,
         include_seal_key: bool,
+        allow_online: bool,
         config_path: Option<PathBuf>,
         data_dir: Option<PathBuf>,
     },
@@ -60,6 +60,7 @@ pub enum DataCommand {
         source: ExportSource,
         include_seal_key: bool,
         include_checkpoints: bool,
+        allow_online: bool,
         json: bool,
     },
     Import {
@@ -112,6 +113,7 @@ pub async fn run(command: DataCommand, clock: Arc<dyn WallClock>) -> Result<Stri
             output,
             include_checkpoints,
             include_seal_key,
+            allow_online,
             config_path,
             data_dir,
         } => {
@@ -121,6 +123,7 @@ pub async fn run(command: DataCommand, clock: Arc<dyn WallClock>) -> Result<Stri
                 &output,
                 include_checkpoints,
                 include_seal_key,
+                allow_online,
                 clock.now_ms(),
             )
             .await
@@ -148,6 +151,7 @@ pub async fn run(command: DataCommand, clock: Arc<dyn WallClock>) -> Result<Stri
             source,
             include_seal_key,
             include_checkpoints,
+            allow_online,
             json,
         } => {
             crate::portable_data_transfer::export_portable_data(
@@ -155,6 +159,7 @@ pub async fn run(command: DataCommand, clock: Arc<dyn WallClock>) -> Result<Stri
                 &output,
                 include_seal_key,
                 include_checkpoints,
+                allow_online,
                 json,
                 clock,
             )
@@ -404,6 +409,7 @@ async fn archive_data(
     output: &Path,
     include_checkpoints: bool,
     include_seal_key: bool,
+    allow_online: bool,
     now_ms: u64,
 ) -> Result<String, String> {
     if !layout.root().is_dir() {
@@ -412,6 +418,23 @@ async fn archive_data(
             layout.root().display()
         ));
     }
+    // FM1 / cross-database consistency: hold the exclusive instance lock by default
+    // so all 6 SQLite domain databases are archived at one quiescent boundary.
+    // Callers may opt into point-in-time per-database VACUUM INTO snapshots via `--online`.
+    let offline_lock = match FileLockedInstanceAuthority::acquire(layout.root()) {
+        Ok(lock) => Some(lock),
+        Err(error) if !allow_online => {
+            return Err(format!(
+                "instance_lock_held: stop the running Awaken instance before archiving {} \
+                 (or pass --online to explicitly allow per-database snapshots while running; \
+                 cross-database writes during archival are not globally atomic): {error}",
+                layout.root().display()
+            ));
+        }
+        Err(_) => None,
+    };
+    let online_snapshot = offline_lock.is_none();
+
     if let Some(parent) = output.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -493,25 +516,38 @@ async fn archive_data(
         let temp_zip = staging.join("archive.zip.tmp");
         let file = fs::File::create(&temp_zip)
             .map_err(|error| format!("create temp archive {}: {error}", temp_zip.display()))?;
-        let mut writer = zip::ZipWriter::new(file);
+        let mut writer = zip::ZipWriter::new(BufWriter::new(file));
         let options =
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         let mut manifest_entries = Vec::with_capacity(entries.len());
 
+        // Stream every file through a fixed 64 KiB BLAKE3 buffer (constant memory even for GB DBs).
+        let mut buf = vec![0u8; 64 * 1024];
         for (archive_path, disk_path) in &entries {
-            let bytes = fs::read(disk_path)
-                .map_err(|error| format!("read {} for archive: {error}", disk_path.display()))?;
-            let digest = content_id(&bytes);
-            let size_bytes = bytes.len() as u64;
+            let mut src = fs::File::open(disk_path)
+                .map_err(|error| format!("open {} for archive: {error}", disk_path.display()))?;
             writer
                 .start_file(archive_path, options)
                 .map_err(|error| format!("start archive entry {archive_path}: {error}"))?;
-            writer
-                .write_all(&bytes)
-                .map_err(|error| format!("write archive entry {archive_path}: {error}"))?;
+            let mut hasher = blake3::Hasher::new();
+            let mut size_bytes = 0u64;
+            loop {
+                let read = src
+                    .read(&mut buf)
+                    .map_err(|error| format!("read {} for archive: {error}", disk_path.display()))?;
+                if read == 0 {
+                    break;
+                }
+                let chunk = &buf[..read];
+                hasher.update(chunk);
+                writer
+                    .write_all(chunk)
+                    .map_err(|error| format!("write archive entry {archive_path}: {error}"))?;
+                size_bytes = size_bytes.saturating_add(read as u64);
+            }
             manifest_entries.push(ArchiveFileEntry {
                 path: archive_path.clone(),
-                sha256: digest,
+                sha256: hasher.finalize().to_hex().to_string(),
                 size_bytes,
             });
         }
@@ -532,9 +568,15 @@ async fn archive_data(
         writer
             .write_all(&manifest_bytes)
             .map_err(|error| format!("write archive manifest: {error}"))?;
-        let finished = writer
+        let mut buffered = writer
             .finish()
             .map_err(|error| format!("finalize archive: {error}"))?;
+        buffered
+            .flush()
+            .map_err(|error| format!("flush archive: {error}"))?;
+        let finished = buffered
+            .into_inner()
+            .map_err(|error| format!("unwrap archive file: {}", error.error()))?;
         finished
             .sync_all()
             .map_err(|error| format!("fsync archive: {error}"))?;
@@ -546,8 +588,13 @@ async fn archive_data(
         } else {
             "excluded by default (back up control-seal.key separately)"
         };
+        let mode_note = if online_snapshot {
+            "\n  Mode      online (--online: per-database VACUUM INTO snapshot; cross-DB writes during archival are not globally atomic)"
+        } else {
+            "\n  Mode      offline (exclusive instance lock held across all domain databases)"
+        };
         Ok(format!(
-            "Archived {} files to {}\n  Layout    {}\n  Seal key  {seal_note}\n  Excluded  admin-token, sandboxes/, runtime/",
+            "Archived {} files to {}\n  Layout    {}{mode_note}\n  Seal key  {seal_note}\n  Excluded  admin-token, sandboxes/, runtime/",
             manifest.files.len(),
             output.display(),
             layout.version().as_str(),
@@ -555,6 +602,7 @@ async fn archive_data(
     }
     .await;
 
+    drop(offline_lock);
     let _ = fs::remove_dir_all(&staging);
     build
 }
@@ -622,35 +670,55 @@ fn restore_data(input: &Path, target_dir: &Path) -> Result<String, String> {
         }
     }
 
-    // Verify every payload digest before creating anything in target_dir.
-    let mut verified_files: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(manifest.files.len());
+    // Pass 1 (constant memory): verify every declared path, size, and BLAKE3 digest
+    // before creating anything in `target_dir`.
+    let mut verified_paths: Vec<(&str, PathBuf)> = Vec::with_capacity(manifest.files.len());
+    let mut buf = vec![0u8; 64 * 1024];
     for entry in &manifest.files {
         let rel = validate_archive_rel_path(&entry.path)?;
         let mut zip_entry = archive
             .by_name(&entry.path)
             .map_err(|error| format!("archive missing declared file {}: {error}", entry.path))?;
-        let mut bytes = Vec::new();
-        zip_entry
-            .read_to_end(&mut bytes)
-            .map_err(|error| format!("extract {}: {error}", entry.path))?;
-        if bytes.len() as u64 != entry.size_bytes || content_id(&bytes) != entry.sha256 {
+        let mut hasher = blake3::Hasher::new();
+        let mut size_bytes = 0u64;
+        loop {
+            let read = zip_entry
+                .read(&mut buf)
+                .map_err(|error| format!("verify {}: {error}", entry.path))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buf[..read]);
+            size_bytes = size_bytes.saturating_add(read as u64);
+        }
+        if size_bytes != entry.size_bytes || hasher.finalize().to_hex().as_str() != entry.sha256 {
             return Err(format!(
                 "export_digest_mismatch: integrity check failed for archive entry {}",
                 entry.path
             ));
         }
-        verified_files.push((rel, bytes));
+        verified_paths.push((entry.path.as_str(), rel));
     }
 
+    // Pass 2 (constant memory): stream every verified entry straight to disk.
     fs::create_dir_all(target_dir)
         .map_err(|error| format!("create target {}: {error}", target_dir.display()))?;
-    for (rel, bytes) in &verified_files {
+    for (archive_path, rel) in &verified_paths {
         let dest = target_dir.join(rel);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)
                 .map_err(|error| format!("create {}: {error}", parent.display()))?;
         }
-        fs::write(&dest, bytes).map_err(|error| format!("write {}: {error}", dest.display()))?;
+        let mut zip_entry = archive
+            .by_name(archive_path)
+            .map_err(|error| format!("reopen archive entry {archive_path}: {error}"))?;
+        let mut out_file = fs::File::create(&dest)
+            .map_err(|error| format!("create {}: {error}", dest.display()))?;
+        io::copy(&mut zip_entry, &mut out_file)
+            .map_err(|error| format!("write {}: {error}", dest.display()))?;
+        out_file
+            .sync_all()
+            .map_err(|error| format!("fsync {}: {error}", dest.display()))?;
         #[cfg(unix)]
         if rel
             .file_name()
@@ -671,7 +739,7 @@ fn restore_data(input: &Path, target_dir: &Path) -> Result<String, String> {
     };
     Ok(format!(
         "Restored {} verified files into {} (layout {}).\n{seal_hint}",
-        verified_files.len(),
+        verified_paths.len(),
         target_dir.display(),
         layout.version().as_str(),
     ))
@@ -1268,7 +1336,7 @@ mod tests {
 
         let layout = LocalDataLayout::resolve(&data_dir, None).unwrap();
         let archive_path = root.path().join("backup.zip");
-        let report = archive_data(&layout, &archive_path, false, false, 10_000)
+        let report = archive_data(&layout, &archive_path, false, false, false, 10_000)
             .await
             .unwrap();
         assert!(report.contains("excluded by default"));
@@ -1527,6 +1595,28 @@ mod tests {
         );
         assert!(!dir.path().join("layout.toml").exists());
         assert!(dir.path().join("sessions.db").is_file());
+
+        // Default archive refuses while instance lock is held; explicit `--online` succeeds.
+        let blocked_archive = dir.path().join("blocked.zip");
+        let archive_err = archive_data(&layout, &blocked_archive, false, false, false, 10_000)
+            .await
+            .unwrap_err();
+        assert!(
+            archive_err.starts_with("instance_lock_held:"),
+            "FM1 archive must fail closed by default while lock is held: {archive_err}"
+        );
+        assert!(!blocked_archive.exists());
+
+        let online_dir = tempfile::tempdir().unwrap();
+        let online_archive = online_dir.path().join("online.zip");
+        let online_report = archive_data(&layout, &online_archive, false, false, true, 10_000)
+            .await
+            .unwrap();
+        assert!(
+            online_report.contains("online (--online:"),
+            "{online_report}"
+        );
+        assert!(online_archive.is_file());
     }
 
     #[tokio::test]
@@ -1574,7 +1664,7 @@ mod tests {
                 includes_checkpoints: false,
                 files: vec![ArchiveFileEntry {
                     path: "identity/platform-workspace-id".into(),
-                    sha256: content_id(b"original-ws"),
+                    sha256: awaken_resource_contract::content_id(b"original-ws"),
                     size_bytes: 11,
                 }],
             };
@@ -1608,7 +1698,7 @@ mod tests {
                 includes_checkpoints: false,
                 files: vec![ArchiveFileEntry {
                     path: "../escape.txt".into(),
-                    sha256: content_id(b"evil"),
+                    sha256: awaken_resource_contract::content_id(b"evil"),
                     size_bytes: 4,
                 }],
             };

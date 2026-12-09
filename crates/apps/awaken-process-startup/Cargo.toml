@@ -154,6 +154,8 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 base64 = "0.22"
+blake3 = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 url.workspace = true
 sqlx = { workspace = true, default-features = false, features = ["runtime-tokio", "postgres", "sqlite"] }
 awaken-sqlite-pool.workspace = true

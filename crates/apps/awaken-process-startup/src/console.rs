@@ -421,6 +421,7 @@ fn parse_data_args(args: &[String]) -> Result<Command, String> {
             let mut output = None;
             let mut include_checkpoints = false;
             let mut include_seal_key = false;
+            let mut allow_online = false;
             let mut config_path = None;
             let mut data_dir = None;
             let mut index = 0;
@@ -435,6 +436,7 @@ fn parse_data_args(args: &[String]) -> Result<Command, String> {
                     }
                     "--include-checkpoints" => include_checkpoints = true,
                     "--include-seal-key" => include_seal_key = true,
+                    "--online" => allow_online = true,
                     "--config" => {
                         index += 1;
                         config_path =
@@ -463,6 +465,7 @@ fn parse_data_args(args: &[String]) -> Result<Command, String> {
                 output,
                 include_checkpoints,
                 include_seal_key,
+                allow_online,
                 config_path,
                 data_dir,
             }))
@@ -592,6 +595,7 @@ fn parse_data_args(args: &[String]) -> Result<Command, String> {
             let mut output = None;
             let mut include_seal_key = false;
             let mut include_checkpoints = false;
+            let mut allow_online = false;
             let mut json = false;
             let mut config_path = None;
             let mut data_dir = None;
@@ -608,6 +612,7 @@ fn parse_data_args(args: &[String]) -> Result<Command, String> {
                     }
                     "--include-seal-key" => include_seal_key = true,
                     "--include-checkpoints" => include_checkpoints = true,
+                    "--online" => allow_online = true,
                     "--json" => json = true,
                     "--config" => {
                         index += 1;
@@ -663,6 +668,7 @@ fn parse_data_args(args: &[String]) -> Result<Command, String> {
                 source,
                 include_seal_key,
                 include_checkpoints,
+                allow_online,
                 json,
             }))
         }
@@ -818,7 +824,7 @@ fn is_help(value: &str) -> bool {
 
 pub fn print_help() {
     println!(
-        "Awaken\n\nUSAGE:\n    awaken [COMMAND] [OPTIONS]\n\nRunning `awaken` without a command is the same as `awaken all-in-one`.\nLocal startup defaults to embedded IAM and BYOK; Cloud access is explicitly selected.\n\nCOMMANDS:\n    console                         Reopen and authorize the running local console (no restart)\n    all-in-one                      Run Control, Coordinator, and the local Worker together\n    control                         Run only the authoring and publication service\n    coordinator                     Run only Session, Run, Dispatch, and Worker coordination\n    control iam profile             Print the compiled Workspace IAM profile\n    control iam profile runtime     Print the compiled Hosted Runtime IAM profile\n    control surface profile runtime Print the hosted Control-to-Coordinator route profile\n    database migrate                Verify installation identity, apply deployment schema migrations, and exit\n                                    (a Local all-in-one with an empty data directory initializes itself)\n    data status [--json]            Inspect local data layout, SQLite state, checkpoints, and disk usage\n    data archive --output PATH      Physical local SQLite backup (VACUUM INTO .db pages; same-backend fast restore)\n    data restore --input PATH --data-dir PATH\n                                    Restore a physical SQLite archive into a verified empty target directory\n    data prune [--dry-run] [--older-than-days N]\n                                    Reclaim expired local checkpoints and orphaned runtime scratch directories (requires stopped instance)\n    data migrate-layout             Convert a stopped Layout v1 flat data directory into Layout v2 4-layer / 6-DB layout\n    data export --output PATH [--data-dir PATH | --config PATH | --database-url-file PATH]\n                                    Portable cross-backend logical snapshot (SQLite or PostgreSQL + ObjectFileStore + Skills)\n    data import --input PATH (--data-dir PATH | --database-url-file PATH | --config PATH) [--dry-run]\n                                    Import a portable snapshot into an empty Layout v2 SQLite dir or pre-migrated PostgreSQL (+ ObjectFileStore)\n    doctor [--json]                 Check configuration, storage, and listener readiness\n    doctor acp [--json] [--probe] [--config PATH]\n                                    Discover local agents; optionally negotiate an installed adapter\n    config [--json]                 Print effective, redacted configuration\n    version                         Print the installed version\n\nOPTIONS:\n    --config PATH                  Read typed configuration from PATH\n    --port PORT                    Override the listen port\n    --data-dir PATH                Override the persistent data root (default ~/.awaken; also database migrate / data)\n    --no-browser                   Do not open the browser; console prints a one-time handoff\n    --path PATH                    Console-only target page (default /)\n    --token-file PATH              Console-only current Org administrator credential file\n    --identity-mode MODE           no-login, self-managed, or awaken-cloud\n    --cloud-models MODE            disabled or enabled (requires awaken-cloud identity)\n    --initialize-installation      Database-migrate-only first-install switch\n    --initialization-reference REF Required operator reference authorizing initialization\n    --adopt-unbound-existing       Database-migrate-only legacy adoption switch\n    --adoption-reference REF       Required operator reference authorizing legacy adoption\n    -h, --help                     Print this help\n\nThe execution service is the separate `awaken-worker` binary."
+        "Awaken\n\nUSAGE:\n    awaken [COMMAND] [OPTIONS]\n\nRunning `awaken` without a command is the same as `awaken all-in-one`.\nLocal startup defaults to embedded IAM and BYOK; Cloud access is explicitly selected.\n\nCOMMANDS:\n    console                         Reopen and authorize the running local console (no restart)\n    all-in-one                      Run Control, Coordinator, and the local Worker together\n    control                         Run only the authoring and publication service\n    coordinator                     Run only Session, Run, Dispatch, and Worker coordination\n    control iam profile             Print the compiled Workspace IAM profile\n    control iam profile runtime     Print the compiled Hosted Runtime IAM profile\n    control surface profile runtime Print the hosted Control-to-Coordinator route profile\n    database migrate                Verify installation identity, apply deployment schema migrations, and exit\n                                    (a Local all-in-one with an empty data directory initializes itself)\n    data status [--json]            Inspect local data layout, SQLite state, checkpoints, and disk usage\n    data archive --output PATH [--online]\n                                    Physical local SQLite backup (VACUUM INTO .db pages; requires stopped instance unless --online)\n    data restore --input PATH --data-dir PATH\n                                    Restore a physical SQLite archive into a verified empty target directory\n    data prune [--dry-run] [--older-than-days N]\n                                    Reclaim expired local checkpoints and orphaned runtime scratch directories (requires stopped instance)\n    data migrate-layout             Convert a stopped Layout v1 flat data directory into Layout v2 4-layer / 6-DB layout\n    data export --output PATH [--data-dir PATH | --config PATH | --database-url-file PATH] [--online]\n                                    Portable streaming cross-backend logical snapshot (SQLite or PostgreSQL + ObjectFileStore + Skills)\n    data import --input PATH (--data-dir PATH | --database-url-file PATH | --config PATH) [--dry-run]\n                                    Import a portable snapshot into an empty Layout v2 SQLite dir or pre-migrated PostgreSQL (+ ObjectFileStore)\n    doctor [--json]                 Check configuration, storage, and listener readiness\n    doctor acp [--json] [--probe] [--config PATH]\n                                    Discover local agents; optionally negotiate an installed adapter\n    config [--json]                 Print effective, redacted configuration\n    version                         Print the installed version\n\nOPTIONS:\n    --config PATH                  Read typed configuration from PATH\n    --port PORT                    Override the listen port\n    --data-dir PATH                Override the persistent data root (default ~/.awaken; also database migrate / data)\n    --no-browser                   Do not open the browser; console prints a one-time handoff\n    --path PATH                    Console-only target page (default /)\n    --token-file PATH              Console-only current Org administrator credential file\n    --identity-mode MODE           no-login, self-managed, or awaken-cloud\n    --cloud-models MODE            disabled or enabled (requires awaken-cloud identity)\n    --initialize-installation      Database-migrate-only first-install switch\n    --initialization-reference REF Required operator reference authorizing initialization\n    --adopt-unbound-existing       Database-migrate-only legacy adoption switch\n    --adoption-reference REF       Required operator reference authorizing legacy adoption\n    -h, --help                     Print this help\n\nThe execution service is the separate `awaken-worker` binary."
     );
 }
 
@@ -1230,6 +1236,7 @@ mod tests {
                 output: "/tmp/out.zip".into(),
                 include_checkpoints: true,
                 include_seal_key: true,
+                allow_online: false,
                 config_path: None,
                 data_dir: Some("/tmp/a".into()),
             })
@@ -1286,6 +1293,7 @@ mod tests {
                     "--output=/tmp/export.zip",
                     "--include-seal-key",
                     "--include-checkpoints",
+                    "--online",
                     "--json",
                     "--data-dir",
                     "/tmp/a",
@@ -1301,7 +1309,29 @@ mod tests {
                 },
                 include_seal_key: true,
                 include_checkpoints: true,
+                allow_online: true,
                 json: true,
+            })
+        );
+        assert_eq!(
+            parse_args(
+                [
+                    "data",
+                    "archive",
+                    "--output=/tmp/live.zip",
+                    "--online",
+                    "--data-dir=/tmp/a",
+                ]
+                .map(String::from)
+            )
+            .unwrap(),
+            Command::Data(DataCommand::Archive {
+                output: "/tmp/live.zip".into(),
+                include_checkpoints: false,
+                include_seal_key: false,
+                allow_online: true,
+                config_path: None,
+                data_dir: Some("/tmp/a".into()),
             })
         );
         assert_eq!(
@@ -1322,6 +1352,7 @@ mod tests {
                 ),
                 include_seal_key: false,
                 include_checkpoints: false,
+                allow_online: false,
                 json: false,
             })
         );
