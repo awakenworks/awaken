@@ -234,7 +234,7 @@ async fn open_image_builds(
     let store = match &deployment.coordinator.sessions {
         awaken_control::StoreBackend::Sqlite(_) => {
             awaken_environment_image_build::open_sqlite_environment_image_build_store(
-                deployment.data_dir.join("environment_images.db"),
+                deployment.data_layout.environment_images_db(),
             )
             .await
             .map_err(|error| error.to_string())?

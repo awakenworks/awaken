@@ -155,7 +155,9 @@ serde_json.workspace = true
 toml.workspace = true
 base64 = "0.22"
 url.workspace = true
-sqlx = { workspace = true, default-features = false, features = ["runtime-tokio", "postgres"] }
+sqlx = { workspace = true, default-features = false, features = ["runtime-tokio", "postgres", "sqlite"] }
+awaken-sqlite-pool.workspace = true
+zip.workspace = true
 awaken-scoped-migration = { workspace = true, features = ["postgres"] }
 awaken-sql-storage = { workspace = true, features = ["postgres"] }
 

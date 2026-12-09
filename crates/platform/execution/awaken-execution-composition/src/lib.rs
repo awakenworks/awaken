@@ -21,12 +21,14 @@ use awaken_session_executor::SessionExecutorBuilder;
 
 mod acp_backend;
 mod acp_provision;
+mod checkpoint_fs;
 mod checkpoint_s3;
 mod container;
 mod local;
 mod sandbox_source;
 
 pub use acp_provision::PublishedAcpLaunchResolver;
+pub use checkpoint_fs::FsCheckpointStore;
 pub use sandbox_source::{AcpLaunchRegistry, LaunchSource};
 
 pub use container::{ContainerTierPolicy, build_container_environment_for_realization};
@@ -64,16 +66,24 @@ pub fn local_auxiliary_sandboxes()
 }
 
 /// Deployment-scoped auxiliary-run sandboxes: when a local deployment owns a
-/// `storage_dir` (`data_dir`), place ephemeral auxiliary Workdir roots inside
-/// `<storage_dir>/runtime/auxiliary` instead of leaking into system `$TMPDIR`.
+/// `storage_dir`, place ephemeral auxiliary Workdir roots inside
+/// `<data_dir>/runtime/auxiliary` (handling both Layout v1 `data_dir` and
+/// Layout v2 `<data_dir>/state`) instead of leaking into system `$TMPDIR`.
 #[must_use]
 pub fn local_auxiliary_sandboxes_for_deployment(
     deployment: &DeploymentConfig,
 ) -> Arc<dyn awaken_session_environment_contract::AuxiliarySandboxFactory> {
     match &deployment.storage_dir {
-        Some(storage_dir) => Arc::new(awaken_sandbox_local::LocalAuxiliarySandboxes::new(
-            storage_dir.join("runtime").join("auxiliary"),
-        )),
+        Some(storage_dir) => {
+            let base = if storage_dir.file_name() == Some(std::ffi::OsStr::new("state")) {
+                storage_dir.parent().unwrap_or(storage_dir)
+            } else {
+                storage_dir.as_path()
+            };
+            Arc::new(awaken_sandbox_local::LocalAuxiliarySandboxes::new(
+                base.join("runtime").join("auxiliary"),
+            ))
+        }
         None => local_auxiliary_sandboxes(),
     }
 }
@@ -234,15 +244,40 @@ pub async fn with_session_environment_from_deployment_at(
     let host =
         select_local_session_environment(host, deployment, hand_factory, namespace_hand_path)
             .await?;
-    let host = if let Some(config) = &deployment.sandbox.checkpoint_s3 {
-        if deployment.sandbox_tier != awaken_deployment_config::SandboxTier::Local {
-            return Err("sandbox_checkpoint_s3 currently requires the Local Sandbox tier".into());
+    let host = match (
+        &deployment.sandbox.checkpoint_s3,
+        &deployment.sandbox.checkpoint_local_dir,
+    ) {
+        (Some(_), Some(_)) => {
+            return Err(
+                "sandbox_checkpoint_s3 and sandbox_checkpoint_local are mutually exclusive".into(),
+            );
         }
-        host.with_environment_checkpoint_store(Arc::new(
-            checkpoint_s3::S3CheckpointStore::from_config(config)?,
-        ))
-    } else {
-        host
+        (Some(config), None) => {
+            if deployment.sandbox_tier != awaken_deployment_config::SandboxTier::Local {
+                return Err(
+                    "sandbox_checkpoint_s3 currently requires the Local Sandbox tier".into(),
+                );
+            }
+            host.with_environment_checkpoint_store(Arc::new(
+                checkpoint_s3::S3CheckpointStore::from_config(config)?,
+            ))
+        }
+        (None, Some(dir)) => {
+            if !matches!(
+                deployment.sandbox_tier,
+                awaken_deployment_config::SandboxTier::Local
+                    | awaken_deployment_config::SandboxTier::Namespace
+            ) {
+                return Err(
+                    "sandbox_checkpoint_local requires the Local or Namespace Sandbox tier".into(),
+                );
+            }
+            host.with_environment_checkpoint_store(Arc::new(
+                checkpoint_fs::FsCheckpointStore::open(dir)?,
+            ))
+        }
+        (None, None) => host,
     };
     Ok(if deployment.acp.is_some() {
         with_backend_owned_environment(host, deployment)

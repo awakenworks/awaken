@@ -42,6 +42,7 @@ pub enum Command {
     ControlIamRuntimeProfile,
     ControlHostedRuntimeRouteProfile,
     DatabaseMigrate(DatabaseMigrateArgs),
+    Data(crate::local_data_ops::DataCommand),
     Config {
         json: bool,
         config_path: Option<std::path::PathBuf>,
@@ -87,6 +88,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, Str
         "coordinator" if args.iter().any(|arg| is_help(arg)) => Ok(Command::Help),
         "coordinator" => parse_service_args(&args).map(Command::Coordinator),
         "database" => parse_database_args(&args),
+        "data" => parse_data_args(&args),
         "config" => parse_config_args(&args),
         "doctor" => parse_doctor_args(&args),
         "version" | "-V" | "--version" if args.is_empty() => Ok(Command::Version),
@@ -368,6 +370,236 @@ fn parse_database_args(args: &[String]) -> Result<Command, String> {
     }))
 }
 
+fn parse_data_args(args: &[String]) -> Result<Command, String> {
+    if args.iter().any(|arg| is_help(arg)) {
+        return Ok(Command::Help);
+    }
+    let Some((subcommand, rest)) = args.split_first() else {
+        return Err(
+            "data requires one of: status, archive, restore, prune, migrate-layout".to_owned(),
+        );
+    };
+    match subcommand.as_str() {
+        "status" => {
+            let mut json = false;
+            let mut config_path = None;
+            let mut data_dir = None;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--json" => json = true,
+                    "--config" => {
+                        index += 1;
+                        config_path =
+                            Some(parse_path(rest.get(index).map(String::as_str), "--config")?);
+                    }
+                    value if value.starts_with("--config=") => {
+                        config_path = Some(parse_path(Some(&value[9..]), "--config")?);
+                    }
+                    "--data-dir" => {
+                        index += 1;
+                        data_dir = Some(parse_path(
+                            rest.get(index).map(String::as_str),
+                            "--data-dir",
+                        )?);
+                    }
+                    value if value.starts_with("--data-dir=") => {
+                        data_dir = Some(parse_path(Some(&value[11..]), "--data-dir")?);
+                    }
+                    other => return Err(format!("unexpected data status argument {other:?}")),
+                }
+                index += 1;
+            }
+            Ok(Command::Data(crate::local_data_ops::DataCommand::Status {
+                json,
+                config_path,
+                data_dir,
+            }))
+        }
+        "archive" => {
+            let mut output = None;
+            let mut include_checkpoints = false;
+            let mut include_seal_key = false;
+            let mut config_path = None;
+            let mut data_dir = None;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--output" | "-o" => {
+                        index += 1;
+                        output = Some(parse_path(rest.get(index).map(String::as_str), "--output")?);
+                    }
+                    value if value.starts_with("--output=") => {
+                        output = Some(parse_path(Some(&value[9..]), "--output")?);
+                    }
+                    "--include-checkpoints" => include_checkpoints = true,
+                    "--include-seal-key" => include_seal_key = true,
+                    "--config" => {
+                        index += 1;
+                        config_path =
+                            Some(parse_path(rest.get(index).map(String::as_str), "--config")?);
+                    }
+                    value if value.starts_with("--config=") => {
+                        config_path = Some(parse_path(Some(&value[9..]), "--config")?);
+                    }
+                    "--data-dir" => {
+                        index += 1;
+                        data_dir = Some(parse_path(
+                            rest.get(index).map(String::as_str),
+                            "--data-dir",
+                        )?);
+                    }
+                    value if value.starts_with("--data-dir=") => {
+                        data_dir = Some(parse_path(Some(&value[11..]), "--data-dir")?);
+                    }
+                    other => return Err(format!("unexpected data archive argument {other:?}")),
+                }
+                index += 1;
+            }
+            let output =
+                output.ok_or_else(|| "data archive requires --output <PATH>".to_owned())?;
+            Ok(Command::Data(crate::local_data_ops::DataCommand::Archive {
+                output,
+                include_checkpoints,
+                include_seal_key,
+                config_path,
+                data_dir,
+            }))
+        }
+        "restore" => {
+            let mut input = None;
+            let mut data_dir = None;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--input" | "-i" => {
+                        index += 1;
+                        input = Some(parse_path(rest.get(index).map(String::as_str), "--input")?);
+                    }
+                    value if value.starts_with("--input=") => {
+                        input = Some(parse_path(Some(&value[8..]), "--input")?);
+                    }
+                    "--data-dir" => {
+                        index += 1;
+                        data_dir = Some(parse_path(
+                            rest.get(index).map(String::as_str),
+                            "--data-dir",
+                        )?);
+                    }
+                    value if value.starts_with("--data-dir=") => {
+                        data_dir = Some(parse_path(Some(&value[11..]), "--data-dir")?);
+                    }
+                    other => return Err(format!("unexpected data restore argument {other:?}")),
+                }
+                index += 1;
+            }
+            let input = input.ok_or_else(|| "data restore requires --input <PATH>".to_owned())?;
+            let data_dir =
+                data_dir.ok_or_else(|| "data restore requires --data-dir <PATH>".to_owned())?;
+            Ok(Command::Data(crate::local_data_ops::DataCommand::Restore {
+                input,
+                data_dir,
+            }))
+        }
+        "prune" => {
+            let mut dry_run = false;
+            let mut older_than_days = 7u64;
+            let mut json = false;
+            let mut config_path = None;
+            let mut data_dir = None;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--dry-run" => dry_run = true,
+                    "--json" => json = true,
+                    "--older-than-days" => {
+                        index += 1;
+                        older_than_days =
+                            parse_days(rest.get(index).map(String::as_str), "--older-than-days")?;
+                    }
+                    value if value.starts_with("--older-than-days=") => {
+                        older_than_days = parse_days(Some(&value[18..]), "--older-than-days")?;
+                    }
+                    "--config" => {
+                        index += 1;
+                        config_path =
+                            Some(parse_path(rest.get(index).map(String::as_str), "--config")?);
+                    }
+                    value if value.starts_with("--config=") => {
+                        config_path = Some(parse_path(Some(&value[9..]), "--config")?);
+                    }
+                    "--data-dir" => {
+                        index += 1;
+                        data_dir = Some(parse_path(
+                            rest.get(index).map(String::as_str),
+                            "--data-dir",
+                        )?);
+                    }
+                    value if value.starts_with("--data-dir=") => {
+                        data_dir = Some(parse_path(Some(&value[11..]), "--data-dir")?);
+                    }
+                    other => return Err(format!("unexpected data prune argument {other:?}")),
+                }
+                index += 1;
+            }
+            Ok(Command::Data(crate::local_data_ops::DataCommand::Prune {
+                dry_run,
+                older_than_days,
+                json,
+                config_path,
+                data_dir,
+            }))
+        }
+        "migrate-layout" => {
+            let mut config_path = None;
+            let mut data_dir = None;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--config" => {
+                        index += 1;
+                        config_path =
+                            Some(parse_path(rest.get(index).map(String::as_str), "--config")?);
+                    }
+                    value if value.starts_with("--config=") => {
+                        config_path = Some(parse_path(Some(&value[9..]), "--config")?);
+                    }
+                    "--data-dir" => {
+                        index += 1;
+                        data_dir = Some(parse_path(
+                            rest.get(index).map(String::as_str),
+                            "--data-dir",
+                        )?);
+                    }
+                    value if value.starts_with("--data-dir=") => {
+                        data_dir = Some(parse_path(Some(&value[11..]), "--data-dir")?);
+                    }
+                    other => {
+                        return Err(format!("unexpected data migrate-layout argument {other:?}"));
+                    }
+                }
+                index += 1;
+            }
+            Ok(Command::Data(
+                crate::local_data_ops::DataCommand::MigrateLayout {
+                    config_path,
+                    data_dir,
+                },
+            ))
+        }
+        other => Err(format!(
+            "unknown data subcommand {other:?}; expected status, archive, restore, prune, or migrate-layout"
+        )),
+    }
+}
+
+fn parse_days(value: Option<&str>, flag: &str) -> Result<u64, String> {
+    value
+        .ok_or_else(|| format!("{flag} needs a non-negative integer"))?
+        .parse::<u64>()
+        .map_err(|_| format!("{flag} must be a non-negative integer"))
+}
+
 fn complete_authorization_pair(
     enabled: bool,
     reference: Option<String>,
@@ -428,7 +660,7 @@ fn is_help(value: &str) -> bool {
 
 pub fn print_help() {
     println!(
-        "Awaken\n\nUSAGE:\n    awaken [COMMAND] [OPTIONS]\n\nRunning `awaken` without a command is the same as `awaken all-in-one`.\nLocal startup defaults to embedded IAM and BYOK; Cloud access is explicitly selected.\n\nCOMMANDS:\n    console                         Reopen and authorize the running local console (no restart)\n    all-in-one                      Run Control, Coordinator, and the local Worker together\n    control                         Run only the authoring and publication service\n    coordinator                     Run only Session, Run, Dispatch, and Worker coordination\n    control iam profile             Print the compiled Workspace IAM profile\n    control iam profile runtime     Print the compiled Hosted Runtime IAM profile\n    control surface profile runtime Print the hosted Control-to-Coordinator route profile\n    database migrate                Verify installation identity, apply deployment schema migrations, and exit\n                                    (a Local all-in-one with an empty data directory initializes itself)\n    doctor [--json]                 Check configuration, storage, and listener readiness\n    doctor acp [--json] [--probe] [--config PATH]\n                                    Discover local agents; optionally negotiate an installed adapter\n    config [--json]                 Print effective, redacted configuration\n    version                         Print the installed version\n\nOPTIONS:\n    --config PATH                  Read typed configuration from PATH\n    --port PORT                    Override the listen port\n    --data-dir PATH                Override the persistent data root (default ~/.awaken; also database migrate)\n    --no-browser                   Do not open the browser; console prints a one-time handoff\n    --path PATH                    Console-only target page (default /)\n    --token-file PATH              Console-only current Org administrator credential file\n    --identity-mode MODE           no-login, self-managed, or awaken-cloud\n    --cloud-models MODE            disabled or enabled (requires awaken-cloud identity)\n    --initialize-installation      Database-migrate-only first-install switch\n    --initialization-reference REF Required operator reference authorizing initialization\n    --adopt-unbound-existing       Database-migrate-only legacy adoption switch\n    --adoption-reference REF       Required operator reference authorizing legacy adoption\n    -h, --help                     Print this help\n\nThe execution service is the separate `awaken-worker` binary."
+        "Awaken\n\nUSAGE:\n    awaken [COMMAND] [OPTIONS]\n\nRunning `awaken` without a command is the same as `awaken all-in-one`.\nLocal startup defaults to embedded IAM and BYOK; Cloud access is explicitly selected.\n\nCOMMANDS:\n    console                         Reopen and authorize the running local console (no restart)\n    all-in-one                      Run Control, Coordinator, and the local Worker together\n    control                         Run only the authoring and publication service\n    coordinator                     Run only Session, Run, Dispatch, and Worker coordination\n    control iam profile             Print the compiled Workspace IAM profile\n    control iam profile runtime     Print the compiled Hosted Runtime IAM profile\n    control surface profile runtime Print the hosted Control-to-Coordinator route profile\n    database migrate                Verify installation identity, apply deployment schema migrations, and exit\n                                    (a Local all-in-one with an empty data directory initializes itself)\n    data status [--json]            Inspect local data layout, SQLite state, checkpoints, and disk usage\n    data archive --output PATH      Create a consistent SQLite VACUUM INTO backup archive (excludes sandboxes & secrets by default)\n    data restore --input PATH --data-dir PATH\n                                    Restore an archive into a verified empty target directory\n    data prune [--dry-run] [--older-than-days N]\n                                    Reclaim expired local checkpoints and orphaned runtime scratch directories (requires stopped instance)\n    data migrate-layout             Convert a stopped Layout v1 flat data directory into Layout v2 4-layer / 6-DB layout\n    doctor [--json]                 Check configuration, storage, and listener readiness\n    doctor acp [--json] [--probe] [--config PATH]\n                                    Discover local agents; optionally negotiate an installed adapter\n    config [--json]                 Print effective, redacted configuration\n    version                         Print the installed version\n\nOPTIONS:\n    --config PATH                  Read typed configuration from PATH\n    --port PORT                    Override the listen port\n    --data-dir PATH                Override the persistent data root (default ~/.awaken; also database migrate / data)\n    --no-browser                   Do not open the browser; console prints a one-time handoff\n    --path PATH                    Console-only target page (default /)\n    --token-file PATH              Console-only current Org administrator credential file\n    --identity-mode MODE           no-login, self-managed, or awaken-cloud\n    --cloud-models MODE            disabled or enabled (requires awaken-cloud identity)\n    --initialize-installation      Database-migrate-only first-install switch\n    --initialization-reference REF Required operator reference authorizing initialization\n    --adopt-unbound-existing       Database-migrate-only legacy adoption switch\n    --adoption-reference REF       Required operator reference authorizing legacy adoption\n    -h, --help                     Print this help\n\nThe execution service is the separate `awaken-worker` binary."
     );
 }
 
@@ -805,6 +1037,101 @@ mod tests {
             ),
         ] {
             assert!(parse_args(args).is_err(), "{rule}");
+        }
+    }
+
+    #[test]
+    fn data_subcommands_parse_and_reject_missing_required_flags() {
+        use crate::local_data_ops::DataCommand;
+
+        assert_eq!(
+            parse_args(["data", "status", "--json", "--data-dir=/tmp/a"].map(String::from))
+                .unwrap(),
+            Command::Data(DataCommand::Status {
+                json: true,
+                config_path: None,
+                data_dir: Some("/tmp/a".into()),
+            })
+        );
+        assert_eq!(
+            parse_args(
+                [
+                    "data",
+                    "archive",
+                    "--output",
+                    "/tmp/out.zip",
+                    "--include-checkpoints",
+                    "--include-seal-key",
+                    "--data-dir",
+                    "/tmp/a",
+                ]
+                .map(String::from)
+            )
+            .unwrap(),
+            Command::Data(DataCommand::Archive {
+                output: "/tmp/out.zip".into(),
+                include_checkpoints: true,
+                include_seal_key: true,
+                config_path: None,
+                data_dir: Some("/tmp/a".into()),
+            })
+        );
+        assert_eq!(
+            parse_args(
+                [
+                    "data",
+                    "restore",
+                    "--input=/tmp/out.zip",
+                    "--data-dir=/tmp/restored",
+                ]
+                .map(String::from)
+            )
+            .unwrap(),
+            Command::Data(DataCommand::Restore {
+                input: "/tmp/out.zip".into(),
+                data_dir: "/tmp/restored".into(),
+            })
+        );
+        assert_eq!(
+            parse_args(
+                [
+                    "data",
+                    "prune",
+                    "--dry-run",
+                    "--older-than-days=14",
+                    "--json",
+                ]
+                .map(String::from)
+            )
+            .unwrap(),
+            Command::Data(DataCommand::Prune {
+                dry_run: true,
+                older_than_days: 14,
+                json: true,
+                config_path: None,
+                data_dir: None,
+            })
+        );
+        assert_eq!(
+            parse_args(["data", "migrate-layout", "--data-dir", "/tmp/a"].map(String::from))
+                .unwrap(),
+            Command::Data(DataCommand::MigrateLayout {
+                config_path: None,
+                data_dir: Some("/tmp/a".into()),
+            })
+        );
+        for invalid in [
+            vec!["data"],
+            vec!["data", "unknown"],
+            vec!["data", "archive"],
+            vec!["data", "restore", "--input", "/tmp/a.zip"],
+            vec!["data", "restore", "--data-dir", "/tmp/a"],
+            vec!["data", "prune", "--older-than-days=abc"],
+        ] {
+            assert!(
+                parse_args(invalid.into_iter().map(String::from)).is_err(),
+                "invalid data invocation must be rejected"
+            );
         }
     }
 }

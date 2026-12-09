@@ -1,21 +1,10 @@
-use std::fs;
-
 use awaken_acp_contract::AcpWorkerProfile;
 
 use super::ResolvedDeployment;
 
 impl ResolvedDeployment {
     pub fn ensure_data_layout(&self) -> Result<(), String> {
-        for path in [
-            self.data_dir.clone(),
-            self.data_dir.join("runtime"),
-            self.data_dir.join("sandboxes"),
-            self.data_dir.join("logs"),
-        ] {
-            fs::create_dir_all(&path)
-                .map_err(|error| format!("create data directory {}: {error}", path.display()))?;
-        }
-        Ok(())
+        self.data_layout.ensure_directories()
     }
 
     /// Apply the canonical host-discovery result to the one runtime profile.

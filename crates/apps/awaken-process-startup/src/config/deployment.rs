@@ -23,6 +23,7 @@ pub struct ResolvedDeployment {
     pub bind: String,
     pub internal_bind: Option<String>,
     pub data_dir: PathBuf,
+    pub(crate) data_layout: super::LocalDataLayout,
     pub expected_platform_workspace_id: Option<String>,
     pub config_path: PathBuf,
     pub config_file_exists: bool,
@@ -131,6 +132,10 @@ impl CloudModelMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResourceStoreBackend {
     Embedded(PathBuf),
+    EmbeddedConsolidated {
+        db_path: PathBuf,
+        skills_dir: PathBuf,
+    },
     Postgres(String),
     PostgresObject {
         url: String,

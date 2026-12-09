@@ -653,7 +653,8 @@ fn postgres_targets(deployment: &ResolvedDeployment) -> Vec<InstallationTarget> 
             add_url(&mut targets, "coordinator.runtime", url);
         }
         match &deployment.resources {
-            ResourceStoreBackend::Embedded(_) => {}
+            ResourceStoreBackend::Embedded(_)
+            | ResourceStoreBackend::EmbeddedConsolidated { .. } => {}
             ResourceStoreBackend::Postgres(url)
             | ResourceStoreBackend::PostgresObject { url, .. } => {
                 add_url(&mut targets, "resources", url);
@@ -702,8 +703,10 @@ pub(crate) fn has_role_owned_local_persistence(deployment: &ResolvedDeployment) 
         && (matches!(
             deployment.runtime.store,
             awaken_deployment_config::StoreKind::Sqlite
-        ) || matches!(&deployment.resources, ResourceStoreBackend::Embedded(_))
-            || sqlite(&deployment.coordinator.sessions)
+        ) || matches!(
+            &deployment.resources,
+            ResourceStoreBackend::Embedded(_) | ResourceStoreBackend::EmbeddedConsolidated { .. }
+        ) || sqlite(&deployment.coordinator.sessions)
             || sqlite(&deployment.coordinator.captured_content));
     control_local || coordinator_local
 }

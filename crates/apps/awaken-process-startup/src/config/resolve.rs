@@ -21,6 +21,24 @@ impl ResolvedDeployment {
             home.as_deref(),
         )?;
         origins.insert("data_dir".to_owned(), data_dir_origin.to_owned());
+        let configured_layout = file
+            .data_layout
+            .as_deref()
+            .map(|value| {
+                super::LayoutVersion::parse(value)
+                    .ok_or_else(|| format!("invalid data_layout={value:?}: expected v1 or v2"))
+            })
+            .transpose()?;
+        let data_layout = super::LocalDataLayout::resolve(&data_dir, configured_layout)?;
+        origins.insert(
+            "data_layout".to_owned(),
+            if file.data_layout.is_some() {
+                "config.toml"
+            } else {
+                data_layout.version().as_str()
+            }
+            .to_owned(),
+        );
         let expected_platform_workspace_id =
             resolve_expected_platform_workspace_id(file.expected_platform_workspace_id.as_deref())?;
         origins.insert(
@@ -305,7 +323,7 @@ impl ResolvedDeployment {
         };
         let mut runtime = DeploymentConfig {
             durable: true,
-            storage_dir: Some(data_dir.clone()),
+            storage_dir: Some(data_layout.state_dir()),
             store: if dispatch_url.is_some() {
                 StoreKind::Postgres
             } else {
@@ -343,7 +361,10 @@ impl ResolvedDeployment {
                 .unwrap_or_else(|| awaken_dispatch::DispatchServiceConfig::default().poll_interval),
             sample_dispatch_queue_depth: true,
             sandbox_tier: runtime_settings.sandbox_tier,
-            sandbox_dir: file.sandbox_dir.clone(),
+            sandbox_dir: file.sandbox_dir.clone().or_else(|| {
+                (data_layout.version() == super::LayoutVersion::V2Structured)
+                    .then(|| data_layout.sandboxes_dir())
+            }),
             sandbox: runtime_settings.sandbox,
             content_capture: runtime_settings.content_capture,
             acp_session_blob_root: file.acp_session_blob_root.clone(),
@@ -355,8 +376,10 @@ impl ResolvedDeployment {
         // Checkpoint byte custody belongs to the process that executes Sessions:
         // the AllInOne co-located Worker or a registered Worker, both of which
         // advertise and run the checkpoint-and-release continuation.
-        if runtime.sandbox.checkpoint_s3.is_some() && !run_local_pool {
-            return Err("sandbox_checkpoint_s3 requires a process that executes Sessions".into());
+        if runtime.sandbox.has_checkpoint_custody() && !run_local_pool {
+            return Err(
+                "sandbox checkpoint custody requires a process that executes Sessions".into(),
+            );
         }
         if role == Role::Worker {
             // The registered Worker receives durable claims through its injected
@@ -411,8 +434,7 @@ impl ResolvedDeployment {
                 shared_management_database.as_ref(),
             )
         };
-        let control = awaken_control::ControlStoreConfig::from_values(
-            &data_dir,
+        let control = data_layout.control_store_config(
             store_url(&file.catalog_db),
             store_url(&file.credential_db),
             store_url(&file.config_db),
@@ -423,21 +445,31 @@ impl ResolvedDeployment {
         let coordinator = CoordinatorStoreConfig {
             sessions: awaken_control::StoreBackend::resolve(
                 execution_store_url(&file.sessions_db),
-                data_dir.join("sessions.db"),
+                data_layout.sessions_db(),
             ),
             captured_content: awaken_control::StoreBackend::resolve(
                 execution_store_url(&file.captured_content_db),
-                data_dir.join("captured_content.db"),
+                data_layout.captured_content_db(),
             ),
         };
         let workspace_data_lease_guard =
             workspace_data::lease_guard(file.workspace_data.as_ref(), clock.clone());
-        let resources = workspace_data::resolve(
+        let resources = match workspace_data::resolve(
             execution_store_url(&file.resource_database_url),
             file.workspace_data.as_ref(),
             data_dir.clone(),
             clock.as_ref(),
-        )?;
+        )? {
+            ResourceStoreBackend::Embedded(_)
+                if data_layout.version() == super::LayoutVersion::V2Structured =>
+            {
+                ResourceStoreBackend::EmbeddedConsolidated {
+                    db_path: data_layout.resources_db(),
+                    skills_dir: data_layout.skills_dir(),
+                }
+            }
+            other => other,
+        };
         resources
             .validate_dispatch_compatibility(dispatch_backend == DispatchBackend::Postgres)
             .map_err(str::to_owned)?;
@@ -446,7 +478,7 @@ impl ResolvedDeployment {
             &file.control_seal_key,
             &file.control_seal_key_file,
             mode,
-            &data_dir,
+            &data_layout.identity_dir(),
         )?;
         let interactive_product = mode == OperatingMode::Local && role == Role::AllInOne;
         let identity_mode = overrides
@@ -525,6 +557,7 @@ impl ResolvedDeployment {
             bind,
             internal_bind,
             data_dir,
+            data_layout,
             expected_platform_workspace_id,
             config_file_exists: config_path.exists(),
             config_path,

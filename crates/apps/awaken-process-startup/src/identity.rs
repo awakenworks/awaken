@@ -95,16 +95,17 @@ fn identity_wiring_blocking(
 ) -> Result<IdentityWiring, String> {
     match deployment.identity_mode {
         ManagementIdentityMode::SelfManaged => {
+            let iam_dir = deployment.data_layout.iam_dir();
             let iam = match entitlement_provider {
                 Some(provider) => awaken_control::embedded_iam_for_tenant_with_entitlements(
-                    &deployment.data_dir,
+                    &iam_dir,
                     &deployment.org_id,
                     platform_workspace,
                     provider,
                     clock,
                 ),
                 None => awaken_control::embedded_iam_for_tenant(
-                    &deployment.data_dir,
+                    &iam_dir,
                     &deployment.org_id,
                     platform_workspace,
                     clock,

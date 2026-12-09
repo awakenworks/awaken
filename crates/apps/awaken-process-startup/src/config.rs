@@ -18,6 +18,7 @@ use awaken_deployment_config::{ContentRedaction, PackageImageBuilder};
 use awaken_deployment_config::{DispatchBackend, StoreKind, Wake};
 mod browser_access;
 mod cloud_iam;
+mod data_layout;
 mod deployment;
 mod file_schema;
 mod file_support;
@@ -33,6 +34,7 @@ mod worker_bootstrap;
 mod workspace_data;
 
 pub use cloud_iam::CloudIamConfig;
+pub(crate) use data_layout::{LAYOUT_MANIFEST_FILE, LayoutVersion, LocalDataLayout};
 pub use deployment::{
     CloudModelMode, ConfigOverrides, CoordinatorStoreConfig, OperatingMode, ResolvedDeployment,
     ResourceStoreBackend,

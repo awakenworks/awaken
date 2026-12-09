@@ -37,7 +37,7 @@ fn default_sandbox_tier(target_os: &str) -> SandboxTier {
     }
 }
 
-pub(super) fn resolve(file: &FileConfig, _data_dir: &Path) -> Result<RuntimeSettings, String> {
+pub(super) fn resolve(file: &FileConfig, data_dir: &Path) -> Result<RuntimeSettings, String> {
     let sandbox_tier = file
         .sandbox_tier
         .as_deref()
@@ -72,8 +72,33 @@ pub(super) fn resolve(file: &FileConfig, _data_dir: &Path) -> Result<RuntimeSett
             );
         }
     };
+    let checkpoint_local_dir = match (
+        file.sandbox_checkpoint_local,
+        &file.sandbox_checkpoint_local_dir,
+    ) {
+        (Some(false), Some(_)) => {
+            return Err(
+                "sandbox_checkpoint_local = false conflicts with sandbox_checkpoint_local_dir"
+                    .into(),
+            );
+        }
+        (_, Some(dir)) => {
+            if dir.as_os_str().is_empty() {
+                return Err("sandbox_checkpoint_local_dir must not be empty".into());
+            }
+            Some(dir.clone())
+        }
+        (Some(true), None) => Some(data_dir.join("archives").join("checkpoints")),
+        (Some(false) | None, None) => None,
+    };
+    if file.sandbox_checkpoint_s3.is_some() && checkpoint_local_dir.is_some() {
+        return Err(
+            "sandbox_checkpoint_s3 and sandbox_checkpoint_local are mutually exclusive".into(),
+        );
+    }
     let mut sandbox = SandboxSettings {
         checkpoint_s3: file.sandbox_checkpoint_s3.clone(),
+        checkpoint_local_dir,
         trusted_host_enabled: file.sandbox_trusted_host_enabled.unwrap_or(false),
         trusted_host_scoped_execution: file.sandbox_trusted_host_scoped_execution.unwrap_or(false),
         allow_local_fallback: file.sandbox_allow_local_fallback.unwrap_or(false),

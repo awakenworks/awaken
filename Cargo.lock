@@ -1620,6 +1620,7 @@ dependencies = [
  "awaken-worker-fleet-kubernetes",
  "axum",
  "object_store",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -2361,6 +2362,7 @@ dependencies = [
  "tower",
  "url",
  "uuid",
+ "zip",
 ]
 
 [[package]]

@@ -6,6 +6,7 @@
 //! | L1 | Workdir | absent | ordinary mode: no provider format advertised |
 //! | L2 | Workdir | builder store | the provider's own format is advertised |
 //! | L3 | Workdir | deployment `sandbox_checkpoint_s3` | the provider's own format is advertised |
+//! | L4 | Workdir | deployment `sandbox_checkpoint_local_dir` | the provider's own format is advertised |
 //!
 //! A checkpoint-and-release Session requires its exact format in the claiming
 //! Worker's manifest (dispatch placement), so before L2/L3 a registered
@@ -59,7 +60,7 @@ async fn a_workdir_worker_advertises_its_checkpoint_format_only_with_custody() {
         "L2"
     );
 
-    let mut s3 = workdir;
+    let mut s3 = workdir.clone();
     s3.sandbox.checkpoint_s3 = Some(awaken_deployment_config::SandboxCheckpointS3Config {
         bucket: "checkpoints".into(),
         region: "us-east-1".into(),
@@ -69,5 +70,16 @@ async fn a_workdir_worker_advertises_its_checkpoint_format_only_with_custody() {
     assert!(
         deployed.manifest().checkpoint_formats.contains(&format),
         "L3"
+    );
+
+    let mut local_fs = workdir;
+    local_fs.sandbox.checkpoint_local_dir = Some(base.path().join("archives/checkpoints"));
+    let local_deployed = local_worker(local_fs, false).await;
+    assert!(
+        local_deployed
+            .manifest()
+            .checkpoint_formats
+            .contains(&format),
+        "L4"
     );
 }

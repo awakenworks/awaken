@@ -1,0 +1,1332 @@
+// @formal surface requirement=assembly.binary_roles.role_assembly
+// @formal reason: Local All-in-One operational data lifecycle commands (status, archive, restore,
+// @formal reason: prune, migrate-layout) governed by ADR-0109; uses EmbeddedSqlite read-only
+// @formal reason: VACUUM INTO snapshots and OS-kernel instance lock fencing.
+//! Local All-in-One data inspection, hot-consistent archival, restoration,
+//! pruning, and Layout v1 -> v2 migration (`awaken data ...`, ADR-0109).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use awaken_resource_contract::content_id;
+use awaken_sqlite_pool::EmbeddedSqlite;
+use awaken_time::{WallClock, WallClockExt as _};
+use serde::{Deserialize, Serialize};
+use zip::write::SimpleFileOptions;
+
+use crate::config::{
+    ConfigOverrides, LAYOUT_MANIFEST_FILE, LayoutVersion, LocalDataLayout, ResolvedDeployment,
+};
+use crate::worker_transport::FileLockedInstanceAuthority;
+
+const ARCHIVE_MANIFEST_FILE: &str = "manifest.json";
+const ARCHIVE_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DataCommand {
+    Status {
+        json: bool,
+        config_path: Option<PathBuf>,
+        data_dir: Option<PathBuf>,
+    },
+    Archive {
+        output: PathBuf,
+        include_checkpoints: bool,
+        include_seal_key: bool,
+        config_path: Option<PathBuf>,
+        data_dir: Option<PathBuf>,
+    },
+    Restore {
+        input: PathBuf,
+        data_dir: PathBuf,
+    },
+    Prune {
+        dry_run: bool,
+        older_than_days: u64,
+        json: bool,
+        config_path: Option<PathBuf>,
+        data_dir: Option<PathBuf>,
+    },
+    MigrateLayout {
+        config_path: Option<PathBuf>,
+        data_dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchiveManifest {
+    schema: u32,
+    layout_version: u32,
+    created_at_unix_ms: u64,
+    includes_seal_key: bool,
+    includes_checkpoints: bool,
+    files: Vec<ArchiveFileEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArchiveFileEntry {
+    path: String,
+    sha256: String,
+    size_bytes: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct CheckpointMetaView {
+    #[serde(default)]
+    expires_at_unix_ms: u64,
+    #[serde(default)]
+    retired: bool,
+}
+
+/// Execute one `awaken data <subcommand>` request and return formatted stdout.
+pub async fn run(command: DataCommand, clock: Arc<dyn WallClock>) -> Result<String, String> {
+    match command {
+        DataCommand::Status {
+            json,
+            config_path,
+            data_dir,
+        } => {
+            let layout = resolve_target_layout(config_path, data_dir, clock)?;
+            status_report(&layout, json)
+        }
+        DataCommand::Archive {
+            output,
+            include_checkpoints,
+            include_seal_key,
+            config_path,
+            data_dir,
+        } => {
+            let layout = resolve_target_layout(config_path, data_dir, clock.clone())?;
+            archive_data(
+                &layout,
+                &output,
+                include_checkpoints,
+                include_seal_key,
+                clock.now_ms(),
+            )
+            .await
+        }
+        DataCommand::Restore { input, data_dir } => restore_data(&input, &data_dir),
+        DataCommand::Prune {
+            dry_run,
+            older_than_days,
+            json,
+            config_path,
+            data_dir,
+        } => {
+            let layout = resolve_target_layout(config_path, data_dir, clock.clone())?;
+            prune_data(&layout, dry_run, older_than_days, json, clock.now_ms()).await
+        }
+        DataCommand::MigrateLayout {
+            config_path,
+            data_dir,
+        } => {
+            let layout = resolve_target_layout(config_path, data_dir, clock)?;
+            migrate_layout_v1_to_v2(layout.root()).await
+        }
+    }
+}
+
+fn resolve_target_layout(
+    config_path: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    clock: Arc<dyn WallClock>,
+) -> Result<LocalDataLayout, String> {
+    if let Some(ref dir) = data_dir
+        && config_path.is_none()
+    {
+        return LocalDataLayout::resolve(dir, None);
+    }
+    let deployment = ResolvedDeployment::load(
+        ConfigOverrides {
+            config_path,
+            data_dir,
+            ..Default::default()
+        },
+        clock,
+    )?;
+    Ok(deployment.data_layout)
+}
+
+fn file_size(path: &Path) -> u64 {
+    fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
+}
+
+fn wal_size(db_path: &Path) -> u64 {
+    let mut wal = db_path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let mut shm = db_path.as_os_str().to_os_string();
+    shm.push("-shm");
+    file_size(Path::new(&wal)) + file_size(Path::new(&shm))
+}
+
+fn dir_stats(dir: &Path) -> (u64, u64) {
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                files += 1;
+                bytes = bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    (files, bytes)
+}
+
+fn count_immediate_dirs(dir: &Path) -> u64 {
+    fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.path().is_dir())
+                .count() as u64
+        })
+        .unwrap_or(0)
+}
+
+fn count_checkpoint_meta(dir: &Path) -> (u64, u64) {
+    let mut count = 0u64;
+    let mut bytes = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                bytes = bytes.saturating_add(meta.len());
+                if path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".meta.json"))
+                {
+                    count += 1;
+                }
+            }
+        }
+    }
+    (count, bytes)
+}
+
+fn status_report(layout: &LocalDataLayout, json: bool) -> Result<String, String> {
+    let mut databases = Vec::new();
+    let mut state_bytes = 0u64;
+    let mut wal_bytes = 0u64;
+    for (label, path) in layout.sqlite_database_files() {
+        if path.is_file() {
+            let main_bytes = file_size(&path);
+            let extra_wal = wal_size(&path);
+            state_bytes = state_bytes.saturating_add(main_bytes + extra_wal);
+            wal_bytes = wal_bytes.saturating_add(extra_wal);
+            databases.push(serde_json::json!({
+                "name": label,
+                "path": path,
+                "bytes": main_bytes,
+                "wal_bytes": extra_wal,
+            }));
+        }
+    }
+    let (_, skills_bytes) = dir_stats(&layout.skills_dir());
+    state_bytes = state_bytes.saturating_add(skills_bytes);
+
+    let identity_bytes = file_size(&layout.workspace_id_file())
+        + file_size(&layout.seal_key_file())
+        + file_size(&layout.admin_token_file());
+    let (_, sandbox_bytes) = dir_stats(&layout.sandboxes_dir());
+    let active_sandboxes = count_immediate_dirs(&layout.sandboxes_dir());
+    let (checkpoint_count, checkpoint_bytes) = count_checkpoint_meta(&layout.checkpoints_dir());
+    let (_, runtime_bytes) = dir_stats(&layout.runtime_dir());
+    let (_, logs_bytes) = if layout.version() == LayoutVersion::V1Flat {
+        dir_stats(&layout.logs_dir())
+    } else {
+        (0, 0)
+    };
+    let runtime_total = runtime_bytes.saturating_add(logs_bytes);
+
+    if json {
+        return serde_json::to_string_pretty(&serde_json::json!({
+            "data_dir": layout.root(),
+            "layout_version": layout.version().as_str(),
+            "domains": {
+                "identity_bytes": identity_bytes,
+                "state_bytes": state_bytes,
+                "state_wal_bytes": wal_bytes,
+                "sandboxes_bytes": sandbox_bytes,
+                "active_sandboxes": active_sandboxes,
+                "checkpoints_count": checkpoint_count,
+                "checkpoints_bytes": checkpoint_bytes,
+                "runtime_bytes": runtime_total,
+            },
+            "databases": databases,
+        }))
+        .map_err(|error| format!("serialize data status: {error}"));
+    }
+
+    Ok(format!(
+        "Data directory  {}\n\
+         Layout          {}\n\
+         Identity        {} bytes\n\
+         State           {} bytes ({} SQLite files, WAL {} bytes)\n\
+         Sandboxes       {} bytes ({} directories)\n\
+         Checkpoints     {} bytes ({} snapshots)\n\
+         Runtime scratch {} bytes",
+        layout.root().display(),
+        layout.version().as_str(),
+        identity_bytes,
+        state_bytes,
+        databases.len(),
+        wal_bytes,
+        sandbox_bytes,
+        active_sandboxes,
+        checkpoint_bytes,
+        checkpoint_count,
+        runtime_total,
+    ))
+}
+
+async fn vacuum_sqlite_snapshot(source: &Path, destination: &Path) -> Result<(), String> {
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("create snapshot directory {}: {error}", parent.display()))?;
+    }
+    if destination.exists() {
+        let _ = fs::remove_file(destination);
+    }
+    let pool = EmbeddedSqlite::read_only(source)
+        .open()
+        .await
+        .map_err(|error| format!("open {} for hot snapshot: {error}", source.display()))?;
+    let dest = destination
+        .to_str()
+        .ok_or_else(|| format!("snapshot path is not UTF-8: {}", destination.display()))?;
+    let result = sqlx::query("VACUUM INTO ?1")
+        .bind(dest)
+        .execute(&pool)
+        .await
+        .map_err(|error| format!("VACUUM INTO {} from {}: {error}", dest, source.display()));
+    pool.close().await;
+    result.map(drop)
+}
+
+fn collect_relative_files(base: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) {
+    let mut stack = vec![base.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file()
+                && let Ok(rel) = path.strip_prefix(base)
+            {
+                let rel_slash = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.push((format!("{prefix}/{rel_slash}"), path));
+            }
+        }
+    }
+}
+
+async fn archive_data(
+    layout: &LocalDataLayout,
+    output: &Path,
+    include_checkpoints: bool,
+    include_seal_key: bool,
+    now_ms: u64,
+) -> Result<String, String> {
+    if !layout.root().is_dir() {
+        return Err(format!(
+            "data directory {} does not exist",
+            layout.root().display()
+        ));
+    }
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("create output parent {}: {error}", parent.display()))?;
+    }
+
+    let staging_parent = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let staging = staging_parent.join(format!(
+        ".awaken-archive-stage-{}-{now_ms}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&staging)
+        .map_err(|error| format!("create archive staging dir {}: {error}", staging.display()))?;
+
+    let build = async {
+        let mut entries: Vec<(String, PathBuf)> = Vec::new();
+        // 1. Hot-consistent SQLite snapshots via read-only VACUUM INTO.
+        for (rel_label, db_path) in layout.sqlite_database_files() {
+            if !db_path.is_file() {
+                continue;
+            }
+            let archive_rel = match layout.version() {
+                LayoutVersion::V1Flat => db_path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(rel_label)
+                    .to_owned(),
+                LayoutVersion::V2Structured => rel_label.to_owned(),
+            };
+            let snapped = staging.join(&archive_rel);
+            vacuum_sqlite_snapshot(&db_path, &snapped).await?;
+            entries.push((archive_rel, snapped));
+        }
+
+        // 2. Identity & layout files (never admin-token, never locks).
+        let manifest_file = layout.root().join(LAYOUT_MANIFEST_FILE);
+        if manifest_file.is_file() {
+            entries.push((LAYOUT_MANIFEST_FILE.to_owned(), manifest_file));
+        }
+        let workspace_file = layout.workspace_id_file();
+        if workspace_file.is_file() {
+            let rel = match layout.version() {
+                LayoutVersion::V1Flat => "platform-workspace-id".to_owned(),
+                LayoutVersion::V2Structured => "identity/platform-workspace-id".to_owned(),
+            };
+            entries.push((rel, workspace_file));
+        }
+        if include_seal_key {
+            let seal_file = layout.seal_key_file();
+            if seal_file.is_file() {
+                let rel = match layout.version() {
+                    LayoutVersion::V1Flat => "control-seal.key".to_owned(),
+                    LayoutVersion::V2Structured => "identity/control-seal.key".to_owned(),
+                };
+                entries.push((rel, seal_file));
+            }
+        }
+
+        // 3. Skills and optional checkpoints.
+        let skills_prefix = match layout.version() {
+            LayoutVersion::V1Flat => "skills",
+            LayoutVersion::V2Structured => "state/skills",
+        };
+        collect_relative_files(&layout.skills_dir(), skills_prefix, &mut entries);
+        if include_checkpoints {
+            collect_relative_files(
+                &layout.checkpoints_dir(),
+                "archives/checkpoints",
+                &mut entries,
+            );
+        }
+
+        entries.sort_by(|left, right| left.0.cmp(&right.0));
+
+        let temp_zip = staging.join("archive.zip.tmp");
+        let file = fs::File::create(&temp_zip)
+            .map_err(|error| format!("create temp archive {}: {error}", temp_zip.display()))?;
+        let mut writer = zip::ZipWriter::new(file);
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let mut manifest_entries = Vec::with_capacity(entries.len());
+
+        for (archive_path, disk_path) in &entries {
+            let bytes = fs::read(disk_path)
+                .map_err(|error| format!("read {} for archive: {error}", disk_path.display()))?;
+            let digest = content_id(&bytes);
+            let size_bytes = bytes.len() as u64;
+            writer
+                .start_file(archive_path, options)
+                .map_err(|error| format!("start archive entry {archive_path}: {error}"))?;
+            writer
+                .write_all(&bytes)
+                .map_err(|error| format!("write archive entry {archive_path}: {error}"))?;
+            manifest_entries.push(ArchiveFileEntry {
+                path: archive_path.clone(),
+                sha256: digest,
+                size_bytes,
+            });
+        }
+
+        let manifest = ArchiveManifest {
+            schema: ARCHIVE_SCHEMA_VERSION,
+            layout_version: layout.version().number(),
+            created_at_unix_ms: now_ms,
+            includes_seal_key: include_seal_key && layout.seal_key_file().is_file(),
+            includes_checkpoints: include_checkpoints,
+            files: manifest_entries,
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+            .map_err(|error| format!("encode archive manifest: {error}"))?;
+        writer
+            .start_file(ARCHIVE_MANIFEST_FILE, options)
+            .map_err(|error| format!("start archive manifest: {error}"))?;
+        writer
+            .write_all(&manifest_bytes)
+            .map_err(|error| format!("write archive manifest: {error}"))?;
+        let finished = writer
+            .finish()
+            .map_err(|error| format!("finalize archive: {error}"))?;
+        finished
+            .sync_all()
+            .map_err(|error| format!("fsync archive: {error}"))?;
+        fs::rename(&temp_zip, output)
+            .map_err(|error| format!("commit archive {}: {error}", output.display()))?;
+
+        let seal_note = if manifest.includes_seal_key {
+            "included (store this archive securely)"
+        } else {
+            "excluded by default (back up control-seal.key separately)"
+        };
+        Ok(format!(
+            "Archived {} files to {}\n  Layout    {}\n  Seal key  {seal_note}\n  Excluded  admin-token, sandboxes/, runtime/",
+            manifest.files.len(),
+            output.display(),
+            layout.version().as_str(),
+        ))
+    }
+    .await;
+
+    let _ = fs::remove_dir_all(&staging);
+    build
+}
+
+fn validate_archive_rel_path(path: &str) -> Result<PathBuf, String> {
+    if path.is_empty() || path.starts_with('/') || path.contains('\\') {
+        return Err(format!("unsafe archive path {path:?}"));
+    }
+    let mut safe = PathBuf::new();
+    for segment in path.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(format!("unsafe archive path {path:?}"));
+        }
+        safe.push(segment);
+    }
+    Ok(safe)
+}
+
+fn restore_data(input: &Path, target_dir: &Path) -> Result<String, String> {
+    if target_dir.exists() {
+        let non_empty = fs::read_dir(target_dir)
+            .map_err(|error| format!("inspect target {}: {error}", target_dir.display()))?
+            .next()
+            .is_some();
+        if non_empty {
+            return Err(format!(
+                "refusing to restore into non-empty directory {}",
+                target_dir.display()
+            ));
+        }
+    }
+    let file = fs::File::open(input)
+        .map_err(|error| format!("open archive {}: {error}", input.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|error| format!("read zip archive {}: {error}", input.display()))?;
+
+    let manifest: ArchiveManifest = {
+        let mut entry = archive
+            .by_name(ARCHIVE_MANIFEST_FILE)
+            .map_err(|error| format!("archive missing {ARCHIVE_MANIFEST_FILE}: {error}"))?;
+        let mut raw = Vec::new();
+        entry
+            .read_to_end(&mut raw)
+            .map_err(|error| format!("read {ARCHIVE_MANIFEST_FILE}: {error}"))?;
+        serde_json::from_slice(&raw)
+            .map_err(|error| format!("parse {ARCHIVE_MANIFEST_FILE}: {error}"))?
+    };
+    if manifest.schema != ARCHIVE_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported archive schema version {}",
+            manifest.schema
+        ));
+    }
+    let layout_version = match manifest.layout_version {
+        1 => LayoutVersion::V1Flat,
+        2 => LayoutVersion::V2Structured,
+        other => return Err(format!("unsupported archive layout_version {other}")),
+    };
+
+    let mut expected: BTreeMap<&str, &ArchiveFileEntry> = BTreeMap::new();
+    for entry in &manifest.files {
+        let _ = validate_archive_rel_path(&entry.path)?;
+        if expected.insert(entry.path.as_str(), entry).is_some() {
+            return Err(format!("duplicate manifest entry {:?}", entry.path));
+        }
+    }
+
+    // Verify every payload digest before creating anything in target_dir.
+    let mut verified_files: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(manifest.files.len());
+    for entry in &manifest.files {
+        let rel = validate_archive_rel_path(&entry.path)?;
+        let mut zip_entry = archive
+            .by_name(&entry.path)
+            .map_err(|error| format!("archive missing declared file {}: {error}", entry.path))?;
+        let mut bytes = Vec::new();
+        zip_entry
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("extract {}: {error}", entry.path))?;
+        if bytes.len() as u64 != entry.size_bytes || content_id(&bytes) != entry.sha256 {
+            return Err(format!(
+                "integrity check failed for archive entry {}",
+                entry.path
+            ));
+        }
+        verified_files.push((rel, bytes));
+    }
+
+    fs::create_dir_all(target_dir)
+        .map_err(|error| format!("create target {}: {error}", target_dir.display()))?;
+    for (rel, bytes) in &verified_files {
+        let dest = target_dir.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("create {}: {error}", parent.display()))?;
+        }
+        fs::write(&dest, bytes).map_err(|error| format!("write {}: {error}", dest.display()))?;
+        #[cfg(unix)]
+        if rel
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == "control-seal.key")
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o600));
+        }
+    }
+    let layout = LocalDataLayout::new(target_dir, layout_version);
+    layout.ensure_directories()?;
+
+    let seal_hint = if manifest.includes_seal_key {
+        "Restored control-seal.key from archive."
+    } else {
+        "Place your backed-up control-seal.key before starting if credential.db holds sealed secrets."
+    };
+    Ok(format!(
+        "Restored {} verified files into {} (layout {}).\n{seal_hint}",
+        verified_files.len(),
+        target_dir.display(),
+        layout.version().as_str(),
+    ))
+}
+
+async fn prune_data(
+    layout: &LocalDataLayout,
+    dry_run: bool,
+    older_than_days: u64,
+    json: bool,
+    now_ms: u64,
+) -> Result<String, String> {
+    let mut pruned_checkpoints = 0u64;
+    let mut reclaimed_checkpoint_bytes = 0u64;
+    let mut stack = vec![layout.checkpoints_dir()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(stem) = name.strip_suffix(".meta.json") else {
+                continue;
+            };
+            let Ok(raw) = fs::read(&path) else {
+                continue;
+            };
+            let Ok(parsed) = serde_json::from_slice::<CheckpointMetaView>(&raw) else {
+                continue;
+            };
+            let expired = parsed.expires_at_unix_ms > 0 && parsed.expires_at_unix_ms <= now_ms;
+            if parsed.retired || expired {
+                let payload = path.with_file_name(stem);
+                let bytes = file_size(&path) + file_size(&payload);
+                pruned_checkpoints += 1;
+                reclaimed_checkpoint_bytes = reclaimed_checkpoint_bytes.saturating_add(bytes);
+                if !dry_run {
+                    let _ = fs::remove_file(&payload);
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+
+    // Offline-only sweeps (runtime scratch + SQLite WAL truncation) require the
+    // exclusive instance lock so we never race a live Awaken server.
+    let offline_lock = FileLockedInstanceAuthority::acquire(layout.root()).ok();
+    let offline_swept = offline_lock.is_some();
+    let mut reclaimed_runtime_bytes = 0u64;
+    let mut checkpointed_dbs = 0u64;
+
+    if offline_lock.is_some() {
+        for scratch in [
+            layout.auxiliary_dir(),
+            layout.runtime_dir().join("acp-probe"),
+            layout.root().join("acp-probe"),
+        ] {
+            let (_, bytes) = dir_stats(&scratch);
+            reclaimed_runtime_bytes = reclaimed_runtime_bytes.saturating_add(bytes);
+            if !dry_run
+                && scratch.is_dir()
+                && let Ok(entries) = fs::read_dir(&scratch)
+            {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        let _ = fs::remove_dir_all(&path);
+                    } else {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+        // Aged log files older than `older_than_days`.
+        let cutoff_secs = older_than_days.saturating_mul(86_400);
+        if let Ok(entries) = fs::read_dir(layout.logs_dir()) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let modified_ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(now_ms);
+                if now_ms.saturating_sub(modified_ms) >= cutoff_secs.saturating_mul(1_000) {
+                    reclaimed_runtime_bytes = reclaimed_runtime_bytes.saturating_add(meta.len());
+                    if !dry_run {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+        if !dry_run {
+            for (_, db_path) in layout.sqlite_database_files() {
+                if !db_path.is_file() {
+                    continue;
+                }
+                if let Ok(pool) = EmbeddedSqlite::file(&db_path).open().await {
+                    let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+                        .execute(&pool)
+                        .await;
+                    pool.close().await;
+                    checkpointed_dbs += 1;
+                }
+            }
+        }
+    }
+    drop(offline_lock);
+
+    if json {
+        return serde_json::to_string_pretty(&serde_json::json!({
+            "dry_run": dry_run,
+            "offline_lock_acquired": offline_swept,
+            "pruned_checkpoints": pruned_checkpoints,
+            "reclaimed_checkpoint_bytes": reclaimed_checkpoint_bytes,
+            "reclaimed_runtime_bytes": reclaimed_runtime_bytes,
+            "checkpointed_databases": checkpointed_dbs,
+            "sandboxes_touched": false,
+        }))
+        .map_err(|error| format!("serialize prune report: {error}"));
+    }
+
+    let verb = if dry_run {
+        "Would reclaim"
+    } else {
+        "Reclaimed"
+    };
+    Ok(format!(
+        "{verb} {pruned_checkpoints} expired/retired checkpoints ({reclaimed_checkpoint_bytes} bytes) and {reclaimed_runtime_bytes} bytes of runtime scratch.\n\
+         Offline lock: {} (WAL checkpointed: {checkpointed_dbs} DBs; active sandboxes untouched).",
+        if offline_swept {
+            "acquired"
+        } else {
+            "busy — skipped offline runtime/WAL sweep"
+        }
+    ))
+}
+
+async fn sqlite_integrity_and_checkpoint(db_path: &Path) -> Result<(), String> {
+    let pool = EmbeddedSqlite::file(db_path)
+        .open()
+        .await
+        .map_err(|error| format!("open {} for integrity check: {error}", db_path.display()))?;
+    let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_one(&pool)
+        .await
+        .map_err(|error| format!("integrity_check {}: {error}", db_path.display()))?;
+    if integrity != "ok" {
+        pool.close().await;
+        return Err(format!(
+            "SQLite integrity check failed for {}: {integrity}",
+            db_path.display()
+        ));
+    }
+    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(&pool)
+        .await
+        .map_err(|error| format!("wal_checkpoint {}: {error}", db_path.display()))?;
+    pool.close().await;
+    Ok(())
+}
+
+async fn merge_sqlite_databases(sources: &[PathBuf], destination: &Path) -> Result<usize, String> {
+    let existing: Vec<&PathBuf> = sources.iter().filter(|path| path.is_file()).collect();
+    if existing.is_empty() {
+        return Ok(0);
+    }
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("create {}: {error}", parent.display()))?;
+    }
+    let temp_dest = destination.with_extension("db.migrating");
+    if temp_dest.exists() {
+        let _ = fs::remove_file(&temp_dest);
+    }
+    let pool = EmbeddedSqlite::file(&temp_dest)
+        .open()
+        .await
+        .map_err(|error| format!("open merge target {}: {error}", temp_dest.display()))?;
+    // Disable foreign-key checks during bulk table copy so inter-table order
+    // inside a source database cannot cause spurious constraint rejections.
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|error| format!("acquire merge connection: {error}"))?;
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut *conn)
+        .await
+        .map_err(|error| format!("disable foreign_keys for merge: {error}"))?;
+
+    for src in &existing {
+        let src_str = src
+            .to_str()
+            .ok_or_else(|| format!("non-UTF-8 database path: {}", src.display()))?;
+        sqlx::query("ATTACH DATABASE ?1 AS src")
+            .bind(src_str)
+            .execute(&mut *conn)
+            .await
+            .map_err(|error| format!("attach {}: {error}", src.display()))?;
+
+        let objects: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT type, name, sql FROM src.sqlite_master \
+             WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' \
+             ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 WHEN 'trigger' THEN 2 ELSE 3 END, name",
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|error| format!("inspect schema of {}: {error}", src.display()))?;
+
+        let mut tables = Vec::new();
+        for (kind, name, sql) in &objects {
+            if kind == "table" {
+                let exists: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM main.sqlite_master WHERE type = 'table' AND name = ?1",
+                )
+                .bind(name)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(|error| format!("check existing table {name}: {error}"))?;
+                if exists == 0 {
+                    // Audited: DDL originates directly from `src.sqlite_master` of a local
+                    // installation database already fenced by the instance lock.
+                    sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(|error| {
+                            format!(
+                                "materialize relation {name} from {}: {error}",
+                                src.display()
+                            )
+                        })?;
+                    tables.push((name.clone(), false));
+                } else if is_shared_ledger_table(name) {
+                    tables.push((name.clone(), true));
+                } else {
+                    return Err(format!(
+                        "cannot consolidate {}: table {name:?} already exists in {}",
+                        src.display(),
+                        destination.display()
+                    ));
+                }
+            }
+        }
+        for (table, shared_ledger) in &tables {
+            let quoted = table.replace('"', "\"\"");
+            let copy_sql = if *shared_ledger {
+                format!("INSERT OR IGNORE INTO main.\"{quoted}\" SELECT * FROM src.\"{quoted}\"")
+            } else {
+                format!("INSERT INTO main.\"{quoted}\" SELECT * FROM src.\"{quoted}\"")
+            };
+            // Audited: `table` is a verified `sqlite_master` table name and double-quoted.
+            sqlx::query(sqlx::AssertSqlSafe(copy_sql))
+                .execute(&mut *conn)
+                .await
+                .map_err(|error| {
+                    format!("copy rows for {table} from {}: {error}", src.display())
+                })?;
+        }
+        for (kind, name, sql) in &objects {
+            if kind != "table" {
+                let exists: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM main.sqlite_master WHERE type = ?1 AND name = ?2",
+                )
+                .bind(kind)
+                .bind(name)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(|error| format!("check existing {kind} {name}: {error}"))?;
+                if exists == 0 {
+                    // Audited: index/trigger DDL originates from `src.sqlite_master`.
+                    sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(|error| {
+                            format!("create {kind} {name} from {}: {error}", src.display())
+                        })?;
+                }
+            }
+        }
+
+        sqlx::query("DETACH DATABASE src")
+            .execute(&mut *conn)
+            .await
+            .map_err(|error| format!("detach {}: {error}", src.display()))?;
+    }
+
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&mut *conn)
+        .await
+        .map_err(|error| format!("re-enable foreign_keys: {error}"))?;
+    drop(conn);
+    pool.close().await;
+
+    sqlite_integrity_and_checkpoint(&temp_dest).await?;
+    fs::rename(&temp_dest, destination)
+        .map_err(|error| format!("commit merged {}: {error}", destination.display()))?;
+    // Clean any leftover WAL/SHM sidecars of the temp file.
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = temp_dest.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = fs::remove_file(Path::new(&sidecar));
+    }
+    Ok(existing.len())
+}
+
+fn is_shared_ledger_table(name: &str) -> bool {
+    name.contains("migration") || name.starts_with("awaken_installation")
+}
+
+fn remove_sqlite_and_wal(path: &Path) {
+    let _ = fs::remove_file(path);
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = fs::remove_file(Path::new(&sidecar));
+    }
+}
+
+async fn migrate_layout_v1_to_v2(root: &Path) -> Result<String, String> {
+    let current = LocalDataLayout::resolve(root, None)?;
+    if current.version() == LayoutVersion::V2Structured {
+        return Ok(format!(
+            "Data directory {} is already on Layout v2.",
+            root.display()
+        ));
+    }
+    // Hold the exclusive OS lock so no running server can race the migration.
+    let _lock = FileLockedInstanceAuthority::acquire(root)?;
+
+    // 1. Pre-flight integrity & WAL checkpoint on every existing V1 SQLite DB.
+    for (_, path) in current.sqlite_database_files() {
+        if path.is_file() {
+            sqlite_integrity_and_checkpoint(&path).await?;
+        }
+    }
+
+    let v2 = LocalDataLayout::new(root, LayoutVersion::V2Structured);
+    fs::create_dir_all(v2.identity_dir())
+        .map_err(|error| format!("create identity dir: {error}"))?;
+    fs::create_dir_all(v2.state_dir()).map_err(|error| format!("create state dir: {error}"))?;
+    fs::create_dir_all(v2.sandboxes_dir())
+        .map_err(|error| format!("create sandboxes dir: {error}"))?;
+    fs::create_dir_all(v2.checkpoints_dir())
+        .map_err(|error| format!("create checkpoints dir: {error}"))?;
+    fs::create_dir_all(v2.backups_dir()).map_err(|error| format!("create backups dir: {error}"))?;
+    fs::create_dir_all(v2.auxiliary_dir())
+        .map_err(|error| format!("create runtime/auxiliary dir: {error}"))?;
+    fs::create_dir_all(v2.logs_dir())
+        .map_err(|error| format!("create runtime/logs dir: {error}"))?;
+
+    // 2. Consolidate Control (6 -> 1) and Resources (3 -> 1) SQLite DBs.
+    let control_sources = [
+        root.join("catalog.db"),
+        root.join("credential.db"),
+        root.join("config.db"),
+        root.join("admin.db"),
+        root.join("data_subject.db"),
+        root.join("environments.db"),
+    ];
+    let merged_control =
+        merge_sqlite_databases(&control_sources, &v2.state_dir().join("control.db")).await?;
+
+    let resource_sources = [
+        root.join("resources.db"),
+        root.join("memory_fs.db"),
+        root.join("files.db"),
+    ];
+    let merged_resources = merge_sqlite_databases(&resource_sources, &v2.resources_db()).await?;
+
+    // Also consolidate optional environment_images.db into sessions.db if both exist.
+    let session_sources = [root.join("sessions.db"), root.join("environment_images.db")];
+    let merged_sessions = merge_sqlite_databases(&session_sources, &v2.sessions_db()).await?;
+
+    // 3. Move standalone DBs, skills, and identity files.
+    for (from, to) in [
+        (root.join("iam.sqlite"), v2.iam_db()),
+        (root.join("dispatch.db"), v2.dispatch_db()),
+        (root.join("captured_content.db"), v2.captured_content_db()),
+        (root.join("platform-workspace-id"), v2.workspace_id_file()),
+        (root.join("control-seal.key"), v2.seal_key_file()),
+        (root.join(crate::ADMIN_TOKEN_FILE), v2.admin_token_file()),
+    ] {
+        if from.is_file() && !to.exists() {
+            fs::rename(&from, &to)
+                .map_err(|error| format!("move {} to {}: {error}", from.display(), to.display()))?;
+            remove_sqlite_and_wal(&from);
+        }
+    }
+    let old_skills = root.join("skills");
+    if old_skills.is_dir() && !v2.skills_dir().exists() {
+        fs::rename(&old_skills, v2.skills_dir())
+            .map_err(|error| format!("move skills directory: {error}"))?;
+    }
+
+    // 4. Write layout.toml (version = 2) before removing superseded V1 DBs.
+    v2.write_manifest()?;
+    for source in control_sources
+        .iter()
+        .chain(resource_sources.iter())
+        .chain(session_sources.iter())
+    {
+        remove_sqlite_and_wal(source);
+    }
+
+    Ok(format!(
+        "Migrated {} from Layout v1 to Layout v2 ({merged_control} control DBs -> state/control.db, {merged_resources} resource DBs -> state/resources.db, {merged_sessions} session DBs -> state/sessions.db).",
+        root.display()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn seed_sqlite_table(path: &Path, table: &str, value: &str) {
+        let pool = EmbeddedSqlite::file(path).open().await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TABLE {table} (id INTEGER PRIMARY KEY, val TEXT NOT NULL)"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {table} (id, val) VALUES (1, ?1)"
+        )))
+        .bind(value)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn archive_and_restore_round_trip_excludes_secrets_and_verifies_digests() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("v1-data");
+        fs::create_dir_all(data_dir.join("skills/demo")).unwrap();
+        fs::create_dir_all(data_dir.join("sandboxes/sesn_live")).unwrap();
+        seed_sqlite_table(&data_dir.join("sessions.db"), "managed_session", "hello").await;
+        fs::write(data_dir.join("platform-workspace-id"), "ws_local_1").unwrap();
+        fs::write(data_dir.join("admin-token"), "top-secret-admin-token").unwrap();
+        fs::write(data_dir.join("control-seal.key"), "seal-key-bytes").unwrap();
+        fs::write(data_dir.join("skills/demo/SKILL.md"), "# Demo Skill").unwrap();
+        fs::write(data_dir.join("sandboxes/sesn_live/work.txt"), "active").unwrap();
+
+        let layout = LocalDataLayout::resolve(&data_dir, None).unwrap();
+        let archive_path = root.path().join("backup.zip");
+        let report = archive_data(&layout, &archive_path, false, false, 10_000)
+            .await
+            .unwrap();
+        assert!(report.contains("excluded by default"));
+
+        // Restore into a fresh empty directory.
+        let restored_dir = root.path().join("restored");
+        restore_data(&archive_path, &restored_dir).unwrap();
+        assert!(restored_dir.join("sessions.db").is_file());
+        assert!(restored_dir.join("skills/demo/SKILL.md").is_file());
+        assert_eq!(
+            fs::read_to_string(restored_dir.join("platform-workspace-id")).unwrap(),
+            "ws_local_1"
+        );
+        // Must never archive admin-token, seal key (by default), or active sandboxes.
+        assert!(!restored_dir.join("admin-token").exists());
+        assert!(!restored_dir.join("control-seal.key").exists());
+        assert!(!restored_dir.join("sandboxes/sesn_live/work.txt").exists());
+
+        // Refuses non-empty target directory.
+        assert!(
+            restore_data(&archive_path, &restored_dir)
+                .unwrap_err()
+                .contains("non-empty")
+        );
+
+        // Verify SQLite row survived hot VACUUM INTO + restore.
+        let pool = EmbeddedSqlite::read_only(restored_dir.join("sessions.db"))
+            .open()
+            .await
+            .unwrap();
+        let val: String = sqlx::query_scalar("SELECT val FROM managed_session WHERE id = 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        assert_eq!(val, "hello");
+    }
+
+    #[tokio::test]
+    async fn prune_reclaims_expired_checkpoints_and_runtime_scratch_without_touching_sandboxes() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = LocalDataLayout::new(dir.path(), LayoutVersion::V2Structured);
+        layout.ensure_directories().unwrap();
+
+        // Plant one expired checkpoint, one live checkpoint, one runtime orphan, and one live sandbox.
+        let cp_dir = layout.checkpoints_dir().join("v1/scopes/a");
+        fs::create_dir_all(&cp_dir).unwrap();
+        fs::write(cp_dir.join("expired"), b"old-bytes").unwrap();
+        fs::write(
+            cp_dir.join("expired.meta.json"),
+            r#"{"expires_at_unix_ms": 5000, "retired": false}"#,
+        )
+        .unwrap();
+        fs::write(cp_dir.join("active"), b"live-bytes").unwrap();
+        fs::write(
+            cp_dir.join("active.meta.json"),
+            r#"{"expires_at_unix_ms": 99999, "retired": false}"#,
+        )
+        .unwrap();
+        let aux = layout.auxiliary_dir().join("123-compact-0");
+        fs::create_dir_all(&aux).unwrap();
+        fs::write(aux.join("tmp.txt"), b"scratch").unwrap();
+        let sbx = layout.sandboxes_dir().join("sesn_active");
+        fs::create_dir_all(&sbx).unwrap();
+        fs::write(sbx.join("important.txt"), b"keep").unwrap();
+
+        // Dry run touches nothing.
+        let dry = prune_data(&layout, true, 30, true, 10_000).await.unwrap();
+        assert!(dry.contains("\"pruned_checkpoints\": 1"));
+        assert!(cp_dir.join("expired").is_file());
+        assert!(aux.is_dir());
+
+        // Real prune removes expired checkpoint + runtime scratch, preserves live checkpoint + sandbox.
+        let real = prune_data(&layout, false, 30, true, 10_000).await.unwrap();
+        assert!(real.contains("\"pruned_checkpoints\": 1"));
+        assert!(real.contains("\"sandboxes_touched\": false"));
+        assert!(!cp_dir.join("expired").exists());
+        assert!(cp_dir.join("active").is_file());
+        assert!(!aux.exists());
+        assert!(sbx.join("important.txt").is_file());
+    }
+
+    #[tokio::test]
+    async fn migrate_layout_v1_to_v2_consolidates_control_and_resource_databases_losslessly() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_sqlite_table(&dir.path().join("catalog.db"), "catalog_provider", "openai").await;
+        seed_sqlite_table(
+            &dir.path().join("environments.db"),
+            "env_registry_env",
+            "prod",
+        )
+        .await;
+        seed_sqlite_table(&dir.path().join("resources.db"), "resource_entry", "res_1").await;
+        seed_sqlite_table(
+            &dir.path().join("memory_fs.db"),
+            "memory_store_node",
+            "mem_1",
+        )
+        .await;
+        seed_sqlite_table(&dir.path().join("files.db"), "file_store_file", "file_1").await;
+        seed_sqlite_table(&dir.path().join("sessions.db"), "managed_session", "sesn_1").await;
+        fs::write(dir.path().join("platform-workspace-id"), "ws_v1").unwrap();
+        fs::write(dir.path().join("control-seal.key"), "seal_v1").unwrap();
+
+        let summary = migrate_layout_v1_to_v2(dir.path()).await.unwrap();
+        assert!(summary.contains("Layout v2"), "{summary}");
+
+        let resolved = LocalDataLayout::resolve(dir.path(), None).unwrap();
+        assert_eq!(resolved.version(), LayoutVersion::V2Structured);
+        assert!(dir.path().join("layout.toml").is_file());
+        assert_eq!(
+            fs::read_to_string(resolved.workspace_id_file()).unwrap(),
+            "ws_v1"
+        );
+        assert!(!dir.path().join("catalog.db").exists());
+        assert!(!dir.path().join("environments.db").exists());
+        assert!(!dir.path().join("memory_fs.db").exists());
+        assert!(!dir.path().join("files.db").exists());
+
+        // Both Control tables live intact in state/control.db.
+        let control = EmbeddedSqlite::read_only(resolved.state_dir().join("control.db"))
+            .open()
+            .await
+            .unwrap();
+        let prov: String = sqlx::query_scalar("SELECT val FROM catalog_provider WHERE id = 1")
+            .fetch_one(&control)
+            .await
+            .unwrap();
+        let env: String = sqlx::query_scalar("SELECT val FROM env_registry_env WHERE id = 1")
+            .fetch_one(&control)
+            .await
+            .unwrap();
+        control.close().await;
+        assert_eq!(prov, "openai");
+        assert_eq!(env, "prod");
+
+        // All three Resource tables live intact in state/resources.db.
+        let res = EmbeddedSqlite::read_only(resolved.resources_db())
+            .open()
+            .await
+            .unwrap();
+        let r: String = sqlx::query_scalar("SELECT val FROM resource_entry WHERE id = 1")
+            .fetch_one(&res)
+            .await
+            .unwrap();
+        let m: String = sqlx::query_scalar("SELECT val FROM memory_store_node WHERE id = 1")
+            .fetch_one(&res)
+            .await
+            .unwrap();
+        let f: String = sqlx::query_scalar("SELECT val FROM file_store_file WHERE id = 1")
+            .fetch_one(&res)
+            .await
+            .unwrap();
+        res.close().await;
+        assert_eq!((r, m, f), ("res_1".into(), "mem_1".into(), "file_1".into()));
+    }
+
+    #[tokio::test]
+    async fn real_all_in_one_stores_migrate_v1_to_v2_and_reopen_consolidated_cleanly() {
+        // End-to-end proof over every real SQLite store (6 Control stores +
+        // 3 Resource stores + Sessions + CapturedContent) and real scoped
+        // migration ledgers: initialize V1, migrate to V2, and reopen all
+        // stores consolidated inside state/control.db and state/resources.db.
+        let dir = tempfile::tempdir().unwrap();
+        let key = [0x42u8; 32];
+
+        // 1. Open all real All-in-One stores on Layout v1.
+        let v1_stores = crate::local_process_stores::open_local_process_stores(dir.path(), &key)
+            .await
+            .expect("open real V1 all-in-one stores");
+        let v1_workspace = v1_stores.platform_workspace.clone();
+        drop(v1_stores);
+
+        assert!(dir.path().join("catalog.db").is_file());
+        assert!(dir.path().join("environments.db").is_file());
+        assert!(dir.path().join("resources.db").is_file());
+        assert!(dir.path().join("memory_fs.db").is_file());
+        assert!(dir.path().join("files.db").is_file());
+
+        // 2. Migrate V1 -> V2 via the real `migrate_layout_v1_to_v2` routine.
+        let summary = migrate_layout_v1_to_v2(dir.path())
+            .await
+            .expect("migrate real V1 stores to V2");
+        assert!(summary.contains("Layout v2"), "{summary}");
+
+        let layout = LocalDataLayout::resolve(dir.path(), None).unwrap();
+        assert_eq!(layout.version(), LayoutVersion::V2Structured);
+        assert!(layout.state_dir().join("control.db").is_file());
+        assert!(layout.resources_db().is_file());
+        assert!(layout.sessions_db().is_file());
+        assert!(layout.captured_content_db().is_file());
+
+        // 3. Reopen all real All-in-One stores on Layout v2 (consolidated).
+        let clock = awaken_time::system_clock();
+        let mut postgres_pools = crate::postgres_pools::ProcessPostgresPools::new(1);
+        let resources = crate::process_stores::ProcessResources::open(
+            crate::config::ResourceStoreBackend::EmbeddedConsolidated {
+                db_path: layout.resources_db(),
+                skills_dir: layout.skills_dir(),
+            },
+            crate::PostgresSchemaMode::Migrate,
+            clock.clone(),
+            &mut postgres_pools,
+        )
+        .await
+        .expect("reopen consolidated Layout v2 resources");
+        let v2_stores = crate::open_process_stores(crate::ProcessStoreOpenOptions {
+            agent_sessions: None,
+            conditional_sessions: None,
+            captured_content: None,
+            control: layout.control_store_config(None, None, None, None, None, None),
+            agent_governance: None,
+            coordinator: crate::config::CoordinatorStoreConfig {
+                sessions: awaken_control::StoreBackend::Sqlite(layout.sessions_db()),
+                captured_content: awaken_control::StoreBackend::Sqlite(
+                    layout.captured_content_db(),
+                ),
+            },
+            resources: Some(resources),
+            postgres_pools: &mut postgres_pools,
+            workspace_root: layout.identity_dir(),
+            platform_workspace: None,
+            publish_local_workspace: true,
+            seal_key: Some(&key),
+            role: crate::config::Role::AllInOne,
+            postgres_schema: crate::PostgresSchemaMode::Migrate,
+            clock,
+        })
+        .await
+        .expect("reopen consolidated Layout v2 control + coordinator stores");
+
+        assert_eq!(v2_stores.platform_workspace, v1_workspace);
+        assert!(v2_stores.control.is_some());
+        assert!(v2_stores.coordinator.is_some());
+    }
+}

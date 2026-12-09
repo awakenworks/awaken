@@ -891,7 +891,7 @@ impl WorkerNodeBuilder {
         // builder's explicit store is.
         let checkpoint_store = dependency_capabilities.checkpoint_store
             || (self.session_container_provider.is_none()
-                && self.deployment.sandbox.checkpoint_s3.is_some());
+                && self.deployment.sandbox.has_checkpoint_custody());
         let provider_checkpoint_formats = match (
             &self.session_container_provider,
             &self.prepared_local_sandbox,

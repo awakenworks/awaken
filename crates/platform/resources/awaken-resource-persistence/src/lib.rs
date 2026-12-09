@@ -97,6 +97,65 @@ pub async fn open_embedded(
     )))
 }
 
+/// Open one consolidated embedded Resources authority whose SQLite tables
+/// (`resource_catalog_*`, `resource_lifecycle_*`, `memory_store_*`,
+/// `file_store_*`) share a single SQLite file at `db_path` while Skill bundles
+/// live at `skills_dir` (ADR-0109 Layout v2).
+pub async fn open_embedded_consolidated(
+    db_path: &Path,
+    skills_dir: &Path,
+    clock: Arc<dyn WallClock>,
+    invalidator: Arc<dyn MemoryInvalidator>,
+) -> Result<ResourcesApplication, ResourcePersistenceError> {
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            ResourcePersistenceError::CreateDirectory {
+                path: parent.to_path_buf(),
+                error,
+            }
+        })?;
+    }
+    std::fs::create_dir_all(skills_dir).map_err(|error| {
+        ResourcePersistenceError::CreateDirectory {
+            path: skills_dir.to_path_buf(),
+            error,
+        }
+    })?;
+    let db_str = db_path
+        .to_str()
+        .ok_or_else(|| ResourcePersistenceError::NonUtf8Path(db_path.to_path_buf()))?;
+    let resources = Arc::new(
+        awaken_resource_store::SqliteResourceStore::open(db_path.to_path_buf())
+            .await
+            .map_err(|error| ResourcePersistenceError::Registry(error.to_string()))?,
+    );
+    let registry = Arc::new(RegistryApplication::new(resources.clone(), clock.clone()));
+    let memory = awaken_memory_store::SqliteMemoryRepository::open(db_str, clock.clone())
+        .await
+        .map_err(|error| ResourcePersistenceError::Memory(error.to_string()))?;
+    let files = Arc::new(
+        awaken_file_store::sqlite::SqliteFileStore::open(db_str)
+            .await
+            .map_err(|error| ResourcePersistenceError::File(error.to_string()))?,
+    );
+    let skills = awaken_skill_store::FsSkillStore::open(skills_dir.to_path_buf())
+        .map_err(|error| ResourcePersistenceError::Skill(error.to_string()))?;
+    Ok(ResourcesApplication::new(ResourceAuthorities::new(
+        registry,
+        files.clone(),
+        files,
+        Arc::new(
+            awaken_resource_application::memory::InvalidatingMemoryRepository::new(
+                Arc::new(memory),
+                invalidator,
+            ),
+        ),
+        Arc::new(skills),
+        resources,
+        clock,
+    )))
+}
+
 /// Connect all Resources authorities to the same PostgreSQL installation.
 pub async fn open_postgres(
     url: &str,
@@ -519,6 +578,38 @@ mod tests {
         };
         let reopened = open_embedded(
             directory.path(),
+            awaken_time::system_clock(),
+            memory_events(),
+        )
+        .await?;
+        assert_all_resource_authorities(&reopened, &fixture).await
+    }
+
+    #[tokio::test]
+    async fn embedded_consolidated_resource_authorities_survive_application_restart()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // ADR-0109 Layout v2 consolidation proof: Catalog, Lifecycle, Memory,
+        // and File SQLite tables coexist inside one `state/resources.db` file
+        // with zero table/migration collision and survive full restart.
+        let directory = tempfile::tempdir()?;
+        let db_path = directory.path().join("state").join("resources.db");
+        let skills_dir = directory.path().join("state").join("skills");
+        let fixture = {
+            let application = open_embedded_consolidated(
+                &db_path,
+                &skills_dir,
+                awaken_time::system_clock(),
+                memory_events(),
+            )
+            .await?;
+            seed_all_resource_authorities(&application, "embedded-consolidated-restart").await?
+        };
+        assert!(db_path.is_file());
+        assert!(!directory.path().join("state").join("memory_fs.db").exists());
+        assert!(!directory.path().join("state").join("files.db").exists());
+        let reopened = open_embedded_consolidated(
+            &db_path,
+            &skills_dir,
             awaken_time::system_clock(),
             memory_events(),
         )

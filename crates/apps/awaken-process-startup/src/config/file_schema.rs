@@ -19,6 +19,7 @@ use serde::Deserialize;
 #[serde(deny_unknown_fields)]
 pub(super) struct FileConfig {
     pub(super) data_dir: Option<PathBuf>,
+    pub(super) data_layout: Option<String>,
     /// Deployment-owned installation identity. Presence means this process is
     /// resuming that exact installation rather than initializing an arbitrary
     /// empty data directory.
@@ -106,6 +107,8 @@ pub(super) struct FileConfig {
     pub(super) sandbox_tier: Option<String>,
     pub(super) sandbox_dir: Option<PathBuf>,
     pub(super) sandbox_checkpoint_s3: Option<awaken_deployment_config::SandboxCheckpointS3Config>,
+    pub(super) sandbox_checkpoint_local: Option<bool>,
+    pub(super) sandbox_checkpoint_local_dir: Option<PathBuf>,
     pub(super) sandbox_trusted_host_enabled: Option<bool>,
     pub(super) sandbox_trusted_host_scoped_execution: Option<bool>,
     pub(super) sandbox_allow_local_fallback: Option<bool>,

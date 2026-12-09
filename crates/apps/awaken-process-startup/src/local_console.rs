@@ -41,7 +41,7 @@ pub async fn open(
     let target = console_target(address, &args.path)?;
     let path = args
         .token_file
-        .unwrap_or_else(|| deployment.data_dir.join(crate::ADMIN_TOKEN_FILE));
+        .unwrap_or_else(|| deployment.data_layout.admin_token_file());
     validate_operator_file(&path)?;
     let token = ProjectedFileServiceBearerTokenSource::new(&path, "local console operator")
         .current_token()?;

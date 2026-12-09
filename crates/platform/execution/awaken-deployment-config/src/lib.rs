@@ -127,6 +127,10 @@ impl std::str::FromStr for SandboxTier {
 pub struct SandboxSettings {
     /// Object storage for policy-managed Sandbox filesystem checkpoints.
     pub checkpoint_s3: Option<SandboxCheckpointS3Config>,
+    /// Local filesystem directory for single-host Sandbox filesystem
+    /// checkpoints (`FsCheckpointStore`, ADR-0109). Mutually exclusive with
+    /// `checkpoint_s3`.
+    pub checkpoint_local_dir: Option<PathBuf>,
     /// Allow exact `trusted_host` Environment policies on this installation.
     /// Workers advertise the matching backend only when this operator-owned
     /// switch is enabled; hosted installations therefore fail closed by default.
@@ -211,6 +215,15 @@ pub struct SandboxSettings {
     pub allowed_local_repository_roots: Vec<PathBuf>,
 }
 
+impl SandboxSettings {
+    /// Whether this deployment configures policy-managed Sandbox checkpoint
+    /// byte custody (either remote S3 or local filesystem).
+    #[must_use]
+    pub fn has_checkpoint_custody(&self) -> bool {
+        self.checkpoint_s3.is_some() || self.checkpoint_local_dir.is_some()
+    }
+}
+
 /// Deployment-owned object allocation. The adapter uses workload credentials.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -224,6 +237,7 @@ impl Default for SandboxSettings {
     fn default() -> Self {
         Self {
             checkpoint_s3: None,
+            checkpoint_local_dir: None,
             trusted_host_enabled: false,
             trusted_host_scoped_execution: false,
             allow_local_fallback: false,
