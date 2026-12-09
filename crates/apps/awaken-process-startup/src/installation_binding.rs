@@ -166,6 +166,7 @@ enum PreparedLocalInstallation {
         workspace_id: String,
     },
     AuthorizedMissing {
+        data_dir: std::path::PathBuf,
         root: std::path::PathBuf,
         expected_workspace_id: Option<String>,
     },
@@ -187,6 +188,7 @@ impl PreparedLocalInstallation {
             Self::AuthorizedMissing {
                 root,
                 expected_workspace_id,
+                ..
             } => (root, expected_workspace_id.as_deref(), true),
         };
         let current = awaken_installation_workspace::read_at(root).map_err(|error| {
@@ -248,7 +250,7 @@ impl PreparedDeploymentInstallations {
     /// decision selected it, so the migration can announce the new installation.
     pub(crate) fn local_first_start_root(&self) -> Option<&std::path::Path> {
         match (&self.local, self.local_first_start) {
-            (PreparedLocalInstallation::AuthorizedMissing { root, .. }, true) => Some(root),
+            (PreparedLocalInstallation::AuthorizedMissing { data_dir, .. }, true) => Some(data_dir),
             _ => None,
         }
     }
@@ -344,6 +346,14 @@ async fn prepare_classified_installations(
 
 /// Classify the local installation and return the effective authorization the
 /// one first-start decision ([`admission_authorization`]) selected for it.
+fn local_identity_root(deployment: &ResolvedDeployment) -> std::path::PathBuf {
+    if deployment.data_layout.root() == deployment.data_dir {
+        deployment.data_layout.identity_dir()
+    } else {
+        deployment.data_dir.clone()
+    }
+}
+
 async fn classify_local_installation(
     deployment: &ResolvedDeployment,
     requested: &InstallationAuthorization,
@@ -352,8 +362,8 @@ async fn classify_local_installation(
         return Ok((PreparedLocalInstallation::NotOwned, requested.clone()));
     }
 
-    let root = &deployment.data_dir;
-    let marker = awaken_installation_workspace::read_at(root).map_err(|error| {
+    let root = local_identity_root(deployment);
+    let marker = awaken_installation_workspace::read_at(&root).map_err(|error| {
         format!(
             "platform_workspace_unavailable: inspect identity under {}: {error}",
             root.display()
@@ -398,6 +408,7 @@ async fn classify_local_installation(
         workspace_id: workspace_id.clone(),
     };
     let authorized_missing = || PreparedLocalInstallation::AuthorizedMissing {
+        data_dir: deployment.data_dir.clone(),
         root: root.clone(),
         expected_workspace_id: deployment.expected_platform_workspace_id.clone(),
     };

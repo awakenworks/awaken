@@ -20,6 +20,7 @@ use zip::write::SimpleFileOptions;
 use crate::config::{
     ConfigOverrides, LAYOUT_MANIFEST_FILE, LayoutVersion, LocalDataLayout, ResolvedDeployment,
 };
+pub use crate::portable_data_transfer::ImportTarget;
 use crate::worker_transport::FileLockedInstanceAuthority;
 
 const ARCHIVE_MANIFEST_FILE: &str = "manifest.json";
@@ -53,6 +54,19 @@ pub enum DataCommand {
     MigrateLayout {
         config_path: Option<PathBuf>,
         data_dir: Option<PathBuf>,
+    },
+    Export {
+        output: PathBuf,
+        include_seal_key: bool,
+        json: bool,
+        config_path: Option<PathBuf>,
+        data_dir: Option<PathBuf>,
+    },
+    Import {
+        input: PathBuf,
+        target: ImportTarget,
+        dry_run: bool,
+        json: bool,
     },
 }
 
@@ -128,6 +142,34 @@ pub async fn run(command: DataCommand, clock: Arc<dyn WallClock>) -> Result<Stri
         } => {
             let layout = resolve_target_layout(config_path, data_dir, clock)?;
             migrate_layout_v1_to_v2(layout.root()).await
+        }
+        DataCommand::Export {
+            output,
+            include_seal_key,
+            json,
+            config_path,
+            data_dir,
+        } => {
+            let layout = resolve_target_layout(config_path, data_dir, clock.clone())?;
+            crate::portable_data_transfer::export_local_data(
+                &layout,
+                &output,
+                include_seal_key,
+                json,
+                clock.now_ms(),
+            )
+            .await
+        }
+        DataCommand::Import {
+            input,
+            target,
+            dry_run,
+            json,
+        } => {
+            crate::portable_data_transfer::import_portable_data(
+                &input, target, dry_run, json, clock,
+            )
+            .await
         }
     }
 }

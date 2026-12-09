@@ -58,19 +58,22 @@ authority, write concurrency, and rebuildability rather than by technical shape
 `LocalDataLayout` in `awaken-process-startup` is the single local path authority,
 versioned by `<data_dir>/layout.toml`:
 
-- **Layout v1 (`version = 1`, legacy flat default)**: preserves exact existing
-  file paths so existing installations, integration suites, and scripts continue
-  unchanged without silent data movement.
-- **Layout v2 (`version = 2`, explicit `data_layout = "v2"` or migrated via
-  `awaken data migrate-layout`)**: consolidates the six `EmbeddedPool` Control
-  stores (`catalog`, `credential`, `config`, `admin`, `data_subject`,
-  `environments` + `sandbox_execution_policy`, all already isolated by scoped
-  migration prefixes) into `state/control.db`, keeps `state/iam.db` isolated for
-  `awaken-iam-host`, separates hot execution (`state/runtime.db`), session roots
-  (`state/sessions.db`), resources (`state/resources.db` + `state/skills/`), and
-  GDPR-erasable captures (`state/captures.db`), places secrets under
-  `identity/`, checkpoints under `archives/checkpoints/`, and volatile state
-  under `runtime/`.
+- **Layout v2 (`version = 2`, default for new empty directories, explicit
+  `data_layout = "v2"`, or migrated via `awaken data migrate-layout`)**:
+  consolidates the six `EmbeddedPool` Control stores (`catalog`, `credential`,
+  `config`, `admin`, `data_subject`, `environments` +
+  `sandbox_execution_policy`, all already isolated by scoped migration prefixes)
+  into `state/control.db`, keeps `state/iam.sqlite` isolated for
+  `awaken-iam-host`, separates hot execution (`state/dispatch.db`), session
+  roots (`state/sessions.db`), resources (`state/resources.db` + `state/skills/`),
+  and GDPR-erasable captures (`state/captured_content.db`), places secrets under
+  `identity/` (`platform-workspace-id`, `control-seal.key`, `admin-token`),
+  checkpoints under `archives/checkpoints/`, and volatile state under `runtime/`.
+- **Layout v1 (`version = 1`, auto-detected for existing flat installations or
+  explicit `data_layout = "v1"`)**: preserves exact existing file paths when
+  pre-existing v1 anchor files are detected, so existing installations continue
+  unchanged without silent data movement until the operator runs
+  `awaken data migrate-layout`.
 
 ### D3: Local filesystem `SandboxCheckpointStore` (`FsCheckpointStore`)
 
@@ -101,6 +104,17 @@ Layout v1 and Layout v2:
   aged log files, and SQLite WAL tails without touching active `sandboxes/`.
 - `migrate-layout --data-dir <dir>`: offline, lock-fenced Layout v1 to Layout v2
   migration with pre-flight integrity checks and WAL checkpointing.
+- `export --output <path.zip> [--include-seal-key] [--json]`: creates a
+  backend-neutral logical snapshot (`export-manifest.json`, typed JSONL tables
+  per domain, and `FsSkillStore` aggregates) via read-only `VACUUM INTO`
+  snapshots with SHA-256 digests, excluding `admin-token`, `sandboxes/`, and
+  migration ledgers.
+- `import --input <path.zip> (--data-dir <dir> | --database-url-file <path> | --config <path>) [--dry-run] [--json]`:
+  verifies all SHA-256 digests and imports the portable logical snapshot into
+  either pre-migrated empty PostgreSQL database(s) (zero DDL, exact
+  `information_schema` type conversion, FK topological ordering, sequence
+  advancement, and `FsSkillStore -> skill_store_aggregate` transfer inside
+  atomic transactions) or an empty local Layout v2 SQLite target.
 
 ## Consequences
 

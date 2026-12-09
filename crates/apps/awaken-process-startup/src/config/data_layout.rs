@@ -159,7 +159,10 @@ impl LocalDataLayout {
             return Ok(Self::new(root, LayoutVersion::V2Structured));
         }
 
-        Ok(Self::new(root, configured.unwrap_or(LayoutVersion::V1Flat)))
+        Ok(Self::new(
+            root,
+            configured.unwrap_or(LayoutVersion::V2Structured),
+        ))
     }
 
     #[must_use]
@@ -401,18 +404,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn layout_resolution_preserves_v1_and_admits_explicit_v2_fail_closed() {
-        // C1 empty dir + omitted -> V1Flat; C2 empty dir + V2 -> V2Structured;
-        // C3 existing V1 + V2 requested -> fail closed; C4 existing V2 manifest + V1 requested -> fail closed.
+    fn layout_resolution_defaults_empty_to_v2_and_preserves_existing_v1_fail_closed() {
+        // C1 empty dir + omitted -> V2Structured; C2 empty dir + explicit V1 -> V1Flat;
+        // C3 existing V1 + omitted -> V1Flat; C4 existing V1 + V2 requested -> fail closed;
+        // C5 existing V2 manifest + V1 requested -> fail closed.
         let empty = tempfile::tempdir().unwrap();
+        let v2 = LocalDataLayout::resolve(empty.path(), None).unwrap();
+        assert_eq!(v2.version(), LayoutVersion::V2Structured);
         assert_eq!(
-            LocalDataLayout::resolve(empty.path(), None)
+            LocalDataLayout::resolve(empty.path(), Some(LayoutVersion::V1Flat))
                 .unwrap()
                 .version(),
             LayoutVersion::V1Flat
         );
-        let v2 = LocalDataLayout::resolve(empty.path(), Some(LayoutVersion::V2Structured)).unwrap();
-        assert_eq!(v2.version(), LayoutVersion::V2Structured);
         v2.ensure_directories().unwrap();
         assert!(empty.path().join(LAYOUT_MANIFEST_FILE).is_file());
         assert_eq!(v2.sqlite_database_files().len(), 6);

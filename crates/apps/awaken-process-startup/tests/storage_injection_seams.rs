@@ -299,7 +299,7 @@ async fn external_agent_persistence_and_captured_content_overrides_wire_end_to_e
     // SessionRepository serves the query via list_page without scanning.
     counting_sessions.list_page_calls.store(0, Ordering::SeqCst);
     counting_sessions.scan_calls.store(0, Ordering::SeqCst);
-    let admin_token = std::fs::read_to_string(root.path().join("admin-token"))
+    let admin_token = std::fs::read_to_string(root.path().join("identity").join("admin-token"))
         .expect("read bootstrapped admin-token");
     let req = Request::builder()
         .method("GET")

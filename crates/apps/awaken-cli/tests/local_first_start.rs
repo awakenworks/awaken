@@ -89,7 +89,9 @@ impl Fixture {
     }
 
     fn marker(&self) -> Option<String> {
-        std::fs::read_to_string(self.data_dir.join("platform-workspace-id")).ok()
+        std::fs::read_to_string(self.data_dir.join("identity").join("platform-workspace-id"))
+            .or_else(|_| std::fs::read_to_string(self.data_dir.join("platform-workspace-id")))
+            .ok()
     }
 }
 
@@ -182,7 +184,11 @@ fn local_all_in_one_initializes_itself_on_first_start_and_after_a_reset() {
         "P1 banner names the new Workspace"
     );
     assert!(
-        fixture.data_dir.join("sessions.db").is_file(),
+        fixture.data_dir.join("layout.toml").is_file(),
+        "P1 Layout v2 manifest"
+    );
+    assert!(
+        fixture.data_dir.join("state").join("sessions.db").is_file(),
         "P1 Session store"
     );
 

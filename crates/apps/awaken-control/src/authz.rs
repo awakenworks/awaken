@@ -753,9 +753,24 @@ pub fn embedded_iam_for_tenant_with_entitlements(
     entitlements: Box<dyn EntitlementProvider>,
     clock: Arc<dyn WallClock>,
 ) -> Result<Arc<ManagementAuthz>, String> {
-    std::fs::create_dir_all(dir)
-        .map_err(|error| format!("create typed data_dir for embedded IAM: {error}"))?;
-    let db_path = dir.join("iam.sqlite");
+    embedded_iam_for_tenant_in_layout(dir, dir, org_id, workspace_id, entitlements, clock)
+}
+
+/// Open embedded IAM with separate `state_dir` (for `iam.sqlite`) and
+/// `identity_dir` (for the bootstrapped `admin-token` secret file, ADR-0109).
+pub fn embedded_iam_for_tenant_in_layout(
+    state_dir: &Path,
+    identity_dir: &Path,
+    org_id: &str,
+    workspace_id: &str,
+    entitlements: Box<dyn EntitlementProvider>,
+    clock: Arc<dyn WallClock>,
+) -> Result<Arc<ManagementAuthz>, String> {
+    std::fs::create_dir_all(state_dir)
+        .map_err(|error| format!("create typed state_dir for embedded IAM: {error}"))?;
+    std::fs::create_dir_all(identity_dir)
+        .map_err(|error| format!("create typed identity_dir for embedded IAM: {error}"))?;
+    let db_path = state_dir.join("iam.sqlite");
     let backend = SqliteBackend::open_path(&db_path)
         .map_err(|error| format!("open iam.sqlite under typed data_dir: {error}"))?;
     let store = sqlite_migrated_store(backend, "iam")
@@ -870,7 +885,7 @@ pub fn embedded_iam_for_tenant_with_entitlements(
     });
 
     if hydrated_tokens == 0 {
-        bootstrap_admin_token(&authz, dir, workspace_id)?;
+        bootstrap_admin_token(&authz, identity_dir, workspace_id)?;
     }
     Ok(authz)
 }
