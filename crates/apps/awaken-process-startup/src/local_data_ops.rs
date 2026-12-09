@@ -415,6 +415,74 @@ fn extra_state_sqlite_files(layout: &LocalDataLayout) -> Vec<(String, PathBuf)> 
     extras
 }
 
+/// Collect only committed, non-retired checkpoint `(payload, .meta.json)` pairs
+/// beneath `base`, excluding staging `.tmp` files (FM8), `retired: true`
+/// tombstones, orphan sidecars (missing payload), and corrupt sidecars.
+fn collect_live_checkpoint_pairs(
+    base: &Path,
+    prefix: &str,
+) -> Vec<(String, PathBuf, String, PathBuf)> {
+    let mut pairs = Vec::new();
+    let mut stack = vec![base.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if awaken_deployment_config::is_stale_checkpoint_temp_name(name) {
+                continue;
+            }
+            let Some(stem) = name.strip_suffix(".meta.json") else {
+                continue;
+            };
+            let payload_path = path.with_file_name(stem);
+            if !payload_path.is_file() {
+                continue;
+            }
+            let is_live = fs::read(&path)
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<CheckpointMetaView>(&raw).ok())
+                .is_some_and(|view| !view.retired);
+            if !is_live {
+                continue;
+            }
+            let (Ok(payload_rel), Ok(meta_rel)) =
+                (payload_path.strip_prefix(base), path.strip_prefix(base))
+            else {
+                continue;
+            };
+            let to_slash = |rel: &Path| {
+                rel.components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            };
+            pairs.push((
+                format!("{prefix}/{}", to_slash(payload_rel)),
+                payload_path,
+                format!("{prefix}/{}", to_slash(meta_rel)),
+                path,
+            ));
+        }
+    }
+    pairs.sort_by(|left, right| left.0.cmp(&right.0));
+    pairs
+}
+
 fn collect_relative_files(base: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) {
     let mut stack = vec![base.to_path_buf()];
     while let Some(current) = stack.pop() {
@@ -540,19 +608,17 @@ async fn archive_data(
             }
         }
 
-        // 3. Skills and optional checkpoints.
+        // 3. Skills and optional committed live checkpoints (excluding .tmp, retired, orphan, corrupt).
         let skills_prefix = match layout.version() {
             LayoutVersion::V1Flat => "skills",
             LayoutVersion::V2Structured => "state/skills",
         };
         collect_relative_files(&layout.skills_dir(), skills_prefix, &mut entries);
-        if include_checkpoints {
-            collect_relative_files(
-                &layout.checkpoints_dir(),
-                "archives/checkpoints",
-                &mut entries,
-            );
-        }
+        let checkpoint_pairs = if include_checkpoints {
+            collect_live_checkpoint_pairs(&layout.checkpoints_dir(), "archives/checkpoints")
+        } else {
+            Vec::new()
+        };
 
         entries.sort_by(|left, right| left.0.cmp(&right.0));
 
@@ -562,13 +628,14 @@ async fn archive_data(
         let mut writer = zip::ZipWriter::new(BufWriter::new(file));
         let options =
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        let mut manifest_entries = Vec::with_capacity(entries.len());
+        let mut manifest_entries = Vec::with_capacity(entries.len() + checkpoint_pairs.len() * 2);
 
         // Stream every file through a fixed 64 KiB BLAKE3 buffer (constant memory even for GB DBs).
         let mut buf = vec![0u8; 64 * 1024];
-        for (archive_path, disk_path) in &entries {
-            let mut src = fs::File::open(disk_path)
-                .map_err(|error| format!("open {} for archive: {error}", disk_path.display()))?;
+        let mut stream_file = |archive_path: &str,
+                               disk_path: &Path,
+                               mut src: fs::File|
+         -> Result<(), String> {
             writer
                 .start_file(archive_path, options)
                 .map_err(|error| format!("start archive entry {archive_path}: {error}"))?;
@@ -589,10 +656,44 @@ async fn archive_data(
                 size_bytes = size_bytes.saturating_add(read as u64);
             }
             manifest_entries.push(ArchiveFileEntry {
-                path: archive_path.clone(),
+                path: archive_path.to_owned(),
                 sha256: hasher.finalize().to_hex().to_string(),
                 size_bytes,
             });
+            Ok(())
+        };
+
+        for (archive_path, disk_path) in &entries {
+            let src = fs::File::open(disk_path)
+                .map_err(|error| format!("open {} for archive: {error}", disk_path.display()))?;
+            stream_file(archive_path, disk_path, src)?;
+        }
+        // Stream each checkpoint pair only if both payload and sidecar open cleanly;
+        // during `--online`, a concurrent retirement/removal between scan and open is skipped atomically.
+        for (payload_rel, payload_path, meta_rel, meta_path) in &checkpoint_pairs {
+            let payload_file = match fs::File::open(payload_path) {
+                Ok(file) => file,
+                Err(error) if online_snapshot && error.kind() == io::ErrorKind::NotFound => {
+                    continue;
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "open {} for archive: {error}",
+                        payload_path.display()
+                    ));
+                }
+            };
+            let meta_file = match fs::File::open(meta_path) {
+                Ok(file) => file,
+                Err(error) if online_snapshot && error.kind() == io::ErrorKind::NotFound => {
+                    continue;
+                }
+                Err(error) => {
+                    return Err(format!("open {} for archive: {error}", meta_path.display()));
+                }
+            };
+            stream_file(payload_rel, payload_path, payload_file)?;
+            stream_file(meta_rel, meta_path, meta_file)?;
         }
 
         let manifest = ArchiveManifest {
@@ -1898,5 +1999,70 @@ mod tests {
         );
         assert!(!target_b.exists());
         assert!(!root.path().join("escape.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn archive_include_checkpoints_skips_temps_retired_orphans_and_corrupt_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = LocalDataLayout::new(dir.path(), LayoutVersion::V2Structured);
+        layout.ensure_directories().unwrap();
+        layout.write_manifest().unwrap();
+
+        let cp_dir = layout.checkpoints_dir().join("v1/scopes/a");
+        fs::create_dir_all(&cp_dir).unwrap();
+
+        // 1. Live valid checkpoint (MUST be archived: both payload and .meta.json).
+        fs::write(cp_dir.join("live"), b"live-payload").unwrap();
+        fs::write(
+            cp_dir.join("live.meta.json"),
+            r#"{"expires_at_unix_ms": 99999, "retired": false}"#,
+        )
+        .unwrap();
+
+        // 2. Active atomic-write staging temp + legacy temp (MUST NOT be archived).
+        fs::write(cp_dir.join(".live.12345.0.tmp"), b"in-flight").unwrap();
+        fs::write(cp_dir.join("legacy.tmp.12345.0"), b"legacy-tmp").unwrap();
+
+        // 3. Retired tombstone + leftover payload (MUST NOT be archived).
+        fs::write(cp_dir.join("retired"), b"old-payload").unwrap();
+        fs::write(
+            cp_dir.join("retired.meta.json"),
+            r#"{"expires_at_unix_ms": 99999, "retired": true}"#,
+        )
+        .unwrap();
+
+        // 4. Orphan sidecar with missing payload (MUST NOT be archived).
+        fs::write(
+            cp_dir.join("orphan.meta.json"),
+            r#"{"expires_at_unix_ms": 99999, "retired": false}"#,
+        )
+        .unwrap();
+
+        // 5. Corrupt sidecar with payload (MUST NOT be archived).
+        fs::write(cp_dir.join("corrupt"), b"bad-payload").unwrap();
+        fs::write(cp_dir.join("corrupt.meta.json"), b"{broken").unwrap();
+
+        let out_zip = dir.path().join("checkpoints-clean.zip");
+        archive_data(&layout, &out_zip, true, false, false, 10_000)
+            .await
+            .unwrap();
+
+        let file = fs::File::open(&out_zip).unwrap();
+        let archive = zip::ZipArchive::new(file).unwrap();
+        let mut archived_cp_paths: Vec<String> = archive
+            .file_names()
+            .map(|r| r.unwrap().into_owned())
+            .filter(|name| name.starts_with("archives/checkpoints/"))
+            .collect();
+        archived_cp_paths.sort();
+
+        assert_eq!(
+            archived_cp_paths,
+            vec![
+                "archives/checkpoints/v1/scopes/a/live".to_owned(),
+                "archives/checkpoints/v1/scopes/a/live.meta.json".to_owned(),
+            ],
+            "archive --include-checkpoints must include only committed non-retired live checkpoints"
+        );
     }
 }
