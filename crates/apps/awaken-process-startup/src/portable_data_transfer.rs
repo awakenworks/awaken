@@ -44,12 +44,32 @@ pub enum ImportTarget {
     SqliteDir(PathBuf),
     /// Import into one pre-migrated empty PostgreSQL database whose URL is in this file.
     PostgresUrlFile(PathBuf),
-    /// Import into pre-migrated empty PostgreSQL database(s) (+ optional ObjectFileStore) configured in a TOML file.
-    PostgresConfig(PathBuf),
+    /// Import into the backend configured in a TOML deployment file (auto-detects
+    /// PostgreSQL + optional ObjectFileStore, or local SQLite Layout v2).
+    Config(PathBuf),
+}
+
+fn reject_sqlite_only_export_flags_for_postgres(
+    include_seal_key: bool,
+    include_checkpoints: bool,
+) -> Result<(), String> {
+    if include_checkpoints {
+        return Err(
+            "data export --include-checkpoints is only supported for local SQLite deployments"
+                .to_owned(),
+        );
+    }
+    if include_seal_key {
+        return Err(
+            "data export --include-seal-key is only supported for local SQLite deployments"
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 /// Export a local SQLite or PostgreSQL (+ optional `ObjectFileStore`)
-/// installation into a SHA-256 verified portable logical snapshot archive.
+/// installation into a BLAKE3-verified portable logical snapshot archive.
 pub(crate) async fn export_portable_data(
     source: ExportSource,
     output: &Path,
@@ -65,18 +85,27 @@ pub(crate) async fn export_portable_data(
             config_path,
             data_dir,
         } => {
-            if let Some(ref cfg_path) = config_path
-                && data_dir.is_none()
-            {
+            if let Some(cfg_path) = config_path {
                 let deployment = ResolvedDeployment::load(
                     ConfigOverrides {
-                        config_path: Some(cfg_path.clone()),
+                        config_path: Some(cfg_path),
+                        data_dir: data_dir.clone(),
                         ..Default::default()
                     },
                     clock.clone(),
                 )?;
                 let pg_urls = collect_postgres_domain_urls(&deployment);
                 if !pg_urls.is_empty() {
+                    if data_dir.is_some() {
+                        return Err(
+                            "data export cannot combine --data-dir with a PostgreSQL --config deployment"
+                                .to_owned(),
+                        );
+                    }
+                    reject_sqlite_only_export_flags_for_postgres(
+                        include_seal_key,
+                        include_checkpoints,
+                    )?;
                     let object_store = open_deployment_object_file_store(&deployment)?;
                     return postgres_io::export_from_postgres_urls(
                         &pg_urls,
@@ -98,20 +127,10 @@ pub(crate) async fn export_portable_data(
                 )
                 .await;
             }
-            let layout = if let Some(ref dir) = data_dir
-                && config_path.is_none()
-            {
+            let layout = if let Some(ref dir) = data_dir {
                 LocalDataLayout::resolve(dir, None)?
             } else {
-                ResolvedDeployment::load(
-                    ConfigOverrides {
-                        config_path,
-                        data_dir,
-                        ..Default::default()
-                    },
-                    clock,
-                )?
-                .data_layout
+                ResolvedDeployment::load(ConfigOverrides::default(), clock)?.data_layout
             };
             sqlite_io::export_from_sqlite(
                 &layout,
@@ -125,6 +144,7 @@ pub(crate) async fn export_portable_data(
             .await
         }
         ExportSource::PostgresUrlFile(url_file) => {
+            reject_sqlite_only_export_flags_for_postgres(include_seal_key, include_checkpoints)?;
             let url = read_trimmed_url_file(&url_file)?;
             let domain_urls = single_postgres_domain_map(&url);
             postgres_io::export_from_postgres_urls(&domain_urls, None, output, json, now_ms).await
@@ -152,20 +172,24 @@ pub(crate) async fn import_portable_data(
             let domain_urls = single_postgres_domain_map(&url);
             postgres_io::import_to_postgres_urls(&loaded, &domain_urls, None, dry_run, json).await
         }
-        ImportTarget::PostgresConfig(config_path) => {
+        ImportTarget::Config(config_path) => {
             let deployment = ResolvedDeployment::load(
                 ConfigOverrides {
                     config_path: Some(config_path),
                     ..Default::default()
                 },
-                clock,
+                clock.clone(),
             )?;
             let domain_urls = collect_postgres_domain_urls(&deployment);
             if domain_urls.is_empty() {
-                return Err(
-                    "configured deployment has no PostgreSQL store URLs; use --data-dir for local SQLite import"
-                        .to_owned(),
-                );
+                return sqlite_io::import_to_sqlite(
+                    &loaded,
+                    deployment.data_layout.root(),
+                    dry_run,
+                    json,
+                    clock,
+                )
+                .await;
             }
             let object_store = open_deployment_object_file_store(&deployment)?;
             postgres_io::import_to_postgres_urls(&loaded, &domain_urls, object_store, dry_run, json)

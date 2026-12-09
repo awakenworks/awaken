@@ -1708,3 +1708,124 @@ async fn import_to_sqlite_rejects_foreign_key_violation_and_leaves_target_empty(
         "failed import_to_sqlite must leave target_dir absent so retry does not hit target_not_empty"
     );
 }
+
+#[tokio::test]
+async fn export_and_import_config_routing_is_symmetric_and_rejects_conflicting_pg_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = awaken_time::system_clock();
+
+    // 1. Seed a tiny local SQLite Layout v2 installation + export via `--config sqlite.toml`.
+    let src_dir = dir.path().join("sqlite-src");
+    let src_layout = LocalDataLayout::new(&src_dir, LayoutVersion::V2Structured);
+    src_layout.ensure_directories().unwrap();
+    src_layout.write_manifest().unwrap();
+    fs::write(src_layout.workspace_id_file(), "ws_cfg_sym").unwrap();
+
+    let src_cfg = dir.path().join("sqlite-src.toml");
+    fs::write(
+        &src_cfg,
+        format!("data_dir = {:?}\n", src_dir.to_string_lossy()),
+    )
+    .unwrap();
+    let exported_zip = dir.path().join("cfg-export.zip");
+    export_portable_data(
+        ExportSource::LocalOrConfig {
+            config_path: Some(src_cfg),
+            data_dir: None,
+        },
+        &exported_zip,
+        false,
+        false,
+        false,
+        true,
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+
+    // 2. Symmetric `import --config sqlite-dst.toml` must import into SQLite Layout v2.
+    let dst_dir = dir.path().join("sqlite-dst");
+    let dst_cfg = dir.path().join("sqlite-dst.toml");
+    fs::write(
+        &dst_cfg,
+        format!("data_dir = {:?}\n", dst_dir.to_string_lossy()),
+    )
+    .unwrap();
+    let imported = import_portable_data(
+        &exported_zip,
+        ImportTarget::Config(dst_cfg),
+        false,
+        true,
+        clock.clone(),
+    )
+    .await
+    .expect("import --config pointing to SQLite deployment must succeed symmetrically");
+    assert!(imported.contains("\"target\": \"sqlite\""), "{imported}");
+    assert_eq!(
+        fs::read_to_string(dst_dir.join("identity/platform-workspace-id")).unwrap(),
+        "ws_cfg_sym"
+    );
+
+    // 3. PG config combined with `--data-dir` or SQLite-only flags must fail closed.
+    let pg_url = "postgres://user:pass@127.0.0.1:5432/unused";
+    let pg_url_file = dir.path().join("pg.url");
+    fs::write(&pg_url_file, format!("{pg_url}\n")).unwrap();
+    let seal_key_hex = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"; // awaken-allow(secret): unit test fixture
+    let pg_cfg = dir.path().join("pg.toml");
+    fs::write(
+        &pg_cfg,
+        format!(
+            "identity_mode = \"no-login\"\ncontrol_seal_key = {seal_key_hex:?}\nruntime_database_url = {pg_url:?}\nresource_database_url = {pg_url:?}\ncatalog_db = {pg_url:?}\ncredential_db = {pg_url:?}\nconfig_db = {pg_url:?}\nadmin_db = {pg_url:?}\ndata_subject_db = {pg_url:?}\nenvironment_db = {pg_url:?}\nsessions_db = {pg_url:?}\ncaptured_content_db = {pg_url:?}\n",
+        ),
+    )
+    .unwrap();
+    let unused_out = dir.path().join("should-not-exist.zip");
+
+    let err_conflict = export_portable_data(
+        ExportSource::LocalOrConfig {
+            config_path: Some(pg_cfg.clone()),
+            data_dir: Some(src_dir.clone()),
+        },
+        &unused_out,
+        false,
+        false,
+        false,
+        false,
+        clock.clone(),
+    )
+    .await
+    .expect_err("combining PostgreSQL --config with --data-dir must fail closed");
+    assert!(
+        err_conflict.contains("--data-dir"),
+        "expected --data-dir conflict error, got: {err_conflict}"
+    );
+
+    let err_cp = export_portable_data(
+        ExportSource::LocalOrConfig {
+            config_path: Some(pg_cfg.clone()),
+            data_dir: None,
+        },
+        &unused_out,
+        false,
+        true,
+        false,
+        false,
+        clock.clone(),
+    )
+    .await
+    .expect_err("PostgreSQL export with --include-checkpoints must fail closed");
+    assert!(err_cp.contains("--include-checkpoints"), "{err_cp}");
+
+    let err_seal = export_portable_data(
+        ExportSource::PostgresUrlFile(pg_url_file),
+        &unused_out,
+        true,
+        false,
+        false,
+        false,
+        clock,
+    )
+    .await
+    .expect_err("PostgreSQL URL-file export with --include-seal-key must fail closed");
+    assert!(err_seal.contains("--include-seal-key"), "{err_seal}");
+}

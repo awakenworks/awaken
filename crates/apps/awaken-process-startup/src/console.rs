@@ -732,7 +732,7 @@ fn parse_data_args(args: &[String]) -> Result<Command, String> {
                 (None, Some(url_file), None) => {
                     crate::local_data_ops::ImportTarget::PostgresUrlFile(url_file)
                 }
-                (None, None, Some(cfg)) => crate::local_data_ops::ImportTarget::PostgresConfig(cfg),
+                (None, None, Some(cfg)) => crate::local_data_ops::ImportTarget::Config(cfg),
                 (None, None, None) => {
                     return Err(
                         "data import requires exactly one target: --data-dir <PATH>, --database-url-file <PATH>, or --config <PATH>"
@@ -1394,7 +1394,7 @@ mod tests {
             .unwrap(),
             Command::Data(DataCommand::Import {
                 input: "/tmp/export.zip".into(),
-                target: crate::local_data_ops::ImportTarget::PostgresConfig(
+                target: crate::local_data_ops::ImportTarget::Config(
                     "/etc/awaken/server.toml".into()
                 ),
                 dry_run: false,
