@@ -658,10 +658,12 @@ fn parse_data_args(args: &[String]) -> Result<Command, String> {
                             .to_owned(),
                     );
                 }
-                (None, config_path, data_dir) => crate::local_data_ops::ExportSource::SqliteLocal {
-                    config_path,
-                    data_dir,
-                },
+                (None, config_path, data_dir) => {
+                    crate::local_data_ops::ExportSource::LocalOrConfig {
+                        config_path,
+                        data_dir,
+                    }
+                }
             };
             Ok(Command::Data(crate::local_data_ops::DataCommand::Export {
                 output,
@@ -1303,7 +1305,7 @@ mod tests {
             .unwrap(),
             Command::Data(DataCommand::Export {
                 output: "/tmp/export.zip".into(),
-                source: crate::local_data_ops::ExportSource::SqliteLocal {
+                source: crate::local_data_ops::ExportSource::LocalOrConfig {
                     config_path: None,
                     data_dir: Some("/tmp/a".into()),
                 },

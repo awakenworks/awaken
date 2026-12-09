@@ -475,7 +475,7 @@ async fn multi_domain_sqlite_export_and_import_preserves_catalog_aead_secrets_me
 
     // Export WITHOUT seal key -> FM4 must report has_sealed_credentials=true + fingerprint + warning.
     let export_no_key = export_portable_data(
-        ExportSource::SqliteLocal {
+        ExportSource::LocalOrConfig {
             config_path: None,
             data_dir: Some(src_dir.clone()),
         },
@@ -525,7 +525,7 @@ async fn multi_domain_sqlite_export_and_import_preserves_catalog_aead_secrets_me
 
     // Export WITH seal key + checkpoints -> import into dst_with_key.
     let export_full = export_portable_data(
-        ExportSource::SqliteLocal {
+        ExportSource::LocalOrConfig {
             config_path: None,
             data_dir: Some(src_dir.clone()),
         },
@@ -790,7 +790,7 @@ async fn live_postgres_bidirectional_transfer_with_object_file_store_and_fm5_fm7
 
     // Export portable snapshot from SQLite.
     export_portable_data(
-        ExportSource::SqliteLocal {
+        ExportSource::LocalOrConfig {
             config_path: None,
             data_dir: Some(src_dir.clone()),
         },
@@ -1166,7 +1166,7 @@ async fn fm1_export_refuses_running_instance_by_default_and_allows_explicit_onli
 
     let blocked = root.path().join("blocked-export.zip");
     let err = export_portable_data(
-        ExportSource::SqliteLocal {
+        ExportSource::LocalOrConfig {
             config_path: None,
             data_dir: Some(src_dir.clone()),
         },
@@ -1187,7 +1187,7 @@ async fn fm1_export_refuses_running_instance_by_default_and_allows_explicit_onli
 
     let online = root.path().join("online-export.zip");
     let report = export_portable_data(
-        ExportSource::SqliteLocal {
+        ExportSource::LocalOrConfig {
             config_path: None,
             data_dir: Some(src_dir),
         },
@@ -1489,7 +1489,7 @@ async fn p2_streaming_export_and_import_handles_large_batches_and_multi_megabyte
 
     // Stream-export -> Pass 1 verify -> Stream-import -> Verify byte-for-byte integrity!
     export_portable_data(
-        ExportSource::SqliteLocal {
+        ExportSource::LocalOrConfig {
             config_path: None,
             data_dir: Some(src_dir),
         },

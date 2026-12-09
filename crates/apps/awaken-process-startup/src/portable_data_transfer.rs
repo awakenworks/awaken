@@ -28,15 +28,14 @@ use crate::config::{ConfigOverrides, LocalDataLayout, ResolvedDeployment, Resour
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExportSource {
-    /// Export from a local SQLite installation (Layout v1 or v2).
-    SqliteLocal {
+    /// Export from a local SQLite installation (Layout v1 or v2) or a TOML
+    /// deployment config (auto-detecting PostgreSQL + optional ObjectFileStore).
+    LocalOrConfig {
         config_path: Option<PathBuf>,
         data_dir: Option<PathBuf>,
     },
     /// Export from one PostgreSQL database whose URL is in this file.
     PostgresUrlFile(PathBuf),
-    /// Export from PostgreSQL database(s) (+ optional ObjectFileStore) configured in a TOML file.
-    PostgresConfig(PathBuf),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -62,7 +61,7 @@ pub(crate) async fn export_portable_data(
 ) -> Result<String, String> {
     let now_ms = awaken_time::WallClockExt::now_ms(clock.as_ref());
     match source {
-        ExportSource::SqliteLocal {
+        ExportSource::LocalOrConfig {
             config_path,
             data_dir,
         } => {
@@ -129,25 +128,6 @@ pub(crate) async fn export_portable_data(
             let url = read_trimmed_url_file(&url_file)?;
             let domain_urls = single_postgres_domain_map(&url);
             postgres_io::export_from_postgres_urls(&domain_urls, None, output, json, now_ms).await
-        }
-        ExportSource::PostgresConfig(config_path) => {
-            let deployment = ResolvedDeployment::load(
-                ConfigOverrides {
-                    config_path: Some(config_path),
-                    ..Default::default()
-                },
-                clock,
-            )?;
-            let domain_urls = collect_postgres_domain_urls(&deployment);
-            if domain_urls.is_empty() {
-                return Err(
-                    "configured deployment has no PostgreSQL store URLs; use --data-dir for local SQLite export"
-                        .to_owned(),
-                );
-            }
-            let object_store = open_deployment_object_file_store(&deployment)?;
-            postgres_io::export_from_postgres_urls(&domain_urls, object_store, output, json, now_ms)
-                .await
         }
     }
 }
@@ -414,7 +394,25 @@ pub(super) fn is_postgres_only_table(name: &str) -> bool {
         || name.ends_with("_session_digest_node")
         || name.ends_with("_session_storage_format")
         || name.ends_with("_session_diagnostic_key")
+        || name.ends_with("_session_execution_segment")
+        || name.ends_with("_run_activation")
+        || name.ends_with("_dispatch_claim_request")
         || name.ends_with("_dispatch_claim_retention")
+        || name.ends_with("_dispatch_session_membership")
+        || name.starts_with("executable_agent_")
+        || name.starts_with("executable_environment_")
+        || name.starts_with("worker_registry_")
+        || matches!(
+            name,
+            "runtime_commit"
+                | "runtime_message"
+                | "runtime_state_command"
+                | "runtime_event"
+                | "runtime_run_record"
+                | "runtime_waiting"
+                | "runtime_thread_version"
+                | "runtime_commit_receipt"
+        )
 }
 
 pub(super) fn is_preseeded_migration_table(name: &str) -> bool {

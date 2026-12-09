@@ -48,15 +48,12 @@ impl FsCheckpointStore {
                 root.display()
             )
         })?;
-        Ok(Self { root })
+        let store = Self { root };
+        let _ = store.sweep_stale_temps();
+        Ok(store)
     }
 
-    #[must_use]
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    /// Reclaim any crashed `.tmp.*` staging files left beneath `self.root`
+    /// Reclaim any crashed `.tmp` staging files left beneath `self.root`
     /// without touching committed checkpoint objects or `.meta.json` sidecars
     /// (ADR-0109 FM8).
     pub fn sweep_stale_temps(&self) -> usize {
@@ -71,7 +68,7 @@ impl FsCheckpointStore {
                 } else if path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.contains(".tmp."))
+                    .is_some_and(is_stale_temp_name)
                     && std::fs::remove_file(&path).is_ok()
                 {
                     *removed += 1;
@@ -81,47 +78,6 @@ impl FsCheckpointStore {
         let mut removed = 0usize;
         walk(&self.root, &mut removed);
         removed
-    }
-
-    /// Enumerate all non-retired checkpoint IDs stored under `self.root` in
-    /// deterministic ascending order for portable cross-backend inspection.
-    pub fn list_live_ids(&self) -> Result<Vec<String>, SandboxError> {
-        fn walk(root: &Path, dir: &Path, ids: &mut Vec<String>) -> Result<(), SandboxError> {
-            let entries = match std::fs::read_dir(dir) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(error) => return Err(SandboxError::backend("list local checkpoints", error)),
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    walk(root, &path, ids)?;
-                } else if path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(".meta.json"))
-                {
-                    let Some(meta) = read_sidecar(&path)? else {
-                        continue;
-                    };
-                    if meta.retired {
-                        continue;
-                    }
-                    let rel = path.strip_prefix(root).map_err(|error| {
-                        SandboxError::backend("relativize checkpoint path", error)
-                    })?;
-                    let rel_str = rel.to_string_lossy().replace('\\', "/");
-                    if let Some(id) = rel_str.strip_suffix(".meta.json") {
-                        ids.push(id.to_owned());
-                    }
-                }
-            }
-            Ok(())
-        }
-        let mut ids = Vec::new();
-        walk(&self.root, &self.root, &mut ids)?;
-        ids.sort();
-        Ok(ids)
     }
 
     fn resolve_paths(&self, id: &str) -> Result<(PathBuf, PathBuf), SandboxError> {
@@ -160,6 +116,10 @@ impl FsCheckpointStore {
             )),
         }
     }
+}
+
+fn is_stale_temp_name(name: &str) -> bool {
+    (name.starts_with('.') && name.ends_with(".tmp")) || name.contains(".tmp.")
 }
 
 fn is_digest_id(value: &str) -> bool {
@@ -326,7 +286,7 @@ impl SandboxCheckpointStore for FsCheckpointStore {
                     "verify Sandbox checkpoint digest",
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
-                        "stored Sandbox checkpoint bytes failed SHA-256 verification",
+                        "stored Sandbox checkpoint bytes failed BLAKE3 verification",
                     ),
                 ));
             }
@@ -450,16 +410,26 @@ mod tests {
         let store = FsCheckpointStore::open(dir.path()).unwrap();
         let meta = sample_metadata();
         let stored = store.put(&meta, b"good-checkpoint".to_vec()).await.unwrap();
-        assert_eq!(store.list_live_ids().unwrap(), vec![stored.id.clone()]);
 
-        // Plant a simulated crash `.tmp.` leftover beside the object; sweep reclaims it
-        // without touching the committed object or its sidecar.
+        // Plant both an actual `atomic_write`-format `.{name}.{pid}.{seq}.tmp`
+        // leftover and a legacy `.tmp.` leftover beside the object; sweep and
+        // `open()` must reclaim both without touching the committed object or sidecar.
         let (data_path, meta_path) = store.resolve_paths(&stored.id).unwrap();
-        let stale_tmp = data_path.with_file_name("abandoned.tmp.99999.0");
-        std::fs::write(&stale_tmp, b"partial-crash-write").unwrap();
-        assert_eq!(store.sweep_stale_temps(), 1);
-        assert!(!stale_tmp.exists());
+        let effect_name = data_path.file_name().unwrap().to_str().unwrap();
+        let real_format_tmp = data_path.with_file_name(format!(".{effect_name}.99999.0.tmp"));
+        let legacy_tmp = data_path.with_file_name("abandoned.tmp.99999.0");
+        std::fs::write(&real_format_tmp, b"partial-atomic-write").unwrap();
+        std::fs::write(&legacy_tmp, b"partial-crash-write").unwrap();
+        assert_eq!(store.sweep_stale_temps(), 2);
+        assert!(!real_format_tmp.exists());
+        assert!(!legacy_tmp.exists());
         assert_eq!(store.get(&stored.id).await.unwrap(), b"good-checkpoint");
+
+        // Re-opening the store automatically sweeps crash leftovers on startup (FM8).
+        std::fs::write(&real_format_tmp, b"partial-on-restart").unwrap();
+        let reopened = FsCheckpointStore::open(dir.path()).unwrap();
+        assert!(!real_format_tmp.exists());
+        assert_eq!(reopened.get(&stored.id).await.unwrap(), b"good-checkpoint");
 
         // Missing payload with intact sidecar fails closed with NotFound.
         std::fs::remove_file(&data_path).unwrap();
@@ -469,12 +439,11 @@ mod tests {
         ));
         std::fs::write(&data_path, b"good-checkpoint").unwrap();
 
-        // Corrupt/truncated sidecar JSON fails closed on both get and list_live_ids.
+        // Corrupt/truncated sidecar JSON fails closed on get.
         std::fs::write(&meta_path, b"{truncated-json").unwrap();
         assert!(matches!(
             store.get(&stored.id).await.unwrap_err(),
             SandboxError::Backend { .. }
         ));
-        assert!(store.list_live_ids().is_err());
     }
 }

@@ -251,6 +251,49 @@ mod tests {
         assert_eq!(archive.bucket, "checkpoint-bucket");
         assert_eq!(archive.region, "ap-southeast-1");
         assert_eq!(archive.prefix, "awaken/checkpoints");
+
+        // Empty local checkpoint dir, false+dir conflict, and S3+local mutual exclusion fail closed.
+        let empty_dir_err = resolve(
+            &FileConfig {
+                sandbox_checkpoint_local_dir: Some(std::path::PathBuf::new()),
+                ..Default::default()
+            },
+            data,
+        )
+        .err()
+        .expect("empty sandbox_checkpoint_local_dir must fail");
+        assert!(
+            empty_dir_err.contains("must not be empty"),
+            "{empty_dir_err}"
+        );
+
+        let conflict_dir_err = resolve(
+            &FileConfig {
+                sandbox_checkpoint_local: Some(false),
+                sandbox_checkpoint_local_dir: Some(std::path::PathBuf::from("/tmp/cp")),
+                ..Default::default()
+            },
+            data,
+        )
+        .err()
+        .expect("local=false with local_dir must fail");
+        assert!(
+            conflict_dir_err.contains("conflicts with sandbox_checkpoint_local_dir"),
+            "{conflict_dir_err}"
+        );
+
+        let mutex_err = resolve(
+            &FileConfig {
+                sandbox_tier: Some("local".into()),
+                sandbox_checkpoint_local: Some(true),
+                sandbox_checkpoint_s3: Some(archive),
+                ..Default::default()
+            },
+            data,
+        )
+        .err()
+        .expect("S3 and local checkpoint must be mutually exclusive");
+        assert!(mutex_err.contains("mutually exclusive"), "{mutex_err}");
     }
 
     #[test]

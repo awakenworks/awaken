@@ -247,6 +247,10 @@ fn count_immediate_dirs(dir: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+fn is_stale_checkpoint_temp_name(name: &str) -> bool {
+    (name.starts_with('.') && name.ends_with(".tmp")) || name.contains(".tmp.")
+}
+
 fn count_checkpoint_meta(dir: &Path) -> (u64, u64) {
     let mut count = 0u64;
     let mut bytes = 0u64;
@@ -269,7 +273,13 @@ fn count_checkpoint_meta(dir: &Path) -> (u64, u64) {
                     .and_then(|name| name.to_str())
                     .is_some_and(|name| name.ends_with(".meta.json"))
                 {
-                    count += 1;
+                    let retired = fs::read(&path)
+                        .ok()
+                        .and_then(|raw| serde_json::from_slice::<CheckpointMetaView>(&raw).ok())
+                        .is_some_and(|view| view.retired);
+                    if !retired {
+                        count += 1;
+                    }
                 }
             }
         }
@@ -377,6 +387,37 @@ async fn vacuum_sqlite_snapshot(source: &Path, destination: &Path) -> Result<(),
     result.map(drop)
 }
 
+fn extra_state_sqlite_files(layout: &LocalDataLayout) -> Vec<(String, PathBuf)> {
+    let known: std::collections::BTreeSet<PathBuf> = layout
+        .sqlite_database_files()
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect();
+    let Ok(entries) = fs::read_dir(layout.state_dir()) else {
+        return Vec::new();
+    };
+    let mut extras = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() || known.contains(&path) {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".db") && !name.ends_with(".sqlite") {
+            continue;
+        }
+        let archive_rel = match layout.version() {
+            LayoutVersion::V1Flat => name.to_owned(),
+            LayoutVersion::V2Structured => format!("state/{name}"),
+        };
+        extras.push((archive_rel, path));
+    }
+    extras.sort_by(|left, right| left.0.cmp(&right.0));
+    extras
+}
+
 fn collect_relative_files(base: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) {
     let mut stack = vec![base.to_path_buf()];
     while let Some(current) = stack.pop() {
@@ -468,6 +509,11 @@ async fn archive_data(
                     .to_owned(),
                 LayoutVersion::V2Structured => rel_label.to_owned(),
             };
+            let snapped = staging.join(&archive_rel);
+            vacuum_sqlite_snapshot(&db_path, &snapped).await?;
+            entries.push((archive_rel, snapped));
+        }
+        for (archive_rel, db_path) in extra_state_sqlite_files(layout) {
             let snapped = staging.join(&archive_rel);
             vacuum_sqlite_snapshot(&db_path, &snapped).await?;
             entries.push((archive_rel, snapped));
@@ -752,6 +798,19 @@ async fn prune_data(
     json: bool,
     now_ms: u64,
 ) -> Result<String, String> {
+    // Hold the exclusive instance lock BEFORE mutating checkpoints, runtime
+    // scratch, or SQLite WAL files (FM1). `--dry-run` remains read-only.
+    let offline_lock = match FileLockedInstanceAuthority::acquire(layout.root()) {
+        Ok(lock) => Some(lock),
+        Err(error) if !dry_run => {
+            return Err(format!(
+                "instance_lock_held: stop the running Awaken instance before pruning {}: {error}",
+                layout.root().display()
+            ));
+        }
+        Err(_) => None,
+    };
+
     let mut pruned_checkpoints = 0u64;
     let mut reclaimed_checkpoint_bytes = 0u64;
     let mut stack = vec![layout.checkpoints_dir()];
@@ -794,25 +853,12 @@ async fn prune_data(
         }
     }
 
-    // Offline-only sweeps (runtime scratch + SQLite WAL truncation) require the
-    // Hold the exclusive instance lock before mutating runtime scratch,
-    // checkpoints, or SQLite WAL files (FM1). `--dry-run` remains read-only.
-    let offline_lock = match FileLockedInstanceAuthority::acquire(layout.root()) {
-        Ok(lock) => Some(lock),
-        Err(error) if !dry_run => {
-            return Err(format!(
-                "instance_lock_held: stop the running Awaken instance before pruning {}: {error}",
-                layout.root().display()
-            ));
-        }
-        Err(_) => None,
-    };
     let offline_swept = offline_lock.is_some();
     let mut reclaimed_runtime_bytes = 0u64;
     let mut checkpointed_dbs = 0u64;
 
     if offline_lock.is_some() {
-        // Sweep any stale `.tmp.*` crash leftovers under checkpoints_dir (FM8).
+        // Sweep any stale `.tmp` / `.tmp.*` crash leftovers under checkpoints_dir (FM8).
         if !dry_run && layout.checkpoints_dir().is_dir() {
             let mut cp_stack = vec![layout.checkpoints_dir()];
             while let Some(dir) = cp_stack.pop() {
@@ -824,7 +870,7 @@ async fn prune_data(
                         } else if path
                             .file_name()
                             .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.contains(".tmp."))
+                            .is_some_and(is_stale_checkpoint_temp_name)
                         {
                             let _ = fs::remove_file(&path);
                         }
@@ -1141,10 +1187,14 @@ async fn migrate_layout_v1_to_v2(root: &Path) -> Result<String, String> {
 
     // 1. Pre-flight integrity & WAL checkpoint on every existing V1 SQLite DB
     //    BEFORE creating any V2 directories (FM2: zero mutation on failure).
+    let extra_v1_dbs = extra_state_sqlite_files(&current);
     for (_, path) in current.sqlite_database_files() {
         if path.is_file() {
             sqlite_integrity_and_checkpoint(&path).await?;
         }
+    }
+    for (_, path) in &extra_v1_dbs {
+        sqlite_integrity_and_checkpoint(path).await?;
     }
 
     // 2. Stage ALL V2 state inside a hidden staging directory so any failure
@@ -1224,6 +1274,15 @@ async fn migrate_layout_v1_to_v2(root: &Path) -> Result<String, String> {
                 }
             }
         }
+        for (_, from) in &extra_v1_dbs {
+            if let Some(name) = from.file_name() {
+                let to = staged.state_dir().join(name);
+                fs::copy(from, &to).map_err(|error| {
+                    format!("stage {} to {}: {error}", from.display(), to.display())
+                })?;
+                sqlite_integrity_and_checkpoint(&to).await?;
+            }
+        }
         let old_skills = root.join("skills");
         if old_skills.is_dir() {
             copy_dir_recursive(&old_skills, &staged.skills_dir())?;
@@ -1287,6 +1346,9 @@ async fn migrate_layout_v1_to_v2(root: &Path) -> Result<String, String> {
         root.join(crate::ADMIN_TOKEN_FILE),
     ] {
         remove_sqlite_and_wal(&source);
+    }
+    for (_, source) in &extra_v1_dbs {
+        remove_sqlite_and_wal(source);
     }
     let old_skills = root.join("skills");
     if old_skills.is_dir() {
@@ -1404,19 +1466,39 @@ mod tests {
         fs::write(sbx.join("important.txt"), b"keep").unwrap();
 
         // Dry run touches nothing.
+        let real_format_tmp = cp_dir.join(".active.99999.0.tmp");
+        let legacy_tmp = cp_dir.join("abandoned.tmp.99999.0");
+        fs::write(&real_format_tmp, b"partial-atomic-write").unwrap();
+        fs::write(&legacy_tmp, b"partial-legacy-write").unwrap();
+        let retired_meta = cp_dir.join("retired.meta.json");
+        fs::write(
+            &retired_meta,
+            r#"{"expires_at_unix_ms": 99999, "retired": true}"#,
+        )
+        .unwrap();
+        // Status counts only non-retired checkpoints (expired + active = 2, not retired).
+        assert_eq!(count_checkpoint_meta(&layout.checkpoints_dir()).0, 2);
+
         let dry = prune_data(&layout, true, 30, true, 10_000).await.unwrap();
-        assert!(dry.contains("\"pruned_checkpoints\": 1"));
+        assert!(dry.contains("\"pruned_checkpoints\": 2"));
         assert!(cp_dir.join("expired").is_file());
+        assert!(real_format_tmp.is_file());
+        assert!(legacy_tmp.is_file());
         assert!(aux.is_dir());
 
-        // Real prune removes expired checkpoint + runtime scratch, preserves live checkpoint + sandbox.
+        // Real prune removes expired/retired checkpoints, both FM8 tmp formats, and runtime scratch,
+        // while preserving live checkpoint + sandbox.
         let real = prune_data(&layout, false, 30, true, 10_000).await.unwrap();
-        assert!(real.contains("\"pruned_checkpoints\": 1"));
+        assert!(real.contains("\"pruned_checkpoints\": 2"));
         assert!(real.contains("\"sandboxes_touched\": false"));
         assert!(!cp_dir.join("expired").exists());
+        assert!(!retired_meta.exists());
+        assert!(!real_format_tmp.exists());
+        assert!(!legacy_tmp.exists());
         assert!(cp_dir.join("active").is_file());
         assert!(!aux.exists());
         assert!(sbx.join("important.txt").is_file());
+        assert_eq!(count_checkpoint_meta(&layout.checkpoints_dir()).0, 1);
     }
 
     #[tokio::test]
@@ -1438,6 +1520,12 @@ mod tests {
         .await;
         seed_sqlite_table(&dir.path().join("files.db"), "file_store_file", "file_1").await;
         seed_sqlite_table(&dir.path().join("sessions.db"), "managed_session", "sesn_1").await;
+        seed_sqlite_table(
+            &dir.path().join("custom_extra.db"),
+            "custom_extra_entry",
+            "extra_1",
+        )
+        .await;
         fs::write(dir.path().join("platform-workspace-id"), "ws_v1").unwrap();
         fs::write(dir.path().join("control-seal.key"), "seal_v1").unwrap();
 
@@ -1492,6 +1580,20 @@ mod tests {
             .unwrap();
         res.close().await;
         assert_eq!((r, m, f), ("res_1".into(), "mem_1".into(), "file_1".into()));
+
+        // Extra V1 SQLite databases (outside the fixed known list) are also carried into state/.
+        assert!(!dir.path().join("custom_extra.db").exists());
+        let extra = EmbeddedSqlite::read_only(resolved.state_dir().join("custom_extra.db"))
+            .open()
+            .await
+            .unwrap();
+        let extra_val: String =
+            sqlx::query_scalar("SELECT val FROM custom_extra_entry WHERE id = 1")
+                .fetch_one(&extra)
+                .await
+                .unwrap();
+        extra.close().await;
+        assert_eq!(extra_val, "extra_1");
     }
 
     #[tokio::test]
@@ -1580,12 +1682,25 @@ mod tests {
         let _active_server_lock = FileLockedInstanceAuthority::acquire(dir.path()).unwrap();
 
         let layout = LocalDataLayout::resolve(dir.path(), None).unwrap();
+        let cp_dir = layout.checkpoints_dir().join("v1/scopes/a");
+        fs::create_dir_all(&cp_dir).unwrap();
+        fs::write(cp_dir.join("expired"), b"old-bytes").unwrap();
+        fs::write(
+            cp_dir.join("expired.meta.json"),
+            r#"{"expires_at_unix_ms": 5000, "retired": false}"#,
+        )
+        .unwrap();
         let prune_err = prune_data(&layout, false, 7, false, 10_000)
             .await
             .unwrap_err();
         assert!(
             prune_err.starts_with("instance_lock_held:"),
             "FM1 prune must fail closed while lock is held: {prune_err}"
+        );
+        // FM1 regression guard: lock failure must occur BEFORE deleting any checkpoint.
+        assert!(
+            cp_dir.join("expired").is_file() && cp_dir.join("expired.meta.json").is_file(),
+            "FM1 prune must not delete checkpoints before acquiring instance lock"
         );
 
         let migrate_err = migrate_layout_v1_to_v2(dir.path()).await.unwrap_err();

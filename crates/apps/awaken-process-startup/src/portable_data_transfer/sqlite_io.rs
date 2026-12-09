@@ -570,6 +570,12 @@ pub(super) async fn import_to_sqlite(
         })
         .await?;
         drop(stores);
+        let env_images = awaken_environment_image_build::open_sqlite_environment_image_build_store(
+            layout.environment_images_db(),
+        )
+        .await
+        .map_err(|error| format!("initialize environment image build schema: {error}"))?;
+        drop(env_images);
     }
     if archive
         .manifest
