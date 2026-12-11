@@ -13,24 +13,64 @@ fn main() -> ExitCode {
     })
 }
 
-async fn run() -> Result<(), String> {
+#[derive(Debug, PartialEq, Eq)]
+enum WorkerCliAction {
+    Help,
+    Run {
+        config: PathBuf,
+        server: Option<String>,
+    },
+}
+
+fn parse_worker_args(mut args: impl Iterator<Item = String>) -> Result<WorkerCliAction, String> {
     let mut server = None;
     let mut config = None;
-    let mut args = std::env::args().skip(1);
     while let Some(argument) = args.next() {
         match argument.as_str() {
-            "--server" => server = args.next(),
-            "--config" => config = args.next().map(PathBuf::from),
-            "--help" | "-h" => {
-                println!("awaken-worker --config PATH [--server URL]");
-                return Ok(());
+            "--server" => {
+                let value = args
+                    .next()
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| "--server requires a URL".to_owned())?;
+                server = Some(value);
             }
-            value if value.starts_with("--server=") => server = Some(value[9..].to_owned()),
-            value if value.starts_with("--config=") => config = Some(PathBuf::from(&value[9..])),
+            "--config" => {
+                let value = args
+                    .next()
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| "--config requires a PATH".to_owned())?;
+                config = Some(PathBuf::from(value));
+            }
+            "--help" | "-h" => return Ok(WorkerCliAction::Help),
+            value if value.starts_with("--server=") => {
+                let url = &value[9..];
+                if url.is_empty() {
+                    return Err("--server requires a URL".to_owned());
+                }
+                server = Some(url.to_owned());
+            }
+            value if value.starts_with("--config=") => {
+                let path = &value[9..];
+                if path.is_empty() {
+                    return Err("--config requires a PATH".to_owned());
+                }
+                config = Some(PathBuf::from(path));
+            }
             other => return Err(format!("unexpected argument {other:?}")),
         }
     }
     let config = config.ok_or_else(|| "--config PATH is required".to_owned())?;
+    Ok(WorkerCliAction::Run { config, server })
+}
+
+async fn run() -> Result<(), String> {
+    let (config, server) = match parse_worker_args(std::env::args().skip(1))? {
+        WorkerCliAction::Help => {
+            println!("awaken-worker --config PATH [--server URL]");
+            return Ok(());
+        }
+        WorkerCliAction::Run { config, server } => (config, server),
+    };
     let deployment = awaken_worker::WorkerDaemonConfig::load(
         &config,
         server,
@@ -45,4 +85,20 @@ async fn run() -> Result<(), String> {
         .map_err(|error| error.to_string());
     awaken_observability::shutdown();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_worker_args_rejects_missing_server_value() {
+        let err = parse_worker_args(
+            ["--config", "worker.toml", "--server"]
+                .into_iter()
+                .map(String::from),
+        )
+        .expect_err("trailing --server without URL must fail closed");
+        assert!(err.contains("--server"), "unexpected error: {err}");
+    }
 }

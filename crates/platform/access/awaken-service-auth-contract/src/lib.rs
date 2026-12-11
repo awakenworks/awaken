@@ -245,14 +245,23 @@ pub fn static_token_authenticator(
     )))
 }
 
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let mut diff = left.len() ^ right.len();
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        diff |= usize::from(a ^ b);
+    }
+    diff == 0
+}
+
 /// Match the exact private Bearer credential projected into both sides of one
 /// service boundary. Scheme matching is deliberately case-sensitive and the
-/// function fails closed for a missing or malformed header.
+/// function fails closed for a missing or malformed header using constant-time
+/// byte comparison.
 #[must_use]
 pub fn service_bearer_token_matches(authorization: Option<&[u8]>, expected: &str) -> bool {
     authorization
         .and_then(|value| value.strip_prefix(b"Bearer "))
-        .is_some_and(|actual| actual == expected.as_bytes())
+        .is_some_and(|actual| constant_time_eq(actual, expected.as_bytes()))
 }
 
 #[cfg(test)]

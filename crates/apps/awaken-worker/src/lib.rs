@@ -1356,20 +1356,22 @@ fn configured_container_acp_capability_source(
     )))
 }
 
-async fn start_admin_surface(admin_listen: Option<String>) -> Option<admin::WorkerAdminSurface> {
-    let admin_addr = admin_listen?;
-    match tokio::net::TcpListener::bind(&admin_addr).await {
-        Ok(listener) => {
-            eprintln!(
-                "awaken-worker admin surface on {admin_addr} (/readyz /metrics /admin/drain)"
-            );
-            Some(admin::WorkerAdminSurface::start(listener))
-        }
-        Err(error) => {
-            eprintln!("awaken-worker admin surface disabled (bind {admin_addr}: {error})");
-            None
-        }
-    }
+async fn start_admin_surface(
+    admin_listen: Option<String>,
+) -> Result<Option<admin::WorkerAdminSurface>, std::io::Error> {
+    let Some(admin_addr) = admin_listen else {
+        return Ok(None);
+    };
+    let listener = tokio::net::TcpListener::bind(&admin_addr)
+        .await
+        .map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!("awaken-worker admin surface bind {admin_addr} failed: {error}"),
+            )
+        })?;
+    eprintln!("awaken-worker admin surface on {admin_addr} (/readyz /metrics /admin/drain)");
+    Ok(Some(admin::WorkerAdminSurface::start(listener)))
 }
 
 impl WorkerNode {
@@ -1466,7 +1468,7 @@ impl WorkerNode {
         // Serve process liveness now; the same router remains unready until the
         // existing Supervisor and pool are installed below. Its guard also
         // closes the listener on every early return or unwind.
-        let admin_surface = start_admin_surface(self.admin_listen).await;
+        let admin_surface = start_admin_surface(self.admin_listen).await?;
         let mut shutdown = std::pin::pin!(shutdown);
         let mut backoff = startup_retry::StartupBackoff::new(&incarnation_id);
         let (registration_receipt, registration_started) = loop {
@@ -2073,5 +2075,20 @@ mod exhaustive {
                 tier == awaken_deployment_config::SandboxTier::K8s
             );
         }
+    }
+
+    #[tokio::test]
+    async fn start_admin_surface_fails_closed_when_port_is_occupied() {
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = occupied.local_addr().unwrap().to_string();
+        let err = start_admin_surface(Some(addr))
+            .await
+            .err()
+            .expect("occupied admin_listen must fail fast instead of disabling admin surface");
+        assert!(
+            err.to_string().contains("admin surface bind"),
+            "unexpected bind error: {err}"
+        );
+        drop(occupied);
     }
 }

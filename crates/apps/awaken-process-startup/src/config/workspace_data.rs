@@ -553,6 +553,9 @@ mod tests {
             },
             clock: clock.clone(),
         };
+        let drain_ctrl = crate::DrainController::new();
+        drain_ctrl.set_workspace_data_lease_guard(guard.clone());
+        assert!(drain_ctrl.is_ready(), "valid lease must report ready");
         let app = Router::new()
             .route("/effect", get(|| async { StatusCode::NO_CONTENT }))
             .layer(axum::middleware::from_fn_with_state(
@@ -579,6 +582,10 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE,
             "R2"
         );
+        assert!(
+            !drain_ctrl.is_ready(),
+            "R2: revoked workspace data lease must flip /readyz to unready"
+        );
         let mut expiring = lease();
         expiring["expires_at_ms"] = serde_json::json!(201);
         std::fs::write(lease_file.path(), serde_json::to_vec(&expiring).unwrap()).unwrap();
@@ -587,11 +594,16 @@ mod tests {
             StatusCode::NO_CONTENT,
             "R3"
         );
+        assert!(drain_ctrl.is_ready(), "R3: renewed lease restores /readyz");
         clock.set(201);
         assert_eq!(
             app.oneshot(request()).await.unwrap().status(),
             StatusCode::SERVICE_UNAVAILABLE,
             "R4"
+        );
+        assert!(
+            !drain_ctrl.is_ready(),
+            "R4: expired workspace data lease must flip /readyz to unready"
         );
     }
 }

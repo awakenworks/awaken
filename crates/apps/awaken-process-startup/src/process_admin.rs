@@ -110,6 +110,7 @@ pub struct DrainController {
     event_batch_cutover_validation: LeafRwLock<
         Option<Arc<awaken_session_application::SessionEventBatchCutoverValidationSource>>,
     >,
+    workspace_data_lease: LeafRwLock<Option<crate::config::WorkspaceDataLeaseGuard>>,
 }
 
 impl DrainController {
@@ -164,6 +165,13 @@ impl DrainController {
         *self.registration_health.write() = Some(health);
     }
 
+    pub(crate) fn set_workspace_data_lease_guard(
+        &self,
+        guard: crate::config::WorkspaceDataLeaseGuard,
+    ) {
+        *self.workspace_data_lease.write() = Some(guard);
+    }
+
     #[must_use]
     pub fn is_ready(&self) -> bool {
         !self.is_draining()
@@ -177,6 +185,11 @@ impl DrainController {
                 .read()
                 .as_ref()
                 .is_none_or(|health| health.snapshot().ready)
+            && self
+                .workspace_data_lease
+                .read()
+                .as_ref()
+                .is_none_or(|guard| guard.validate_now().is_ok())
     }
 
     fn readiness_decision(&self, database_ready: bool) -> bool {
@@ -486,6 +499,35 @@ pub fn with_process_admin(base: Router, ctrl: Arc<DrainController>) -> Router {
     // are frequent short polls and must not inflate the connection gauge (nor let
     // a /metrics scrape count itself).
     with_connection_metric(base, ctrl.clone()).merge(process_admin_router(ctrl))
+}
+
+/// Mount only read-only readiness (`/readyz`) on a public router without exposing
+/// unauthenticated mutating `/admin/drain` or `/metrics` endpoints.
+pub fn with_public_readiness_only(base: Router, ctrl: Arc<DrainController>) -> Router {
+    let readyz_router = Router::new()
+        .route("/readyz", get(readyz))
+        .with_state(ctrl.clone());
+    with_connection_metric(base, ctrl).merge(readyz_router)
+}
+
+/// Select the public-listener admin surface according to operating mode and
+/// whether a dedicated `admin_listen` port is configured.
+///
+/// In `mode = "server"` without `admin_listen`, mutating `/admin/drain` and
+/// `/metrics` are never exposed unauthenticated on the public business listener.
+pub fn attach_public_admin_surface(
+    base: Router,
+    ctrl: Arc<DrainController>,
+    mode: crate::config::OperatingMode,
+    has_admin_listen: bool,
+) -> Router {
+    if has_admin_listen {
+        with_connection_metric(base, ctrl)
+    } else if mode == crate::config::OperatingMode::Server {
+        with_public_readiness_only(base, ctrl)
+    } else {
+        with_process_admin(base, ctrl)
+    }
 }
 
 #[cfg(test)]
@@ -1099,5 +1141,60 @@ mod tests {
             }),
             "R2 pending domains are exported: {scrape}"
         );
+    }
+
+    #[tokio::test]
+    async fn server_mode_without_admin_listen_hides_drain_and_metrics_from_public_router() {
+        let ctrl = DrainController::new();
+        let server_public = attach_public_admin_surface(
+            Router::new().route("/ping", axum::routing::get(|| async { StatusCode::OK })),
+            ctrl.clone(),
+            crate::config::OperatingMode::Server,
+            false,
+        );
+        // /readyz remains reachable, while unauthenticated /admin/drain and /metrics are 404.
+        let ready = server_public
+            .clone()
+            .oneshot(HttpRequest::get("/readyz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(ready.status(), StatusCode::OK);
+        let drain_resp = server_public
+            .clone()
+            .oneshot(
+                HttpRequest::post("/admin/drain")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(drain_resp.status(), StatusCode::NOT_FOUND);
+        assert!(
+            !ctrl.is_draining(),
+            "public /admin/drain must not drain server"
+        );
+        let metrics_resp = server_public
+            .oneshot(HttpRequest::get("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(metrics_resp.status(), StatusCode::NOT_FOUND);
+
+        // Local single-port mode keeps /admin/drain for local operator workflows.
+        let local_public = attach_public_admin_surface(
+            Router::new(),
+            ctrl.clone(),
+            crate::config::OperatingMode::Local,
+            false,
+        );
+        let local_drain = local_public
+            .oneshot(
+                HttpRequest::post("/admin/drain")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(local_drain.status(), StatusCode::OK);
+        assert!(ctrl.is_draining());
     }
 }

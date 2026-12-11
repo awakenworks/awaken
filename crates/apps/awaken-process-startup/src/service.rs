@@ -452,6 +452,15 @@ pub(crate) fn attach_colocated_local_transport(
     Ok(())
 }
 
+/// Whether this server deployment owns local SQLite files under `data_layout.root()`
+/// that must be fenced with `.awaken-instance.lock` against concurrent offline
+/// `awaken data` operations (BP-4).
+pub(crate) fn deployment_uses_local_sqlite(deployment: &ResolvedDeployment) -> bool {
+    deployment.runtime.store == awaken_deployment_config::StoreKind::Sqlite
+        || deployment.runtime.dispatch_backend == awaken_deployment_config::DispatchBackend::Sqlite
+        || !deployment.resources.is_shared()
+}
+
 async fn serve_resolved(
     deployment: ResolvedDeployment,
     seal_key: Option<[u8; 32]>,
@@ -464,6 +473,7 @@ async fn serve_resolved(
     installations: crate::installation_binding::PreparedDeploymentInstallations,
     clock: std::sync::Arc<dyn awaken_time::WallClock>,
 ) -> Result<(), String> {
+    let mut colocated_lock_held = false;
     let process = match role {
         ServiceRole::AllInOne => {
             let (managed, mut coordinator) = all_in_one_services.unwrap_or_default();
@@ -473,6 +483,7 @@ async fn serve_resolved(
                 &mut coordinator,
                 clock.clone(),
             )?;
+            colocated_lock_held = coordinator.worker_transport_override.is_some();
             crate::deployment_process::prepare_runtime_process_with_coordinator_services_and_installations(
                 &deployment,
                 Some(seal_key.as_ref().expect("AllInOne owns Control seal key")),
@@ -509,6 +520,20 @@ async fn serve_resolved(
             .await?
         }
     };
+    let _sqlite_instance_lock =
+        if !colocated_lock_held && deployment_uses_local_sqlite(&deployment) {
+            Some(
+                crate::FileLockedInstanceAuthority::acquire(deployment.data_layout.root())
+                    .map_err(|error| {
+                        format!(
+                            "instance_lock_held: another Awaken process already owns {}: {error}",
+                            deployment.data_layout.root().display()
+                        )
+                    })?,
+            )
+        } else {
+            None
+        };
     serve_prepared_process(deployment, role, process, prepared_worker).await
 }
 
@@ -528,23 +553,28 @@ async fn serve_prepared_process(
     ));
     let private_app = process.private_router;
     let (public_app, private_app) = match deployment.workspace_data_lease_guard.clone() {
-        Some(guard) => (
-            public_app.layer(axum::middleware::from_fn_with_state(
-                guard.clone(),
-                crate::config::enforce_workspace_data_lease,
-            )),
-            private_app.layer(axum::middleware::from_fn_with_state(
-                guard,
-                crate::config::enforce_workspace_data_lease,
-            )),
-        ),
+        Some(guard) => {
+            controller.set_workspace_data_lease_guard(guard.clone());
+            (
+                public_app.layer(axum::middleware::from_fn_with_state(
+                    guard.clone(),
+                    crate::config::enforce_workspace_data_lease,
+                )),
+                private_app.layer(axum::middleware::from_fn_with_state(
+                    guard,
+                    crate::config::enforce_workspace_data_lease,
+                )),
+            )
+        }
         None => (public_app, private_app),
     };
     let _active_streams_gauge = crate::register_active_streams_gauge(controller.clone());
-    let public_app = match &deployment.admin_listen {
-        Some(_) => crate::with_connection_metric(public_app, controller.clone()),
-        None => crate::with_process_admin(public_app, controller.clone()),
-    };
+    let public_app = crate::attach_public_admin_surface(
+        public_app,
+        controller.clone(),
+        deployment.mode,
+        deployment.admin_listen.is_some(),
+    );
     let public_app = public_app.layer(axum::middleware::from_fn(awaken_observability::trace_http));
     let public_app = crate::mount_console_with_navigation(
         public_app,
@@ -664,14 +694,14 @@ async fn serve_prepared_process(
             .shutdown(std::time::Duration::from_secs(10))
             .await
             .map_err(|error| error.to_string());
-        server_result?;
-        drain_result?;
         if let Some(failure) = observed_failure.lock().take() {
             return Err(format!(
                 "critical process task `{}` stopped: {}",
                 failure.task, failure.cause
             ));
         }
+        server_result?;
+        drain_result?;
         return Ok(());
     };
 
@@ -728,11 +758,11 @@ async fn serve_prepared_process(
         }
         failure = service_lifecycle.wait_for_failure() => {
             let _ = worker_shutdown_tx.send(Some(awaken_worker_contract::WorkerShutdown::Prompt));
-            finish_local_worker_before_surfaces(
+            let _ = finish_local_worker_before_surfaces(
                 async { local_worker_result((&mut worker).await) },
                 &mut server,
                 server_shutdown_tx.take().expect("one surface shutdown owner"),
-            ).await?;
+            ).await;
             let failure = failure.expect("process task wait ends only for failure before cancellation");
             Err(format!(
                 "critical process task `{}` stopped: {}",
