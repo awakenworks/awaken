@@ -12,6 +12,11 @@ import { HttpAgent } from '@ag-ui/client';
 import Anthropic from '@anthropic-ai/sdk';
 import { DefaultChatTransport } from 'ai';
 import {
+  createAwakenServerClient,
+  createClientTokenHandler,
+} from '../packages/server/dist/index.js';
+import { createClientTokenProvider } from '../packages/client-auth/dist/index.js';
+import {
   deploymentEnv,
   pass,
   readIdentityFile,
@@ -196,10 +201,14 @@ function agUiAgent(base, threadId, token) {
 
 async function main() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'awaken-app-auth-e2e-'));
+  const adminTokenPath = path.join(dir, 'identity', 'admin-token');
   const upstream = await startUpstream('default');
   const env = {
     ...deploymentEnv(dir, { identityMode: 'self-managed', controlSealKey: SEAL_KEY }),
-    ...realServerEnv('default', upstream, { mode: 'management' }),
+    ...realServerEnv('default', upstream, {
+      mode: 'management',
+      modelUpstream: { authTokenFile: adminTokenPath },
+    }),
   };
   const { server, baseUrl: base } = spawnServer('management', PORT, env);
   try {
@@ -452,6 +461,94 @@ async function main() {
     );
     assert.equal(response.status, 401);
     pass('revocation immediately invalidates the application token');
+
+    // Native one-step client-tokens + @awaken/server BFF + @awaken/client-auth
+    // auto-renewal + backend-only sandbox suspend against the live Awaken process.
+    const serverSdk = createAwakenServerClient({ baseUrl: base, apiKey: serviceToken });
+    const sessionStore = new Map();
+    let latestMintedId = '';
+    const bffHandler = createClientTokenHandler({
+      client: serverSdk,
+      authorize: (_req, { externalThreadId }) => {
+        const existing = sessionStore.get(externalThreadId);
+        return existing
+          ? { sessionId: existing }
+          : {
+              createSession: { agent: 'assistant', title: 'native client-token e2e' },
+              idempotencyKey: `e2e:${externalThreadId}:init`,
+            };
+      },
+      onSessionCreated: ({ externalThreadId, sessionId, token }) => {
+        sessionStore.set(externalThreadId, sessionId);
+        latestMintedId = token.id;
+      },
+    });
+    const nativeThreadId = `native-${process.pid}`;
+    const bffUrl = 'https://app.invalid/api/awaken/token';
+    const provider = createClientTokenProvider({
+      tokenEndpoint: bffUrl,
+      awakenBaseUrl: base,
+      externalThreadId: nativeThreadId,
+      fetch: async (input, init) => {
+        const href = input instanceof Request ? input.url : String(input);
+        if (href === bffUrl) {
+          return bffHandler(new Request(href, init));
+        }
+        return fetch(input, init);
+      },
+    });
+
+    // 1. Official Vercel AI SDK Chat via @awaken/client-auth auto-renewing transport
+    const nativeGrant = await provider.getGrant();
+    const nativeSessionId = sessionStore.get(nativeThreadId);
+    assert.ok(nativeSessionId?.startsWith('sesn_'), '1-step client-token creates Session without env_local');
+    const nativeChat = new Chat({
+      id: nativeThreadId,
+      transport: new DefaultChatTransport(await provider.aiSdkTransportOptions()),
+    });
+    await nativeChat.sendMessage({ text: 'native one-step ai-sdk turn' });
+    assert.match(assistantText(nativeChat), /native one-step ai-sdk turn/);
+
+    // 2. Official AG-UI HttpAgent shares the same Session via auto-renewing fetch
+    const nativeAgUi = new HttpAgent(await provider.agUiAgentOptions());
+    nativeAgUi.messages = [
+      { id: `native-ag-${process.pid}`, role: 'user', content: 'native one-step ag-ui turn' },
+    ];
+    const nativeAgRun = await nativeAgUi.runAgent();
+    assert.match(agUiAssistantText(nativeAgRun), /native one-step ag-ui turn/);
+    const nativeHistory = await provider.readMessages('ag-ui');
+    assert.ok(nativeHistory.length >= 2, 'committed history spans AI SDK + AG-UI on one Session');
+
+    // 3. Browser token is refused on backend-only routes; backend suspend works cleanly
+    const badClientTokens = await request(
+      base,
+      'POST',
+      '/v1/awaken/client-tokens',
+      { external_thread_id: 'nope', session_id: nativeSessionId },
+      nativeGrant.access_token,
+    );
+    assert.equal(badClientTokens.status, 401, 'browser token cannot mint client tokens');
+    const badSuspend = await request(
+      base,
+      'POST',
+      `/v1/awaken/sessions/${nativeSessionId}/sandbox/suspend`,
+      undefined,
+      nativeGrant.access_token,
+    );
+    assert.equal(badSuspend.status, 401, 'browser token cannot suspend sandboxes');
+    const suspendResult = await serverSdk.suspendSandbox(nativeSessionId).catch((err) => err);
+    assert.ok(
+      suspendResult?.sandboxState === 'unmaterialized'
+        || suspendResult?.sandboxState === 'hibernated'
+        || suspendResult?.status === 409,
+      `backend sandbox suspend returns typed state or 409 on non-checkpoint env: ${suspendResult}`,
+    );
+
+    // 4. Server-side revocation triggers live 401 -> BFF silent re-issuance -> 200 recovery
+    await serverSdk.revokeClientToken(latestMintedId);
+    const recoveredHistory = await provider.readMessages('ai-sdk');
+    assert.ok(recoveredHistory.length >= 2, '401 auto-renewal recovers transparently via BFF');
+    pass('native /v1/awaken/client-tokens + @awaken/server + @awaken/client-auth E2E verified');
 
     console.log('E2E PASS: service-key -> Managed Session -> bound application-token -> AI SDK + AG-UI.');
   } finally {

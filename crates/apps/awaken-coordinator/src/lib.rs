@@ -29,6 +29,7 @@ pub mod application_access;
 pub mod application_access_store;
 mod artifact_publication;
 mod browser_cors;
+pub mod client_tokens;
 pub mod console;
 pub mod control_service_boundary;
 mod coordinator_component;
@@ -42,6 +43,7 @@ mod session_credential_rollout_tests;
 mod session_dispatch_reads;
 pub use session_dispatch_reads::session_run_dispatch_reads;
 mod session_routes;
+mod session_sandbox_control;
 #[cfg(test)]
 mod test_session_fixture;
 pub use credential_rollout_delivery::{

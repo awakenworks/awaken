@@ -92,7 +92,7 @@ pub fn router(store: Arc<ApplicationAccessStore>, sessions: Arc<dyn SessionRepos
 
 /// The Workspace the trusted edge (IAM, workspace path, or the single
 /// composition-root stamp) already resolved.
-struct RequiredWorkspaceScope(String);
+pub(crate) struct RequiredWorkspaceScope(pub(crate) String);
 
 impl<S> axum::extract::FromRequestParts<S> for RequiredWorkspaceScope
 where
@@ -242,7 +242,7 @@ pub async fn issue_application_access(
     })
 }
 
-fn issuance_problem(error: ApplicationAccessIssuanceError) -> Response {
+pub(crate) fn issuance_problem(error: ApplicationAccessIssuanceError) -> Response {
     match error {
         ApplicationAccessIssuanceError::Invalid(detail) => {
             problem(StatusCode::UNPROCESSABLE_ENTITY, detail)
@@ -262,17 +262,16 @@ fn issuance_problem(error: ApplicationAccessIssuanceError) -> Response {
     }
 }
 
-async fn revoke(
-    State(state): State<ApplicationTokenState>,
-    RequiredWorkspaceScope(workspace_id): RequiredWorkspaceScope,
-    Path(id): Path<String>,
+pub(crate) async fn revoke_token(
+    store: &ApplicationAccessStore,
+    workspace_id: &str,
+    id: &str,
 ) -> Response {
-    match state
-        .store
+    match store
         .revoke(
-            &workspace_id,
-            &id,
-            awaken_time::WallClockExt::now_ms(state.store.clock().as_ref()),
+            workspace_id,
+            id,
+            awaken_time::WallClockExt::now_ms(store.clock().as_ref()),
         )
         .await
     {
@@ -293,7 +292,15 @@ async fn revoke(
     }
 }
 
-fn validate(request: &CreateApplicationToken) -> Result<(), &'static str> {
+async fn revoke(
+    State(state): State<ApplicationTokenState>,
+    RequiredWorkspaceScope(workspace_id): RequiredWorkspaceScope,
+    Path(id): Path<String>,
+) -> Response {
+    revoke_token(state.store.as_ref(), &workspace_id, &id).await
+}
+
+pub(crate) fn validate(request: &CreateApplicationToken) -> Result<(), &'static str> {
     if request.expires_in_seconds == 0
         || request.expires_in_seconds > APPLICATION_ACCESS_MAX_TTL_SECONDS
     {
@@ -335,7 +342,7 @@ fn validate(request: &CreateApplicationToken) -> Result<(), &'static str> {
     .validate()
 }
 
-fn problem(status: StatusCode, detail: impl Into<String>) -> Response {
+pub(crate) fn problem(status: StatusCode, detail: impl Into<String>) -> Response {
     (
         status,
         Json(serde_json::json!({

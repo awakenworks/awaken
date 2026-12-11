@@ -33,8 +33,8 @@ export type ProtocolId = typeof PROTOCOLS[number]["id"];
  * existing Console / Managed SDK oracle declarations. */
 export const PROTOCOL_CLIENT_PACKAGES: Record<ProtocolId, readonly string[]> = {
   managed: ["@anthropic-ai/sdk"],
-  "ai-sdk": ["@anthropic-ai/sdk", "ai"],
-  "ag-ui": ["@anthropic-ai/sdk", "@ag-ui/client"],
+  "ai-sdk": ["ai"],
+  "ag-ui": ["@ag-ui/client"],
   a2a: ["@a2a-js/sdk"],
   mcp: ["@modelcontextprotocol/sdk"],
 };

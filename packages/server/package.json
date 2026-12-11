@@ -1,0 +1,28 @@
+{
+  "name": "@awaken/server",
+  "version": "0.1.0",
+  "description": "Server-only Awaken BFF SDK for issuing short-lived client tokens and controlling Session sandboxes.",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "files": [
+    "dist",
+    "README.md",
+    "TESTING.md"
+  ],
+  "exports": {
+    ".": {
+      "browser": "./dist/browser-refusal.js",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "pnpm build && node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

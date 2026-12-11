@@ -415,7 +415,7 @@ pub async fn build_coordinator_component(
     };
     let work_session_access = awaken_protocol_managed::ManagedWorkSessionAccess::new(
         environments.session_access(),
-        managed_state,
+        managed_state.clone(),
     );
     let management_router = management_router(
         &deployment_application,
@@ -423,6 +423,7 @@ pub async fn build_coordinator_component(
         &dream_application,
         &application_access,
         sessions,
+        managed_state,
         default_workspace,
     );
 
@@ -457,6 +458,7 @@ fn management_router(
     dreams: &Arc<awaken_dream_application::DreamApplication>,
     application_access: &Arc<ApplicationAccessStore>,
     sessions: Arc<dyn SessionRepository>,
+    managed_state: Arc<ManagedState>,
     workspace: String,
 ) -> Router {
     let managed = awaken_protocol_managed::with_managed_response_context(
@@ -474,7 +476,12 @@ fn management_router(
             .merge(awaken_protocol_awaken::dream_policy_router(dreams.clone()))
             .merge(crate::application_access::router(
                 application_access.clone(),
+                sessions.clone(),
+            ))
+            .merge(crate::client_tokens::router(
+                application_access.clone(),
                 sessions,
+                managed_state,
             )),
         workspace,
     )

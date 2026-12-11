@@ -100,6 +100,7 @@ pub(super) const ROUTE_POLICIES: &[RoutePolicyDescriptor] = &[
         RouteFamilyPolicy::TokenAdmin,
     ),
     RoutePolicyDescriptor::hosted_runtime("/v1/application-access-tokens", HOSTED_RUN_POLICY),
+    RoutePolicyDescriptor::hosted_runtime("/v1/awaken/client-tokens", HOSTED_RUN_POLICY),
     RoutePolicyDescriptor::control(
         "/v1/config/credentials",
         RouteFamilyPolicy::Scoped {

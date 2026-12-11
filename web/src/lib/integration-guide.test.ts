@@ -84,13 +84,13 @@ describe("one protocol guide and coding-prompt projection",()=>{
   });
 
   it.each(PROTOCOLS)("$id carries its exact canonical companion source without another setup",method=>{
-    // DT-BUNDLE S1 Managed/app example imports the original support module ->
+    // DT-BUNDLE S1 Managed example imports the original support module ->
     // page copy, downloaded bundle and standalone coding prompt include that
-    // same real source. S2 A2A/MCP -> no unrelated dependency. No private npm
-    // package, mutable remote lookup or invented Client/Session code is needed.
+    // same real source. S2 AI SDK / AG-UI (native /v1/awaken/client-tokens)
+    // and A2A/MCP -> zero @anthropic-ai/sdk or support.mjs dependency.
     const guide=context(method.id),support=sdkSupportSource(method.id);
     const md=integrationMarkdown(guide),prompt=integrationPrompt(guide);
-    if(["managed","ai-sdk","ag-ui"].includes(method.id)) {
+    if(method.id==="managed") {
       expect(support).toBeTruthy();
       expect(support).toContain("export async function openManagedSession");
       expect(md).toContain(`### support.mjs\n\n\`\`\`js\n\n${support}`);
@@ -152,9 +152,19 @@ describe("one protocol guide and coding-prompt projection",()=>{
       // DT-AUTH A1 denied caller -> zero issuance HTTP. A2 allowed caller +
       // exact existing relation -> one narrow token for that protocol/binding,
       // including on renewal, never Session creation or browser-supplied ids.
-      const requests:Record<string,unknown>[]=[];
+      const requests:{url:string;body:Record<string,unknown>}[]=[];
       const run=new AsyncFunction("fetch",strip(applicationAuthorizationExample(protocol))+"\nreturn createAwakenAuthorizer;");
-      const create=await run(async(_url:string,init:RequestInit)=>{requests.push(JSON.parse(String(init.body)));return Response.json({access_token:"inert-short-token",expires_at:"2099-01-01T00:00:00Z"});}); // awaken-allow(secret): controlled short-token fixture
+      const create=await run(async(url:string|URL,init:RequestInit)=>{
+        requests.push({url:new URL(String(url)).pathname,body:JSON.parse(String(init.body))});
+        return Response.json({
+          access_token:"inert-short-token", // awaken-allow(secret): controlled short-token fixture
+          expires_at:"2099-01-01T00:00:00Z",
+          session_id:"session-exact",
+          thread_id:"thread-exact",
+          agent_id:"reviewer",
+          endpoints:{ai_sdk:"/v1/ai-sdk/threads/thread-exact/runs",ag_ui:"/v1/ag-ui"},
+        });
+      });
       const authorize=create({baseURL:"https://agents.example.test",serviceKey:"inert-backend-key",resolveAuthorizedConversation:async(caller:string,id:string)=>{
         expect(caller).toBe("authenticated-user");expect(id).toBe("conversation-owned");
         return allowed?{sessionId:"session-exact",threadId:"thread-exact",agentId:"reviewer"}:undefined;
@@ -162,8 +172,11 @@ describe("one protocol guide and coding-prompt projection",()=>{
       if(!allowed)await expect(authorize("authenticated-user","conversation-owned")).rejects.toThrow("denied");
       else {
         const grant=await authorize("authenticated-user","conversation-owned");
-        expect(requests).toEqual([{protocols:[protocol],operations:["thread.run","thread.messages.read"],thread_bindings:[{external_thread_id:"thread-exact",managed_session_id:"session-exact"}],expires_in_seconds:900}]);
-        expect(grant).toMatchObject({thread_id:"thread-exact",agent_id:"reviewer"});
+        expect(requests).toEqual([{
+          url:"/v1/awaken/client-tokens",
+          body:{external_thread_id:"thread-exact",session_id:"session-exact",protocols:[protocol],operations:["thread.run","thread.messages.read"],expires_in_seconds:900},
+        }]);
+        expect(grant).toMatchObject({session_id:"session-exact",thread_id:"thread-exact",agent_id:"reviewer"});
         expect(JSON.stringify(grant)).not.toContain("backend-key");
       }
       expect(requests).toHaveLength(allowed?1:0);
@@ -343,9 +356,11 @@ describe("application-neutral starter contract", () => {
     const prompt = applicationStarterPrompt(locale, "https://agents.example.test///");
     expect(prompt).toContain("https://agents.example.test");
     expect(prompt).not.toContain("https://agents.example.test///");
+    expect(prompt).toContain("/v1/awaken/client-tokens");
     expect(prompt).toContain("/v1/sessions");
     expect(prompt).toContain("/v1/application-access-tokens");
     expect(prompt).toContain("/v1/ai-sdk/threads");
+    expect(prompt).toContain("/sandbox/suspend");
     expect(prompt).toContain("SKILL.md");
     expect(prompt).toContain("user.tool_confirmation");
     expect(Buffer.byteLength(prompt, "utf8")).toBeLessThan(16_384);

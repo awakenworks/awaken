@@ -21,13 +21,15 @@
 
 ## 2. 精确 API 与请求头契约（严禁编造路径或字段名）
 
-> **请求头铁律**：以下 4 组 `anthropic-beta` 头**严格互斥，绝不混拼**；Control API、`/v1/application-access-tokens`、`/v1/ai-sdk/*`、`/v1/deployments` **不需要**任何 `anthropic-beta` 头。
+> **请求头铁律**：以下 4 组 `anthropic-beta` 头**严格互斥，绝不混拼**；Control API、`/v1/awaken/*`、`/v1/application-access-tokens`、`/v1/ai-sdk/*`、`/v1/ag-ui*`、`/v1/deployments` **不需要**任何 `anthropic-beta` 头。
 
 | 路由家族 | 精确路径 | `anthropic-beta` 头 |
 | --- | --- | --- |
 | 控制面（Agent 配置/发布） | `PUT /v1/config/agents/:id`<br>`POST /v1/config/agents/:id/publish`<br>`PUT /v1/config/agents/:id/resources` | **无** |
-| 短期浏览器令牌 | `POST /v1/application-access-tokens` | **无** |
-| 前端 AI SDK 协议入口 | `GET /v1/ai-sdk/threads/:tid/messages`<br>`POST\|DELETE /v1/ai-sdk/threads/:tid/runs` | **无** |
+| **原生浏览器令牌（推荐）** | `POST /v1/awaken/client-tokens`（一步建/绑会话+签令牌）<br>`DELETE /v1/awaken/client-tokens/:id`（吊销） | **无** |
+| 显式休眠沙箱（仅服务端） | `POST /v1/awaken/sessions/:sid/sandbox/suspend` | **无** |
+| 底层批量浏览器令牌 | `POST /v1/application-access-tokens`（兼容/多绑定） | **无** |
+| 前端 AI SDK / AG-UI 入口 | `GET /v1/ai-sdk/threads/:tid/messages`<br>`POST\|DELETE /v1/ai-sdk/threads/:tid/runs`<br>`POST /v1/ag-ui` | **无** |
 | 定时部署（Cron） | `POST /v1/deployments`<br>`POST /v1/deployments/:id/run` | **无** |
 | Managed Sessions & 审批 | `POST /v1/sessions`（**不存在** `/v1/managed_sessions` 或 `/v1/threads`）<br>`GET\|POST /v1/sessions/:sid/events` | `managed-agents-2026-04-01` |
 | 文件上传/下载 | `POST /v1/files`、`GET /v1/files/:fid/content` | `files-api-2025-04-14` |
@@ -63,53 +65,56 @@
 ```
 > 注意：若不启用插件，`plugins` 必须为 `[]`、`plugin_config` 为 `{}`。
 
-#### (B) 创建持久会话（`POST /v1/sessions`，带 `anthropic-beta: managed-agents-2026-04-01`）
+#### (B) 推荐：一步签发浏览器令牌与会话（`POST /v1/awaken/client-tokens`，无 `anthropic-beta`）
+首轮懒建会话（带 `Idempotency-Key` 请求头；`environment_id` 可省略以使用默认 Environment）：
 ```json
 {
-  "agent": "my-agent-id",
-  "environment_id": "env_local",
-  "title": "会话标题"
-}
-```
-> 返回 `{ "id": "sesn_..." }`。**无需调任何 `/v1/threads` 接口**：`external_thread_id` 是业务后端自己生成的稳定字符串（如 `thr_${conversationId}`），在签发短期令牌时与 `managed_session_id` 一对一绑定。
-
-#### (C) 签发 300 秒浏览器令牌（`POST /v1/application-access-tokens`，无 `anthropic-beta`）
-```json
-{
-  "protocols": ["ai-sdk"],
+  "external_thread_id": "thr_conv_1",
+  "create_session": { "agent": "my-agent-id", "title": "会话标题" },
+  "protocols": ["ai-sdk", "ag-ui"],
   "operations": ["thread.run", "thread.messages.read"],
-  "thread_bindings": [{
-    "external_thread_id": "thr_conv_1",
-    "managed_session_id": "sesn_..."
-  }],
-  "expires_in_seconds": 300
+  "expires_in_seconds": 900
 }
 ```
-> 返回 `{ "access_token": "...", "expires_at": "..." }`；BFF 返回给浏览器时必须带 `Cache-Control: no-store`。
+已有会话或续期（改传 `session_id`，绝不重复建会话）：
+```json
+{
+  "external_thread_id": "thr_conv_1",
+  "session_id": "sesn_...",
+  "protocols": ["ai-sdk", "ag-ui"],
+  "operations": ["thread.run", "thread.messages.read"],
+  "expires_in_seconds": 900
+}
+```
+> 返回 `{ "token_id", "access_token", "expires_at", "session_id", "thread_id", "agent_id", "endpoints": { "ai_sdk", "ag_ui", "messages", "stop" } }`；BFF 返回浏览器必带 `Cache-Control: no-store`。浏览器令牌访问 `/v1/awaken/client-tokens` 或 `/v1/awaken/sessions/:sid/sandbox/suspend` 会被服务端直接拒绝（`401`）。
+
+#### (C) 底层会话与批量令牌（`POST /v1/sessions` + `POST /v1/application-access-tokens`）
+当服务端直接通过 `@anthropic-ai/sdk` 管理 Session（`anthropic-beta: managed-agents-2026-04-01`，`environment_id` 可选）或需单令牌绑定多会话时使用；**不存在 `/v1/threads` 端点**。服务端可调用 `POST /v1/awaken/sessions/:sid/sandbox/suspend` 提前休眠沙箱（下次发消息自动恢复）。
 
 ---
 
 ## 3. 核心 BFF 安全边界（最小可拷贝参考，Node 22 原生 `fetch`）
 
 ```js
-// 1) POST /api/connection：校验同源 Origin + 业务用户权限后签发 300s 短期令牌
+// 1) POST /api/connection：校验同源 Origin + 业务用户权限后签发短期令牌（也可直接使用 @awaken/server）
 if (req.headers.origin && req.headers.origin !== `http://${req.headers.host}`) {
   return res.status(403).json({ error: 'Foreign origin' });
 }
-const r = await fetch(`${AWAKEN_BASE_URL}/v1/application-access-tokens`, {
+const r = await fetch(`${AWAKEN_BASE_URL}/v1/awaken/client-tokens`, {
   method: 'POST',
   headers: { Authorization: `Bearer ${AWAKEN_API_KEY}`, 'content-type': 'application/json' },
   body: JSON.stringify({
+    external_thread_id: conv.external_thread_id,
+    session_id: conv.managed_session_id,
     protocols: ['ai-sdk'],
     operations: ['thread.run', 'thread.messages.read'],
-    thread_bindings: [{ external_thread_id: conv.external_thread_id, managed_session_id: conv.managed_session_id }],
-    expires_in_seconds: 300,
+    expires_in_seconds: 900,
   }),
 });
 if (!r.ok) return res.status(502).json({ error: 'Token issuance failed' });
 const grant = await r.json();
 res.setHeader('Cache-Control', 'no-store');
-res.json({ access_token: grant.access_token, expires_at: grant.expires_at, thread_id: conv.external_thread_id });
+res.json({ access_token: grant.access_token, expires_at: grant.expires_at, thread_id: grant.thread_id, endpoints: grant.endpoints });
 
 // 2) 窄同源流式代理：仅放行 GET .../messages 与 POST|DELETE .../runs，严禁回退注入 AWAKEN_API_KEY
 // 匹配 /awaken/v1/ai-sdk/threads/:tid/:resource

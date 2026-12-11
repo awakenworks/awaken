@@ -93,9 +93,9 @@ pub use routes::{
     run_evidence_at, session_timeline, submit_profiled_session_run, tunnels_router,
 };
 pub use state::{
-    AdmittedPrivateSessionRequest, COMMITTED_PREFIX_READ_CONFLICT, ManagedRequestState,
-    ManagedState, SessionEventSubscription, StateError, admitted_private_session_view,
-    managed_session_id_from_idempotency,
+    AdmittedPrivateSessionRequest, COMMITTED_PREFIX_READ_CONFLICT, ClientSessionCreate,
+    ManagedRequestState, ManagedState, SessionEventSubscription, StateError,
+    admitted_private_session_view, create_client_session, managed_session_id_from_idempotency,
 };
 pub use tunnel::{ManagedTunnelApplication, ManagedTunnelApplicationError, ManagedTunnelScope};
 pub use work_session_access::{ManagedWorkSessionAccess, work_session_guard};

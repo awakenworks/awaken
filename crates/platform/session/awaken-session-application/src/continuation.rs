@@ -98,9 +98,9 @@ impl From<SessionEnvironmentTransitionError> for SessionContinuationError {
 /// component that reprojects a Resident Environment locally, and the Session
 /// Work projection a Worker-placed suspend runs under.
 pub struct SessionContinuations {
-    mutations: Arc<crate::SessionMutations>,
+    pub(crate) mutations: Arc<crate::SessionMutations>,
     placement: awaken_session_execution_contract::SessionPlacementRoles,
-    realizations: Arc<crate::SessionRealizations>,
+    pub(crate) realizations: Arc<crate::SessionRealizations>,
     work_assignments: Arc<crate::SessionWorkAssignments>,
 }
 

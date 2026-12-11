@@ -293,6 +293,37 @@ impl SessionEnvironmentOperations<'_> {
         )
     }
 
+    /// Commit an explicit backend suspend intent (Resident to Quiescing) over
+    /// the same `transition_environment` kernel without waiting for the idle
+    /// timer, then apply the canonical `begin_suspend_at` law.
+    pub fn begin_explicit_suspend_at(
+        &mut self,
+        workspace_id: &str,
+        started_at_unix_ms: u64,
+    ) -> Result<&SessionEnvironmentOperation, SessionEnvironmentTransitionError> {
+        let intent = SessionEnvironmentStep::Suspending(SuspendPhase::Quiescing);
+        if self.aggregate.state.environment.step() != intent {
+            let decision = transition_environment(
+                SessionEnvironmentFacts::project_explicit_suspend(
+                    &self.aggregate.state,
+                    started_at_unix_ms,
+                ),
+                SessionEnvironmentEvent::AdvanceContinuation,
+            )?;
+            if decision.next() != intent {
+                return Err(SessionEnvironmentRejection::WrongStep.into());
+            }
+        }
+        let activity_epoch = self.aggregate.state.activity_epoch;
+        self.aggregate.state.environment.begin_suspend_at(
+            workspace_id,
+            &self.aggregate.state.session_id,
+            activity_epoch,
+            self.aggregate.state.realization.clone(),
+            started_at_unix_ms,
+        )
+    }
+
     /// Apply the canonical SessionEnvironmentState::record_quiescence law.
     pub fn record_quiescence(
         &mut self,

@@ -945,6 +945,37 @@ impl SessionEnvironmentFacts {
         Self::project(session, now_unix_ms, asserted)
     }
 
+    /// Project the facts for an explicit backend suspend command: identical to
+    /// [`Self::project_continuation`], except that an eligible Resident binding
+    /// whose frozen policy enables `CheckpointAndRelease` and whose generation
+    /// has not expired is immediately due without waiting for the idle timer.
+    /// Terminality, lease standing, execution idleness, open activities, memory
+    /// evidence, and generation checks remain unchanged.
+    #[must_use]
+    pub fn project_explicit_suspend(
+        session: &crate::state::PersistedSession,
+        now_unix_ms: u64,
+    ) -> Self {
+        let mut facts = Self::project_continuation(session, now_unix_ms);
+        if let SessionEnvironmentState::Resident {
+            effect_id: Some(_),
+            generation: Some(generation),
+            ..
+        } = &session.environment
+        {
+            let policy = session
+                .frozen_baseline()
+                .map(|baseline| &baseline.environment.idle_retention);
+            if policy.is_some_and(|policy| {
+                policy.mode == crate::state::SandboxIdleRetentionMode::CheckpointAndRelease
+            }) && !generation.expired_at(now_unix_ms)
+            {
+                facts.suspend_due = true;
+            }
+        }
+        facts
+    }
+
     /// The lifecycle supervisor's continuation hint, read from the
     /// aggregate's own decision: whether `AdvanceContinuation`, projected at
     /// `now`, instructs an effect. A refusal is not work; the root re-enters

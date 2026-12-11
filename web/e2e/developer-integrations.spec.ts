@@ -62,9 +62,9 @@ for(const [protocol,library,client] of [
   await page.goto(`/w/default/protocols?agent=entry-reviewer&version=7&environment=env%2Ftest#protocol-${protocol}`);
   await expect(page.getByRole("region",{name:"Install dependencies",exact:true})).toContainText(library);
   await expect(page.locator(".protocol-example pre")).toContainText(client);
-  // Session creation moved into this actual companion. Verify full visible,
-  // copied and downloaded bytes instead of a fake entry sessions.create token.
-  const support = ["managed","ai-sdk","ag-ui"].includes(protocol)
+  // Managed Agents owns the support.mjs companion; AI SDK and AG-UI use
+  // native POST /v1/awaken/client-tokens without @anthropic-ai/sdk.
+  const support = protocol === "managed"
     ? await readFile(new URL("../../examples/application/support.mjs", import.meta.url), "utf8") : undefined;
   if (support) {
     const companion = page.locator(`#protocol-${protocol} details`).filter({ has: page.locator("summary").filter({ hasText: /^support\.mjs$/ }) });
@@ -159,7 +159,7 @@ test("one guide hands the exact publication, environment and protocol to the exi
   await expect(page.getByRole("region", { name: "Managed Agents", exact: true })).toHaveCount(0);
   await expect(page.getByRole("combobox", { name: "Published version", exact: true })).toHaveValue("7");
   await expect(page.locator(".protocol-example pre.code-block")).toContainText('"version":7');
-  await expect(page.locator(".protocol-example pre.code-block")).toContainText('environmentId: "env/test"');
+  await expect(page.locator(".protocol-example pre.code-block")).toContainText('environmentId = "env/test"');
   await page.getByRole("link", { name: "Verify this version", exact: true }).click();
   const workbench = page.getByRole("dialog", { name: "Try run", exact: true });
   await expect(workbench.getByRole("button", { name: "Published version", exact: true })).toHaveAttribute("aria-pressed", "true");

@@ -418,7 +418,9 @@ fn runtime_protocol_adapters_use_the_existing_hosted_run_namespace() {
         "/v1/awaken/sessions/session-1/runs/run-1/resume",
         "/v1/awaken/sessions/session-1/runs/run-1/cancel",
         "/v1/awaken/sessions/session-1/runs/run-1/inputs",
+        "/v1/awaken/sessions/session-1/sandbox/suspend",
         "/v1/application-access-tokens/token-1",
+        "/v1/awaken/client-tokens/token-1",
     ] {
         for method in [Method::GET, Method::HEAD] {
             assert_eq!(actions(&method, path), (RUN_READ, WORKSPACE_READ));

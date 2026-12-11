@@ -1015,6 +1015,266 @@ async fn due_idle_environment_suspends_once_in_order() {
 }
 
 #[tokio::test]
+async fn explicit_suspend_hibernates_before_idle_deadline_and_auto_restores_on_next_turn() {
+    // Cause/effect decision table for explicit backend suspend:
+    // E1 Resident idle session BEFORE its idle timer expires -> passive reconcile
+    //    stays Resident (0 effects), while request_environment_suspend immediately
+    //    drives Quiesce -> Checkpoint -> PrepareSourceRelease -> DisposeSource -> Hibernated;
+    // E2 Repeating request_environment_suspend on Hibernated -> idempotent Ok(Hibernated), 0 effects;
+    // E3 Next turn calls ensure_environment_resident -> Hibernated -> Restoring -> Resident (restores=1);
+    // E4 Foreign workspace calling request_environment_suspend -> NotFound, 0 effects.
+    let repo = Arc::new(
+        awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
+            .await
+            .unwrap(),
+    );
+    let mut session = generated_session("explicit-suspend");
+    if let awaken_session_configuration_contract::SessionBaselineState::Frozen(ref mut baseline) =
+        session.baseline
+    {
+        baseline.environment.idle_retention.checkpoint_after_secs = 600;
+        baseline.environment.idle_retention.retention_secs = 3_600;
+    }
+    if let awaken_session_contract::SessionEnvironmentState::Resident {
+        ref mut idle_since_unix_ms,
+        ..
+    } = session.environment
+    {
+        *idle_since_unix_ms = Some(1_500);
+    }
+    create(repo.as_ref(), session).await;
+
+    let runtime = Arc::new(ContinuationRuntime::default());
+    let app = application_with_runtime(
+        runtime.clone(),
+        repo.clone(),
+        Arc::new(RecordingEnvironmentSource::default()),
+    );
+    let id = SessionId::from("explicit-suspend");
+
+    // E1a: passive idle reconciler must NOT suspend before the 600s deadline.
+    app.continuations
+        .reconcile_environment_continuation(&id, 2_000)
+        .await
+        .unwrap();
+    assert_eq!(runtime.quiesces.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        repo.get(&id).await.unwrap().environment.step(),
+        awaken_session_contract::SessionEnvironmentStep::Resident
+    );
+
+    // E4: foreign workspace is refused with NotFound and 0 effects.
+    let foreign = app
+        .continuations
+        .request_environment_suspend("foreign-workspace", &id, 2_000)
+        .await;
+    assert!(matches!(foreign, Err(crate::SessionSuspendError::NotFound)));
+    assert_eq!(runtime.quiesces.load(Ordering::SeqCst), 0);
+
+    // E1b: explicit backend suspend immediately transitions Resident -> Hibernated.
+    let hibernated = app
+        .continuations
+        .request_environment_suspend("workspace", &id, 2_000)
+        .await
+        .expect("explicit suspend must hibernate idle Resident session");
+    assert_eq!(
+        hibernated.environment.step(),
+        awaken_session_contract::SessionEnvironmentStep::Hibernated
+    );
+    assert!(
+        hibernated.environment.checkpoint().is_some(),
+        "Hibernated session must carry verified checkpoint ref"
+    );
+    assert_eq!(runtime.quiesces.load(Ordering::SeqCst), 1);
+    assert_eq!(runtime.checkpoints.load(Ordering::SeqCst), 1);
+    assert_eq!(runtime.preparations.load(Ordering::SeqCst), 1);
+    assert_eq!(runtime.disposals.load(Ordering::SeqCst), 1);
+
+    // E2: idempotent replay while already Hibernated performs 0 extra effects.
+    let replayed = app
+        .continuations
+        .request_environment_suspend("workspace", &id, 2_100)
+        .await
+        .expect("idempotent replay on Hibernated");
+    assert_eq!(
+        replayed.environment.step(),
+        awaken_session_contract::SessionEnvironmentStep::Hibernated
+    );
+    assert_eq!(runtime.quiesces.load(Ordering::SeqCst), 1);
+    assert_eq!(runtime.checkpoints.load(Ordering::SeqCst), 1);
+
+    // E3: next turn arriving via AI SDK / AG-UI / Managed automatically restores Resident.
+    let restored = app
+        .continuations
+        .ensure_environment_resident(&id, 2_500)
+        .await
+        .expect("next turn must restore Hibernated session to Resident");
+    assert_eq!(
+        restored.environment.step(),
+        awaken_session_contract::SessionEnvironmentStep::Resident
+    );
+    assert_eq!(runtime.restores.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn explicit_suspend_handles_restoring_faults_and_external_worker_boundaries() {
+    // Non-happy-path decision table for explicit backend suspend:
+    // F1 Restoring session -> Conflict with 0 quiesce/checkpoint effects;
+    // F2 Quiesce failure -> Unavailable, keeps Suspending recoverable, retry converges to Hibernated;
+    // F3 Checkpoint failure -> Unavailable, retains source without disposing (disposals=0), retry converges;
+    // F4 External worker placement missing lease -> Conflict;
+    // F5 External worker placement with unregistered worker lease -> Unavailable with 0 quiesce effects.
+    let repo = Arc::new(
+        awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
+            .await
+            .unwrap(),
+    );
+    let runtime = Arc::new(ContinuationRuntime::default());
+    let app = application_with_runtime(
+        runtime.clone(),
+        repo.clone(),
+        Arc::new(RecordingEnvironmentSource::default()),
+    );
+
+    let make_idle_session = |name: &str| {
+        let mut session = generated_session(name);
+        if let awaken_session_configuration_contract::SessionBaselineState::Frozen(ref mut base) =
+            session.baseline
+        {
+            base.environment.idle_retention.checkpoint_after_secs = 600;
+            base.environment.idle_retention.retention_secs = 3_600;
+        }
+        if let awaken_session_contract::SessionEnvironmentState::Resident {
+            ref mut idle_since_unix_ms,
+            ..
+        } = session.environment
+        {
+            *idle_since_unix_ms = Some(1_500);
+        }
+        session
+    };
+
+    // F1: Hibernated -> inject restore crash -> session sits in Restoring -> suspend returns Conflict.
+    let rest_id = SessionId::from("explicit-restoring");
+    create(
+        repo.as_ref(),
+        hibernated_session("explicit-restoring", 10_000),
+    )
+    .await;
+    runtime.fail_restore_once.store(true, Ordering::SeqCst);
+    assert!(
+        app.continuations
+            .ensure_environment_resident(&rest_id, 2_000)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        repo.get(&rest_id).await.unwrap().environment.step(),
+        awaken_session_contract::SessionEnvironmentStep::Restoring
+    );
+    let restoring_err = app
+        .continuations
+        .request_environment_suspend("workspace", &rest_id, 2_000)
+        .await;
+    assert!(matches!(
+        restoring_err,
+        Err(crate::SessionSuspendError::Conflict(_))
+    ));
+    assert_eq!(runtime.quiesces.load(Ordering::SeqCst), 0);
+
+    // F2: Quiesce failure -> Unavailable, stays recoverable in Suspending, retry converges to Hibernated.
+    let q_id = SessionId::from("explicit-quiesce-fail");
+    create(repo.as_ref(), make_idle_session("explicit-quiesce-fail")).await;
+    runtime.fail_quiesce_once.store(true, Ordering::SeqCst);
+    let q_err = app
+        .continuations
+        .request_environment_suspend("workspace", &q_id, 2_000)
+        .await;
+    assert!(matches!(
+        q_err,
+        Err(crate::SessionSuspendError::Unavailable(_))
+    ));
+    assert!(matches!(
+        repo.get(&q_id).await.unwrap().environment.step(),
+        awaken_session_contract::SessionEnvironmentStep::Suspending(_)
+    ));
+    assert_eq!(runtime.disposals.load(Ordering::SeqCst), 0);
+    let q_retry = app
+        .continuations
+        .request_environment_suspend("workspace", &q_id, 2_100)
+        .await
+        .expect("retry after quiesce failure must converge to Hibernated");
+    assert_eq!(
+        q_retry.environment.step(),
+        awaken_session_contract::SessionEnvironmentStep::Hibernated
+    );
+    assert_eq!(runtime.disposals.load(Ordering::SeqCst), 1);
+
+    // F3: Checkpoint failure -> Unavailable, never disposes source before checkpoint, retry converges.
+    let c_id = SessionId::from("explicit-checkpoint-fail");
+    create(repo.as_ref(), make_idle_session("explicit-checkpoint-fail")).await;
+    runtime.fail_checkpoint_once.store(true, Ordering::SeqCst);
+    let c_err = app
+        .continuations
+        .request_environment_suspend("workspace", &c_id, 2_000)
+        .await;
+    assert!(matches!(
+        c_err,
+        Err(crate::SessionSuspendError::Unavailable(_))
+    ));
+    assert_eq!(
+        runtime.disposals.load(Ordering::SeqCst),
+        1,
+        "failed checkpoint must never dispose the source sandbox"
+    );
+    let c_retry = app
+        .continuations
+        .request_environment_suspend("workspace", &c_id, 2_100)
+        .await
+        .expect("retry after checkpoint failure must converge to Hibernated");
+    assert_eq!(
+        c_retry.environment.step(),
+        awaken_session_contract::SessionEnvironmentStep::Hibernated
+    );
+    assert_eq!(runtime.disposals.load(Ordering::SeqCst), 2);
+
+    // F4: External worker placement without realization lease -> Conflict.
+    let ext_no_lease_id = SessionId::from("explicit-ext-no-lease");
+    let mut ext_no_lease = externally_placed(make_idle_session("explicit-ext-no-lease"));
+    ext_no_lease.realization = None;
+    create(repo.as_ref(), ext_no_lease).await;
+    let no_lease_err = app
+        .continuations
+        .request_environment_suspend("workspace", &ext_no_lease_id, 2_000)
+        .await;
+    assert!(matches!(
+        no_lease_err,
+        Err(crate::SessionSuspendError::Conflict(_))
+    ));
+
+    // F5: External worker placement with lease whose worker is not registered -> Unavailable (0 quiesces).
+    let ext_offline_id = SessionId::from("explicit-ext-offline");
+    let mut ext_offline = externally_placed(make_idle_session("explicit-ext-offline"));
+    ext_offline.realization = Some(crate::session_resource::SessionRealizationLease {
+        owner: "worker-offline".into(),
+        runtime_incarnation: "inc-offline".into(),
+        epoch: 1,
+        expires_at_unix_ms: 90_000,
+    });
+    create(repo.as_ref(), ext_offline).await;
+    let quiesces_before = runtime.quiesces.load(Ordering::SeqCst);
+    let offline_err = app
+        .continuations
+        .request_environment_suspend("workspace", &ext_offline_id, 2_000)
+        .await;
+    assert!(matches!(
+        offline_err,
+        Err(crate::SessionSuspendError::Unavailable(_))
+    ));
+    assert_eq!(runtime.quiesces.load(Ordering::SeqCst), quiesces_before);
+}
+
+#[tokio::test]
 async fn suspend_admission_reuses_the_closed_memory_evidence_decision() {
     // Admission cause/effect table (the detailed None/Some matrix is owned by
     // the neutral contract test): A1 active RW + legacy None => remain Resident

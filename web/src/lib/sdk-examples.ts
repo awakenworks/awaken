@@ -30,7 +30,7 @@ export function sdkInstallCommand(protocol: ProtocolId): string {
 
 /** Exact companion module from the same runnable source, never a second template. */
 export function sdkSupportSource(protocol: ProtocolId): string | undefined {
-  return ["managed", "ai-sdk", "ag-ui"].includes(protocol) ? supportSource : undefined;
+  return protocol === "managed" ? supportSource : undefined;
 }
 
 const sdkTaskExpression = 'process.env.AWAKEN_TEST_TASK || "Explain what you can help me with."';
@@ -85,12 +85,13 @@ ${managedSource.replace("// npm install @anthropic-ai/sdk", `// ${sdkInstallComm
   return source;
 }
 
-/** Complete trusted-backend protocol smoke example. It creates one new test
- * Session per script invocation; a production app persists its own customer
- * conversation -> Managed Session relation. Service keys never enter a browser. */
+/** Complete trusted-backend protocol smoke example. It issues one native
+ * Awaken client token (creating one test Session atomically on the first call,
+ * and renewing the SAME Session on 401). A production app persists its own
+ * customer conversation -> Managed Session relation. Service keys never enter a browser. */
 export function applicationSdkExample(protocol: "ai-sdk" | "ag-ui", context: ManagedSdkContext = {}): string {
   const transport = protocol === "ai-sdk" ? `const transport = new DefaultChatTransport({
-  api: new URL(\`/v1/ai-sdk/threads/\${encodeURIComponent(threadId)}/runs\`, baseURL).href,
+  api: new URL(grant.endpoints?.ai_sdk ?? \`/v1/ai-sdk/threads/\${encodeURIComponent(threadId)}/runs\`, baseURL).href,
   fetch: applicationFetch,
 });
 const stream = await transport.sendMessages({
@@ -101,8 +102,8 @@ const stream = await transport.sendMessages({
 for await (const message of readUIMessageStream({ stream, terminateOnError: true })) {
   console.log(message.parts.filter(part => part.type === "text").map(part => part.text).join(""));
 }` : `const agent = new HttpAgent({
-  url: new URL(\`/v1/ag-ui/agents/\${encodeURIComponent(session.agent.id)}\`, baseURL).href,
-  agentId: session.agent.id, threadId, fetch: applicationFetch,
+  url: new URL(grant.endpoints?.ag_ui ?? \`/v1/ag-ui/agents/\${encodeURIComponent(grant.agent_id)}\`, baseURL).href,
+  agentId: grant.agent_id, threadId, fetch: applicationFetch,
 });
 agent.addMessage({ id: randomUUID(), role: "user", content: task });
 await agent.runAgent({ runId: randomUUID() }, {
@@ -111,45 +112,58 @@ await agent.runAgent({ runId: randomUUID() }, {
   const imports = protocol === "ai-sdk" ? 'import { DefaultChatTransport, readUIMessageStream } from "ai";' : 'import { HttpAgent } from "@ag-ui/client";';
   const close = protocol === "ai-sdk" ? 'abort.abort();' : 'agent.abortRun();';
   return `// Node.js 22+; save as integration.mjs
-// Keep the matching support.mjs file beside this script.
 // ${sdkInstallCommand(protocol)}
 // node --env-file=.env integration.mjs
 // ${protocol === "ai-sdk" ? "Vercel AI SDK DefaultChatTransport" : "AG-UI HttpAgent"} owns the actual run below.
-// The Anthropic SDK only creates the shared Managed Session on this backend.
+// POST /v1/awaken/client-tokens creates the Managed Session and mints a short-lived token in one step.
 // Set AWAKEN_BASE_URL and AWAKEN_API_KEY on this trusted machine.
-import Anthropic from "@anthropic-ai/sdk";
 import { randomUUID } from "node:crypto";
-import { openManagedSession, managedConsolePath } from "./support.mjs";
 ${imports}
 
 const baseURL = process.env.AWAKEN_BASE_URL;
+if (!baseURL) throw new Error("Set AWAKEN_BASE_URL");
 const serviceKey = ${context.noLogin === true ? '"local-no-login"' : 'process.env.AWAKEN_API_KEY'};
-const { session } = await openManagedSession(Anthropic, {
-  agent: ${sdkAgentReference(context)},
-  environmentId: ${sdkCoordinate(context.environmentId, "AWAKEN_ENVIRONMENT_ID")},
-  workspaceId: ${sdkCoordinate(context.workspaceId, "AWAKEN_WORKSPACE_ID")},
-  title: process.env.AWAKEN_SESSION_TITLE,
-  apiKey: serviceKey, baseURL,
-});
+if (!serviceKey) throw new Error("Set AWAKEN_API_KEY on the backend only");
+const environmentId = ${sdkCoordinate(context.environmentId, "AWAKEN_ENVIRONMENT_ID")};
+const workspaceId = ${sdkCoordinate(context.workspaceId, "AWAKEN_WORKSPACE_ID")};
 const threadId = randomUUID();
+const createIdempotencyKey = randomUUID();
 const task = ${sdkTaskExpression};
-const tokenRequest = JSON.stringify({
-  protocols: [${JSON.stringify(protocol)}], operations: ["thread.run", "thread.messages.read"],
-  thread_bindings: [{ external_thread_id: threadId, managed_session_id: session.id }],
-  expires_in_seconds: 900,
-});
 let grant, issuing;
 async function authorize() {
   if (issuing) return issuing;
   issuing = (async () => {
-    const response = await fetch(new URL("/v1/application-access-tokens", baseURL), {
-      method: "POST", headers: { Authorization: \`Bearer \${serviceKey}\`, "content-type": "application/json" },
-      body: tokenRequest,
+    const isInitial = !grant;
+    const payload = isInitial ? {
+      external_thread_id: threadId,
+      create_session: {
+        agent: ${sdkAgentReference(context)},
+        ...(environmentId ? { environment_id: environmentId } : {}),
+        ...(process.env.AWAKEN_SESSION_TITLE ? { title: process.env.AWAKEN_SESSION_TITLE } : {}),
+      },
+      protocols: [${JSON.stringify(protocol)}],
+      operations: ["thread.run", "thread.messages.read"],
+      expires_in_seconds: 900,
+    } : {
+      external_thread_id: threadId,
+      session_id: grant.session_id,
+      protocols: [${JSON.stringify(protocol)}],
+      operations: ["thread.run", "thread.messages.read"],
+      expires_in_seconds: 900,
+    };
+    const response = await fetch(new URL("/v1/awaken/client-tokens", baseURL), {
+      method: "POST",
+      headers: {
+        Authorization: \`Bearer \${serviceKey}\`,
+        "content-type": "application/json",
+        ...(isInitial ? { "Idempotency-Key": createIdempotencyKey } : {}),
+      },
+      body: JSON.stringify(payload),
     });
-    if (!response.ok) throw new Error(\`Application authorization failed (HTTP \${response.status})\`);
+    if (!response.ok) throw new Error(\`Client token issuance failed (HTTP \${response.status})\`);
     const next = await response.json();
-    if (!next.access_token || !Number.isFinite(Date.parse(next.expires_at)) || Date.parse(next.expires_at) <= Date.now()) {
-      throw new Error("Application authorization returned an invalid or expired token");
+    if (!next.access_token || !next.session_id || !Number.isFinite(Date.parse(next.expires_at)) || Date.parse(next.expires_at) <= Date.now()) {
+      throw new Error("Client token issuance returned an invalid or expired token");
     }
     grant = next;
   })();
@@ -171,7 +185,8 @@ async function applicationFetch(input, init = {}) {
   if (response.body) await response.body.cancel();
   return send();
 }
-const consolePath = managedConsolePath(session.id, ${sdkCoordinate(context.workspaceId, "AWAKEN_WORKSPACE_ID")});
+await authorize();
+const consolePath = \`/w/\${encodeURIComponent(workspaceId || "default")}/sessions/\${encodeURIComponent(grant.session_id)}\`;
 console.log("Open this test Session:", new URL(consolePath, baseURL).href);
 ${protocol === "ai-sdk" ? "const abort = new AbortController();" : ""}
 process.on("SIGINT", () => { void stopOriginalRun().catch(error => console.error(error.message)); });
@@ -180,10 +195,11 @@ ${transport}
 // For a deliberate Stop in your application, await this command before
 // aborting its stream. A browser disconnect alone does not stop a durable Run.
 async function stopOriginalRun() {
-  const response = await applicationFetch(new URL(\`/v1/${protocol}/threads/\${encodeURIComponent(threadId)}/runs\`, baseURL), { method: "DELETE" });
+  const stopPath = grant.endpoints?.stop ?? \`/v1/${protocol}/threads/\${encodeURIComponent(threadId)}/runs\`;
+  const response = await applicationFetch(new URL(stopPath, baseURL), { method: "DELETE" });
   if (response.status !== 202) throw new Error(\`Stop was not confirmed (HTTP \${response.status})\`);
   const receipt = await response.json();
-  if (typeof receipt?.id !== "string" || !receipt.id.trim() || receipt.thread_id !== session.id) {
+  if (typeof receipt?.id !== "string" || !receipt.id.trim() || receipt.thread_id !== grant.session_id) {
     throw new Error("Stop returned no receipt for this Session");
   }
   ${close}

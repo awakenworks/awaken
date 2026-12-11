@@ -90,8 +90,46 @@ management operations.
 
 ## Backend exchange
 
-After applying its own authorization policy, the trusted backend first creates
-or resolves the canonical Managed Session:
+### Recommended: single-call native client token (`POST /v1/awaken/client-tokens`)
+
+For AI SDK and AG-UI applications that do not need to drive the Managed Agents
+protocol directly, the trusted backend can create a Session (inheriting the
+published Agent's Environment automatically) and mint a short-lived frontend
+token in one call:
+
+```http
+POST /v1/awaken/client-tokens
+Authorization: Bearer <service-api-key>
+Content-Type: application/json
+Idempotency-Key: chat_thread_7:init
+
+{
+  "external_thread_id": "chat_thread_7",
+  "create_session": {
+    "agent": { "id": "support", "version": 3 },
+    "title": "Design chat"
+  }
+}
+```
+
+- Pass **`create_session`** to create a new Session (omitting `environment_id`
+  inherits the published Agent's Environment), or **`session_id`** to attach to
+  or renew a token for an existing Session. Exactly one must be specified.
+- `protocols` defaults to `["ai-sdk", "ag-ui"]` and `operations` defaults to
+  `["thread.run", "thread.messages.read"]`; either can be narrowed explicitly.
+- The response returns `access_token`, `expires_at`, `session_id`,
+  `external_thread_id`, and ready-to-use `endpoints` (`ai_sdk`, `ag_ui`) with
+  `Cache-Control: no-store`. Revoke with `DELETE /v1/awaken/client-tokens/{id}`.
+- To release idle Sandbox compute early while keeping the Session alive and
+  automatically resumable on the next turn, the trusted backend may call
+  `POST /v1/awaken/sessions/{id}/sandbox/suspend` (backend-only; browser tokens
+  are denied).
+
+### Low-level two-step exchange (`POST /v1/application-access-tokens`)
+
+When your backend manages Sessions through the Managed Agents API directly or
+needs to bind up to 32 existing Sessions in one token, first create or resolve
+the canonical Managed Session:
 
 ```http
 POST /v1/sessions

@@ -21,13 +21,15 @@
 
 ## 2. Exact HTTP & Header Contract (Never Invent Routes or Fields)
 
-> **Header rule**: The four `anthropic-beta` headers below are **mutually exclusive — never combine them**. Control API, `/v1/application-access-tokens`, `/v1/ai-sdk/*`, and `/v1/deployments` take **no** `anthropic-beta` header.
+> **Header rule**: The four `anthropic-beta` headers below are **mutually exclusive — never combine them**. Control API, `/v1/awaken/*`, `/v1/application-access-tokens`, `/v1/ai-sdk/*`, `/v1/ag-ui*`, and `/v1/deployments` take **no** `anthropic-beta` header.
 
 | Route Family | Exact Path | `anthropic-beta` Header |
 | --- | --- | --- |
 | Control Plane (Agents) | `PUT /v1/config/agents/:id`<br>`POST /v1/config/agents/:id/publish`<br>`PUT /v1/config/agents/:id/resources` | **none** |
-| Short-Lived Browser Token | `POST /v1/application-access-tokens` | **none** |
-| Browser AI SDK Ingress | `GET /v1/ai-sdk/threads/:tid/messages`<br>`POST\|DELETE /v1/ai-sdk/threads/:tid/runs` | **none** |
+| **Native Browser Token (Recommended)** | `POST /v1/awaken/client-tokens` (1-step create/bind + token)<br>`DELETE /v1/awaken/client-tokens/:id` (revoke) | **none** |
+| Explicit Sandbox Hibernate (Server-Only) | `POST /v1/awaken/sessions/:sid/sandbox/suspend` | **none** |
+| Low-Level Batch Browser Token | `POST /v1/application-access-tokens` (compat / multi-binding) | **none** |
+| Browser AI SDK / AG-UI Ingress | `GET /v1/ai-sdk/threads/:tid/messages`<br>`POST\|DELETE /v1/ai-sdk/threads/:tid/runs`<br>`POST /v1/ag-ui` | **none** |
 | Scheduled Deployments | `POST /v1/deployments`<br>`POST /v1/deployments/:id/run` | **none** |
 | Managed Sessions & Approvals | `POST /v1/sessions` (**no** `/v1/managed_sessions` or `/v1/threads`)<br>`GET\|POST /v1/sessions/:sid/events` | `managed-agents-2026-04-01` |
 | Files (Uploads & Artifacts) | `POST /v1/files`, `GET /v1/files/:fid/content` | `files-api-2025-04-14` |
@@ -63,53 +65,56 @@
 ```
 > Note: When no plugins are enabled, keep `"plugins": []` and `"plugin_config": {}`.
 
-#### (B) Create Durable Session (`POST /v1/sessions`, header `anthropic-beta: managed-agents-2026-04-01`)
+#### (B) Recommended 1-Step Browser Token + Session (`POST /v1/awaken/client-tokens`, no `anthropic-beta`)
+First turn (atomic Session creation with `Idempotency-Key` header; `environment_id` is optional — omit to use the default Environment):
 ```json
 {
-  "agent": "my-agent-id",
-  "environment_id": "env_local",
-  "title": "Conversation title"
-}
-```
-> Returns `{ "id": "sesn_..." }`. There is **no `/v1/threads` endpoint**: `external_thread_id` is an application-chosen stable string (for example `thr_${conversationId}`) bound 1:1 to `managed_session_id` when minting the browser token.
-
-#### (C) Mint 300s Browser Token (`POST /v1/application-access-tokens`, no `anthropic-beta`)
-```json
-{
-  "protocols": ["ai-sdk"],
+  "external_thread_id": "thr_conv_1",
+  "create_session": { "agent": "my-agent-id", "title": "Conversation title" },
+  "protocols": ["ai-sdk", "ag-ui"],
   "operations": ["thread.run", "thread.messages.read"],
-  "thread_bindings": [{
-    "external_thread_id": "thr_conv_1",
-    "managed_session_id": "sesn_..."
-  }],
-  "expires_in_seconds": 300
+  "expires_in_seconds": 900
 }
 ```
-> Returns `{ "access_token": "...", "expires_at": "..." }`. Always reply to the browser with `Cache-Control: no-store`.
+Renewal or existing Session (pass `session_id` instead of `create_session`; never creates a duplicate Session):
+```json
+{
+  "external_thread_id": "thr_conv_1",
+  "session_id": "sesn_...",
+  "protocols": ["ai-sdk", "ag-ui"],
+  "operations": ["thread.run", "thread.messages.read"],
+  "expires_in_seconds": 900
+}
+```
+> Returns `{ "token_id", "access_token", "expires_at", "session_id", "thread_id", "agent_id", "endpoints": { "ai_sdk", "ag_ui", "messages", "stop" } }`. Always reply to the browser with `Cache-Control: no-store`. Browser tokens are rejected (`401`) on `/v1/awaken/client-tokens` and `/v1/awaken/sessions/:sid/sandbox/suspend`.
+
+#### (C) Low-Level Session & Batch Token (`POST /v1/sessions` + `POST /v1/application-access-tokens`)
+Use when managing Sessions directly via `@anthropic-ai/sdk` (`anthropic-beta: managed-agents-2026-04-01`, optional `environment_id`) or issuing multi-binding tokens; there is **no `/v1/threads` endpoint**. To release sandbox compute early from your backend (next turn auto-restores), call `POST /v1/awaken/sessions/:sid/sandbox/suspend`.
 
 ---
 
 ## 3. Minimal BFF Security Boundary (Copy-Safe Reference, Node 22 Native `fetch`)
 
 ```js
-// 1) POST /api/connection: authorize user + same-origin check, then mint 300s token
+// 1) POST /api/connection: authorize user + same-origin check, then mint short-lived token (or use @awaken/server)
 if (req.headers.origin && req.headers.origin !== `http://${req.headers.host}`) {
   return res.status(403).json({ error: 'Foreign origin' });
 }
-const r = await fetch(`${AWAKEN_BASE_URL}/v1/application-access-tokens`, {
+const r = await fetch(`${AWAKEN_BASE_URL}/v1/awaken/client-tokens`, {
   method: 'POST',
   headers: { Authorization: `Bearer ${AWAKEN_API_KEY}`, 'content-type': 'application/json' },
   body: JSON.stringify({
+    external_thread_id: conv.external_thread_id,
+    session_id: conv.managed_session_id,
     protocols: ['ai-sdk'],
     operations: ['thread.run', 'thread.messages.read'],
-    thread_bindings: [{ external_thread_id: conv.external_thread_id, managed_session_id: conv.managed_session_id }],
-    expires_in_seconds: 300,
+    expires_in_seconds: 900,
   }),
 });
 if (!r.ok) return res.status(502).json({ error: 'Token issuance failed' });
 const grant = await r.json();
 res.setHeader('Cache-Control', 'no-store');
-res.json({ access_token: grant.access_token, expires_at: grant.expires_at, thread_id: conv.external_thread_id });
+res.json({ access_token: grant.access_token, expires_at: grant.expires_at, thread_id: grant.thread_id, endpoints: grant.endpoints });
 
 // 2) Narrow same-origin streaming proxy: /awaken/v1/ai-sdk/threads/:tid/:resource
 const allowed = (resource === 'messages' && req.method === 'GET')

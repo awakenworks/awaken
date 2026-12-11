@@ -47,9 +47,11 @@ pub(super) fn session_extensions(
     .merge(session_read_extensions())
     .with_state(managed)
     .merge(operator);
-    let reads = crate::session_run_dispatch_reads(&sessions, dispatch, directory, clock)
+    let reads = crate::session_run_dispatch_reads(&sessions, dispatch, directory, clock.clone())
         .map_err(|error| WorkerTransportBuildError::Dispatch(error.into()))?;
-    Ok(session_extensions.merge(awaken_protocol_awaken::session_run_dispatch_router(reads)))
+    Ok(session_extensions
+        .merge(awaken_protocol_awaken::session_run_dispatch_router(reads))
+        .merge(crate::session_sandbox_control::router(sessions, clock)))
 }
 
 #[cfg(test)]

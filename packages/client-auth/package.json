@@ -1,0 +1,27 @@
+{
+  "name": "@awaken/client-auth",
+  "version": "0.1.0",
+  "description": "Browser-safe short-lived client-token auto-renewal and destination-confined fetch helper for Vercel AI SDK and AG-UI.",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "files": [
+    "dist",
+    "README.md",
+    "TESTING.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "pnpm build && node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

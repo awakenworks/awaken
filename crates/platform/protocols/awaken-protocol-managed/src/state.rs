@@ -33,6 +33,8 @@ use awaken_session_contract::{ManagedLifecycleFact, SessionExecutionState};
 
 mod application;
 pub(crate) use application::agent_mcp_candidate;
+mod client_sessions;
+pub use client_sessions::{ClientSessionCreate, create_client_session};
 mod constants;
 mod deployment_sessions;
 mod error;

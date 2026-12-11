@@ -192,6 +192,7 @@ pub use lifecycle_outbox_relay::{
 };
 mod continuation;
 mod coordination;
+mod explicit_suspend;
 pub use coordination::SessionCoordination;
 mod creation;
 mod session_input;
@@ -203,6 +204,7 @@ pub use creation::{
     SessionBudgetRequest, SessionCreateProtocol, SessionCreateRequest, SessionCreateRequestError,
     SessionModelRequest, SessionToolsOverride,
 };
+pub use explicit_suspend::SessionSuspendError;
 pub use session_input::{SessionInputRequest, SessionInputTarget};
 mod credentials;
 mod event_batches;

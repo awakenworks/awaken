@@ -34,7 +34,11 @@ export function integrationEnvironment(context: IntegrationGuideContext): string
   else if (!context.noLogin) lines.push("AWAKEN_API_KEY=");
   if (["managed","ai-sdk","ag-ui"].includes(context.protocol)) {
     if (!context.agentId) lines.push("AWAKEN_AGENT_ID=your_published_agent_id");
-    if (!context.environmentId) lines.push("AWAKEN_ENVIRONMENT_ID=your_environment_id");
+    if (!context.environmentId) {
+      lines.push(context.protocol === "managed"
+        ? "AWAKEN_ENVIRONMENT_ID=your_environment_id"
+        : "# Optional: AWAKEN_ENVIRONMENT_ID=your_environment_id");
+    }
   }
   if(context.protocol!=="mcp")lines.push("# Optional: AWAKEN_TEST_TASK=Your own small test input");
   if(context.protocol==="a2a")lines.push("# Optional: AWAKEN_CONTEXT_ID=existing_context_id");
@@ -77,23 +81,30 @@ export function createAwakenAuthorizer({ baseURL, serviceKey, resolveAuthorizedC
   return async function authorize(caller, conversationId) {
     const binding = await resolveAuthorizedConversation(caller, conversationId);
     if (!binding) throw new Error("Conversation access denied");
-    const response = await fetch(new URL("/v1/application-access-tokens", baseURL), {
+    const response = await fetch(new URL("/v1/awaken/client-tokens", baseURL), {
       method: "POST", redirect: "error",
       headers: { Authorization: \`Bearer \${serviceKey}\`, "content-type": "application/json" },
-      body: JSON.stringify({ protocols: [${JSON.stringify(protocol)}],
+      body: JSON.stringify({
+        external_thread_id: binding.threadId,
+        session_id: binding.sessionId,
+        protocols: [${JSON.stringify(protocol)}],
         operations: ["thread.run", "thread.messages.read"],
-        thread_bindings: [{ external_thread_id: binding.threadId, managed_session_id: binding.sessionId }],
-        expires_in_seconds: 900 }),
+        expires_in_seconds: 900,
+      }),
     });
     if (!response.ok) throw new Error(\`Authorization failed (HTTP \${response.status})\`);
     const grant = await response.json();
     return { access_token: grant.access_token, expires_at: grant.expires_at,
-      thread_id: binding.threadId, agent_id: binding.agentId };
+      session_id: grant.session_id ?? binding.sessionId,
+      thread_id: grant.thread_id ?? binding.threadId,
+      agent_id: grant.agent_id ?? binding.agentId,
+      endpoints: grant.endpoints };
   };
 }
 // Your authenticated POST /api/awaken-token calls authorize(currentUser,
 // conversationId), returns this JSON with Cache-Control: no-store, and never
-// returns serviceKey. Session creation remains in your existing backend flow.
+// returns serviceKey. For first-turn lazy creation, pass create_session +
+// Idempotency-Key instead of session_id and persist the returned session_id.
 `;
 }
 

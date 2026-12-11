@@ -69,7 +69,10 @@ pub struct SessionCreateRequest {
     pub skills_override: Option<Vec<AgentSkillBinding>>,
     /// MCP servers authored in place of the publication's.
     pub mcp_override: Option<Vec<McpAttachmentCandidate>>,
-    pub environment_id: String,
+    /// Optional caller-chosen Environment id. When `None`, Session creation
+    /// inherits the published Agent's pinned Environment, or falls back to the
+    /// platform default Environment.
+    pub environment_id: Option<String>,
     pub inputs: Vec<SessionInputRequest>,
     pub vault_ids: Vec<String>,
     pub title: Option<String>,
@@ -517,12 +520,19 @@ impl SessionCreationCommands {
                 profile.as_ref(),
                 mcp_override,
             )?)?;
+        if requested_environment_id
+            .as_deref()
+            .is_some_and(|id| id.trim().is_empty())
+        {
+            return Err(RunError::bad_request("environment_id must not be empty").into());
+        }
         // Resolve the Environment and networking policy once, for both the
-        // creation intent and the protocol's echo. No local-environment
-        // fallback is invoked on behalf of an explicit selection.
+        // creation intent and the protocol's echo. When explicit, no
+        // local-environment fallback is invoked on behalf of the selection;
+        // when omitted, the published Agent's Environment is inherited first.
         let environment = self
             .resolve_session_environment(
-                Some(&requested_environment_id),
+                requested_environment_id.as_deref(),
                 profile
                     .as_ref()
                     .and_then(|profile| profile.environment.as_ref()),

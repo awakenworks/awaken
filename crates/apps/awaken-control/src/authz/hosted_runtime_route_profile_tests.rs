@@ -35,6 +35,7 @@ fn hosted_runtime_routes_are_projected_from_the_authorization_table() {
         ("prefix", "/v1/awaken/repositories"),
         ("prefix", "/v1/awaken/sessions"),
         ("prefix", "/v1/application-access-tokens"),
+        ("prefix", "/v1/awaken/client-tokens"),
         ("prefix", "/v1/deployments"),
         ("prefix", "/v1/deployment_runs"),
         ("template", "/v1/environments/{environment_id}/work"),

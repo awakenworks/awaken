@@ -48,12 +48,25 @@ async fn application_protocols_use_one_application_authentication_edge() {
             ..
         })
     ));
+    assert!(matches!(
+        action_for(&Method::POST, "/v1/awaken/client-tokens"),
+        Some(RouteAuthz::HostedRuntime {
+            action: RUN_CREATE,
+            ..
+        })
+    ));
 
     let dir = tempfile::tempdir().unwrap();
     let iam = embedded_iam(dir.path(), awaken_time::system_clock()).unwrap();
     let service_token = std::fs::read_to_string(dir.path().join(ADMIN_TOKEN_FILE)).unwrap();
     let app = crate::protect_runtime_protocol_routers(
-        Router::new().route("/v1/sessions", axum::routing::get(ok)),
+        Router::new()
+            .route("/v1/sessions", axum::routing::get(ok))
+            .route("/v1/awaken/client-tokens", axum::routing::post(ok))
+            .route(
+                "/v1/awaken/sessions/{id}/sandbox/suspend",
+                axum::routing::post(ok),
+            ),
         Router::new().route("/v1/ai-sdk/chat", axum::routing::post(application_bearer)),
         Some(iam.clone()),
         None,
@@ -89,6 +102,29 @@ async fn application_protocols_use_one_application_authentication_edge() {
         StatusCode::OK,
         "R2"
     );
+    // R2b: an opaque browser client token is rejected on every backend-only
+    // route (client-token issuance and sandbox suspend) by the disjoint service guard.
+    for backend_path in [
+        "/v1/awaken/client-tokens",
+        "/v1/awaken/sessions/sesn_1/sandbox/suspend",
+    ] {
+        assert_eq!(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(backend_path)
+                        .header(AUTHORIZATION, "Bearer app-capability")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED,
+            "browser token must be refused on {backend_path}"
+        );
+    }
     let wrongly_layered = Router::new()
         .route("/v1/ai-sdk/chat", axum::routing::post(ok))
         .layer(axum::middleware::from_fn_with_state(iam, management_guard));

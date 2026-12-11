@@ -52,6 +52,12 @@ importers:
         specifier: ^6.0.0
         version: 6.4.3(@types/node@26.1.0)(tsx@4.20.6)(yaml@2.9.0)
 
+  packages/client-auth:
+    devDependencies:
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+
   packages/credential-client: {}
 
   packages/managed-sdk-oracle:
@@ -91,6 +97,12 @@ importers:
       vitest:
         specifier: 4.0.18
         version: 4.0.18(@opentelemetry/api@1.10.0)(@types/node@26.1.0)(tsx@4.20.6)(yaml@2.9.0)
+
+  packages/server:
+    devDependencies:
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
 
   web:
     dependencies:

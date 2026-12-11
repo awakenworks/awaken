@@ -305,7 +305,7 @@ impl ManagedState {
                     })
                     .collect()
             }),
-            environment_id: req.environment_id.clone(),
+            environment_id: Some(req.environment_id.clone()),
             inputs: std::mem::take(&mut req.resources)
                 .iter()
                 .map(crate::types::resource::ResourceInput::to_input_request)
@@ -378,7 +378,7 @@ impl ManagedState {
         Ok(session)
     }
 
-    fn map_create_request_error(
+    pub(super) fn map_create_request_error(
         error: awaken_session_application::SessionCreateRequestError,
     ) -> StateError {
         match error {
@@ -678,10 +678,10 @@ impl ManagedState {
 /// The Managed rules of Session creation: the `sesn_` id spelling, initial
 /// Event lowering, the inference-geography policy, custom tool rules and the
 /// SDK projection finished before the durable insert.
-struct ManagedCreateProtocol<'a> {
-    state: &'a ManagedState,
-    model_override: Option<&'a ModelConfig>,
-    initial_events: &'a [InboundEvent],
+pub(super) struct ManagedCreateProtocol<'a> {
+    pub(super) state: &'a ManagedState,
+    pub(super) model_override: Option<&'a ModelConfig>,
+    pub(super) initial_events: &'a [InboundEvent],
 }
 
 fn run_error(error: StateError) -> RunError {
@@ -760,7 +760,7 @@ impl awaken_session_application::SessionCreateProtocol for ManagedCreateProtocol
 /// The sole Session DTO constructor borrows its original authoritative Root.
 /// Creation and recovery choose configuration at their original boundaries;
 /// this pure projector never reselects catalog data or publishes a cache.
-fn session_from_persisted_root(
+pub(super) fn session_from_persisted_root(
     persisted: &PersistedSession,
     baseline: &awaken_session_configuration_contract::SessionBaseline,
     configuration: &awaken_session_configuration_contract::SessionAgentConfiguration,
