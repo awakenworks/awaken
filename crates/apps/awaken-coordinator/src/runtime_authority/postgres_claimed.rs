@@ -11,7 +11,7 @@ use awaken_dispatch_erasure::{LocalCommitAdapter, RuntimeAuthorityError};
 use awaken_runtime_contract::runs::RunError;
 use awaken_store_postgres::PostgresCommitCoordinator;
 
-use super::{PostgresClaimedRunCommit, PostgresQueries, bind_postgres_claimed_run_commits};
+use super::{PostgresQueries, bind_postgres_claimed_run_commits};
 
 /// Bind the original atomic writer to the actual Dispatch and commit owners.
 /// An equal database URL on another process pool is not the same source pair.
@@ -78,6 +78,3 @@ pub(super) fn prepare_postgres_claimed_recovery(
     postgres_claimed_recovery_source(store, guard)
         .map_err(awaken_dispatch_erasure::runtime_authority_error)
 }
-
-#[allow(dead_code)]
-fn _keep_type_referenced(_: &PostgresClaimedRunCommit) {}
