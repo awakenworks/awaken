@@ -32,7 +32,9 @@ use awaken_provisioning_contract::{SandboxProvider, SessionSandbox};
 use futures_util::FutureExt as _;
 use std::sync::Arc;
 
+mod a2a_attempt;
 mod acp_capability;
+pub use a2a_attempt::a2a_attempt_executor;
 mod admin;
 mod attempt_decorator;
 mod bootstrap;
@@ -89,6 +91,10 @@ use awaken_worker_transport_security::WorkerUpstream;
 /// Completion of the one Worker preparation lane. A timeout or task failure
 /// never asserts quiescence; the caller must abort admission and run the
 /// existing exact-owner revocation before closing the Worker transport.
+const fn prompt_shutdown_requires_revocation(prep_drained: bool, in_flight: u32) -> bool {
+    !prep_drained || in_flight > 0
+}
+
 async fn preparation_drained_before(
     task: &mut tokio::task::JoinHandle<()>,
     budget: std::time::Duration,
@@ -1356,20 +1362,22 @@ fn configured_container_acp_capability_source(
     )))
 }
 
-async fn start_admin_surface(admin_listen: Option<String>) -> Option<admin::WorkerAdminSurface> {
-    let admin_addr = admin_listen?;
-    match tokio::net::TcpListener::bind(&admin_addr).await {
-        Ok(listener) => {
-            eprintln!(
-                "awaken-worker admin surface on {admin_addr} (/readyz /metrics /admin/drain)"
-            );
-            Some(admin::WorkerAdminSurface::start(listener))
-        }
-        Err(error) => {
-            eprintln!("awaken-worker admin surface disabled (bind {admin_addr}: {error})");
-            None
-        }
-    }
+async fn start_admin_surface(
+    admin_listen: Option<String>,
+) -> Result<Option<admin::WorkerAdminSurface>, std::io::Error> {
+    let Some(admin_addr) = admin_listen else {
+        return Ok(None);
+    };
+    let listener = tokio::net::TcpListener::bind(&admin_addr)
+        .await
+        .map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!("awaken-worker admin surface bind {admin_addr} failed: {error}"),
+            )
+        })?;
+    eprintln!("awaken-worker admin surface on {admin_addr} (/readyz /metrics /admin/drain)");
+    Ok(Some(admin::WorkerAdminSurface::start(listener)))
 }
 
 impl WorkerNode {
@@ -1466,7 +1474,7 @@ impl WorkerNode {
         // Serve process liveness now; the same router remains unready until the
         // existing Supervisor and pool are installed below. Its guard also
         // closes the listener on every early return or unwind.
-        let admin_surface = start_admin_surface(self.admin_listen).await;
+        let admin_surface = start_admin_surface(self.admin_listen).await?;
         let mut shutdown = std::pin::pin!(shutdown);
         let mut backoff = startup_retry::StartupBackoff::new(&incarnation_id);
         let (registration_receipt, registration_started) = loop {
@@ -1942,15 +1950,15 @@ impl WorkerNode {
             }
         } else if !authority_lost {
             // Prompt stop has no Run grace, but still gives an idle preparation
-            // loop one tick to observe the absorbing drain. An occupied or
-            // unresponsive preparation is revoked through the existing bounded
-            // Session owner cleanup, never abandoned as a successful effect.
-            if !preparation_drained_before(
+            // loop one tick to observe the absorbing drain. Any occupied
+            // preparation OR in-flight Run MUST trigger bounded Session owner
+            // revocation before deregistering/releasing work (BP-2).
+            let prep_drained = preparation_drained_before(
                 &mut session_preparations,
                 std::time::Duration::from_millis(100),
             )
-            .await
-            {
+            .await;
+            if prompt_shutdown_requires_revocation(prep_drained, roles.dispatch().in_flight()) {
                 session_preparations.abort();
                 let deadline =
                     awaken_time::mono::now() + lifecycle::WORKER_REVOCATION_BUDGET;
@@ -2073,5 +2081,28 @@ mod exhaustive {
                 tier == awaken_deployment_config::SandboxTier::K8s
             );
         }
+    }
+
+    #[tokio::test]
+    async fn start_admin_surface_fails_closed_when_port_is_occupied() {
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = occupied.local_addr().unwrap().to_string();
+        let err = start_admin_surface(Some(addr))
+            .await
+            .err()
+            .expect("occupied admin_listen must fail fast instead of disabling admin surface");
+        assert!(
+            err.to_string().contains("admin surface bind"),
+            "unexpected bind error: {err}"
+        );
+        drop(occupied);
+    }
+
+    #[test]
+    fn prompt_shutdown_revokes_whenever_runs_in_flight_or_prep_active() {
+        assert!(!prompt_shutdown_requires_revocation(true, 0));
+        assert!(prompt_shutdown_requires_revocation(true, 1));
+        assert!(prompt_shutdown_requires_revocation(false, 0));
+        assert!(prompt_shutdown_requires_revocation(false, 2));
     }
 }

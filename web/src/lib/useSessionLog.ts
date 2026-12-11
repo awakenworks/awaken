@@ -261,7 +261,9 @@ export function useSessionLog(
 
   useEffect(() => {
     if (!subscribe) return;
-    const source = openManagedEventSource(`${base}/events/stream?event_deltas[]=agent.message`);
+    const source = openManagedEventSource(
+      `${base}/events/stream?event_deltas[]=agent.message&event_deltas[]=agent.thinking`,
+    );
     setPreviewState({ base, value: EMPTY_LIVE_PREVIEW });
     const onAny = (raw: MessageEvent) => {
       let frame: ManagedStreamEvent;

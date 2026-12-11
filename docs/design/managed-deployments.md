@@ -192,7 +192,8 @@ cron instants, while execution starts at or after the bounded jitter.
 Automatic Dream policy is not part of Anthropic's Deployment or Dreams API. It
 is a default-off Coordinator application policy with no Managed HTTP route. It
 persists its own interval cursor and submits only through the canonical Dream
-create path. Any future authoring surface belongs to an explicitly separate
+create path. Its authoring surface is exposed under the separate Awaken
+extension route `GET/PUT /v1/awaken/memory-stores/{id}/dream-policy`.
 Control/Awaken protocol.
 
 ## Failure and consistency invariants

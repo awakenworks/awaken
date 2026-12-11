@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use awaken_runtime_contract::runs::scope::WorkspaceScope;
+use crate::common::RequiredWorkspaceScope;
 use awaken_session_dream_contract::{
     DreamPolicy, DreamPolicyApplication, DreamPolicyApplicationError, DreamPolicyConfig,
 };
@@ -28,37 +28,6 @@ struct DreamPolicyErrorBody {
 }
 
 type DreamPolicyRejection = (StatusCode, Json<DreamPolicyErrorBody>);
-
-/// The Workspace the trusted ingress edge already selected. Absence is refused
-/// here, as an extractor, so no handler body below has an absent case to give a
-/// default meaning to.
-struct RequiredWorkspaceScope(String);
-
-impl<S> axum::extract::FromRequestParts<S> for RequiredWorkspaceScope
-where
-    S: Send + Sync,
-{
-    type Rejection = axum::response::Response;
-
-    async fn from_request_parts(
-        parts: &mut axum::http::request::Parts,
-        _state: &S,
-    ) -> Result<Self, Self::Rejection> {
-        match parts
-            .extensions
-            .get::<WorkspaceScope>()
-            .and_then(WorkspaceScope::non_empty)
-        {
-            Some(scope) => Ok(Self(scope.to_owned())),
-            None => Err(axum::response::IntoResponse::into_response((
-                StatusCode::NOT_FOUND,
-                Json(DreamPolicyErrorBody {
-                    error: "workspace not found".into(),
-                }),
-            ))),
-        }
-    }
-}
 
 async fn get_policy(
     State(application): State<Arc<dyn DreamPolicyApplication>>,
@@ -107,6 +76,7 @@ fn map_error(error: DreamPolicyApplicationError) -> DreamPolicyRejection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use awaken_runtime_contract::runs::scope::WorkspaceScope;
 
     /// Exercise the extractor the way axum does, so absence is tested where it
     /// is actually decided rather than through a deleted helper function.

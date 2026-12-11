@@ -260,7 +260,7 @@ export default function SessionsSurface() {
   const archive = useMutation({
     mutationFn: (sid: string) => api.post<Session>(ws(`/v1/sessions/${sid}/archive`)),
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["sessions", wsId] });
+      void qc.invalidateQueries({ queryKey: ["sessions"] });
       toast.ok(uiText("Session archived."));
     },
     onError: (cause) => toast.err(cause instanceof Error ? cause : String(cause)),

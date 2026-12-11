@@ -525,6 +525,16 @@ impl DispatchReads for ObjectDispatchPartition {
         })
         .await
     }
+    async fn list_dispatches_for_session(
+        &self,
+        session_thread_id: &ThreadId,
+    ) -> Result<Vec<DispatchSummary>, DispatchError> {
+        let session_thread_id = session_thread_id.clone();
+        self.transact(session_thread_id, |state, session_thread_id| {
+            Box::pin(async move { state.list_dispatches_for_session(&session_thread_id).await })
+        })
+        .await
+    }
 }
 
 #[async_trait::async_trait]

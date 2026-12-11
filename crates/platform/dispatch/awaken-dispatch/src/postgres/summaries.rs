@@ -1,11 +1,29 @@
 impl PostgresDispatchStore {
-    async fn read_dispatch_summaries(
+    pub(super) async fn read_dispatch_summaries(
         &self,
         run_id: Option<String>,
+    ) -> Result<Vec<DispatchSummary>, DispatchError> {
+        self.read_dispatch_summaries_filtered(run_id, None).await
+    }
+
+    pub(super) async fn read_session_dispatch_summaries(
+        &self,
+        session_thread_id: &str,
+    ) -> Result<Vec<DispatchSummary>, DispatchError> {
+        self.read_dispatch_summaries_filtered(None, Some(session_thread_id.to_owned()))
+            .await
+    }
+
+    async fn read_dispatch_summaries_filtered(
+        &self,
+        run_id: Option<String>,
+        session_thread_id: Option<String>,
     ) -> Result<Vec<DispatchSummary>, DispatchError> {
         let p = NS;
         let suffix = if run_id.is_some() {
             "WHERE run_id = $1"
+        } else if session_thread_id.is_some() {
+            "WHERE request->>'session_thread_id' = $1 ORDER BY created_at"
         } else {
             "ORDER BY created_at"
         };
@@ -13,11 +31,13 @@ impl PostgresDispatchStore {
             "SELECT run_id, thread_id, request, status, attempt_count, cancel_requested, sandbox, lease_until, active_attempt_owner, active_attempt_epoch, active_attempt_binding, active_attempt_closing FROM {p}_dispatch \
              {suffix}"
         );
-        // suffix is one of two literal selection/order clauses; p is the
-        // built-in namespace. The optional run id is a bind parameter.
+        // suffix is one of three literal selection/order clauses; p is the
+        // built-in namespace. The optional filter value is a bind parameter.
         let query = sqlx::query(sqlx::AssertSqlSafe(query));
         let query = if let Some(run_id) = run_id {
             query.bind(run_id)
+        } else if let Some(session_thread_id) = session_thread_id {
+            query.bind(session_thread_id)
         } else {
             query
         };

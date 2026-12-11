@@ -34,9 +34,10 @@ export function toGateState<T>(q: {
 
 /** Probe `path` (workspace-scoped via ws()) and expose it as a GateState. */
 export function useGate<T = unknown>(path: string): GateState<T> & { refetch: () => void } {
+  const scopedPath = ws(path);
   const query = useQuery({
-    queryKey: ["gate", path],
-    queryFn: () => api.get<T>(ws(path)),
+    queryKey: ["gate", scopedPath],
+    queryFn: () => api.get<T>(scopedPath),
     retry: (n, err) => !isAbsent(err) && n < 1,
   });
   return { ...toGateState<T>(query), refetch: () => void query.refetch() };

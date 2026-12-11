@@ -83,9 +83,18 @@ impl WakeSignal for NatsWakeSignal {
 
     async fn wait(&self) {
         use futures_lite::StreamExt;
-        // A lost subscription is tolerable (the poll fallback still drains).
-        if let Ok(mut sub) = self.client.subscribe(self.subject.clone()).await {
-            let _ = sub.next().await;
+        // A lost subscription is tolerable (the poll fallback still drains),
+        // but back off briefly on subscribe/stream errors so callers cannot
+        // tight-spin while NATS is unreachable.
+        match self.client.subscribe(self.subject.clone()).await {
+            Ok(mut sub) => {
+                if sub.next().await.is_none() {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+            }
+            Err(_) => {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
         }
     }
 }

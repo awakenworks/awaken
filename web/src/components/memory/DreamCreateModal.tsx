@@ -5,7 +5,7 @@ import { useCapabilities } from "../../lib/useCapabilities";
 import { text as uiText, useTranslationUpdates, RichText as UiText } from "../../i18n";
 import ApiProblemNotice from "../app/ApiProblemNotice";
 import { Button, InlineNotice } from "@awaken/ui";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router";
 import type {
@@ -28,6 +28,7 @@ export default function DreamCreateModal({
 }) {
   useTranslationUpdates();
   const app = useApp();
+  const qc = useQueryClient();
   const nav = useNavigate();
   const { ws: wsId = "default" } = useParams();
   const [memoryContext] = useSearchParams();
@@ -63,7 +64,10 @@ export default function DreamCreateModal({
       model: { id: selectedModel, speed: "standard" },
       ...(instructions.trim() ? { instructions: instructions.trim() } : {}),
     }),
-    onSuccess: (dream) => nav(dreamDetailPath(wsId, dream.id, memoryContext)),
+    onSuccess: (dream) => {
+      void qc.invalidateQueries({ queryKey: ["dreams", wsId] });
+      nav(dreamDetailPath(wsId, dream.id, memoryContext));
+    },
   });
   const canContinue = step === 1
     ? !!memoryStoreId && sessionIds.length > 0

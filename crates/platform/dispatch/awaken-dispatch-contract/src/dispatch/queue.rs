@@ -517,6 +517,21 @@ pub trait DispatchReads: Send + Sync {
     /// Every dispatch row's operational summary, in enqueue order — the query
     /// surface for monitoring and maintenance (ADR-0025).
     async fn list_dispatches(&self) -> Result<Vec<DispatchSummary>, DispatchError>;
+
+    /// Operational summaries for dispatches belonging to `session_thread_id`,
+    /// in enqueue order. SQL-backed stores override this to filter in SQL
+    /// rather than loading unrelated sessions.
+    async fn list_dispatches_for_session(
+        &self,
+        session_thread_id: &ThreadId,
+    ) -> Result<Vec<DispatchSummary>, DispatchError> {
+        Ok(self
+            .list_dispatches()
+            .await?
+            .into_iter()
+            .filter(|row| row.session_thread_id.as_ref() == Some(session_thread_id))
+            .collect())
+    }
 }
 
 /// Coordinator quarantine and garbage-collection commands.

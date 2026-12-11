@@ -56,14 +56,32 @@ impl SqliteDispatchStore {
         }))
     }
 
-    async fn read_dispatch_summaries(
+    pub(super) async fn read_dispatch_summaries(
         &self,
         run_id: Option<String>,
+    ) -> Result<Vec<DispatchSummary>, DispatchError> {
+        self.read_dispatch_summaries_filtered(run_id, None).await
+    }
+
+    pub(super) async fn read_session_dispatch_summaries(
+        &self,
+        session_thread_id: &str,
+    ) -> Result<Vec<DispatchSummary>, DispatchError> {
+        self.read_dispatch_summaries_filtered(None, Some(session_thread_id.to_owned()))
+            .await
+    }
+
+    async fn read_dispatch_summaries_filtered(
+        &self,
+        run_id: Option<String>,
+        session_thread_id: Option<String>,
     ) -> Result<Vec<DispatchSummary>, DispatchError> {
         let (_authority, mut conn) = self.with_conn().await?;
         let p = NS;
         let suffix = if run_id.is_some() {
             "WHERE run_id = ?1"
+        } else if session_thread_id.is_some() {
+            "WHERE json_extract(request, '$.session_thread_id') = ?1 ORDER BY created_at"
         } else {
             "ORDER BY created_at"
         };
@@ -71,11 +89,13 @@ impl SqliteDispatchStore {
             "SELECT run_id, thread_id, request, status, attempt_count, cancel_requested, sandbox, lease_until, active_attempt_owner, active_attempt_epoch, active_attempt_binding, active_attempt_closing FROM {p}_dispatch \
              {suffix}"
         );
-        // suffix is one of two literal selection/order clauses; p is built in.
-        // The optional run id remains a bind parameter.
+        // suffix is one of three literal selection/order clauses; p is built in.
+        // The optional filter value remains a bind parameter.
         let mut query = sqlx::query_as::<_, DispatchSummaryRow>(sqlx::AssertSqlSafe(sql));
         if let Some(run_id) = run_id {
             query = query.bind(run_id);
+        } else if let Some(session_thread_id) = session_thread_id {
+            query = query.bind(session_thread_id);
         }
         let rows = query.fetch_all(&mut *conn).await.map_err(store_error)?;
         let mut out = Vec::new();

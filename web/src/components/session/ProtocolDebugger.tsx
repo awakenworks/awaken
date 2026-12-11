@@ -59,6 +59,19 @@ export function protocolEventType(payload: unknown): string {
   return "data";
 }
 
+/** Build the AG-UI tool-result message expected by `awaken-protocol-ag-ui`:
+ * an absent `error` field maps to `PermissionDecision::Allow`; a present
+ * `error` string maps to `PermissionDecision::Deny { reason }`. */
+export function buildAgUiToolDecisionMessage(
+  toolCallId: string,
+  decision: "approve" | "deny",
+  id = `tool-${crypto.randomUUID()}`,
+): Extract<AgUiMessage, { role: "tool" }> {
+  return decision === "approve"
+    ? { id, role: "tool", toolCallId, content: "approved" }
+    : { id, role: "tool", toolCallId, content: "denied", error: "Denied by operator" };
+}
+
 /** Inspect a cloned SSE response without consuming the stream used by the real
  * protocol client. Frames are emitted only after a complete SSE data record is
  * available, so chunk boundaries cannot manufacture or merge events. */
@@ -235,6 +248,28 @@ export function AgUiConversation({
     }
   };
 
+  const resolveToolApproval = async (toolCallId: string, decision: "approve" | "deny") => {
+    if (busy || suspended || !agent || !history.ready) return;
+    setError(undefined);
+    setBusy(true);
+    try {
+      const toolMessage = buildAgUiToolDecisionMessage(toolCallId, decision);
+      agent.addMessage(toolMessage);
+      const runId = `run-${crypto.randomUUID()}`;
+      setMessages([...agent.messages]);
+      onEvent("request", "TOOL_APPROVAL", { endpoint: `/v1/ag-ui/agents/${access.agentId}`, threadId: access.threadId, runId, toolCallId, decision });
+      await agent.runAgent({ runId }, {
+        onEvent: ({ event }: { event: BaseEvent }) => onEvent("response", event.type, event),
+        onMessagesChanged: ({ messages }) => setMessages([...messages]),
+      });
+      setMessages([...agent.messages]);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause : String(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const resultByTool = new Map(messages
     .filter((message): message is Extract<AgUiMessage, { role: "tool" }> => message.role === "tool")
     .map((message) => [message.toolCallId, message]));
@@ -294,6 +329,12 @@ export function AgUiConversation({
                         outputAriaLabel: uiText("Tool result"),
                       }}
                     />
+                    {!result && !busy && !suspended && agent && history.ready ? (
+                      <div className="row" style={{ gap: 6, marginTop: 6 }}>
+                        <Button variant="primary" onClick={() => void resolveToolApproval(tool.id, "approve")}>{uiText("Approve")}</Button>
+                        <Button variant="ghost" onClick={() => void resolveToolApproval(tool.id, "deny")}>{uiText("Deny")}</Button>
+                      </div>
+                    ) : null}
                     {result?.error && onConfigure ? <Button variant="secondary" onClick={() => onConfigure("tools")}>{uiText("Review configuration")}</Button> : null}
                   </section>
                 );

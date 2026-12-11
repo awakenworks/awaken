@@ -11,8 +11,8 @@ use awaken_time::WallClockExt as _;
 use chrono_tz::Tz;
 
 use super::{
-    DeploymentApplication, DeploymentApplicationError, DeploymentLaunch, DeploymentRecord,
-    DeploymentRunRecord, DeploymentRunView, DeploymentSchedule, DeploymentStatus,
+    DeploymentApplication, DeploymentApplicationError, DeploymentLaunch, DeploymentLaunchOutcome,
+    DeploymentRecord, DeploymentRunRecord, DeploymentRunView, DeploymentSchedule, DeploymentStatus,
     DeploymentTrigger, launch_for, lifecycle_fact, next_revision, stored_deployment, stored_run,
     timestamp,
 };
@@ -79,15 +79,65 @@ pub(super) fn execution_jitter_ms(deployment_id: &str, scheduled_ms: u64, interv
     hash % (execution_jitter_bound_ms(interval_ms) + 1)
 }
 
+const MAX_CATCHUP_PER_TICK: usize = 64;
+
 impl DeploymentApplication {
+    fn pending_runs(&self) -> Result<Vec<(String, DeploymentLaunch)>, DeploymentApplicationError> {
+        let deployments = self.deployments.lock()?;
+        let runs = self.runs.lock()?;
+        let mut pending = Vec::new();
+        for (run_id, run) in runs.iter() {
+            if run.session_id.is_some() || run.error.is_some() {
+                continue;
+            }
+            let Some(deployment) = deployments.get(&run.deployment_id) else {
+                continue;
+            };
+            if deployment.archived_at.is_some() {
+                continue;
+            }
+            pending.push((
+                run_id.clone(),
+                launch_for(deployment, &run.deployment_id, run_id, &run.trigger),
+            ));
+        }
+        pending.sort_by(|left, right| left.0.cmp(&right.0));
+        Ok(pending)
+    }
+
     pub(super) async fn tick_and_launch_scheduled(
         &self,
         now: u64,
     ) -> Result<Vec<DeploymentRunView>, DeploymentApplicationError> {
         self.refresh().await?;
         let admission = self.refresh_executable_projections().await?;
+        let pending = admission.enter(|| self.pending_runs())?;
+        let mut completed = Vec::new();
+        for (run_id, launch) in pending {
+            if self
+                .primary_agent_missing(&launch.workspace_id, &launch.agent.id)
+                .await?
+            {
+                let _ = self
+                    .finish_run(
+                        &run_id,
+                        DeploymentLaunchOutcome::Failed {
+                            error: awaken_deployment_contract::DeploymentRunFailure::AgentArchivedError {
+                                message: "Deployment Agent was archived before launch".into(),
+                            },
+                        },
+                    )
+                    .await;
+                continue;
+            }
+            match self.launch_run(&run_id, launch).await {
+                Ok(view) => completed.push(view),
+                Err(DeploymentApplicationError::Unavailable(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
         let candidates = admission.enter(|| self.tick(now))?;
-        let mut completed = Vec::with_capacity(candidates.len());
+        completed.reserve(candidates.len());
         for (run_id, launch, run, deployment, expected_revision) in candidates {
             if self
                 .primary_agent_missing(&launch.workspace_id, &launch.agent.id)
@@ -142,7 +192,14 @@ impl DeploymentApplication {
                     }
                 }
             }
-            completed.push(self.launch_run(&run_id, launch).await?);
+            match self.launch_run(&run_id, launch).await {
+                Ok(view) => completed.push(view),
+                // Isolate transient launcher unavailability so remaining due
+                // deployments in this tick still run and this pending record is
+                // automatically recovered on the next tick.
+                Err(DeploymentApplicationError::Unavailable(_)) => {}
+                Err(error) => return Err(error),
+            }
         }
         Ok(completed)
     }
@@ -162,7 +219,11 @@ impl DeploymentApplication {
                     None => continue,
                 },
             };
+            let mut produced_for_deployment = 0usize;
             loop {
+                if produced_for_deployment >= MAX_CATCHUP_PER_TICK {
+                    break;
+                }
                 let next = cron.next_after_in(cursor, timezone);
                 let interval_ms = next.unwrap_or(cursor).saturating_sub(cursor);
                 let due =
@@ -196,6 +257,7 @@ impl DeploymentApplication {
                     deployment.clone(),
                     expected_revision,
                 ));
+                produced_for_deployment += 1;
                 cursor = match next {
                     Some(cursor) => cursor,
                     None => break,
@@ -525,5 +587,64 @@ mod tests {
             "D2/E3"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2, "D2/E3");
+    }
+
+    #[tokio::test]
+    async fn scheduler_recovers_pending_run_after_transient_unavailable_and_continues_batch() {
+        struct FailFirstThenSucceed {
+            failed_once: AtomicBool,
+            calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::DeploymentSessionLauncher for FailFirstThenSucceed {
+            async fn launch(&self, launch: crate::DeploymentLaunch) -> DeploymentLaunchOutcome {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if !self.failed_once.swap(true, Ordering::SeqCst) {
+                    return DeploymentLaunchOutcome::Unavailable {
+                        message: "transient launcher outage".into(),
+                    };
+                }
+                DeploymentLaunchOutcome::Created {
+                    session_id: format!("sesn_{}", launch.deployment_id),
+                }
+            }
+        }
+
+        let application = DeploymentApplication::new(awaken_time::system_clock());
+        let launcher = Arc::new(FailFirstThenSucceed {
+            failed_once: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+        });
+        application.bind_launcher(launcher.clone());
+
+        let d1 = application.create(command(true)).await.unwrap();
+        let d2 = application.create(command(true)).await.unwrap();
+        let due = d1
+            .record
+            .next_fire_ms
+            .unwrap()
+            .max(d2.record.next_fire_ms.unwrap())
+            .saturating_add(10 * 60_000);
+
+        // Tick 1: first deployment hits transient Unavailable, second must STILL launch
+        // in the same tick instead of being aborted by `?`.
+        let tick1 = application.tick_and_launch(due).await.unwrap();
+        assert_eq!(
+            tick1.len(),
+            1,
+            "second due deployment must still launch when first hits transient Unavailable"
+        );
+
+        // Tick 2 (same timestamp, no new cron slot): pending run from Tick 1 must be
+        // automatically recovered and completed.
+        let tick2 = application.tick_and_launch(due).await.unwrap();
+        assert_eq!(
+            tick2.len(),
+            1,
+            "pending DeploymentRunRecord from transient Unavailable must recover on next tick"
+        );
+        assert!(tick2[0].record.session_id.is_some());
+        assert_eq!(launcher.calls.load(Ordering::SeqCst), 3);
     }
 }

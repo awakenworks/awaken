@@ -14,7 +14,9 @@ use std::sync::Arc;
 use awaken_agent_contract::agent::awaiting::AwaitReason;
 use awaken_agent_contract::agent::thread::Id as ThreadId;
 use awaken_agent_contract::thread::read::recovery::RunRecoverySource as _;
-use awaken_dispatch_contract::{DispatchReads as _, PendingInput, SessionContinuationOutbox as _};
+use awaken_dispatch_contract::{
+    DispatchControlReads as _, DispatchReads as _, PendingInput, SessionContinuationOutbox as _,
+};
 use awaken_runtime_contract::resume::ResumeResult;
 use awaken_runtime_contract::runs::RunError;
 
@@ -46,7 +48,7 @@ impl SessionBudgets {
         let mut thread_ids = vec![parent.clone()];
         let dispatch_rows = if let Ok(store) = self.threads.owner() {
             store
-                .list_dispatches()
+                .list_dispatches_for_session(&parent)
                 .await
                 .map_err(|error| RunError::internal(error.to_string()))?
         } else {
@@ -131,11 +133,9 @@ impl SessionBudgets {
         let store = self.threads.owner().ok().cloned();
         let dispatch = match &store {
             Some(store) => store
-                .list_dispatches()
+                .dispatch_summary(&delivery.run_id)
                 .await
-                .map_err(|error| RunError::internal(error.to_string()))?
-                .into_iter()
-                .find(|row| row.run_id == delivery.run_id),
+                .map_err(|error| RunError::internal(error.to_string()))?,
             None => None,
         };
         let store = if let Some(dispatch) = dispatch {

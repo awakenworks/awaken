@@ -102,7 +102,13 @@ export default function LocalSetupGate({ children }: { children: ReactNode }) {
       if (bootstrap.kind === "verify") {
         handoff.current.token = undefined;
         try {
-          await resolveWorkspaceContext();
+          const context = await resolveWorkspaceContext();
+          app.setIdentityPresentation({
+            workspaceName: context.workspace_display_name,
+            organizationName: context.organization_display_name,
+            userName: context.user_display_name,
+            principalScopeKey: context.principal_scope_key,
+          });
           if (active) setState("ready");
         } catch (cause: unknown) {
           if (!active) return;

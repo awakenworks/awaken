@@ -49,6 +49,27 @@ pub enum ImportTarget {
     Config(PathBuf),
 }
 
+fn reject_unsupported_portable_transfer_backends(
+    deployment: &ResolvedDeployment,
+    operation: &str,
+) -> Result<(), String> {
+    if deployment.agent_object_storage.is_some() {
+        return Err(format!(
+            "data {operation} does not support agent_object_storage deployments; \
+             agent/session commits live in external object storage outside SQL snapshots"
+        ));
+    }
+    if matches!(
+        deployment.runtime.store,
+        awaken_deployment_config::StoreKind::Fs
+    ) {
+        return Err(format!(
+            "data {operation} does not support filesystem commit-log (store = \"fs\") deployments"
+        ));
+    }
+    Ok(())
+}
+
 fn reject_sqlite_only_export_flags_for_postgres(
     include_seal_key: bool,
     include_checkpoints: bool,
@@ -94,6 +115,7 @@ pub(crate) async fn export_portable_data(
                     },
                     clock.clone(),
                 )?;
+                reject_unsupported_portable_transfer_backends(&deployment, "export")?;
                 let pg_urls = collect_postgres_domain_urls(&deployment);
                 if !pg_urls.is_empty() {
                     if data_dir.is_some() {
@@ -180,6 +202,7 @@ pub(crate) async fn import_portable_data(
                 },
                 clock.clone(),
             )?;
+            reject_unsupported_portable_transfer_backends(&deployment, "import")?;
             let domain_urls = collect_postgres_domain_urls(&deployment);
             if domain_urls.is_empty() {
                 return sqlite_io::import_to_sqlite(

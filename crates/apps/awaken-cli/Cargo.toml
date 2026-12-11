@@ -25,7 +25,6 @@ path = "src/main.rs"
 # co-locates with its Coordinator. The Coordinator executable is declared by
 # awaken-coordinator-process, whose closure links no Worker-side crate.
 [dependencies]
-awaken-agent-contract.workspace = true
 awaken-runtime-contract.workspace = true
 awaken-dispatch.workspace = true
 awaken-dispatch-execution.workspace = true
@@ -33,8 +32,6 @@ awaken-session-application.workspace = true
 awaken-session-application-contract.workspace = true
 awaken-session-execution-contract.workspace = true
 awaken-session-run-delivery.workspace = true
-awaken-protocol-a2a.workspace = true
-awaken-run-executor-a2a.workspace = true
 awaken-ext-builtin-tools.workspace = true
 awaken-inference-endpoint = { workspace = true, features = ["brokered"] }
 thiserror.workspace = true
@@ -102,6 +99,7 @@ awaken-provisioning-contract.workspace = true
 awaken-credential-vault = { workspace = true, features = ["test-support"] }
 awaken-observability.workspace = true
 awaken-tool-contract.workspace = true
+awaken-agent-contract.workspace = true
 
 [lints]
 workspace = true

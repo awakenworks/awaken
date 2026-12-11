@@ -10,19 +10,14 @@ pub(crate) fn finish(
     mut flat: Router,
     mcp_export: Router,
     reconciler: Option<Arc<dyn awaken_config_service::PublicationBindingReconciler>>,
-    worker_observations: Arc<dyn awaken_coordinator::WorkerObservationSource>,
     platform_workspace: String,
     workspace_purpose: Option<Arc<dyn OrdinaryWorkspaceAdmission>>,
 ) -> Router {
     flat = flat.merge(mcp_export);
     if let Some(reconciler) = reconciler {
-        let worker_observation_gate = Arc::new(
-            crate::observation_reconcile::WorkerObservationReconcileGate::new(worker_observations),
-        );
         let reconcile_on_authority_change = axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| {
                 let reconciler = reconciler.clone();
-                let worker_observation_gate = worker_observation_gate.clone();
                 async move {
                     let method = req.method().clone();
                     let path = req.uri().path().to_string();
@@ -33,25 +28,9 @@ pub(crate) fn finish(
                             || path.contains("/config/model-attributes")
                             || path.contains("/config/inference-profiles/")
                             || path.contains("/config/brokered-models/refresh"));
-                    let worker_observations_may_have_changed =
-                        method == axum::http::Method::POST && path == "/v1/worker/heartbeat";
                     let response = next.run(req).await;
                     if response.status().is_success() && model_authority_changed {
                         let _ = reconciler.reconcile().await;
-                    }
-                    if response.status().is_success() && worker_observations_may_have_changed {
-                        // Heartbeat is Worker authority, while publication refresh is
-                        // an after-commit projection. Never hold the heartbeat response
-                        // open on that projection: a slow model/catalog read would let
-                        // the just-committed Worker lease expire before the Worker can
-                        // observe its receipt, fencing every subsequent dispatch.
-                        //
-                        // The shared gate still coalesces concurrent heartbeats and
-                        // advances its fingerprint only after a successful refresh, so
-                        // a transient failure is retried by a later heartbeat.
-                        tokio::spawn(async move {
-                            let _ = worker_observation_gate.reconcile(reconciler.as_ref()).await;
-                        });
                     }
                     response
                 }
@@ -66,6 +45,42 @@ pub(crate) fn finish(
     let flat =
         awaken_coordinator::workspace_path::with_platform_workspace(flat, platform_workspace);
     awaken_coordinator::workspace_path::with_workspace_path_addressing(flat)
+}
+
+/// Layer after-commit Worker heartbeat observation reconciliation onto the
+/// **private** router where `POST /v1/worker/heartbeat` actually resides (BP-1).
+pub(crate) fn layer_worker_heartbeat_reconciliation(
+    mut private: Router,
+    reconciler: Option<Arc<dyn awaken_config_service::PublicationBindingReconciler>>,
+    worker_observation_gate: Arc<crate::observation_reconcile::WorkerObservationReconcileGate>,
+) -> Router {
+    if let Some(reconciler) = reconciler {
+        let reconcile_on_heartbeat = axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let reconciler = reconciler.clone();
+                let worker_observation_gate = worker_observation_gate.clone();
+                async move {
+                    let worker_observations_may_have_changed = req.method()
+                        == axum::http::Method::POST
+                        && req.uri().path() == "/v1/worker/heartbeat";
+                    let response = next.run(req).await;
+                    if response.status().is_success() && worker_observations_may_have_changed {
+                        // Heartbeat is Worker authority, while publication refresh is
+                        // an after-commit projection. Never hold the heartbeat response
+                        // open on that projection: a slow model/catalog read would let
+                        // the just-committed Worker lease expire before the Worker can
+                        // observe its receipt, fencing every subsequent dispatch.
+                        tokio::spawn(async move {
+                            let _ = worker_observation_gate.reconcile(reconciler.as_ref()).await;
+                        });
+                    }
+                    response
+                }
+            },
+        );
+        private = private.layer(reconcile_on_heartbeat);
+    }
+    private
 }
 
 #[cfg(test)]
@@ -161,7 +176,6 @@ mod tests {
             Router::new().route("/v1/sessions", axum::routing::get(protected)),
             Router::new(),
             None,
-            worker_observations(),
             "ordinary".into(),
             Some(Arc::new(Purpose)),
         );
@@ -191,15 +205,15 @@ mod tests {
         // Coalescing, changed fingerprints and failure retry are owned by the
         // gate test; model-authority writes use the fixed-set branch.
         let reconciler = Arc::new(RecordingReconciler::default());
-        let app = finish(
+        let gate = Arc::new(
+            crate::observation_reconcile::WorkerObservationReconcileGate::new(worker_observations()),
+        );
+        let app = layer_worker_heartbeat_reconciliation(
             Router::new()
                 .route("/v1/worker/heartbeat", post(|| async { StatusCode::OK }))
                 .route("/unrelated", post(|| async { StatusCode::OK })),
-            Router::new(),
             Some(reconciler.clone()),
-            worker_observations(),
-            "platform".into(),
-            None,
+            gate,
         );
         for (rule, path) in [("H1", "/v1/worker/heartbeat"), ("H2", "/unrelated")] {
             let response = app
@@ -228,16 +242,16 @@ mod tests {
         // makes the Worker's lease expire even though authority was committed.
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        let app = finish(
+        let gate = Arc::new(
+            crate::observation_reconcile::WorkerObservationReconcileGate::new(worker_observations()),
+        );
+        let app = layer_worker_heartbeat_reconciliation(
             Router::new().route("/v1/worker/heartbeat", post(|| async { StatusCode::OK })),
-            Router::new(),
             Some(Arc::new(BlockingReconciler {
                 entered: entered.clone(),
                 release: release.clone(),
             })),
-            worker_observations(),
-            "platform".into(),
-            None,
+            gate,
         );
 
         let response = tokio::time::timeout(

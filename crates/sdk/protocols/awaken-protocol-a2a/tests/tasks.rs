@@ -12,6 +12,7 @@ use awaken_agent_contract::agent::content::extract_text;
 use awaken_agent_contract::agent::message::Message;
 use awaken_lease_testkit::ManualClock;
 use awaken_protocol_a2a::router;
+use awaken_runtime_contract::runs::scope::WorkspaceScope;
 use awaken_runtime_contract::runs::{Pending, RunError, RunResume, Runs, StepOutcome};
 use axum::Router;
 use axum::body::Body;
@@ -79,19 +80,68 @@ fn pending() -> Pending {
 }
 
 async fn call(app: Router, body: Value) -> Value {
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/a2a")
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
+    call_scoped(app, body, None).await
+}
+
+async fn call_scoped(app: Router, body: Value, workspace: Option<&str>) -> Value {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/v1/a2a")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
         .unwrap();
+    if let Some(workspace) = workspace {
+        request
+            .extensions_mut()
+            .insert(WorkspaceScope(workspace.to_owned()));
+    }
+    let resp = app.oneshot(request).await.unwrap();
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn a2a_task_router_keeps_workspace_scope_through_send_and_cancel() {
+    // Causes: C1 a Task is created under Workspace A; C2 follow-up reads and
+    // cancellation arrive under A, B, or no scope. Effects: E1 A sees and can
+    // cancel its Task; E2 B/absent scope cannot read or cancel it; E3 rejected
+    // calls do not resume the runtime. Decision rules R1=A -> E1; R2=B/None
+    // -> E2+E3. This route test covers middleware and spawned Task recording,
+    // which the state-only workspace test cannot observe.
+    let denied = Arc::new(AtomicBool::new(false));
+    let app = router(
+        Arc::new(AwaitingRuntime {
+            denied: denied.clone(),
+            started: Arc::new(AtomicBool::new(false)),
+        }),
+        awaken_time::system_clock(),
+    );
+    let created = call_scoped(
+        app.clone(),
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "message/send",
+            "params": { "message": { "kind": "message", "messageId": "ws-seed", "contextId": "ws-ctx", "role": "user", "parts": [{ "kind": "text", "text": "start" }] } }
+        }),
+        Some("workspace-a"),
+    )
+    .await;
+    let task_id = created["result"]["id"].as_str().expect("Task receipt");
+    let get = |id| json!({ "jsonrpc": "2.0", "id": id, "method": "tasks/get", "params": { "id": task_id } });
+    let cancel = |id| json!({ "jsonrpc": "2.0", "id": id, "method": "tasks/cancel", "params": { "id": task_id } });
+    let owner = call_scoped(app.clone(), get(2), Some("workspace-a")).await;
+    assert_eq!(owner["result"]["id"], task_id, "R1 owner read");
+    for (id, scope) in [(3, Some("workspace-b")), (4, None)] {
+        let denied_read = call_scoped(app.clone(), get(id), scope).await;
+        assert!(denied_read["result"].is_null(), "R2 {denied_read}");
+        assert!(denied_read["error"].is_object(), "R2 {denied_read}");
+        let denied_cancel = call_scoped(app.clone(), cancel(id + 10), scope).await;
+        assert!(denied_cancel["result"].is_null(), "R2 {denied_cancel}");
+        assert!(denied_cancel["error"].is_object(), "R2 {denied_cancel}");
+    }
+    assert!(!denied.load(Ordering::SeqCst), "E3 no cross-scope resume");
+    let owner_cancel = call_scoped(app, cancel(5), Some("workspace-a")).await;
+    assert_eq!(owner_cancel["result"]["status"]["state"], "canceled", "R1");
+    assert!(denied.load(Ordering::SeqCst), "E1 owner resume");
 }
 
 async fn rpc(denied: Arc<AtomicBool>, body: Value) -> Value {

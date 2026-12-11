@@ -118,6 +118,7 @@ pub(crate) struct FaultStore {
     pub fault: AtomicU64,
     /// Confirmed, unapplied head precondition failures, unlike ambiguous transport loss.
     pub cas_conflicts: AtomicU64,
+    pub list_calls: AtomicU64,
     pub hold_next_head: AtomicBool,
     pub head_entered: tokio::sync::Notify,
     pub head_resume: tokio::sync::Notify,
@@ -138,6 +139,7 @@ impl Default for FaultStore {
             inner: object_transport(),
             fault: AtomicU64::new(0),
             cas_conflicts: AtomicU64::new(0),
+            list_calls: AtomicU64::new(0),
             hold_next_head: AtomicBool::new(false),
             head_entered: tokio::sync::Notify::new(),
             head_resume: tokio::sync::Notify::new(),
@@ -257,6 +259,7 @@ impl ObjectStore for FaultStore {
         .boxed()
     }
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.list_calls.fetch_add(1, Ordering::SeqCst);
         self.inner.list(prefix)
     }
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {

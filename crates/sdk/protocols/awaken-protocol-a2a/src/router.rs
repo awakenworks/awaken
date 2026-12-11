@@ -164,7 +164,20 @@ pub fn router_with_storage_root(
         .route(crate::client::AGENT_CARD_PATH, get(crate::card::card))
         .route("/.well-known/agent-card.json", get(crate::card::card))
         .route("/v1/card", get(crate::card::card))
+        .layer(axum::middleware::from_fn(bind_workspace_scope))
         .with_state(state)
+}
+
+async fn bind_workspace_scope(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let workspace = req
+        .extensions()
+        .get::<awaken_runtime_contract::runs::scope::WorkspaceScope>()
+        .and_then(awaken_runtime_contract::runs::scope::WorkspaceScope::non_empty)
+        .map(str::to_owned);
+    crate::state::scope_workspace(workspace, next.run(req)).await
 }
 
 /// The JSON-RPC service endpoint (advertised as the card's `url`).
@@ -265,7 +278,8 @@ async fn stream_send(
     let initial = StreamResponse::Task(working);
     let _ = out_tx.send(sse_event(&initial, rpc_id.as_ref(), version));
 
-    tokio::spawn(async move {
+    let workspace = crate::state::current_workspace();
+    tokio::spawn(crate::state::scope_workspace(workspace, async move {
         let (live_tx, mut live_rx) = mpsc::unbounded_channel::<AgentEvent>();
         let sink: Arc<dyn StreamSink> = Arc::new(EventForwardingSink::new(move |event| {
             live_tx
@@ -359,11 +373,12 @@ async fn stream_send(
             let retry_state = rt.clone();
             let retry_task = task.clone();
             let retry_agent = agent_id.clone();
-            tokio::spawn(async move {
+            let retry_workspace = crate::state::current_workspace();
+            tokio::spawn(crate::state::scope_workspace(retry_workspace, async move {
                 retry_state
                     .record_task_reliably(retry_task, retry_agent)
                     .await;
-            });
+            }));
         }
         let terminal = StreamResponse::StatusUpdate(crate::types::TaskStatusUpdateEvent {
             kind: crate::types::TaskStatusUpdateKind::StatusUpdate,
@@ -374,7 +389,7 @@ async fn stream_send(
             metadata: None,
         });
         let _ = out_tx.send(sse_event(&terminal, rpc_id.as_ref(), version));
-    });
+    }));
 
     stream_response(out_rx)
 }
@@ -847,7 +862,8 @@ async fn run_send(
     if asynchronous {
         let rt = rt.clone();
         let agent_id = agent_id.clone();
-        tokio::spawn(async move {
+        let workspace = crate::state::current_workspace();
+        tokio::spawn(crate::state::scope_workspace(workspace, async move {
             let step = drive_processed(&rt, processed)
                 .await
                 .unwrap_or_else(|error| {
@@ -876,7 +892,7 @@ async fn run_send(
             task.id = task_id;
             truncate_history(&mut task, history_length);
             rt.record_task_reliably(task, agent_id).await;
-        });
+        }));
         return Ok(working);
     }
 

@@ -236,6 +236,27 @@ impl awaken_session_application_contract::SessionPersistenceSource for Coordinat
     }
 }
 
+/// Retention-sweep view over the Coordinator's captured-content store so
+/// expired records are pruned periodically (GDPR Art. 5(e) storage limitation).
+#[derive(Clone)]
+pub(super) enum CapturedContentSweeper {
+    Sqlite(Arc<awaken_captured_content_store::SqliteCapturedContentStore>),
+    Postgres(Arc<awaken_captured_content_store::PgCapturedContentStore>),
+    #[cfg(any(test, feature = "test-support"))]
+    InMemory(Arc<awaken_captured_content_store::InMemoryCapturedContentStore>),
+}
+
+impl CapturedContentSweeper {
+    pub(super) async fn sweep_expired(&self, ttl_millis: i64, now_ms: i64) -> usize {
+        match self {
+            Self::Sqlite(store) => store.sweep_expired(ttl_millis, now_ms).await,
+            Self::Postgres(store) => store.sweep_expired(ttl_millis, now_ms).await,
+            #[cfg(any(test, feature = "test-support"))]
+            Self::InMemory(store) => store.sweep_expired(ttl_millis, now_ms),
+        }
+    }
+}
+
 pub(super) struct CoordinatorStores {
     /// Resources is a sibling component. Coordinator mounts its ports but never
     /// opens or receives Control's Resource-authoring/admin store.
@@ -261,6 +282,8 @@ pub(super) struct CoordinatorStores {
     /// A second view of the exact same captured-content adapter for Control's
     /// authenticated erasure command.
     pub(super) captured_content_eraser: Arc<dyn awaken_data_governance_contract::ContentEraser>,
+    /// Periodic retention-sweep handle over the owned captured-content store.
+    pub(super) captured_content_sweeper: Option<CapturedContentSweeper>,
     pub(super) environment_work: awaken_environment_application::execution::WorkQueue,
     pub(super) claimed_persistence:
         Arc<dyn awaken_session_application_contract::SessionPersistenceSource>,
@@ -610,7 +633,12 @@ pub(super) async fn open_process_stores(
         let views = session_views
             .as_mut()
             .ok_or("Agent Session override requires managed execution role")?;
+        let override_sessions = sessions.clone();
         views.sessions = sessions;
+        views.claimed_repository = Arc::new(move |resource| {
+            let _ = postgres_participation(resource)?;
+            Ok(override_sessions.clone())
+        });
     }
 
     // A remote coordinate was already fenced by the PostgreSQL installation
@@ -649,11 +677,12 @@ pub(super) async fn open_process_stores(
         } = session_views
             .take()
             .expect("Managed Execution opens the canonical Session repository first");
-        let (capture_sink, captured_content_eraser): (
+        let (capture_sink, captured_content_eraser, captured_content_sweeper): (
             Arc<dyn awaken_runtime_contract::CaptureSink>,
             Arc<dyn awaken_data_governance_contract::ContentEraser>,
+            Option<CapturedContentSweeper>,
         ) = if let Some(adapters) = injected_captured_content {
-            (adapters.sink, adapters.eraser)
+            (adapters.sink, adapters.eraser, None)
         } else {
             ensure_store_parent(&coordinator_cfg.captured_content)?;
             match &coordinator_cfg.captured_content {
@@ -668,7 +697,11 @@ pub(super) async fn open_process_stores(
                             format!("open captured-content SQLite {}: {error}", p.display())
                         })?,
                     );
-                    (store.clone(), store)
+                    (
+                        store.clone(),
+                        store.clone(),
+                        Some(CapturedContentSweeper::Sqlite(store)),
+                    )
                 }
                 StoreBackend::Postgres(url) => {
                     let store = Arc::new(
@@ -690,7 +723,11 @@ pub(super) async fn open_process_stores(
                         }
                         .map_err(|error| format!("connect captured-content Postgres: {error}"))?,
                     );
-                    (store.clone(), store)
+                    (
+                        store.clone(),
+                        store.clone(),
+                        Some(CapturedContentSweeper::Postgres(store)),
+                    )
                 }
             }
         };
@@ -707,6 +744,7 @@ pub(super) async fn open_process_stores(
             dream_process_store,
             capture_sink,
             captured_content_eraser,
+            captured_content_sweeper,
             environment_work,
             claimed_persistence: combine_session_persistence_sources(
                 claimed_repository,
@@ -1046,5 +1084,66 @@ mod tests {
         assert!(all_in_one.contains(&MigrationComponent::Control), "R4");
         assert!(all_in_one.contains(&MigrationComponent::Resources), "R4");
         assert!(all_in_one.contains(&MigrationComponent::Coordinator), "R4");
+    }
+
+    #[tokio::test]
+    async fn agent_session_override_replaces_both_sessions_and_claimed_repository() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let deployment = config::ResolvedDeployment::load(
+            config::ConfigOverrides {
+                data_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            },
+            awaken_time::system_clock(),
+        )
+        .expect("load local deployment");
+        let override_store: Arc<dyn awaken_session_application::SessionStore> = Arc::new(
+            awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
+                .await
+                .expect("open override session repository"),
+        );
+        let override_repo: Arc<dyn awaken_session_contract::SessionRepository> =
+            override_store.clone();
+        let clock = awaken_time::system_clock();
+        let resources = ProcessResources::ephemeral(clock.clone()).await;
+        let mut pools = postgres_pools::ProcessPostgresPools::new(4);
+        let stores = open_process_stores(ProcessStoreOpenOptions {
+            agent_sessions: Some(override_store.clone()),
+            conditional_sessions: None,
+            captured_content: None,
+            control: deployment.control.clone(),
+            agent_governance: None,
+            coordinator: deployment.coordinator.clone(),
+            resources: Some(resources),
+            postgres_pools: &mut pools,
+            workspace_root: dir.path().to_path_buf(),
+            platform_workspace: None,
+            publish_local_workspace: true,
+            seal_key: None,
+            role: config::Role::Coordinator,
+            postgres_schema: PostgresSchemaMode::Migrate,
+            clock,
+        })
+        .await
+        .expect("open process stores with agent_sessions override");
+        let coordinator = stores.coordinator.expect("coordinator stores");
+        let direct_repo: Arc<dyn awaken_session_contract::SessionRepository> =
+            coordinator.sessions.clone();
+        let claimed = coordinator
+            .claimed_persistence
+            .prepare_session_persistence(None)
+            .expect("prepare claimed persistence");
+        assert!(
+            Arc::ptr_eq(&direct_repo, &override_repo),
+            "direct sessions store must use injected override"
+        );
+        assert!(
+            Arc::ptr_eq(&claimed.repository().expect("claimed repo"), &override_repo),
+            "claimed_persistence repository must use injected override without SQL split-brain"
+        );
+        assert!(
+            coordinator.captured_content_sweeper.is_some(),
+            "owned captured-content store must expose periodic retention sweeper"
+        );
     }
 }

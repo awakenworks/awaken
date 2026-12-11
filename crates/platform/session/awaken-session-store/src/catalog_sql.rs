@@ -298,7 +298,7 @@ pub(crate) fn expected_catalog_row<'a>(
         return Ok(None);
     }
     let sort_created_at_ms =
-        i64::try_from(session_effective_created_at_ms(session)).map_err(corrupt)?;
+        i64::try_from(session_effective_created_at_ms(session)).unwrap_or(i64::MAX);
     let created_at_known = i64::from(session.created_at_unix_ms.is_some());
     let is_archived = i64::from(session.archived_at().is_some());
     let (agent_id, agent_version) = session_agent_pin(session);

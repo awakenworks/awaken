@@ -1104,6 +1104,14 @@ impl awaken_dispatch_contract::DispatchReads for PostgresDispatchStore {
     async fn list_dispatches(&self) -> Result<Vec<DispatchSummary>, DispatchError> {
         self.read_dispatch_summaries(None).await
     }
+
+    async fn list_dispatches_for_session(
+        &self,
+        session_thread_id: &ThreadId,
+    ) -> Result<Vec<DispatchSummary>, DispatchError> {
+        self.read_session_dispatch_summaries(&session_thread_id.0)
+            .await
+    }
 }
 
 #[async_trait]

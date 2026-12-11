@@ -83,7 +83,7 @@ struct ConsentHttpState {
     capture_policy: CapturePolicy,
 }
 
-pub fn consent_router(
+pub(crate) fn user_profile_consent_router(
     application: Arc<DataSubjectApplication>,
     org: String,
     capture_policy: CapturePolicy,
@@ -103,9 +103,32 @@ pub fn consent_router(
             get(capture_decision),
         )
         .route("/v1/user_profiles/{id}/enroll", post(mint_enrollment))
+        .with_state(state)
+}
+
+pub(crate) fn public_enrollment_router(
+    application: Arc<DataSubjectApplication>,
+    org: String,
+    capture_policy: CapturePolicy,
+) -> Router {
+    let state = Arc::new(ConsentHttpState {
+        application,
+        org,
+        capture_policy,
+    });
+    Router::new()
         .route("/enroll/{token}", get(enroll_page))
         .route("/enroll/{token}/grant", post(enroll_grant))
         .with_state(state)
+}
+
+pub fn consent_router(
+    application: Arc<DataSubjectApplication>,
+    org: String,
+    capture_policy: CapturePolicy,
+) -> Router {
+    user_profile_consent_router(application.clone(), org.clone(), capture_policy.clone())
+        .merge(public_enrollment_router(application, org, capture_policy))
 }
 
 fn status_of(error: DataSubjectApplicationError) -> StatusCode {

@@ -401,6 +401,10 @@ pub struct ControlRouterInput {
     pub platform_workspace: String,
     /// One neutral Data Subject application shared by profile/consent/erasure adapters.
     pub data_subject_application: Arc<awaken_data_subject_application::DataSubjectApplication>,
+    /// Multi-target erasure resolver shared by the protected erasure adapter.
+    pub data_subject_resolver: Arc<dyn awaken_data_governance_contract::DataSubjectResolver>,
+    /// Run-boundary capture policy projected through the protected capture-decision adapter.
+    pub data_subject_capture_policy: awaken_data_governance_contract::CapturePolicy,
     /// Controller partition used for every subject access on this Control surface.
     pub data_subject_org: String,
     /// Control-owned Environment definition and sandbox-policy routes.
@@ -502,6 +506,8 @@ pub fn control_router(input: ControlRouterInput) -> Router {
         runtimes,
         platform_workspace,
         data_subject_application,
+        data_subject_resolver,
+        data_subject_capture_policy,
         data_subject_org,
         environment_router,
         managed_tunnel_application,
@@ -570,7 +576,8 @@ pub fn control_router(input: ControlRouterInput) -> Router {
         clock.clone(),
     );
     let presentation_org = data_subject_org.clone();
-    let user_profiles = user_profiles_router(data_subject_application, data_subject_org);
+    let user_profiles =
+        user_profiles_router(data_subject_application.clone(), data_subject_org.clone());
     // The config authoring plane (`/v1/config/agents/*`): the console authors the
     // rich `AgentConfig` here and `publish` compiles + installs it so sessions run it.
     let audit_plane = plane.management_audit_plane();
@@ -602,12 +609,29 @@ pub fn control_router(input: ControlRouterInput) -> Router {
     // token-management routes exist ONLY under the guard (they authorize
     // against the same embedded IAM the guard authenticates with), and they
     // are merged before the layer so the guard authenticates them first.
+    let user_profile_consent = crate::data_subject::user_profile_consent_router(
+        data_subject_application.clone(),
+        data_subject_org.clone(),
+        data_subject_capture_policy.clone(),
+    );
+    let user_profile_erasure = crate::erasure_router(
+        data_subject_application.clone(),
+        data_subject_resolver,
+        data_subject_org.clone(),
+    );
+    let public_enrollment = crate::data_subject::public_enrollment_router(
+        data_subject_application.clone(),
+        data_subject_org.clone(),
+        data_subject_capture_policy,
+    );
     let mut mgmt = admin
         .merge(application_credentials)
         .merge(mcp_catalog::router(mcp_catalog))
         .merge(telemetry_policy::router(telemetry_policy))
         .merge(vault_router(vault_state))
         .merge(user_profiles)
+        .merge(user_profile_consent)
+        .merge(user_profile_erasure)
         .merge(agents)
         .merge(config_plane)
         .merge(assistant_lifecycle)
@@ -648,7 +672,7 @@ pub fn control_router(input: ControlRouterInput) -> Router {
     if let Some(local_browser_auth) = local_browser_auth {
         mgmt = mgmt.merge(awaken_iam_host::local_browser_router(local_browser_auth));
     }
-    mgmt
+    mgmt.merge(public_enrollment)
 }
 
 /// The Managed protocol's Org admission: its route classification and its

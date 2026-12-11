@@ -34,7 +34,7 @@ recovery evidence.
 | Public surface | Adapter status | Shared runtime substrate | Must stay separate |
 |---|---|---|---|
 | `managed-agents-runtime-protocol` | runtime/session/custom-tool compatibility | `RunActivation`, explicit direct-attempt or durable-dispatch delivery, committed facts, wait/resume | Managed Agents management endpoints, config CRUD, admin tools |
-| AG-UI | UI-oriented run/event protocol | `RunActivation`, committed event projection, client-executed tools | Managed Agents DTOs, beta headers, event names |
+| AG-UI | UI-oriented run/event protocol | `RunActivation`, committed event projection, tool-approval/result resumption via `role: "tool"` messages (per-run `tools` and `resume` arrays are rejected fail-closed) | Managed Agents DTOs, beta headers, event names |
 | AI SDK / CopilotKit-style HTTP | model/run client compatibility | submit/cancel/stream through runtime ports | provider selection or runtime-internal errors |
 | A2A | remote Agent Card, message/task, status, and artifact compatibility | remote attempt over ordinary `Run`/`Thread` truth | A2A task snapshots and JSON-RPC errors |
 | Internal/native HTTP | server-owned runtime API | neutral submit/control/query ports | product-specific public status names |

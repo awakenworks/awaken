@@ -539,6 +539,15 @@ impl DispatchReads for ObjectDispatchStore {
         }
         Ok(result)
     }
+    async fn list_dispatches_for_session(
+        &self,
+        session_thread_id: &ThreadId,
+    ) -> Result<Vec<DispatchSummary>, DispatchError> {
+        self.for_session(&session_thread_id.0)
+            .await?
+            .list_dispatches_for_session(session_thread_id)
+            .await
+    }
 }
 
 #[async_trait::async_trait]

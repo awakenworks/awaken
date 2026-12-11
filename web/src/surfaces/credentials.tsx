@@ -68,7 +68,9 @@ function SourceRow({ source, probeModel, onRotate }: { source: CredentialSource;
       expected_version: source.version,
     }),
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["credentials"] });
+      for (const queryKey of ["credentials", "provider-connections", "executable-models"]) {
+        void qc.invalidateQueries({ queryKey: [queryKey] });
+      }
       toast.ok(uiText("Credential archived."));
     },
     onError: (cause) => toast.err(cause instanceof Error ? cause : String(cause)),
@@ -169,7 +171,9 @@ export default function CredentialsSurface({ embedded = false, onCommandLocked =
     onSuccess: () => {
       setSetupToken("");
       setAddingSetupToken(false);
-      void qc.invalidateQueries({ queryKey: ["credentials", workspace] });
+      for (const queryKey of ["credentials", "provider-connections", "executable-models"]) {
+        void qc.invalidateQueries({ queryKey: [queryKey, workspace] });
+      }
     },
   });
   if (capabilities.isLoading) return <Skeleton height={80} />;

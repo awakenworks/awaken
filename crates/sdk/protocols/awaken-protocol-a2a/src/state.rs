@@ -28,6 +28,21 @@ use crate::types::{PushNotificationConfig, StreamResponse, Task, TaskStatusUpdat
 pub(crate) const NOTIFICATION_TOKEN_HEADER: &str = "X-A2A-Notification-Token";
 pub(crate) const DELIVERY_ID_HEADER: &str = "X-A2A-Delivery-Id";
 
+tokio::task_local! {
+    static REQUEST_WORKSPACE: Option<String>;
+}
+
+pub(crate) fn current_workspace() -> Option<String> {
+    REQUEST_WORKSPACE.try_with(Clone::clone).ok().flatten()
+}
+
+pub(crate) async fn scope_workspace<F, T>(workspace: Option<String>, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    REQUEST_WORKSPACE.scope(workspace, fut).await
+}
+
 #[cfg(not(test))]
 const PROJECTION_RETRY_DELAY: Duration = Duration::from_secs(5);
 #[cfg(test)]
@@ -78,12 +93,16 @@ struct Inner {
 struct StoredTask {
     task: Task,
     agent_id: Option<String>,
+    #[serde(default)]
+    workspace_id: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 struct StoredConfig {
     config: PushNotificationConfig,
     agent_id: Option<String>,
+    #[serde(default)]
+    workspace_id: Option<String>,
     #[serde(default)]
     protocol_version: PushProtocolVersion,
 }
@@ -203,23 +222,31 @@ impl A2aState {
     }
 
     pub(crate) async fn task(&self, task_id: &str, agent_id: Option<&str>) -> Option<Task> {
+        let workspace = current_workspace();
         self.inner
             .read()
             .await
             .tasks
             .get(task_id)
-            .filter(|stored| owner_matches(stored.agent_id.as_deref(), agent_id))
+            .filter(|stored| {
+                owner_matches(stored.agent_id.as_deref(), agent_id)
+                    && owner_matches(stored.workspace_id.as_deref(), workspace.as_deref())
+            })
             .map(|stored| stored.task.clone())
     }
 
     pub(crate) async fn tasks(&self, agent_id: Option<&str>) -> Vec<Task> {
+        let workspace = current_workspace();
         let mut tasks = self
             .inner
             .read()
             .await
             .tasks
             .values()
-            .filter(|stored| owner_matches(stored.agent_id.as_deref(), agent_id))
+            .filter(|stored| {
+                owner_matches(stored.agent_id.as_deref(), agent_id)
+                    && owner_matches(stored.workspace_id.as_deref(), workspace.as_deref())
+            })
             .map(|stored| stored.task.clone())
             .collect::<Vec<_>>();
         tasks.sort_by(|left, right| left.id.cmp(&right.id));
@@ -261,13 +288,20 @@ impl A2aState {
                 metadata: None,
             })
         };
+        let workspace = current_workspace();
         let deliveries = self
             .commit(|persistent| {
+                if let Some(existing) = persistent.tasks.get(&task_id)
+                    && !owner_matches(existing.workspace_id.as_deref(), workspace.as_deref())
+                {
+                    return Err(StateError::NotFound(format!("task not found: {task_id}")));
+                }
                 persistent.tasks.insert(
                     task_id.clone(),
                     StoredTask {
                         task: task.clone(),
                         agent_id: agent_id.clone(),
+                        workspace_id: workspace.clone(),
                     },
                 );
                 if let Some(config) = config {
@@ -275,12 +309,18 @@ impl A2aState {
                         persistent,
                         &task_id,
                         agent_id.as_deref(),
+                        workspace.as_deref(),
                         config,
                         protocol_version,
                     )?;
                 }
-                let deliveries =
-                    stage_deliveries(persistent, &task_id, agent_id.as_deref(), &response);
+                let deliveries = stage_deliveries(
+                    persistent,
+                    &task_id,
+                    agent_id.as_deref(),
+                    workspace.as_deref(),
+                    &response,
+                );
                 Ok((deliveries, true))
             })
             .await?;
@@ -312,11 +352,15 @@ impl A2aState {
         task_id: &str,
         agent_id: Option<&str>,
     ) -> Option<(Task, broadcast::Receiver<StreamResponse>)> {
+        let workspace = current_workspace();
         let mut inner = self.inner.write().await;
         let task = inner
             .tasks
             .get(task_id)
-            .filter(|stored| owner_matches(stored.agent_id.as_deref(), agent_id))?
+            .filter(|stored| {
+                owner_matches(stored.agent_id.as_deref(), agent_id)
+                    && owner_matches(stored.workspace_id.as_deref(), workspace.as_deref())
+            })?
             .task
             .clone();
         let tx = inner.streams.entry(task_id.to_string()).or_insert_with(|| {
@@ -333,9 +377,16 @@ impl A2aState {
         response: StreamResponse,
     ) -> Result<(), StateError> {
         self.start_delivery_recovery();
+        let workspace = current_workspace();
         let deliveries = self
             .commit(|persistent| {
-                let deliveries = stage_deliveries(persistent, task_id, agent_id, &response);
+                let deliveries = stage_deliveries(
+                    persistent,
+                    task_id,
+                    agent_id,
+                    workspace.as_deref(),
+                    &response,
+                );
                 let changed = !deliveries.is_empty();
                 Ok((deliveries, changed))
             })
@@ -456,11 +507,13 @@ impl A2aState {
     ) -> Result<PushNotificationConfig, StateError> {
         validate_config(&config).map_err(StateError::Invalid)?;
         config.id.get_or_insert_with(|| fresh_process_id("push"));
+        let workspace = current_workspace();
         self.commit(|persistent| {
             upsert_config_snapshot(
                 persistent,
                 task_id,
                 agent_id,
+                workspace.as_deref(),
                 config.clone(),
                 protocol_version,
             )?;
@@ -474,9 +527,12 @@ impl A2aState {
         task_id: &str,
         agent_id: Option<&str>,
     ) -> Option<Vec<PushNotificationConfig>> {
+        let workspace = current_workspace();
         let inner = self.inner.read().await;
         let task = inner.tasks.get(task_id)?;
-        if !owner_matches(task.agent_id.as_deref(), agent_id) {
+        if !owner_matches(task.agent_id.as_deref(), agent_id)
+            || !owner_matches(task.workspace_id.as_deref(), workspace.as_deref())
+        {
             return None;
         }
         Some(
@@ -485,7 +541,10 @@ impl A2aState {
                 .get(task_id)
                 .into_iter()
                 .flatten()
-                .filter(|stored| owner_matches(stored.agent_id.as_deref(), agent_id))
+                .filter(|stored| {
+                    owner_matches(stored.agent_id.as_deref(), agent_id)
+                        && owner_matches(stored.workspace_id.as_deref(), workspace.as_deref())
+                })
                 .map(|stored| stored.config.redacted())
                 .collect(),
         )
@@ -509,12 +568,15 @@ impl A2aState {
         config_id: &str,
         agent_id: Option<&str>,
     ) -> Result<bool, StateError> {
+        let workspace = current_workspace();
         let deleted = self
             .commit(|persistent| {
                 let Some(task) = persistent.tasks.get(task_id) else {
                     return Ok((false, false));
                 };
-                if !owner_matches(task.agent_id.as_deref(), agent_id) {
+                if !owner_matches(task.agent_id.as_deref(), agent_id)
+                    || !owner_matches(task.workspace_id.as_deref(), workspace.as_deref())
+                {
                     return Ok((false, false));
                 }
                 let Some(configs) = persistent.configs.get_mut(task_id) else {
@@ -523,7 +585,8 @@ impl A2aState {
                 let before = configs.len();
                 configs.retain(|stored| {
                     !(stored.config.id.as_deref() == Some(config_id)
-                        && owner_matches(stored.agent_id.as_deref(), agent_id))
+                        && owner_matches(stored.agent_id.as_deref(), agent_id)
+                        && owner_matches(stored.workspace_id.as_deref(), workspace.as_deref()))
                 });
                 let deleted = configs.len() != before;
                 if deleted {
@@ -552,6 +615,7 @@ fn upsert_config_snapshot(
     persistent: &mut PersistentState,
     task_id: &str,
     agent_id: Option<&str>,
+    workspace_id: Option<&str>,
     config: PushNotificationConfig,
     protocol_version: PushProtocolVersion,
 ) -> Result<(), StateError> {
@@ -559,17 +623,22 @@ fn upsert_config_snapshot(
         .tasks
         .get(task_id)
         .ok_or_else(|| StateError::NotFound(format!("task not found: {task_id}")))?;
-    if !owner_matches(stored.agent_id.as_deref(), agent_id) {
+    if !owner_matches(stored.agent_id.as_deref(), agent_id)
+        || !owner_matches(stored.workspace_id.as_deref(), workspace_id)
+    {
         return Err(StateError::NotFound(format!("task not found: {task_id}")));
     }
     let configs = persistent.configs.entry(task_id.to_string()).or_default();
     let stored = StoredConfig {
         config: config.clone(),
         agent_id: agent_id.map(ToOwned::to_owned),
+        workspace_id: workspace_id.map(ToOwned::to_owned),
         protocol_version,
     };
     if let Some(index) = configs.iter().position(|existing| {
-        existing.config.id == config.id && existing.agent_id.as_deref() == agent_id
+        existing.config.id == config.id
+            && existing.agent_id.as_deref() == agent_id
+            && existing.workspace_id.as_deref() == workspace_id
     }) {
         configs[index] = stored;
     } else {
@@ -585,6 +654,7 @@ fn stage_deliveries(
     persistent: &mut PersistentState,
     task_id: &str,
     agent_id: Option<&str>,
+    workspace_id: Option<&str>,
     response: &StreamResponse,
 ) -> Vec<Delivery> {
     let task = persistent.tasks.get(task_id).map(|stored| &stored.task);
@@ -593,7 +663,10 @@ fn stage_deliveries(
         .get(task_id)
         .into_iter()
         .flatten()
-        .filter(|stored| owner_matches(stored.agent_id.as_deref(), agent_id));
+        .filter(|stored| {
+            owner_matches(stored.agent_id.as_deref(), agent_id)
+                && owner_matches(stored.workspace_id.as_deref(), workspace_id)
+        });
     let mut deliveries = Vec::new();
     for stored in configs {
         // v0.3 delivers the latest Task snapshot. A2A 1.0 changed push
@@ -861,6 +934,7 @@ mod tests {
                 StoredTask {
                     task: task.clone(),
                     agent_id: None,
+                    workspace_id: None,
                 },
             )]),
             configs: HashMap::from([(
@@ -868,20 +942,55 @@ mod tests {
                 vec![StoredConfig {
                     config,
                     agent_id: None,
+                    workspace_id: None,
                     protocol_version: PushProtocolVersion::V03,
                 }],
             )]),
             ..PersistentState::default()
         };
         let response = StreamResponse::Task(task.clone());
-        let first = stage_deliveries(&mut persistent, &task.id, None, &response);
-        let second = stage_deliveries(&mut persistent, &task.id, None, &response);
+        let first = stage_deliveries(&mut persistent, &task.id, None, None, &response);
+        let second = stage_deliveries(&mut persistent, &task.id, None, None, &response);
         assert_eq!(first.len(), 1, "R1 first intent");
         assert_eq!(second.len(), 1, "R1 second intent");
         assert!(first[0].id.starts_with("delivery-"), "R1 canonical prefix");
         assert_ne!(first[0].id, second[0].id, "R1 distinct events");
         assert_eq!(persistent.deliveries.len(), 2, "R1 both intents retained");
         assert_eq!(first[0].payload, second[0].payload, "R1 exact payload");
+    }
+
+    #[tokio::test]
+    async fn workspace_scope_isolates_tasks_and_push_configs() {
+        let state = A2aState::new(Arc::new(Runtime), None, awaken_time::system_clock())
+            .expect("in-memory state");
+        let task = working_task("task-ws-isolated");
+        scope_workspace(Some("ws-a".into()), async {
+            state
+                .record_task(task.clone(), None)
+                .await
+                .expect("ws-a records task");
+            assert!(state.task(&task.id, None).await.is_some());
+            assert_eq!(state.tasks(None).await.len(), 1);
+        })
+        .await;
+
+        scope_workspace(Some("ws-b".into()), async {
+            assert!(state.task(&task.id, None).await.is_none());
+            assert!(state.tasks(None).await.is_empty());
+            assert!(state.subscribe(&task.id, None).await.is_none());
+            let err = state
+                .record_task(task.clone(), None)
+                .await
+                .expect_err("ws-b must not overwrite ws-a task");
+            assert!(matches!(err, StateError::NotFound(_)));
+        })
+        .await;
+
+        scope_workspace(None, async {
+            assert!(state.task(&task.id, None).await.is_none());
+            assert!(state.tasks(None).await.is_empty());
+        })
+        .await;
     }
 
     #[tokio::test]

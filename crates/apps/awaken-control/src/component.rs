@@ -413,8 +413,13 @@ pub async fn build_control_component(dependencies: ControlDependencies) -> Contr
         plugins: PluginConfigurationSource::capabilities(&platform_plugins),
         runtimes,
         platform_workspace: execution_workspace,
-        data_subject_application: data_subject_application.clone(),
-        data_subject_org: data_subject_org.clone(),
+        data_subject_application,
+        data_subject_resolver: data_subject_resolver.clone(),
+        data_subject_capture_policy: CapturePolicy::new(
+            content_capture_ceiling,
+            capture_policy.clone(),
+        ),
+        data_subject_org,
         environment_router,
         managed_tunnel_application,
         inference_geo_policy,
@@ -424,17 +429,7 @@ pub async fn build_control_component(dependencies: ControlDependencies) -> Contr
         remote_iam,
         cloud_login,
         clock,
-    })
-    .merge(crate::consent_router(
-        data_subject_application.clone(),
-        data_subject_org.clone(),
-        CapturePolicy::new(content_capture_ceiling, capture_policy.clone()),
-    ))
-    .merge(crate::erasure_router(
-        data_subject_application,
-        data_subject_resolver.clone(),
-        data_subject_org,
-    ));
+    });
 
     ControlComponent {
         repository_credentials: credential_validator,

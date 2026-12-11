@@ -11,6 +11,55 @@ use awaken_store_s3::SessionKey;
 use std::sync::Arc;
 
 #[tokio::test]
+async fn session_dispatch_query_reads_only_its_object_partition() {
+    use awaken_agent_contract::ThreadId;
+    use std::sync::atomic::Ordering;
+
+    // Causes: C1 requested Session has zero or one partition; C2 an unrelated
+    // Session has a dispatch; C3 the requested Session has one or two dispatches.
+    // Effects: E1 exact ordered rows or empty; E2 no global object listing;
+    // E3 queries never include another Session's rows. One object is the only
+    // authoritative partition for a Session; run id and thread id may differ.
+    // Decision rules: R1 C1=absent+C2=present -> empty/E2; R2 C1=present+
+    // C2=present+C3=two -> both exact rows/E2/E3. A scan of all partitions
+    // satisfies E1 but fails E2, so the list counter is the negative control.
+    let (transport, clock, engine, _) = support::setup().await;
+    let objects = Arc::new(engine.component_store("dispatch").unwrap());
+    let queue = ObjectDispatchStore::new(objects, "tenant".into(), clock);
+    for (run, thread, session) in [
+        ("run-a1", "thread-a1", "session-a"),
+        ("run-b", "thread-b", "session-b"),
+        ("run-a2", "thread-a2", "session-a"),
+    ] {
+        queue
+            .enqueue(support::dispatch(run, thread, session))
+            .await
+            .unwrap();
+    }
+    transport.list_calls.store(0, Ordering::SeqCst);
+    let rows = queue
+        .list_dispatches_for_session(&ThreadId("session-a".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.run_id.0.as_str())
+            .collect::<Vec<_>>(),
+        ["run-a1", "run-a2"],
+        "R2 exact Session rows in enqueue order"
+    );
+    assert!(
+        queue
+            .list_dispatches_for_session(&ThreadId("missing-session".into()))
+            .await
+            .unwrap()
+            .is_empty(),
+        "R1 absent Session"
+    );
+    assert_eq!(transport.list_calls.load(Ordering::SeqCst), 0, "E2");
+}
+
+#[tokio::test]
 async fn physical_occupancy_checks_all_sessions_without_releasing_registry_exclusion() {
     use awaken_dispatch_contract::{DispatchAttemptControl as _, DispatchControlReads as _};
     use awaken_worker_contract::{RunClaim, WorkerCurrentSource as _, WorkerIncarnationGuard};

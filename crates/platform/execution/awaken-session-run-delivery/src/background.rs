@@ -153,7 +153,6 @@ impl Drop for SharedEnvironmentActivityGuard {
 pub enum BackgroundWorkClass {
     // BackgroundTask launch and resumed polling both register the exact
     // Session generation; foreground/terminal consumers share this registry.
-    #[allow(dead_code)]
     SharedEnvironment {
         session_id: String,
         generation_id: String,

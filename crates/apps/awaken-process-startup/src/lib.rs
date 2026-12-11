@@ -103,8 +103,9 @@ use local_process_stores::{
 };
 
 pub use crate::process_admin::{
-    DrainController, process_admin_router, register_active_streams_gauge, with_connection_metric,
-    with_process_admin,
+    DrainController, attach_public_admin_surface, process_admin_router,
+    register_active_streams_gauge, with_connection_metric, with_process_admin,
+    with_public_readiness_only,
 };
 pub use awaken_coordinator::{
     ColocatedExecution, ColocatedExecutionInputs, InferenceSelection, PreparedColocatedExecution,
