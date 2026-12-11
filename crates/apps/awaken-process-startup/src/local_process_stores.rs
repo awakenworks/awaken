@@ -79,7 +79,10 @@ pub(super) async fn in_memory_process_stores() -> ProcessStores {
             memory_extractions: sessions.clone(),
             dream_process_store: sessions,
             capture_sink: captured_content.clone(),
-            captured_content_eraser: captured_content,
+            captured_content_eraser: captured_content.clone(),
+            captured_content_sweeper: Some(
+                crate::process_stores::CapturedContentSweeper::InMemory(captured_content),
+            ),
             environment_work: work.into(),
         }),
     }

@@ -438,6 +438,7 @@ async fn assemble_execution_stores(
         memory_extractions,
         capture_sink,
         captured_content_eraser: _,
+        captured_content_sweeper,
         environment_work,
         claimed_persistence,
     } = base
@@ -445,6 +446,30 @@ async fn assemble_execution_stores(
         .coordinator
         .take()
         .expect("Managed Execution role requires Coordinator stores");
+    if let Some(sweeper) = captured_content_sweeper {
+        const DEFAULT_CAPTURED_CONTENT_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
+        let sweep_clock = base.stores.clock.clone();
+        base.process.service_lifecycle.spawn(
+            "captured-content-retention-sweep",
+            move |cancel| async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(60 * 60));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        () = cancel.cancelled() => break,
+                        _ = interval.tick() => {
+                            let now_ms = awaken_time::WallClockExt::now_ms(sweep_clock.as_ref())
+                                .min(i64::MAX as u64) as i64;
+                            let _ = sweeper
+                                .sweep_expired(DEFAULT_CAPTURED_CONTENT_RETENTION_MS, now_ms)
+                                .await;
+                        }
+                    }
+                }
+                Ok(())
+            },
+        );
+    }
     let environment_execution =
         awaken_environment_application::execution::EnvironmentExecutionApplication::new(
             environment_work,
