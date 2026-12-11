@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { deploymentEnv, availablePort, spawnServer, stopServer, waitForPort, pass, startUpstream, realServerEnv } from './harness.mjs';
+import { deploymentEnv, availablePort, readIdentityFile, spawnServer, stopServer, waitForPort, pass, startUpstream, realServerEnv } from './harness.mjs';
 
 const PORT = await availablePort(Number(process.env.E2E_PORT));
 const SEAL_KEY = 'ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100';
@@ -90,8 +90,8 @@ async function main() {
     ({ server } = spawnServer('management', PORT, { ...env, ...realServerEnv('mcp', upstream, { mode: 'management', modelUpstream: null }) }));
     await waitForPort(PORT);
     const base = `http://127.0.0.1:${PORT}`;
-    const token = fs.readFileSync(path.join(dir, 'admin-token'), 'utf8').trim();
-    const workspace = fs.readFileSync(path.join(dir, 'platform-workspace-id'), 'utf8').trim();
+    const token = readIdentityFile(dir, 'admin-token');
+    const workspace = readIdentityFile(dir, 'platform-workspace-id');
     const guardedRoutes = routes(workspace);
 
     for (const [m, uri] of guardedRoutes) {

@@ -32,6 +32,14 @@
         "id": "user_profiles_external"
       },
       {
+        "beta": "platform-efs-attestation-2026-11-05",
+        "id": "platform_efs_attestation"
+      },
+      {
+        "beta": "google-managed-data-controls-2026-09-01",
+        "id": "google_managed_data_controls"
+      },
+      {
         "beta": "dreaming-2026-04-21",
         "id": "dreams"
       },
@@ -965,7 +973,7 @@
     "FileListParams": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "`FileListParams` from the GA `client.files.list` surface.",
+      "description": "`FileListParams` from the GA `client.files.list` surface and the 1.18+\n`client.beta.files.list` surface (which drops `?beta=true` while keeping\noptional `scope_id` filtering).",
       "properties": {
         "ids[]": {
           "default": null,
@@ -988,6 +996,13 @@
           ]
         },
         "page": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scope_id": {
           "default": null,
           "type": [
             "string",

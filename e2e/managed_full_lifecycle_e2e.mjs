@@ -284,7 +284,10 @@ async function main() {
       const toolResult = events.find((e) => e.type === 'agent.mcp_tool_result');
       assert.ok(toolResult, `an agent.mcp_tool_result event: ${JSON.stringify(events)}`);
       assert.equal(toolResult.content[0].text, '5');
-      assert.ok(agentMessages(events).some((m) => m.includes('result: 5')), 'final message reports result: 5');
+      assert.ok(
+        agentMessages(events).some((m) => m.includes('result: 5')),
+        `final message reports result: 5 (got ${JSON.stringify(agentMessages(events))})`,
+      );
       pass('Run 1: add 2 3 -> mcp__calc__add -> tool_result 5 -> "result: 5"');
 
       // plain echo Run on the same Session

@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use awaken_agent_contract::agent::content::ContentBlock;
 use awaken_agent_contract::audit::permission::PermissionReasonCode;
+use awaken_protocol_managed::managed_current_api_event_json;
 use awaken_protocol_managed::types::{
     AutoEvaluatedPermission, BudgetLimit, ConfirmResult, Currency, EvaluatedPermission, Event,
     ModelConfig, MonetaryAmount, OutboundKind, OutcomeRubric, RetryStatus, SessionAgent,
@@ -84,6 +85,28 @@ fn unreachable_variants() -> BTreeMap<&'static str, &'static str> {
         ("error[repository_clone_error]", repository),
         ("error[repository_forbidden_error]", repository),
         ("error[repository_not_found_error]", repository),
+        (
+            "error[compaction_limit_reached_error]",
+            "No neutral runtime fault code produces a compaction-limit termination \
+             yet, so `SessionError::classify` never selects this variant.",
+        ),
+        (
+            "error[tool_use_limit_reached_error]",
+            "No neutral runtime fault code produces a tool-use-limit termination \
+             yet, so `SessionError::classify` never selects this variant.",
+        ),
+        (
+            "execution_identity[aws_role]",
+            "Awaken executes Managed Agents solely under `service_account` and \
+             rejects `aws_role` at Agent create/update before persistence, so a \
+             committed session snapshot never carries `aws_role`.",
+        ),
+        (
+            "multiagent[multiagent_20261001]",
+            "`SessionAgent` freezes multi-agent rosters using the `coordinator` \
+             snapshot shape; `multiagent_20261001` authoring requests project their \
+             predefined subagents and advisor into that same `coordinator` roster.",
+        ),
     ])
 }
 
@@ -165,10 +188,25 @@ fn assert_shape(object: &Value, shape: &Value, at: &str, gaps: &BTreeMap<&str, &
     }
 }
 
-/// The discriminator each nested field actually carries, keyed by the field name
-/// the union is reached through. A `null` field carries no `type` and so records
-/// nothing, which is what makes a nullable union's only variant unemitted.
-fn collect_emitted(object: &Value, shape: &Value, out: &mut BTreeMap<String, BTreeSet<String>>) {
+fn union_key(at: &str, field: &str) -> String {
+    if at.starts_with("workflow_run.") && field == "error" {
+        "workflow_run.error".to_string()
+    } else {
+        field.to_string()
+    }
+}
+
+/// The discriminator each nested field actually carries, keyed by the union
+/// identity the field names (`workflow_run.*.error` carries its own
+/// `WorkflowRunErrorObject` union distinct from `session.error.error`). A
+/// `null` field carries no `type` and so records nothing, which is what makes
+/// a nullable union's only variant unemitted.
+fn collect_emitted(
+    object: &Value,
+    shape: &Value,
+    at: &str,
+    out: &mut BTreeMap<String, BTreeSet<String>>,
+) {
     let Some(nested) = shape.get("nested").and_then(Value::as_object) else {
         return;
     };
@@ -179,11 +217,16 @@ fn collect_emitted(object: &Value, shape: &Value, out: &mut BTreeMap<String, BTr
         let Some(discriminator) = value.get("type").and_then(Value::as_str) else {
             continue;
         };
-        out.entry(field.clone())
+        out.entry(union_key(at, field))
             .or_default()
             .insert(discriminator.to_string());
         if let Some(variant) = variants.get(discriminator) {
-            collect_emitted(value, variant, out);
+            collect_emitted(
+                value,
+                variant,
+                &format!("{at}.{field}[{discriminator}]"),
+                out,
+            );
         }
     }
 }
@@ -191,7 +234,7 @@ fn collect_emitted(object: &Value, shape: &Value, out: &mut BTreeMap<String, BTr
 /// Every variant the SDK declares for each nested field. Recursion stops under a
 /// variant already named unreachable, so one decision costs one reason instead of
 /// a cascade of unreachable children. Two events declaring different variants for
-/// one field name would make the keying claim coverage it does not have, so that
+/// one union key would make the keying claim coverage it does not have, so that
 /// fails here rather than merging two unions into one claim.
 fn collect_declared(
     shape: &Value,
@@ -206,18 +249,19 @@ fn collect_declared(
         let Some(variants) = variants.as_object() else {
             continue;
         };
+        let key = union_key(at, field);
         let declared: BTreeSet<String> = variants.keys().cloned().collect();
-        match out.get(field) {
+        match out.get(&key) {
             Some(first) => assert_eq!(
                 *first, declared,
-                "{at}.{field}: one field name, two different declared unions"
+                "{at}.{field}: one union key ({key}), two different declared unions"
             ),
             None => {
-                out.insert(field.clone(), declared);
+                out.insert(key.clone(), declared);
             }
         }
         for (name, variant) in variants {
-            if named.contains_key(format!("{field}[{name}]").as_str()) {
+            if named.contains_key(format!("{key}[{name}]").as_str()) {
                 continue;
             }
             collect_declared(variant, named, &format!("{at}.{field}[{name}]"), out);
@@ -339,6 +383,7 @@ fn samples() -> Vec<Event> {
         event(OutboundKind::SessionThreadCreated {
             session_thread_id: "sthr_1".into(),
             agent_name: "child".into(),
+            workflow_run_id: None,
         }),
         event(OutboundKind::SessionThreadStatusRunning {
             session_thread_id: "sthr_1".into(),
@@ -405,6 +450,41 @@ fn samples() -> Vec<Event> {
                 cache_creation_input_tokens: 0,
                 speed: None,
             },
+        }),
+        event(OutboundKind::WorkflowRunCreated {
+            description: None,
+            name: "plan".into(),
+            phases: vec![awaken_protocol_managed::types::session::WorkflowRunPhase {
+                id: "phase_1".into(),
+                description: Some("gather".into()),
+                name: "phase-one".into(),
+            }],
+            workflow_run_id: "wfr_1".into(),
+        }),
+        event(OutboundKind::WorkflowRunError {
+            error: awaken_protocol_managed::types::session::WorkflowRunErrorObject::MaxWorkflowRunsError {
+                message: "limit reached".into(),
+            },
+            workflow_run_id: None,
+        }),
+        event(OutboundKind::WorkflowRunPhaseEnded {
+            phase_started_id: "sevt_phase_start".into(),
+            workflow_run_id: "wfr_1".into(),
+            workflow_run_phase_id: "phase_1".into(),
+        }),
+        event(OutboundKind::WorkflowRunPhaseStarted {
+            workflow_run_id: "wfr_1".into(),
+            workflow_run_phase_id: "phase_1".into(),
+        }),
+        event(OutboundKind::WorkflowRunStatusEnded {
+            result: awaken_protocol_managed::types::session::WorkflowRunResult::Completed {},
+            workflow_run_id: "wfr_1".into(),
+        }),
+        event(OutboundKind::WorkflowRunStatusIdle {
+            workflow_run_id: "wfr_1".into(),
+        }),
+        event(OutboundKind::WorkflowRunStatusRunning {
+            workflow_run_id: "wfr_1".into(),
         }),
     ]
 }
@@ -531,6 +611,46 @@ fn variant_samples() -> Vec<Event> {
                 },
             })),
         }),
+        // workflow_run.error & workflow_run.status_ended: cover every declared
+        // `WorkflowRunErrorObject` and `WorkflowRunResult` variant.
+        event(OutboundKind::WorkflowRunError {
+            error: awaken_protocol_managed::types::session::WorkflowRunErrorObject::ProgramError {
+                message: "program error".into(),
+            },
+            workflow_run_id: Some("wfr_1".into()),
+        }),
+        event(OutboundKind::WorkflowRunError {
+            error:
+                awaken_protocol_managed::types::session::WorkflowRunErrorObject::ThreadLimitError {
+                    message: "thread limit".into(),
+                },
+            workflow_run_id: Some("wfr_1".into()),
+        }),
+        event(OutboundKind::WorkflowRunError {
+            error: awaken_protocol_managed::types::session::WorkflowRunErrorObject::TimeoutError {
+                message: "timeout".into(),
+            },
+            workflow_run_id: Some("wfr_1".into()),
+        }),
+        event(OutboundKind::WorkflowRunError {
+            error: awaken_protocol_managed::types::session::WorkflowRunErrorObject::UnknownError {
+                message: "unknown".into(),
+            },
+            workflow_run_id: Some("wfr_1".into()),
+        }),
+        event(OutboundKind::WorkflowRunStatusEnded {
+            result: awaken_protocol_managed::types::session::WorkflowRunResult::Error {
+                error:
+                    awaken_protocol_managed::types::session::WorkflowRunErrorObject::ProgramError {
+                        message: "failed".into(),
+                    },
+            },
+            workflow_run_id: "wfr_1".into(),
+        }),
+        event(OutboundKind::WorkflowRunStatusEnded {
+            result: awaken_protocol_managed::types::session::WorkflowRunResult::Stopped {},
+            workflow_run_id: "wfr_1".into(),
+        }),
     ]
 }
 
@@ -581,6 +701,13 @@ fn every_variant_is_sampled() {
             OutboundKind::SpanOutcomeEvaluationStart { .. } => "span.outcome_evaluation_start",
             OutboundKind::SpanOutcomeEvaluationOngoing { .. } => "span.outcome_evaluation_ongoing",
             OutboundKind::SpanOutcomeEvaluationEnd { .. } => "span.outcome_evaluation_end",
+            OutboundKind::WorkflowRunCreated { .. } => "workflow_run.created",
+            OutboundKind::WorkflowRunError { .. } => "workflow_run.error",
+            OutboundKind::WorkflowRunPhaseEnded { .. } => "workflow_run.phase_ended",
+            OutboundKind::WorkflowRunPhaseStarted { .. } => "workflow_run.phase_started",
+            OutboundKind::WorkflowRunStatusEnded { .. } => "workflow_run.status_ended",
+            OutboundKind::WorkflowRunStatusIdle { .. } => "workflow_run.status_idle",
+            OutboundKind::WorkflowRunStatusRunning { .. } => "workflow_run.status_running",
         })
         .collect();
     assert_eq!(
@@ -597,7 +724,7 @@ fn every_committed_event_matches_the_sdk_declared_shape() {
     let mut checked = BTreeSet::new();
     for sample in samples().into_iter().chain(variant_samples()) {
         let type_name = sample.type_str();
-        let value = serde_json::to_value(&sample).expect("event serializes");
+        let value = managed_current_api_event_json(&sample);
         let Some(shape) = shapes.get(type_name) else {
             // `session.updated` and `session.usage` are declared beside the
             // Session resource, not in the committed-event union the oracle
@@ -637,8 +764,8 @@ fn every_nested_variant_the_sdk_declares_is_emitted_or_named_unreachable() {
         let Some(shape) = shapes.get(sample.type_str()) else {
             continue;
         };
-        let value = serde_json::to_value(&sample).expect("event serializes");
-        collect_emitted(&value, shape, &mut emitted);
+        let value = managed_current_api_event_json(&sample);
+        collect_emitted(&value, shape, sample.type_str(), &mut emitted);
     }
     for (field, variants) in &declared {
         for variant in variants {

@@ -9,7 +9,9 @@ export function normalizeRoute(value) {
 }
 
 function camel(value) {
-  return value.replaceAll(/-([a-z])/g, (_, letter) => letter.toUpperCase());
+  return value
+    .replaceAll(/-([a-z])/g, (_, letter) => letter.toUpperCase())
+    .replace(/Urls$/u, 'URLs');
 }
 
 export function operationNamespace(resourceRoot, filename, prefix = 'beta') {

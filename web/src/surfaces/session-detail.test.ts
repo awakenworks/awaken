@@ -60,6 +60,7 @@ function session(model: string): Session {
       id: "agent",
       type: "agent",
       description: null,
+      execution_identity: { type: "service_account" },
       mcp_servers: [],
       model: { id: model },
       multiagent: null,

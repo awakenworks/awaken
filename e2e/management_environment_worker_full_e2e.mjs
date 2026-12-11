@@ -453,7 +453,7 @@ async function main() {
         baseURL: baseUrl,
         fetch: async (input, init) => {
           const url = typeof input === 'string' ? input : input.url;
-          if (url.endsWith(`/work/${work.id}/stop?beta=true`)) {
+          if (new URL(url).pathname.endsWith(`/work/${work.id}/stop`)) {
             return new Response(JSON.stringify({
               type: 'error',
               error: { type: 'api_error', message: 'injected stop failure' },

@@ -54,6 +54,7 @@ function officialManagedMethods(client) {
     ...publicMethods(client.models, 'models.'),
     ...publicMethods(client.files, 'files.'),
     ...publicMethods(client.skills, 'skills.'),
+    ...publicMethods(client.userProfiles, 'userProfiles.'),
   ].sort();
 }
 
@@ -195,6 +196,7 @@ test('one behavior-owner graph projects the exact wire contract of each SDK vers
     scope,
   ).operations;
   const legacy = managedTsMethodManifestForOperations(legacyOperations, {
+    allowHistoricalSubset: true,
     helperMethods: managedTsSdkHelperMethods(new LegacyAnthropic({
       apiKey: 'inventory', // awaken-allow(secret):
     })),
@@ -205,11 +207,12 @@ test('one behavior-owner graph projects the exact wire contract of each SDK vers
     })),
   });
   assert.deepEqual(current, MANAGED_TS_METHOD_MANIFEST, 'C1/E1');
-  assert.deepEqual(
-    legacy.filter(({ method }) => method).map(({ sdkMethod, owner }) => ({ sdkMethod, owner })),
-    current.filter(({ method }) => method).map(({ sdkMethod, owner }) => ({ sdkMethod, owner })),
-    'C1/E2',
+  const currentOwnersById = new Map(
+    current.filter(({ method }) => method).map(({ sdkMethod, owner }) => [sdkMethod, owner]),
   );
+  for (const { sdkMethod, owner } of legacy.filter(({ method }) => method)) {
+    assert.equal(currentOwnersById.get(sdkMethod), owner, `C1/E2 ${sdkMethod}`);
+  }
   assert.deepEqual(
     legacy.find(({ sdkMethod }) => sdkMethod === 'beta.files.delete').betas,
     ['files-api-2025-04-14'],

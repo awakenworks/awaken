@@ -14,8 +14,18 @@ function concretePath(template, operationID) {
   return template.replaceAll('{}', suffix);
 }
 
+// Collection endpoints whose official SDK signature requires a query parameter
+// (for example `policy` on `beta.userProfiles.eligibilityLists.list`). Probing
+// the bare path exercises their deterministic 4xx validation partition instead
+// of assuming an unfiltered 200 list.
+const REQUIRED_QUERY_COLLECTION_READS = new Set([
+  'beta.userProfiles.eligibilityLists.list',
+]);
+
 function isCollectionRead(operation) {
-  return operation.method === 'GET' && !operation.path.includes('{}');
+  return operation.method === 'GET'
+    && !operation.path.includes('{}')
+    && !REQUIRED_QUERY_COLLECTION_READS.has(operation.id);
 }
 
 export function buildDeployedProbePlan(coverage) {
@@ -30,8 +40,8 @@ export function buildDeployedProbePlan(coverage) {
       (operation) => operation.resource === resource
         && !operation.id.startsWith('beta.') && !operation.id.startsWith('documented.'),
     );
-    if (hasGaSurface && betaOperations.length > 0 && betaOperations.every(
-      (operation) => operation.transport_query === 'beta=true' && operation.betas.length === 0,
+    if (hasGaSurface && betaOperations.length > 0 && betaOperations.some(
+      (operation) => operation.betas.length === 0,
     )) {
       gaProjectedBetaResources.add(resource);
     }
@@ -40,8 +50,7 @@ export function buildDeployedProbePlan(coverage) {
     assert.ok(!seen.has(operation.id), `duplicate deployed probe ${operation.id}`);
     seen.add(operation.id);
     const documentedTunnel = operation.id.startsWith('documented.organizationTunnels.');
-    assert.ok(operation.betas.length <= 1, `${operation.id}: ambiguous public beta policy`);
-    const beta = operation.betas[0];
+    const beta = operation.betas.length > 0 ? operation.betas.join(',') : undefined;
     assert.ok(
       beta || gaProjectedBetaResources.has(operation.resource) || !operation.id.startsWith('beta.'),
       `${operation.id}: no public beta policy`,

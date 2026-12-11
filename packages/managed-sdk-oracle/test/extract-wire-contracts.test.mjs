@@ -182,8 +182,8 @@ test('official response extraction preserves closed fields, nesting, nullability
     'stats', 'status', 'title', 'type', 'updated_at', 'usage', 'vault_ids',
   ], 'R1');
   assert.deepEqual(Object.keys(session.properties.agent.value.properties), [
-    'description', 'id', 'mcp_servers', 'model', 'multiagent', 'name', 'skills',
-    'system', 'tools', 'type', 'version',
+    'description', 'execution_identity', 'id', 'mcp_servers', 'model', 'multiagent', 'name',
+    'skills', 'system', 'tools', 'type', 'version',
   ], 'R1 nested');
   assert.deepEqual(
     session.properties.type.value,

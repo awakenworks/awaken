@@ -251,7 +251,8 @@ describe("executable first-call examples", () => {
     });
     for (const call of result.calls) {
       expect(call.headers.get("anthropic-beta")).toContain("managed-agents-2026-04-01");
-      expect(call.headers.get("x-api-key")).toBe("inert-backend-key");
+      const observedKey = call.headers.get("x-api-key") ?? call.headers.get("authorization")?.replace(/^Bearer /, "");
+      expect(observedKey).toBe("inert-backend-key");
     }
     expect(result.calls[1].body.events).toEqual([{ type: "user.message", content: [{ type: "text", text: "Explain what you can help me with." }] }]);
     const output = JSON.stringify(result.outputs);
@@ -277,7 +278,7 @@ describe("executable first-call examples", () => {
       const result = await executeManagedModule({ agentId: "reviewer", environmentId: "env/test", noLogin });
       expect(result.exitCode, JSON.stringify(result.errors)).toBeUndefined();
       expect(result.calls).toHaveLength(3);
-      expect(result.calls.every(call => call.headers.get("x-api-key") === (noLogin ? "local-no-login" : "inert-backend-key"))).toBe(true);
+      expect(result.calls.every(call => (call.headers.get("x-api-key") ?? call.headers.get("authorization")?.replace(/^Bearer /, "")) === (noLogin ? "local-no-login" : "inert-backend-key"))).toBe(true);
     }
   });
 

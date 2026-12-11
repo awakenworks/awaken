@@ -15,6 +15,7 @@ import {
   cleanupFixtureTree,
   deploymentEnv,
   pass,
+  readIdentityFile,
   spawnServer,
   stopServer,
   waitForPort,
@@ -43,8 +44,8 @@ async function main() {
     const running = spawnServer('management', PORT, environment);
     server = running.server;
     await waitForPort(PORT, 900_000, server);
-    const token = fs.readFileSync(path.join(root, 'admin-token'), 'utf8').trim();
-    const workspace = fs.readFileSync(path.join(root, 'platform-workspace-id'), 'utf8').trim();
+    const token = readIdentityFile(root, 'admin-token');
+    const workspace = readIdentityFile(root, 'platform-workspace-id');
     const requestIDs = new Set();
     const deniedMarker = `sdk-authz-denied-${Date.now()}`;
     const mint = await fetch(`${running.baseUrl}/v1/config/iam/tokens`, {

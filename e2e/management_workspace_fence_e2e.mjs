@@ -16,7 +16,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { deploymentEnv, spawnServer, stopServer, waitForPort, pass } from './harness.mjs';
+import { deploymentEnv, readIdentityFile, spawnServer, stopServer, waitForPort, pass } from './harness.mjs';
 
 const PORT = Number(process.env.E2E_PORT ?? 38609);
 const SEAL_KEY = 'ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100';
@@ -63,8 +63,8 @@ async function main() {
   const { server, baseUrl: base } = spawnServer('management', PORT, env);
   try {
     await waitForPort(PORT);
-    const token = fs.readFileSync(path.join(dir, 'admin-token'), 'utf8').trim();
-    const own = fs.readFileSync(path.join(dir, 'platform-workspace-id'), 'utf8').trim();
+    const token = readIdentityFile(dir, 'admin-token');
+    const own = readIdentityFile(dir, 'platform-workspace-id');
     assert.ok(token.startsWith('sk-awaken-'), 'bootstrap admin token present');
     assert.ok(own.startsWith('workspace_local_'), 'platform-owned local workspace present');
 

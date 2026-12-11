@@ -85,6 +85,25 @@ async function main() {
     const threads = await drain(client.beta.sessions.threads.list(session.id, { betas: BETAS }));
     assert.equal(threads.length, 1, 'a fresh session has one primary thread');
     const thread = threads[0];
+
+    // 1.18.0+ statuses[] thread list filter (multi-version wire check).
+    const idleFilteredRes = await fetch(
+      `${baseUrl}/v1/sessions/${session.id}/threads?statuses[]=idle`,
+      { headers: { 'anthropic-beta': BETAS[0] } },
+    );
+    assert.equal(idleFilteredRes.status, 200, 'statuses[]=idle accepted');
+    assert.equal((await idleFilteredRes.json()).data.length, 1);
+    const runningFilteredRes = await fetch(
+      `${baseUrl}/v1/sessions/${session.id}/threads?statuses[]=running`,
+      { headers: { 'anthropic-beta': BETAS[0] } },
+    );
+    assert.equal(runningFilteredRes.status, 200, 'statuses[]=running accepted');
+    assert.equal((await runningFilteredRes.json()).data.length, 0);
+    const badStatusRes = await fetch(
+      `${baseUrl}/v1/sessions/${session.id}/threads?statuses[]=bogus`,
+      { headers: { 'anthropic-beta': BETAS[0] } },
+    );
+    assert.equal(badStatusRes.status, 400, 'unknown statuses[] value rejected');
     assert.equal(thread.archived_at, null, 'the primary thread starts un-archived');
     assert.equal(thread.type, 'session_thread');
     assert.equal(thread.session_id, session.id);
@@ -139,10 +158,16 @@ async function main() {
     pass('beta.sessions.threads.events.list -> primary thread events');
 
     // -- threads.events.stream delivers the same events over SSE --------------
+    // SDK 0.x filtered SSE frames through a hardcoded allowlist that omitted
+    // `session.usage`; SDK 1.18+ yields every non-ping SSE frame including
+    // `session.usage`. Stop on `session.status_idle` and assert the exact
+    // version-appropriate sequence.
     const streamed = [];
-    const threadStreamTypes = sessionEvents
-      .map((event) => event.type)
-      .filter((type) => type !== 'session.usage');
+    const sdkVersion = process.env.AWAKEN_MANAGED_SDK_PACKAGE_VERSION ?? '';
+    const isLegacySdk0x = /^0\./u.test(sdkVersion);
+    const threadStreamTypes = isLegacySdk0x
+      ? sessionEvents.map((event) => event.type).filter((type) => type !== 'session.usage')
+      : sessionEvents.map((event) => event.type);
     const abort = new AbortController();
     const timeout = setTimeout(() => abort.abort(), 10_000);
     try {
@@ -153,7 +178,7 @@ async function main() {
       );
       for await (const ev of stream) {
         streamed.push(ev.type);
-        if (streamed.length === threadStreamTypes.length) break;
+        if (ev.type === 'session.status_idle') break;
       }
     } finally {
       clearTimeout(timeout);
@@ -161,7 +186,7 @@ async function main() {
     assert.deepEqual(
       streamed,
       threadStreamTypes,
-      'thread SSE excludes the session-wide usage snapshot',
+      'thread SSE matches the committed primary thread sequence for the active SDK version',
     );
     assert.ok(streamed.includes('agent.message'), `stream types: ${streamed}`);
     assert.ok(streamed.includes('session.status_idle'), `stream types: ${streamed}`);
@@ -225,6 +250,40 @@ async function main() {
       'an unknown Thread command commits no event side effect',
     );
     pass('archive unknown and retired thread ids -> 404');
+
+    // -- thread list filter/pagination/HistoryTimeV2 boundary matrix ----------
+    const baseHeaders = { 'anthropic-beta': BETAS.join(',') };
+    const filteredTerminated = await fetch(
+      `${baseUrl}/v1/sessions/${session.id}/threads?limit=1&statuses[]=terminated`,
+      { headers: baseHeaders },
+    );
+    assert.equal(filteredTerminated.status, 200);
+    const termPage = await filteredTerminated.json();
+    assert.equal(termPage.data.length, 1);
+    const filteredEmpty = await fetch(
+      `${baseUrl}/v1/sessions/${session.id}/threads?statuses[]=running&statuses[]=rescheduling&page=cursor_none`,
+      { headers: baseHeaders },
+    );
+    assert.equal(filteredEmpty.status, 200);
+    assert.deepEqual((await filteredEmpty.json()).data, []);
+    const badLimit = await fetch(
+      `${baseUrl}/v1/sessions/${session.id}/threads?limit=notanumber`,
+      { headers: baseHeaders },
+    );
+    assert.equal(badLimit.status, 400);
+    const badStatus = await fetch(
+      `${baseUrl}/v1/sessions/${session.id}/threads?statuses[]=bogus`,
+      { headers: baseHeaders },
+    );
+    assert.equal(badStatus.status, 400);
+    const v2Threads = await fetch(
+      `${baseUrl}/v1/sessions/${session.id}/threads?statuses[]=terminated&limit=5`,
+      { headers: { ...baseHeaders, 'x-awaken-session-time-version': '2' } },
+    );
+    assert.equal(v2Threads.status, 200);
+    const v2Body = await v2Threads.json();
+    assert.equal(v2Body.data.length, 1);
+    pass('threads.list statuses[]/limit/page/HistoryTimeV2 boundaries verified');
   });
 
   console.log('E2E PASS: Managed Agents session-thread archive + per-thread event list/stream via TS SDK.');

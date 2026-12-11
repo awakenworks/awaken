@@ -20,6 +20,7 @@ import {
   publishManagementAgent,
   runCleanupSteps,
   provisionProviderTestModel,
+  readIdentityFile,
   spawnServer,
   stopServer,
   waitForPort,
@@ -394,7 +395,7 @@ async function certifyProvider(item, index, result) {
     result.boundary = 'wait_for_port';
     await waitForPort(port, 180_000, server);
     const base = `http://127.0.0.1:${port}`;
-    const workspace = fs.readFileSync(path.join(directory, 'platform-workspace-id'), 'utf8').trim();
+    const workspace = readIdentityFile(directory, 'platform-workspace-id');
     // This fixture's original profile id is URL-unreserved by the case loader.
     // The independent expected wire is test data, not a new model-id formatter.
     const profileId = `provider-${item.id}`;

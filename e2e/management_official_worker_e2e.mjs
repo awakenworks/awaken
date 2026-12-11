@@ -5,12 +5,19 @@
 // Run: (from e2e/)  node management_official_worker_e2e.mjs
 
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Anthropic from '@anthropic-ai/sdk';
 import { WorkPoller } from '@anthropic-ai/sdk/helpers/beta/environments';
 import { spawnServer, stopServer, waitForPort, waitForValue, pass } from './harness.mjs';
+
+const sdkVersion = process.env.AWAKEN_MANAGED_SDK_PACKAGE_VERSION
+  || JSON.parse(readFileSync(new URL('./node_modules/@anthropic-ai/sdk/package.json', import.meta.url), 'utf8')).version;
+// SDK 1.18.0+ WorkPoller.#stop sends `{ force: true }` with the per-item
+// client first (falling back to `{ force: false }` only on 401); 0.x sent an
+// ordinary stop (`force: undefined`).
+const pollerForceStops = !/^0\./u.test(sdkVersion);
 
 const BETAS = ['managed-agents-2026-04-01'];
 const PORT = Number(process.env.E2E_PORT ?? 38292);
@@ -101,12 +108,18 @@ async function main() {
     assert.equal(after.length, seen.size);
     assert.deepEqual(new Map(after.map((work) => [work.id, work.data.type])), seen);
     for (const work of after) {
-      assert.deepEqual(stopCalls.get(work.id), [undefined], 'WorkPoller sends ordinary stop once per item');
+      assert.deepEqual(
+        stopCalls.get(work.id),
+        [pollerForceStops ? true : undefined],
+        pollerForceStops
+          ? 'WorkPoller 1.18+ sends forced stop once per item'
+          : 'WorkPoller sends ordinary stop once per item',
+      );
       assert.ok(work.acknowledged_at, 'WorkPoller acknowledged the original lease');
-      assert.ok(work.stop_requested_at, 'ordinary stop records the request');
-      if (work.data.type === 'healthcheck') {
+      assert.ok(work.stop_requested_at, 'stop records the request');
+      if (pollerForceStops || work.data.type === 'healthcheck') {
         assert.equal(work.state, 'stopped');
-        assert.ok(work.stopped_at, 'healthcheck stop settled immediately');
+        assert.ok(work.stopped_at, 'stop settled immediately');
       } else {
         assert.equal(work.state, 'stopping');
         assert.equal(work.stopped_at, null);

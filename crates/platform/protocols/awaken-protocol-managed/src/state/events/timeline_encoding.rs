@@ -88,6 +88,7 @@ pub(super) fn encode_fact(
         SessionEventKind::ThreadCreated => OutboundKind::SessionThreadCreated {
             session_thread_id: thread_id.to_string(),
             agent_name: child_name(record, thread_id)?,
+            workflow_run_id: None,
         },
         SessionEventKind::ThreadRunning if primary => {
             primary_thread_status_kind(record, PrimaryThreadStatusProjection::Running)

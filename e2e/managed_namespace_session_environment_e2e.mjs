@@ -21,6 +21,7 @@ import {
   spawnServer,
   stopServer,
   waitForPort,
+  dbFilePath,
   waitForSessionEventReceipt,
   waitForValue,
 } from './harness.mjs';
@@ -391,13 +392,14 @@ async function main() {
         fs.existsSync(sandboxRoot),
         'a process crash retains the namespace tree for durable adoption',
       );
+      const sessionsDb = dbFilePath(`${TMP}/storage`, 'sessions.db');
       assert.ok(
-        fs.existsSync(`${TMP}/storage/sessions.db`),
+        fs.existsSync(sessionsDb),
         'the frozen Session baseline was committed before the crash',
       );
       const durableSession = execFileSync(
         'sqlite3',
-        [`${TMP}/storage/sessions.db`, `SELECT session_id FROM managed_session WHERE session_id = '${session.id}'`],
+        [sessionsDb, `SELECT session_id FROM managed_session WHERE session_id = '${session.id}'`],
         { encoding: 'utf8' },
       ).trim();
       assert.equal(durableSession, session.id, 'the durable repository contains the Session row');

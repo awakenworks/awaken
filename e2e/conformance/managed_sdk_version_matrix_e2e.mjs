@@ -79,8 +79,8 @@ function assertSdkCapabilityBoundary() {
   );
   assert.deepEqual(
     current.keys.filter((key) => !changePoint.keys.includes(key)),
-    ['organization'],
-    'the current SDK adds only the reviewed non-Managed organization family',
+    ['compliance', 'organization'],
+    'the current SDK adds only the reviewed non-Managed compliance and organization families',
   );
   assert.deepEqual(
     changePoint.keys.filter((key) => !current.keys.includes(key)),
@@ -88,19 +88,39 @@ function assertSdkCapabilityBoundary() {
     'the current oracle retains every reviewed Managed Beta resource family',
   );
   const shared = oldest.keys.filter((key) => changePoint.keys.includes(key));
+  const reviewedCurrentMethodAdditions = {
+    messages: ['_toolRunnerThread', 'thread'],
+    userProfiles: [
+      'actionURLs.create',
+      'delete',
+      'eligibilityLists.download',
+      'eligibilityLists.list',
+      'eligibilityLists.retrieve',
+      'providers.google.dataControls.retrieve',
+      'providers.google.dataControls.update',
+    ],
+  };
   // Causal boundary: C1=official generated HTTP resources and C2=official
   // local SDK helpers share the same runtime object graph. E1=only C1 must be
-  // invariant across supported versions; E2=C2 may evolve only through the
-  // canonical helper inventory. Subtracting exactly C2 preserves the strict
-  // failure for any unclassified callable addition, removal, or nesting change.
+  // invariant across supported versions (plus exact reviewed additive 1.18.0
+  // methods on current); E2=C2 may evolve only through the canonical helper
+  // inventory. Subtracting exactly C2 preserves strict failure for any
+  // unclassified callable addition, removal, or nesting change.
   for (const key of shared) {
-    for (const candidate of [changePoint, current]) {
-      assert.deepEqual(
-        generatedResourceMethods(oldest, key),
-        generatedResourceMethods(candidate, key),
-        `${key}: generated method/nested-resource surface differs across supported SDKs`,
-      );
-    }
+    assert.deepEqual(
+      generatedResourceMethods(oldest, key),
+      generatedResourceMethods(changePoint, key),
+      `${key}: generated method/nested-resource surface differs between oldest and changePoint`,
+    );
+    const expectedCurrent = [
+      ...generatedResourceMethods(oldest, key),
+      ...(reviewedCurrentMethodAdditions[key] ?? []),
+    ].sort();
+    assert.deepEqual(
+      expectedCurrent,
+      generatedResourceMethods(current, key),
+      `${key}: generated method/nested-resource surface differs on current SDK`,
+    );
   }
   pass(`${shared.length} shared Beta resource families have identical generated HTTP method surfaces`);
   pass('Dreams and Tunnels remain tested as explicit current-SDK-only capabilities');

@@ -66,16 +66,48 @@ function skillsFixture(projection) {
   throw new Error(`unsupported Skills projection ${JSON.stringify(projection)}`);
 }
 
-function managedTypesFixture(enabled) {
+function managedTypesFixture(enabled, { userProfilesGa = false } = {}) {
   if (!enabled) return '';
-  return `
-  const fableModel: import('@anthropic-ai/sdk/resources/beta/agents/agents').BetaManagedAgentsModel =
-    'claude-fable-5-1';
-  const held: import('@anthropic-ai/sdk/resources/beta/dreams').BetaTargetStoreHeldError = {
-    type: 'conflict_error',
-    message: 'target store held',
+  const profileCheck = userProfilesGa
+    ? `
+  type CandidateProfile = import('@anthropic-ai/sdk/resources/beta/user-profiles').BetaUserProfile;
+  const relationshipIsAbsent:
+    'relationship' extends keyof CandidateProfile ? never : true = true;
+  const profile: CandidateProfile = {
+    id: 'uprof_compile',
+    access_type: 'application',
+    created_at: '2026-09-03T00:00:00Z',
+    enforcement_actions: [],
+    enforcement_status: 'unrestricted',
+    external_user_details: {
+      account_status: null,
+      country: null,
+      email_hash: null,
+      entity_type: null,
+      name_hash: null,
+      onboarded_at: null,
+      reference_id: null,
+    },
+    metadata: {},
+    name: null,
+    policy_attestations: {},
+    programs: { cyber: null, efs: null },
+    type: 'user_profile',
+    updated_at: '2026-09-03T00:00:00Z',
   };
-  const dreaming: import('@anthropic-ai/sdk/resources/beta/dreams').BetaDreamingError = held;
+  const createProfile:
+    import('@anthropic-ai/sdk/resources/beta/user-profiles').UserProfileCreateParams = {
+      external_user_details: { onboarded_at: '2026-09-03T00:00:00Z' },
+    };
+  const updateProfile:
+    import('@anthropic-ai/sdk/resources/beta/user-profiles').UserProfileUpdateParams = {
+      external_user_details: { onboarded_at: '2026-09-03T00:00:00Z' },
+    };
+  const listProfiles:
+    import('@anthropic-ai/sdk/resources/beta/user-profiles').UserProfileListParams = {
+      order: 'asc', order_by: 'name', enforcement_status: ['unrestricted'],
+    };`
+    : `
   type CandidateProfile = import('@anthropic-ai/sdk/resources/beta/user-profiles').BetaUserProfile;
   const relationshipIsAbsent:
     'relationship' extends keyof CandidateProfile ? never : true = true;
@@ -99,7 +131,15 @@ function managedTypesFixture(enabled) {
   const listProfiles:
     import('@anthropic-ai/sdk/resources/beta/user-profiles').UserProfileListParams = {
       order: 'asc', order_by: 'name',
-    };
+    };`;
+  return `
+  const fableModel: import('@anthropic-ai/sdk/resources/beta/agents/agents').BetaManagedAgentsModel =
+    'claude-fable-5-1';
+  const held: import('@anthropic-ai/sdk/resources/beta/dreams').BetaTargetStoreHeldError = {
+    type: 'conflict_error',
+    message: 'target store held',
+  };
+  const dreaming: import('@anthropic-ai/sdk/resources/beta/dreams').BetaDreamingError = held;${profileCheck}
   type DeploymentRun =
     import('@anthropic-ai/sdk/resources/beta/deployment-runs').BetaManagedAgentsDeploymentRun;
   type Deployment =
@@ -301,6 +341,7 @@ export function officialSdkChangePointFixture({
   managedTypesV128 = false,
   managedTypesV131 = false,
   managedTypesV132 = false,
+  userProfilesGa = false,
   workspaceRouting = false,
 }) {
   // SX5: this factory's source string changes when its secret comment spelling
@@ -331,7 +372,7 @@ async function exerciseChangePoints() {
   void toolNames; void accumulate;
 ${filesFixture(filesProjection)}
 ${skillsFixture(skillsProjection)}
-${managedTypesFixture(managedTypesV123)}
+${managedTypesFixture(managedTypesV123, { userProfilesGa })}
 ${managedTypesV125Fixture(managedTypesV125)}
 ${managedTypesV127 ? `
   const compaction: import('@anthropic-ai/sdk/resources/beta/models').BetaCompactionCapability = {
@@ -350,6 +391,26 @@ ${workspaceRoutingFixture(workspaceRouting)}
 ${managedTypesV128Fixture(managedTypesV128)}
 ${managedTypesV131Fixture(managedTypesV131)}
 ${managedTypesV132Fixture(managedTypesV132)}
+${userProfilesGa ? `
+  await client.userProfiles.create({ workspace_id: 'workspace-compile' });
+  await client.userProfiles.retrieve('profile-compile', { workspace_id: 'workspace-compile' });
+  await client.userProfiles.update('profile-compile', { workspace_id: 'workspace-compile' });
+  await client.userProfiles.list({ workspace_id: 'workspace-compile' });
+  await client.userProfiles.delete('profile-compile', { workspace_id: 'workspace-compile' });
+  await client.userProfiles.actionURLs.create('profile-compile', {
+    action: { type: 'enroll_end_user' }, workspace_id: 'workspace-compile',
+  });
+  await client.beta.userProfiles.delete('profile-compile', { workspace_id: 'workspace-compile' });
+  await client.beta.userProfiles.actionURLs.create('profile-compile', {
+    action: { type: 'enroll_end_user' }, workspace_id: 'workspace-compile',
+  });
+  await client.beta.userProfiles.eligibilityLists.list({
+    policy: 'efs_edc_20261119', workspace_id: 'workspace-compile',
+  });
+  await client.beta.userProfiles.providers.google.dataControls.retrieve('profile-compile', {
+    workspace_id: 'workspace-compile',
+  });
+` : ''}
   client.beta.webhooks.unwrap('{}', { headers: {
     'webhook-id': 'event_compile',
     'webhook-timestamp': '0',

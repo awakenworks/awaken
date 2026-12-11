@@ -163,6 +163,21 @@ const wireResponseContracts = projectWireResponseContracts({
   selectedResponseContracts: responseContracts,
   currentResponseContracts,
 });
+function requestParamProperties(operationID) {
+  const params = requestContracts[operationID]?.parameters.find(
+    ({ name }) => name === 'params' || name === 'query',
+  );
+  const names = new Set();
+  const collect = (value) => {
+    if (value?.kind === 'object') {
+      for (const key of Object.keys(value.properties)) names.add(key);
+    } else if (value?.kind === 'union') {
+      for (const variant of value.variants) collect(variant);
+    }
+  };
+  collect(params?.value);
+  return names;
+}
 const behaviorManifest = managedTsMethodManifestForOperations(selectedOperations, {
   allowHistoricalSubset: historicalSubset,
   helperMethods,
@@ -171,17 +186,46 @@ const behaviorManifest = managedTsMethodManifestForOperations(selectedOperations
 }).map((operation) => {
   if (!operation.method) return operation;
   const selectedBetas = new Set(operation.betas);
-  const forbiddenBetas = [...(operationBetaUniverse.get(operation.sdkMethod) ?? [])]
+  const betaMirrorId = operation.sdkMethod.startsWith('beta.')
+    ? operation.sdkMethod
+    : `beta.${operation.sdkMethod}`;
+  const familyBetas = new Set([
+    ...(operationBetaUniverse.get(operation.sdkMethod) ?? []),
+    ...(operationBetaUniverse.get(betaMirrorId) ?? []),
+  ]);
+  // Historical `user-profiles-2026-09-04` sits between anchors 0.121.0 (08-18)
+  // and 1.18.0 (GA) and selects the legacy `trust_grants` projection.
+  if (familyBetas.has('user-profiles-2026-08-18')) {
+    familyBetas.add('user-profiles-2026-09-04');
+  }
+  const forbiddenBetas = [...familyBetas]
     .filter((beta) => !selectedBetas.has(beta))
     .sort();
-  return Object.freeze({ ...operation, forbiddenBetas: Object.freeze(forbiddenBetas) });
+  const ownParams = requestParamProperties(operation.sdkMethod);
+  const forbidAnyBeta = !operation.sdkMethod.startsWith('beta.')
+    && operation.betas.length === 0
+    && !ownParams.has('betas');
+  const forbiddenQueryKeys = !operation.sdkMethod.startsWith('beta.')
+    && operation.method === 'GET'
+    && Object.hasOwn(requestContracts, betaMirrorId)
+    ? [...requestParamProperties(betaMirrorId)]
+      .filter((key) => key !== 'betas' && !ownParams.has(key))
+      .sort()
+    : [];
+  return Object.freeze({
+    ...operation,
+    forbidAnyBeta,
+    forbiddenBetas: Object.freeze(forbiddenBetas),
+    forbiddenQueryKeys: Object.freeze(forbiddenQueryKeys),
+  });
 });
 const skillsProjection = officialBetaResourceProjection(selectedOperations, 'skills').projection;
 const selectedUserProfiles = officialBetaResourceProjection(selectedOperations, 'userProfiles');
-const currentUserProfiles = officialBetaResourceProjection(currentOperations, 'userProfiles');
-const userProfilesProjection = selectedUserProfiles.capability === currentUserProfiles.capability
-  ? 'current'
-  : 'legacy';
+const userProfilesProjection = selectedUserProfiles.projection === 'ga'
+  ? 'ga'
+  : selectedUserProfiles.capability === 'user-profiles-2026-03-24'
+    ? 'legacy'
+    : 'current';
 function requestOwnsProperty(operationID, property) {
   const params = requestContracts[operationID]?.parameters.find(({ name }) => name === 'params');
   const owns = (value) => value?.kind === 'object'
@@ -226,6 +270,7 @@ async function executeOwner(owner, receiptFile, resolutionFile, ownerEnvironment
         AWAKEN_MANAGED_SDK_USER_PROFILES_EXTERNAL_DETAILS: userProfilesExternalDetails ? '1' : '0',
         AWAKEN_MANAGED_SDK_HAS_GA_FILES: selectedOperationIDs.has('files.upload') ? '1' : '0',
         AWAKEN_MANAGED_SDK_HAS_GA_SKILLS: selectedOperationIDs.has('skills.create') ? '1' : '0',
+        AWAKEN_MANAGED_SDK_HAS_GA_USER_PROFILES: selectedOperationIDs.has('userProfiles.create') ? '1' : '0',
         AWAKEN_MANAGED_SDK_RESPONSE_FINGERPRINT_KEY: MANAGED_SDK_RESPONSE_FINGERPRINT_KEY,
         NODE_OPTIONS: RECEIPT_NODE_OPTIONS,
       },

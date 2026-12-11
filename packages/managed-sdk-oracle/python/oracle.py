@@ -410,13 +410,13 @@ def stream_event_names(filename: Path) -> list[str]:
 
 
 def beta_tokens(node: ast.AST) -> list[str]:
-    return sorted({
-        child.value
-        for child in ast.walk(node)
-        if isinstance(child, ast.Constant)
-        and isinstance(child.value, str)
-        and BETA_RE.fullmatch(child.value)
-    })
+    tokens: set[str] = set()
+    for child in ast.walk(node):
+        if isinstance(child, ast.Constant) and isinstance(child.value, str):
+            parts = [part.strip() for part in child.value.split(",")]
+            if parts and all(BETA_RE.fullmatch(part) for part in parts):
+                tokens.update(parts)
+    return sorted(tokens)
 
 
 def operations_in_file(resource_root: Path, filename: Path, prefix: str) -> list[dict[str, Any]]:

@@ -2,6 +2,34 @@ import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 
+const V2_STATE_DB_MAP = Object.freeze({
+  'sessions.db': 'sessions.db',
+  'environment_images.db': 'sessions.db',
+  'dispatch.db': 'dispatch.db',
+  'worker-registry.db': 'worker-registry.db',
+  'iam.sqlite': 'iam.sqlite',
+  'resources.db': 'resources.db',
+  'files.db': 'resources.db',
+  'memory_fs.db': 'resources.db',
+  'captured_content.db': 'captured_content.db',
+  'control.db': 'control.db',
+  'catalog.db': 'control.db',
+  'credential.db': 'control.db',
+  'config.db': 'control.db',
+  'admin.db': 'control.db',
+  'data_subject.db': 'control.db',
+  'environments.db': 'control.db',
+});
+
+function resolveDatabasePath(database) {
+  if (fs.existsSync(database)) return database;
+  const base = path.basename(database);
+  const mapped = V2_STATE_DB_MAP[base] ?? base;
+  const v2 = path.join(path.dirname(database), 'state', mapped);
+  if (fs.existsSync(v2)) return v2;
+  return database;
+}
+
 function withDatabase(database, readOnly, operation) {
   // E2E database-access cause graph:
   // C1 the scenario needs a deterministic retained-row boundary; C2 the file
@@ -15,10 +43,11 @@ function withDatabase(database, readOnly, operation) {
   // | D1 | F | any | T | fail without creating a DB |
   // | D2 | T | T/F | T | recover, then enforce query_only |
   // | D3 | any | any | F | normal writable operation |
-  if (readOnly && !fs.existsSync(database)) {
+  const resolved = resolveDatabasePath(database);
+  if (readOnly && !fs.existsSync(resolved)) {
     throw new Error(`SQLite database does not exist: ${database}`);
   }
-  const connection = new DatabaseSync(database);
+  const connection = new DatabaseSync(resolved);
   try {
     connection.exec('PRAGMA busy_timeout = 10000');
     if (readOnly) connection.exec('PRAGMA query_only = ON');

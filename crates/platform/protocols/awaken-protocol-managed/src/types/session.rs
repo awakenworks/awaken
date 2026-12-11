@@ -425,6 +425,7 @@ pub struct SessionThread {
     pub kind: &'static str,
     pub updated_at: String,
     pub usage: Option<SessionThreadUsage>,
+    pub workflow_run_id: Option<String>,
 }
 
 /// `BetaManagedAgentsSessionStats` — coarse per-session timing/counters. Empty on
@@ -756,6 +757,34 @@ pub enum StopReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum StopDetails {}
 
+/// `BetaManagedAgentsWorkflowRunPhase`.
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkflowRunPhase {
+    pub id: String,
+    pub description: Option<String>,
+    pub name: String,
+}
+
+/// `BetaManagedAgentsWorkflowRunErrorObject`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkflowRunErrorObject {
+    TimeoutError { message: String },
+    ProgramError { message: String },
+    UnknownError { message: String },
+    ThreadLimitError { message: String },
+    MaxWorkflowRunsError { message: String },
+}
+
+/// `BetaManagedAgentsWorkflowRunResult`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkflowRunResult {
+    Completed {},
+    Error { error: WorkflowRunErrorObject },
+    Stopped {},
+}
+
 /// The payload of an outbound event (its `type` plus kind-specific fields).
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type")]
@@ -913,6 +942,7 @@ pub enum OutboundKind {
     SessionThreadCreated {
         session_thread_id: String,
         agent_name: String,
+        workflow_run_id: Option<String>,
     },
     /// A Session Thread started running (`session.thread_status_running`).
     #[serde(rename = "session.thread_status_running")]
@@ -1020,6 +1050,45 @@ pub enum OutboundKind {
         /// a claim that grading was free of an unobserved cost.
         usage: SpanModelUsage,
     },
+    /// `BetaManagedAgentsWorkflowRunCreatedEvent`.
+    #[serde(rename = "workflow_run.created")]
+    WorkflowRunCreated {
+        description: Option<String>,
+        name: String,
+        phases: Vec<WorkflowRunPhase>,
+        workflow_run_id: String,
+    },
+    /// `BetaManagedAgentsWorkflowRunErrorEvent`.
+    #[serde(rename = "workflow_run.error")]
+    WorkflowRunError {
+        error: WorkflowRunErrorObject,
+        workflow_run_id: Option<String>,
+    },
+    /// `BetaManagedAgentsWorkflowRunPhaseEndedEvent`.
+    #[serde(rename = "workflow_run.phase_ended")]
+    WorkflowRunPhaseEnded {
+        phase_started_id: String,
+        workflow_run_id: String,
+        workflow_run_phase_id: String,
+    },
+    /// `BetaManagedAgentsWorkflowRunPhaseStartedEvent`.
+    #[serde(rename = "workflow_run.phase_started")]
+    WorkflowRunPhaseStarted {
+        workflow_run_id: String,
+        workflow_run_phase_id: String,
+    },
+    /// `BetaManagedAgentsWorkflowRunStatusEndedEvent`.
+    #[serde(rename = "workflow_run.status_ended")]
+    WorkflowRunStatusEnded {
+        result: WorkflowRunResult,
+        workflow_run_id: String,
+    },
+    /// `BetaManagedAgentsWorkflowRunStatusIdleEvent`.
+    #[serde(rename = "workflow_run.status_idle")]
+    WorkflowRunStatusIdle { workflow_run_id: String },
+    /// `BetaManagedAgentsWorkflowRunStatusRunningEvent`.
+    #[serde(rename = "workflow_run.status_running")]
+    WorkflowRunStatusRunning { workflow_run_id: String },
 }
 
 impl OutboundKind {
@@ -1065,6 +1134,13 @@ impl OutboundKind {
             OutboundKind::SpanOutcomeEvaluationStart { .. } => "span.outcome_evaluation_start",
             OutboundKind::SpanOutcomeEvaluationOngoing { .. } => "span.outcome_evaluation_ongoing",
             OutboundKind::SpanOutcomeEvaluationEnd { .. } => "span.outcome_evaluation_end",
+            OutboundKind::WorkflowRunCreated { .. } => "workflow_run.created",
+            OutboundKind::WorkflowRunError { .. } => "workflow_run.error",
+            OutboundKind::WorkflowRunPhaseEnded { .. } => "workflow_run.phase_ended",
+            OutboundKind::WorkflowRunPhaseStarted { .. } => "workflow_run.phase_started",
+            OutboundKind::WorkflowRunStatusEnded { .. } => "workflow_run.status_ended",
+            OutboundKind::WorkflowRunStatusIdle { .. } => "workflow_run.status_idle",
+            OutboundKind::WorkflowRunStatusRunning { .. } => "workflow_run.status_running",
         }
     }
 }
@@ -1761,6 +1837,91 @@ mod tests {
             v["model_usage"].get("speed").is_none(),
             "speed is omitted when None"
         );
+    }
+
+    #[test]
+    fn workflow_run_outbound_events_serialize_to_the_sdk_wire_shape() {
+        // Cause/effect graph: C1 every official 1.18+ `workflow_run.*` event
+        // variant; E1 exact wire `type` tag and declared SDK fields; Constraint
+        // K1 wire projection stays 1:1 with `@anthropic-ai/sdk` `events.d.ts`
+        // without inventing internal workflow fields. Decision rule: R1 C1 => E1.
+        let ev = |kind| Event {
+            id: "evt_wf".to_string(),
+            kind,
+            processed_at: Some("2026-11-01T00:00:00Z".to_string()),
+        };
+        let cases = [
+            (
+                OutboundKind::WorkflowRunCreated {
+                    description: None,
+                    name: "plan".into(),
+                    phases: vec![WorkflowRunPhase {
+                        id: "phase_1".into(),
+                        description: Some("first".into()),
+                        name: "gather".into(),
+                    }],
+                    workflow_run_id: "wfr_1".into(),
+                },
+                "workflow_run.created",
+            ),
+            (
+                OutboundKind::WorkflowRunError {
+                    error: WorkflowRunErrorObject::MaxWorkflowRunsError {
+                        message: "limit reached".into(),
+                    },
+                    workflow_run_id: None,
+                },
+                "workflow_run.error",
+            ),
+            (
+                OutboundKind::WorkflowRunPhaseStarted {
+                    workflow_run_id: "wfr_1".into(),
+                    workflow_run_phase_id: "phase_1".into(),
+                },
+                "workflow_run.phase_started",
+            ),
+            (
+                OutboundKind::WorkflowRunPhaseEnded {
+                    phase_started_id: "evt_start".into(),
+                    workflow_run_id: "wfr_1".into(),
+                    workflow_run_phase_id: "phase_1".into(),
+                },
+                "workflow_run.phase_ended",
+            ),
+            (
+                OutboundKind::WorkflowRunStatusRunning {
+                    workflow_run_id: "wfr_1".into(),
+                },
+                "workflow_run.status_running",
+            ),
+            (
+                OutboundKind::WorkflowRunStatusIdle {
+                    workflow_run_id: "wfr_1".into(),
+                },
+                "workflow_run.status_idle",
+            ),
+            (
+                OutboundKind::WorkflowRunStatusEnded {
+                    result: WorkflowRunResult::Completed {},
+                    workflow_run_id: "wfr_1".into(),
+                },
+                "workflow_run.status_ended",
+            ),
+        ];
+        for (kind, expected_type) in cases {
+            assert_eq!(kind.type_str(), expected_type);
+            let serialized = serde_json::to_value(ev(kind)).unwrap();
+            assert_eq!(serialized["type"], expected_type);
+        }
+    }
+
+    #[test]
+    fn newly_catalogued_session_usage_serializes_as_declared() {
+        let ev = |kind| Event {
+            id: "evt_0".to_string(),
+            kind,
+            processed_at: Some("2026-01-01T00:00:00Z".to_string()),
+        };
 
         // session.usage carries the cumulative snapshot under `usage`; a missing
         // budget is omitted (the SDK accepts optional/null) and zero counters stay

@@ -50,6 +50,7 @@ import {
   waitForRetainedUnknownExecution,
   waitForSessionEventReceipt,
   pass,
+  readIdentityFile,
 } from './harness.mjs';
 
 const PORT = await availablePort(Number(process.env.E2E_PORT));
@@ -377,7 +378,7 @@ async function main() {
     ({ server } = spawnServer('management-providers', PORT, env));
     await waitForPort(PORT, 180_000, server);
     const base = `http://127.0.0.1:${PORT}`;
-    const localWorkspace = fs.readFileSync(path.join(directory, 'platform-workspace-id'), 'utf8').trim();
+    const localWorkspace = readIdentityFile(directory, 'platform-workspace-id');
 
     // No request credential means "use the Cloud credential configured for this
     // process". The platform workspace is resolved at the composition edge.

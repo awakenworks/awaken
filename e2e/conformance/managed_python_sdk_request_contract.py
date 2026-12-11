@@ -48,6 +48,7 @@ WORKSPACE_RESPONSE_CONTEXT_VERSIONS = frozenset({
     "1.9.0",
     "1.10.0",
     "1.12.1",
+    "2.18.0",
 })
 CREDENTIAL_PROVIDER_VERSIONS = MANAGED_SDK_ANCHOR_VERSIONS - {"0.92.0"}
 ENVIRONMENT_HELPER_VERSIONS = MANAGED_SDK_ANCHOR_VERSIONS - {"0.92.0", "0.100.0"}
@@ -94,14 +95,15 @@ UNICODE_WORKER_HEADER_REJECTING_VERSIONS = frozenset(
         "0.125.0",
     }
 )
-MULTIPART_HEADER_NAME_REJECTING_VERSIONS = frozenset({"1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.7.0", "1.8.0", "1.9.0", "1.10.0", "1.12.1"})
-ASYNC_CREDENTIAL_PROVIDER_VERSIONS = frozenset({"1.7.0", "1.8.0", "1.9.0", "1.10.0", "1.12.1"})
-FULL_RETRY_AFTER_VERSIONS = frozenset({"1.7.0", "1.8.0", "1.9.0", "1.10.0", "1.12.1"})
+MULTIPART_HEADER_NAME_REJECTING_VERSIONS = frozenset({"1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.7.0", "1.8.0", "1.9.0", "1.10.0", "1.12.1", "2.18.0"})
+ASYNC_CREDENTIAL_PROVIDER_VERSIONS = frozenset({"1.7.0", "1.8.0", "1.9.0", "1.10.0", "1.12.1", "2.18.0"})
+FULL_RETRY_AFTER_VERSIONS = frozenset({"1.7.0", "1.8.0", "1.9.0", "1.10.0", "1.12.1", "2.18.0"})
 HTTP_FIELD_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z")
 
 
 def required_fixture(name: str) -> object:
     fixtures: dict[str, object] = {
+        "action": {"type": "enroll_end_user"},
         "agent": "fixture",
         "auth": {
             "type": "static_bearer",
@@ -125,6 +127,7 @@ def required_fixture(name: str) -> object:
         "model": "claude-opus-5",
         "name": "Fixture",
         "path": "/fixture.md",
+        "policy": "efs_edc_20261119",
         "type": "file",
         "version": "fixture",
     }
@@ -918,7 +921,11 @@ def normalized_actual_path(path: str) -> str:
 def assert_operation_request(operation: dict[str, Any], request: object) -> None:
     assert request.method == operation["method"], operation["id"]
     assert normalized_actual_path(request.url.path) == operation["path"], operation["id"]
-    assert request.url.query.decode() == operation.get("transport_query", ""), operation["id"]
+    expected_query = parse_qsl(operation.get("transport_query", ""), keep_blank_values=True)
+    if operation["id"] == "beta.user_profiles.eligibility_lists.list":
+        expected_query = sorted([*expected_query, ("policy", str(required_fixture("policy")))])
+    actual_query = sorted(parse_qsl(request.url.query.decode(), keep_blank_values=True))
+    assert actual_query == sorted(expected_query), operation["id"]
     actual_betas = sorted(filter(None, request.headers.get("anthropic-beta", "").split(",")))
     assert actual_betas == operation["betas"], operation["id"]
 
@@ -1037,14 +1044,15 @@ async def _exercise_error_and_retry_contract_for_mode(
     # operation cases. C7 projects the same decision graph through sync and
     # async API clients; the transport handler and all expectations remain
     # single-owned, so a mode-specific divergence cannot be normalized away.
+    is_v2 = int(anthropic_module.__version__.split(".", 1)[0]) >= 2
     cases = (
         (400, "invalid_request_error", "BadRequestError"),
         (401, "authentication_error", "AuthenticationError"),
         (403, "permission_error", "PermissionDeniedError"),
         (404, "not_found_error", "NotFoundError"),
-        (408, "request_timeout", "APIStatusError"),
+        (408, "request_timeout", "RequestTimeoutError" if is_v2 else "APIStatusError"),
         (409, "conflict_error", "ConflictError"),
-        (413, "request_too_large", "RequestTooLargeError"),
+        (413, "request_too_large", "ContentTooLargeError" if is_v2 else "RequestTooLargeError"),
         (422, "invalid_request_error", "UnprocessableEntityError"),
         (429, "rate_limit_error", "RateLimitError"),
         (500, "api_error", "InternalServerError"),
@@ -1253,7 +1261,7 @@ async def _exercise_error_and_retry_contract_for_mode(
     # P1 exact later wheels retain the one-shot preparation owner; P2 an
     # earlier reviewed anchor does not expose it. E1 request inputs remain
     # prepared once across retries/pagination; E2 unreviewed drift fails here.
-    assert supports_preparation is (anthropic_module.__version__ in {"1.8.0", "1.9.0", "1.10.0", "1.12.1"}), "unreviewed preparation change point"
+    assert supports_preparation is (anthropic_module.__version__ in {"1.8.0", "1.9.0", "1.10.0", "1.12.1", "2.18.0"}), "unreviewed preparation change point"
     if supports_preparation:
         await exercise_request_preparation(
             anthropic_module, transport_module, _call_session_create, asynchronous=asynchronous,
@@ -1341,6 +1349,7 @@ async def _exercise_credential_provider_contract_for_mode(
             for item in request.headers["anthropic-beta"].split(",")
         ) == ["managed-agents-2026-04-01", "oauth-2025-04-20"]
 
+    is_v2 = int(version.split(".", 1)[0]) >= 2
     for static_kind in ("api_key", "auth_token"):
         shadowed_calls = []
         static_requests = []
@@ -1361,6 +1370,26 @@ async def _exercise_credential_provider_contract_for_mode(
             "auth_token": "static-token" if static_kind == "auth_token" else None,  # awaken-allow(secret):
             "credentials": shadowed_credentials,
         }
+        if is_v2:
+            try:
+                await _call_session_create(
+                    anthropic_module,
+                    transport_module,
+                    accept,
+                    asynchronous=asynchronous,
+                    max_retries=0,
+                    raw=True,
+                    client_options=static_options,
+                )
+            except ValueError:
+                assert shadowed_calls == []
+                assert static_requests == []
+            else:
+                raise AssertionError(f"{version}: {static_kind}+credentials must raise ValueError")
+            static_options = {
+                "api_key": "static-api" if static_kind == "api_key" else None,  # awaken-allow(secret):
+                "auth_token": "static-token" if static_kind == "auth_token" else None,  # awaken-allow(secret):
+            }
         response = await _call_session_create(
             anthropic_module,
             transport_module,
@@ -1375,8 +1404,12 @@ async def _exercise_credential_provider_contract_for_mode(
         assert len(static_requests) == 1
         request = static_requests[0]
         if static_kind == "api_key":
-            assert request.headers["x-api-key"] == "static-api"
-            assert "authorization" not in request.headers
+            if is_v2:
+                assert request.headers["authorization"] == "Bearer static-api"
+                assert "x-api-key" not in request.headers
+            else:
+                assert request.headers["x-api-key"] == "static-api"
+                assert "authorization" not in request.headers
         else:
             assert request.headers["authorization"] == "Bearer static-token"
             assert "x-api-key" not in request.headers
@@ -1661,12 +1694,17 @@ async def _exercise_middleware_contract_for_mode(
             )
         return transport_module.Response(200, request=request, json={})
 
+    expected_sessions_url = (
+        "/v1/sessions"
+        if int(anthropic_module.__version__.split(".", 1)[0]) >= 2
+        else "/v1/sessions?beta=true"
+    )
     if asynchronous:
         async def outer(request: object, call_next: Any) -> object:
             retry = request.retries_taken
             events.append(f"outer-before:{retry}")
             assert request.method == "post"
-            assert request.url == "/v1/sessions?beta=true"
+            assert request.url == expected_sessions_url
             response = await call_next(request.copy(headers={
                 **request.headers,
                 "x-middleware-attempt": str(retry),
@@ -1686,7 +1724,7 @@ async def _exercise_middleware_contract_for_mode(
             retry = request.retries_taken
             events.append(f"outer-before:{retry}")
             assert request.method == "post"
-            assert request.url == "/v1/sessions?beta=true"
+            assert request.url == expected_sessions_url
             response = call_next(request.copy(headers={
                 **request.headers,
                 "x-middleware-attempt": str(retry),

@@ -114,8 +114,11 @@ export function sessionConfigDestinations(
   if (integrations > 0) {
     destinations.push({ kind: "integrations", href: repairPath("skills"), count: integrations });
   }
-  if ((agent.multiagent?.agents?.length ?? 0) > 0) {
-    destinations.push({ kind: "orchestration", href: repairPath("multiagent"), count: agent.multiagent?.agents?.length });
+  const multiagentCount = agent.multiagent && "agents" in agent.multiagent
+    ? (agent.multiagent.agents?.length ?? 0)
+    : 0;
+  if (multiagentCount > 0) {
+    destinations.push({ kind: "orchestration", href: repairPath("multiagent"), count: multiagentCount });
   }
   return destinations;
 }

@@ -24,8 +24,7 @@ use tokio_stream::Stream;
 
 use crate::common::api_version::{ApiWire, ManagedApiVersion};
 use crate::common::headers::{
-    DREAMING_BETA, MANAGED_BETA, MEMORY_BETA, ManagedCapability, USER_PROFILES_BETA_LATEST,
-    has_capability,
+    DREAMING_BETA, MANAGED_BETA, MEMORY_BETA, ManagedCapability, has_capability,
 };
 use crate::common::scope::RequiredWorkspaceScope;
 use crate::preview::ThreadPreviewProjector;
@@ -447,19 +446,32 @@ pub async fn enforce_managed_beta(
         )
             .into_response();
     }
-    if is_family("/v1/user_profiles")
-        && !has_capability(req.headers(), ManagedCapability::UserProfilesLegacy)
-        && !has_capability(req.headers(), ManagedCapability::UserProfilesCurrent)
-        && !has_capability(req.headers(), ManagedCapability::UserProfilesExternal)
+    if is_family("/v1/user_profiles/eligibility_lists")
+        && !has_capability(req.headers(), ManagedCapability::PlatformEfsAttestation)
     {
         return (
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse::new(
                 "invalid_request_error",
                 format!(
-                    "a User Profiles beta is required: send `anthropic-beta: {legacy}` or `anthropic-beta: {latest}`",
-                    legacy = crate::USER_PROFILES_BETA,
-                    latest = USER_PROFILES_BETA_LATEST,
+                    "the {beta} beta is required: send the `anthropic-beta: {beta}` header",
+                    beta = crate::PLATFORM_EFS_ATTESTATION_BETA,
+                ),
+            )),
+        )
+            .into_response();
+    }
+    if is_family("/v1/user_profiles")
+        && path.ends_with("/providers/google/data_controls")
+        && !has_capability(req.headers(), ManagedCapability::GoogleManagedDataControls)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse::new(
+                "invalid_request_error",
+                format!(
+                    "the {beta} beta is required: send the `anthropic-beta: {beta}` header",
+                    beta = crate::GOOGLE_MANAGED_DATA_CONTROLS_BETA,
                 ),
             )),
         )
@@ -827,6 +839,57 @@ async fn archive_session(
 
 // -- Threads --
 
+#[derive(Debug, Default)]
+pub(crate) struct ThreadListFilter {
+    pub page: PageQuery,
+    pub statuses: Vec<crate::types::session::SessionThreadStatus>,
+}
+
+pub(crate) fn parse_thread_list_filter(raw: Option<&str>) -> Result<ThreadListFilter, WireErr> {
+    let mut filter = ThreadListFilter::default();
+    for (key, value) in raw
+        .into_iter()
+        .flat_map(|query| form_urlencoded::parse(query.as_bytes()))
+    {
+        match key.as_ref() {
+            "beta" => {}
+            "limit" => {
+                if let Some(non_empty) = crate::types::page::non_empty_query_value(&value) {
+                    filter.page.limit = Some(non_empty.parse::<usize>().map_err(|_| {
+                        error_response(StateError::Run(RunError::bad_request(
+                            "limit must be an unsigned integer",
+                        )))
+                    })?);
+                }
+            }
+            "page" => {
+                filter.page.page =
+                    crate::types::page::non_empty_query_value(&value).map(str::to_owned);
+            }
+            "statuses" | "statuses[]" => {
+                if let Some(non_empty) = crate::types::page::non_empty_query_value(&value) {
+                    let status = match non_empty {
+                        "running" => crate::types::session::SessionThreadStatus::Running,
+                        "idle" => crate::types::session::SessionThreadStatus::Idle,
+                        "rescheduling" => crate::types::session::SessionThreadStatus::Rescheduling,
+                        "terminated" => crate::types::session::SessionThreadStatus::Terminated,
+                        other => {
+                            return Err(error_response(StateError::Run(RunError::bad_request(
+                                format!(
+                                    "invalid thread status `{other}`; expected `running`, `idle`, `rescheduling`, or `terminated`"
+                                ),
+                            ))));
+                        }
+                    };
+                    filter.statuses.push(status);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(filter)
+}
+
 async fn list_threads(
     ManagedRequestState(state): ManagedRequestState,
     api_version: ManagedApiVersion,
@@ -838,6 +901,7 @@ async fn list_threads(
     if version == HistoryTimeVersion::V2 {
         reject_unsupported_thread_time_filter(raw.as_deref())?;
     }
+    let filter = parse_thread_list_filter(raw.as_deref())?;
     // Thread DTOs are a disposable view over the same committed transcript and
     // lifecycle feed as Thread Events. Refresh through that one projector so a
     // direct list cannot retain idle while the Runtime has already committed
@@ -847,21 +911,27 @@ async fn list_threads(
         .await
         .map_err(error_response)?;
     match version {
-        HistoryTimeVersion::V1 => state
-            .list_threads(&id)
-            .map(PageCursor::single)
-            .map(|value| {
-                Json(
-                    api_version
-                        .wrap(value)
-                        .with_agent_presentation(state.agent_definition_presentation),
-                )
-            })
-            .map(IntoResponse::into_response)
-            .map_err(error_response),
+        HistoryTimeVersion::V1 => {
+            let mut threads = state.list_threads(&id).map_err(error_response)?;
+            if !filter.statuses.is_empty() {
+                threads.retain(|thread| filter.statuses.contains(&thread.status));
+            }
+            let page = crate::types::paginate(threads, &filter.page, |thread| thread.id.as_str());
+            Ok(Json(
+                api_version
+                    .wrap(page)
+                    .with_agent_presentation(state.agent_definition_presentation),
+            )
+            .into_response())
+        }
         HistoryTimeVersion::V2 => {
-            let rows = state.list_threads_with_time(&id).map_err(error_response)?;
-            let data = rows
+            let mut rows = state.list_threads_with_time(&id).map_err(error_response)?;
+            if !filter.statuses.is_empty() {
+                rows.retain(|(thread, _)| filter.statuses.contains(&thread.status));
+            }
+            let page = crate::types::paginate(rows, &filter.page, |(thread, _)| thread.id.as_str());
+            let data = page
+                .data
                 .iter()
                 .map(|(thread, time)| {
                     thread_time_v2(
@@ -872,7 +942,11 @@ async fn list_threads(
                     )
                 })
                 .collect();
-            Ok(Json(PageCursor::single(data)).into_response())
+            Ok(Json(PageCursor {
+                data,
+                next_page: page.next_page,
+            })
+            .into_response())
         }
     }
 }

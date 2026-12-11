@@ -32,6 +32,14 @@ use sha2::Sha256;
 pub use awaken_data_governance_contract::ErasureReceipt;
 pub use awaken_runtime_contract::{ContentCapture, DataSubjectId, Purpose};
 
+mod user_profile_controls;
+pub use user_profile_controls::{
+    GoogleBucketReference, GoogleCmekControlState, GoogleCmekControlUpdate,
+    GoogleManagedDataControlsRecord, GoogleManagedDataControlsSnapshot, GoogleRetiredBucket,
+    GoogleRetiredKey, GoogleStorageControlState, GoogleStorageControlUpdate,
+    PolicyAttestationRecord, UpdateGoogleDataControlsCommand, stable_bucket_label_value,
+};
+
 const CAS_RETRY_LIMIT: usize = 16;
 
 fn advance_revision(subject: &mut DataSubject) -> Result<u64, DataSubjectError> {
@@ -205,6 +213,17 @@ pub struct DataSubject {
     /// 7(1)) — this stamps that erasure happened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub erased_at: Option<i64>,
+    /// Epoch-millis when this user profile was deleted through the public User
+    /// Profiles API (`DELETE /v1/user_profiles/{id}`). The subject row stays
+    /// in the store for accountability while being excluded from active reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<i64>,
+    /// Policy attestations recorded on this profile, keyed by policy key.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub policy_attestations: BTreeMap<String, PolicyAttestationRecord>,
+    /// Optional Google-managed data controls (CMEK + storage) for this profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_data_controls: Option<GoogleManagedDataControlsRecord>,
     /// Optimistic-concurrency fence for every aggregate mutation.
     #[serde(default)]
     pub revision: u64,
@@ -229,6 +248,9 @@ impl DataSubject {
             created_at: at,
             updated_at: at,
             erased_at: None,
+            deleted_at: None,
+            policy_attestations: BTreeMap::new(),
+            google_data_controls: None,
             revision: 0,
         }
     }
@@ -488,7 +510,7 @@ pub trait ErasureJobRepo: Send + Sync {
     ) -> Result<(), DataSubjectError>;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CreateUserProfileCommand {
     pub org: String,
     pub metadata: BTreeMap<String, String>,
@@ -498,6 +520,7 @@ pub struct CreateUserProfileCommand {
     pub external_user_onboarded_at: Option<i64>,
     pub external_user_details: Option<ExternalUserDetailsUpdate>,
     pub name: Option<String>,
+    pub policy_attestations: BTreeMap<String, PolicyAttestationRecord>,
 }
 
 /// Platform-stated facts about the entity behind a profile. Every field is
@@ -592,6 +615,7 @@ pub struct UpdateUserProfileCommand {
     pub external_user_onboarded_at: Option<i64>,
     pub external_user_details: Option<ExternalUserDetailsUpdate>,
     pub name: Option<UserProfileFieldUpdate<String>>,
+    pub policy_attestations: Option<BTreeMap<String, Option<PolicyAttestationRecord>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -613,6 +637,7 @@ pub struct UserProfileRecord {
     pub external_user_onboarded_at: Option<i64>,
     pub external_user_details: Option<ExternalUserDetails>,
     pub name: Option<String>,
+    pub policy_attestations: BTreeMap<String, PolicyAttestationRecord>,
     pub revision: u64,
 }
 
@@ -630,6 +655,7 @@ impl From<&DataSubject> for UserProfileRecord {
             external_user_onboarded_at: subject.external_user_onboarded_at,
             external_user_details: subject.external_user_details.clone(),
             name: subject.name.clone(),
+            policy_attestations: subject.policy_attestations.clone(),
             revision: subject.revision,
         }
     }
@@ -673,6 +699,8 @@ pub enum DataSubjectApplicationError {
     Conflict,
     #[error("invalid enrollment token")]
     InvalidEnrollment,
+    #[error("{0}")]
+    InvalidInput(String),
     #[error("enrollment signing key must be at least 32 bytes")]
     WeakEnrollmentKey,
     #[error("data-subject erasure failed: {0}")]
@@ -743,6 +771,7 @@ impl DataSubjectApplication {
                 subject.external_user_details = Some(recorded);
             }
             subject.name = command.name.clone();
+            subject.policy_attestations = command.policy_attestations.clone();
             match self.repo.create(subject.clone()).await {
                 Ok(()) => return Ok(UserProfileRecord::from(&subject)),
                 Err(DataSubjectError::AlreadyExists(_)) => continue,
@@ -757,7 +786,7 @@ impl DataSubjectApplication {
         org: &str,
         id: &str,
     ) -> Result<UserProfileRecord, DataSubjectApplicationError> {
-        self.load_scoped(org, id)
+        self.load_active_scoped(org, id)
             .await
             .map(|subject| UserProfileRecord::from(&subject))
     }
@@ -766,11 +795,95 @@ impl DataSubjectApplication {
         &self,
         org: &str,
     ) -> Result<Vec<UserProfileRecord>, DataSubjectApplicationError> {
-        let mut subjects = self.repo.list(org).await?;
+        let mut subjects = self
+            .repo
+            .list(org)
+            .await?
+            .into_iter()
+            .filter(|subject| subject.deleted_at.is_none())
+            .collect::<Vec<_>>();
         subjects.sort_by(|left, right| {
             (left.created_at, left.id.0.as_str()).cmp(&(right.created_at, right.id.0.as_str()))
         });
         Ok(subjects.iter().map(UserProfileRecord::from).collect())
+    }
+
+    pub async fn delete_user_profile(
+        &self,
+        org: &str,
+        id: &str,
+    ) -> Result<String, DataSubjectApplicationError> {
+        let now = self.clock.now().as_epoch_ms_i64();
+        let subject = self
+            .mutate_active_scoped(org, id, move |subject| {
+                if subject.deleted_at.is_some() {
+                    return false;
+                }
+                subject.deleted_at = Some(now);
+                true
+            })
+            .await?;
+        Ok(subject.id.0)
+    }
+
+    pub async fn get_google_data_controls(
+        &self,
+        org: &str,
+        id: &str,
+    ) -> Result<GoogleManagedDataControlsSnapshot, DataSubjectApplicationError> {
+        let subject = self.load_active_scoped(org, id).await?;
+        let record = subject
+            .google_data_controls
+            .unwrap_or_else(|| GoogleManagedDataControlsRecord::initial(subject.created_at));
+        Ok(GoogleManagedDataControlsSnapshot {
+            bucket_label_value: stable_bucket_label_value(&subject.id.0),
+            user_profile_id: subject.id.0,
+            record,
+        })
+    }
+
+    pub async fn update_google_data_controls(
+        &self,
+        org: &str,
+        id: &str,
+        command: UpdateGoogleDataControlsCommand,
+    ) -> Result<GoogleManagedDataControlsSnapshot, DataSubjectApplicationError> {
+        let now = self.clock.now().as_epoch_ms_i64();
+        let mut validation_error: Option<String> = None;
+        let subject = self
+            .mutate_active_scoped(org, id, |subject| {
+                let mut record = subject.google_data_controls.clone().unwrap_or_else(|| {
+                    GoogleManagedDataControlsRecord::initial(subject.created_at)
+                });
+                match user_profile_controls::apply_google_data_controls_update(
+                    &mut record,
+                    &command,
+                    now,
+                ) {
+                    Ok(changed) => {
+                        if changed {
+                            subject.google_data_controls = Some(record);
+                        }
+                        changed
+                    }
+                    Err(message) => {
+                        validation_error = Some(message);
+                        false
+                    }
+                }
+            })
+            .await?;
+        if let Some(message) = validation_error {
+            return Err(DataSubjectApplicationError::InvalidInput(message));
+        }
+        let record = subject
+            .google_data_controls
+            .unwrap_or_else(|| GoogleManagedDataControlsRecord::initial(subject.created_at));
+        Ok(GoogleManagedDataControlsSnapshot {
+            bucket_label_value: stable_bucket_label_value(&subject.id.0),
+            user_profile_id: subject.id.0,
+            record,
+        })
     }
 
     pub async fn update_user_profile(
@@ -779,7 +892,7 @@ impl DataSubjectApplication {
         id: &str,
         command: UpdateUserProfileCommand,
     ) -> Result<UserProfileRecord, DataSubjectApplicationError> {
-        self.mutate_scoped(org, id, move |subject| {
+        self.mutate_active_scoped(org, id, move |subject| {
             let mut changed = false;
             if let Some(external_id) = &command.external_id {
                 let external_id = match external_id {
@@ -832,6 +945,23 @@ impl DataSubjectApplication {
                     if subject.trust_grants.get(key) != Some(value) {
                         subject.trust_grants.insert(key.clone(), value.clone());
                         changed = true;
+                    }
+                }
+            }
+            if let Some(patch) = &command.policy_attestations {
+                for (key, value) in patch {
+                    match value {
+                        Some(attestation) => {
+                            if subject.policy_attestations.get(key) != Some(attestation) {
+                                subject
+                                    .policy_attestations
+                                    .insert(key.clone(), attestation.clone());
+                                changed = true;
+                            }
+                        }
+                        None => {
+                            changed |= subject.policy_attestations.remove(key).is_some();
+                        }
                     }
                 }
             }
@@ -959,7 +1089,7 @@ impl DataSubjectApplication {
         if purposes.is_empty() {
             return Err(DataSubjectApplicationError::InvalidEnrollment);
         }
-        self.load_scoped(org, id).await?;
+        self.load_active_scoped(org, id).await?;
         let expires_at = self
             .clock
             .now()
@@ -1045,6 +1175,43 @@ impl DataSubjectApplication {
             }
             Err(error) => Err(error.into()),
         }
+    }
+
+    async fn load_active_scoped(
+        &self,
+        org: &str,
+        id: &str,
+    ) -> Result<DataSubject, DataSubjectApplicationError> {
+        let subject = self.load_scoped(org, id).await?;
+        if subject.deleted_at.is_some() {
+            return Err(DataSubjectApplicationError::NotFound);
+        }
+        Ok(subject)
+    }
+
+    async fn mutate_active_scoped<F>(
+        &self,
+        org: &str,
+        id: &str,
+        mut apply: F,
+    ) -> Result<DataSubject, DataSubjectApplicationError>
+    where
+        F: FnMut(&mut DataSubject) -> bool,
+    {
+        for _ in 0..CAS_RETRY_LIMIT {
+            let mut subject = self.load_active_scoped(org, id).await?;
+            if !apply(&mut subject) {
+                return Ok(subject);
+            }
+            subject.updated_at = subject.updated_at.max(self.clock.now().as_epoch_ms_i64());
+            let expected = advance_revision(&mut subject)?;
+            match self.repo.compare_and_swap(expected, subject.clone()).await {
+                Ok(()) => return Ok(subject),
+                Err(DataSubjectError::Conflict(_)) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(DataSubjectApplicationError::Conflict)
     }
 
     async fn mutate_scoped<F>(

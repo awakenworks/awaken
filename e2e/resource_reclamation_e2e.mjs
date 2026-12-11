@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   cleanupFixtureTree,
+  dbFilePath,
   managedFileUploadForm,
   managedWorkspaceClient,
   spawnProduction,
@@ -160,7 +161,7 @@ async function driveSession(client, sessionId) {
 }
 
 function receipts(directory) {
-  const database = path.join(directory, 'resources.db');
+  const database = dbFilePath(directory, 'resources.db');
   if (!fs.existsSync(database)) return [];
   return sqliteRows(database, 'SELECT data FROM resource_lifecycle_purge_intents')
     .map((row) => JSON.parse(row.data));

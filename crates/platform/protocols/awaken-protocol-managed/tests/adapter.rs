@@ -496,6 +496,7 @@ async fn prefer_header_cannot_select_a_second_standard_create_semantics() {
                 .method("POST")
                 .uri("/v1/sessions")
                 .header("content-type", "application/json")
+                .header("anthropic-version", "2026-10-21")
                 .header("idempotency-key", key);
             if prefer {
                 request = request.header("prefer", "respond-async");
@@ -541,13 +542,28 @@ async fn prefer_header_cannot_select_a_second_standard_create_semantics() {
         assert_eq!(created["status"], "idle", "{rule}/E2 fully realized");
         support::assert_current_sdk_session_shape(&created);
 
-        let retrieved = json_call(
-            &app,
-            "GET",
-            &format!("/v1/sessions/{}", created["id"].as_str().unwrap()),
-            serde_json::Value::Null,
+        let retrieved_response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/v1/sessions/{}", created["id"].as_str().unwrap()))
+                    .header("anthropic-version", "2026-10-21")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retrieved_response.status(), StatusCode::OK, "{rule}/E3");
+        let retrieved: serde_json::Value = serde_json::from_slice(
+            &retrieved_response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
         )
-        .await;
+        .unwrap();
         assert_eq!(retrieved["id"], created["id"], "{rule}/E3");
         assert_eq!(retrieved["status"], "idle", "{rule}/E3");
         support::assert_current_sdk_session_shape(&retrieved);
@@ -566,25 +582,45 @@ async fn session_routes_emit_only_the_current_official_sdk_recursive_shape() {
     // property catalog; the default agent's absent coordinator covers the
     // required-nullable `multiagent` serialization rule.
     let app = router(support::shared_state(EchoFake::default()).await);
-    let created = json_call(
-        &app,
+    let current_call = |method: &'static str, uri: String, body: Option<serde_json::Value>| {
+        let app = app.clone();
+        async move {
+            let mut req = Request::builder()
+                .method(method)
+                .uri(&uri)
+                .header("anthropic-version", "2026-10-21");
+            let payload = match body {
+                Some(json) => {
+                    req = req.header("content-type", "application/json");
+                    Body::from(serde_json::to_vec(&json).unwrap())
+                }
+                None => Body::empty(),
+            };
+            let res = app.oneshot(req.body(payload).unwrap()).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "{method} {uri}");
+            serde_json::from_slice::<serde_json::Value>(
+                &res.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap()
+        }
+    };
+    let created = current_call(
         "POST",
-        "/v1/sessions",
-        session_request(serde_json::json!({ "agent": "coder" })),
+        "/v1/sessions".into(),
+        Some(session_request(serde_json::json!({ "agent": "coder" }))),
     )
     .await;
     support::assert_current_sdk_session_shape(&created);
 
-    let retrieved = json_call(
-        &app,
+    let retrieved = current_call(
         "GET",
-        &format!("/v1/sessions/{}", created["id"].as_str().unwrap()),
-        serde_json::Value::Null,
+        format!("/v1/sessions/{}", created["id"].as_str().unwrap()),
+        None,
     )
     .await;
     support::assert_current_sdk_session_shape(&retrieved);
 
-    let listed = json_call(&app, "GET", "/v1/sessions", serde_json::Value::Null).await;
+    let listed = current_call("GET", "/v1/sessions".into(), None).await;
     support::assert_current_sdk_session_shape(&listed["data"][0]);
 
     let mut missing_required_nested = created;
@@ -664,9 +700,22 @@ async fn failed_idempotent_create_is_409_while_exact_get_exposes_failure() {
         "F1/E3 no rehydration"
     );
 
-    let body = raw_call(&app, "GET", &format!("/v1/sessions/{id}"), Body::empty())
+    let get_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/sessions/{id}"))
+                .header("anthropic-version", "2026-10-21")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
-        .expect_for(StatusCode::OK, "F1/E2");
+        .unwrap();
+    assert_eq!(get_response.status(), StatusCode::OK, "F1/E2");
+    let body: serde_json::Value =
+        serde_json::from_slice(&get_response.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     assert_eq!(body["id"], id, "F1/E2 stable identity");
     assert_eq!(body["status"], "terminated", "F1/E2");
     support::assert_current_sdk_session_shape(&body);

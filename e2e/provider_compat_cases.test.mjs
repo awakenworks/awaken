@@ -9,7 +9,7 @@ import { once } from 'node:events';
 import ts from 'typescript';
 import * as driver from './provider_connection_matrix_real_e2e.mjs';
 import * as trace from './trace_validate.mjs';
-import { cleanupFixtureTree, deploymentEnv, runCleanupSteps, stopServer } from './harness.mjs';
+import { cleanupFixtureTree, deploymentEnv, readIdentityFile, runCleanupSteps, stopServer } from './harness.mjs';
 import { provisionProviderTestModel } from './harness.mjs';
 import {
   loadProviderCases,
@@ -518,7 +518,7 @@ function certificationFixture(t, { env = {}, exitCode = 0, spans,
     },
     managedRun: async (...args) => { calls.push({ kind: 'single', args }); return single(...args); },
     managedMultiagentRun: multiagent,
-    pass: () => {}, stopServer, cleanupFixtureTree, runCleanupSteps,
+    pass: () => {}, readIdentityFile, stopServer, cleanupFixtureTree, runCleanupSteps,
     readSpans: () => {
       if (spans === undefined) throw new Error('no Native trace in controlled leaf');
       return spans;

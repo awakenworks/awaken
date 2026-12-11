@@ -37,6 +37,7 @@ const OWNER_PREFIXES = new Map([
   ['files.', 'management_files_models_e2e.mjs'],
   ['models.', 'management_files_models_e2e.mjs'],
   ['skills.', 'management_skills_e2e.mjs'],
+  ['userProfiles.', 'management_user_profiles_e2e.mjs'],
 ]);
 
 const OWNER_OVERRIDES = new Map([

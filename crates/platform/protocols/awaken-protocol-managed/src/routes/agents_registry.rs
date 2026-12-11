@@ -15,6 +15,7 @@ use crate::common::scope::RequiredWorkspaceScope;
 use crate::routes::{ManagedJson, ManagedQuery};
 use crate::types::agent::{
     Agent, AgentCreateParams, AgentListParams, AgentRetrieveParams, AgentUpdateParams,
+    ExecutionIdentityParams,
 };
 use crate::types::{ErrorResponse, PageCursor, PageQuery, paginate, paginate_by};
 use axum::extract::{Path, State};
@@ -269,12 +270,24 @@ async fn authorize_agent_geo(
     }
 }
 
+fn validate_execution_identity(
+    identity: Option<&ExecutionIdentityParams>,
+) -> Result<(), WireError> {
+    if matches!(identity, Some(ExecutionIdentityParams::AwsRole { .. })) {
+        return Err(wire_error(ManagedAgentError::Invalid(
+            "aws_role execution_identity is not supported on this service".into(),
+        )));
+    }
+    Ok(())
+}
+
 async fn create_agent(
     State(state): State<Arc<AgentRegistryState>>,
     api_version: ManagedApiVersion,
     RequiredWorkspaceScope(scope): RequiredWorkspaceScope,
     ManagedJson(params): ManagedJson<AgentCreateParams>,
 ) -> Result<Json<ApiWire<Agent>>, WireError> {
+    validate_execution_identity(params.execution_identity.as_ref())?;
     authorize_agent_geo(
         &state,
         &scope,
@@ -331,6 +344,7 @@ async fn update_agent(
     RequiredWorkspaceScope(scope): RequiredWorkspaceScope,
     ManagedJson(params): ManagedJson<AgentUpdateParams>,
 ) -> Result<Json<ApiWire<Agent>>, WireError> {
+    validate_execution_identity(params.execution_identity.as_ref())?;
     let inference_geo = match params.model.as_ref() {
         Some(model) => model.clone().into_config().inference_geo,
         None => {

@@ -19,6 +19,7 @@
 // | U3   | yes                        | no                  | throw: no offering to bind  |
 
 import fs from 'node:fs';
+import path from 'node:path';
 import { loadKimiConfig } from './kimi_config.mjs';
 
 export const DEFAULT_PROFILE = 'default';
@@ -138,7 +139,16 @@ export async function configureModelUpstream(baseUrl, options = {}) {
     }
   }
   const secrets = [apiKey, bindSecret];
-  const token = authTokenFile ? fs.readFileSync(authTokenFile, 'utf8').trim() : undefined;
+  let resolvedAuthTokenFile = authTokenFile;
+  if (
+    resolvedAuthTokenFile
+    && !fs.existsSync(resolvedAuthTokenFile)
+    && path.basename(resolvedAuthTokenFile) === 'admin-token'
+  ) {
+    const v2TokenFile = path.join(path.dirname(resolvedAuthTokenFile), 'identity', 'admin-token');
+    if (fs.existsSync(v2TokenFile)) resolvedAuthTokenFile = v2TokenFile;
+  }
+  const token = resolvedAuthTokenFile ? fs.readFileSync(resolvedAuthTokenFile, 'utf8').trim() : undefined;
   // An unauthenticated operator claims no Workspace (the edge resolves it); a
   // token-scoped one must name the Workspace its token is scoped to.
   let workspaceId = options.workspaceId ?? '';

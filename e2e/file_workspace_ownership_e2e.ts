@@ -11,6 +11,7 @@ import {
   deploymentEnv,
   managedFileUploadForm,
   pass,
+  readIdentityFile,
   spawnServer,
   stopServer,
   waitForPort,
@@ -77,7 +78,7 @@ async function main(): Promise<void> {
   const { server, baseUrl } = spawnServer('management', PORT, env);
   try {
     await waitForPort(PORT, 180_000, server);
-    const bootstrap = fs.readFileSync(path.join(dir, 'admin-token'), 'utf8').trim();
+    const bootstrap = readIdentityFile(dir, 'admin-token');
     const tokenA = await mint(baseUrl, bootstrap, WS_A);
     const tokenB = await mint(baseUrl, bootstrap, WS_B);
 

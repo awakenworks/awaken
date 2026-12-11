@@ -21,9 +21,11 @@ import { closeHttpServer } from './http_server.mjs';
 import { automatedAllInOneArgs } from './awaken_cli_args.mjs';
 import { AWAKEN_BIN_ENV, cargoExecutable } from './cargo_binary.mjs';
 import {
+  dbFilePath,
   FILES_BETA,
   initializeE2EInstallation,
   listManagedSessionEvents,
+  readIdentityFile,
   waitForSessionEventReceipt,
   waitForValue,
 } from './harness.mjs';
@@ -307,7 +309,7 @@ async function main() {
 
   try {
     await ready(server);
-    WORKSPACE = fs.readFileSync(path.join(STORAGE, 'platform-workspace-id'), 'utf8').trim();
+    WORKSPACE = readIdentityFile(STORAGE, 'platform-workspace-id');
     const base = `http://127.0.0.1:${PORT}`;
     // Publication readiness cause/effect table:
     // R1 port ready + no negotiated heartbeat -> publish rejects stale/absent proof;
@@ -405,7 +407,7 @@ async function main() {
       'D1 durable history anchors the exact command to its failed Run terminal',
     );
     const secureErrors = secureEvents.filter((event) => event.type === 'session.error');
-    const rows = sqliteRows(path.join(STORAGE, 'sessions.db'),
+    const rows = sqliteRows(dbFilePath(STORAGE, 'sessions.db'),
       'SELECT aggregate_json FROM managed_session WHERE session_id=?', secureSession.id);
     assert.equal(rows.length, 1, 'D1 has one durable Session aggregate');
     const aggregate = JSON.parse(rows[0].aggregate_json).aggregate;

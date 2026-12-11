@@ -806,12 +806,13 @@ async fn version_content(
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> axum::response::Response {
-    match resource_api_surface(raw.as_deref(), &headers, ManagedCapability::Skills) {
-        Ok(ManagedResourceApiSurface::CapabilityBeta | ManagedResourceApiSurface::QueryBeta) => {}
-        Ok(ManagedResourceApiSurface::Ga) => {
-            return err(StatusCode::NOT_FOUND, "GA Skills has no content endpoint");
-        }
-        Err(message) => return err(StatusCode::BAD_REQUEST, message),
+    // SDK 0.105..0.121 sends the Skills beta header (`CapabilityBeta`),
+    // 0.122..0.132 sends `?beta=true` (`QueryBeta`), and 1.18+/2.18+ dropped
+    // `?beta=true` (`Ga`) on `beta.skills.versions.download`. All three enter
+    // the same archive handler.
+    if let Err(message) = resource_api_surface(raw.as_deref(), &headers, ManagedCapability::Skills)
+    {
+        return err(StatusCode::BAD_REQUEST, message);
     }
     match find_version(&state, &workspace, &id, &version).await {
         Ok(Some(version)) => match version_archive(&version) {

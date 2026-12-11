@@ -260,11 +260,73 @@ pub enum SelfRosterReferenceKind {
     SelfReference,
 }
 
-/// `BetaManagedAgentsMultiagentCoordinatorParams` (response: `BetaManagedAgentsMultiagentCoordinator`).
+/// `BetaManagedAgentsMultiagentInlineAgentsParams`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MultiagentInlineAgents {
+    Enabled {},
+    Disabled {},
+}
+
+/// `BetaManagedAgentsMultiagentAdvisorParams`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MultiagentAdvisorConfig {
+    Enabled { model: String },
+    Disabled {},
+}
+
+/// `BetaManagedAgentsMultiagentPredefinedAgentParams`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MultiagentPredefinedAgent {
+    Id(String),
+    Reference(AgentRosterReference),
+    SelfReference(SelfRosterReference),
+}
+
+/// `BetaManagedAgentsMultiagentSubagentsParams`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MultiagentSubagentsConfig {
+    Enabled {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inline_agents: Option<MultiagentInlineAgents>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        predefined_agents: Option<Vec<MultiagentPredefinedAgent>>,
+    },
+    Disabled {},
+}
+
+/// `BetaManagedAgentsMultiagentWorkflowsParams`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MultiagentWorkflowsConfig {
+    Enabled {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inline_agents: Option<MultiagentInlineAgents>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        predefined_agents: Option<Vec<MultiagentPredefinedAgent>>,
+    },
+    Disabled {},
+}
+
+/// `BetaManagedAgentsMultiagentCoordinatorParams` / `BetaManagedAgentsMultiagent20261001Params`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MultiagentConfig {
-    Coordinator { agents: Vec<MultiagentRosterEntry> },
+    Coordinator {
+        agents: Vec<MultiagentRosterEntry>,
+    },
+    #[serde(rename = "multiagent_20261001")]
+    Multiagent20261001 {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        advisor: Option<MultiagentAdvisorConfig>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagents: Option<MultiagentSubagentsConfig>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workflows: Option<MultiagentWorkflowsConfig>,
+    },
 }
 
 /// A client's `model` input: a bare id string or a full `{id, speed?}` config
@@ -288,15 +350,22 @@ impl ModelInput {
     }
 }
 
-/// The supported default execution principal. A customer AWS role has no
-/// realization in this service and is rejected by the closed decoder before
-/// any Agent repository mutation; it is never silently downgraded.
-/// SDK: inline — `AgentCreateParams.execution_identity` in API 2026-10-21
-/// (`BetaManagedAgentsServiceAccountExecutionIdentityParams`).
+/// The supported default execution principal projected in API 2026-10-21 responses.
+/// SDK: inline — `BetaManagedAgentsServiceAccountExecutionIdentity`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ServiceAccountExecutionIdentity {
     ServiceAccount {},
+}
+
+/// Full official SDK `BetaManagedAgentsExecutionIdentityParams` union.
+/// `AwsRole` is decoded at the wire boundary and rejected before repository
+/// mutation in `routes::agents_registry` so it is never silently downgraded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExecutionIdentityParams {
+    ServiceAccount {},
+    AwsRole { role_arn: String },
 }
 
 /// `AgentCreateParams` — the `POST /v1/agents` body. Every statically-known SDK
@@ -305,7 +374,7 @@ pub enum ServiceAccountExecutionIdentity {
 #[serde(deny_unknown_fields)]
 pub struct AgentCreateParams {
     #[serde(default)]
-    pub execution_identity: Option<ServiceAccountExecutionIdentity>,
+    pub execution_identity: Option<ExecutionIdentityParams>,
     pub name: String,
     pub model: ModelInput,
     #[serde(default)]
@@ -330,7 +399,7 @@ pub struct AgentCreateParams {
 #[serde(deny_unknown_fields)]
 pub struct AgentUpdateParams {
     #[serde(default)]
-    pub execution_identity: Option<ServiceAccountExecutionIdentity>,
+    pub execution_identity: Option<ExecutionIdentityParams>,
     #[serde(default)]
     pub version: Option<u64>,
     #[serde(default)]

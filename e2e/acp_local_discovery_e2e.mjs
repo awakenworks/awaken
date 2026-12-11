@@ -45,6 +45,7 @@ import { automatedAllInOneArgs } from './awaken_cli_args.mjs';
 import { AWAKEN_BIN_ENV, cargoExecutable } from './cargo_binary.mjs';
 import {
   initializeE2EInstallation,
+  readIdentityFile,
   stopServer,
   waitForSessionEventReceipt,
   waitForValue,
@@ -453,7 +454,7 @@ esac
   let server = start(binary, CONFIG);
   try {
     await ready(server);
-    adminToken = fs.readFileSync(path.join(DATA, 'admin-token'), 'utf8').trim();
+    adminToken = readIdentityFile(DATA, 'admin-token');
     const codex = await waitForCapability(
       'codex',
       (row) => row.local.detected,
@@ -581,7 +582,7 @@ esac
   server = start(binary, CONFIG);
   try {
     await ready(server);
-    adminToken = fs.readFileSync(path.join(DATA, 'admin-token'), 'utf8').trim();
+    adminToken = readIdentityFile(DATA, 'admin-token');
     assert.equal(
       (
         await waitForCapability(
@@ -605,7 +606,7 @@ esac
   server = start(binary, FAILURE_CONFIG);
   try {
     await ready(server);
-    adminToken = fs.readFileSync(path.join(FAILURE_DATA, 'admin-token'), 'utf8').trim();
+    adminToken = readIdentityFile(FAILURE_DATA, 'admin-token');
     const codex = await waitForCapability(
       'codex',
       (row) => row.local.reason_code === 'acp_wrapper_install_failed',

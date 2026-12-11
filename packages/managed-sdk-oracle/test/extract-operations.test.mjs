@@ -23,12 +23,11 @@ test('current oracle discovers ordinary, paginated, and nested managed operation
     id: 'beta.sessions.create',
     method: 'POST',
     path: '/v1/sessions',
-    transport_query: 'beta=true',
     betas: ['managed-agents-2026-04-01'],
   });
   assert.equal(byId.get('beta.sessions.list')?.method, 'GET', 'C2/E1');
   assert.equal(byId.get('beta.environments.work.list')?.method, 'GET', 'C3/E1');
-  assert.equal(byId.get('beta.files.list')?.transport_query, 'beta=true', 'Beta transport selector');
+  assert.equal(byId.get('beta.files.list')?.transport_query, undefined, 'SDK 1.18+ dropped ?beta=true');
   assert.deepEqual(byId.get('files.upload'), {
     id: 'files.upload',
     method: 'POST',
@@ -39,6 +38,8 @@ test('current oracle discovers ordinary, paginated, and nested managed operation
   assert.deepEqual(byId.get('files.list')?.betas, [], 'GA Files has no Beta capability');
   assert.equal(byId.get('models.list')?.path, '/v1/models', 'GA Models');
   assert.equal(byId.get('skills.versions.create')?.method, 'POST', 'GA Skills');
+  assert.equal(byId.get('userProfiles.create')?.path, '/v1/user_profiles', 'GA UserProfiles');
+  assert.equal(byId.get('beta.userProfiles.actionURLs.create')?.path, '/v1/user_profiles/{}/action_urls', 'ActionURLs acronym');
   assert.ok(!operations.some(({ id }) => id.startsWith('messages.')), 'ordinary GA Messages stays out of scope');
   assert.ok(!operations.some(({ id }) => id.startsWith('beta.organization.users')), 'E2');
   assert.equal(new Set(operations.map(({ id }) => id)).size, operations.length);

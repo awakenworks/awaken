@@ -22,6 +22,7 @@
     { "version": "1.8.0", "role": "protocol_change_point", "reason": "prepare one-shot request inputs once across retries and pagination, shared Managed tool-permission enum, safe stream finalization, claude-opus-5-5 model literal" },
     { "version": "1.9.0", "role": "protocol_change_point", "reason": "typed Managed event-list filter and updated Managed declarations" },
     { "version": "1.10.0", "role": "protocol_change_point", "reason": "refusal stop details, repository error types, and unnamed multipart file transport" },
-    { "version": "1.12.1", "role": "current_oracle", "reason": "WebFetch URL sources, Models lifecycle, preserved empty queries, and well-formed Session tool results" }
+    { "version": "1.12.1", "role": "protocol_change_point", "reason": "WebFetch URL sources, Models lifecycle, preserved empty queries, and well-formed Session tool results" },
+    { "version": "2.18.0", "role": "current_oracle", "reason": "GA UserProfiles, action URLs, eligibility lists, Google managed data controls, multiagent_20261001, workflow_run event types, thread status filters, and removal of ?beta=true transport query" }
   ]
 }

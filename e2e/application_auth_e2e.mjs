@@ -14,6 +14,7 @@ import { DefaultChatTransport } from 'ai';
 import {
   deploymentEnv,
   pass,
+  readIdentityFile,
   realServerEnv,
   spawnServer,
   startUpstream,
@@ -203,7 +204,7 @@ async function main() {
   const { server, baseUrl: base } = spawnServer('management', PORT, env);
   try {
     await waitForPort(PORT, 180_000, server);
-    const serviceToken = fs.readFileSync(path.join(dir, 'admin-token'), 'utf8').trim();
+    const serviceToken = readIdentityFile(dir, 'admin-token');
     const managed = new Anthropic({ authToken: serviceToken, baseURL: base, maxRetries: 0 });
 
     // Managed credential transport rules. C1=credential omitted; C2=workspace

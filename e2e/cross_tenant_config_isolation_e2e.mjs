@@ -34,7 +34,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { deploymentEnv, spawnServer, stopServer, waitForPort, pass } from './harness.mjs';
+import { deploymentEnv, readIdentityFile, spawnServer, stopServer, waitForPort, pass } from './harness.mjs';
 
 const PORT = Number(process.env.E2E_PORT ?? 38612);
 const SEAL_KEY = 'ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100';
@@ -82,7 +82,7 @@ async function main() {
   const { server, baseUrl: base } = spawnServer('management', PORT, env);
   try {
     await waitForPort(PORT);
-    const bootstrap = fs.readFileSync(path.join(dir, 'admin-token'), 'utf8').trim();
+    const bootstrap = readIdentityFile(dir, 'admin-token');
 
     // Mint a workspace-admin token for each platform-registered workspace. The
     // hidden-org bootstrap binding can administer both, but cannot invent scopes.

@@ -32,7 +32,8 @@ const managedBeta = ['managed-agents-2026-04-01'];
 const dreamBeta = ['dreaming-2026-04-21'];
 const memoryBeta = ['agent-memory-2026-07-22'];
 const tunnelBeta = ['mcp-tunnels-2026-06-22'];
-const userProfileBeta = ['user-profiles-2026-08-18'];
+const efsAttestationBeta = ['platform-efs-attestation-2026-11-05'];
+const googleDataControlsBeta = ['google-managed-data-controls-2026-09-01', 'user-profiles-2026-09-04'];
 const fixtureID = 'fixture-id';
 
 function requestPath(request: Request) {
@@ -279,13 +280,26 @@ const scenarios = [
   },
   {
     resource: 'userProfiles',
-    phases: ['create', 'retrieve', 'update', 'list'],
+    phases: ['create', 'retrieve', 'update', 'list', 'terminal'],
     calls: [
-      ['beta.userProfiles.create', (c) => c.beta.userProfiles.create({ access_type: 'application', betas: userProfileBeta })],
-      ['beta.userProfiles.retrieve', (c) => c.beta.userProfiles.retrieve(fixtureID, { betas: userProfileBeta })],
-      ['beta.userProfiles.update', (c) => c.beta.userProfiles.update(fixtureID, { name: 'updated', betas: userProfileBeta })],
-      ['beta.userProfiles.list', (c) => c.beta.userProfiles.list({ betas: userProfileBeta })],
-      ['beta.userProfiles.createEnrollmentURL', (c) => c.beta.userProfiles.createEnrollmentURL(fixtureID, { betas: userProfileBeta })],
+      ['userProfiles.create', (c) => c.userProfiles.create({ access_type: 'application' })],
+      ['userProfiles.retrieve', (c) => c.userProfiles.retrieve(fixtureID)],
+      ['userProfiles.update', (c) => c.userProfiles.update(fixtureID, { name: 'updated' })],
+      ['userProfiles.list', (c) => c.userProfiles.list()],
+      ['userProfiles.delete', (c) => c.userProfiles.delete(fixtureID)],
+      ['userProfiles.actionURLs.create', (c) => c.userProfiles.actionURLs.create(fixtureID, { action: { type: 'enroll_end_user' } })],
+      ['beta.userProfiles.create', (c) => c.beta.userProfiles.create({ access_type: 'application' })],
+      ['beta.userProfiles.retrieve', (c) => c.beta.userProfiles.retrieve(fixtureID)],
+      ['beta.userProfiles.update', (c) => c.beta.userProfiles.update(fixtureID, { name: 'updated' })],
+      ['beta.userProfiles.list', (c) => c.beta.userProfiles.list()],
+      ['beta.userProfiles.delete', (c) => c.beta.userProfiles.delete(fixtureID)],
+      ['beta.userProfiles.createEnrollmentURL', (c) => c.beta.userProfiles.createEnrollmentURL(fixtureID)],
+      ['beta.userProfiles.actionURLs.create', (c) => c.beta.userProfiles.actionURLs.create(fixtureID, { action: { type: 'enroll_end_user' } })],
+      ['beta.userProfiles.eligibilityLists.list', (c) => c.beta.userProfiles.eligibilityLists.list({ policy: 'efs_edc_20261119', betas: efsAttestationBeta })],
+      ['beta.userProfiles.eligibilityLists.retrieve', (c) => c.beta.userProfiles.eligibilityLists.retrieve(fixtureID, { betas: efsAttestationBeta })],
+      ['beta.userProfiles.eligibilityLists.download', (c) => c.beta.userProfiles.eligibilityLists.download(fixtureID, { betas: efsAttestationBeta })],
+      ['beta.userProfiles.providers.google.dataControls.retrieve', (c) => c.beta.userProfiles.providers.google.dataControls.retrieve(fixtureID, { betas: googleDataControlsBeta })],
+      ['beta.userProfiles.providers.google.dataControls.update', (c) => c.beta.userProfiles.providers.google.dataControls.update(fixtureID, { cmek: { type: 'disabled' }, betas: googleDataControlsBeta })],
     ],
   },
   {

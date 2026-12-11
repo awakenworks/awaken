@@ -466,13 +466,17 @@ function ensurePackageFixtureImage() {
     ],
     { encoding: 'utf8', timeout: ENGINE_TIMEOUT_MS },
   );
-  if (existing.status === 0 && existing.stdout.trim() === '10001|1') return;
+  if (existing.status === 0 && existing.stdout.trim() === '10001|2') return;
   const containerfile = [
     `FROM ${IMAGE}`,
     'USER root',
     'COPY playwright_acp_mcp_fixture.mjs /usr/local/bin/awaken-playwright-acp-fixture',
     'RUN ["chmod","0755","/usr/local/bin/awaken-playwright-acp-fixture"]',
-    'LABEL org.awaken.playwright-mcp-fixture="1"',
+    // Prefer IPv4 DNS resolution inside the E2E package-fixture base image so
+    // `npm install` does not stall on dual-stack hosts whose IPv6 egress is
+    // blackholed during rootless Podman/Docker builds.
+    'ENV NODE_OPTIONS="--dns-result-order=ipv4first --network-family-autoselection-attempt-timeout=5000"',
+    'LABEL org.awaken.playwright-mcp-fixture="2"',
     'USER 10001',
     '',
   ].join('\n');

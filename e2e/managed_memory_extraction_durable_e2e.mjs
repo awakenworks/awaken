@@ -29,6 +29,7 @@ import {
   pass,
   startUpstream,
   realServerEnv,
+  dbFilePath,
   scenarioMemoryStore,
   waitForSessionEventReceipt,
 } from './harness.mjs';
@@ -49,7 +50,7 @@ let client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: `http://127.0.0.1:${P
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function extractionIntents(sessionId) {
-  const database = path.join(STORE_DIR, 'sessions.db');
+  const database = dbFilePath(STORE_DIR, 'sessions.db');
   if (!fs.existsSync(database)) return [];
   return extractionRows(database)
     .map((row) => row.intent)

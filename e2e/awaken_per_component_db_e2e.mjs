@@ -18,7 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import Anthropic from '@anthropic-ai/sdk';
 import { startFakeAnthropic } from './fixtures/fake_anthropic_fixture.mjs';
-import { spawnProduction, stopServer, waitForPort, waitForSessionEventReceipt } from './harness.mjs';
+import { dbFilePath, spawnProduction, stopServer, waitForPort, waitForSessionEventReceipt } from './harness.mjs';
 
 const PORT = Number(process.env.E2E_PORT ?? 38421);
 const BETAS = ['managed-agents-2026-04-01'];
@@ -120,8 +120,8 @@ async function main() {
     assert.ok(!fs.existsSync(path.join(bundle, 'credential.db')), 'credential is not in the bundle');
     assert.ok(!fs.existsSync(path.join(bundle, 'config.db')), 'config is not in the bundle');
     // The un-redirected components stay in the bundle.
-    assert.ok(fs.existsSync(path.join(bundle, 'admin.db')), 'admin stays in the bundle');
-    assert.ok(fs.existsSync(path.join(bundle, 'sessions.db')), 'sessions stays in the bundle');
+    assert.ok(fs.existsSync(dbFilePath(bundle, 'admin.db')), 'admin stays in the bundle');
+    assert.ok(fs.existsSync(dbFilePath(bundle, 'sessions.db')), 'sessions stays in the bundle');
     console.log('ok: catalog/credential/config isolated to their own DBs; admin/sessions in the bundle');
 
     // The split stores still resolve + run the configured model over the wire.

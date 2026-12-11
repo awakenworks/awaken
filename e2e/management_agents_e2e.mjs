@@ -943,6 +943,110 @@ async function main() {
       );
       assert.equal(secondPage.status, 200);
       assert.ok(secondPage.body.data.length >= 1);
+
+      // 1.18.0+ execution_identity & multiagent_20261001 wire compatibility:
+      // service_account succeeds; aws_role fails pre-write; multiagent_20261001
+      // predefined subagents/advisor compile to ConfigPlane while unsupported
+      // workflows/inline_agents fail cleanly with 400.
+      const subChild = await json(baseUrl, 'POST', '/v1/agents', {
+        name: 'sub-child',
+        description: 'predefined subagent for multiagent_20261001',
+        model: 'claude-opus-4-8',
+        execution_identity: { type: 'service_account' },
+      });
+      assert.equal(subChild.status, 200, 'service_account execution_identity accepted');
+      const awsRoleRejected = await json(baseUrl, 'POST', '/v1/agents', {
+        name: 'aws-role-bad',
+        model: 'claude-opus-4-8',
+        execution_identity: { type: 'aws_role', role_arn: 'arn:aws:iam::123456789012:role/test' },
+      });
+      assert.equal(awsRoleRejected.status, 400, 'aws_role execution_identity rejected pre-write');
+      const ma2026 = await json(baseUrl, 'POST', '/v1/agents', {
+        name: 'ma-20261001',
+        model: 'claude-opus-4-8',
+        multiagent: {
+          type: 'multiagent_20261001',
+          advisor: { type: 'enabled', model: 'claude-opus-4-8' },
+          workflows: { type: 'disabled' },
+          subagents: {
+            type: 'enabled',
+            inline_agents: { type: 'disabled' },
+            predefined_agents: [{ id: subChild.body.id, version: subChild.body.version, type: 'agent' }],
+          },
+        },
+      });
+      assert.equal(ma2026.status, 200, `multiagent_20261001 accepted: ${JSON.stringify(ma2026.body)}`);
+      const maWorkflowsRejected = await json(baseUrl, 'POST', '/v1/agents', {
+        name: 'ma-workflows-bad',
+        model: 'claude-opus-4-8',
+        multiagent: {
+          type: 'multiagent_20261001',
+          workflows: { type: 'enabled' },
+        },
+      });
+      assert.equal(maWorkflowsRejected.status, 400, 'multiagent_20261001 workflows rejected with 400');
+      const maInlineRejected = await json(baseUrl, 'POST', '/v1/agents', {
+        name: 'ma-inline-bad',
+        model: 'claude-opus-4-8',
+        multiagent: {
+          type: 'multiagent_20261001',
+          subagents: { type: 'enabled', inline_agents: { type: 'enabled' } },
+        },
+      });
+      assert.equal(maInlineRejected.status, 400, 'multiagent_20261001 inline_agents rejected with 400');
+      const maInlineOmitted = await json(baseUrl, 'POST', '/v1/agents', {
+        name: 'ma-inline-omitted-bad',
+        model: 'claude-opus-4-8',
+        multiagent: {
+          type: 'multiagent_20261001',
+          workflows: { type: 'disabled' },
+          subagents: { type: 'enabled', predefined_agents: [subChild.body.id] },
+        },
+      });
+      assert.equal(maInlineOmitted.status, 400, 'multiagent_20261001 omitted inline_agents rejected with 400');
+      const maOmittedSubagents = await json(baseUrl, 'POST', '/v1/agents', {
+        name: 'ma-omitted-subagents-bad',
+        model: 'claude-opus-4-8',
+        multiagent: {
+          type: 'multiagent_20261001',
+          workflows: { type: 'disabled' },
+        },
+      });
+      assert.equal(maOmittedSubagents.status, 400, 'multiagent_20261001 omitted subagents rejected with 400');
+      const maEmptyPredefined = await json(baseUrl, 'POST', '/v1/agents', {
+        name: 'ma-empty-predefined-bad',
+        model: 'claude-opus-4-8',
+        multiagent: {
+          type: 'multiagent_20261001',
+          workflows: { type: 'disabled' },
+          subagents: { type: 'enabled', inline_agents: { type: 'disabled' }, predefined_agents: [] },
+        },
+      });
+      assert.equal(maEmptyPredefined.status, 400, 'multiagent_20261001 empty predefined_agents rejected with 400');
+      const maDisabledSubagents = await json(baseUrl, 'POST', '/v1/agents', {
+        name: 'ma-disabled-subagents',
+        model: 'claude-opus-4-8',
+        multiagent: {
+          type: 'multiagent_20261001',
+          workflows: { type: 'disabled' },
+          subagents: { type: 'disabled' },
+        },
+      });
+      assert.equal(maDisabledSubagents.status, 200, 'multiagent_20261001 disabled subagents accepted');
+      const maStringAndSelf = await json(baseUrl, 'POST', '/v1/agents', {
+        name: 'ma-string-and-self',
+        model: 'claude-opus-4-8',
+        multiagent: {
+          type: 'multiagent_20261001',
+          workflows: { type: 'disabled' },
+          subagents: {
+            type: 'enabled',
+            inline_agents: { type: 'disabled' },
+            predefined_agents: [subChild.body.id, { type: 'self' }],
+          },
+        },
+      });
+      assert.equal(maStringAndSelf.status, 200, `multiagent_20261001 string+self accepted: ${JSON.stringify(maStringAndSelf.body)}`);
       pass('Agent rich projection, terminal fence, missing-id errors, and pagination');
     });
 

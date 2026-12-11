@@ -41,7 +41,7 @@ import { waitForVerifiedAcpCapability } from './fixtures/acp_capability.mjs';
 import { startCalcFixture } from './fixtures/mcp_calc_fixture.mjs';
 import { automatedAllInOneArgs } from './awaken_cli_args.mjs';
 import { AWAKEN_BIN_ENV, cargoExecutable } from './cargo_binary.mjs';
-import { initializeE2EInstallation, waitForSessionEventReceipt } from './harness.mjs';
+import { initializeE2EInstallation, readIdentityFile, waitForSessionEventReceipt } from './harness.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = Number(process.env.E2E_PORT ?? 38442);
@@ -370,7 +370,7 @@ async function main() {
   try {
     await ready(server);
     await waitForVerifiedAcpCapability(`http://127.0.0.1:${PORT}`, 'gemini');
-    WORKSPACE = fs.readFileSync(path.join(STORAGE, 'platform-workspace-id'), 'utf8').trim();
+    WORKSPACE = readIdentityFile(STORAGE, 'platform-workspace-id');
     const base = `http://127.0.0.1:${PORT}`;
     await publishProviderAgent(base, {
       agent: GEMINI_AGENT,

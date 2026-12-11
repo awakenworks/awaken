@@ -27,6 +27,13 @@ pub fn managed_agent_page_response(
         Err(error) => error.into_response(),
     }
 }
+
+/// Serialize one committed Managed event using the current API date projection
+/// (`2026-10-21`), matching what the HTTP/SSE handlers emit for v1+ clients.
+pub fn managed_current_api_event_json(event: &Event) -> Value {
+    serde_json::to_value(ManagedApiVersion::Current.wrap(event))
+        .expect("current API-date event serializes")
+}
 pub(crate) type VersionError = (StatusCode, Json<ErrorResponse>);
 pub(crate) const CURRENT_API_VERSION: &str = "2026-10-21";
 

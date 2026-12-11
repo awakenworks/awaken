@@ -10,8 +10,13 @@
 // resource-surface coverage figure.
 
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import Anthropic, { toFile } from '@anthropic-ai/sdk';
 import { withRealServer, pass } from './harness.mjs';
+
+const sdkVersion = process.env.AWAKEN_MANAGED_SDK_PACKAGE_VERSION
+  || JSON.parse(readFileSync(new URL('./node_modules/@anthropic-ai/sdk/package.json', import.meta.url), 'utf8')).version;
+const isLegacyBetaFiles = /^0\./u.test(sdkVersion);
 
 const MEMORY_HEADERS = { 'anthropic-beta': 'agent-memory-2026-07-22' };
 
@@ -46,20 +51,27 @@ async function main() {
 
       // Metadata projection decision: C1 an uploaded input has no Session
       // scope; C2 the selected exact SDK owns its generated Beta selector and
-      // capability. E1 the typed Beta response
-      // carries `scope:null` while retaining exact size/type/downloadability.
-      // K1 GA intentionally omits the Beta-only scope field and is covered by
-      // management_files_models_e2e.mjs. R1 C1&&C2 -> E1.
+      // capability. E1 under 0.x (files-api-2025-04-14 or ?beta=true), the
+      // typed Beta response carries `scope:null`; under 1.18+ (wire-identical
+      // to GA without a beta selector), GA omits the Beta-only scope field.
       const meta = await client.beta.files.retrieveMetadata(up.id);
       assert.equal(meta.id, up.id);
       assert.equal(meta.size_bytes, body.length);
       assert.equal(meta.type, 'file');
-      assert.equal(
-        Object.hasOwn(meta, 'scope'),
-        true,
-        'the Beta File contract retains explicit Session scope metadata',
-      );
-      assert.equal(meta.scope, null, 'an uploaded Workspace input has no Session scope');
+      if (isLegacyBetaFiles) {
+        assert.equal(
+          Object.hasOwn(meta, 'scope'),
+          true,
+          'the legacy Beta File contract retains explicit Session scope metadata',
+        );
+        assert.equal(meta.scope, null, 'an uploaded Workspace input has no Session scope');
+      } else {
+        assert.equal(
+          Object.hasOwn(meta, 'scope'),
+          false,
+          'wire-identical 1.18+ Files metadata omits the legacy Beta-only scope field',
+        );
+      }
       assert.equal(meta.downloadable, false);
       pass('file metadata reflects stored size');
 

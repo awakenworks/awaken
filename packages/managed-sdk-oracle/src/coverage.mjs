@@ -66,7 +66,7 @@ export const RESOURCE_RESTART_EVIDENCE = Object.freeze({
 export function resourceOf(operation) {
   const parts = operation.id.split('.');
   if (parts[0] === 'beta') return parts[1];
-  if (['files', 'models', 'skills'].includes(parts[0])) return parts[0];
+  if (['files', 'models', 'skills', 'userProfiles'].includes(parts[0])) return parts[0];
   if (parts[0] === 'documented') {
     return parts[1] === 'organizationTunnels' ? 'tunnels' : parts[1];
   }

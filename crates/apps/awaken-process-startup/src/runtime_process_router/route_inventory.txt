@@ -469,8 +469,16 @@
 /v1/tunnels/{tunnel_id}/rotate_token @ws | 404 h=content-length | 404 | 404 h=content-length | 404 h=content-length | 404
 /v1/user_profiles | 405 allow=POST,GET,HEAD h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=POST,GET,HEAD h=content-length,content-type,request-id | 404 | 404
 /v1/user_profiles @ws | 405 allow=POST,GET,HEAD h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=POST,GET,HEAD h=content-length,content-type,request-id | 404 h=content-length | 404
-/v1/user_profiles/{id} | 405 allow=GET,HEAD,POST h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=GET,HEAD,POST h=content-length,content-type,request-id | 404 | 404
-/v1/user_profiles/{id} @ws | 405 allow=GET,HEAD,POST h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=GET,HEAD,POST h=content-length,content-type,request-id | 404 h=content-length | 404
+/v1/user_profiles/eligibility_lists | 405 allow=GET,HEAD h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=GET,HEAD h=content-length,content-type,request-id | 404 | 404
+/v1/user_profiles/eligibility_lists @ws | 405 allow=GET,HEAD h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=GET,HEAD h=content-length,content-type,request-id | 404 h=content-length | 404
+/v1/user_profiles/eligibility_lists/{id} | 405 allow=GET,HEAD h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=GET,HEAD h=content-length,content-type,request-id | 404 | 404
+/v1/user_profiles/eligibility_lists/{id} @ws | 405 allow=GET,HEAD h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=GET,HEAD h=content-length,content-type,request-id | 404 h=content-length | 404
+/v1/user_profiles/eligibility_lists/{id}/content | 405 allow=GET,HEAD h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=GET,HEAD h=content-length,content-type,request-id | 404 | 404
+/v1/user_profiles/eligibility_lists/{id}/content @ws | 405 allow=GET,HEAD h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=GET,HEAD h=content-length,content-type,request-id | 404 h=content-length | 404
+/v1/user_profiles/{id} | 405 allow=GET,HEAD,POST,DELETE h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=GET,HEAD,POST,DELETE h=content-length,content-type,request-id | 404 | 404
+/v1/user_profiles/{id} @ws | 405 allow=GET,HEAD,POST,DELETE h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=GET,HEAD,POST,DELETE h=content-length,content-type,request-id | 404 h=content-length | 404
+/v1/user_profiles/{id}/action_urls | 405 allow=POST h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=POST h=content-length,content-type,request-id | 404 | 404
+/v1/user_profiles/{id}/action_urls @ws | 405 allow=POST h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=POST h=content-length,content-type,request-id | 404 h=content-length | 404
 /v1/user_profiles/{id}/capture-decision | 405 allow=GET,HEAD h=content-length | 404 | 405 allow=GET,HEAD h=content-length | 404 | 404
 /v1/user_profiles/{id}/capture-decision @ws | 405 allow=GET,HEAD h=content-length | 404 | 405 allow=GET,HEAD h=content-length | 404 h=content-length | 404
 /v1/user_profiles/{id}/consent | 405 allow=POST,GET,HEAD h=content-length | 404 | 405 allow=POST,GET,HEAD h=content-length | 404 | 404
@@ -481,6 +489,8 @@
 /v1/user_profiles/{id}/enrollment_url @ws | 405 allow=POST h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=POST h=content-length,content-type,request-id | 404 h=content-length | 404
 /v1/user_profiles/{id}/erasure | 405 allow=POST h=content-length | 404 | 405 allow=POST h=content-length | 404 | 404
 /v1/user_profiles/{id}/erasure @ws | 405 allow=POST h=content-length | 404 | 405 allow=POST h=content-length | 404 h=content-length | 404
+/v1/user_profiles/{id}/providers/google/data_controls | 405 allow=GET,HEAD,POST h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=GET,HEAD,POST h=content-length,content-type,request-id | 404 | 404
+/v1/user_profiles/{id}/providers/google/data_controls @ws | 405 allow=GET,HEAD,POST h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=GET,HEAD,POST h=content-length,content-type,request-id | 404 h=content-length | 404
 /v1/vaults | 405 allow=POST,GET,HEAD h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=POST,GET,HEAD h=content-length,content-type,request-id | 404 | 404
 /v1/vaults @ws | 405 allow=POST,GET,HEAD h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=POST,GET,HEAD h=content-length,content-type,request-id | 404 h=content-length | 404
 /v1/vaults/{id} | 405 allow=GET,HEAD,POST,DELETE h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=GET,HEAD,POST,DELETE h=content-length,content-type,request-id | 404 | 404

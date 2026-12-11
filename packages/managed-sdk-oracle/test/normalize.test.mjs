@@ -21,6 +21,14 @@ test('operation namespaces are stable across flat and nested generated modules',
     operationNamespace('/sdk/resources/beta', '/sdk/resources/beta/sessions/threads/events.js'),
     'beta.sessions.threads.events',
   );
+  assert.equal(
+    operationNamespace('/sdk/resources/beta', '/sdk/resources/beta/user-profiles/action-urls.js'),
+    'beta.userProfiles.actionURLs',
+  );
+  assert.equal(
+    operationNamespace('/sdk/resources', '/sdk/resources/user-profiles/action-urls.js', ''),
+    'userProfiles.actionURLs',
+  );
 });
 
 test('stable JSON sorts object keys without reordering semantic arrays', () => {
