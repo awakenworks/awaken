@@ -56,6 +56,17 @@
         "url": "https://mcp.sentry.dev/mcp"
       },
       "prompts_as_skills": false
+    },
+    {
+      "id": "floo",
+      "name": "Floo",
+      "description": "Build and run production web apps with hosting, Postgres, auth, scheduled jobs and storage.",
+      "icon": null,
+      "transport": {
+        "type": "url",
+        "url": "https://api.getfloo.com/mcp"
+      },
+      "prompts_as_skills": false
     }
   ]
 }
