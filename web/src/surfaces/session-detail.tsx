@@ -185,10 +185,15 @@ export default function SessionDetailSurface() {
     staleTime: 30_000,
   });
   // One hook owns merge/reducer/admission, SSE, mutation identity, and pending
-  // transport state for every detail control and view.
+  // transport state for every detail control and view. Keep SSE open while the
+  // session is loading or actively executing; close on idle/terminated sessions
+  // to avoid pointless reconnect/replay storms.
+  const sessionLive = session.data == null
+    || session.data.status === "running"
+    || session.data.status === "rescheduling";
   const sessionLog = useSessionLog(base, eventsKey, {
     sessionStatus: session.data?.status,
-    live: true,
+    live: sessionLive,
     followLive: true,
   });
   const runtime = sessionLog.runtime;

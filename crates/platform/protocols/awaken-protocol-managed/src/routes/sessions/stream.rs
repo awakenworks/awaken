@@ -124,6 +124,25 @@ fn replay_terminal_transition(event_type: &str, scope: SseTerminalScope) -> Opti
     }
 }
 
+pub(super) fn parse_last_event_id(headers: &axum::http::HeaderMap) -> Option<String> {
+    headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn snapshot_resume_index(events: &[Event], last_event_id: Option<&str>) -> usize {
+    let Some(cursor) = last_event_id else {
+        return 0;
+    };
+    events
+        .iter()
+        .position(|event| event.id == cursor)
+        .map_or(0, |index| index + 1)
+}
+
 fn sse_frame(
     frame: &StreamFrame,
     api_version: crate::common::api_version::ManagedApiVersion,
@@ -131,17 +150,21 @@ fn sse_frame(
 ) -> SseEvent {
     // The SDK dispatches on the SSE `event:` name; the JSON body carries the same
     // `type` plus the fields (committed event, or a stream-only preview).
-    SseEvent::default()
-        .event(frame.type_str())
-        .data(match frame {
-            StreamFrame::Committed(event) => serde_json::to_string(
-                &api_version
-                    .wrap(event)
-                    .with_agent_presentation(presentation),
-            )
-            .expect("Event serializes"),
-            StreamFrame::Preview(_) => frame.data(),
-        })
+    let mut sse = SseEvent::default().event(frame.type_str());
+    if let StreamFrame::Committed(event) = frame
+        && !crate::state::is_transient_event_id(&event.id)
+    {
+        sse = sse.id(event.id.clone());
+    }
+    sse.data(match frame {
+        StreamFrame::Committed(event) => serde_json::to_string(
+            &api_version
+                .wrap(event)
+                .with_agent_presentation(presentation),
+        )
+        .expect("Event serializes"),
+        StreamFrame::Preview(_) => frame.data(),
+    })
 }
 
 fn accept_preview_frame(
@@ -168,6 +191,7 @@ pub(super) struct LiveSseSource {
     pub(super) current: bool,
     pub(super) deadline: Option<MonoDeadline>,
     pub(super) api_version: ManagedApiVersion,
+    pub(super) last_event_id: Option<String>,
 }
 
 /// Snapshot, broadcast wake, silent-period reconciliation and lag recovery all
@@ -189,6 +213,7 @@ where
 {
     let deadline = source.deadline;
     let api_version = source.api_version;
+    let last_event_id = source.last_event_id;
     let presentation = source.state.agent_definition_presentation;
     let snapshot = snapshot.into_events();
     let stream = async_stream::stream! {
@@ -208,7 +233,8 @@ where
         let mut terminal_hint = false;
         let mut current = source.current;
         let mut cursor = (source.revision, usize::MAX);
-        for event in snapshot.iter().cloned() {
+        let resume_from = snapshot_resume_index(&snapshot, last_event_id.as_deref());
+        for (index, event) in snapshot.iter().cloned().enumerate() {
             let Some(event) = project(event) else { continue; };
             // Replay the current interruption/running state before live input.
             // Closed response ids are checked against the shared index instead
@@ -221,6 +247,9 @@ where
                 let _ = projector.observe_committed(&event);
             }
             terminal_hint = replay_is_terminal_after(terminal_hint, event.type_str(), terminal_scope);
+            if index < resume_from {
+                continue;
+            }
             match admit(&event) {
                 Ok(true) => yield Ok(sse_frame(&StreamFrame::Committed(event), api_version, presentation)),
                 Ok(false) => {},
@@ -439,5 +468,39 @@ mod deadline_tests {
                 .await,
             vec![1, 2]
         );
+    }
+
+    #[test]
+    fn last_event_id_resumes_snapshot_after_matching_event_and_falls_back_on_unknown() {
+        let mut headers = axum::http::HeaderMap::new();
+        assert_eq!(parse_last_event_id(&headers), None);
+        headers.insert("last-event-id", "  sevt_02  ".parse().unwrap());
+        assert_eq!(parse_last_event_id(&headers).as_deref(), Some("sevt_02"));
+
+        let events = vec![
+            Event {
+                id: "sevt_01".to_owned(),
+                processed_at: None,
+                kind: OutboundKind::SessionStatusRunning {},
+            },
+            Event {
+                id: "sevt_02".to_owned(),
+                processed_at: None,
+                kind: OutboundKind::SessionStatusIdle {
+                    stop_reason: crate::types::StopReason::EndTurn,
+                    stop_details: None,
+                },
+            },
+            Event {
+                id: "sevt_03".to_owned(),
+                processed_at: None,
+                kind: OutboundKind::SessionStatusRunning {},
+            },
+        ];
+        assert_eq!(snapshot_resume_index(&events, None), 0);
+        assert_eq!(snapshot_resume_index(&events, Some("sevt_01")), 1);
+        assert_eq!(snapshot_resume_index(&events, Some("sevt_02")), 2);
+        assert_eq!(snapshot_resume_index(&events, Some("sevt_03")), 3);
+        assert_eq!(snapshot_resume_index(&events, Some("sevt_unknown")), 0);
     }
 }

@@ -33,12 +33,40 @@ export const RUNTIME_CREDENTIAL_TYPES: ReadonlyArray<{ type: RuntimeCredentialTy
 ];
 
 
-function CredentialRow({ vaultId, cred }: { vaultId: string; cred: VaultCredential }) {
+function invalidateVaultMcpQueries(qc: ReturnType<typeof useQueryClient>) {
+  void qc.invalidateQueries({ queryKey: ["mcp-credential-inventory"] });
+  void qc.invalidateQueries({ queryKey: ["mcp-credential-choices"] });
+}
+
+function CredentialRow({ vaultId, cred, credentialPath }: { vaultId: string; cred: VaultCredential; credentialPath: string }) {
   useTranslationUpdates();
+  const qc = useQueryClient();
+  const confirm = useConfirm();
+  const toast = useToast();
   const validate = useMutation({
     mutationFn: () =>
       api.post<{ status?: string }>(ws(`/v1/vaults/${vaultId}/credentials/${cred.id}/mcp_oauth_validate`)),
   });
+  const remove = useMutation({
+    mutationFn: () => api.del(ws(`/v1/vaults/${vaultId}/credentials/${cred.id}`)),
+    onSuccess: () => {
+      toast.ok(uiText("Credential removed."));
+      void qc.invalidateQueries({ queryKey: ["vault-credentials", credentialPath] });
+      invalidateVaultMcpQueries(qc);
+    },
+    onError: (e) => toast.err(e instanceof Error ? e : "error"),
+  });
+  const confirmRemove = async () => {
+    const ok = await confirm({
+      title: uiText("Remove this credential?"),
+      body: uiText("“{value0}” will be permanently removed from this vault.", {
+        values: { value0: entityDisplayName(cred.display_name, identifierLabel(cred.id)) },
+      }),
+      danger: true,
+      confirmLabel: uiText("Remove"),
+    });
+    if (ok) remove.mutate();
+  };
   const kind = cred.auth?.type ?? "?";
   const typeInfo = RUNTIME_CREDENTIAL_TYPES.find((option) => option.type === kind);
   const target = cred.auth?.mcp_server_url ?? cred.auth?.secret_name ?? "—";
@@ -49,21 +77,24 @@ function CredentialRow({ vaultId, cred }: { vaultId: string; cred: VaultCredenti
       </td>
       <td><strong>{entityDisplayName(cred.display_name, identifierLabel(target))}</strong>{cred.display_name && <div className="mono mut">{target}</div>}<TechnicalId value={cred.id} /></td>
       <td style={{ textAlign: "right" }}>
-        {(kind === "mcp_oauth" ? (
-          <span className="row" style={{ justifyContent: "flex-end" }}>
-            {validate.error ? <ApiProblemNotice error={validate.error} /> : null}
-            {validate.data && (
-              <Pill tone={validate.data.status === "valid" ? "ok" : "warn"}>
-                {validate.data.status ?? "checked"}
-              </Pill>
-            )}
-            <Button variant="ghost" style={{ height: 22 }} disabled={validate.isPending} onClick={() => validate.mutate()}>
-              {uiText("Validate")}
-            </Button>
-          </span>
-        ) : (
-          <span className="mut">—</span>
-        ))}
+        <span className="row" style={{ justifyContent: "flex-end" }}>
+          {kind === "mcp_oauth" ? (
+            <>
+              {validate.error ? <ApiProblemNotice error={validate.error} /> : null}
+              {validate.data && (
+                <Pill tone={validate.data.status === "valid" ? "ok" : "warn"}>
+                  {validate.data.status ?? "checked"}
+                </Pill>
+              )}
+              <Button variant="ghost" style={{ height: 22 }} disabled={validate.isPending} onClick={() => validate.mutate()}>
+                {uiText("Validate")}
+              </Button>
+            </>
+          ) : null}
+          <Button variant="ghost" style={{ height: 22 }} disabled={remove.isPending} onClick={() => void confirmRemove()}>
+            {uiText("Remove")}
+          </Button>
+        </span>
       </td>
     </tr>
   );
@@ -100,6 +131,7 @@ function VaultCard({ id, name }: { id: string; name?: string }) {
       setSecret("");
       setRefreshToken("");
       void qc.invalidateQueries({ queryKey: ["vault-credentials", credentialPath] });
+      invalidateVaultMcpQueries(qc);
     },
   });
   const rename = useMutation({
@@ -107,6 +139,7 @@ function VaultCard({ id, name }: { id: string; name?: string }) {
     onSuccess: () => {
       setRenaming(false);
       void qc.invalidateQueries({ queryKey: ["vaults"] });
+      invalidateVaultMcpQueries(qc);
     },
   });
   const del = useMutation({
@@ -114,6 +147,7 @@ function VaultCard({ id, name }: { id: string; name?: string }) {
     onSuccess: () => {
       toast.ok(uiText("Vault deleted."));
       void qc.invalidateQueries({ queryKey: ["vaults"] });
+      invalidateVaultMcpQueries(qc);
     },
     onError: (e) => toast.err(e instanceof Error ? e : "error"),
   });
@@ -144,7 +178,7 @@ function VaultCard({ id, name }: { id: string; name?: string }) {
         <table className="ui-data-grid__table">
           <tbody>
             {rows.map((c) => (
-              <CredentialRow key={c.id} vaultId={id} cred={c} />
+              <CredentialRow key={c.id} vaultId={id} cred={c} credentialPath={credentialPath} />
             ))}
           </tbody>
         </table>

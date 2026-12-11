@@ -116,6 +116,38 @@ describe("response reuse", () => {
     expect(final.match(/aria-label="Copy response"/g)).toHaveLength(1);
     expect(sessionLog.send).not.toHaveBeenCalled();
   });
+  it("renders live thinking indicator and committed agent.thinking details", () => {
+    const log = [{ id: "running", type: "session.status_running", processed_at: "t1" }] as SessionEvent[];
+    const runtime = projectManagedSessionRuntime(log);
+    const thinkingLog: SessionLog = {
+      log,
+      preview: { eventId: "think_1", text: "", thinking: true },
+      runtime,
+      results: new Map(),
+      freshCount: 0,
+      applyPending: vi.fn(),
+      send: vi.fn(),
+      refetch: vi.fn(),
+      sendError: null,
+      loadError: null,
+      projectionError: null,
+      presentation: projectSessionLogPresentation({ runtime, sessionStatus: "running", projectionHealthy: true, initialPreparation: false, sendPending: false }),
+    };
+    const liveHtml = renderToStaticMarkup(createElement(TranscriptView, { sessionLog: thinkingLog, composer: false }));
+    expect(liveHtml).toContain("agent-thinking");
+
+    const committedLog: SessionLog = {
+      ...thinkingLog,
+      preview: EMPTY_LIVE_PREVIEW,
+      log: [
+        ...log,
+        { id: "think_1", type: "agent.thinking", content: [{ type: "text", text: "Checking step 1" }] } as unknown as SessionEvent,
+      ],
+    };
+    const committedHtml = renderToStaticMarkup(createElement(TranscriptView, { sessionLog: committedLog, composer: false }));
+    expect(committedHtml).toContain("transcript-thinking");
+    expect(committedHtml).toContain("Checking step 1");
+  });
 });
 
 describe("userFacingRunError", () => {

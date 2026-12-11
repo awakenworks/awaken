@@ -51,7 +51,9 @@ mod stream;
 mod transcript_history;
 #[cfg(test)]
 use stream::replay_is_terminal_after;
-use stream::{LiveSseSource, SseTerminalScope, live_sse_stream, private_stream_deadline};
+use stream::{
+    LiveSseSource, SseTerminalScope, live_sse_stream, parse_last_event_id, private_stream_deadline,
+};
 
 pub use content_capture::get_session_content_capture;
 pub use diagnostics::{run_evidence_at, session_timeline};
@@ -1286,6 +1288,7 @@ async fn stream_thread_events(
             current: observation == ProjectionObservationDecision::UseRefreshed,
             deadline,
             api_version,
+            last_event_id: parse_last_event_id(&headers),
         },
         snapshot,
         rx,
@@ -1808,6 +1811,7 @@ async fn stream_events(
             current: observation == ProjectionObservationDecision::UseRefreshed,
             deadline,
             api_version,
+            last_event_id: parse_last_event_id(&headers),
         },
         snapshot,
         rx,

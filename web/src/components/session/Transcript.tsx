@@ -24,6 +24,7 @@ import { useSubmittedDraft, type ComposerDraft } from "../../lib/useSubmittedDra
 import SessionInputs, { type ConversationInputControls } from "./SessionInputs";
 import MessageAttachments from "./MessageAttachments";
 import SessionProgressNotice from "./SessionProgressNotice";
+import { CommittedThinking, LiveThinkingIndicator } from "./ThinkingBlock";
 import { filesFromTransfer, type InputReference } from "../../lib/conversation-inputs";
 import { currentToolApproval, toolApprovalScope, type CurrentRunRequest } from "../../lib/session-execution-evidence";
 import ToolApprovalReviewDetails from "./ToolApprovalReviewDetails";
@@ -518,6 +519,8 @@ function TranscriptBody({
             return (
               <div key={ev.id} className="row mut" style={{ fontSize: 12 }}><UiText message="{value0} outcome · iteration {value1}{value2}" values={{ value0: <ClipboardCheck />, value1: "iteration" in ev ? String(ev.iteration) : "?", value2: "result" in ev ? ` → ${String(ev.result)}` : "" }} /></div>
             );
+          case "agent.thinking":
+            return <CommittedThinking key={ev.id} event={ev} />;
           case "agent.tool_result":
           case "agent.mcp_tool_result":
             return null; // folded into its tool card
@@ -544,7 +547,8 @@ function TranscriptBody({
             } />
           </div>
         )}
-        {active && !preview.text && pendingIds.size === 0 && (
+        {preview.thinking && !preview.text && <LiveThinkingIndicator />}
+        {active && !preview.text && !preview.thinking && pendingIds.size === 0 && (
           <ChatThinking
             className="agent-working"
             label={uiText("Agent is working…")}

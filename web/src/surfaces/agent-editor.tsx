@@ -369,7 +369,7 @@ export default function AgentEditorSurface() {
       setDirty(changed);
       if (!changed && saved.snapshotResources === resourceEditSequence.current) review.markSaved();
       toast.ok(uiText("Saved."));
-      void qc.invalidateQueries({ queryKey: ["config-agents"] });
+      void qc.invalidateQueries({ queryKey: ["config-agents"] }); void qc.invalidateQueries({ queryKey: ["managed-agents"] });
       void qc.invalidateQueries({ queryKey: ["config-agent", wsId, saved.agentId] });
       if (isNew && !changed) { createdEditor.current = { workspace: wsId, id: saved.agentId }; setSavedId(saved.agentId); }
     },
@@ -386,7 +386,7 @@ export default function AgentEditorSurface() {
     onSuccess: ({ result, context }) => {
       if (!sameEditor(context)) return;
       toast.ok(uiText("Published · {value0}", { values: { value0: result.fingerprint.slice(0, 12) } }));
-      void qc.invalidateQueries({ queryKey: ["config-agents"] });
+      void qc.invalidateQueries({ queryKey: ["config-agents"] }); void qc.invalidateQueries({ queryKey: ["managed-agents"] });
       void qc.invalidateQueries({ queryKey: ["config-agent", wsId, id] });
       void refreshAgentVersions(qc, wsId, targetId());
       review.markReady();
@@ -443,7 +443,7 @@ export default function AgentEditorSurface() {
       setQuickRunIntent(undefined);
       setQuickRunSessionId(session.id);
       review.markReady();
-      void qc.invalidateQueries({ queryKey: ["config-agents"] });
+      void qc.invalidateQueries({ queryKey: ["config-agents"] }); void qc.invalidateQueries({ queryKey: ["managed-agents"] });
       void qc.invalidateQueries({ queryKey: ["sessions", wsId] });
       void refreshAgentVersions(qc, wsId, targetId());
       toast.ok(uiText("Published and started a real Session."));
