@@ -77,6 +77,7 @@ awaken-sandbox-container.workspace = true
 # Create client port its Sandbox and package-image Pods are created through.
 awaken-worker-fleet-kubernetes = { workspace = true, optional = true }
 awaken-tool-relay.workspace = true
+awaken-run-executor-a2a.workspace = true
 awaken-authority-clock.workspace = true
 awaken-session-configuration-contract.workspace = true
 awaken-session-execution-contract.workspace = true
@@ -92,6 +93,7 @@ awaken-worker-contract = { workspace = true }
 awaken-acp-contract = { workspace = true }
 awaken-time.workspace = true
 awaken-protocol-acp = { workspace = true }
+awaken-protocol-a2a = { workspace = true }
 awaken-acp-catalog.workspace = true
 awaken-run-executor-acp = { workspace = true, features = ["real-acp"] }
 awaken-provisioning-contract = { workspace = true }

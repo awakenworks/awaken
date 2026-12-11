@@ -389,7 +389,6 @@ pub(super) async fn prepare_control_routers(
             component.router,
             mcp_export,
             Some(component.publication_reconciler),
-            worker_observations,
             execution_workspace,
             process
                 .managed_services

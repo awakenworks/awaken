@@ -1085,12 +1085,28 @@ async fn finish_process_routers(
         config::Role::Worker => unreachable!("Worker has its own process startup"),
     };
     let worker_authenticator = base.worker_transport.authenticator();
+    let worker_observation_gate = Arc::new(
+        crate::observation_reconcile::WorkerObservationReconcileGate::new(
+            base.worker_observations.source,
+        ),
+    );
+    let private = process_surface::layer_worker_heartbeat_reconciliation(
+        private,
+        control.reconciler.clone(),
+        worker_observation_gate.clone(),
+    );
+    if let Some(reconciler) = control.reconciler.clone() {
+        worker_observation_gate.register_periodic(
+            reconciler,
+            std::time::Duration::from_secs(5),
+            &base.process.service_lifecycle,
+        );
+    }
     let routers = ProcessRouters::new(
         process_surface::finish(
             flat,
             mcp_export,
             control.reconciler,
-            base.worker_observations.source,
             base.stores.platform_workspace,
             base.process
                 .managed_services

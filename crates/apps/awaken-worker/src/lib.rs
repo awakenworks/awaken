@@ -32,7 +32,9 @@ use awaken_provisioning_contract::{SandboxProvider, SessionSandbox};
 use futures_util::FutureExt as _;
 use std::sync::Arc;
 
+mod a2a_attempt;
 mod acp_capability;
+pub use a2a_attempt::a2a_attempt_executor;
 mod admin;
 mod attempt_decorator;
 mod bootstrap;
@@ -89,6 +91,10 @@ use awaken_worker_transport_security::WorkerUpstream;
 /// Completion of the one Worker preparation lane. A timeout or task failure
 /// never asserts quiescence; the caller must abort admission and run the
 /// existing exact-owner revocation before closing the Worker transport.
+const fn prompt_shutdown_requires_revocation(prep_drained: bool, in_flight: u32) -> bool {
+    !prep_drained || in_flight > 0
+}
+
 async fn preparation_drained_before(
     task: &mut tokio::task::JoinHandle<()>,
     budget: std::time::Duration,
@@ -1944,15 +1950,15 @@ impl WorkerNode {
             }
         } else if !authority_lost {
             // Prompt stop has no Run grace, but still gives an idle preparation
-            // loop one tick to observe the absorbing drain. An occupied or
-            // unresponsive preparation is revoked through the existing bounded
-            // Session owner cleanup, never abandoned as a successful effect.
-            if !preparation_drained_before(
+            // loop one tick to observe the absorbing drain. Any occupied
+            // preparation OR in-flight Run MUST trigger bounded Session owner
+            // revocation before deregistering/releasing work (BP-2).
+            let prep_drained = preparation_drained_before(
                 &mut session_preparations,
                 std::time::Duration::from_millis(100),
             )
-            .await
-            {
+            .await;
+            if prompt_shutdown_requires_revocation(prep_drained, roles.dispatch().in_flight()) {
                 session_preparations.abort();
                 let deadline =
                     awaken_time::mono::now() + lifecycle::WORKER_REVOCATION_BUDGET;
@@ -2090,5 +2096,13 @@ mod exhaustive {
             "unexpected bind error: {err}"
         );
         drop(occupied);
+    }
+
+    #[test]
+    fn prompt_shutdown_revokes_whenever_runs_in_flight_or_prep_active() {
+        assert!(!prompt_shutdown_requires_revocation(true, 0));
+        assert!(prompt_shutdown_requires_revocation(true, 1));
+        assert!(prompt_shutdown_requires_revocation(false, 0));
+        assert!(prompt_shutdown_requires_revocation(false, 2));
     }
 }
