@@ -30,10 +30,25 @@ fn main() {
     let staged = build_support::stage_console_workspace(workspace, &out_dir, &inputs);
     let dist = staged.join("console");
     let [install, build] = build_support::console_commands(cfg!(windows), &staged, &dist);
-    run(&install);
+    run_install(&install);
     run(&build);
     build_support::write_console_manifest(&staged, &dist);
     build_support::generate_embedded_assets(&dist, &out_dir);
+}
+
+fn run_install(spec: &build_support::ConsoleCommand) {
+    // Prefer the already-populated local pnpm store so staging inside build.rs
+    // stays hermetic and avoids redundant online minimumReleaseAge fetches on
+    // hosts that already ran `pnpm install --frozen-lockfile`.
+    let offline = spec
+        .command()
+        .arg("--offline")
+        .status()
+        .unwrap_or_else(|error| panic!("start {}: {error}", spec.program));
+    if offline.success() {
+        return;
+    }
+    run(spec);
 }
 
 fn run(spec: &build_support::ConsoleCommand) {

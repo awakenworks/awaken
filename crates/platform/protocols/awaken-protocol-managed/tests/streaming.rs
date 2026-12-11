@@ -1415,15 +1415,17 @@ async fn the_stream_full_replays_and_ignores_last_event_id() {
     );
     let executed = runtime.completed_user_dispatches().lock().len();
 
-    // Reconnect claiming to have already seen the LAST event: an incremental resume
-    // would send nothing after it, but the full snapshot is replayed regardless.
+    // Reconnect claiming to have already seen the LAST event: Last-Event-ID
+    // resumes strictly after the known cursor, so no duplicate events are
+    // emitted. Reconnecting with an unknown cursor falls back to replaying the
+    // full committed snapshot.
     let primary = http_primary_thread_id(&app, &id).await;
     for date in ["2023-06-01", "2026-10-21"] {
         for path in [
             format!("/v1/sessions/{id}/events/stream"),
             format!("/v1/sessions/{id}/threads/{primary}/stream"),
         ] {
-            let sse = http_sse(
+            let resumed_at_tail = http_sse(
                 &app,
                 &path,
                 &[("last-event-id", &last_id), ("anthropic-version", date)],
@@ -1432,10 +1434,26 @@ async fn the_stream_full_replays_and_ignores_last_event_id() {
             .await
             .expect(StatusCode::OK);
             assert!(
+                !resumed_at_tail.contains("event: "),
+                "Last-Event-ID at committed tail emits no duplicate events — sse:\n{resumed_at_tail}"
+            );
+
+            let sse = http_sse(
+                &app,
+                &path,
+                &[
+                    ("last-event-id", "evt_unknown_stale_cursor"),
+                    ("anthropic-version", date),
+                ],
+                None,
+            )
+            .await
+            .expect(StatusCode::OK);
+            assert!(
                 sse.contains("event: session.status_running")
                     && sse.contains("event: agent.message")
                     && sse.contains("event: session.status_idle"),
-                "the full committed log is replayed, Last-Event-ID notwithstanding — sse:\n{sse}"
+                "unknown Last-Event-ID falls back to full committed log replay — sse:\n{sse}"
             );
             let updates = sse
                 .lines()
