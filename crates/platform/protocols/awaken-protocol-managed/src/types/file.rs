@@ -33,7 +33,9 @@ pub enum FileScopeObjectType {
     Session,
 }
 
-/// `FileListParams` from the GA `client.files.list` surface.
+/// `FileListParams` from the GA `client.files.list` surface and the 1.18+
+/// `client.beta.files.list` surface (which drops `?beta=true` while keeping
+/// optional `scope_id` filtering).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -44,6 +46,8 @@ pub struct FileListParams {
     pub limit: Option<u16>,
     #[serde(default, rename = "ids[]")]
     pub ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub scope_id: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -89,11 +93,12 @@ impl FileListParams {
     /// single repeated-form value as a scalar and therefore cannot faithfully
     /// decode the generated SDK request on its own.
     pub fn from_query(raw: &str) -> Result<Self, String> {
-        let parsed = parse_cursor_file_list(raw, false)?;
+        let parsed = parse_cursor_file_list(raw, true)?;
         Ok(Self {
             page: parsed.page,
             limit: parsed.limit,
             ids: (!parsed.ids.is_empty()).then_some(parsed.ids),
+            scope_id: parsed.scope_id,
         })
     }
 }
@@ -300,7 +305,12 @@ mod tests {
         let beta_null = BetaFileCursorListParams::from_query("ids=&page=").unwrap();
         assert_eq!(beta_null.ids, None);
         assert_eq!(beta_null.page, None);
-        assert!(FileListParams::from_query("scope_id=sesn_1").is_err());
+        // SDK 1.18+ dropped `?beta=true` on `beta.files.list`, so un-selected
+        // cursor queries accept `scope_id` while still rejecting legacy
+        // `before_id`/`after_id` and unknown keys.
+        let scoped_ga = FileListParams::from_query("scope_id=sesn_1").unwrap();
+        assert_eq!(scoped_ga.scope_id.as_deref(), Some("sesn_1"));
+        assert!(FileListParams::from_query("before_id=file_1").is_err());
         assert!(BetaFileCursorListParams::from_query("before_id=file_1").is_err());
 
         let typescript_empty =

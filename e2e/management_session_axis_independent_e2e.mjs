@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import Anthropic from '@anthropic-ai/sdk';
-import { deploymentEnv, spawnServer, stopServer, waitForPort, pass } from './harness.mjs';
+import { deploymentEnv, readIdentityFile, spawnServer, stopServer, waitForPort, pass } from './harness.mjs';
 
 const PORT = Number(process.env.E2E_PORT ?? 38622);
 const SEAL_KEY = 'ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100';
@@ -21,7 +21,7 @@ async function main() {
   const { server, baseUrl: base } = spawnServer('management', PORT, env);
   try {
     await waitForPort(PORT);
-    const token = fs.readFileSync(path.join(dir, 'admin-token'), 'utf8').trim();
+    const token = readIdentityFile(dir, 'admin-token');
     const client = new Anthropic({ authToken: token, baseURL: base, maxRetries: 0 });
 
     // The guard IS active on the authoring surface: no token -> 401.

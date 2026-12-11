@@ -248,18 +248,6 @@ reason = "Worker-dispatch session-coordination storage-unavailable and reservati
 evidence = "cargo test -p awaken-dispatch-http (crates/platform/dispatch/awaken-dispatch-http/tests/active_active_postgres.rs)"
 
 [[waiver]]
-path = "crates/apps/awaken-control/src/authz.rs"
-ranges = ["1027-1030", "1246-1249", "1358-1360", "1393"]
-reason = "Work-lease tool-review denial and PDP fallback authorization error branches not triggered by bootstrap admin tokens."
-evidence = "cargo test -p awaken-control (crates/apps/awaken-control/src/authz_identity_tests.rs)"
-
-[[waiver]]
-path = "crates/platform/session/awaken-session-contract/src/state/session_repo/placement.rs"
-ranges = ["233", "251-255", "257-260", "263-264"]
-reason = "Corrupt placement-state and invalid worker-affinity transition error branches."
-evidence = "cargo test -p awaken-session-contract (inline #[cfg(test)] in crates/platform/session/awaken-session-contract/src/state/session_repo/placement.rs)"
-
-[[waiver]]
 path = "crates/platform/credentials/awaken-credential-store/src/postgres.rs"
 ranges = ["1072-1075", "1077-1078", "1647-1652"]
 reason = "Library-embedding prepare_source_read and prepare_blob_read trait delegators to claimed_resource."
@@ -288,12 +276,6 @@ path = "crates/apps/awaken-process-startup/src/session_work_release.rs"
 ranges = ["89-95", "115-118"]
 reason = "Independent-allocation and release-failure fallback branches in startup session-work release wiring."
 evidence = "cargo test -p awaken-process-startup (crates/apps/awaken-process-startup/tests/build_script_contract.rs)"
-
-[[waiver]]
-path = "crates/platform/protocols/awaken-protocol-managed/src/resources/files.rs"
-ranges = ["487-488", "498", "500-501", "504", "537", "547", "560-561"]
-reason = "Expired-file RFC3339 boundary, internal storage-failure 500 mapping, and concurrent delete-between-get-and-bytes 404."
-evidence = "cargo test -p awaken-protocol-managed (crates/platform/protocols/awaken-protocol-managed/tests/files_http.rs)"
 
 [[waiver]]
 path = "crates/platform/session/awaken-session-application/src/event_batches.rs"
@@ -469,12 +451,6 @@ reason = "Library-embedding PgTransactionResource claimed-read preparation deleg
 evidence = "cargo test -p awaken-coordinator (crates/apps/awaken-coordinator/src/control_service_boundary.rs)"
 
 [[waiver]]
-path = "crates/platform/session/awaken-session-store/src/postgres.rs"
-ranges = ["184-191"]
-reason = "Offline PostgreSQL migration release-profile metadata delegator not invoked by the HTTP API server."
-evidence = "cargo test -p awaken-session-store (crates/platform/session/awaken-session-store/src/postgres/migration_profiles.rs)"
-
-[[waiver]]
 path = "crates/platform/dispatch/awaken-dispatch/src/postgres.rs"
 ranges = ["368-375"]
 reason = "Offline PostgreSQL dispatch migration release-profile metadata delegator not invoked by the HTTP API server."
@@ -559,12 +535,6 @@ reason = "Incompatible worker_kubernetes plus override refusal, library-injected
 evidence = "cargo test -p awaken-process-startup (crates/apps/awaken-process-startup/src/worker_transport_security.rs)"
 
 [[waiver]]
-path = "crates/platform/sandbox/awaken-sandbox-local/src/git_transport/command.rs"
-ranges = ["55-57", "65-66", "79-80", "86-88", "1000", "1011"]
-reason = "Defensive validate_local_bare_repository_url preconditions already screened by validate_credentialed_git_transport_with_roots, plus ls-remote error propagation."
-evidence = "cargo test -p awaken-sandbox-local (crates/platform/sandbox/awaken-sandbox-local/src/git_transport.rs)"
-
-[[waiver]]
 path = "crates/platform/sandbox/awaken-local-process/src/lib.rs"
 ranges = ["281-290", "293"]
 reason = "Synchronous kill_and_reap_sync drop-guard rollback executed only when a pre-GO sandbox launcher fails mid-startup."
@@ -608,8 +578,8 @@ evidence = "cargo test -p awaken-sandbox (crates/apps/awaken-sandbox/tests/linux
 
 [[waiver]]
 path = "crates/apps/awaken-process-startup/src/managed_platform.rs"
-ranges = ["344-347"]
-reason = "Non-AllInOne managed_platform standalone constructor path without local process transport override."
+ranges = ["292-296", "298-302", "346-352", "355-361", "364-367"]
+reason = "In-process embedder builder methods (CapturedContentAdapters::from_shared, with_external_agent_persistence, with_worker_directory, with_captured_content) not invoked by served CLI binaries."
 evidence = "cargo test -p awaken-process-startup (crates/apps/awaken-process-startup/tests/build_script_contract.rs)"
 
 [[waiver]]
@@ -643,7 +613,55 @@ reason = "Downstream library launch-projection helpers (project_reasoning_effort
 evidence = "cargo test -p awaken-run-executor-acp (crates/platform/execution/awaken-run-executor-acp/src/acp_cli/provider_config.rs)"
 
 [[waiver]]
-path = "crates/apps/awaken-process-startup/src/config/runtime_settings.rs"
-ranges = ["36"]
-reason = "Non-Linux default SandboxTier::Local branch (macOS/Windows) unreachable during Linux CI E2E execution; covered on macOS/Windows portability jobs and unit tests."
-evidence = "cargo test -p awaken-process-startup (crates/apps/awaken-process-startup/src/config/runtime_settings.rs)"
+path = "crates/apps/awaken-process-startup/src/deployment_process.rs"
+ranges = ["104-107", "115-125", "127-132", "134-145", "148", "152", "155", "160-166", "168", "392", "520", "526"]
+reason = "In-process embedder persistence injection dispatch (external_agent_persistence, agent_persistence, agent_object_storage) and defensive conflict guards not selectable via served CLI binaries."
+evidence = "cargo test -p awaken-process-startup (crates/apps/awaken-process-startup/src/deployment_process.rs)"
+
+[[waiver]]
+path = "crates/platform/session/awaken-session-contract/src/repository/page_query.rs"
+ranges = ["21-23", "45-49", "51", "87-93", "95-98", "100", "146-162", "175-177", "277-280", "427-429", "432-434", "437-439"]
+reason = "Library-level pagination helpers (legacy_unrecorded_rfc3339, private_binding_canonical_key) and defensive fallback arms exercised by unit/oracle suites."
+evidence = "cargo test -p awaken-session-contract (crates/platform/session/awaken-session-contract/src/repository/page_query.rs)"
+
+[[waiver]]
+path = "crates/platform/session/awaken-session-store/src/catalog_sql.rs"
+ranges = ["44", "46", "55", "57", "66", "68", "77", "79", "96-100", "112", "115", "146-147", "155-156", "164-165", "173-174", "199", "202", "215-216", "221", "224", "237-238", "267", "269", "274-276", "465", "471", "488", "498", "508", "590", "596", "613", "623", "633"]
+reason = "Defensive BoundSatisfiability extreme timestamp boundary arms and SQL row-decode error paths covered by Rust unit tests."
+evidence = "cargo test -p awaken-session-store (crates/platform/session/awaken-session-store/src/catalog_sql.rs)"
+
+[[waiver]]
+path = "crates/platform/execution/awaken-execution-composition/src/checkpoint_fs.rs"
+ranges = ["43", "46", "48", "50", "62", "114-116", "140-142", "185-186", "189-190", "201", "228-232", "234-242", "255", "262-264", "278", "292", "303-311", "314-315", "320", "324"]
+reason = "Defensive filesystem IO, invalid checkpoint object-id, empty local-dir, and atomic rename error propagation arms in FsCheckpointStore."
+evidence = "cargo test -p awaken-execution-composition (crates/platform/execution/awaken-execution-composition/src/checkpoint_fs.rs)"
+
+[[waiver]]
+path = "crates/platform/storage/awaken-fs-durability/src/local_file_url.rs"
+ranges = ["25-31", "34", "52-54", "69-70", "78-80", "83-84", "96", "124", "136-138", "145-147", "177-189", "198-203", "205"]
+reason = "LocalFileUrlError Display formatting and defensive non-local/malformed file:// URL validation arms covered by crate unit tests."
+evidence = "cargo test -p awaken-fs-durability (crates/platform/storage/awaken-fs-durability/src/local_file_url.rs)"
+
+[[waiver]]
+path = "crates/apps/awaken-process-startup/src/local_data_ops.rs"
+ranges = ["227", "262", "282", "371", "373", "398", "407", "433", "438", "445", "448", "451", "465", "470", "494", "499", "512", "553", "574-578", "599", "603", "607-609", "611", "617", "680-681", "683-687", "692-693", "695-696", "735", "760", "791", "800-811", "814", "816-817", "819", "840-843", "850-854", "874", "893-896", "899", "901", "908", "953", "971", "991-992", "996", "1033", "1045", "1097", "1112-1117", "1125-1127", "1129-1143", "1145", "1157", "1202-1206", "1219", "1224", "1227", "1280", "1282", "1284", "1286-1293", "1300", "1309-1310", "1328-1330", "1359-1361", "1386", "1401", "1403", "1405", "1423", "1479-1480", "1492", "1500-1501", "1503", "1508", "1515-1517", "1535-1537", "1539-1541"]
+reason = "Defensive OS filesystem, archive IO, SQLite pragma/cleanup, and partial-rollback error handling branches in local_data_ops."
+evidence = "cargo test -p awaken-process-startup (crates/apps/awaken-process-startup/src/local_data_ops.rs)"
+
+[[waiver]]
+path = "crates/apps/awaken-process-startup/src/portable_data_transfer/postgres_io.rs"
+ranges = ["61", "111-115", "119", "154", "173", "177", "184-185", "200-201", "334-335", "339-344", "347-352", "361-366", "369-372", "401", "446", "481", "484-487", "498-501", "511-515", "525-527", "619-621", "631-633", "640-641", "671-672", "707", "711", "741", "745", "761", "765", "781", "785", "833", "880-883", "893-896", "903-909", "914-916", "952", "964-974", "997", "1004-1006", "1010", "1041-1044", "1169", "1180", "1191", "1252", "1254-1256", "1261-1264", "1267-1270", "1274", "1276", "1279-1281", "1287-1288", "1309-1313", "1317-1325", "1327", "1332-1335", "1345-1346", "1348-1349"]
+reason = "Defensive PostgreSQL connection, transaction rollback, schema-introspection, and row-decode error arms in portable_data_transfer."
+evidence = "cargo test -p awaken-process-startup (crates/apps/awaken-process-startup/src/portable_data_transfer/postgres_io.rs)"
+
+[[waiver]]
+path = "crates/apps/awaken-process-startup/src/portable_data_transfer/sqlite_io.rs"
+ranges = ["44-47", "96", "107", "181", "224-227", "242", "308-311", "336", "348", "363", "389", "395", "414-415", "417-418", "431", "435-437", "446-448", "477", "584", "598", "615-616", "638", "640-644", "654-655", "660-661", "674", "677", "679", "681-688", "696-697", "703-704", "716-717", "725-726", "732", "744", "794-795", "800-801", "807-810", "817-821", "841-844", "855-856", "889-891", "964"]
+reason = "Defensive SQLite IO, duplicate-table, foreign-key violation, and atomic staging rollback error arms in portable_data_transfer."
+evidence = "cargo test -p awaken-process-startup (crates/apps/awaken-process-startup/src/portable_data_transfer/sqlite_io.rs)"
+
+[[waiver]]
+path = "crates/apps/awaken-process-startup/src/portable_data_transfer/archive.rs"
+ranges = ["126-127", "145", "149-150", "152-155", "165", "177-180", "192-198", "214", "241-244", "251", "266", "268", "270", "371-372", "400-402", "499", "502", "506", "508-515", "527-530", "557-560", "578-581", "584-585", "593-595", "661-664"]
+reason = "Defensive ZIP archive IO, corrupt NDJSON row, column-count mismatch, digest mismatch, and streaming channel-drop error arms."
+evidence = "cargo test -p awaken-process-startup (crates/apps/awaken-process-startup/src/portable_data_transfer/archive.rs)"

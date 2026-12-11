@@ -30,6 +30,7 @@ import {
   cleanupFixtureTree,
   initializeE2EInstallation,
   managedFileUploadForm,
+  readIdentityFile,
   waitForSessionEventReceipt,
   waitForValue,
 } from './harness.mjs';
@@ -140,7 +141,7 @@ async function main() {
   let h = startAwaken(bin, PORT, configPath, serverEnv);
   try {
     await ready(h.baseUrl);
-    WORKSPACE = fs.readFileSync(path.join(mgmtDir, 'platform-workspace-id'), 'utf8').trim();
+    WORKSPACE = readIdentityFile(mgmtDir, 'platform-workspace-id');
     console.log('ok: aggregated `awaken` command booted in the default Serve role (management plane)');
 
     // ---- connect the provider through the canonical atomic command -----------

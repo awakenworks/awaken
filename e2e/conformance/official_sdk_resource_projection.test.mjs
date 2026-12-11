@@ -36,9 +36,19 @@ test('official transport signatures select exactly one Beta or GA projection', (
     'R2/E2',
   );
 
+  assert.deepEqual(
+    officialBetaResourceProjection([
+      { ...operation('beta.files.list'), transport_query: undefined },
+      { ...operation('beta.files.retrieveMetadata'), transport_query: undefined },
+    ], 'files'),
+    { projection: 'ga' },
+    'R2/E2 (1.18+ dropped ?beta=true on GA-projected beta resources)',
+  );
+
   const rejects = [
     [],
-    [{ ...operation('beta.files.list'), transport_query: undefined }],
+    [{ ...operation('beta.files.list', ['files-api-2025-04-14']), transport_query: undefined }],
+    [{ ...operation('beta.files.list'), transport_query: 'beta=false' }],
     [operation('beta.files.list', ['one', 'two'])],
     [operation('beta.files.list'), operation('beta.files.retrieveMetadata', ['files-beta'])],
     [operation('beta.files.list', ['one']), operation('beta.files.retrieveMetadata', ['two'])],

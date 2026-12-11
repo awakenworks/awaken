@@ -33,6 +33,7 @@ const errorCases = [
 ];
 
 for (const { version, Client } of clients) {
+  const isV1 = Number(version.split('.')[0]) >= 1;
   test(`${version}: committed uncertainty retains standard terminal retry semantics`, async () => {
     // A7 causes: a committed session.error uses the standard unknown_error
     // envelope and terminal retry status; its page is exhausted. Effects: the
@@ -66,7 +67,14 @@ for (const { version, Client } of clients) {
     // C1 canonical envelope+headers and C2 maxRetries=0 produce E1 the exact
     // SDK subclass, E2 unchanged status/type/message/request/workspace ids,
     // and E3 one request. A proxy body, wrong status, or accidental retry fails.
-    for (const [status, kind, className] of errorCases) {
+    for (const [status, kind, legacyClassName] of errorCases) {
+      const className = isV1 && status === 408 && Client.RequestTimeoutError
+        ? 'RequestTimeoutError'
+        : isV1 && status === 413 && Client.ContentTooLargeError
+          ? 'ContentTooLargeError'
+          : isV1 && status === 529 && Client.OverloadedError
+            ? 'OverloadedError'
+            : legacyClassName;
       let attempts = 0;
       const client = new Client({
         apiKey: 'transport-only', // awaken-allow(secret):
@@ -194,7 +202,7 @@ for (const { version, Client } of clients) {
     });
     assert.equal(attempts[0].idempotencyKey, 'command-retry');
     assert.equal(attempts[0].betas, managedBetas[0]);
-    assert.equal(attempts[0].version, '2023-06-01');
+    assert.equal(attempts[0].version, isV1 ? '2026-10-21' : '2023-06-01');
     assert.equal(attempts[0].packageVersion, version);
   });
 
@@ -278,9 +286,12 @@ for (const { version, Client } of clients) {
         const retry = request.headers.get('x-stainless-retry-count');
         events.push(`outer-before:${retry}`);
         assert.equal(context.options?.method, 'get');
-        assert.equal(context.options?.path, '/v1/sessions?beta=true');
+        assert.equal(context.options?.path, isV1 ? '/v1/sessions' : '/v1/sessions?beta=true');
         assert.equal(request.headers.get('anthropic-beta'), managedBetas[0]);
-        assert.equal(request.headers.get('x-api-key'), 'middleware-auth');
+        assert.equal(
+          isV1 ? request.headers.get('authorization') : request.headers.get('x-api-key'),
+          isV1 ? 'Bearer middleware-auth' : 'middleware-auth',
+        );
         const headers = new Headers(request.headers);
         headers.set('x-middleware-attempt', retry);
         const response = await next({ ...request, headers });
@@ -485,6 +496,19 @@ for (const { version, Client } of clients) {
     }), 'provider auth composes the Managed and OAuth capabilities exactly');
 
     for (const staticKind of ['apiKey', 'authToken']) {
+      if (isV1) {
+        assert.throws(
+          () => new Client({
+            apiKey: staticKind === 'apiKey' ? 'static-api' : null, // awaken-allow(secret):
+            authToken: staticKind === 'authToken' ? 'static-token' : null, // awaken-allow(secret):
+            credentials: async () => ({ token: 'must-not-be-used', expiresAt: null }), // awaken-allow(secret):
+            baseURL,
+          }),
+          /Pass at most one of/u,
+          `v1+ rejects combining ${staticKind} and credentials`,
+        );
+        continue;
+      }
       let shadowedProviderCalls = 0;
       let staticRequest;
       const staticClient = new Client({
@@ -629,6 +653,7 @@ for (const { version, Client } of clients) {
     // fails so the variance is consciously reclassified as a supported path.
     let setterCalls = 0;
     let fetches = 0;
+    let lastApiKey = null;
     const dynamic = new Client({
       apiKey: async () => {
         setterCalls += 1;
@@ -636,17 +661,26 @@ for (const { version, Client } of clients) {
       },
       baseURL,
       maxRetries: 0,
-      fetch: async () => {
+      fetch: async (input, init) => {
         fetches += 1;
+        const headers = new Request(input, init).headers;
+        lastApiKey = headers.get('authorization') ?? headers.get('x-api-key');
         return json({ data: [], has_more: false, next_page: null });
       },
     });
-    await assert.rejects(
-      () => dynamic.beta.sessions.list(),
-      (error) => error.constructor === Error
-        && /Could not resolve authentication method/u.test(error.message),
-    );
-    assert.equal(setterCalls, 0, 'the reviewed upstream runtime never invokes the declared setter');
-    assert.equal(fetches, 0, 'the upstream rejection cannot be attributed to an Awaken response');
+    if (isV1) {
+      assert.deepEqual((await dynamic.beta.sessions.list()).data, []);
+      assert.equal(setterCalls, 1, 'v1+ invokes the async apiKey setter');
+      assert.equal(fetches, 1);
+      assert.equal(lastApiKey, 'Bearer dynamic-api-key');
+    } else {
+      await assert.rejects(
+        () => dynamic.beta.sessions.list(),
+        (error) => error.constructor === Error
+          && /Could not resolve authentication method/u.test(error.message),
+      );
+      assert.equal(setterCalls, 0, 'the reviewed 0.x upstream runtime never invokes the declared setter');
+      assert.equal(fetches, 0, 'the upstream rejection cannot be attributed to an Awaken response');
+    }
   });
 }

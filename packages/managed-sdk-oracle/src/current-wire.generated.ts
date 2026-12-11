@@ -34,7 +34,14 @@ export const MANAGED_SESSION_EVENT_TYPES = [
   "user.interrupt",
   "user.message",
   "user.tool_confirmation",
-  "user.tool_result"
+  "user.tool_result",
+  "workflow_run.created",
+  "workflow_run.error",
+  "workflow_run.phase_ended",
+  "workflow_run.phase_started",
+  "workflow_run.status_ended",
+  "workflow_run.status_idle",
+  "workflow_run.status_running"
 ] as const;
 export const MANAGED_SESSION_PREVIEW_TYPES = [
   "event_delta",

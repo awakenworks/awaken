@@ -259,11 +259,22 @@ await withScenarioServer(
     );
     assert.equal((await oldClient.beta.models.retrieve(modelId)).id, modelId);
     assert.equal((await currentClient.beta.models.retrieve(modelId)).id, modelId);
-    assert.deepEqual(
-      latestModels,
-      currentModels,
-      `${current.version} Beta Models retains the ${changePoint.version} DTO`,
-    );
+    const latestMajor = Number(String(current.version).split('.')[0]);
+    if (Number.isFinite(latestMajor) && latestMajor >= 1) {
+      // SDK 1.18+ dropped `?beta=true` on `beta.models.*`, making its wire
+      // request identical to GA `GET /v1/models` (which omits `allowed_fallback_models`).
+      assert.deepEqual(
+        latestModels,
+        currentModels.map(({ allowed_fallback_models: _omitted, ...gaFields }) => gaFields),
+        `${current.version} Beta Models shares the exact GA wire projection after ?beta=true removal`,
+      );
+    } else {
+      assert.deepEqual(
+        latestModels,
+        currentModels,
+        `${current.version} Beta Models retains the ${changePoint.version} DTO`,
+      );
+    }
     assert.equal((await latestClient.beta.models.retrieve(modelId)).id, modelId);
     // M1 catalog offering exists after the shared Provider Connection setup;
     // M2 each official anchor, including a selected candidate, calls GA Models.

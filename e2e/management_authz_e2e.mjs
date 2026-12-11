@@ -47,7 +47,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import Anthropic from '@anthropic-ai/sdk';
-import { deploymentEnv, availablePort, spawnServer, stopServer, waitForPort, pass, startUpstream, realServerEnv } from './harness.mjs';
+import { deploymentEnv, availablePort, identityFilePath, readIdentityFile, spawnServer, stopServer, waitForPort, pass, startUpstream, realServerEnv } from './harness.mjs';
 
 const BETAS = ['managed-agents-2026-04-01'];
 const PORT = await availablePort(Number(process.env.E2E_PORT));
@@ -106,11 +106,11 @@ async function main() {
     // Scope is provisioned once by the platform and persisted beside the other
     // local control-plane state. Tests consume that authority; they never invent
     // or hard-code a workspace coordinate.
-    const workspace = fs.readFileSync(path.join(dir, 'platform-workspace-id'), 'utf8').trim();
+    const workspace = readIdentityFile(dir, 'platform-workspace-id');
     assert.ok(workspace.startsWith('workspace_local_'), `platform workspace: ${workspace}`);
 
     // The bootstrap contract: the admin token is on disk, owner-only.
-    const tokenPath = path.join(dir, 'admin-token');
+    const tokenPath = identityFilePath(dir, 'admin-token');
     const token = fs.readFileSync(tokenPath, 'utf8').trim();
     assert.ok(token.startsWith('sk-awaken-'), `bootstrap token shape: ${token.slice(0, 12)}…`);
     const tokenStat = fs.statSync(tokenPath);

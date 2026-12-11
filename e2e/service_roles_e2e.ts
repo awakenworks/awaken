@@ -12,7 +12,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { automatedAllInOneArgs } from './awaken_cli_args.mjs';
-import { initializeE2EInstallation, waitForPort } from './harness.mjs';
+import { initializeE2EInstallation, readIdentityFile, waitForPort } from './harness.mjs';
 // @ts-expect-error The shared Cargo artifact resolver is intentionally JavaScript.
 import { AWAKEN_BIN_ENV, cargoExecutable } from './cargo_binary.mjs';
 
@@ -181,10 +181,7 @@ async function main() {
     // Split-role continuity rule K5a: C10=the combined process published the
     // installation coordinate; E10=the later Server-mode Control pins that
     // exact value instead of inferring or replacing installation identity.
-    const expectedWorkspace = fs.readFileSync(
-      path.join(temp, 'data', 'platform-workspace-id'),
-      'utf8',
-    ).trim();
+    const expectedWorkspace = readIdentityFile(path.join(temp, 'data'), 'platform-workspace-id');
     fs.writeFileSync(path.join(configDir, 'config.toml'), [
       `data_dir = ${JSON.stringify(path.join(temp, 'data'))}`,
       `bind = ${JSON.stringify(`127.0.0.1:${PORT}`)}`,

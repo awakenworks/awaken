@@ -142,26 +142,100 @@ pub struct ExternalUserDetailsParams {
     pub reference_id: Option<Option<String>>,
 }
 
-/// `BetaUserProfile`.
+/// `UserProfile` / `BetaUserProfile` selected when no `user-profiles-*` beta
+/// header is sent (GA in SDK 1.18.0 / Python 2.18.0).
+#[derive(Debug, Clone, Serialize)]
+pub struct GaUserProfile {
+    pub id: String,
+    pub access_type: AccessType,
+    pub created_at: String,
+    pub enforcement_actions: Vec<serde_json::Value>,
+    pub enforcement_status: UserProfileEnforcementStatus,
+    pub external_user_details: ExternalUserDetails,
+    pub metadata: BTreeMap<String, String>,
+    pub name: Option<String>,
+    /// Present only when the `platform-efs-attestation-2026-11-05` beta header
+    /// is sent (`BetaUserProfile`); omitted on pure GA `UserProfile` responses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_attestations: Option<BTreeMap<String, PolicyAttestation>>,
+    pub programs: UserProfilePrograms,
+    #[serde(rename = "type")]
+    pub object_type: &'static str,
+    pub updated_at: String,
+}
+
+/// `BetaUserProfileEnforcementStatus` / `UserProfileEnforcementStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserProfileEnforcementStatus {
+    Unrestricted,
+    Pending,
+    Restricted,
+    Banned,
+}
+
+impl std::str::FromStr for UserProfileEnforcementStatus {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "unrestricted" => Ok(Self::Unrestricted),
+            "pending" => Ok(Self::Pending),
+            "restricted" => Ok(Self::Restricted),
+            "banned" => Ok(Self::Banned),
+            _ => Err(
+                "enforcement_status must be `unrestricted`, `pending`, `restricted`, or `banned`",
+            ),
+        }
+    }
+}
+
+/// `BetaUserProfilePrograms` / `UserProfilePrograms`.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct UserProfilePrograms {
+    pub cyber: Option<serde_json::Value>,
+    pub efs: Option<serde_json::Value>,
+}
+
+/// `BetaUserProfilePolicyAttestation`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PolicyAttestation {
+    List { eligibility_list_id: String },
+    Policy {},
+    Unspecified {},
+}
+
+/// `BetaUserProfilePolicyAttestationParams`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PolicyAttestationParams {
+    List { eligibility_list_id: String },
+    Policy {},
+}
+
+/// `BetaUserProfile` / `UserProfile`.
 ///
 /// The response is selected solely by the explicit beta capability carried on
-/// the request. The enum is untagged because both variants are official wire
-/// shapes, not an Awaken-owned discriminator.
+/// the request (or GA when no `user-profiles-*` beta header is sent). The enum
+/// is untagged because all three variants are official wire shapes, not an
+/// Awaken-owned discriminator.
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum UserProfile {
     Legacy(LegacyUserProfile),
     Current(CurrentUserProfile),
+    Ga(GaUserProfile),
 }
 
-/// `BetaUserProfileTrustGrant`.
+/// SDK: inline — `BetaUserProfile` (legacy `trust_grants` entry retained for pre-1.18.0 SDK compatibility).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TrustGrant {
     pub status: TrustGrantStatus,
 }
 
-/// SDK: inline — `BetaUserProfileTrustGrant.status`.
+/// SDK: inline — `BetaUserProfile` (legacy `trust_grants.*.status` retained for pre-1.18.0 SDK compatibility).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TrustGrantStatus {
@@ -186,8 +260,189 @@ pub struct UserProfileCreateParams {
     pub metadata: BTreeMap<String, String>,
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
+    pub policy_attestations: Option<BTreeMap<String, Option<PolicyAttestationParams>>>,
     #[serde(default, deserialize_with = "super::presence::optional_non_null")]
     pub relationship: Option<Relationship>,
+}
+
+/// `BetaDeletedUserProfile` / `DeletedUserProfile`.
+#[derive(Debug, Clone, Serialize)]
+pub struct DeletedUserProfile {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub object_type: &'static str,
+}
+
+/// `BetaUserProfileEnrollEndUserAction` / `UserProfileEnrollEndUserAction`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum UserProfileAction {
+    EnrollEndUser {},
+}
+
+/// `ActionURLCreateParams`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionUrlCreateParams {
+    pub action: UserProfileAction,
+}
+
+/// `BetaUserProfileActionURL` / `UserProfileActionURL`.
+#[derive(Debug, Clone, Serialize)]
+pub struct UserProfileActionUrl {
+    pub expires_at: String,
+    #[serde(rename = "type")]
+    pub object_type: &'static str,
+    pub url: String,
+}
+
+/// `BetaEligibilityListFile`.
+#[derive(Debug, Clone, Serialize)]
+pub struct EligibilityListFile {
+    pub sha256: String,
+    pub size_bytes: u64,
+}
+
+/// `BetaEligibilityList`.
+#[derive(Debug, Clone, Serialize)]
+pub struct EligibilityList {
+    pub id: String,
+    pub created_at: String,
+    pub file: EligibilityListFile,
+    pub policy: String,
+    #[serde(rename = "type")]
+    pub object_type: &'static str,
+}
+
+/// `BetaGoogleManagedBucketReference`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoogleManagedBucketReference {
+    pub bucket_name: String,
+    pub project_number: String,
+}
+
+/// `BetaGoogleManagedRetiredKey`.
+#[derive(Debug, Clone, Serialize)]
+pub struct GoogleManagedRetiredKey {
+    pub expires_at: String,
+    pub external_key_id: String,
+    pub region: String,
+}
+
+/// `BetaGoogleManagedRetiredBucket`.
+#[derive(Debug, Clone, Serialize)]
+pub struct GoogleManagedRetiredBucket {
+    pub bucket_name: String,
+    pub expires_at: String,
+    pub project_number: String,
+    pub region: String,
+}
+
+/// `BetaGoogleManagedCMEKRegionStatus`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum GoogleManagedCmekRegionStatus {
+    Active {
+        effective_external_key_id: Option<String>,
+        error: Option<String>,
+        last_checked_at: Option<String>,
+        validated_at: String,
+    },
+}
+
+/// `BetaGoogleManagedCMEKControl`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum GoogleManagedCmekControl {
+    Disabled {
+        retired_keys: Vec<GoogleManagedRetiredKey>,
+    },
+    Enabled {
+        external_key_ids: BTreeMap<String, String>,
+        retired_keys: Vec<GoogleManagedRetiredKey>,
+        status: BTreeMap<String, GoogleManagedCmekRegionStatus>,
+    },
+}
+
+/// `BetaGoogleManagedStorageBucket`.
+#[derive(Debug, Clone, Serialize)]
+pub struct GoogleManagedStorageBucket {
+    pub bucket_name: String,
+    pub kms_key_name: Option<String>,
+    pub location: Option<String>,
+    pub project_id: Option<String>,
+    pub project_number: String,
+}
+
+/// `BetaGoogleManagedStorageRegionStatus`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum GoogleManagedStorageRegionStatus {
+    Active {
+        effective_bucket: Option<GoogleManagedBucketReference>,
+        failed_checks: Vec<serde_json::Value>,
+        validated_at: String,
+    },
+}
+
+/// `BetaGoogleManagedStorageControl`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum GoogleManagedStorageControl {
+    Disabled {
+        retired_buckets: Vec<GoogleManagedRetiredBucket>,
+    },
+    Enabled {
+        buckets: BTreeMap<String, GoogleManagedStorageBucket>,
+        retired_buckets: Vec<GoogleManagedRetiredBucket>,
+        status: BTreeMap<String, GoogleManagedStorageRegionStatus>,
+    },
+}
+
+/// `BetaGoogleManagedDataControls`.
+#[derive(Debug, Clone, Serialize)]
+pub struct GoogleManagedDataControls {
+    pub bucket_label_value: String,
+    pub cmek: GoogleManagedCmekControl,
+    pub storage: GoogleManagedStorageControl,
+    #[serde(rename = "type")]
+    pub object_type: &'static str,
+    pub updated_at: String,
+    pub user_profile_id: String,
+}
+
+/// `BetaGoogleManagedCMEKControlParams`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GoogleManagedCmekControlParams {
+    Disabled {},
+    Enabled {
+        #[serde(default)]
+        external_key_ids: Option<BTreeMap<String, Option<String>>>,
+    },
+}
+
+/// `BetaGoogleManagedStorageControlParams`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GoogleManagedStorageControlParams {
+    Disabled {},
+    Enabled {
+        #[serde(default)]
+        buckets: Option<BTreeMap<String, Option<GoogleManagedBucketReference>>>,
+    },
+}
+
+/// `DataControlUpdateParams`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoogleManagedDataControlsUpdateParams {
+    #[serde(default)]
+    pub cmek: Option<GoogleManagedCmekControlParams>,
+    #[serde(default)]
+    pub storage: Option<GoogleManagedStorageControlParams>,
 }
 
 /// `BetaUserProfileEnrollmentURL` — the `POST .../enrollment_url` receipt: a
@@ -219,6 +474,8 @@ pub struct UserProfileUpdateParams {
     pub metadata: Option<BTreeMap<String, String>>,
     #[serde(default, deserialize_with = "super::presence::double_option")]
     pub name: Option<Option<String>>,
+    #[serde(default)]
+    pub policy_attestations: Option<BTreeMap<String, Option<PolicyAttestationParams>>>,
     #[serde(default, deserialize_with = "super::presence::double_option")]
     pub relationship: Option<Option<Relationship>>,
     /// Authorization-style trust grants. These are not GDPR consent grants.

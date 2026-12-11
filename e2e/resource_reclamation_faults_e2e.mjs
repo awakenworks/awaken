@@ -9,6 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   managedFileUploadForm,
+  skillsDirPath,
   spawnProduction,
   stopServer as stop,
   hardKillServer,
@@ -316,8 +317,7 @@ async function main() {
     await hardKillServer(server);
 
     const skillAggregate = path.join(
-      directory,
-      'skills',
+      skillsDirPath(directory),
       encoded(WORKSPACE),
       `${encoded(skillId)}.json`,
     );

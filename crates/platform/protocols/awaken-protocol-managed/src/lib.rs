@@ -38,8 +38,9 @@ pub mod tools;
 pub mod types;
 
 pub use common::headers::{
-    ANTHROPIC_API_VERSION, DREAMING_BETA, LEGACY_TUNNELS_BETA, MANAGED_BETA, MEMORY_BETA,
-    ManagedCapability, SKILLS_BETA, TUNNELS_BETA, USER_PROFILES_BETA, parse_idempotency_key_header,
+    ANTHROPIC_API_VERSION, DREAMING_BETA, GOOGLE_MANAGED_DATA_CONTROLS_BETA, LEGACY_TUNNELS_BETA,
+    MANAGED_BETA, MEMORY_BETA, ManagedCapability, PLATFORM_EFS_ATTESTATION_BETA, SKILLS_BETA,
+    TUNNELS_BETA, USER_PROFILES_BETA, parse_idempotency_key_header,
 };
 pub use common::with_managed_response_context;
 pub use common::with_managed_workspace_header;
@@ -106,4 +107,4 @@ pub(crate) use awaken_session_configuration_contract::resource as session_resour
 mod event_presentation;
 pub use event_presentation::HideSessionEventDefinitions;
 
-pub use common::api_version::managed_agent_page_response;
+pub use common::api_version::{managed_agent_page_response, managed_current_api_event_json};

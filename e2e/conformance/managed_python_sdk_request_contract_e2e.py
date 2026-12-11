@@ -49,6 +49,7 @@ KNOWN_NULL_QUERY_VARIANCES = frozenset({
     ("beta.skills.versions.list", "page"),
     ("beta.tunnels.certificates.list", "page"),
     ("beta.tunnels.list", "page"),
+    ("beta.user_profiles.eligibility_lists.list", "page"),
     ("beta.user_profiles.list", "page"),
     ("beta.vaults.credentials.list", "page"),
     ("beta.vaults.list", "page"),
@@ -57,6 +58,7 @@ KNOWN_NULL_QUERY_VARIANCES = frozenset({
     ("skills.list", "page"),
     ("skills.list", "source"),
     ("skills.versions.list", "page"),
+    ("user_profiles.list", "page"),
 })
 
 
@@ -383,9 +385,12 @@ async def exercise_current_query_parameters() -> None:
             }})
         assert len(requests) == 1, "Q1-Q4 exact request count"
         assert requests[0].extensions["timeout"]["read"] == 0.0, "Q5 zero is an explicit timeout"
-        assert parse_qs(requests[0].url.query.decode(), keep_blank_values=True) == {
-            "beta": ["true"], "empty": [""], "tag[]": ["", "next", "next"], "zero": ["0"], "false": ["false"],
-        }, "Q1-Q4 exact query values"
+        expected_query = {
+            "empty": [""], "tag[]": ["", "next", "next"], "zero": ["0"], "false": ["false"],
+        }
+        if int(anthropic.__version__.split(".", 1)[0]) < 2:
+            expected_query["beta"] = ["true"]
+        assert parse_qs(requests[0].url.query.decode(), keep_blank_values=True) == expected_query, "Q1-Q4 exact query values"
 
 
 async def exercise_client_header_parameters() -> None:
@@ -439,8 +444,8 @@ def main() -> None:
     contracts = Path(os.environ["AWAKEN_MANAGED_PYTHON_REQUEST_CONTRACTS"])
     bundle = json.loads(contracts.read_text(encoding="utf-8"))
     assert bundle["python_version"] == anthropic.__version__
-    assert bundle["operation_count"] == 127
-    assert len({witness["python_operation_id"] for witness in bundle["witnesses"]}) == 127
+    assert bundle["operation_count"] == 140
+    assert len({witness["python_operation_id"] for witness in bundle["witnesses"]}) == 140
     exercise_declaration_order_invariance()
     sync_invocations, sync_requests = exercise_sync(bundle)
     async_invocations, async_requests = asyncio.run(exercise_async(bundle))

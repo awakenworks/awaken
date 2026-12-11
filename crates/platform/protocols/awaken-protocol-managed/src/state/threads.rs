@@ -210,6 +210,7 @@ impl ManagedState {
             status: Self::thread_status(session.status),
             stats: None,
             usage: record.primary_thread_usage.clone(),
+            workflow_run_id: None,
         }
     }
 
@@ -241,6 +242,7 @@ impl ManagedState {
             status: SessionThreadStatus::Running,
             stats: None,
             usage: None,
+            workflow_run_id: None,
         }
     }
 

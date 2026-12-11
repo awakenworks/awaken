@@ -19,7 +19,8 @@
   "ga_resource_roots": [
     "files",
     "models",
-    "skills"
+    "skills",
+    "user-profiles"
   ],
   "managed_runtime_entrypoints": [
     "index.mjs",

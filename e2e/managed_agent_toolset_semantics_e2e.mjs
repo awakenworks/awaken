@@ -59,14 +59,14 @@ try {
 
   await assert.rejects(
     () => byName.bash.run({ command: 'sleep 5', timeout_ms: 20 }),
-    /timed out after 20ms/,
+    /timed out after (?:20ms|0\.02s)/,
   );
   const controller = new AbortController();
-  const aborted = byName.bash.run({ command: 'sleep 5' }, { signal: controller.signal });
+  const aborted = byName.bash.run({ command: 'sleep 5', restart: true }, { signal: controller.signal });
   setTimeout(() => controller.abort(), 20);
   await assert.rejects(aborted, /aborted/i);
   assert.equal(
-    await byName.bash.run({ command: 'printf recovered' }),
+    await byName.bash.run({ command: 'printf recovered', restart: true }),
     'recovered',
     'timeout/abort discard the poisoned shell and the next invocation is clean',
   );

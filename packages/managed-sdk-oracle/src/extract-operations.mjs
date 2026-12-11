@@ -36,8 +36,11 @@ function methodName(node) {
 function betaTokens(node) {
   const tokens = new Set();
   const visit = (candidate) => {
-    if (ts.isStringLiteralLike(candidate) && BETA_PATTERN.test(candidate.text)) {
-      tokens.add(candidate.text);
+    if (ts.isStringLiteralLike(candidate)) {
+      const parts = candidate.text.split(',').map((part) => part.trim());
+      if (parts.length > 0 && parts.every((part) => BETA_PATTERN.test(part))) {
+        for (const part of parts) tokens.add(part);
+      }
     }
     ts.forEachChild(candidate, visit);
   };

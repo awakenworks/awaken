@@ -23,6 +23,7 @@ import { automatedAllInOneArgs } from './awaken_cli_args.mjs';
 import {
   availablePort,
   cleanupFixtureTree,
+  dbFilePath,
   deploymentEnv,
   ensureProductionBuilt,
   hardKillServer,
@@ -610,8 +611,8 @@ async function main() {
     }, envA);
     await waitForPort(PORT_A, 60_000);
 
-    const registryDb = path.join(dataA, 'worker-registry.db');
-    const dispatchDb = path.join(dataA, 'dispatch.db');
+    const registryDb = dbFilePath(dataA, 'worker-registry.db');
+    const dispatchDb = dbFilePath(dataA, 'dispatch.db');
     await waitForValue(
       () => {
         const rows = sqliteRows(

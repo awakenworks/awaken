@@ -174,7 +174,6 @@ test('the current official SDK emits the official memory precondition and delete
   const remove = artifact.operations['beta.memoryStores.memories.delete'];
   const removeMaximal = remove.witnesses.find(({ id }) => id === 'maximal');
   assert.deepEqual(removeMaximal.query, [
-    ['beta', 'true'],
     ['expected_content_sha256', HEX64_WITNESS],
   ]);
   assert.deepEqual(removeMaximal.body, { kind: 'empty' });

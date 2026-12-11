@@ -604,7 +604,7 @@ impl ManagedAgentRepository for ConfigPlaneManagedAgentRepository {
             config.skills = typed_skills(skills.unwrap_or_default());
         }
         if let Some(multiagent) = params.multiagent {
-            config.multiagent = multiagent.map(typed_multiagent);
+            config.multiagent = multiagent.map(typed_multiagent).transpose()?.flatten();
         }
         if let Some(tools) = params.tools {
             let tools = tools.unwrap_or_default();

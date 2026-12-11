@@ -118,6 +118,48 @@ export function agentCardSecurityFingerprint(card) {
 // durable control-plane root. Tests must not resurrect the removed AWAKEN_MGMT_*
 // configuration path. HOME remains OS metadata; the product reads the one
 // authoritative ~/.awaken/config.toml below.
+export function identityFilePath(dataDir, filename) {
+  const v2 = path.join(dataDir, 'identity', filename);
+  if (fs.existsSync(v2)) return v2;
+  return path.join(dataDir, filename);
+}
+
+export function readIdentityFile(dataDir, filename) {
+  return fs.readFileSync(identityFilePath(dataDir, filename), 'utf8').trim();
+}
+
+const V2_STATE_DB_MAP = Object.freeze({
+  'sessions.db': 'sessions.db',
+  'environment_images.db': 'sessions.db',
+  'dispatch.db': 'dispatch.db',
+  'worker-registry.db': 'worker-registry.db',
+  'iam.sqlite': 'iam.sqlite',
+  'resources.db': 'resources.db',
+  'files.db': 'resources.db',
+  'memory_fs.db': 'resources.db',
+  'captured_content.db': 'captured_content.db',
+  'control.db': 'control.db',
+  'catalog.db': 'control.db',
+  'credential.db': 'control.db',
+  'config.db': 'control.db',
+  'admin.db': 'control.db',
+  'data_subject.db': 'control.db',
+  'environments.db': 'control.db',
+});
+
+export function dbFilePath(dataDir, filename) {
+  const mapped = V2_STATE_DB_MAP[filename] ?? filename;
+  const v2 = path.join(dataDir, 'state', mapped);
+  if (fs.existsSync(v2)) return v2;
+  return path.join(dataDir, filename);
+}
+
+export function skillsDirPath(dataDir) {
+  const v2 = path.join(dataDir, 'state', 'skills');
+  if (fs.existsSync(v2)) return v2;
+  return path.join(dataDir, 'skills');
+}
+
 export function deploymentEnv(
   dataDir,
   { identityMode, iamWorkspaces = [], controlSealKey, cloudIam, databases = {}, fields = {} } = {},

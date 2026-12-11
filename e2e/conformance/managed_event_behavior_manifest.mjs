@@ -87,6 +87,11 @@ export const EVENT_BEHAVIOR_RULES = Object.freeze([
     owner: 'crates/platform/protocols/awaken-protocol-managed/tests/streaming.rs',
     test: 'root_stream_immediately_projects_thread_live_observations_only',
   },
+  {
+    matches: /^workflow_run\.(created|error|phase_(started|ended)|status_(running|idle|ended))$/,
+    owner: 'crates/platform/protocols/awaken-protocol-managed/src/types/session.rs',
+    test: 'workflow_run_outbound_events_serialize_to_the_sdk_wire_shape',
+  },
 ]);
 
 export function eventBehaviorOwners(types, rules = EVENT_BEHAVIOR_RULES) {

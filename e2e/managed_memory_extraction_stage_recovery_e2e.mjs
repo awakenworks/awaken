@@ -19,6 +19,7 @@ import path from 'node:path';
 import Anthropic from '@anthropic-ai/sdk';
 import {
   cleanupFixtureTree,
+  dbFilePath,
   realServerEnv,
   scenarioMemoryStore,
   spawnServer,
@@ -187,7 +188,10 @@ async function main() {
     const initialReply = assistantText(initialObservation.delta);
     assert.match(initialReply, /staged recovery fact/u);
     await waitForValue(
-      () => fs.existsSync(database) ? extractionRows(database).length : 0,
+      () => {
+        const db = dbFilePath(STORE_DIR, 'sessions.db');
+        return fs.existsSync(db) ? extractionRows(db).length : 0;
+      },
       (count) => count === 1,
       'terminal commit to persist one extraction intent',
     );

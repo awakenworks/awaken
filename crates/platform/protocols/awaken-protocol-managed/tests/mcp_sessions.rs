@@ -2049,9 +2049,15 @@ async fn failing_complete_projection_fails_the_create_with_the_mapped_envelope()
             .expect("durable intent observed before Runtime I/O")
             .session_id
             .clone();
-        let read = call(&h.app, "GET", &format!("/v1/sessions/{failed_id}"), None)
-            .await
-            .expect(StatusCode::OK);
+        let (_headers, read) = call_with_headers(
+            &h.app,
+            "GET",
+            &format!("/v1/sessions/{failed_id}"),
+            None,
+            &[("anthropic-version", "2026-10-21")],
+        )
+        .await
+        .expect(StatusCode::OK);
         let failed = h
             .repo
             .get(&failed_id)

@@ -66,21 +66,9 @@ function userMessages(parsed) {
   );
 }
 
-function stripUntrustedEnvelope(raw) {
-  if (typeof raw !== 'string') return '';
-  const trimmed = raw.trim();
-  if (trimmed.startsWith('<untrusted_external_data ') && trimmed.endsWith('\n</untrusted_external_data>')) {
-    const headerEnd = trimmed.indexOf('>\n');
-    if (headerEnd !== -1) {
-      return trimmed.slice(headerEnd + 2, -'\n</untrusted_external_data>'.length);
-    }
-  }
-  return raw;
-}
-
 function lastUserText(parsed) {
   const users = userMessages(parsed);
-  return users.length ? stripUntrustedEnvelope(blockText(users[users.length - 1].content)) : '';
+  return users.length ? blockText(users[users.length - 1].content) : '';
 }
 
 function firstUserText(parsed) {
@@ -147,11 +135,16 @@ function currentRunToolResults(parsed) {
   return out;
 }
 
+function unwrapIsolationEnvelope(text) {
+  if (typeof text !== 'string') return text;
+  const match = /^\s*<untrusted_external_data\b[^>]*>\n?([\s\S]*?)\n?<\/untrusted_external_data>\s*$/u.exec(text);
+  return match ? match[1] : text;
+}
+
 function toolResultText(block) {
-  const raw = typeof block?.content === 'string'
-    ? block.content
-    : (block?.content ?? []).filter((b) => b.type === 'text').map((b) => b.text).join('');
-  return stripUntrustedEnvelope(raw);
+  if (typeof block?.content === 'string') return unwrapIsolationEnvelope(block.content);
+  const raw = (block?.content ?? []).filter((b) => b.type === 'text').map((b) => b.text).join('');
+  return unwrapIsolationEnvelope(raw);
 }
 
 function latestCoordinatedThreadId(parsed) {
@@ -244,7 +237,7 @@ function managedCoordinationReply(parsed, agentId, message) {
   // so this fake-provider port recognizes the stable text envelope produced by
   // SessionApplication. It must finish that report Run without issuing another
   // send, or one child completion recursively creates another child.
-  if (lastUserText(parsed).startsWith('Message from agent ')) {
+  if (unwrapIsolationEnvelope(lastUserText(parsed)).startsWith('Message from agent ')) {
     return text('coordination completed from child report');
   }
   const results = currentRunToolResults(parsed);

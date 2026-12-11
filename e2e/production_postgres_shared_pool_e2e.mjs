@@ -27,6 +27,7 @@ import {
   waitForPort,
   waitForSessionEventReceipt,
   waitForValue,
+  readIdentityFile,
 } from './harness.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -869,7 +870,7 @@ async function main() {
     try {
       await waitForPort(PORT_AUTHZ, 60_000, authzServer);
       const authzBase = `http://127.0.0.1:${PORT_AUTHZ}`;
-      const adminToken = fs.readFileSync(path.join(authzDir, 'admin-token'), 'utf8').trim();
+      const adminToken = readIdentityFile(authzDir, 'admin-token');
       const authHeaders = { authorization: `Bearer ${adminToken}` };
 
       for (const uri of [

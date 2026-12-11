@@ -39,7 +39,7 @@ const server = http.createServer(async (request, response) => {
   } else if (request.url.includes('reveal_token') || request.url.includes('rotate_token')) {
     response.setHeader('cache-control', 'no-store');
     response.end(JSON.stringify({ id: 'ttok_contract', type: 'tunnel_token', tunnel_token: 'secret' })); // awaken-allow(secret):
-  } else if (request.method === 'GET' && request.url.startsWith('/v1/tunnels?')) {
+  } else if (request.method === 'GET' && new URL(request.url, 'http://127.0.0.1').pathname === '/v1/tunnels') {
     response.end(JSON.stringify({ data: [tunnel], next_page: null }));
   } else {
     response.end(JSON.stringify(tunnel));

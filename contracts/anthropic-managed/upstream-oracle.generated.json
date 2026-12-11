@@ -22,6 +22,13 @@
         "beta.tunnels.retrieve",
         "beta.tunnels.revealToken",
         "beta.tunnels.rotateToken",
+        "beta.userProfiles.actionURLs.create",
+        "beta.userProfiles.delete",
+        "beta.userProfiles.eligibilityLists.download",
+        "beta.userProfiles.eligibilityLists.list",
+        "beta.userProfiles.eligibilityLists.retrieve",
+        "beta.userProfiles.providers.google.dataControls.retrieve",
+        "beta.userProfiles.providers.google.dataControls.update",
         "files.delete",
         "files.download",
         "files.list",
@@ -34,7 +41,13 @@
         "skills.versions.create",
         "skills.versions.delete",
         "skills.versions.list",
-        "skills.versions.retrieve"
+        "skills.versions.retrieve",
+        "userProfiles.actionURLs.create",
+        "userProfiles.create",
+        "userProfiles.delete",
+        "userProfiles.list",
+        "userProfiles.retrieve",
+        "userProfiles.update"
       ],
       "operation_fingerprint": "8bc30a783ba309bdce3e06789b4e81b6a6f16ecf4b6a7f6899da6395475f0278",
       "role": "oldest_supported",
@@ -50,6 +63,13 @@
       "managed_export_fingerprint": "226132be287dbd236fd4075432862169fdeea2de28f7bead06568beb0952c23d",
       "only_in_anchor": [],
       "only_in_current": [
+        "beta.userProfiles.actionURLs.create",
+        "beta.userProfiles.delete",
+        "beta.userProfiles.eligibilityLists.download",
+        "beta.userProfiles.eligibilityLists.list",
+        "beta.userProfiles.eligibilityLists.retrieve",
+        "beta.userProfiles.providers.google.dataControls.retrieve",
+        "beta.userProfiles.providers.google.dataControls.update",
         "files.delete",
         "files.download",
         "files.list",
@@ -62,7 +82,13 @@
         "skills.versions.create",
         "skills.versions.delete",
         "skills.versions.list",
-        "skills.versions.retrieve"
+        "skills.versions.retrieve",
+        "userProfiles.actionURLs.create",
+        "userProfiles.create",
+        "userProfiles.delete",
+        "userProfiles.list",
+        "userProfiles.retrieve",
+        "userProfiles.update"
       ],
       "operation_fingerprint": "27be4854aeec7f7a211fbd3eed32f54bb0e150760372c88b1ae495217c19207e",
       "role": "protocol_change_point",
@@ -77,7 +103,21 @@
       "managed_export_count": 33,
       "managed_export_fingerprint": "cbcede7282b8baebb0183c9cdc7a328e84d0bc97d25dcfe0133383454fcfe2e4",
       "only_in_anchor": [],
-      "only_in_current": [],
+      "only_in_current": [
+        "beta.userProfiles.actionURLs.create",
+        "beta.userProfiles.delete",
+        "beta.userProfiles.eligibilityLists.download",
+        "beta.userProfiles.eligibilityLists.list",
+        "beta.userProfiles.eligibilityLists.retrieve",
+        "beta.userProfiles.providers.google.dataControls.retrieve",
+        "beta.userProfiles.providers.google.dataControls.update",
+        "userProfiles.actionURLs.create",
+        "userProfiles.create",
+        "userProfiles.delete",
+        "userProfiles.list",
+        "userProfiles.retrieve",
+        "userProfiles.update"
+      ],
       "operation_fingerprint": "7a11ea378257bf52010d981b3720174ad76cfe2c320d4d04feba2603d117f334",
       "role": "beta_resource_projection_change_point",
       "runtime_file_count": 112,
@@ -86,25 +126,27 @@
       "version": "0.121.0"
     },
     {
-      "declaration_file_count": 59,
+      "declaration_file_count": 74,
       "id": "current",
       "managed_export_count": 32,
       "managed_export_fingerprint": "ccaa28658729c9ccab5ec52398847d0ea6cb8101381fe570899373b333d1c49d",
       "only_in_anchor": [],
       "only_in_current": [],
-      "operation_fingerprint": "701ee5399eb5cdc42aaa4606904862d73bed85a39de5e1fa5f1e9feb28050f8c",
+      "operation_fingerprint": "cc107bce78d72ece5f836882d619b1700c82dfa6ed396426d011839b39f30655",
       "role": "current_oracle",
-      "runtime_file_count": 114,
-      "runtime_fingerprint": "531d67db05d70ffb01e46d09eb9b42eef2760a7c9d6f75e3d1879491764a8b4f",
-      "type_fingerprint": "aea7cde990d0e3542ae40fbb7f5c7020c378c3902f3ee131f5129339fc1814f5",
-      "version": "0.132.1"
+      "runtime_file_count": 145,
+      "runtime_fingerprint": "3f7f4c2c6c02e41874658c32d448c2095483b49fe3279656794db9dada2e833d",
+      "type_fingerprint": "78bf695ffe9d2772f87df872c837292c060fac09b126b06dc503d0101a234383",
+      "version": "1.18.0"
     }
   ],
   "current": {
-    "declaration_file_count": 59,
+    "declaration_file_count": 74,
     "declared_types": [
       "AbstractPage",
       "AccumulatedEvent",
+      "ActionURLCreateParams",
+      "ActionURLs",
       "AgentArchiveParams",
       "AgentCreateParams",
       "AgentListParams",
@@ -122,8 +164,10 @@
       "BetaDeletedFile",
       "BetaDeletedSkill",
       "BetaDeletedSkillVersion",
+      "BetaDeletedUserProfile",
       "BetaDream",
       "BetaDreamError",
+      "BetaDreamErrorObject",
       "BetaDreamInput",
       "BetaDreamMemoryStoreInput",
       "BetaDreamMemoryStoreOutput",
@@ -134,24 +178,80 @@
       "BetaDreamStatus",
       "BetaDreamUsage",
       "BetaDreamingError",
+      "BetaDreamingErrorObject",
       "BetaDreamsPageCursor",
       "BetaEffortCapability",
+      "BetaEligibilityList",
+      "BetaEligibilityListFile",
+      "BetaEligibilityListFileRetiredError",
+      "BetaEligibilityListFileRetiredErrorDetails",
+      "BetaEligibilityListNotFoundError",
+      "BetaEligibilityListNotFoundErrorDetails",
+      "BetaEligibilityListsPageCursor",
       "BetaEnvironment",
+      "BetaEnvironmentArchivedError",
+      "BetaEnvironmentArchivedErrorDetails",
+      "BetaEnvironmentCreateDisabledError",
+      "BetaEnvironmentCreateDisabledErrorDetails",
       "BetaEnvironmentDeleteResponse",
+      "BetaEnvironmentNotFoundError",
+      "BetaEnvironmentNotFoundErrorDetails",
+      "BetaEnvironmentUpdateDisabledError",
+      "BetaEnvironmentUpdateDisabledErrorDetails",
       "BetaEnvironmentsPageCursor",
       "BetaFileMetadata",
       "BetaFileMetadataPageCursor",
       "BetaFileScope",
+      "BetaGoogleManagedBucketReference",
+      "BetaGoogleManagedCMEKControl",
+      "BetaGoogleManagedCMEKControlParams",
+      "BetaGoogleManagedCMEKDisabled",
+      "BetaGoogleManagedCMEKDisabledParams",
+      "BetaGoogleManagedCMEKEnabled",
+      "BetaGoogleManagedCMEKEnabledParams",
+      "BetaGoogleManagedCMEKRegionActive",
+      "BetaGoogleManagedCMEKRegionFailed",
+      "BetaGoogleManagedCMEKRegionNotConfigured",
+      "BetaGoogleManagedCMEKRegionPending",
+      "BetaGoogleManagedCMEKRegionStatus",
+      "BetaGoogleManagedCMEKRegionSuspended",
+      "BetaGoogleManagedDataControls",
+      "BetaGoogleManagedRetiredBucket",
+      "BetaGoogleManagedRetiredKey",
+      "BetaGoogleManagedStorageBucket",
+      "BetaGoogleManagedStorageControl",
+      "BetaGoogleManagedStorageControlParams",
+      "BetaGoogleManagedStorageDisabled",
+      "BetaGoogleManagedStorageDisabledParams",
+      "BetaGoogleManagedStorageEnabled",
+      "BetaGoogleManagedStorageEnabledParams",
+      "BetaGoogleManagedStorageFailedCheck",
+      "BetaGoogleManagedStorageRegionActive",
+      "BetaGoogleManagedStorageRegionFailed",
+      "BetaGoogleManagedStorageRegionNotConfigured",
+      "BetaGoogleManagedStorageRegionPending",
+      "BetaGoogleManagedStorageRegionStatus",
+      "BetaGoogleManagedStorageRegionSuspended",
       "BetaHealthCheckWorkData",
+      "BetaHeartbeatPreconditionFailedError",
+      "BetaHeartbeatPreconditionFailedErrorDetails",
+      "BetaInvalidConfigTypeChangeError",
+      "BetaInvalidConfigTypeChangeErrorDetails",
+      "BetaInvalidMetadataError",
+      "BetaInvalidMetadataErrorDetails",
       "BetaLimitedNetwork",
       "BetaLimitedNetworkParams",
       "BetaManagedAgentsAPIActor",
+      "BetaManagedAgentsAWSRoleExecutionIdentity",
+      "BetaManagedAgentsAWSRoleExecutionIdentityParams",
       "BetaManagedAgentsActor",
       "BetaManagedAgentsAdvisor",
       "BetaManagedAgentsAdvisorParams",
       "BetaManagedAgentsAgent",
       "BetaManagedAgentsAgentArchivedDeploymentPausedReasonError",
+      "BetaManagedAgentsAgentArchivedDeploymentPausedReasonErrorObject",
       "BetaManagedAgentsAgentArchivedRunError",
+      "BetaManagedAgentsAgentArchivedRunErrorObject",
       "BetaManagedAgentsAgentAutoEvaluatedPermission",
       "BetaManagedAgentsAgentAutoEvaluatedPermissionAllow",
       "BetaManagedAgentsAgentAutoEvaluatedPermissionAsk",
@@ -199,14 +299,19 @@
       "BetaManagedAgentsBashToolConfig",
       "BetaManagedAgentsBashToolConfigParams",
       "BetaManagedAgentsBillingError",
+      "BetaManagedAgentsBillingErrorObject",
       "BetaManagedAgentsBranchCheckout",
       "BetaManagedAgentsBudgetLimit",
       "BetaManagedAgentsCacheCreationUsage",
       "BetaManagedAgentsCommitCheckout",
+      "BetaManagedAgentsCompactionLimitReachedError",
+      "BetaManagedAgentsCompactionLimitReachedErrorObject",
       "BetaManagedAgentsConflictError",
+      "BetaManagedAgentsConflictErrorObject",
       "BetaManagedAgentsContentSha256Precondition",
       "BetaManagedAgentsCredential",
       "BetaManagedAgentsCredentialHostUnreachableError",
+      "BetaManagedAgentsCredentialHostUnreachableErrorObject",
       "BetaManagedAgentsCredentialNetworkingParams",
       "BetaManagedAgentsCredentialValidation",
       "BetaManagedAgentsCredentialValidationStatus",
@@ -232,6 +337,7 @@
       "BetaManagedAgentsDeploymentInitialEventParams",
       "BetaManagedAgentsDeploymentPausedReason",
       "BetaManagedAgentsDeploymentPausedReasonError",
+      "BetaManagedAgentsDeploymentPausedReasonErrorObject",
       "BetaManagedAgentsDeploymentRun",
       "BetaManagedAgentsDeploymentRunsPageCursor",
       "BetaManagedAgentsDeploymentStatus",
@@ -248,19 +354,28 @@
       "BetaManagedAgentsEffortMedium",
       "BetaManagedAgentsEffortXhigh",
       "BetaManagedAgentsEnvironmentArchivedDeploymentPausedReasonError",
+      "BetaManagedAgentsEnvironmentArchivedDeploymentPausedReasonErrorObject",
       "BetaManagedAgentsEnvironmentArchivedRunError",
+      "BetaManagedAgentsEnvironmentArchivedRunErrorObject",
       "BetaManagedAgentsEnvironmentNotFoundDeploymentPausedReasonError",
+      "BetaManagedAgentsEnvironmentNotFoundDeploymentPausedReasonErrorObject",
       "BetaManagedAgentsEnvironmentNotFoundRunError",
+      "BetaManagedAgentsEnvironmentNotFoundRunErrorObject",
       "BetaManagedAgentsEnvironmentVariableAuthResponse",
       "BetaManagedAgentsEnvironmentVariableCreateParams",
       "BetaManagedAgentsEnvironmentVariableUpdateParams",
       "BetaManagedAgentsError",
       "BetaManagedAgentsErrorDeploymentPausedReason",
+      "BetaManagedAgentsErrorObject",
       "BetaManagedAgentsEventParams",
+      "BetaManagedAgentsExecutionIdentity",
+      "BetaManagedAgentsExecutionIdentityParams",
       "BetaManagedAgentsFileDocumentSource",
       "BetaManagedAgentsFileImageSource",
       "BetaManagedAgentsFileNotFoundDeploymentPausedReasonError",
+      "BetaManagedAgentsFileNotFoundDeploymentPausedReasonErrorObject",
       "BetaManagedAgentsFileNotFoundRunError",
+      "BetaManagedAgentsFileNotFoundRunErrorObject",
       "BetaManagedAgentsFileResource",
       "BetaManagedAgentsFileResourceConfig",
       "BetaManagedAgentsFileResourceParams",
@@ -277,12 +392,17 @@
       "BetaManagedAgentsInjectionLocationParams",
       "BetaManagedAgentsInjectionLocationResponse",
       "BetaManagedAgentsInjectionLocationUpdateParams",
+      "BetaManagedAgentsInlineAgent",
       "BetaManagedAgentsLimitedCredentialNetworkingParams",
       "BetaManagedAgentsLimitedCredentialNetworkingResponse",
       "BetaManagedAgentsMCPAuthenticationFailedError",
+      "BetaManagedAgentsMCPAuthenticationFailedErrorObject",
       "BetaManagedAgentsMCPConnectionFailedError",
+      "BetaManagedAgentsMCPConnectionFailedErrorObject",
       "BetaManagedAgentsMCPEgressBlockedDeploymentPausedReasonError",
+      "BetaManagedAgentsMCPEgressBlockedDeploymentPausedReasonErrorObject",
       "BetaManagedAgentsMCPEgressBlockedRunError",
+      "BetaManagedAgentsMCPEgressBlockedRunErrorObject",
       "BetaManagedAgentsMCPOAuthAuthResponse",
       "BetaManagedAgentsMCPOAuthCreateParams",
       "BetaManagedAgentsMCPOAuthRefreshParams",
@@ -299,15 +419,21 @@
       "BetaManagedAgentsMCPToolsetParams",
       "BetaManagedAgentsManualDeploymentPausedReason",
       "BetaManagedAgentsManualTriggerContext",
+      "BetaManagedAgentsMaxWorkflowRunsWorkflowRunError",
+      "BetaManagedAgentsMaxWorkflowRunsWorkflowRunErrorObject",
       "BetaManagedAgentsMemory",
       "BetaManagedAgentsMemoryListItem",
       "BetaManagedAgentsMemoryListItemsPageCursor",
       "BetaManagedAgentsMemoryPathConflictError",
+      "BetaManagedAgentsMemoryPathConflictErrorObject",
       "BetaManagedAgentsMemoryPreconditionFailedError",
+      "BetaManagedAgentsMemoryPreconditionFailedErrorObject",
       "BetaManagedAgentsMemoryPrefix",
       "BetaManagedAgentsMemoryStore",
       "BetaManagedAgentsMemoryStoreArchivedDeploymentPausedReasonError",
+      "BetaManagedAgentsMemoryStoreArchivedDeploymentPausedReasonErrorObject",
       "BetaManagedAgentsMemoryStoreArchivedRunError",
+      "BetaManagedAgentsMemoryStoreArchivedRunErrorObject",
       "BetaManagedAgentsMemoryStoreResource",
       "BetaManagedAgentsMemoryStoreResourceConfig",
       "BetaManagedAgentsMemoryStoreResourceParam",
@@ -320,29 +446,68 @@
       "BetaManagedAgentsModelConfig",
       "BetaManagedAgentsModelConfigParams",
       "BetaManagedAgentsModelOverloadedError",
+      "BetaManagedAgentsModelOverloadedErrorObject",
       "BetaManagedAgentsModelRateLimitedError",
+      "BetaManagedAgentsModelRateLimitedErrorObject",
       "BetaManagedAgentsModelRequestFailedError",
+      "BetaManagedAgentsModelRequestFailedErrorObject",
       "BetaManagedAgentsMultiagent",
+      "BetaManagedAgentsMultiagent20261001",
+      "BetaManagedAgentsMultiagent20261001Params",
+      "BetaManagedAgentsMultiagentAdvisor",
+      "BetaManagedAgentsMultiagentAdvisorDisabled",
+      "BetaManagedAgentsMultiagentAdvisorDisabledParams",
+      "BetaManagedAgentsMultiagentAdvisorEnabled",
+      "BetaManagedAgentsMultiagentAdvisorEnabledParams",
+      "BetaManagedAgentsMultiagentAdvisorParams",
       "BetaManagedAgentsMultiagentCoordinator",
       "BetaManagedAgentsMultiagentCoordinatorParams",
+      "BetaManagedAgentsMultiagentInlineAgents",
+      "BetaManagedAgentsMultiagentInlineAgentsDisabled",
+      "BetaManagedAgentsMultiagentInlineAgentsDisabledParams",
+      "BetaManagedAgentsMultiagentInlineAgentsEnabled",
+      "BetaManagedAgentsMultiagentInlineAgentsEnabledParams",
+      "BetaManagedAgentsMultiagentInlineAgentsParams",
       "BetaManagedAgentsMultiagentParams",
+      "BetaManagedAgentsMultiagentPredefinedAgentParams",
       "BetaManagedAgentsMultiagentRosterEntryParams",
       "BetaManagedAgentsMultiagentSelfParams",
+      "BetaManagedAgentsMultiagentSubagents",
+      "BetaManagedAgentsMultiagentSubagentsDisabled",
+      "BetaManagedAgentsMultiagentSubagentsDisabledParams",
+      "BetaManagedAgentsMultiagentSubagentsEnabled",
+      "BetaManagedAgentsMultiagentSubagentsEnabledParams",
+      "BetaManagedAgentsMultiagentSubagentsParams",
+      "BetaManagedAgentsMultiagentWorkflows",
+      "BetaManagedAgentsMultiagentWorkflowsDisabled",
+      "BetaManagedAgentsMultiagentWorkflowsDisabledParams",
+      "BetaManagedAgentsMultiagentWorkflowsEnabled",
+      "BetaManagedAgentsMultiagentWorkflowsEnabledParams",
+      "BetaManagedAgentsMultiagentWorkflowsParams",
       "BetaManagedAgentsOrganizationDisabledDeploymentPausedReasonError",
+      "BetaManagedAgentsOrganizationDisabledDeploymentPausedReasonErrorObject",
       "BetaManagedAgentsOrganizationDisabledRunError",
+      "BetaManagedAgentsOrganizationDisabledRunErrorObject",
       "BetaManagedAgentsOutcomeEvaluationResource",
       "BetaManagedAgentsPlainTextDocumentSource",
       "BetaManagedAgentsPrecondition",
+      "BetaManagedAgentsProgramWorkflowRunError",
+      "BetaManagedAgentsProgramWorkflowRunErrorObject",
       "BetaManagedAgentsReadToolConfig",
       "BetaManagedAgentsReadToolConfigParams",
       "BetaManagedAgentsRedactedBlock",
       "BetaManagedAgentsRefreshHTTPResponse",
       "BetaManagedAgentsRefreshObject",
       "BetaManagedAgentsRepositoryAuthenticationError",
+      "BetaManagedAgentsRepositoryAuthenticationErrorObject",
       "BetaManagedAgentsRepositoryCheckoutError",
+      "BetaManagedAgentsRepositoryCheckoutErrorObject",
       "BetaManagedAgentsRepositoryCloneError",
+      "BetaManagedAgentsRepositoryCloneErrorObject",
       "BetaManagedAgentsRepositoryForbiddenError",
+      "BetaManagedAgentsRepositoryForbiddenErrorObject",
       "BetaManagedAgentsRepositoryNotFoundError",
+      "BetaManagedAgentsRepositoryNotFoundErrorObject",
       "BetaManagedAgentsRetryStatusExhausted",
       "BetaManagedAgentsRetryStatusRetrying",
       "BetaManagedAgentsRetryStatusTerminal",
@@ -353,31 +518,45 @@
       "BetaManagedAgentsSearchResultCitations",
       "BetaManagedAgentsSearchResultContent",
       "BetaManagedAgentsSelfHostedResourcesUnsupportedDeploymentPausedReasonError",
+      "BetaManagedAgentsSelfHostedResourcesUnsupportedDeploymentPausedReasonErrorObject",
       "BetaManagedAgentsSelfHostedResourcesUnsupportedRunError",
+      "BetaManagedAgentsSelfHostedResourcesUnsupportedRunErrorObject",
       "BetaManagedAgentsSendSessionEvents",
       "BetaManagedAgentsServerToolUsage",
       "BetaManagedAgentsServiceAccountActor",
+      "BetaManagedAgentsServiceAccountExecutionIdentity",
+      "BetaManagedAgentsServiceAccountExecutionIdentityParams",
       "BetaManagedAgentsSession",
       "BetaManagedAgentsSessionActor",
       "BetaManagedAgentsSessionAgent",
       "BetaManagedAgentsSessionAgentUpdate",
       "BetaManagedAgentsSessionBudgetReached",
       "BetaManagedAgentsSessionCreationRejectedRunError",
+      "BetaManagedAgentsSessionCreationRejectedRunErrorObject",
       "BetaManagedAgentsSessionDeletedEvent",
       "BetaManagedAgentsSessionEndTurn",
       "BetaManagedAgentsSessionErrorEvent",
       "BetaManagedAgentsSessionEvent",
       "BetaManagedAgentsSessionEventType",
       "BetaManagedAgentsSessionEventsPageCursor",
+      "BetaManagedAgentsSessionMultiagent",
+      "BetaManagedAgentsSessionMultiagent20261001",
       "BetaManagedAgentsSessionMultiagentCoordinator",
+      "BetaManagedAgentsSessionMultiagentSubagents",
+      "BetaManagedAgentsSessionMultiagentSubagentsEnabled",
+      "BetaManagedAgentsSessionMultiagentWorkflows",
+      "BetaManagedAgentsSessionMultiagentWorkflowsEnabled",
       "BetaManagedAgentsSessionRateLimitedRunError",
+      "BetaManagedAgentsSessionRateLimitedRunErrorObject",
       "BetaManagedAgentsSessionRefusal",
       "BetaManagedAgentsSessionRefusalStopDetails",
       "BetaManagedAgentsSessionRequiresAction",
       "BetaManagedAgentsSessionResource",
       "BetaManagedAgentsSessionResourceConfig",
       "BetaManagedAgentsSessionResourceNotFoundDeploymentPausedReasonError",
+      "BetaManagedAgentsSessionResourceNotFoundDeploymentPausedReasonErrorObject",
       "BetaManagedAgentsSessionResourceNotFoundRunError",
+      "BetaManagedAgentsSessionResourceNotFoundRunErrorObject",
       "BetaManagedAgentsSessionResourcesPageCursor",
       "BetaManagedAgentsSessionRetriesExhausted",
       "BetaManagedAgentsSessionStats",
@@ -402,7 +581,9 @@
       "BetaManagedAgentsSessionUsageSnapshot",
       "BetaManagedAgentsSessionsBidirectionalPageCursor",
       "BetaManagedAgentsSkillNotFoundDeploymentPausedReasonError",
+      "BetaManagedAgentsSkillNotFoundDeploymentPausedReasonErrorObject",
       "BetaManagedAgentsSkillNotFoundRunError",
+      "BetaManagedAgentsSkillNotFoundRunErrorObject",
       "BetaManagedAgentsSkillParams",
       "BetaManagedAgentsSpanModelRequestEndEvent",
       "BetaManagedAgentsSpanModelRequestStartEvent",
@@ -423,6 +604,10 @@
       "BetaManagedAgentsTextBlock",
       "BetaManagedAgentsTextRubric",
       "BetaManagedAgentsTextRubricParams",
+      "BetaManagedAgentsThreadLimitWorkflowRunError",
+      "BetaManagedAgentsThreadLimitWorkflowRunErrorObject",
+      "BetaManagedAgentsTimeoutWorkflowRunError",
+      "BetaManagedAgentsTimeoutWorkflowRunErrorObject",
       "BetaManagedAgentsTokenEndpointAuthBasicParam",
       "BetaManagedAgentsTokenEndpointAuthBasicResponse",
       "BetaManagedAgentsTokenEndpointAuthBasicUpdateParam",
@@ -431,14 +616,21 @@
       "BetaManagedAgentsTokenEndpointAuthPostParam",
       "BetaManagedAgentsTokenEndpointAuthPostResponse",
       "BetaManagedAgentsTokenEndpointAuthPostUpdateParam",
+      "BetaManagedAgentsToolUseLimitReachedError",
+      "BetaManagedAgentsToolUseLimitReachedErrorObject",
       "BetaManagedAgentsTriggerContext",
       "BetaManagedAgentsTriggerType",
       "BetaManagedAgentsURLDocumentSource",
       "BetaManagedAgentsURLImageSource",
       "BetaManagedAgentsURLMCPServerParams",
       "BetaManagedAgentsUnknownDeploymentPausedReasonError",
+      "BetaManagedAgentsUnknownDeploymentPausedReasonErrorObject",
       "BetaManagedAgentsUnknownError",
+      "BetaManagedAgentsUnknownErrorObject",
       "BetaManagedAgentsUnknownRunError",
+      "BetaManagedAgentsUnknownRunErrorObject",
+      "BetaManagedAgentsUnknownWorkflowRunError",
+      "BetaManagedAgentsUnknownWorkflowRunErrorObject",
       "BetaManagedAgentsUnrestrictedCredentialNetworkingParams",
       "BetaManagedAgentsUnrestrictedCredentialNetworkingResponse",
       "BetaManagedAgentsUserActor",
@@ -457,9 +649,13 @@
       "BetaManagedAgentsUserToolResultEventParams",
       "BetaManagedAgentsVault",
       "BetaManagedAgentsVaultArchivedDeploymentPausedReasonError",
+      "BetaManagedAgentsVaultArchivedDeploymentPausedReasonErrorObject",
       "BetaManagedAgentsVaultArchivedRunError",
+      "BetaManagedAgentsVaultArchivedRunErrorObject",
       "BetaManagedAgentsVaultNotFoundDeploymentPausedReasonError",
+      "BetaManagedAgentsVaultNotFoundDeploymentPausedReasonErrorObject",
       "BetaManagedAgentsVaultNotFoundRunError",
+      "BetaManagedAgentsVaultNotFoundRunErrorObject",
       "BetaManagedAgentsVaultsPageCursor",
       "BetaManagedAgentsWebFetchToolConfig",
       "BetaManagedAgentsWebFetchToolConfigParams",
@@ -477,8 +673,25 @@
       "BetaManagedAgentsWebFetchURLSourcesParams",
       "BetaManagedAgentsWebSearchToolConfig",
       "BetaManagedAgentsWebSearchToolConfigParams",
+      "BetaManagedAgentsWorkflowRunCreatedEvent",
+      "BetaManagedAgentsWorkflowRunError",
+      "BetaManagedAgentsWorkflowRunErrorEvent",
+      "BetaManagedAgentsWorkflowRunErrorObject",
+      "BetaManagedAgentsWorkflowRunPhase",
+      "BetaManagedAgentsWorkflowRunPhaseEndedEvent",
+      "BetaManagedAgentsWorkflowRunPhaseStartedEvent",
+      "BetaManagedAgentsWorkflowRunResult",
+      "BetaManagedAgentsWorkflowRunResultCompleted",
+      "BetaManagedAgentsWorkflowRunResultError",
+      "BetaManagedAgentsWorkflowRunResultErrorObject",
+      "BetaManagedAgentsWorkflowRunResultStopped",
+      "BetaManagedAgentsWorkflowRunStatusEndedEvent",
+      "BetaManagedAgentsWorkflowRunStatusIdleEvent",
+      "BetaManagedAgentsWorkflowRunStatusRunningEvent",
       "BetaManagedAgentsWorkspaceArchivedDeploymentPausedReasonError",
+      "BetaManagedAgentsWorkspaceArchivedDeploymentPausedReasonErrorObject",
       "BetaManagedAgentsWorkspaceArchivedRunError",
+      "BetaManagedAgentsWorkspaceArchivedRunErrorObject",
       "BetaManagedAgentsWriteToolConfig",
       "BetaManagedAgentsWriteToolConfigParams",
       "BetaModelCapabilities",
@@ -507,6 +720,7 @@
       "BetaSkillVersionsPageCursor",
       "BetaSkillsPageCursor",
       "BetaTargetStoreHeldError",
+      "BetaTargetStoreHeldErrorObject",
       "BetaThinkingCapability",
       "BetaThinkingTypes",
       "BetaTunnel",
@@ -516,10 +730,29 @@
       "BetaTunnelsPageCursor",
       "BetaUnrestrictedNetwork",
       "BetaUserProfile",
+      "BetaUserProfileActionURL",
+      "BetaUserProfileCyberProgram",
+      "BetaUserProfileCyberRequirements",
+      "BetaUserProfileCyberTier",
+      "BetaUserProfileEfsFeature",
+      "BetaUserProfileEfsProgram",
+      "BetaUserProfileEnforcementAction",
+      "BetaUserProfileEnforcementActionBan",
+      "BetaUserProfileEnforcementActionNextStep",
+      "BetaUserProfileEnforcementActionReason",
+      "BetaUserProfileEnforcementActionRestriction",
+      "BetaUserProfileEnforcementStatus",
+      "BetaUserProfileEnrollEndUserAction",
       "BetaUserProfileEnrollmentURL",
       "BetaUserProfileExternalUserDetails",
       "BetaUserProfileExternalUserDetailsParams",
-      "BetaUserProfileTrustGrant",
+      "BetaUserProfilePolicyAttestation",
+      "BetaUserProfilePolicyAttestationDefinition",
+      "BetaUserProfilePolicyAttestationListMatch",
+      "BetaUserProfilePolicyAttestationParams",
+      "BetaUserProfilePolicyAttestationUnspecified",
+      "BetaUserProfileProgramStatus",
+      "BetaUserProfilePrograms",
       "BetaUserProfilesPageCursor",
       "BetaWebhookAgentArchivedEventData",
       "BetaWebhookAgentCreatedEventData",
@@ -540,6 +773,10 @@
       "BetaWebhookEnvironmentUpdatedEventData",
       "BetaWebhookEvent",
       "BetaWebhookEventData",
+      "BetaWebhookExternalKeyFailedEventData",
+      "BetaWebhookExternalKeyRecoveredEventData",
+      "BetaWebhookExternalStorageFailedEventData",
+      "BetaWebhookExternalStorageRecoveredEventData",
       "BetaWebhookMemoryStoreArchivedEventData",
       "BetaWebhookMemoryStoreCreatedEventData",
       "BetaWebhookMemoryStoreDeletedEventData",
@@ -560,6 +797,9 @@
       "BetaWebhookSessionThreadIdledEventData",
       "BetaWebhookSessionThreadTerminatedEventData",
       "BetaWebhookSessionUpdatedEventData",
+      "BetaWebhookUserProfileEnforcementActionOpenedEventData",
+      "BetaWebhookUserProfileEnforcementActionResolvedEventData",
+      "BetaWebhookUserProfileProgramStatusUpdatedEventData",
       "BetaWebhookVaultArchivedEventData",
       "BetaWebhookVaultCreatedEventData",
       "BetaWebhookVaultCredentialArchivedEventData",
@@ -567,6 +807,7 @@
       "BetaWebhookVaultCredentialDeletedEventData",
       "BetaWebhookVaultCredentialRefreshFailedEventData",
       "BetaWebhookVaultDeletedEventData",
+      "BetaWorkLeaseState",
       "BetaWorkSecret",
       "BidirectionalPageCursor",
       "BidirectionalPageCursorParams",
@@ -589,9 +830,13 @@
       "DEFAULT_MEMORY_SYNC_INTERVAL_MS",
       "DELETE_CORROBORATION_MS",
       "DIR_CREATE_MODE",
+      "DataControlRetrieveParams",
+      "DataControlUpdateParams",
+      "DataControls",
       "DeletedFile",
       "DeletedSkill",
       "DeletedSkillVersion",
+      "DeletedUserProfile",
       "DeploymentArchiveParams",
       "DeploymentCreateParams",
       "DeploymentListParams",
@@ -611,6 +856,10 @@
       "DreamRetrieveParams",
       "Dreams",
       "EffortCapability",
+      "EligibilityListDownloadParams",
+      "EligibilityListListParams",
+      "EligibilityListRetrieveParams",
+      "EligibilityLists",
       "EnvironmentArchiveParams",
       "EnvironmentCreateParams",
       "EnvironmentDeleteParams",
@@ -628,12 +877,17 @@
       "FILE_CREATE_MODE",
       "FileDeleteParams",
       "FileDownloadParams",
+      "FileExpiredError",
+      "FileExpiredErrorDetails",
       "FileListParams",
       "FileMetadata",
       "FileMetadataPageCursor",
+      "FileNotDownloadableError",
+      "FileNotDownloadableErrorDetails",
       "FileRetrieveMetadataParams",
       "FileUploadParams",
       "Files",
+      "Google",
       "HandleItemOptions",
       "MARKER_PATH",
       "MEMORY_FLUSH_TIMEOUT_MS",
@@ -672,6 +926,10 @@
       "PagePromise",
       "PageRequestOptions",
       "PageResponse",
+      "Providers",
+      "ReportPageCursor",
+      "ReportPageCursorParams",
+      "ReportPageCursorResponse",
       "ResourceAddParams",
       "ResourceDeleteParams",
       "ResourceListParams",
@@ -695,12 +953,16 @@
       "SkillCreateParams",
       "SkillDeleteParams",
       "SkillListParams",
+      "SkillReadBlockedUndecryptableError",
+      "SkillReadBlockedUndecryptableErrorDetails",
       "SkillRetrieveParams",
       "SkillSource",
       "SkillVersion",
       "SkillVersionsPageCursor",
       "Skills",
       "SkillsPageCursor",
+      "StorageQuotaExceededError",
+      "StorageQuotaExceededErrorDetails",
       "ThinkingCapability",
       "ThinkingTypes",
       "ThreadArchiveParams",
@@ -719,12 +981,45 @@
       "Tunnels",
       "UPLOAD_CONCURRENCY",
       "UnwrapWebhookEvent",
+      "UserProfile",
+      "UserProfileAccessType",
+      "UserProfileActionURL",
+      "UserProfileBillingNotAuthorizedError",
+      "UserProfileBillingNotAuthorizedErrorDetails",
       "UserProfileCreateEnrollmentURLParams",
       "UserProfileCreateParams",
+      "UserProfileCyberProgram",
+      "UserProfileCyberRequirements",
+      "UserProfileCyberTier",
+      "UserProfileDeleteParams",
+      "UserProfileEfsFeature",
+      "UserProfileEfsProgram",
+      "UserProfileEnforcementAction",
+      "UserProfileEnforcementActionBan",
+      "UserProfileEnforcementActionNextStep",
+      "UserProfileEnforcementActionReason",
+      "UserProfileEnforcementActionRestriction",
+      "UserProfileEnforcementStatus",
+      "UserProfileEnrollEndUserAction",
+      "UserProfileExternalUserAccountStatus",
+      "UserProfileExternalUserDetails",
+      "UserProfileExternalUserDetailsParams",
+      "UserProfileExternalUserEntityType",
+      "UserProfileListOrder",
+      "UserProfileListOrderBy",
       "UserProfileListParams",
+      "UserProfileNotBillableError",
+      "UserProfileNotBillableErrorDetails",
+      "UserProfileNotFoundError",
+      "UserProfileNotFoundErrorDetails",
+      "UserProfileProgramStatus",
+      "UserProfilePrograms",
+      "UserProfileRequiredError",
+      "UserProfileRequiredErrorDetails",
       "UserProfileRetrieveParams",
       "UserProfileUpdateParams",
       "UserProfiles",
+      "UserProfilesPageCursor",
       "VaultArchiveParams",
       "VaultCreateParams",
       "VaultDeleteParams",
@@ -772,8 +1067,8 @@
       "extractSkillArchive",
       "fsErrorMessage",
       "isWithin",
+      "isWithinAnyCase",
       "resolvePath",
-      "sessionsTokenFromSecret",
       "setupSkills"
     ],
     "id": "current",
@@ -942,7 +1237,7 @@
       }
     ],
     "module": "@anthropic-ai/sdk-current",
-    "operation_fingerprint": "701ee5399eb5cdc42aaa4606904862d73bed85a39de5e1fa5f1e9feb28050f8c",
+    "operation_fingerprint": "cc107bce78d72ece5f836882d619b1700c82dfa6ed396426d011839b39f30655",
     "operations": [
       {
         "betas": [
@@ -950,8 +1245,7 @@
         ],
         "id": "beta.agents.archive",
         "method": "POST",
-        "path": "/v1/agents/{}/archive",
-        "transport_query": "beta=true"
+        "path": "/v1/agents/{}/archive"
       },
       {
         "betas": [
@@ -959,8 +1253,7 @@
         ],
         "id": "beta.agents.create",
         "method": "POST",
-        "path": "/v1/agents",
-        "transport_query": "beta=true"
+        "path": "/v1/agents"
       },
       {
         "betas": [
@@ -968,8 +1261,7 @@
         ],
         "id": "beta.agents.list",
         "method": "GET",
-        "path": "/v1/agents",
-        "transport_query": "beta=true"
+        "path": "/v1/agents"
       },
       {
         "betas": [
@@ -977,8 +1269,7 @@
         ],
         "id": "beta.agents.retrieve",
         "method": "GET",
-        "path": "/v1/agents/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/agents/{}"
       },
       {
         "betas": [
@@ -986,8 +1277,7 @@
         ],
         "id": "beta.agents.update",
         "method": "POST",
-        "path": "/v1/agents/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/agents/{}"
       },
       {
         "betas": [
@@ -995,8 +1285,7 @@
         ],
         "id": "beta.agents.versions.list",
         "method": "GET",
-        "path": "/v1/agents/{}/versions",
-        "transport_query": "beta=true"
+        "path": "/v1/agents/{}/versions"
       },
       {
         "betas": [
@@ -1004,8 +1293,7 @@
         ],
         "id": "beta.deploymentRuns.list",
         "method": "GET",
-        "path": "/v1/deployment_runs",
-        "transport_query": "beta=true"
+        "path": "/v1/deployment_runs"
       },
       {
         "betas": [
@@ -1013,8 +1301,7 @@
         ],
         "id": "beta.deploymentRuns.retrieve",
         "method": "GET",
-        "path": "/v1/deployment_runs/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/deployment_runs/{}"
       },
       {
         "betas": [
@@ -1022,8 +1309,7 @@
         ],
         "id": "beta.deployments.archive",
         "method": "POST",
-        "path": "/v1/deployments/{}/archive",
-        "transport_query": "beta=true"
+        "path": "/v1/deployments/{}/archive"
       },
       {
         "betas": [
@@ -1031,8 +1317,7 @@
         ],
         "id": "beta.deployments.create",
         "method": "POST",
-        "path": "/v1/deployments",
-        "transport_query": "beta=true"
+        "path": "/v1/deployments"
       },
       {
         "betas": [
@@ -1040,8 +1325,7 @@
         ],
         "id": "beta.deployments.list",
         "method": "GET",
-        "path": "/v1/deployments",
-        "transport_query": "beta=true"
+        "path": "/v1/deployments"
       },
       {
         "betas": [
@@ -1049,8 +1333,7 @@
         ],
         "id": "beta.deployments.pause",
         "method": "POST",
-        "path": "/v1/deployments/{}/pause",
-        "transport_query": "beta=true"
+        "path": "/v1/deployments/{}/pause"
       },
       {
         "betas": [
@@ -1058,8 +1341,7 @@
         ],
         "id": "beta.deployments.retrieve",
         "method": "GET",
-        "path": "/v1/deployments/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/deployments/{}"
       },
       {
         "betas": [
@@ -1067,8 +1349,7 @@
         ],
         "id": "beta.deployments.run",
         "method": "POST",
-        "path": "/v1/deployments/{}/run",
-        "transport_query": "beta=true"
+        "path": "/v1/deployments/{}/run"
       },
       {
         "betas": [
@@ -1076,8 +1357,7 @@
         ],
         "id": "beta.deployments.unpause",
         "method": "POST",
-        "path": "/v1/deployments/{}/unpause",
-        "transport_query": "beta=true"
+        "path": "/v1/deployments/{}/unpause"
       },
       {
         "betas": [
@@ -1085,8 +1365,7 @@
         ],
         "id": "beta.deployments.update",
         "method": "POST",
-        "path": "/v1/deployments/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/deployments/{}"
       },
       {
         "betas": [
@@ -1094,8 +1373,7 @@
         ],
         "id": "beta.dreams.archive",
         "method": "POST",
-        "path": "/v1/dreams/{}/archive",
-        "transport_query": "beta=true"
+        "path": "/v1/dreams/{}/archive"
       },
       {
         "betas": [
@@ -1103,8 +1381,7 @@
         ],
         "id": "beta.dreams.cancel",
         "method": "POST",
-        "path": "/v1/dreams/{}/cancel",
-        "transport_query": "beta=true"
+        "path": "/v1/dreams/{}/cancel"
       },
       {
         "betas": [
@@ -1112,8 +1389,7 @@
         ],
         "id": "beta.dreams.create",
         "method": "POST",
-        "path": "/v1/dreams",
-        "transport_query": "beta=true"
+        "path": "/v1/dreams"
       },
       {
         "betas": [
@@ -1121,8 +1397,7 @@
         ],
         "id": "beta.dreams.list",
         "method": "GET",
-        "path": "/v1/dreams",
-        "transport_query": "beta=true"
+        "path": "/v1/dreams"
       },
       {
         "betas": [
@@ -1130,8 +1405,7 @@
         ],
         "id": "beta.dreams.retrieve",
         "method": "GET",
-        "path": "/v1/dreams/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/dreams/{}"
       },
       {
         "betas": [
@@ -1139,8 +1413,7 @@
         ],
         "id": "beta.environments.archive",
         "method": "POST",
-        "path": "/v1/environments/{}/archive",
-        "transport_query": "beta=true"
+        "path": "/v1/environments/{}/archive"
       },
       {
         "betas": [
@@ -1148,8 +1421,7 @@
         ],
         "id": "beta.environments.create",
         "method": "POST",
-        "path": "/v1/environments",
-        "transport_query": "beta=true"
+        "path": "/v1/environments"
       },
       {
         "betas": [
@@ -1157,8 +1429,7 @@
         ],
         "id": "beta.environments.delete",
         "method": "DELETE",
-        "path": "/v1/environments/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/environments/{}"
       },
       {
         "betas": [
@@ -1166,8 +1437,7 @@
         ],
         "id": "beta.environments.list",
         "method": "GET",
-        "path": "/v1/environments",
-        "transport_query": "beta=true"
+        "path": "/v1/environments"
       },
       {
         "betas": [
@@ -1175,8 +1445,7 @@
         ],
         "id": "beta.environments.retrieve",
         "method": "GET",
-        "path": "/v1/environments/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/environments/{}"
       },
       {
         "betas": [
@@ -1184,8 +1453,7 @@
         ],
         "id": "beta.environments.update",
         "method": "POST",
-        "path": "/v1/environments/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/environments/{}"
       },
       {
         "betas": [
@@ -1193,8 +1461,7 @@
         ],
         "id": "beta.environments.work.ack",
         "method": "POST",
-        "path": "/v1/environments/{}/work/{}/ack",
-        "transport_query": "beta=true"
+        "path": "/v1/environments/{}/work/{}/ack"
       },
       {
         "betas": [
@@ -1202,8 +1469,7 @@
         ],
         "id": "beta.environments.work.heartbeat",
         "method": "POST",
-        "path": "/v1/environments/{}/work/{}/heartbeat",
-        "transport_query": "beta=true"
+        "path": "/v1/environments/{}/work/{}/heartbeat"
       },
       {
         "betas": [
@@ -1211,8 +1477,7 @@
         ],
         "id": "beta.environments.work.list",
         "method": "GET",
-        "path": "/v1/environments/{}/work",
-        "transport_query": "beta=true"
+        "path": "/v1/environments/{}/work"
       },
       {
         "betas": [
@@ -1220,8 +1485,7 @@
         ],
         "id": "beta.environments.work.poll",
         "method": "GET",
-        "path": "/v1/environments/{}/work/poll",
-        "transport_query": "beta=true"
+        "path": "/v1/environments/{}/work/poll"
       },
       {
         "betas": [
@@ -1229,8 +1493,7 @@
         ],
         "id": "beta.environments.work.retrieve",
         "method": "GET",
-        "path": "/v1/environments/{}/work/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/environments/{}/work/{}"
       },
       {
         "betas": [
@@ -1238,8 +1501,7 @@
         ],
         "id": "beta.environments.work.stats",
         "method": "GET",
-        "path": "/v1/environments/{}/work/stats",
-        "transport_query": "beta=true"
+        "path": "/v1/environments/{}/work/stats"
       },
       {
         "betas": [
@@ -1247,8 +1509,7 @@
         ],
         "id": "beta.environments.work.stop",
         "method": "POST",
-        "path": "/v1/environments/{}/work/{}/stop",
-        "transport_query": "beta=true"
+        "path": "/v1/environments/{}/work/{}/stop"
       },
       {
         "betas": [
@@ -1256,43 +1517,37 @@
         ],
         "id": "beta.environments.work.update",
         "method": "POST",
-        "path": "/v1/environments/{}/work/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/environments/{}/work/{}"
       },
       {
         "betas": [],
         "id": "beta.files.delete",
         "method": "DELETE",
-        "path": "/v1/files/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/files/{}"
       },
       {
         "betas": [],
         "id": "beta.files.download",
         "method": "GET",
-        "path": "/v1/files/{}/content",
-        "transport_query": "beta=true"
+        "path": "/v1/files/{}/content"
       },
       {
         "betas": [],
         "id": "beta.files.list",
         "method": "GET",
-        "path": "/v1/files",
-        "transport_query": "beta=true"
+        "path": "/v1/files"
       },
       {
         "betas": [],
         "id": "beta.files.retrieveMetadata",
         "method": "GET",
-        "path": "/v1/files/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/files/{}"
       },
       {
         "betas": [],
         "id": "beta.files.upload",
         "method": "POST",
-        "path": "/v1/files",
-        "transport_query": "beta=true"
+        "path": "/v1/files"
       },
       {
         "betas": [
@@ -1300,8 +1555,7 @@
         ],
         "id": "beta.memoryStores.archive",
         "method": "POST",
-        "path": "/v1/memory_stores/{}/archive",
-        "transport_query": "beta=true"
+        "path": "/v1/memory_stores/{}/archive"
       },
       {
         "betas": [
@@ -1309,8 +1563,7 @@
         ],
         "id": "beta.memoryStores.create",
         "method": "POST",
-        "path": "/v1/memory_stores",
-        "transport_query": "beta=true"
+        "path": "/v1/memory_stores"
       },
       {
         "betas": [
@@ -1318,8 +1571,7 @@
         ],
         "id": "beta.memoryStores.delete",
         "method": "DELETE",
-        "path": "/v1/memory_stores/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/memory_stores/{}"
       },
       {
         "betas": [
@@ -1327,8 +1579,7 @@
         ],
         "id": "beta.memoryStores.list",
         "method": "GET",
-        "path": "/v1/memory_stores",
-        "transport_query": "beta=true"
+        "path": "/v1/memory_stores"
       },
       {
         "betas": [
@@ -1336,8 +1587,7 @@
         ],
         "id": "beta.memoryStores.memories.create",
         "method": "POST",
-        "path": "/v1/memory_stores/{}/memories",
-        "transport_query": "beta=true"
+        "path": "/v1/memory_stores/{}/memories"
       },
       {
         "betas": [
@@ -1345,8 +1595,7 @@
         ],
         "id": "beta.memoryStores.memories.delete",
         "method": "DELETE",
-        "path": "/v1/memory_stores/{}/memories/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/memory_stores/{}/memories/{}"
       },
       {
         "betas": [
@@ -1354,8 +1603,7 @@
         ],
         "id": "beta.memoryStores.memories.list",
         "method": "GET",
-        "path": "/v1/memory_stores/{}/memories",
-        "transport_query": "beta=true"
+        "path": "/v1/memory_stores/{}/memories"
       },
       {
         "betas": [
@@ -1363,8 +1611,7 @@
         ],
         "id": "beta.memoryStores.memories.retrieve",
         "method": "GET",
-        "path": "/v1/memory_stores/{}/memories/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/memory_stores/{}/memories/{}"
       },
       {
         "betas": [
@@ -1372,8 +1619,7 @@
         ],
         "id": "beta.memoryStores.memories.update",
         "method": "POST",
-        "path": "/v1/memory_stores/{}/memories/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/memory_stores/{}/memories/{}"
       },
       {
         "betas": [
@@ -1381,8 +1627,7 @@
         ],
         "id": "beta.memoryStores.memoryVersions.list",
         "method": "GET",
-        "path": "/v1/memory_stores/{}/memory_versions",
-        "transport_query": "beta=true"
+        "path": "/v1/memory_stores/{}/memory_versions"
       },
       {
         "betas": [
@@ -1390,8 +1635,7 @@
         ],
         "id": "beta.memoryStores.memoryVersions.redact",
         "method": "POST",
-        "path": "/v1/memory_stores/{}/memory_versions/{}/redact",
-        "transport_query": "beta=true"
+        "path": "/v1/memory_stores/{}/memory_versions/{}/redact"
       },
       {
         "betas": [
@@ -1399,8 +1643,7 @@
         ],
         "id": "beta.memoryStores.memoryVersions.retrieve",
         "method": "GET",
-        "path": "/v1/memory_stores/{}/memory_versions/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/memory_stores/{}/memory_versions/{}"
       },
       {
         "betas": [
@@ -1408,8 +1651,7 @@
         ],
         "id": "beta.memoryStores.retrieve",
         "method": "GET",
-        "path": "/v1/memory_stores/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/memory_stores/{}"
       },
       {
         "betas": [
@@ -1417,22 +1659,19 @@
         ],
         "id": "beta.memoryStores.update",
         "method": "POST",
-        "path": "/v1/memory_stores/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/memory_stores/{}"
       },
       {
         "betas": [],
         "id": "beta.models.list",
         "method": "GET",
-        "path": "/v1/models",
-        "transport_query": "beta=true"
+        "path": "/v1/models"
       },
       {
         "betas": [],
         "id": "beta.models.retrieve",
         "method": "GET",
-        "path": "/v1/models/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/models/{}"
       },
       {
         "betas": [
@@ -1440,8 +1679,7 @@
         ],
         "id": "beta.sessions.archive",
         "method": "POST",
-        "path": "/v1/sessions/{}/archive",
-        "transport_query": "beta=true"
+        "path": "/v1/sessions/{}/archive"
       },
       {
         "betas": [
@@ -1449,8 +1687,7 @@
         ],
         "id": "beta.sessions.create",
         "method": "POST",
-        "path": "/v1/sessions",
-        "transport_query": "beta=true"
+        "path": "/v1/sessions"
       },
       {
         "betas": [
@@ -1458,8 +1695,7 @@
         ],
         "id": "beta.sessions.delete",
         "method": "DELETE",
-        "path": "/v1/sessions/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/sessions/{}"
       },
       {
         "betas": [
@@ -1467,8 +1703,7 @@
         ],
         "id": "beta.sessions.events.list",
         "method": "GET",
-        "path": "/v1/sessions/{}/events",
-        "transport_query": "beta=true"
+        "path": "/v1/sessions/{}/events"
       },
       {
         "betas": [
@@ -1476,8 +1711,7 @@
         ],
         "id": "beta.sessions.events.send",
         "method": "POST",
-        "path": "/v1/sessions/{}/events",
-        "transport_query": "beta=true"
+        "path": "/v1/sessions/{}/events"
       },
       {
         "betas": [
@@ -1485,8 +1719,7 @@
         ],
         "id": "beta.sessions.events.stream",
         "method": "GET",
-        "path": "/v1/sessions/{}/events/stream",
-        "transport_query": "beta=true"
+        "path": "/v1/sessions/{}/events/stream"
       },
       {
         "betas": [
@@ -1494,8 +1727,7 @@
         ],
         "id": "beta.sessions.list",
         "method": "GET",
-        "path": "/v1/sessions",
-        "transport_query": "beta=true"
+        "path": "/v1/sessions"
       },
       {
         "betas": [
@@ -1503,8 +1735,7 @@
         ],
         "id": "beta.sessions.resources.add",
         "method": "POST",
-        "path": "/v1/sessions/{}/resources",
-        "transport_query": "beta=true"
+        "path": "/v1/sessions/{}/resources"
       },
       {
         "betas": [
@@ -1512,8 +1743,7 @@
         ],
         "id": "beta.sessions.resources.delete",
         "method": "DELETE",
-        "path": "/v1/sessions/{}/resources/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/sessions/{}/resources/{}"
       },
       {
         "betas": [
@@ -1521,8 +1751,7 @@
         ],
         "id": "beta.sessions.resources.list",
         "method": "GET",
-        "path": "/v1/sessions/{}/resources",
-        "transport_query": "beta=true"
+        "path": "/v1/sessions/{}/resources"
       },
       {
         "betas": [
@@ -1530,8 +1759,7 @@
         ],
         "id": "beta.sessions.resources.retrieve",
         "method": "GET",
-        "path": "/v1/sessions/{}/resources/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/sessions/{}/resources/{}"
       },
       {
         "betas": [
@@ -1539,8 +1767,7 @@
         ],
         "id": "beta.sessions.resources.update",
         "method": "POST",
-        "path": "/v1/sessions/{}/resources/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/sessions/{}/resources/{}"
       },
       {
         "betas": [
@@ -1548,8 +1775,7 @@
         ],
         "id": "beta.sessions.retrieve",
         "method": "GET",
-        "path": "/v1/sessions/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/sessions/{}"
       },
       {
         "betas": [
@@ -1557,8 +1783,7 @@
         ],
         "id": "beta.sessions.threads.archive",
         "method": "POST",
-        "path": "/v1/sessions/{}/threads/{}/archive",
-        "transport_query": "beta=true"
+        "path": "/v1/sessions/{}/threads/{}/archive"
       },
       {
         "betas": [
@@ -1566,8 +1791,7 @@
         ],
         "id": "beta.sessions.threads.events.list",
         "method": "GET",
-        "path": "/v1/sessions/{}/threads/{}/events",
-        "transport_query": "beta=true"
+        "path": "/v1/sessions/{}/threads/{}/events"
       },
       {
         "betas": [
@@ -1575,8 +1799,7 @@
         ],
         "id": "beta.sessions.threads.events.stream",
         "method": "GET",
-        "path": "/v1/sessions/{}/threads/{}/stream",
-        "transport_query": "beta=true"
+        "path": "/v1/sessions/{}/threads/{}/stream"
       },
       {
         "betas": [
@@ -1584,8 +1807,7 @@
         ],
         "id": "beta.sessions.threads.list",
         "method": "GET",
-        "path": "/v1/sessions/{}/threads",
-        "transport_query": "beta=true"
+        "path": "/v1/sessions/{}/threads"
       },
       {
         "betas": [
@@ -1593,8 +1815,7 @@
         ],
         "id": "beta.sessions.threads.retrieve",
         "method": "GET",
-        "path": "/v1/sessions/{}/threads/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/sessions/{}/threads/{}"
       },
       {
         "betas": [
@@ -1602,71 +1823,61 @@
         ],
         "id": "beta.sessions.update",
         "method": "POST",
-        "path": "/v1/sessions/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/sessions/{}"
       },
       {
         "betas": [],
         "id": "beta.skills.create",
         "method": "POST",
-        "path": "/v1/skills",
-        "transport_query": "beta=true"
+        "path": "/v1/skills"
       },
       {
         "betas": [],
         "id": "beta.skills.delete",
         "method": "DELETE",
-        "path": "/v1/skills/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/skills/{}"
       },
       {
         "betas": [],
         "id": "beta.skills.list",
         "method": "GET",
-        "path": "/v1/skills",
-        "transport_query": "beta=true"
+        "path": "/v1/skills"
       },
       {
         "betas": [],
         "id": "beta.skills.retrieve",
         "method": "GET",
-        "path": "/v1/skills/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/skills/{}"
       },
       {
         "betas": [],
         "id": "beta.skills.versions.create",
         "method": "POST",
-        "path": "/v1/skills/{}/versions",
-        "transport_query": "beta=true"
+        "path": "/v1/skills/{}/versions"
       },
       {
         "betas": [],
         "id": "beta.skills.versions.delete",
         "method": "DELETE",
-        "path": "/v1/skills/{}/versions/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/skills/{}/versions/{}"
       },
       {
         "betas": [],
         "id": "beta.skills.versions.download",
         "method": "GET",
-        "path": "/v1/skills/{}/versions/{}/content",
-        "transport_query": "beta=true"
+        "path": "/v1/skills/{}/versions/{}/content"
       },
       {
         "betas": [],
         "id": "beta.skills.versions.list",
         "method": "GET",
-        "path": "/v1/skills/{}/versions",
-        "transport_query": "beta=true"
+        "path": "/v1/skills/{}/versions"
       },
       {
         "betas": [],
         "id": "beta.skills.versions.retrieve",
         "method": "GET",
-        "path": "/v1/skills/{}/versions/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/skills/{}/versions/{}"
       },
       {
         "betas": [
@@ -1674,8 +1885,7 @@
         ],
         "id": "beta.tunnels.archive",
         "method": "POST",
-        "path": "/v1/tunnels/{}/archive",
-        "transport_query": "beta=true"
+        "path": "/v1/tunnels/{}/archive"
       },
       {
         "betas": [
@@ -1683,8 +1893,7 @@
         ],
         "id": "beta.tunnels.certificates.archive",
         "method": "POST",
-        "path": "/v1/tunnels/{}/certificates/{}/archive",
-        "transport_query": "beta=true"
+        "path": "/v1/tunnels/{}/certificates/{}/archive"
       },
       {
         "betas": [
@@ -1692,8 +1901,7 @@
         ],
         "id": "beta.tunnels.certificates.create",
         "method": "POST",
-        "path": "/v1/tunnels/{}/certificates",
-        "transport_query": "beta=true"
+        "path": "/v1/tunnels/{}/certificates"
       },
       {
         "betas": [
@@ -1701,8 +1909,7 @@
         ],
         "id": "beta.tunnels.certificates.list",
         "method": "GET",
-        "path": "/v1/tunnels/{}/certificates",
-        "transport_query": "beta=true"
+        "path": "/v1/tunnels/{}/certificates"
       },
       {
         "betas": [
@@ -1710,8 +1917,7 @@
         ],
         "id": "beta.tunnels.certificates.retrieve",
         "method": "GET",
-        "path": "/v1/tunnels/{}/certificates/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/tunnels/{}/certificates/{}"
       },
       {
         "betas": [
@@ -1719,8 +1925,7 @@
         ],
         "id": "beta.tunnels.create",
         "method": "POST",
-        "path": "/v1/tunnels",
-        "transport_query": "beta=true"
+        "path": "/v1/tunnels"
       },
       {
         "betas": [
@@ -1728,8 +1933,7 @@
         ],
         "id": "beta.tunnels.list",
         "method": "GET",
-        "path": "/v1/tunnels",
-        "transport_query": "beta=true"
+        "path": "/v1/tunnels"
       },
       {
         "betas": [
@@ -1737,8 +1941,7 @@
         ],
         "id": "beta.tunnels.retrieve",
         "method": "GET",
-        "path": "/v1/tunnels/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/tunnels/{}"
       },
       {
         "betas": [
@@ -1746,8 +1949,7 @@
         ],
         "id": "beta.tunnels.revealToken",
         "method": "POST",
-        "path": "/v1/tunnels/{}/reveal_token",
-        "transport_query": "beta=true"
+        "path": "/v1/tunnels/{}/reveal_token"
       },
       {
         "betas": [
@@ -1755,53 +1957,91 @@
         ],
         "id": "beta.tunnels.rotateToken",
         "method": "POST",
-        "path": "/v1/tunnels/{}/rotate_token",
-        "transport_query": "beta=true"
+        "path": "/v1/tunnels/{}/rotate_token"
       },
       {
-        "betas": [
-          "user-profiles-2026-08-18"
-        ],
+        "betas": [],
+        "id": "beta.userProfiles.actionURLs.create",
+        "method": "POST",
+        "path": "/v1/user_profiles/{}/action_urls"
+      },
+      {
+        "betas": [],
         "id": "beta.userProfiles.create",
         "method": "POST",
-        "path": "/v1/user_profiles",
-        "transport_query": "beta=true"
+        "path": "/v1/user_profiles"
       },
       {
-        "betas": [
-          "user-profiles-2026-08-18"
-        ],
+        "betas": [],
         "id": "beta.userProfiles.createEnrollmentURL",
         "method": "POST",
-        "path": "/v1/user_profiles/{}/enrollment_url",
-        "transport_query": "beta=true"
+        "path": "/v1/user_profiles/{}/enrollment_url"
+      },
+      {
+        "betas": [],
+        "id": "beta.userProfiles.delete",
+        "method": "DELETE",
+        "path": "/v1/user_profiles/{}"
       },
       {
         "betas": [
-          "user-profiles-2026-08-18"
+          "platform-efs-attestation-2026-11-05"
         ],
+        "id": "beta.userProfiles.eligibilityLists.download",
+        "method": "GET",
+        "path": "/v1/user_profiles/eligibility_lists/{}/content"
+      },
+      {
+        "betas": [
+          "platform-efs-attestation-2026-11-05"
+        ],
+        "id": "beta.userProfiles.eligibilityLists.list",
+        "method": "GET",
+        "path": "/v1/user_profiles/eligibility_lists"
+      },
+      {
+        "betas": [
+          "platform-efs-attestation-2026-11-05"
+        ],
+        "id": "beta.userProfiles.eligibilityLists.retrieve",
+        "method": "GET",
+        "path": "/v1/user_profiles/eligibility_lists/{}"
+      },
+      {
+        "betas": [],
         "id": "beta.userProfiles.list",
         "method": "GET",
-        "path": "/v1/user_profiles",
-        "transport_query": "beta=true"
+        "path": "/v1/user_profiles"
       },
       {
         "betas": [
-          "user-profiles-2026-08-18"
+          "google-managed-data-controls-2026-09-01",
+          "user-profiles-2026-09-04"
         ],
+        "id": "beta.userProfiles.providers.google.dataControls.retrieve",
+        "method": "GET",
+        "path": "/v1/user_profiles/{}/providers/google/data_controls"
+      },
+      {
+        "betas": [
+          "google-managed-data-controls-2026-09-01",
+          "user-profiles-2026-09-04"
+        ],
+        "id": "beta.userProfiles.providers.google.dataControls.update",
+        "method": "POST",
+        "path": "/v1/user_profiles/{}/providers/google/data_controls"
+      },
+      {
+        "betas": [],
         "id": "beta.userProfiles.retrieve",
         "method": "GET",
-        "path": "/v1/user_profiles/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/user_profiles/{}"
       },
       {
-        "betas": [
-          "user-profiles-2026-08-18"
-        ],
+        "betas": [],
         "id": "beta.userProfiles.update",
         "method": "POST",
-        "path": "/v1/user_profiles/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/user_profiles/{}"
       },
       {
         "betas": [
@@ -1809,8 +2049,7 @@
         ],
         "id": "beta.vaults.archive",
         "method": "POST",
-        "path": "/v1/vaults/{}/archive",
-        "transport_query": "beta=true"
+        "path": "/v1/vaults/{}/archive"
       },
       {
         "betas": [
@@ -1818,8 +2057,7 @@
         ],
         "id": "beta.vaults.create",
         "method": "POST",
-        "path": "/v1/vaults",
-        "transport_query": "beta=true"
+        "path": "/v1/vaults"
       },
       {
         "betas": [
@@ -1827,8 +2065,7 @@
         ],
         "id": "beta.vaults.credentials.archive",
         "method": "POST",
-        "path": "/v1/vaults/{}/credentials/{}/archive",
-        "transport_query": "beta=true"
+        "path": "/v1/vaults/{}/credentials/{}/archive"
       },
       {
         "betas": [
@@ -1836,8 +2073,7 @@
         ],
         "id": "beta.vaults.credentials.create",
         "method": "POST",
-        "path": "/v1/vaults/{}/credentials",
-        "transport_query": "beta=true"
+        "path": "/v1/vaults/{}/credentials"
       },
       {
         "betas": [
@@ -1845,8 +2081,7 @@
         ],
         "id": "beta.vaults.credentials.delete",
         "method": "DELETE",
-        "path": "/v1/vaults/{}/credentials/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/vaults/{}/credentials/{}"
       },
       {
         "betas": [
@@ -1854,8 +2089,7 @@
         ],
         "id": "beta.vaults.credentials.list",
         "method": "GET",
-        "path": "/v1/vaults/{}/credentials",
-        "transport_query": "beta=true"
+        "path": "/v1/vaults/{}/credentials"
       },
       {
         "betas": [
@@ -1863,8 +2097,7 @@
         ],
         "id": "beta.vaults.credentials.mcpOAuthValidate",
         "method": "POST",
-        "path": "/v1/vaults/{}/credentials/{}/mcp_oauth_validate",
-        "transport_query": "beta=true"
+        "path": "/v1/vaults/{}/credentials/{}/mcp_oauth_validate"
       },
       {
         "betas": [
@@ -1872,8 +2105,7 @@
         ],
         "id": "beta.vaults.credentials.retrieve",
         "method": "GET",
-        "path": "/v1/vaults/{}/credentials/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/vaults/{}/credentials/{}"
       },
       {
         "betas": [
@@ -1881,8 +2113,7 @@
         ],
         "id": "beta.vaults.credentials.update",
         "method": "POST",
-        "path": "/v1/vaults/{}/credentials/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/vaults/{}/credentials/{}"
       },
       {
         "betas": [
@@ -1890,8 +2121,7 @@
         ],
         "id": "beta.vaults.delete",
         "method": "DELETE",
-        "path": "/v1/vaults/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/vaults/{}"
       },
       {
         "betas": [
@@ -1899,8 +2129,7 @@
         ],
         "id": "beta.vaults.list",
         "method": "GET",
-        "path": "/v1/vaults",
-        "transport_query": "beta=true"
+        "path": "/v1/vaults"
       },
       {
         "betas": [
@@ -1908,8 +2137,7 @@
         ],
         "id": "beta.vaults.retrieve",
         "method": "GET",
-        "path": "/v1/vaults/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/vaults/{}"
       },
       {
         "betas": [
@@ -1917,8 +2145,7 @@
         ],
         "id": "beta.vaults.update",
         "method": "POST",
-        "path": "/v1/vaults/{}",
-        "transport_query": "beta=true"
+        "path": "/v1/vaults/{}"
       },
       {
         "betas": [],
@@ -2009,13 +2236,49 @@
         "id": "skills.versions.retrieve",
         "method": "GET",
         "path": "/v1/skills/{}/versions/{}"
+      },
+      {
+        "betas": [],
+        "id": "userProfiles.actionURLs.create",
+        "method": "POST",
+        "path": "/v1/user_profiles/{}/action_urls"
+      },
+      {
+        "betas": [],
+        "id": "userProfiles.create",
+        "method": "POST",
+        "path": "/v1/user_profiles"
+      },
+      {
+        "betas": [],
+        "id": "userProfiles.delete",
+        "method": "DELETE",
+        "path": "/v1/user_profiles/{}"
+      },
+      {
+        "betas": [],
+        "id": "userProfiles.list",
+        "method": "GET",
+        "path": "/v1/user_profiles"
+      },
+      {
+        "betas": [],
+        "id": "userProfiles.retrieve",
+        "method": "GET",
+        "path": "/v1/user_profiles/{}"
+      },
+      {
+        "betas": [],
+        "id": "userProfiles.update",
+        "method": "POST",
+        "path": "/v1/user_profiles/{}"
       }
     ],
     "role": "current_oracle",
-    "runtime_file_count": 114,
-    "runtime_fingerprint": "531d67db05d70ffb01e46d09eb9b42eef2760a7c9d6f75e3d1879491764a8b4f",
-    "type_fingerprint": "aea7cde990d0e3542ae40fbb7f5c7020c378c3902f3ee131f5129339fc1814f5",
-    "version": "0.132.1",
+    "runtime_file_count": 145,
+    "runtime_fingerprint": "3f7f4c2c6c02e41874658c32d448c2095483b49fe3279656794db9dada2e833d",
+    "type_fingerprint": "78bf695ffe9d2772f87df872c837292c060fac09b126b06dc503d0101a234383",
+    "version": "1.18.0",
     "wire_contract": {
       "events": {
         "inbound": [
@@ -2062,7 +2325,14 @@
           "user.interrupt",
           "user.message",
           "user.tool_confirmation",
-          "user.tool_result"
+          "user.tool_result",
+          "workflow_run.created",
+          "workflow_run.error",
+          "workflow_run.phase_ended",
+          "workflow_run.phase_started",
+          "workflow_run.status_ended",
+          "workflow_run.status_idle",
+          "workflow_run.status_running"
         ],
         "preview": [
           "event_delta",
@@ -2289,6 +2559,36 @@
             "nested": {
               "error": {
                 "billing_error": {
+                  "nested": {
+                    "retry_status": {
+                      "exhausted": {
+                        "optional": [],
+                        "required": [
+                          "type"
+                        ]
+                      },
+                      "retrying": {
+                        "optional": [],
+                        "required": [
+                          "type"
+                        ]
+                      },
+                      "terminal": {
+                        "optional": [],
+                        "required": [
+                          "type"
+                        ]
+                      }
+                    }
+                  },
+                  "optional": [],
+                  "required": [
+                    "message",
+                    "retry_status",
+                    "type"
+                  ]
+                },
+                "compaction_limit_reached_error": {
                   "nested": {
                     "retry_status": {
                       "exhausted": {
@@ -2657,6 +2957,36 @@
                     "type"
                   ]
                 },
+                "tool_use_limit_reached_error": {
+                  "nested": {
+                    "retry_status": {
+                      "exhausted": {
+                        "optional": [],
+                        "required": [
+                          "type"
+                        ]
+                      },
+                      "retrying": {
+                        "optional": [],
+                        "required": [
+                          "type"
+                        ]
+                      },
+                      "terminal": {
+                        "optional": [],
+                        "required": [
+                          "type"
+                        ]
+                      }
+                    }
+                  },
+                  "optional": [],
+                  "required": [
+                    "message",
+                    "retry_status",
+                    "type"
+                  ]
+                },
                 "unknown_error": {
                   "nested": {
                     "retry_status": {
@@ -2786,7 +3116,8 @@
               "id",
               "processed_at",
               "session_thread_id",
-              "type"
+              "type",
+              "workflow_run_id"
             ]
           },
           "session.thread_status_idle": {
@@ -2884,12 +3215,36 @@
               "agent": {
                 "agent": {
                   "nested": {
+                    "execution_identity": {
+                      "aws_role": {
+                        "optional": [],
+                        "required": [
+                          "role_arn",
+                          "type"
+                        ]
+                      },
+                      "service_account": {
+                        "optional": [],
+                        "required": [
+                          "type"
+                        ]
+                      }
+                    },
                     "multiagent": {
                       "coordinator": {
                         "optional": [],
                         "required": [
                           "agents",
                           "type"
+                        ]
+                      },
+                      "multiagent_20261001": {
+                        "optional": [],
+                        "required": [
+                          "advisor",
+                          "subagents",
+                          "type",
+                          "workflows"
                         ]
                       }
                     }
@@ -2900,6 +3255,7 @@
                   "optional": [],
                   "required": [
                     "description",
+                    "execution_identity",
                     "id",
                     "mcp_servers",
                     "model",
@@ -3115,6 +3471,178 @@
               "tool_use_id",
               "type"
             ]
+          },
+          "workflow_run.created": {
+            "optional": [],
+            "required": [
+              "description",
+              "id",
+              "name",
+              "phases",
+              "processed_at",
+              "type",
+              "workflow_run_id"
+            ]
+          },
+          "workflow_run.error": {
+            "nested": {
+              "error": {
+                "max_workflow_runs_error": {
+                  "optional": [],
+                  "required": [
+                    "message",
+                    "type"
+                  ]
+                },
+                "program_error": {
+                  "optional": [],
+                  "required": [
+                    "message",
+                    "type"
+                  ]
+                },
+                "thread_limit_error": {
+                  "optional": [],
+                  "required": [
+                    "message",
+                    "type"
+                  ]
+                },
+                "timeout_error": {
+                  "optional": [],
+                  "required": [
+                    "message",
+                    "type"
+                  ]
+                },
+                "unknown_error": {
+                  "optional": [],
+                  "required": [
+                    "message",
+                    "type"
+                  ]
+                }
+              }
+            },
+            "optional": [],
+            "required": [
+              "error",
+              "id",
+              "processed_at",
+              "type",
+              "workflow_run_id"
+            ]
+          },
+          "workflow_run.phase_ended": {
+            "optional": [],
+            "required": [
+              "id",
+              "phase_started_id",
+              "processed_at",
+              "type",
+              "workflow_run_id",
+              "workflow_run_phase_id"
+            ]
+          },
+          "workflow_run.phase_started": {
+            "optional": [],
+            "required": [
+              "id",
+              "processed_at",
+              "type",
+              "workflow_run_id",
+              "workflow_run_phase_id"
+            ]
+          },
+          "workflow_run.status_ended": {
+            "nested": {
+              "result": {
+                "completed": {
+                  "optional": [],
+                  "required": [
+                    "type"
+                  ]
+                },
+                "error": {
+                  "nested": {
+                    "error": {
+                      "max_workflow_runs_error": {
+                        "optional": [],
+                        "required": [
+                          "message",
+                          "type"
+                        ]
+                      },
+                      "program_error": {
+                        "optional": [],
+                        "required": [
+                          "message",
+                          "type"
+                        ]
+                      },
+                      "thread_limit_error": {
+                        "optional": [],
+                        "required": [
+                          "message",
+                          "type"
+                        ]
+                      },
+                      "timeout_error": {
+                        "optional": [],
+                        "required": [
+                          "message",
+                          "type"
+                        ]
+                      },
+                      "unknown_error": {
+                        "optional": [],
+                        "required": [
+                          "message",
+                          "type"
+                        ]
+                      }
+                    }
+                  },
+                  "optional": [],
+                  "required": [
+                    "error",
+                    "type"
+                  ]
+                },
+                "stopped": {
+                  "optional": [],
+                  "required": [
+                    "type"
+                  ]
+                }
+              }
+            },
+            "optional": [],
+            "required": [
+              "id",
+              "processed_at",
+              "result",
+              "type",
+              "workflow_run_id"
+            ]
+          },
+          "workflow_run.status_idle": {
+            "optional": [],
+            "required": [
+              "id",
+              "processed_at",
+              "type",
+              "workflow_run_id"
+            ]
+          },
+          "workflow_run.status_running": {
+            "optional": [],
+            "required": [
+              "id",
+              "processed_at",
+              "type",
+              "workflow_run_id"
+            ]
           }
         }
       },
@@ -3184,6 +3712,7 @@
             "optional": [],
             "required": [
               "description",
+              "execution_identity",
               "id",
               "mcp_servers",
               "model",

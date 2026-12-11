@@ -11,7 +11,9 @@ import {
   allowManagedToolBoundaries,
   availablePort,
   availablePortBlock,
+  dbFilePath,
   deploymentEnv,
+  identityFilePath,
   ensureProductionBuilt,
   initializeE2EInstallation,
   retryableReadStatus,
@@ -379,8 +381,8 @@ async function main() {
     assert.equal(initializeE2EInstallation(firstStartEnvironment), 'automatic', 'I0');
     assert.equal(initializeE2EInstallation(firstStartEnvironment), 'automatic', 'I0 cached');
     assert.ok(
-      !fs.existsSync(path.join(firstStartDir, 'sessions.db'))
-        && !fs.existsSync(path.join(firstStartDir, 'platform-workspace-id')),
+      !fs.existsSync(dbFilePath(firstStartDir, 'sessions.db'))
+        && !fs.existsSync(identityFilePath(firstStartDir, 'platform-workspace-id')),
       'I0 the harness writes no installation state',
     );
 
@@ -394,10 +396,10 @@ async function main() {
       }),
     };
     const configPath = path.join(environment.HOME, '.awaken', 'config.toml');
-    const sessionsPath = path.join(dataDir, 'sessions.db');
-    const markerPath = path.join(dataDir, 'platform-workspace-id');
 
     assert.equal(initializeE2EInstallation(environment), 'initialized', 'I1');
+    const sessionsPath = dbFilePath(dataDir, 'sessions.db');
+    const markerPath = identityFilePath(dataDir, 'platform-workspace-id');
     assert.ok(fs.statSync(sessionsPath).size > 0, 'I1 canonical Session storage exists');
     assert.equal(
       fs.readFileSync(markerPath, 'utf8'),

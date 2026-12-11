@@ -8,7 +8,8 @@ use std::sync::Arc;
 use awaken_data_subject_application::DataSubjectApplication;
 use awaken_data_subject_store::InMemoryDataSubjectRepo;
 use awaken_protocol_managed::{
-    MANAGED_BETA, ManagedCapability, USER_PROFILES_BETA, enforce_managed_beta, user_profiles_router,
+    GOOGLE_MANAGED_DATA_CONTROLS_BETA, MANAGED_BETA, ManagedCapability,
+    PLATFORM_EFS_ATTESTATION_BETA, USER_PROFILES_BETA, enforce_managed_beta, user_profiles_router,
 };
 use axum::Router;
 use axum::body::Body;
@@ -509,28 +510,48 @@ async fn user_profiles_paginate_by_anthropic_page_cursor() {
     assert!(p2.get("has_more").is_none());
 }
 
+async fn call_ga(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> support::Call<serde_json::Value> {
+    let mut b = Request::builder().method(method).uri(uri);
+    let body = match body {
+        Some(v) => {
+            b = b.header("content-type", "application/json");
+            Body::from(serde_json::to_vec(&v).unwrap())
+        }
+        None => Body::empty(),
+    };
+    let resp = app.clone().oneshot(b.body(body).unwrap()).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    support::Call::new(status, value)
+}
+
 #[tokio::test]
 async fn user_profiles_require_their_own_beta_family() {
-    // Decision rule: evaluate every labeled cause partition in this test; each matching rule
-    // selects only its stated effect and preserves the authority constraint.
-    // Causes: C1 User Profiles path; C2 header={absent,managed,pinned,latest}.
-    // Effects: E1 absent/wrong family -> 400; E2 either SDK-generated User
-    // Profiles beta reaches the one handler. Constraint: Managed Agents beta
-    // must not authorize its sibling API.
-    //
-    // Decision table:
-    // | Rule | header | effect |
-    // | B1 | absent | 400 |
-    // | B2 | managed-agents | 400 |
-    // | B3 | SDK 0.117.1 user-profiles-2026-03-24 | handler |
-    // | B4 | current SDK user-profiles-2026-08-18 | handler |
+    // Decision rule: base User Profiles routes graduated to GA (no beta header
+    // required; legacy 03-24/08-18/09-04 headers select historical projections),
+    // while eligibility_lists requires `platform-efs-attestation-2026-11-05`
+    // and Google data controls requires `google-managed-data-controls-2026-09-01`.
     let app = app().layer(axum::middleware::from_fn(enforce_managed_beta));
     for (header, expected) in [
-        (None, StatusCode::BAD_REQUEST),
-        (Some(MANAGED_BETA), StatusCode::BAD_REQUEST),
+        (None, StatusCode::OK),
+        (Some(MANAGED_BETA), StatusCode::OK),
         (Some(USER_PROFILES_BETA), StatusCode::OK),
         (
             Some(ManagedCapability::UserProfilesCurrent.beta()),
+            StatusCode::OK,
+        ),
+        (
+            Some(ManagedCapability::UserProfilesExternal.beta()),
             StatusCode::OK,
         ),
     ] {
@@ -543,6 +564,284 @@ async fn user_profiles_require_their_own_beta_family() {
             .oneshot(request.body(Body::empty()).unwrap())
             .await
             .unwrap();
-        assert_eq!(response.status(), expected, "header={header:?}");
+        assert_eq!(response.status(), expected, "base header={header:?}");
     }
+    // Sub-resource beta gates fail closed when their beta header is absent.
+    for (uri, required_beta) in [
+        (
+            "/v1/user_profiles/eligibility_lists?policy=efs_edc_20261119",
+            PLATFORM_EFS_ATTESTATION_BETA,
+        ),
+        (
+            "/v1/user_profiles/uprof_missing/providers/google/data_controls",
+            GOOGLE_MANAGED_DATA_CONTROLS_BETA,
+        ),
+    ] {
+        let missing = app
+            .clone()
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::BAD_REQUEST, "missing {uri}");
+        let with_beta = app
+            .clone()
+            .oneshot(
+                Request::get(uri)
+                    .header("anthropic-beta", required_beta)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            with_beta.status(),
+            StatusCode::BAD_REQUEST,
+            "admitted {uri} with {required_beta}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ga_user_profiles_delete_action_urls_eligibility_lists_and_google_data_controls() {
+    // End-to-end Rust behavior proof covering all SDK 1.18.0 / Python 2.18.0
+    // User Profiles operations and multi-version compatibility with 03-24/08-18/09-04.
+    let app = app();
+
+    // GA create (no beta header): projects enforcement_status, enforcement_actions,
+    // external_user_details, policy_attestations, programs, and access_type.
+    let created = call_ga(
+        &app,
+        "POST",
+        "/v1/user_profiles",
+        Some(json!({
+            "access_type": "passthrough",
+            "name": "Enterprise Co",
+            "external_user_details": { "country": "US", "entity_type": "business" },
+            "metadata": { "tier": "enterprise" }
+        })),
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(created["type"], "user_profile");
+    assert_eq!(created["access_type"], "passthrough");
+    assert_eq!(created["enforcement_status"], "unrestricted");
+    assert_eq!(created["enforcement_actions"], json!([]));
+    assert_eq!(created["programs"], json!({ "cyber": null, "efs": null }));
+    assert!(created.get("policy_attestations").is_none());
+    assert_eq!(created["external_user_details"]["country"], "US");
+    assert!(created.get("trust_grants").is_none());
+    let id = created["id"].as_str().unwrap().to_string();
+
+    // GA list with enforcement_status[] filter; rejected under legacy 09-04 and earlier.
+    let unrestricted = call_ga(
+        &app,
+        "GET",
+        "/v1/user_profiles?enforcement_status[]=unrestricted",
+        None,
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(unrestricted["data"].as_array().unwrap().len(), 1);
+    let banned = call_ga(
+        &app,
+        "GET",
+        "/v1/user_profiles?enforcement_status[]=banned",
+        None,
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert!(banned["data"].as_array().unwrap().is_empty());
+    let _ = call_with_beta(
+        &app,
+        "GET",
+        "/v1/user_profiles?enforcement_status[]=unrestricted",
+        ManagedCapability::UserProfilesExternal.beta(),
+        None,
+    )
+    .await
+    .expect_for(
+        StatusCode::BAD_REQUEST,
+        "enforcement_status rejected under 09-04",
+    );
+
+    // Policy attestations require platform-efs-attestation-2026-11-05 to write and read.
+    let _ = call_ga(
+        &app,
+        "POST",
+        &format!("/v1/user_profiles/{id}"),
+        Some(json!({
+            "policy_attestations": { "efs_edc_20261119": { "type": "policy" } }
+        })),
+    )
+    .await
+    .expect_for(
+        StatusCode::BAD_REQUEST,
+        "policy_attestations write needs beta",
+    );
+
+    let attested = call_with_beta(
+        &app,
+        "POST",
+        &format!("/v1/user_profiles/{id}"),
+        PLATFORM_EFS_ATTESTATION_BETA,
+        Some(json!({
+            "policy_attestations": {
+                "efs_edc_20261119": {
+                    "type": "list",
+                    "eligibility_list_id": "elst_011AwakenEfsEdc20261119v1"
+                }
+            }
+        })),
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(
+        attested["policy_attestations"]["efs_edc_20261119"],
+        json!({
+            "type": "list",
+            "eligibility_list_id": "elst_011AwakenEfsEdc20261119v1"
+        })
+    );
+    // Without the EFS beta header, GA retrieve omits policy_attestations.
+    let without_efs = call_ga(&app, "GET", &format!("/v1/user_profiles/{id}"), None)
+        .await
+        .expect(StatusCode::OK);
+    assert!(without_efs.get("policy_attestations").is_none());
+
+    // Action URLs (GA).
+    let action_url = call_ga(
+        &app,
+        "POST",
+        &format!("/v1/user_profiles/{id}/action_urls"),
+        Some(json!({ "action": { "type": "enroll_end_user" } })),
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(action_url["type"], "user_profile_action_url");
+    assert!(action_url["url"].as_str().unwrap().starts_with("/enroll/"));
+    assert!(action_url["expires_at"].is_string());
+
+    // Eligibility lists: list, retrieve, download (with SHA-256 verification), and 404.
+    let lists = call_with_beta(
+        &app,
+        "GET",
+        "/v1/user_profiles/eligibility_lists?policy=efs_edc_20261119",
+        PLATFORM_EFS_ATTESTATION_BETA,
+        None,
+    )
+    .await
+    .expect(StatusCode::OK);
+    let elst = &lists["data"][0];
+    let elst_id = elst["id"].as_str().unwrap();
+    assert_eq!(elst["type"], "eligibility_list");
+    assert_eq!(elst["policy"], "efs_edc_20261119");
+    let retrieved_elst = call_with_beta(
+        &app,
+        "GET",
+        &format!("/v1/user_profiles/eligibility_lists/{elst_id}"),
+        PLATFORM_EFS_ATTESTATION_BETA,
+        None,
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(retrieved_elst["id"], elst_id);
+    let download_resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/v1/user_profiles/eligibility_lists/{elst_id}/content"
+            ))
+            .header("anthropic-beta", PLATFORM_EFS_ATTESTATION_BETA)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(download_resp.status(), StatusCode::OK);
+    let content = download_resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    assert_eq!(
+        content.len() as u64,
+        elst["file"]["size_bytes"].as_u64().unwrap()
+    );
+    let _ = call_with_beta(
+        &app,
+        "GET",
+        "/v1/user_profiles/eligibility_lists/elst_missing",
+        PLATFORM_EFS_ATTESTATION_BETA,
+        None,
+    )
+    .await
+    .expect(StatusCode::NOT_FOUND);
+
+    // Google managed data controls: retrieve default, enable CMEK + storage, disable (retires keys/buckets).
+    let gdc_beta = format!(
+        "{GOOGLE_MANAGED_DATA_CONTROLS_BETA}, {}",
+        ManagedCapability::UserProfilesExternal.beta()
+    );
+    let gdc0 = call_with_beta(
+        &app,
+        "GET",
+        &format!("/v1/user_profiles/{id}/providers/google/data_controls"),
+        &gdc_beta,
+        None,
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(gdc0["type"], "google_managed_data_controls");
+    assert_eq!(gdc0["user_profile_id"], id);
+    assert_eq!(gdc0["cmek"]["type"], "disabled");
+    assert_eq!(gdc0["storage"]["type"], "disabled");
+    let label = gdc0["bucket_label_value"].as_str().unwrap().to_string();
+
+    let gdc1 = call_with_beta(
+        &app,
+        "POST",
+        &format!("/v1/user_profiles/{id}/providers/google/data_controls"),
+        &gdc_beta,
+        Some(json!({
+            "cmek": { "type": "enabled", "external_key_ids": { "us": "ekey_us_1" } },
+            "storage": { "type": "enabled", "buckets": { "us": { "bucket_name": "bkt-us", "project_number": "123456" } } }
+        })),
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(gdc1["bucket_label_value"], label);
+    assert_eq!(gdc1["cmek"]["type"], "enabled");
+    assert_eq!(gdc1["cmek"]["external_key_ids"]["us"], "ekey_us_1");
+    assert_eq!(gdc1["cmek"]["status"]["us"]["type"], "active");
+    assert_eq!(gdc1["storage"]["type"], "enabled");
+    assert_eq!(gdc1["storage"]["buckets"]["us"]["bucket_name"], "bkt-us");
+
+    let gdc2 = call_with_beta(
+        &app,
+        "POST",
+        &format!("/v1/user_profiles/{id}/providers/google/data_controls"),
+        &gdc_beta,
+        Some(json!({ "cmek": { "type": "disabled" } })),
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(gdc2["cmek"]["type"], "disabled");
+    assert_eq!(
+        gdc2["cmek"]["retired_keys"][0]["external_key_id"],
+        "ekey_us_1"
+    );
+    assert_eq!(gdc2["storage"]["type"], "enabled");
+
+    // Delete user profile -> returns deleted receipt, then 404 on retrieve/delete.
+    let deleted = call_ga(&app, "DELETE", &format!("/v1/user_profiles/{id}"), None)
+        .await
+        .expect(StatusCode::OK);
+    assert_eq!(deleted, json!({ "id": id, "type": "user_profile_deleted" }));
+    let _ = call_ga(&app, "GET", &format!("/v1/user_profiles/{id}"), None)
+        .await
+        .expect(StatusCode::NOT_FOUND);
+    let _ = call_ga(&app, "DELETE", &format!("/v1/user_profiles/{id}"), None)
+        .await
+        .expect(StatusCode::NOT_FOUND);
 }

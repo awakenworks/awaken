@@ -111,7 +111,8 @@ pub fn consent_router(
 fn status_of(error: DataSubjectApplicationError) -> StatusCode {
     match error {
         DataSubjectApplicationError::NotFound => StatusCode::NOT_FOUND,
-        DataSubjectApplicationError::InvalidEnrollment => StatusCode::BAD_REQUEST,
+        DataSubjectApplicationError::InvalidEnrollment
+        | DataSubjectApplicationError::InvalidInput(_) => StatusCode::BAD_REQUEST,
         DataSubjectApplicationError::Conflict => StatusCode::CONFLICT,
         DataSubjectApplicationError::WeakEnrollmentKey
         | DataSubjectApplicationError::Erasure(_)
@@ -265,6 +266,7 @@ mod tests {
                 external_user_onboarded_at: None,
                 external_user_details: None,
                 name: None,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -346,6 +348,7 @@ mod tests {
                 external_user_onboarded_at: None,
                 external_user_details: None,
                 name: None,
+                ..Default::default()
             })
             .await
             .unwrap();

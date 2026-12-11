@@ -1,4 +1,4 @@
-"""T30-C02 Python half: the official `anthropic` SDK (locked 1.12.1) runs the
+"""T30-C02 Python half: the official `anthropic` SDK (locked 2.18.0) runs the
 same Environment/Memory/Session lifecycle, pagination and error rows as the
 TypeScript half against ONE production Awaken server, and prints one JSON
 observation on stdout. Driven by sdk_differential_e2e.mjs.

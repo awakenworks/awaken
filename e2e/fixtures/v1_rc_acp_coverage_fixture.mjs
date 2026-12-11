@@ -20,6 +20,7 @@ import {
   ensureProductionBuilt,
   initializeE2EInstallation,
   pass,
+  readIdentityFile,
   spawnProduction,
   stopServer,
   waitForPort,
@@ -151,7 +152,7 @@ async function runDoctorAndConfigGuardChecks(tmp, envBase, sealKey) {
 
 async function defaultWorkspaceAuthor(port, dataDir, upstreamUrl) {
   const base = `http://127.0.0.1:${port}`;
-  const defaultWorkspace = fs.readFileSync(path.join(dataDir, 'platform-workspace-id'), 'utf8').trim();
+  const defaultWorkspace = readIdentityFile(dataDir, 'platform-workspace-id');
   const req = async (method, route, body) => {
     const res = await fetch(`${base}${route}`, {
       method,
@@ -301,7 +302,7 @@ async function runAgyAndOpencodeNamespaceAndWorkdir({
 
     // Non-scoped TrustedHost Workdir native bash turn covers SessionAgentLauncher::Workdir Opaque domain projection.
     const wdBase = `http://127.0.0.1:${portWorkdir}`;
-    const defaultWs = fs.readFileSync(path.join(dataWd, 'platform-workspace-id'), 'utf8').trim();
+    const defaultWs = readIdentityFile(dataWd, 'platform-workspace-id');
     const anthRes = await fetch(`${wdBase}/v1/config/provider-connections`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

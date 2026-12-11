@@ -179,16 +179,33 @@ async fn list_ga_files(
         Ok(query) => query,
         Err(error_value) => return error(StatusCode::BAD_REQUEST, error_value.to_string()),
     };
-    let page =
-        match cursor_file_page(files, workspace, None, query.page, query.limit, query.ids).await {
-            Ok(page) => page,
-            Err(response) => return response,
-        };
-    Json(PageCursor {
-        data: page.data.iter().map(ga_metadata).collect(),
-        next_page: page.next_page,
-    })
-    .into_response()
+    let scoped = query.scope_id.is_some();
+    let page = match cursor_file_page(
+        files,
+        workspace,
+        query.scope_id.as_deref(),
+        query.page,
+        query.limit,
+        query.ids,
+    )
+    .await
+    {
+        Ok(page) => page,
+        Err(response) => return response,
+    };
+    if scoped {
+        Json(PageCursor {
+            data: page.data.iter().map(beta_cursor_metadata).collect(),
+            next_page: page.next_page,
+        })
+        .into_response()
+    } else {
+        Json(PageCursor {
+            data: page.data.iter().map(ga_metadata).collect(),
+            next_page: page.next_page,
+        })
+        .into_response()
+    }
 }
 
 async fn list_beta_cursor_files(

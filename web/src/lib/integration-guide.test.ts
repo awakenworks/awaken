@@ -75,7 +75,7 @@ describe("one protocol guide and coding-prompt projection",()=>{
     // D3 dependency declarations -> one installation source, not latest SDK
     // defaults. The separately qualified A2A/MCP compatibility lines stay on
     // their installed major/minor; unsupported names refuse instead of guessing.
-    expect(sdkPackageSpec("@anthropic-ai/sdk")).toMatch(/^@anthropic-ai\/sdk@0\.132\.1$/);
+    expect(sdkPackageSpec("@anthropic-ai/sdk")).toMatch(/^@anthropic-ai\/sdk@1\.18\.0$/);
     expect(sdkPackageSpec("ai")).toBe("ai@^7.0.36");
     expect(sdkPackageSpec("@ai-sdk/react")).toBe("@ai-sdk/react@^4.0.39");
     expect(sdkPackageSpec("@a2a-js/sdk")).toBe("@a2a-js/sdk@0.3");

@@ -29,7 +29,9 @@ import { resolveSdkPackage } from '../../packages/managed-sdk-oracle/src/package
 import {
   availablePort,
   deploymentEnv,
+  identityFilePath,
   pass,
+  readIdentityFile,
   realServerEnv,
   spawnServer,
   startUpstream,
@@ -176,9 +178,14 @@ const managedTypeChangePaths = [
   'beta/memory-stores/memories.d.ts',
   'beta/sessions/events.d.ts',
   'beta/sessions/sessions.d.ts',
-  'beta/user-profiles.d.ts',
 ];
-const managedTypesV123 = managedTypeChangePaths.every((path) => declarationPaths.has(path));
+const userProfilesGa = declarationPaths.has('ga/user-profiles/user-profiles.d.ts');
+const hasUserProfilesDecl = declarationPaths.has('beta/user-profiles.d.ts')
+  || declarationPaths.has('beta/user-profiles/user-profiles.d.ts');
+const managedTypesV123 = managedTypeChangePaths.every((path) => declarationPaths.has(path))
+  && hasUserProfilesDecl;
+const sdkMajorVersion = Number(String(manifest.version).split('.')[0]);
+const isSdkV1 = Number.isFinite(sdkMajorVersion) && sdkMajorVersion >= 1;
 // 0.125 change points compile only against a package that declares them: the
 // `auto` policy type is the exact witness, so an older anchor never emits the
 // fixture and a newer one that drops the type fails closed.
@@ -219,6 +226,7 @@ compileOfficialSdkChangePoints(packageRoot, {
   managedTypesV128,
   managedTypesV131,
   managedTypesV132,
+  userProfilesGa,
   workspaceRouting: workspaceRuntimeModules.length > 0,
 });
 completeBehaviorOwner('candidate.typescript-change-points');
@@ -441,7 +449,11 @@ function assertCandidateFilesTransport(input, init) {
   const request = input instanceof Request ? input : new Request(input, init);
   const url = new URL(request.url);
   assert.equal(url.pathname.startsWith('/v1/files'), true, 'T1 generated Files route');
-  assert.equal(url.searchParams.get('beta'), 'true', 'T1 generated Beta query selector');
+  assert.equal(
+    url.searchParams.get('beta'),
+    betaFiles.transportQuery === 'beta=true' ? 'true' : null,
+    'T1 generated Beta query selector',
+  );
   const selectors = (request.headers.get('anthropic-beta') ?? '')
     .split(',')
     .map((value) => value.trim())
@@ -451,7 +463,12 @@ function assertCandidateFilesTransport(input, init) {
   } else {
     assert.deepEqual(selectors, [], 'T1 post-GA Beta root omits the retired capability');
   }
-  assert.equal(request.headers.get('x-api-key'), 'transport-only', 'T1 SDK authentication header');
+  if (isSdkV1) {
+    assert.equal(request.headers.get('authorization'), 'Bearer transport-only', 'T1 SDK v1+ Bearer auth');
+    assert.equal(request.headers.get('x-api-key'), null, 'T1 SDK v1+ omits x-api-key');
+  } else {
+    assert.equal(request.headers.get('x-api-key'), 'transport-only', 'T1 SDK authentication header');
+  }
   assert.equal(
     request.headers.get('user-agent'),
     `Anthropic/JS ${manifest.version}`,
@@ -635,8 +652,31 @@ async function exerciseWorkspaceRequestRouting() {
     ['resources/skills/skills.mjs', () => client.skills.list({ workspace_id: workspaceID })],
     ['resources/skills/versions.mjs', () => client.skills.versions.list('skill_candidate', { workspace_id: workspaceID })],
   ]);
-  if (managedTypesV127) probes.set('resources/beta/user-profiles.mjs',
-    () => client.beta.userProfiles.list({ workspace_id: workspaceID }));
+  if (userProfilesGa) {
+    probes.set('resources/beta/user-profiles/user-profiles.mjs',
+      () => client.beta.userProfiles.list({ workspace_id: workspaceID }));
+    probes.set('resources/beta/user-profiles/action-urls.mjs',
+      () => client.beta.userProfiles.actionURLs.create('profile_candidate', {
+        action: { type: 'enroll_end_user' }, workspace_id: workspaceID,
+      }));
+    probes.set('resources/beta/user-profiles/eligibility-lists.mjs',
+      () => client.beta.userProfiles.eligibilityLists.list({
+        policy: 'efs_edc_20261119', workspace_id: workspaceID,
+      }));
+    probes.set('resources/beta/user-profiles/providers/google/data-controls.mjs',
+      () => client.beta.userProfiles.providers.google.dataControls.retrieve('profile_candidate', {
+        workspace_id: workspaceID,
+      }));
+    probes.set('resources/user-profiles/user-profiles.mjs',
+      () => client.userProfiles.list({ workspace_id: workspaceID }));
+    probes.set('resources/user-profiles/action-urls.mjs',
+      () => client.userProfiles.actionURLs.create('profile_candidate', {
+        action: { type: 'enroll_end_user' }, workspace_id: workspaceID,
+      }));
+  } else if (managedTypesV127) {
+    probes.set('resources/beta/user-profiles.mjs',
+      () => client.beta.userProfiles.list({ workspace_id: workspaceID }));
+  }
   assert.deepEqual(
     [...probes.keys()].sort(),
     [...workspaceRuntimeModules].sort(),
@@ -799,7 +839,17 @@ async function exerciseSdkNodeRuntimeFacade() {
     const memoryClient = {
       beta: { memoryStores: { memories: {
         list() {
-          return { async *[Symbol.asyncIterator]() {} };
+          const page = {
+            data: [],
+            async *[Symbol.asyncIterator]() {},
+            async *iterPages() {
+              yield { data: [] };
+            },
+          };
+          const promise = Promise.resolve(page);
+          promise[Symbol.asyncIterator] = page[Symbol.asyncIterator];
+          promise.iterPages = page.iterPages;
+          return promise;
         },
       } } },
     };
@@ -885,7 +935,8 @@ async function exerciseRefusalFallbackMiddleware() {
       logger,
       options: {
         method: 'post',
-        path: '/v1/messages?beta=true',
+        path: isSdkV1 ? '/v1/messages' : '/v1/messages?beta=true',
+        ...(isSdkV1 ? { __qualifiers: { beta: 'true' } } : {}),
         body: nonStreamingInput,
         stream: false,
       },
@@ -965,7 +1016,8 @@ async function exerciseRefusalFallbackMiddleware() {
       logger,
       options: {
         method: 'post',
-        path: '/v1/messages?beta=true',
+        path: isSdkV1 ? '/v1/messages' : '/v1/messages?beta=true',
+        ...(isSdkV1 ? { __qualifiers: { beta: 'true' } } : {}),
         body: streamingInput,
         stream: true,
       },
@@ -1202,18 +1254,33 @@ async function exerciseSessionToolRunnerTerminalIdle() {
     };
     let observed;
     const seen = new Promise((resolveSeen) => { observed = resolveSeen; });
-    const client = { beta: { sessions: { events: {
-      stream: async (_id, _params, { signal }) => ({
-        async *[Symbol.asyncIterator]() {
-          yield event;
-          observed();
-          if (!signal.aborted) {
-            await new Promise((resolveAbort) => signal.addEventListener('abort', resolveAbort, { once: true }));
-          }
+    const client = { beta: { sessions: {
+      retrieve: async (id) => ({ id, type: 'session', status: 'idle' }),
+      events: {
+        stream: async (_id, _params, { signal }) => ({
+          async *[Symbol.asyncIterator]() {
+            yield event;
+            observed();
+            if (!signal.aborted) {
+              await new Promise((resolveAbort) => signal.addEventListener('abort', resolveAbort, { once: true }));
+            }
+          },
+        }),
+        list: () => {
+          const page = {
+            body: { data: [event], next_page: null },
+            data: [event],
+            hasNextPage: () => false,
+            async *[Symbol.asyncIterator]() {
+              yield event;
+            },
+          };
+          const promise = Promise.resolve(page);
+          promise[Symbol.asyncIterator] = page[Symbol.asyncIterator];
+          return promise;
         },
-      }),
-      list: async function* () { yield event; },
-    } } } };
+      },
+    } } };
     const runner = new SessionToolRunner('session_candidate', {
       client, tools: [], maxIdleMs: 5,
     });
@@ -1267,7 +1334,11 @@ async function exerciseBetaFiles(client) {
     assert.equal(Object.hasOwn(file, 'expires_at'), false, 'F1/E6');
   } else {
     assert.equal(typeof file.expires_at, 'string', 'F2/E7');
-    assert.equal(file.scope, null, 'F2/E7 Beta namespace retains nullable scope');
+    if (betaFiles.transportQuery === 'beta=true') {
+      assert.equal(file.scope, null, 'F2/E7 Beta namespace retains nullable scope');
+    } else {
+      assert.equal(file.scope, undefined, 'F2/E7 1.18+ Beta Files shares exact GA wire projection');
+    }
   }
   assert.equal((await client.beta.files.retrieveMetadata(file.id)).id, file.id, 'F1/F2 retrieve');
   const listed = await drain(client.beta.files.list({ limit: 1 }));
@@ -1528,8 +1599,8 @@ async function exerciseBetaGaRecovery() {
 
     // P1 needs authenticated fixture setup on both process lifetimes. P2
     // derives the scoped reader from the same installed Workspace identity.
-    const adminToken = readFileSync(adminTokenFile, 'utf8').trim();
-    const workspace = readFileSync(resolve(storageDir, 'platform-workspace-id'), 'utf8').trim();
+    const adminToken = readIdentityFile(storageDir, 'admin-token');
+    const workspace = readIdentityFile(storageDir, 'platform-workspace-id');
     const minted = await fetch(`${a.baseUrl}/v1/config/iam/tokens`, {
       method: 'POST',
       headers: {
@@ -1869,19 +1940,49 @@ await withScenarioServer('management', 'mcp', Number(process.env.E2E_PORT), asyn
   const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL });
   const profile = await client.beta.userProfiles.create({
     access_type: 'application',
-    external_id: `latest-sdk-${manifest.version}`,
-    ...(managedTypesV123
-      ? { external_user_onboarded_at: '2026-09-03T01:02:03Z' }
-      : {}),
+    ...(userProfilesGa
+      ? { external_user_details: { reference_id: `latest-sdk-${manifest.version}`, onboarded_at: '2026-09-03T01:02:03Z' } }
+      : {
+        external_id: `latest-sdk-${manifest.version}`,
+        ...(managedTypesV123
+          ? { external_user_onboarded_at: '2026-09-03T01:02:03Z' }
+          : {}),
+      }),
   });
   assert.equal(profile.access_type, 'application');
   assert.equal(profile.relationship, undefined);
-  if (managedTypesV123) {
+  if (userProfilesGa) {
+    assert.equal(profile.external_user_details.onboarded_at, '2026-09-03T01:02:03Z');
+    assert.equal(profile.enforcement_status, 'unrestricted');
+    assert.deepEqual(profile.programs, { cyber: null, efs: null });
+  } else if (managedTypesV123) {
     assert.equal(profile.external_user_onboarded_at, '2026-09-03T01:02:03Z');
   }
   const response = await client.beta.userProfiles.retrieve(profile.id).withResponse();
   assert.equal(response.data.id, profile.id);
   assert.equal(typeof response.workspace_id, 'string', '0.120 workspace response header');
+  if (userProfilesGa) {
+    const gaProfile = await client.userProfiles.create({
+      access_type: 'application',
+      external_user_details: { reference_id: `ga-sdk-${manifest.version}` },
+    });
+    assert.equal(gaProfile.type, 'user_profile');
+    assert.equal(gaProfile.enforcement_status, 'unrestricted');
+    const actionUrl = await client.userProfiles.actionURLs.create(gaProfile.id, {
+      action: { type: 'enroll_end_user' },
+    });
+    assert.equal(actionUrl.type, 'user_profile_action_url');
+    const lists = await drain(client.beta.userProfiles.eligibilityLists.list({
+      policy: 'efs_edc_20261119',
+    }));
+    assert.ok(lists.length >= 1, 'GA eligibilityLists.list returns built-in policy list');
+    const googleControls = await client.beta.userProfiles.providers.google.dataControls.retrieve(
+      gaProfile.id,
+    );
+    assert.equal(googleControls.type, 'google_managed_data_controls');
+    const deleted = await client.userProfiles.delete(gaProfile.id);
+    assert.equal(deleted.type, 'user_profile_deleted');
+  }
   pass(`registry SDK ${manifest.version} runs UserProfile default beta`);
 });
 

@@ -40,7 +40,9 @@ import path from 'node:path';
 import Anthropic from '@anthropic-ai/sdk';
 import {
   deploymentEnv,
+  identityFilePath,
   availablePort,
+  readIdentityFile,
   spawnServer,
   stopServer,
   waitForPort,
@@ -98,9 +100,9 @@ async function main() {
     let { server: a, baseUrl: base } = spawnServer(MODE, PORT, serverEnvironment);
     server = a;
     await waitForPort(PORT);
-    const adminTokenPath = path.join(dir, 'admin-token');
+    const adminTokenPath = identityFilePath(dir, 'admin-token');
     const adminToken = fs.readFileSync(adminTokenPath, 'utf8').trim();
-    const workspace = fs.readFileSync(path.join(dir, 'platform-workspace-id'), 'utf8').trim();
+    const workspace = readIdentityFile(dir, 'platform-workspace-id');
     const request = (method, uri, body) => req(base, method, uri, body, adminToken);
     const client = new Anthropic({ apiKey: null, authToken: adminToken, baseURL: base });
 
@@ -285,7 +287,10 @@ async function main() {
     assert.equal(restoredAgent.mcp_servers[0]?.url, fixture.url);
     const restoredProfile = await client2.beta.userProfiles.retrieve(userProfile.id);
     assert.equal(restoredProfile.id, userProfile.id);
-    assert.equal(restoredProfile.external_id, 'management-persistence-profile');
+    assert.equal(
+      restoredProfile.external_id ?? restoredProfile.external_user_details?.reference_id,
+      'management-persistence-profile',
+    );
     assert.equal(restoredProfile.metadata.lifecycle, 'before-restart');
     const restoredProfiles = [];
     for await (const profile of client2.beta.userProfiles.list()) restoredProfiles.push(profile.id);

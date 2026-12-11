@@ -6,7 +6,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { availablePort, ensureProductionBuilt, spawnProduction, stopServer, waitForPort } from './harness.mjs';
+import { availablePort, ensureProductionBuilt, readIdentityFile, spawnProduction, stopServer, waitForPort } from './harness.mjs';
 import { withoutAmbientProviderKeys } from './process_environment.mjs';
 
 // Cause/effect table:
@@ -78,7 +78,7 @@ try {
   await stopServer(server, { requireCleanExit: true }); server = null;
   start(); await waitForPort(port);
   assert.equal((await (await read()).json()).session.account_id, account, 'R4 restart retains account');
-  const operator = fs.readFileSync(path.join(dir, 'admin-token'), 'utf8').trim();
+  const operator = readIdentityFile(dir, 'admin-token');
   // Cross-origin POST to local-browser-handoff is refused by Origin guard (`authz/local_browser.rs`).
   const badOriginRes = await fetch(`${base}/v1/config/iam/local-browser-handoff`, {
     method: 'POST',
@@ -86,7 +86,7 @@ try {
   });
   assert.equal(badOriginRes.status, 403, 'R2c cross-origin handoff refused');
   // Select the actual bootstrap identity, never infer an id from its secret.
-  const workspace = fs.readFileSync(path.join(dir, 'platform-workspace-id'), 'utf8').trim();
+  const workspace = readIdentityFile(dir, 'platform-workspace-id');
   // Workspace-scoped (non-Org-admin) bearer token is refused by Org-level apikey:write PDP (`authz/local_browser.rs`).
   const wsKeyCreate = await fetch(`${base}/v1/config/iam/tokens`, {
     method: 'POST',

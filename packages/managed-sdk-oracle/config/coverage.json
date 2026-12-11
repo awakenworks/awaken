@@ -238,7 +238,7 @@
         {
           "path": "crates/platform/protocols/awaken-protocol-managed/tests/user_profiles.rs",
           "test": "user_profile_crud_and_metadata_merge",
-          "operations": ["beta.userProfiles.*"]
+          "operations": ["beta.userProfiles.*", "userProfiles.*"]
         }
       ]
     },

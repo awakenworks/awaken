@@ -68,23 +68,93 @@ pub(super) fn typed_skills(values: Vec<AgentSkill>) -> Vec<AgentSkillBinding> {
     values.into_iter().map(AgentSkill::into_binding).collect()
 }
 
-pub(super) fn typed_multiagent(value: WireMultiagent) -> MultiagentConfig {
-    let WireMultiagent::Coordinator { agents } = value;
-    MultiagentConfig {
-        agents: agents
-            .into_iter()
-            .map(|entry| match entry {
-                MultiagentRosterEntry::Id(id) => MultiagentTarget::Agent { id, version: None },
-                MultiagentRosterEntry::Reference(reference) => MultiagentTarget::Agent {
-                    id: reference.id,
-                    version: reference.version,
-                },
-                MultiagentRosterEntry::SelfReference(_) => MultiagentTarget::SelfReference,
-                MultiagentRosterEntry::Advisor(advisor) => MultiagentTarget::Advisor {
-                    model: advisor.model,
-                },
-            })
-            .collect(),
+pub(super) fn typed_multiagent(
+    value: WireMultiagent,
+) -> Result<Option<MultiagentConfig>, ManagedAgentError> {
+    match value {
+        WireMultiagent::Coordinator { agents } => Ok(Some(MultiagentConfig {
+            agents: agents
+                .into_iter()
+                .map(|entry| match entry {
+                    MultiagentRosterEntry::Id(id) => MultiagentTarget::Agent { id, version: None },
+                    MultiagentRosterEntry::Reference(reference) => MultiagentTarget::Agent {
+                        id: reference.id,
+                        version: reference.version,
+                    },
+                    MultiagentRosterEntry::SelfReference(_) => MultiagentTarget::SelfReference,
+                    MultiagentRosterEntry::Advisor(advisor) => MultiagentTarget::Advisor {
+                        model: advisor.model,
+                    },
+                })
+                .collect(),
+        })),
+        WireMultiagent::Multiagent20261001 {
+            advisor,
+            subagents,
+            workflows,
+        } => {
+            use awaken_protocol_managed::types::agent::{
+                MultiagentAdvisorConfig, MultiagentInlineAgents, MultiagentPredefinedAgent,
+                MultiagentSubagentsConfig, MultiagentWorkflowsConfig,
+            };
+            let mut targets = Vec::new();
+            match workflows {
+                Some(MultiagentWorkflowsConfig::Disabled {}) => {}
+                None | Some(MultiagentWorkflowsConfig::Enabled { .. }) => {
+                    return Err(ManagedAgentError::Invalid(
+                        "multiagent_20261001 workflows are not supported on this service; set workflows to {\"type\":\"disabled\"}".into(),
+                    ));
+                }
+            }
+            match subagents {
+                Some(MultiagentSubagentsConfig::Disabled {}) => {}
+                None => {
+                    return Err(ManagedAgentError::Invalid(
+                        "multiagent_20261001 inline_agents are not supported on this service; set subagents.inline_agents to {\"type\":\"disabled\"} with predefined_agents".into(),
+                    ));
+                }
+                Some(MultiagentSubagentsConfig::Enabled {
+                    inline_agents,
+                    predefined_agents,
+                }) => {
+                    if !matches!(inline_agents, Some(MultiagentInlineAgents::Disabled {})) {
+                        return Err(ManagedAgentError::Invalid(
+                            "multiagent_20261001 inline_agents are not supported on this service; set subagents.inline_agents to {\"type\":\"disabled\"}".into(),
+                        ));
+                    }
+                    let predefined = predefined_agents.unwrap_or_default();
+                    if predefined.is_empty() {
+                        return Err(ManagedAgentError::Invalid(
+                            "subagents.predefined_agents must name at least one agent when inline_agents is disabled".into(),
+                        ));
+                    }
+                    for entry in predefined {
+                        targets.push(match entry {
+                            MultiagentPredefinedAgent::Id(id) => {
+                                MultiagentTarget::Agent { id, version: None }
+                            }
+                            MultiagentPredefinedAgent::Reference(reference) => {
+                                MultiagentTarget::Agent {
+                                    id: reference.id,
+                                    version: reference.version,
+                                }
+                            }
+                            MultiagentPredefinedAgent::SelfReference(_) => {
+                                MultiagentTarget::SelfReference
+                            }
+                        });
+                    }
+                }
+            }
+            if let Some(MultiagentAdvisorConfig::Enabled { model }) = advisor {
+                targets.push(MultiagentTarget::Advisor { model });
+            }
+            if targets.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(MultiagentConfig { agents: targets }))
+            }
+        }
     }
 }
 
@@ -98,7 +168,11 @@ pub(super) fn config_from_create(
     let inference = model.inference_options();
     let model_binding = parse_managed_model_id(&model.id)
         .map_err(|error| ManagedAgentError::Invalid(error.to_string()))?;
-    let multiagent = params.multiagent.map(typed_multiagent);
+    let multiagent = params
+        .multiagent
+        .map(typed_multiagent)
+        .transpose()?
+        .flatten();
     let config = AgentConfig {
         id,
         instructions: params.system.unwrap_or_default(),

@@ -28,7 +28,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import Anthropic from '@anthropic-ai/sdk';
-import { SKILLS_BETA, pass, spawnServer, stopServer, waitForPort, waitForSessionEventReceipt } from './harness.mjs';
+import { SKILLS_BETA, dbFilePath, pass, readIdentityFile, skillsDirPath, spawnServer, stopServer, waitForPort, waitForSessionEventReceipt } from './harness.mjs';
 import { sqliteScalar } from './sqlite.mjs';
 
 const PORT = Number(process.env.E2E_PORT ?? 38237);
@@ -143,7 +143,7 @@ async function runAndReadLastReply(client, sessionId, text) {
 }
 
 function onlySkillAggregate(storageDir) {
-  const root = path.join(storageDir, 'skills');
+  const root = skillsDirPath(storageDir);
   const files = fs.readdirSync(root, { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
     .flatMap((workspace) => fs.readdirSync(path.join(root, workspace.name), { withFileTypes: true })
@@ -191,7 +191,7 @@ async function main() {
     const first = spawnServer('management-skills', PORT, env);
     server = first.server;
     await waitForPort(PORT);
-    adminToken = fs.readFileSync(path.join(managementDir, 'admin-token'), 'utf8').trim();
+    adminToken = readIdentityFile(managementDir, 'admin-token');
     let client = new Anthropic({ apiKey: adminToken, baseURL: first.baseUrl });
 
     const environment = await client.beta.environments.create({
@@ -208,7 +208,7 @@ async function main() {
     });
     assert.equal(bound.status, 200, JSON.stringify(bound.body));
     const assertNoSandbox = (sessionId) => {
-      const phase = sqliteScalar(path.join(managementDir, 'sessions.db'),
+      const phase = sqliteScalar(dbFilePath(managementDir, 'sessions.db'),
         "SELECT json_extract(aggregate_json, '$.aggregate.environment.phase') FROM managed_session WHERE session_id = ?",
         sessionId);
       assert.equal(phase, 'unmaterialized', `S7 pinned read must not create Sandbox for ${sessionId}`);

@@ -20,7 +20,9 @@ function statusTone(status: SessionThread["status"]): "neutral" | "warn" | "agen
   return status === "rescheduling" ? "warn" : status === "running" ? "agent" : "neutral";
 }
 function agentLabel(thread: SessionThread): string {
-  return thread.agent.type === "advisor" ? thread.agent.model : thread.agent.name || thread.agent.id;
+  return thread.agent.type === "advisor"
+    ? thread.agent.model
+    : thread.agent.name || ("id" in thread.agent ? thread.agent.id : thread.agent.type);
 }
 
 /** Parent and child activity share the same Trace/inspection renderer. A child

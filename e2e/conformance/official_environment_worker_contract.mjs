@@ -37,7 +37,7 @@ export async function exerciseEnvironmentWorkerSecretToken({ Anthropic, Environm
   const requestsBeforeRejection = observed.length;
   await assert.rejects(
     () => worker.handleItem({ ...item, workSecret: workSecretOf({ note: 'no token' }) }),
-    /no sessions token could be extracted/u,
+    /no sessions token could be extracted|carries no sessions token and no environment key is set/u,
     'K2 a secret without a token and no key is refused',
   );
   assert.equal(observed.length, requestsBeforeRejection, 'K2 refusal happened before any request');

@@ -84,6 +84,7 @@ export async function managedSdkReceipt(input, init, response) {
     method: request.method,
     path: url.pathname,
     beta: url.searchParams.get('beta'),
+    queryKeys: Object.freeze([...new Set(url.searchParams.keys())].sort()),
     betas: (request.headers.get('anthropic-beta') ?? '')
       .split(',')
       .map((value) => value.trim())
@@ -190,7 +191,9 @@ export function receiptMatchesOperation(receipt, operation, expectedSdkVersion) 
     && pathMatches(operation.route, receipt.path)
     && receipt.beta === (operation.transportQuery === 'beta=true' ? 'true' : null)
     && normalizedBetas(operation.betas).every((beta) => actualBetas.has(beta))
-    && normalizedBetas(operation.forbiddenBetas ?? []).every((beta) => !actualBetas.has(beta));
+    && normalizedBetas(operation.forbiddenBetas ?? []).every((beta) => !actualBetas.has(beta))
+    && !(operation.forbidAnyBeta && actualBetas.size > 0)
+    && !(operation.forbiddenQueryKeys ?? []).some((key) => (receipt.queryKeys ?? []).includes(key));
 }
 
 function routeSpecificity(route) {
@@ -200,21 +203,37 @@ function routeSpecificity(route) {
   );
 }
 
-function attributedOperation(receipt, manifest, expectedSdkVersion) {
+function isWireIdenticalBetaGaMirror(operations) {
+  if (operations.length !== 2) return false;
+  const [first, second] = operations;
+  const isPair = first.sdkMethod === `beta.${second.sdkMethod}`
+    || second.sdkMethod === `beta.${first.sdkMethod}`;
+  return isPair
+    && first.method === second.method
+    && first.route === second.route
+    && (first.transportQuery ?? null) === (second.transportQuery ?? null)
+    && JSON.stringify(normalizedBetas(first.betas))
+      === JSON.stringify(normalizedBetas(second.betas));
+}
+
+function attributedOperations(receipt, manifest, expectedSdkVersion) {
   const matches = manifest.filter((operation) => operation.method && receiptMatchesOperation(
     receipt,
     operation,
     expectedSdkVersion,
   ));
-  if (matches.length === 0) return undefined;
+  if (matches.length === 0) return [];
   const specificity = Math.max(...matches.map(({ route }) => routeSpecificity(route)));
   const mostSpecific = matches.filter(({ route }) => routeSpecificity(route) === specificity);
+  if (mostSpecific.length === 1 || isWireIdenticalBetaGaMirror(mostSpecific)) {
+    return mostSpecific;
+  }
   assert.equal(
     mostSpecific.length,
     1,
     `successful receipt ambiguously matches ${mostSpecific.map(({ sdkMethod }) => sdkMethod).join(', ')}`,
   );
-  return mostSpecific[0];
+  return mostSpecific;
 }
 
 export function assertOwnerOperationReceipts(manifest, owner, receipts, expectedSdkVersion) {
@@ -226,7 +245,7 @@ export function assertOwnerOperationReceipts(manifest, owner, receipts, expected
   const expected = manifest.filter((entry) => entry.owner === owner && entry.method);
   const missing = expected.filter(
     (operation) => !receipts.some(
-      (receipt) => attributedOperation(receipt, manifest, expectedSdkVersion) === operation,
+      (receipt) => attributedOperations(receipt, manifest, expectedSdkVersion).includes(operation),
     ),
   );
   assert.deepEqual(
@@ -243,7 +262,7 @@ export function assertOwnerOperationReceipts(manifest, owner, receipts, expected
       `${operation.sdkMethod}: selected SDK and canonical wire media disagree`,
     );
     const matching = receipts.filter(
-      (receipt) => attributedOperation(receipt, manifest, expectedSdkVersion) === operation,
+      (receipt) => attributedOperations(receipt, manifest, expectedSdkVersion).includes(operation),
     );
     for (const receipt of matching) {
       assertResponseContract(receipt.responseShape, wireContract, operation.sdkMethod);

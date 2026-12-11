@@ -553,6 +553,7 @@ test('transport hook records only non-secret completed exchange coordinates', ()
       method: 'GET',
       path: 'application/json,%7B%7D',
       beta: null,
+      queryKeys: [],
       betas: ['one', 'two'],
       sdk: true,
       sdkVersion: null,
@@ -593,6 +594,7 @@ test('in-process and child-process receipt collection share one encoder', async 
   assert.deepEqual(receipts, [await managedSdkReceipt(input, undefined, response)]);
   assert.deepEqual(receipts[0], {
     ...betaReceipt,
+    queryKeys: ['beta'],
     status: 200,
     responseShape: { kind: 'object', fields: {} },
   });

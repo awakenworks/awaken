@@ -16,13 +16,15 @@ pub enum ManagedCapability {
     UserProfilesLegacy,
     UserProfilesCurrent,
     UserProfilesExternal,
+    PlatformEfsAttestation,
+    GoogleManagedDataControls,
     Dreams,
     TunnelsLegacy,
     TunnelsCurrent,
 }
 
 impl ManagedCapability {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::ManagedAgents,
         Self::Files,
         Self::Skills,
@@ -30,6 +32,8 @@ impl ManagedCapability {
         Self::UserProfilesLegacy,
         Self::UserProfilesCurrent,
         Self::UserProfilesExternal,
+        Self::PlatformEfsAttestation,
+        Self::GoogleManagedDataControls,
         Self::Dreams,
         Self::TunnelsLegacy,
         Self::TunnelsCurrent,
@@ -45,6 +49,8 @@ impl ManagedCapability {
             Self::UserProfilesLegacy => "user_profiles_legacy",
             Self::UserProfilesCurrent => "user_profiles_current",
             Self::UserProfilesExternal => "user_profiles_external",
+            Self::PlatformEfsAttestation => "platform_efs_attestation",
+            Self::GoogleManagedDataControls => "google_managed_data_controls",
             Self::Dreams => "dreams",
             Self::TunnelsLegacy => "tunnels_legacy",
             Self::TunnelsCurrent => "tunnels_current",
@@ -61,6 +67,8 @@ impl ManagedCapability {
             Self::UserProfilesLegacy => "user-profiles-2026-03-24",
             Self::UserProfilesCurrent => "user-profiles-2026-08-18",
             Self::UserProfilesExternal => "user-profiles-2026-09-04",
+            Self::PlatformEfsAttestation => "platform-efs-attestation-2026-11-05",
+            Self::GoogleManagedDataControls => "google-managed-data-controls-2026-09-01",
             Self::Dreams => "dreaming-2026-04-21",
             Self::TunnelsLegacy => "mcp-tunnels-2026-05-19",
             Self::TunnelsCurrent => "mcp-tunnels-2026-06-22",
@@ -72,7 +80,9 @@ pub const MANAGED_BETA: &str = ManagedCapability::ManagedAgents.beta();
 pub const SKILLS_BETA: &str = ManagedCapability::Skills.beta();
 pub const MEMORY_BETA: &str = ManagedCapability::Memory.beta();
 pub const USER_PROFILES_BETA: &str = ManagedCapability::UserProfilesLegacy.beta();
-pub(crate) const USER_PROFILES_BETA_LATEST: &str = ManagedCapability::UserProfilesCurrent.beta();
+pub const PLATFORM_EFS_ATTESTATION_BETA: &str = ManagedCapability::PlatformEfsAttestation.beta();
+pub const GOOGLE_MANAGED_DATA_CONTROLS_BETA: &str =
+    ManagedCapability::GoogleManagedDataControls.beta();
 pub const DREAMING_BETA: &str = ManagedCapability::Dreams.beta();
 pub const LEGACY_TUNNELS_BETA: &str = ManagedCapability::TunnelsLegacy.beta();
 pub const TUNNELS_BETA: &str = ManagedCapability::TunnelsCurrent.beta();

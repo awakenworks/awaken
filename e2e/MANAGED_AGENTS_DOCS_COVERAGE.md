@@ -170,9 +170,16 @@ execution graph, and owners that do not call the declared method.
 | `beta.tunnels.retrieve` | `/v1/tunnels/{}` | ✅ covered | `management_tunnels_contract_e2e.mjs` |
 | `beta.tunnels.revealToken` | `/v1/tunnels/{}/reveal_token` | ✅ covered | `management_tunnels_contract_e2e.mjs` |
 | `beta.tunnels.rotateToken` | `/v1/tunnels/{}/rotate_token` | ✅ covered | `management_tunnels_contract_e2e.mjs` |
+| `beta.userProfiles.actionURLs.create` | `/v1/user_profiles/{}/action_urls` | ✅ covered | `management_user_profiles_e2e.mjs` |
 | `beta.userProfiles.create` | `/v1/user_profiles` | ✅ covered | `management_user_profiles_e2e.mjs` |
 | `beta.userProfiles.createEnrollmentURL` | `/v1/user_profiles/{}/enrollment_url` | ✅ covered | `management_user_profiles_e2e.mjs` |
+| `beta.userProfiles.delete` | `/v1/user_profiles/{}` | ✅ covered | `management_user_profiles_e2e.mjs` |
+| `beta.userProfiles.eligibilityLists.download` | `/v1/user_profiles/eligibility_lists/{}/content` | ✅ covered | `management_user_profiles_e2e.mjs` |
+| `beta.userProfiles.eligibilityLists.list` | `/v1/user_profiles/eligibility_lists` | ✅ covered | `management_user_profiles_e2e.mjs` |
+| `beta.userProfiles.eligibilityLists.retrieve` | `/v1/user_profiles/eligibility_lists/{}` | ✅ covered | `management_user_profiles_e2e.mjs` |
 | `beta.userProfiles.list` | `/v1/user_profiles` | ✅ covered | `management_user_profiles_e2e.mjs` |
+| `beta.userProfiles.providers.google.dataControls.retrieve` | `/v1/user_profiles/{}/providers/google/data_controls` | ✅ covered | `management_user_profiles_e2e.mjs` |
+| `beta.userProfiles.providers.google.dataControls.update` | `/v1/user_profiles/{}/providers/google/data_controls` | ✅ covered | `management_user_profiles_e2e.mjs` |
 | `beta.userProfiles.retrieve` | `/v1/user_profiles/{}` | ✅ covered | `management_user_profiles_e2e.mjs` |
 | `beta.userProfiles.update` | `/v1/user_profiles/{}` | ✅ covered | `management_user_profiles_e2e.mjs` |
 | `beta.vaults.archive` | `/v1/vaults/{}/archive` | ✅ covered | `management_vaults_family_e2e.mjs` |
@@ -205,6 +212,12 @@ execution graph, and owners that do not call the declared method.
 | `skills.versions.delete` | `/v1/skills/{}/versions/{}` | ✅ covered | `management_skills_e2e.mjs` |
 | `skills.versions.list` | `/v1/skills/{}/versions` | ✅ covered | `management_skills_e2e.mjs` |
 | `skills.versions.retrieve` | `/v1/skills/{}/versions/{}` | ✅ covered | `management_skills_e2e.mjs` |
+| `userProfiles.actionURLs.create` | `/v1/user_profiles/{}/action_urls` | ✅ covered | `management_user_profiles_e2e.mjs` |
+| `userProfiles.create` | `/v1/user_profiles` | ✅ covered | `management_user_profiles_e2e.mjs` |
+| `userProfiles.delete` | `/v1/user_profiles/{}` | ✅ covered | `management_user_profiles_e2e.mjs` |
+| `userProfiles.list` | `/v1/user_profiles` | ✅ covered | `management_user_profiles_e2e.mjs` |
+| `userProfiles.retrieve` | `/v1/user_profiles/{}` | ✅ covered | `management_user_profiles_e2e.mjs` |
+| `userProfiles.update` | `/v1/user_profiles/{}` | ✅ covered | `management_user_profiles_e2e.mjs` |
 <!-- managed-sdk-method-coverage:end -->
 
 

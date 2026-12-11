@@ -9,6 +9,7 @@ import {
   availablePort,
   deploymentEnv,
   hardKillServer,
+  readIdentityFile,
   realServerEnv,
   spawnServer,
   startUpstream,
@@ -467,11 +468,8 @@ async function exerciseHistoricalMatrix(
     const running = spawnServer('management', authPort, authEnvironment);
     authServer = running.server;
     await waitForPort(authPort, 900_000, authServer);
-    const adminToken = readFileSync(resolve(authStorage, 'admin-token'), 'utf8').trim();
-    const workspace = readFileSync(
-      resolve(authStorage, 'platform-workspace-id'),
-      'utf8',
-    ).trim();
+    const adminToken = readIdentityFile(authStorage, 'admin-token');
+    const workspace = readIdentityFile(authStorage, 'platform-workspace-id');
     const minted = await fetch(`${running.baseUrl}/v1/config/iam/tokens`, {
       method: 'POST',
       headers: {

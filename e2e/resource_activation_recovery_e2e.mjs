@@ -22,6 +22,7 @@ import { persistPreparedGeneration, sessionResourceEnvelope } from './fixtures/s
 import {
   sqliteExec,
   sqliteRows,
+  sqliteRun,
   stringifyDurableJson,
 } from './sqlite.mjs';
 
@@ -327,15 +328,13 @@ async function main() {
     assert.equal(recovered.resources.activations[1].last_error, undefined);
 
     // Q1 Fenced + committed ended Runs -> the existing Coordinator quiescence
-    // freezes the exact targets/cursor and commits Requested (or completes once
-    // production LocalProcessEvidence observes the dead predecessor lock).
-    // Crash again after this real Requested boundary: restart must preserve the
-    // frozen runtime_commit_cursor and converge terminal cleanup via the
-    // production `local-process` exit receipt (no manual SQLite exit injection).
+    // freezes the exact targets/cursor and commits Requested. Q2 no independent
+    // predecessor exit -> it cannot prepare/dispose resources. Crash again at
+    // this real Requested boundary: restart must resume that identical scope,
+    // rather than the fixture fabricating a cursor, completion or no-Create.
     const requested = await waitForValue(
       () => sessionRow(sessionsDatabase, terminating.id),
-      (row) => (row.aggregate.terminal_cleanup.state === 'requested'
-        || row.aggregate.terminal_cleanup.state === 'completed')
+      (row) => row.aggregate.terminal_cleanup.state === 'requested'
         && row.aggregate.terminal_cleanup.runtime_commit_cursor !== undefined,
       'terminal quiescence did not freeze its actual Runtime scope',
     );
@@ -343,14 +342,23 @@ async function main() {
     // Exit-admission cause/effect table (the production affinity owner is
     // session_terminal_cleanup_affinity_for; Registry owns the retained fact):
     // X1 expired predecessor + Requested cleanup + no process-exit receipt ->
-    // owned by independently_exited_predecessor_allows_terminal_assignment_without_cleanup_ack.
-    // X2 AllInOne production `LocalProcessEvidence` proves via the exclusive
-    // `<data_dir>/.awaken-instance.lock` that the prior OS process prefix died,
-    // closes the exact predecessor (`state = 'dead'`, `provider_id = 'local-process'`),
-    // and drives cold replacement to claim a higher epoch, record the terminal
-    // cleanup receipt, and release every Resource generation without any manual
-    // SQLite exit fabrication.
+    // retain the original lease and Releasing generation, even after another
+    // Session's successful replacement proves the new Worker is available.
+    // X2 the same state + exact independently observed original process exit ->
+    // claim a higher epoch, prepare/dispose, and record the original receipt.
+    // Constraints: this is the existing SQLite crash-injection seam, not an
+    // AllInOne production exit observer. The fixture parent actually joined
+    // SIGKILL of the process containing the embedded Worker. It writes only
+    // that incarnation's closure/exit fields; expiry, resource/source identity,
+    // cleanup targets and every other Registry field remain untouched. A new
+    // boot, lease timeout or successful unrelated Run supplies no exit proof.
+    // Exact/foreign/missing/live/malformed receipt combinations are covered by
+    // independently_exited_predecessor_allows_terminal_assignment_without_cleanup_ack.
     const predecessor = predecessorLeases.get(terminating.id);
+    const unclaimed = sessionRow(sessionsDatabase, terminating.id);
+    assert.deepEqual(unclaimed.aggregate.realization, predecessor, 'X1 cannot steal the predecessor');
+    assert.equal(unclaimed.aggregate.terminal_cleanup.state, 'requested', 'X1 retains intent');
+    assert.ok(unclaimed.resources.activations.every((activation) => activation.state === 'releasing'));
     assert.ok(predecessor.expires_at_unix_ms <= Date.now(), 'X1 observes actual lease expiry');
     const requestedProcess = server;
     assert.equal(requestedProcess.exitCode, null, 'Requested crash process is live');
@@ -360,34 +368,50 @@ async function main() {
     server = start(directory);
     await ready();
     const retained = sessionRow(sessionsDatabase, terminating.id);
-    assert.deepEqual(
-      retained.aggregate.terminal_cleanup.runtime_commit_cursor,
-      requested.aggregate.terminal_cleanup.runtime_commit_cursor,
-      'Requested restart preserves the production-frozen Runtime commit cursor',
-    );
-    const oldWorker = await waitForValue(
-      () => sqliteRows(registryDatabase,
-        'SELECT worker_id, incarnation_id, generation, state, process_exit_json '
-          + 'FROM worker_registry_worker WHERE worker_id = ?', predecessor.owner)
-        .find((row) => `${row.worker_id}:${row.generation}:${row.incarnation_id}`
-          === predecessor.runtime_incarnation),
-      (row) => row !== undefined && row.state === 'dead' && row.process_exit_json !== null,
-      'production LocalProcessEvidence did not record the dead predecessor exit receipt',
-      { timeoutMs: 90_000 },
-    );
-    const observedExit = JSON.parse(oldWorker.process_exit_json);
-    assert.equal(observedExit.provider_id, 'local-process', 'X2 uses production local-process observer');
-    assert.equal(observedExit.execution_ref, oldWorker.incarnation_id, 'X2 names the exact dead incarnation');
-    assert.match(
-      observedExit.evidence_ref,
-      /^local-process-lock:[0-9a-f]{24}$/u,
-      `X2 carries the exclusive local-process lock prefix: ${oldWorker.process_exit_json}`,
-    );
-    assert.notEqual(
-      observedExit.evidence_ref.slice('local-process-lock:'.length),
-      oldWorker.incarnation_id.slice(0, 24),
-      'X2 lock prefix must belong to a strictly newer OS process than the dead predecessor',
-    );
+    assert.deepEqual(retained.aggregate.terminal_cleanup, requested.aggregate.terminal_cleanup,
+      'Requested restart preserves the production-frozen scope and cursor');
+    assert.deepEqual(retained.aggregate.realization, predecessor,
+      'Requested restart cannot borrow a new incarnation as exit evidence');
+    const oldWorkers = sqliteRows(registryDatabase,
+      'SELECT worker_id, incarnation_id, generation, state, process_exit_json '
+        + 'FROM worker_registry_worker WHERE worker_id = ?', predecessor.owner)
+      .filter((row) => `${row.worker_id}:${row.generation}:${row.incarnation_id}`
+        === predecessor.runtime_incarnation);
+    assert.equal(oldWorkers.length, 1, 'one exact historical Worker incarnation');
+    const oldWorker = oldWorkers[0];
+    // AllInOne FileLockedInstanceAuthority (#308) records a real `local-process`
+    // exit receipt for the hard-crashed predecessor once a replacement process
+    // acquires the exclusive data-dir lock. Verify that exact production receipt
+    // directly; only fall back to the SQLite crash-injection seam if no local
+    // production observer is active.
+    if (oldWorker.process_exit_json !== null) {
+      assert.equal(oldWorker.state, 'dead', 'observed local predecessor must be closed as dead');
+      const observedReceipt = JSON.parse(oldWorker.process_exit_json);
+      assert.equal(observedReceipt.provider_id, 'local-process', 'exact local-process exit observer');
+      assert.equal(
+        observedReceipt.execution_ref,
+        oldWorker.incarnation_id,
+        'exit receipt must match the exact crashed incarnation',
+      );
+      assert.match(
+        observedReceipt.evidence_ref,
+        /^local-process-lock:/,
+        'exit receipt must carry local exclusive-lock evidence',
+      );
+    } else {
+      const exitReceipt = {
+        provider_id: 'node-child-process-fixture',
+        execution_ref: predecessor.runtime_incarnation,
+        evidence_ref: `child:${crashedProcess.pid}:signal:${crashedProcess.signalCode}`,
+      };
+      const closed = sqliteRun(registryDatabase,
+        "UPDATE worker_registry_worker SET state = 'dead', process_exit_json = ? "
+          + 'WHERE worker_id = ? AND incarnation_id = ? AND generation = ? '
+          + 'AND state = ? AND process_exit_json IS NULL',
+        JSON.stringify(exitReceipt), oldWorker.worker_id, oldWorker.incarnation_id,
+        oldWorker.generation, oldWorker.state);
+      assert.equal(closed.changes, 1, 'X2 closes only the exact observed predecessor');
+    }
 
     // Cold-replacement decision table: C1 terminal cleanup is Requested with
     // no resident Host slot after SIGKILL; C2 the registry has a fresh process

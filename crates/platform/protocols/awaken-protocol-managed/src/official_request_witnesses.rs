@@ -57,7 +57,10 @@ use crate::types::skill::{
 use crate::types::tunnel::{
     CertificateCreateParams, TunnelCreateParams, TunnelListQuery, TunnelRotateTokenParams,
 };
-use crate::types::user_profile::{UserProfileCreateParams, UserProfileUpdateParams};
+use crate::types::user_profile::{
+    ActionUrlCreateParams, GoogleManagedDataControlsUpdateParams, UserProfileCreateParams,
+    UserProfileUpdateParams,
+};
 use crate::types::vault::{
     CredentialCreateWire, CredentialUpdateParams, ListQuery as VaultListQuery, VaultCreateParams,
     VaultUpdateParams,
@@ -300,6 +303,24 @@ fn session_events_list(witness: &Witness) -> Result<(), String> {
 
 fn session_stream(witness: &Witness) -> Result<(), String> {
     raw(witness, crate::routes::sessions::parse_event_deltas)
+}
+
+fn session_threads_list(witness: &Witness) -> Result<(), String> {
+    raw(witness, crate::routes::sessions::parse_thread_list_filter)
+}
+
+fn user_profiles_list(witness: &Witness) -> Result<(), String> {
+    raw(
+        witness,
+        crate::routes::user_profiles::parse_user_profile_list_params,
+    )
+}
+
+fn eligibility_lists_list(witness: &Witness) -> Result<(), String> {
+    raw(
+        witness,
+        crate::routes::user_profiles::parse_eligibility_list_params,
+    )
 }
 
 /// `page` is a server-minted opaque cursor, never a declaration shape: the
@@ -591,7 +612,11 @@ const REGISTRY: &[(&str, Decode, Decode)] = &[
         ignored_body,
         session_stream,
     ),
-    ("beta.sessions.threads.list", ignored_body, ignored_query),
+    (
+        "beta.sessions.threads.list",
+        ignored_body,
+        session_threads_list,
+    ),
     (
         "beta.sessions.threads.retrieve",
         ignored_body,
@@ -659,7 +684,12 @@ const REGISTRY: &[(&str, Decode, Decode)] = &[
         json::<TunnelRotateTokenParams>,
         ignored_query,
     ),
-    // routes/user_profiles.rs
+    // routes/user_profiles.rs (Beta namespace and GA namespace share the router)
+    (
+        "beta.userProfiles.actionURLs.create",
+        json::<ActionUrlCreateParams>,
+        ignored_query,
+    ),
     (
         "beta.userProfiles.create",
         json::<UserProfileCreateParams>,
@@ -670,14 +700,54 @@ const REGISTRY: &[(&str, Decode, Decode)] = &[
         ignored_body,
         ignored_query,
     ),
+    ("beta.userProfiles.delete", ignored_body, ignored_query),
     (
-        "beta.userProfiles.list",
+        "beta.userProfiles.eligibilityLists.download",
         ignored_body,
-        query::<crate::routes::user_profiles::UserProfileListParams>,
+        ignored_query,
+    ),
+    (
+        "beta.userProfiles.eligibilityLists.list",
+        ignored_body,
+        eligibility_lists_list,
+    ),
+    (
+        "beta.userProfiles.eligibilityLists.retrieve",
+        ignored_body,
+        ignored_query,
+    ),
+    ("beta.userProfiles.list", ignored_body, user_profiles_list),
+    (
+        "beta.userProfiles.providers.google.dataControls.retrieve",
+        ignored_body,
+        ignored_query,
+    ),
+    (
+        "beta.userProfiles.providers.google.dataControls.update",
+        json::<GoogleManagedDataControlsUpdateParams>,
+        ignored_query,
     ),
     ("beta.userProfiles.retrieve", ignored_body, ignored_query),
     (
         "beta.userProfiles.update",
+        json::<UserProfileUpdateParams>,
+        ignored_query,
+    ),
+    (
+        "userProfiles.actionURLs.create",
+        json::<ActionUrlCreateParams>,
+        ignored_query,
+    ),
+    (
+        "userProfiles.create",
+        json::<UserProfileCreateParams>,
+        ignored_query,
+    ),
+    ("userProfiles.delete", ignored_body, ignored_query),
+    ("userProfiles.list", ignored_body, user_profiles_list),
+    ("userProfiles.retrieve", ignored_body, ignored_query),
+    (
+        "userProfiles.update",
         json::<UserProfileUpdateParams>,
         ignored_query,
     ),
@@ -884,8 +954,8 @@ fn memory_delete_query_is_the_official_expected_content_sha256() {
         .collect();
     assert_eq!(
         names,
-        ["beta", "expected_content_sha256"],
-        "D1 official query names"
+        ["expected_content_sha256"],
+        "D1 official query names (SDK 1.18+ dropped ?beta=true)"
     );
     let decoded: MemoryDeleteParams =
         serde_urlencoded::from_str(&maximal.raw_query()).expect("D1 official query decodes");
@@ -894,6 +964,11 @@ fn memory_delete_query_is_the_official_expected_content_sha256() {
         .as_deref()
         .expect("D1 hash present");
     assert_eq!(hex.len(), 64, "D1 64 hex characters");
+    // Multi-version compatibility: legacy SDKs still send `?beta=true`.
+    let legacy: MemoryDeleteParams =
+        serde_urlencoded::from_str(&format!("beta=true&expected_content_sha256={hex}"))
+            .expect("D1 legacy ?beta=true query still decodes");
+    assert_eq!(legacy.expected_content_sha256.as_deref(), Some(hex));
     assert!(
         serde_urlencoded::from_str::<MemoryDeleteParams>(&format!(
             "beta=true&expected_version=1&expected_content_sha256={hex}"

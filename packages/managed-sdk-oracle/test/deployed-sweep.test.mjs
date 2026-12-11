@@ -104,10 +104,10 @@ test('deployed probe plan closes operations with one auth and beta policy', () =
 });
 
 test('generated Beta and GA inventory is executable by the deployed sweep', () => {
-  // Partition contract: B=every client.beta operation carries beta=true;
+  // Partition contract: B=every client.beta operation (1.18+ dropped ?beta=true);
   // G=every scoped GA operation carries no selector; D=reviewed SDK-absent
   // routes retain their explicit transport metadata. All partitions enter one
-  // 139-operation plan without id or channel collapse.
+  // 152-operation plan without id or channel collapse.
   const generated = JSON.parse(fs.readFileSync(path.resolve(
     packageRoot,
     '../../contracts/anthropic-managed/operation-coverage.generated.json',
@@ -117,9 +117,9 @@ test('generated Beta and GA inventory is executable by the deployed sweep', () =
   assert.equal(new Set(plan.map(({ id }) => id)).size, plan.length);
   const beta = plan.filter(({ id }) => id.startsWith('beta.'));
   const ga = plan.filter(({ id }) => !id.startsWith('beta.') && !id.startsWith('documented.'));
-  assert.equal(beta.length, 112);
-  assert.equal(ga.length, 15);
-  assert.ok(beta.every(({ path }) => path.endsWith('?beta=true')), 'B');
+  assert.equal(beta.length, 119);
+  assert.equal(ga.length, 21);
+  assert.ok(beta.every(({ path }) => !path.includes('?beta=true')), 'B');
   assert.ok(ga.every(({ path }) => !path.includes('?beta=true')), 'G');
 });
 

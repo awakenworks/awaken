@@ -830,6 +830,7 @@ async fn profile_commands_are_org_fenced_and_patch_one_aggregate() {
             external_user_onboarded_at: None,
             external_user_details: None,
             name: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -875,6 +876,7 @@ async fn profile_commands_are_org_fenced_and_patch_one_aggregate() {
                 external_user_onboarded_at: Some(150),
                 external_user_details: None,
                 name: Some(UserProfileFieldUpdate::Replace("Alice".into())),
+                ..Default::default()
             },
         )
         .await
@@ -1006,6 +1008,7 @@ async fn enrollment_hmac_and_expiry_decision_table() {
             external_user_onboarded_at: None,
             external_user_details: None,
             name: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1166,6 +1169,7 @@ async fn stale_profile_writer_retries_without_losing_consent() {
             external_user_onboarded_at: None,
             external_user_details: None,
             name: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1502,6 +1506,7 @@ async fn erasure_and_profile_writes_stamp_one_timeline() {
             external_user_onboarded_at: None,
             external_user_details: None,
             name: None,
+            ..Default::default()
         })
         .await
         .expect("R1 create");
@@ -1580,6 +1585,7 @@ async fn capture_decision_read_equals_the_run_boundary_decision() {
         external_user_onboarded_at: None,
         external_user_details: None,
         name: None,
+        ..Default::default()
     };
     let granted = application
         .create_user_profile(create("org"))

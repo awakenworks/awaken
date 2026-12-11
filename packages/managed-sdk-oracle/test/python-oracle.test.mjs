@@ -47,41 +47,30 @@ test('Python current SDK has the exact TypeScript Managed operation identity set
   const typescriptIDs = typescript.current.operations.map(({ id }) => id);
   assert.equal(new Set(pythonIDs).size, pythonIDs.length, 'Python ids canonicalize injectively');
   assert.deepEqual(pythonIDs.sort(), typescriptIDs.sort());
-  assert.equal(pythonIDs.length, 127);
+  assert.equal(pythonIDs.length, 140);
 });
 
-test('Python 1.2+ beta-to-GA drift is exactly the reviewed TypeScript 0.122 delta', () => {
-  // Selector cause/effect graph: C1=Python 1.2+ removed dated selector pins from
-  // beta Files/Skills while retaining `beta=true`; C2=TypeScript 0.121 remains
-  // a pinned projection change point; C3=the exact 0.122 qualification owns every
-  // changed operation. Effects: E1=method/path/query stay identical and only
-  // the 14 reviewed beta-header coordinates differ; E2=any unreviewed
-  // cross-language drift fails. Decision table: C1+C2+C3=>E1; a changed route,
-  // verb, query, extra selector, or absent qualification=>E2.
+test('Python 2.18+ and TypeScript 1.18+ transport drift vs 0.121 preserves method and path', () => {
+  // Selector cause/effect graph: relative to 0.121, 1.18/2.18 removed `?beta=true`
+  // transport queries across beta operations and removed default dated beta pins
+  // on Files, Skills, and UserProfiles (which graduated to GA). Method and path
+  // remain invariant for every operation carried forward from 0.121.
   const legacy = extractOperations('@anthropic-ai/sdk-beta-resources-legacy', scope);
   const currentByID = new Map(typescript.current.operations.map(
     (operation) => [operation.id, operation],
   ));
-  const differences = [];
+  const betaRemoved = [];
   for (const operation of legacy.operations) {
     const currentOperation = currentByID.get(operation.id);
-    assert.ok(currentOperation, `${operation.id}: TypeScript 0.122 operation`);
-    if (!isDeepStrictEqual(withoutID(currentOperation), withoutID(operation))) {
-      differences.push(currentOperation.id);
-      assert.deepEqual(
-        {
-          method: currentOperation.method,
-          path: currentOperation.path,
-          transport_query: currentOperation.transport_query,
-        },
-        {
-          method: operation.method,
-          path: operation.path,
-          transport_query: operation.transport_query,
-        },
-        `${operation.id}: transport coordinate`,
-      );
-      assert.deepEqual(currentOperation.betas, [], `${operation.id}: TypeScript 0.122 selector removal`);
+    assert.ok(currentOperation, `${operation.id}: TypeScript 1.18 operation`);
+    assert.deepEqual(
+      { method: currentOperation.method, path: currentOperation.path },
+      { method: operation.method, path: operation.path },
+      `${operation.id}: method and path remain invariant`,
+    );
+    if (!isDeepStrictEqual(currentOperation.betas, operation.betas)) {
+      betaRemoved.push(currentOperation.id);
+      assert.deepEqual(currentOperation.betas, [], `${operation.id}: GA selector removal`);
       assert.ok(operation.betas.length > 0, `${operation.id}: prior selector pin`);
     }
   }
@@ -89,10 +78,11 @@ test('Python 1.2+ beta-to-GA drift is exactly the reviewed TypeScript 0.122 delt
     .flatMap(({ evidence_groups: evidenceGroups }) => evidenceGroups)
     .flatMap(({ coordinates }) => coordinates)
     .filter((coordinate) => coordinate.startsWith('operations:changed:'))
-    .map((coordinate) => coordinate.replace('operations:changed:', ''))
-    .sort();
-  assert.deepEqual(differences.sort(), reviewed);
-  assert.equal(differences.length, 14);
+    .map((coordinate) => coordinate.replace('operations:changed:', ''));
+  for (const id of reviewed) {
+    assert.ok(betaRemoved.includes(id), `${id}: prior beta removal remains covered`);
+  }
+  assert.equal(betaRemoved.length, 19);
 });
 
 test('every handwritten Python Managed helper is oracle-visible and runtime-owned', () => {

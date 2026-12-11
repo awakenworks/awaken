@@ -216,7 +216,7 @@ evidence from drifting from the external expectation:
   poller, SessionToolRunner, EnvironmentWorker, accumulator, and Agent Toolset;
   a two-process scenario recovers Session/Event, Memory, File, and Skill facts
   from one durable deployment. Before those real-process slices, a recording
-  transport invokes all 127 Python methods through both synchronous and
+  transport invokes all 140 Python methods through both synchronous and
   asynchronous `with_raw_response` resources and requires their exact generated
   verb, normalized route, query selector, and beta-header set; a new required
   parameter fails closed until its fixture is reviewed. Both client modes share
@@ -298,7 +298,7 @@ feeds the exact Session-response gate. The standalone E2E package's
 `@anthropic-ai/sdk` dependency is an executable mirror only: `generate` and
 `check` reject it unless it exactly matches the current oracle version.
 
-The current TypeScript/Python anchors are 0.132.1/1.12.1. Python's empty query
+The current TypeScript/Python anchors are 1.18.0/2.18.0. Python's empty query
 and multipart text values now match the original TypeScript request witnesses;
 the retired empty-value omission exception has been removed. Empty positional
 or grouped path identities retain actual pre-HTTP SDK rejection evidence,

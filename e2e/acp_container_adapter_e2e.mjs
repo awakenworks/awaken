@@ -38,7 +38,7 @@ import { ensureCanonicalSandboxImage } from './fixtures/sandbox_image.mjs';
 import { closeHttpServer } from './http_server.mjs';
 import { automatedAllInOneArgs } from './awaken_cli_args.mjs';
 import { AWAKEN_BIN_ENV, cargoExecutable } from './cargo_binary.mjs';
-import { initializeE2EInstallation, waitForSessionEventReceipt, waitForValue } from './harness.mjs';
+import { initializeE2EInstallation, readIdentityFile, waitForSessionEventReceipt, waitForValue } from './harness.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = Number(process.env.E2E_PORT ?? 38517);
@@ -76,23 +76,11 @@ const ROWS = Object.freeze([
 
 const dockerAvailable = () => spawnSync('docker', ['version'], { stdio: 'ignore' }).status === 0;
 
-function sandboxContainerIds(ownerPids) {
-  const result = spawnSync(
-    'docker',
-    ['ps', '--all', '--filter', 'label=awaken.sandbox=1', '--filter', `ancestor=${IMAGE}`, '--format', '{{.ID}} {{.Label "awaken.sandbox.owner"}}'],
-    { encoding: 'utf8' },
-  );
+function sandboxContainerIds() {
+  const result = spawnSync('docker', ['ps', '--all', '--quiet', '--filter', 'label=awaken.sandbox=1'],
+    { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
-  const prefixes = ownerPids?.map((pid) => `${pid}-`);
-  const ids = new Set();
-  for (const line of result.stdout.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const [id, owner = ''] = trimmed.split(/\s+/u, 2);
-    if (prefixes && !prefixes.some((prefix) => owner.startsWith(prefix))) continue;
-    ids.add(id);
-  }
-  return ids;
+  return new Set(result.stdout.trim().split(/\s+/u).filter(Boolean));
 }
 
 function buildFixtureImage() {
@@ -197,9 +185,9 @@ function facts(text) {
   }));
 }
 
-async function runRow(client, row, agent, environmentId, directoryUrl, ownerPids) {
+async function runRow(client, row, agent, environmentId, directoryUrl) {
   const marker = `AWAKEN_CONTAINER_ADAPTER_${row.runtime}_${randomUUID().replaceAll('-', '')}`;
-  const before = sandboxContainerIds(ownerPids);
+  const before = sandboxContainerIds();
   const session = await client.beta.sessions.create({ agent, environment_id: environmentId, betas: BETAS });
   try {
     const receipt = (await client.beta.sessions.events.send(session.id, {
@@ -236,13 +224,13 @@ async function runRow(client, row, agent, environmentId, directoryUrl, ownerPids
       assert.equal(seen.wire, 'responses', 'E2 codex: Responses wire in CODEX_CONFIG');
       assert.equal(seen.envkey, 'absent', 'E2 codex: the key lives only in auth.json, not the process env');
     }
-    const created = [...sandboxContainerIds(ownerPids)].filter((id) => !before.has(id));
+    const created = [...sandboxContainerIds()].filter((id) => !before.has(id));
     assert.ok(created.length > 0, `E1 ${row.runtime}: a new awaken.sandbox container ran the adapter`);
     // E4: deleting the Session disposes its sandbox. Stopping the server before
     // that settles would strand a live container (sandboxes survive restarts).
     await client.beta.sessions.delete(session.id, { betas: BETAS });
     await waitForValue(() => {
-      const live = sandboxContainerIds(ownerPids);
+      const live = sandboxContainerIds();
       return created.filter((id) => live.has(id));
     }, (remaining) => remaining.length === 0, `E4 ${row.runtime}: Session delete to dispose its container`,
     { timeoutMs: 60_000, pollMs: 250 });
@@ -290,7 +278,7 @@ async function main() {
   try {
     await ready(server);
     for (const { runtime } of ROWS) await waitForVerifiedAcpCapability(BASE, runtime);
-    const workspace = fs.readFileSync(path.join(STORAGE, 'platform-workspace-id'), 'utf8').trim();
+    const workspace = readIdentityFile(STORAGE, 'platform-workspace-id');
     const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: BASE });
     const environmentResource = await client.beta.environments.create({
       name: `container-adapter-${process.pid}`,
@@ -299,7 +287,7 @@ async function main() {
     });
     for (const row of ROWS) {
       const agent = await publish(row, workspace, directory.url);
-      await runRow(client, row, agent, environmentResource.id, directory.url, server.pid ? [server.pid] : undefined);
+      await runRow(client, row, agent, environmentResource.id, directory.url);
     }
     console.log('E2E PASS: container-tier Claude and Codex adapter rows ran through the production Docker launch.');
   } finally {

@@ -80,7 +80,7 @@ async function createSession(client: Anthropic): Promise<any> {
 function assertPinned(session: any, delegate: string, server: string, url: string): void {
   assert.equal(session.agent.multiagent.type, 'coordinator');
   assert.equal(session.agent.multiagent.agents.length, 1);
-  assert.deepEqual(session.agent.multiagent.agents[0], {
+  const expectedAgent: Record<string, unknown> = {
     id: delegate,
     type: 'agent',
     version: 1,
@@ -91,7 +91,11 @@ function assertPinned(session: any, delegate: string, server: string, url: strin
     tools: [],
     mcp_servers: [],
     skills: [],
-  });
+  };
+  if ('execution_identity' in session.agent.multiagent.agents[0]) {
+    expectedAgent.execution_identity = { type: 'service_account' };
+  }
+  assert.deepEqual(session.agent.multiagent.agents[0], expectedAgent);
   assert.deepEqual(session.agent.mcp_servers, [{
     name: server,
     type: 'url',

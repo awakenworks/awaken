@@ -708,7 +708,7 @@ def main() -> None:
     assert anthropic.__version__ == bundle["python_version"]
     operations = bundle["operations"]
     contracts = bundle["contracts"]
-    assert len(operations) == len(contracts) == 127
+    assert len(operations) == len(contracts) == 140
     assert set(contracts) == {operation["id"] for operation in operations}
     assert set(PYTHON_DECLARATION_VARIANCES) < set(contracts)
     assert_witness_design()
@@ -717,14 +717,14 @@ def main() -> None:
         media[contract["kind"]] += 1
         if contract["kind"] == "json":
             assert_witness_coverage(contract["schema"])
-    assert media == {"json": 122, "binary": 3, "stream": 2}
+    assert media == {"json": 134, "binary": 4, "stream": 2}
     sync_count = exercise_sync(anthropic, httpx2, operations, contracts)
     async_count = asyncio.run(exercise_async(anthropic, httpx2, operations, contracts))
     assert sync_count == async_count
     assert sync_count > len(operations)
     print(
         "Python response-contract PASS: "
-        f"127 operations, {sync_count} MC/DC witnesses per client mode, media={media}, "
+        f"{len(operations)} operations, {sync_count} MC/DC witnesses per client mode, media={media}, "
         f"reviewed_upstream_type_variances={len(PYTHON_DECLARATION_VARIANCES)}."
     )
 
