@@ -4,7 +4,7 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { cargoExecutable, WORKER_BIN_ENV, requirePrebuiltExecutable } from '../cargo_binary.mjs';
-import { availablePort, hardKillServer, stopServer, runCleanupSteps, waitForValue } from '../harness.mjs';
+import { availablePort, dbFilePath, hardKillServer, stopServer, runCleanupSteps, waitForValue } from '../harness.mjs';
 import { withoutControlAuthority } from '../process_environment.mjs';
 import { sqliteRows } from '../sqlite.mjs';
 import { installHostResourceFixture } from './trusted_host_resources.mjs';
@@ -135,8 +135,8 @@ export async function prepareStandaloneHostWorker({ root, temp, productDirectory
       directory: temp, binary, args, cwd: root, environment: childEnv, logFile,
     }) : undefined;
   const logs = () => supervised && fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8') : output;
-  const registry = registryPath ?? path.join(temp, 'data', 'worker-registry.db');
-  const rows = readRegistry ?? (() => sqliteRows(registry,
+  const registry = () => registryPath ?? dbFilePath(path.join(temp, 'data'), 'worker-registry.db');
+  const rows = readRegistry ?? (() => sqliteRows(registry(),
     CURRENT_WORKER_ROWS_QUERY));
   const current = () => rows().find((row) => row.worker_id === workerId);
   const publish = (value) => {

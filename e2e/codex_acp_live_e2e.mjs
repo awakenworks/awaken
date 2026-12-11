@@ -51,7 +51,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { waitForVerifiedAcpCapability } from './fixtures/acp_capability.mjs';
 import { automatedAllInOneArgs } from './awaken_cli_args.mjs';
 import { AWAKEN_BIN_ENV, cargoExecutable } from './cargo_binary.mjs';
-import { availablePort, FAKE_KEY, startUpstream, initializeE2EInstallation, waitForSessionEventReceipt, stopServer as stop, hardKillServer, runCleanupSteps } from './harness.mjs';
+import { availablePort, dbFilePath, FAKE_KEY, identityFilePath, startUpstream, initializeE2EInstallation, waitForSessionEventReceipt, stopServer as stop, hardKillServer, runCleanupSteps } from './harness.mjs';
 import { installHostResourceFixture, verifyAgentResources } from './fixtures/trusted_host_resources.mjs';
 import { resolveAcpLiveProfile } from './acp_live_profile.mjs';
 import { assertWorkerLocalCredentialCustody } from './fixtures/worker_local_credentials.mjs';
@@ -96,10 +96,11 @@ function awakenBin(snapshotDestination) {
   });
 }
 
-async function waitReady(child, baseURL, tokenPath) {
+async function waitReady(child, baseURL, dataDir) {
   const deadline = Date.now() + 180_000;
   while (Date.now() < deadline) {
     try {
+      const tokenPath = identityFilePath(dataDir, 'admin-token');
       const apiKey = fs.existsSync(tokenPath) ? fs.readFileSync(tokenPath, 'utf8').trim() : '';
       const response = await fetch(`${baseURL}/v1/capabilities`, {
         headers: apiKey === '' ? {} : { 'x-api-key': apiKey },
@@ -214,10 +215,10 @@ async function startHostLoginProfile() {
     // unchanged WorkerLocal locator, zero material refs and sealed secrets.
     // Native intentionally imports a fixture Vault key and is not this rule.
     if (!native) credentialBaseline = assertWorkerLocalCredentialCustody(
-      path.join(temp, 'data', 'credential.db'), runtime, credentialBaseline,
+      dbFilePath(path.join(temp, 'data'), 'credential.db'), runtime, credentialBaseline,
     );
   };
-    const apiKey = await waitReady(child, baseURL, path.join(temp, 'data', 'admin-token'));
+    const apiKey = await waitReady(child, baseURL, path.join(temp, 'data'));
     if (!native) await waitForVerifiedAcpCapability(baseURL, runtime, {
       timeoutMs: 60_000,
       pollMs: 200,
@@ -236,7 +237,7 @@ async function startHostLoginProfile() {
         line.startsWith('acp_clis =') ? 'acp_clis = []' : line),
       'run_local_pool = false'].join('\n'));
       child = launch();
-      await waitReady(child, baseURL, path.join(temp, 'data', 'admin-token'));
+      await waitReady(child, baseURL, path.join(temp, 'data'));
       await external.start(credentialBaseline);
       await external.verifyRevocation();
       await waitForVerifiedAcpCapability(baseURL, runtime, {
@@ -280,7 +281,7 @@ async function startHostLoginProfile() {
       if (crash) await hardKillServer(child, 'TrustedHost live Session');
       else await stop(child);
       child = launch();
-      await waitReady(child, baseURL, path.join(temp, 'data', 'admin-token'));
+      await waitReady(child, baseURL, path.join(temp, 'data'));
       if (!native) await waitForVerifiedAcpCapability(baseURL, runtime, {
         timeoutMs: 60_000, pollMs: 200, requireAvailableLogin: true, apiKey,
       });
