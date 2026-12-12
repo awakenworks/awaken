@@ -42,7 +42,7 @@ async function allEvents(client, id) {
 }
 async function run(client, agent, vault, label, finite = false) {
   const start = fixture.state.calls.length;
-  const session = await client.beta.sessions.create({ agent: { type: 'agent', id: agent.id, version: agent.version }, environment_id: 'env_local', vault_ids: [vault.id], betas: BETAS });
+  const session = await client.beta.sessions.create({ agent: { type: 'agent', id: agent.id, version: agent.version }, environment_id: 'env_default', vault_ids: [vault.id], betas: BETAS });
   const receipt = (await client.beta.sessions.events.send(session.id, { events: [{ type: 'user.message', content: [{ type: 'text', text: `Follow the record chain starting at id ${nodes[0]}. Call chain.read_source with exactly that id, then the returned next_id, one call per response. Never read without an id. Continue until next_id is null, then reply with the final answer value. Do not stop early or ask the user to continue.` }] }], betas: BETAS })).data[0];
   const { events, delta } = await waitForSessionEventReceipt(client, session.id, receipt.id, BETAS,
     ({ delta }) => delta.some((e) => e.type === 'session.status_idle'), label, { timeoutMs: 300_000 });

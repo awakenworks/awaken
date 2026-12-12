@@ -50,7 +50,7 @@ async function main() {
   // ---- arm 1: deterministic exact usage over the real provider wire ----
   await withRealServer('echo', Number(process.env.E2E_PORT), async (baseUrl) => {
     const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: baseUrl });
-    const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+    const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
 
     // A fresh session, no turn yet → no usage.
     const fresh = await usageOf(client, session.id);
@@ -82,7 +82,7 @@ async function main() {
   if (live) {
     await withServer('real', Number(process.env.E2E_PORT), async (baseUrl) => {
       const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: baseUrl });
-      const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+      const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
       await turn(client, session.id, 'Reply with exactly the single word: pong');
       const u = await usageOf(client, session.id);
       // Some OpenAI-compatible gateways accept the request but omit usage

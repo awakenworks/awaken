@@ -150,7 +150,7 @@ async function main() {
     console.log('ok: awaken booted (durable) + authored the DB-configured model');
 
     const sdk = client(first.baseUrl);
-    const session = await sdk.beta.sessions.create({ agent: AGENT, environment_id: 'env_local', betas: BETAS });
+    const session = await sdk.beta.sessions.create({ agent: AGENT, environment_id: 'env_default', betas: BETAS });
     assert.ok(session.id.startsWith('sesn_'), `session id: ${session.id}`);
     sessionId = session.id;
 
@@ -219,7 +219,7 @@ async function main() {
     // (a) Config durability: a NEW session for the same agent resolves the
     //     DB-configured model (`FAKE:`), proving the installed catalog was
     //     warm-loaded from config.db on boot — not the seed model.
-    const fresh = await sdk.beta.sessions.create({ agent: AGENT, environment_id: 'env_local', betas: BETAS });
+    const fresh = await sdk.beta.sessions.create({ agent: AGENT, environment_id: 'env_default', betas: BETAS });
     const freshReplies = await converse(sdk, fresh.id, 'after restart');
     assert.ok(
       freshReplies.some((t) => t.includes('FAKE:after restart')),

@@ -515,7 +515,7 @@ async fn sales_scenario(inner: Arc<dyn LlmExecutor>, model_name: &str, verify_gu
         &app,
         "POST",
         "/v1/sessions",
-        json!({"agent":"zhike","environment_id":"env_local"}),
+        json!({"agent":"zhike","environment_id":"env_default"}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "session: {value}");

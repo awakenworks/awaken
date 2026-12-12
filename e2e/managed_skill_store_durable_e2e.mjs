@@ -57,7 +57,7 @@ let client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: `http://127.0.0.1:${P
 async function useSkill() {
   const session = await client.beta.sessions.create({
     agent: 'assistant',
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     betas: BETAS,
   });
   // C1=exact User receipt; C2=durable Skill marker reply and terminal. E1=C2

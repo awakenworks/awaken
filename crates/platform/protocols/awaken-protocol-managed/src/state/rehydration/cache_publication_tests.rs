@@ -229,7 +229,7 @@ async fn eviction_removes_only_the_disposable_owner_with_its_record() {
     let created = state
         .create_session(
             serde_json::from_value(
-                serde_json::json!({"agent":"coder", "environment_id":"env_local"}),
+                serde_json::json!({"agent":"coder", "environment_id":"env_default"}),
             )
             .unwrap(),
             "workspace-a",

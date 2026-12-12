@@ -57,7 +57,7 @@ async function runtimeFixture(page: Page, historySize = 55) {
     if (path === "/v1/capabilities") return route.fulfill({ json: { tools: [], plugins: [], runtimes: [], toolsets: [] } });
     if (path.endsWith("/events/stream")) return route.fulfill({ status: 200, contentType: "text/event-stream", body: state.stream });
     if (path === origin) return route.fulfill({ json: { id: sid, type: "session", agent, archived_at: null, budget: null,
-      environment_id: "env_local", created_at: stamp(0), updated_at: stamp(74), metadata: {}, resources: [], outcome_evaluations: [],
+      environment_id: "env_default", created_at: stamp(0), updated_at: stamp(74), metadata: {}, resources: [], outcome_evaluations: [],
       title: "Review the release checklist", status: state.status, stats: {}, usage: { input_tokens: 0 }, vault_ids: [] } });
     if (path === `${origin}/events`) {
       if (query.has("page") && state.failTail) return route.fulfill({ status: 503, json: { error: { type: "unavailable", message: "History continuation unavailable" } } });

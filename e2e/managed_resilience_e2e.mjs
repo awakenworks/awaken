@@ -41,7 +41,7 @@ async function statusOf(promise, what) {
 const isClientError = (s) => s >= 400 && s < 500;
 
 const newSession = (c, agent = 'assistant') =>
-  c.beta.sessions.create({ agent, environment_id: 'env_local', betas: BETAS });
+  c.beta.sessions.create({ agent, environment_id: 'env_default', betas: BETAS });
 
 async function resilientPaths(echoUp) {
   const a = spawnServer('real', PORT, { ...realServerEnv('echo', echoUp) });

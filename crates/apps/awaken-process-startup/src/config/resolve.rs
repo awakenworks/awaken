@@ -551,8 +551,28 @@ impl ResolvedDeployment {
                 return Err("agent_object_storage belongs to Coordinator or AllInOne".into());
             }
         }
+        let default_environment_id = match file.default_environment_id.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err("default_environment_id must not be empty".into());
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+        origins.insert(
+            "default_environment_id".to_owned(),
+            if default_environment_id.is_some() {
+                "config.toml"
+            } else {
+                awaken_environment_contract::DEFAULT_ENVIRONMENT_ID
+            }
+            .to_owned(),
+        );
         Ok(Self {
             agent_object_storage: file.agent_object_storage,
+            default_environment_id,
             role,
             mode,
             bind,
@@ -593,5 +613,60 @@ impl ResolvedDeployment {
             deprecations,
             origins,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_environment_id_parses_trims_and_rejects_blank() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let clock = awaken_time::system_clock();
+
+        let omitted = ResolvedDeployment::resolve_file(
+            ConfigOverrides::default(),
+            Some(dir.path().to_path_buf()),
+            config_path.clone(),
+            FileConfig {
+                data_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            },
+            clock.clone(),
+        )
+        .expect("omitted default_environment_id resolves");
+        assert_eq!(omitted.default_environment_id, None);
+
+        let configured = ResolvedDeployment::resolve_file(
+            ConfigOverrides::default(),
+            Some(dir.path().to_path_buf()),
+            config_path.clone(),
+            FileConfig {
+                data_dir: Some(dir.path().to_path_buf()),
+                default_environment_id: Some("  env_team_default  ".to_owned()),
+                ..Default::default()
+            },
+            clock.clone(),
+        )
+        .expect("trimmed default_environment_id resolves");
+        assert_eq!(
+            configured.default_environment_id.as_deref(),
+            Some("env_team_default")
+        );
+
+        let blank = ResolvedDeployment::resolve_file(
+            ConfigOverrides::default(),
+            Some(dir.path().to_path_buf()),
+            config_path,
+            FileConfig {
+                data_dir: Some(dir.path().to_path_buf()),
+                default_environment_id: Some("   ".to_owned()),
+                ..Default::default()
+            },
+            clock,
+        );
+        assert!(blank.is_err(), "blank default_environment_id must fail");
     }
 }

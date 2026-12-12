@@ -50,6 +50,7 @@ async fn manifest_memory_mounts_reuse_creation_paths_and_binding_identities() {
     )
     .await
     .expect(StatusCode::OK);
+    state.reconcile_session_realizations().await;
     let id = created["id"].as_str().unwrap();
     let original_wire = wire_memories(&created);
     let original = durable_bindings(
@@ -149,10 +150,12 @@ async fn manifest_repository_preflight_precedes_missing_memory_lookup_and_partic
     }
     .with_resource_registry(resource_registry().await)
     .with_credential_material_ingress(credentials.clone());
-    let app = router(Arc::new(state));
+    let state = Arc::new(state);
+    let app = router(state.clone());
     let created = call(&app, "POST", "/v1/sessions", Some(json!({"agent": "a"})))
         .await
         .expect(StatusCode::OK);
+    state.reconcile_session_realizations().await;
     let id = created["id"].as_str().unwrap();
     let before = sessions.get(&SessionId::from(id)).await.unwrap();
     let applied_before = applied.lock().unwrap().len();
@@ -232,11 +235,13 @@ async fn create_and_manifest_preserve_distinct_participant_prefixes_on_resolutio
         )
         .with_resource_registry(catalog.clone())
         .with_credential_material_ingress(ingress.clone());
-        let app = router(Arc::new(state));
+        let state = Arc::new(state);
+        let app = router(state.clone());
         let id = if whole_manifest {
             let created = call(&app, "POST", "/v1/sessions", Some(json!({"agent": "a"})))
                 .await
                 .expect(StatusCode::OK);
+            state.reconcile_session_realizations().await;
             Some(created["id"].as_str().unwrap().to_string())
         } else {
             None

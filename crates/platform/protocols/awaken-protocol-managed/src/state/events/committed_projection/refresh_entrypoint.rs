@@ -234,7 +234,7 @@ mod tests {
         let session = state
             .create_session(
                 serde_json::from_value(serde_json::json!({
-                    "agent":"coder", "environment_id":"env_local"
+                    "agent":"coder", "environment_id":"env_default"
                 }))
                 .unwrap(),
                 owner,

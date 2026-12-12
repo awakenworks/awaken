@@ -27,7 +27,7 @@ async function main() {
   try {
     await withRealServer('echo', PORT, async (baseUrl) => {
       const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: baseUrl });
-      const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+      const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
 
       // A normal turn first, so the log has running<->idle history to terminate after.
       // C1=exact pre-archive User receipt; C2=reply+idle. E1=C2 creates stable

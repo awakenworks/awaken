@@ -72,7 +72,7 @@ async function publishDelegate(base: string, delegate: string): Promise<void> {
 async function createSession(client: Anthropic): Promise<any> {
   return client.beta.sessions.create({
     agent: PARENT,
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     betas: BETAS,
   });
 }

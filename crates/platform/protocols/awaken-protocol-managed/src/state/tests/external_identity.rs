@@ -4,7 +4,7 @@ use super::*;
 pub(in crate::state) fn bare_create_params() -> SessionCreateParams {
     serde_json::from_value(serde_json::json!({
         "agent": "assistant",
-        "environment_id": "env_local"
+        "environment_id": "env_default"
     }))
     .expect("minimal create params deserialize")
 }

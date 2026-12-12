@@ -86,7 +86,7 @@ async function main() {
       // JSON-RPC — the `session/update` chunk lands as the agent's message.
       const acp = await client.beta.sessions.create({
         agent: 'acp-agent',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       let observed = await send(client, acp.id, 'hello');
@@ -133,7 +133,7 @@ async function main() {
       // Selection still holds: a native session on the same server runs the model.
       const native = await client.beta.sessions.create({
         agent: managedAgentWithAlwaysAskTools(['bash']),
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       observed = await send(client, native.id, 'hello');

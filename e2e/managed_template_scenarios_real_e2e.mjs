@@ -85,7 +85,7 @@ async function runScenario(client, id, model, { denial = false } = {}) {
     let receipt;
     if (scenario.schedule) {
       deployment = await client.beta.deployments.create({
-        name: caseId, agent: agent.id, environment_id: 'env_local', vault_ids: [vault.id],
+        name: caseId, agent: agent.id, environment_id: 'env_default', vault_ids: [vault.id],
         initial_events: [{ type: 'user.message', content: [{ type: 'text', text: task }] }],
         schedule: scenario.schedule, betas: BETAS,
       });
@@ -103,7 +103,7 @@ async function runScenario(client, id, model, { denial = false } = {}) {
       const initial = await waitForValue(() => eventsList(client, session.id), (rows) => rows.some((e) => e.type === 'user.message'), 'initial scheduled message', { timeoutMs: 30_000 });
       receipt = initial.find((event) => event.type === 'user.message');
     } else {
-      session = await client.beta.sessions.create({ agent: { type: 'agent', id: agent.id, version: agent.version }, environment_id: 'env_local', vault_ids: [vault.id], resources, betas: BETAS });
+      session = await client.beta.sessions.create({ agent: { type: 'agent', id: agent.id, version: agent.version }, environment_id: 'env_default', vault_ids: [vault.id], resources, betas: BETAS });
       receipt = (await client.beta.sessions.events.send(session.id, { events: [{ type: 'user.message', content: [{ type: 'text', text: task }] }], betas: BETAS })).data[0];
     }
     evidence.session_id = session.id; evidence.receipt_id = receipt.id;

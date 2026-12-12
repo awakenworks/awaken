@@ -97,7 +97,10 @@ pub enum EnvironmentConfigParams {
 
 impl Default for EnvironmentConfigParams {
     fn default() -> Self {
-        Self::SelfHosted {}
+        Self::Cloud {
+            networking: None,
+            packages: None,
+        }
     }
 }
 
@@ -148,8 +151,9 @@ pub enum PackagesKind {
 }
 
 /// `EnvironmentCreateParams` — the `POST /v1/environments` body. `config` is the
-/// `BetaCloudConfig | BetaSelfHostedConfig` union (opaque `Value`); absent defaults
-/// to `{ type: "self_hosted" }`.
+/// `BetaCloudConfig | BetaSelfHostedConfig` union; absent defaults to
+/// `{ type: "cloud", networking: { type: "unrestricted" }, packages: {} }`
+/// matching Anthropic Managed Agents.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnvironmentCreateParams {

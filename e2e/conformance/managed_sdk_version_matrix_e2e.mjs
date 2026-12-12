@@ -463,7 +463,7 @@ async function main() {
   } : {
     apiKey: 'e2e-dummy',
     agent: 'assistant',
-    environmentId: 'env_local',
+    environmentId: 'env_default',
   };
   assert.ok(options.apiKey, 'AWAKEN_MANAGED_API_KEY is required for a remote matrix');
   assert.ok(options.agent, 'AWAKEN_MANAGED_AGENT_ID is required for a remote matrix');

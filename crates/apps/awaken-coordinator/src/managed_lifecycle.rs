@@ -188,13 +188,14 @@ mod tests {
             .create_session(
                 serde_json::from_value(serde_json::json!({
                     "agent": "coder",
-                    "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+                    "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
                 }))
                 .unwrap(),
                 awaken_tenancy::DEFAULT_WORKSPACE_ID,
             )
             .await
             .unwrap();
+        state.reconcile_session_realizations().await;
         let outbox = state.session_application().lifecycle().outbox_handle();
         let pending = outbox.pending_lifecycle().await.unwrap();
         let fact = pending
@@ -318,7 +319,7 @@ mod tests {
             .create_session(
                 serde_json::from_value(serde_json::json!({
                     "agent": "coder",
-                    "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID
+                    "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID
                 }))
                 .unwrap(),
                 awaken_tenancy::DEFAULT_WORKSPACE_ID,

@@ -518,7 +518,7 @@ async function main() {
     await authorPublishedAgent(instanceA.base, upstream.url);
     const clientA = sdkClient(instanceA.base);
     const session = await clientA.beta.sessions.create({
-      agent: AGENT, environment_id: 'env_local', betas: BETAS,
+      agent: AGENT, environment_id: 'env_default', betas: BETAS,
     });
     const firstReceipt = await runToEndTurn(
       clientA, session.id, FIRST_PROMPT, 'first Run commits through instance A',

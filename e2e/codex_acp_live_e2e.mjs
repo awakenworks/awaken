@@ -320,7 +320,7 @@ const client = new Anthropic({
 
 const session = await client.beta.sessions.create({
   agent: deployment.agent,
-  environment_id: 'env_local',
+  environment_id: 'env_default',
   betas: BETAS,
 });
 

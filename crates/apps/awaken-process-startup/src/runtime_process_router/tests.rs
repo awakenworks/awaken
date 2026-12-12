@@ -305,7 +305,9 @@ async fn execution_fixture_from_inputs(
     let cloud = super::assemble_cloud_plane(&mut base, PublicationModelSupply::PublishedProviders)
         .await
         .unwrap();
-    let component = super::assemble_control_component(&base, &resources, &cloud, None).await;
+    let component = super::assemble_control_component(&base, &resources, &cloud, None)
+        .await
+        .unwrap();
     let execution = super::assemble_execution_stores(&mut base, &resources)
         .await
         .unwrap();

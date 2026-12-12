@@ -75,7 +75,7 @@ async function currentCapturedWrite(session, tool) {
 async function begin(client) {
   const session = await client.beta.sessions.create({
     agent: 'acp-agent',
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     betas: BETAS,
   });
   const receipt = await client.beta.sessions.events.send(session.id, {

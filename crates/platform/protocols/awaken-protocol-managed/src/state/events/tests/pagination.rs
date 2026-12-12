@@ -8,13 +8,14 @@ async fn page_state() -> (ManagedState, String) {
     let session = state
         .create_session(
             serde_json::from_value(
-                serde_json::json!({"agent":"coder","environment_id":"env_local"}),
+                serde_json::json!({"agent":"coder","environment_id":"env_default"}),
             )
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     (state, session.id)
 }
 

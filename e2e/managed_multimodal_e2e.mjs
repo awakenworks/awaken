@@ -19,7 +19,7 @@ function lastAgentText(events) {
 async function main() {
   await withRealServer('vision', Number(process.env.E2E_PORT), async (base) => {
     const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: base });
-    const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+    const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
     // C1=exact multimodal User receipt; C2=image-aware reply+terminal. E1=C2
     // after C1. K: the official content block owns the image bytes. Decision
     // V1 C1&&!C2=>retry; V2 C1+C2=>assert media proof.

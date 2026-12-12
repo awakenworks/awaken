@@ -171,7 +171,7 @@ async function main() {
           type: 'agent_with_overrides',
           tools: alwaysAllowMcpTools([{ name: 'calc', type: 'url', url: fixture.url }]),
         },
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       assert.equal(session.type, 'session');
@@ -242,7 +242,7 @@ async function main() {
       assert.equal(r.status, 200, JSON.stringify(r.json));
       const gated = await client.beta.sessions.create({
         agent: gatedAgent,
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       let gatedObservation = await sendMessage(
@@ -392,7 +392,7 @@ async function main() {
       assert.equal(r.status, 200, JSON.stringify(r.json));
       const rejected = await client.beta.sessions.create({
         agent: badAgent,
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       const rejectedErrors = await firstRunFailure(rejected.id, 'F2 rejected MCP credential');
@@ -425,7 +425,7 @@ async function main() {
       assert.equal(r.status, 200, JSON.stringify(r.json));
       const offline = await client.beta.sessions.create({
         agent: offlineAgent,
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       const offlineErrors = await firstRunFailure(offline.id, 'F3 unreachable MCP target');

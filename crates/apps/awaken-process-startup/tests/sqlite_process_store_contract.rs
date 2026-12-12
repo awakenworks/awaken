@@ -50,7 +50,7 @@ async fn colocated_process_stores_share_wal_and_wait_for_transient_writers() {
         tokio::spawn(async move {
             queue
                 .enqueue_session(
-                    "env_local",
+                    "env_default",
                     &awaken_session_types::SessionId::from("session_waits"),
                 )
                 .await

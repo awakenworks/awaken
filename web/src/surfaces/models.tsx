@@ -14,7 +14,7 @@ import { useEffect, useRef, useState } from "react";
 import Transcript from "../components/session/Transcript";
 import { Modal, Pill, UsageBadges } from "../components/ui";
 import {
-  BUILTIN_LOCAL_ENVIRONMENT_ID,
+  DEFAULT_ENVIRONMENT_ID,
   api,
   IdempotencyScope,
   workspaceQuery,
@@ -110,7 +110,7 @@ function TestChat({ model, onCommandLocked }: { model: AgentConfig["model"]; onC
         const config = modelTestAgentConfig(model);
         attempt.current = {
           id: config.id, config: structuredClone(config), scope: ws("/v1/"),
-          environment: BUILTIN_LOCAL_ENVIRONMENT_ID,
+          environment: DEFAULT_ENVIRONMENT_ID,
           title: uiText("test · {value0}", { values: { value0: selectedModelId(model) } }),
           identity: new IdempotencyScope("model-test-session-create"), resourceRevision: 0,
           metadata: { "awaken.session.origin": "model-test" },

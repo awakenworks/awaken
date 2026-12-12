@@ -148,6 +148,14 @@ pub trait ExecutableEnvironmentRegistrar: Send + Sync {
         &self,
         withdrawal: ExecutableEnvironmentWithdrawal,
     ) -> Result<ExecutableEnvironmentWithdrawalOutcome, ExecutableEnvironmentRegistrationError>;
+
+    /// Project the authoritative default Environment pointer into Coordinator.
+    async fn set_default_environment(
+        &self,
+        _selection: awaken_environment_contract::DefaultEnvironmentSelection,
+    ) -> Result<(), ExecutableEnvironmentRegistrationError> {
+        Ok(())
+    }
 }
 
 /// Current executable lifecycle committed by Control's registration boundary.
@@ -193,6 +201,13 @@ pub trait ExecutableEnvironmentRegistrationSource: ExecutableEnvironmentLifecycl
         environment_id: &str,
         revision: EnvironmentRevision,
     ) -> Result<Option<ExecutableEnvironmentRegistration>, ExecutableEnvironmentRegistrationError>;
+
+    /// Read the currently projected default Environment identity.
+    async fn default_environment_id(
+        &self,
+    ) -> Result<String, ExecutableEnvironmentRegistrationError> {
+        Ok(awaken_environment_contract::DEFAULT_ENVIRONMENT_ID.to_owned())
+    }
 }
 
 #[cfg(test)]

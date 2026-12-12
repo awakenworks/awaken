@@ -64,7 +64,7 @@ async fn create_session(app: &Router) -> String {
         "/v1/sessions",
         serde_json::json!({
             "agent": "assistant",
-            "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+            "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
         }),
     )
     .await;

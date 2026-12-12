@@ -49,7 +49,7 @@ async function main() {
     {
       let status = 200;
       try {
-        const s = await client.beta.sessions.create({ agent: 'ghost_agent_x', environment_id: 'env_local', betas: BETAS });
+        const s = await client.beta.sessions.create({ agent: 'ghost_agent_x', environment_id: 'env_default', betas: BETAS });
         await client.beta.sessions.events
           .send(s.id, { events: [{ type: 'user.message', content: [{ type: 'text', text: 'hi' }] }], betas: BETAS })
           .catch((e) => { status = e?.status ?? 500; });
@@ -68,7 +68,7 @@ async function main() {
         'malformed event',
       );
       assert.ok(bad === 404 || isClientError(bad), `malformed event is a client error (got ${bad})`);
-      const ok = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+      const ok = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
       assert.ok(ok.id.startsWith('sesn_'), 'server still serves after a bad request');
       pass('server recovers and keeps serving after a bad request');
     }
@@ -76,7 +76,7 @@ async function main() {
     // 3. Empty message content is handled gracefully (accepted or a clean 4xx, not
     //    a 5xx / crash), and a huge message is accepted.
     {
-      const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+      const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
       let emptyStatus = 200;
       let emptyReceipt;
       try {
@@ -123,7 +123,7 @@ async function main() {
     // 4. Concurrent sends to the SAME session are serialized without error (the
     //    per-thread state lock path), and the session ends cleanly.
     {
-      const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+      const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
       const sends = Array.from({ length: 4 }, (_, i) =>
         client.beta.sessions.events
           .send(session.id, { events: [{ type: 'user.message', content: [{ type: 'text', text: `c${i}` }] }], betas: BETAS })
@@ -171,7 +171,7 @@ async function main() {
     // 6. Thread operations still work after a run: a fresh turn on an existing
     //    session continues the conversation (post-run thread reuse).
     {
-      const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+      const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
       // R6: C1=first exact receipt settles; C2=a second receipt then settles.
       // E1=two committed replies share one Session. Constraint: C2 is admitted
       // only after C1 terminal, so a Busy race cannot masquerade as reuse.
@@ -216,7 +216,7 @@ async function main() {
       try {
         await waitForPort(PORT + 1);
         const retryClient = new Anthropic({ apiKey: 'e2e-dummy', baseURL: retryServer.baseUrl });
-        const session = await retryClient.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+        const session = await retryClient.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
         // R7: C1=exact input receipt; C2=the upstream records exactly one 503
         // plus one successful attempt; C3=reply and final idle commit. Effects:
         // E1=C2 proves a real provider retry; E2=C3 proves terminal recovery;

@@ -528,7 +528,7 @@ async fn scenario(
         &app,
         "POST",
         "/v1/sessions",
-        json!({"agent":"zhike-push","environment_id":"env_local"}),
+        json!({"agent":"zhike-push","environment_id":"env_default"}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{session}");

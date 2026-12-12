@@ -39,7 +39,7 @@ async function main() {
   const srv = spawnServer('schedule', PORT, { SESSION_DEPLOYMENT_STORAGE_DIR: STORE_DIR, SESSION_DEPLOYMENT_INGRESS: 'durable', ...realServerEnv('probe', upstream, { mode: 'schedule' }) });
   await waitForPort(PORT);
   try {
-    const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+    const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
     // C1=exact scheduled User receipt; C2=worker commits tool results and
     // end_turn. E1=the post-receipt delta proves autonomous execution. K: this
     // observer cannot wake scheduled work. Decision S1 C1&&!C2=>retry;

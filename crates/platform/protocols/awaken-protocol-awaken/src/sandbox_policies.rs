@@ -30,6 +30,10 @@ pub fn environment_extensions_router(
     Router::new()
         .route("/v1/awaken/environments", post(create_environment))
         .route(
+            "/v1/awaken/environments/default",
+            get(get_default_environment).put(set_default_environment),
+        )
+        .route(
             "/v1/awaken/sandbox-execution-policies",
             post(create_sandbox_policy),
         )
@@ -98,6 +102,18 @@ pub struct EnvironmentCreateInput {
     pub config: awaken_environment_contract::EnvironmentConfig,
     #[serde(default)]
     pub sandbox_policy: Option<SandboxPolicyBindingInput>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DefaultEnvironmentInput {
+    pub environment_id: String,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+pub struct DefaultEnvironmentOutput {
+    pub environment_id: String,
+    pub environment: awaken_environment_contract::EnvItem,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
@@ -208,6 +224,38 @@ fn map_command_error(error: EnvironmentApplicationError) -> axum::response::Resp
     response
 }
 
+async fn get_default_environment(
+    State(state): State<Arc<EnvironmentExtensionsState>>,
+) -> Result<Json<DefaultEnvironmentOutput>, StatusCode> {
+    let environment = state
+        .application
+        .default_environment()
+        .await
+        .map_err(map_application_error)?;
+    Ok(Json(DefaultEnvironmentOutput {
+        environment_id: environment.id.clone(),
+        environment,
+    }))
+}
+
+async fn set_default_environment(
+    State(state): State<Arc<EnvironmentExtensionsState>>,
+    Json(input): Json<DefaultEnvironmentInput>,
+) -> Result<Json<DefaultEnvironmentOutput>, StatusCode> {
+    if input.environment_id.trim().is_empty() {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let environment = state
+        .application
+        .set_default_environment(&input.environment_id)
+        .await
+        .map_err(map_application_error)?;
+    Ok(Json(DefaultEnvironmentOutput {
+        environment_id: environment.id.clone(),
+        environment,
+    }))
+}
+
 async fn create_environment(
     State(state): State<Arc<EnvironmentExtensionsState>>,
     Json(input): Json<EnvironmentCreateInput>,
@@ -284,10 +332,16 @@ async fn get_environment_sandbox_policy(
 
 fn map_application_error(error: EnvironmentApplicationError) -> StatusCode {
     match error {
-        EnvironmentApplicationError::NotFound => StatusCode::NOT_FOUND,
-        EnvironmentApplicationError::BuiltinImmutable | EnvironmentApplicationError::Archived => {
-            StatusCode::CONFLICT
-        }
+        EnvironmentApplicationError::NotFound
+        | EnvironmentApplicationError::Store(
+            awaken_environment_contract::EnvironmentStoreError::DefaultEnvironmentNotFound,
+        ) => StatusCode::NOT_FOUND,
+        EnvironmentApplicationError::DefaultEnvironmentProtected
+        | EnvironmentApplicationError::Archived
+        | EnvironmentApplicationError::Store(
+            awaken_environment_contract::EnvironmentStoreError::DefaultEnvironmentProtected
+            | awaken_environment_contract::EnvironmentStoreError::DefaultEnvironmentArchived,
+        ) => StatusCode::CONFLICT,
         EnvironmentApplicationError::Policy(error) => map_policy_error(error),
         EnvironmentApplicationError::Create(
             awaken_environment_contract::CreateEnvironmentError::IdempotencyConflict
@@ -428,7 +482,7 @@ mod tests {
         // R1 definition committed, original revision known -> existing 503/empty
         // body plus exact receipt. R2 precommit -> same status, no false receipt.
         // R3 legacy identity -> 409 with id only, never a made-up revision.
-        let mut environment = awaken_environment_application::builtin_local_environment();
+        let mut environment = awaken_environment_application::default_environment_template();
         environment.id = "env_original".into();
         environment.revision = awaken_environment_contract::EnvironmentRevision(u64::MAX);
         let response =
@@ -521,18 +575,17 @@ mod tests {
 
     #[tokio::test]
     async fn environment_create_selects_an_exact_policy_atomically() {
-        // Cause/effect graph: C1 Environment kind={self_hosted,cloud}; C2 exact
-        // policy={trusted_host,missing}; C3 binding={present,absent}. Effects:
+        // Cause/effect graph: C1 Environment kind={cloud(unrestricted,no packages),self_hosted,cloud(packages)};
+        // C2 exact policy={trusted_host,missing}; C3 binding={present,absent}. Effects:
         // E1 a compatible exact version is persisted in revision 1 and returned;
-        // E2 missing policy -> 404 and no Environment fact; E3 cloud+trusted ->
-        // 422 and no Environment fact. Constraints: trusted_host requires both
-        // self_hosted and workdir, and creation cannot expose a create-then-bind
-        // intermediate state.
+        // E2 missing policy -> 404 and no Environment fact; E3 self_hosted+trusted or
+        // cloud(packages)+trusted -> 422 and no Environment fact.
         //
-        // | Rule | C1          | C2           | C3      | Effect |
-        // | R1   | self_hosted | trusted_host | present | E1     |
-        // | R2   | self_hosted | missing      | present | E2     |
-        // | R3   | cloud       | trusted_host | present | E3     |
+        // | Rule | C1                   | C2           | C3      | Effect |
+        // | R1   | cloud (unrestricted) | trusted_host | present | E1     |
+        // | R2   | cloud (unrestricted) | missing      | present | E2     |
+        // | R3   | self_hosted          | trusted_host | present | E3     |
+        // | R4   | cloud (packages)     | trusted_host | present | E3     |
         let store =
             Arc::new(awaken_sandbox_policy_store::InMemorySandboxExecutionPolicyStore::default());
         store
@@ -580,7 +633,11 @@ mod tests {
             .clone()
             .oneshot(create(
                 "R1",
-                serde_json::json!({"type": "self_hosted"}),
+                serde_json::json!({
+                    "type": "cloud",
+                    "networking": {"type": "unrestricted"},
+                    "packages": {}
+                }),
                 "trusted-local",
             ))
             .await
@@ -602,28 +659,46 @@ mod tests {
             .clone()
             .oneshot(create(
                 "R2",
-                serde_json::json!({"type": "self_hosted"}),
+                serde_json::json!({
+                    "type": "cloud",
+                    "networking": {"type": "unrestricted"},
+                    "packages": {}
+                }),
                 "missing",
             ))
             .await
             .unwrap();
         assert_eq!(missing.status(), StatusCode::NOT_FOUND, "R2");
-        let incompatible = app
+        let incompatible_self_hosted = app
+            .clone()
             .oneshot(create(
                 "R3",
+                serde_json::json!({"type": "self_hosted"}),
+                "trusted-local",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            incompatible_self_hosted.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "R3"
+        );
+        let incompatible_packages = app
+            .oneshot(create(
+                "R4",
                 serde_json::json!({
                     "type": "cloud",
                     "networking": {"type": "unrestricted"},
-                    "packages": {}
+                    "packages": {"pip": ["httpx"]}
                 }),
                 "trusted-local",
             ))
             .await
             .unwrap();
         assert_eq!(
-            incompatible.status(),
+            incompatible_packages.status(),
             StatusCode::UNPROCESSABLE_ENTITY,
-            "R3"
+            "R4"
         );
         assert_eq!(
             awaken_environment_contract::EnvironmentDefinitionQueries::list_all(envs.as_ref())
@@ -631,7 +706,7 @@ mod tests {
                 .unwrap()
                 .len(),
             1,
-            "R2/R3 must not persist partial Environments"
+            "R2/R3/R4 must not persist partial Environments"
         );
     }
 
@@ -882,9 +957,10 @@ mod tests {
     async fn environment_to_sandbox_policy_lifecycle_decision_table() {
         // Cause/effect graph for the full Environment -> Sandbox policy boundary:
         // C1 invalid policy authoring (empty/slash id, requests > limits, invalid idle_retention) -> 422;
-        // C2 built-in env_local GET projects eager default (200) and POST bind refuses (409);
+        // C2 seeded env_default GET projects eager default (200) and allows policy bind (200),
+        // while default selection is configurable via GET/PUT /v1/awaken/environments/default;
         // C3 disabled policy bind -> 422 with no Environment mutation;
-        // C4 trusted_host policy bound to cloud Environment or update switching self_hosted->cloud -> 422;
+        // C4 trusted_host policy bound to self_hosted Environment or update switching cloud->self_hosted -> 422;
         // C5 version pinning: bind v1 (on_tool_use), publish v2 (eager), env stays on v1 until explicit rebind to v2;
         // C6 archived Environment: bind refuses (409) while GET preserves the frozen binding (200).
         let store =
@@ -895,12 +971,19 @@ mod tests {
         let catalog = Arc::new(ExecutableEnvironmentCatalog::new());
         let application = Arc::new(EnvironmentApplication::new(
             envs.clone(),
-            Arc::new(LocalExecutableEnvironmentRegistrar::new(catalog)),
+            Arc::new(LocalExecutableEnvironmentRegistrar::new(catalog.clone())),
             store.clone(),
         ));
+        application.ensure_default_environment(None).await.unwrap();
         let app = environment_extensions_router(application.clone(), Some(store.clone()));
         let post = |uri: &str, body: serde_json::Value| {
             Request::post(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap()
+        };
+        let put = |uri: &str, body: serde_json::Value| {
+            Request::put(uri)
                 .header("content-type", "application/json")
                 .body(Body::from(serde_json::to_vec(&body).unwrap()))
                 .unwrap()
@@ -952,22 +1035,22 @@ mod tests {
             );
         }
 
-        // C2: built-in env_local projects eager default and refuses policy mutation.
-        let local_get = app
+        // C2: seeded env_default projects eager default and allows policy binding.
+        let default_get = app
             .clone()
             .oneshot(get(
-                "/v1/awaken/environments/env_local/sandbox-execution-policy",
+                "/v1/awaken/environments/env_default/sandbox-execution-policy",
             ))
             .await
             .unwrap();
-        assert_eq!(local_get.status(), StatusCode::OK, "C2 GET env_local");
-        let local_body: SandboxPolicyBindingOutput =
-            serde_json::from_slice(&to_bytes(local_get.into_body(), usize::MAX).await.unwrap())
+        assert_eq!(default_get.status(), StatusCode::OK, "C2 GET env_default");
+        let default_body: SandboxPolicyBindingOutput =
+            serde_json::from_slice(&to_bytes(default_get.into_body(), usize::MAX).await.unwrap())
                 .unwrap();
         assert_eq!(
-            local_body,
+            default_body,
             SandboxPolicyBindingOutput {
-                environment_id: "env_local".into(),
+                environment_id: "env_default".into(),
                 policy_id: None,
                 version: None,
                 provisioning: awaken_provisioning_contract::SandboxProvisioning::Eager,
@@ -1008,18 +1091,18 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::CREATED, "seed {label}");
         }
 
-        let local_bind = app
+        let default_bind = app
             .clone()
             .oneshot(post(
-                "/v1/awaken/environments/env_local/sandbox-execution-policy",
+                "/v1/awaken/environments/env_default/sandbox-execution-policy",
                 serde_json::json!({"policy_id": "lifecycle-policy", "version": 1}),
             ))
             .await
             .unwrap();
         assert_eq!(
-            local_bind.status(),
-            StatusCode::CONFLICT,
-            "C2 bind env_local"
+            default_bind.status(),
+            StatusCode::OK,
+            "C2 bind env_default succeeds"
         );
 
         // Create one self-hosted and one cloud Environment.
@@ -1069,23 +1152,34 @@ mod tests {
             "C3 disabled policy"
         );
 
-        // C4: trusted_host cannot bind to cloud, and self_hosted+trusted_host cannot switch to cloud.
-        let cloud_trusted = app
+        // C2b: GET/PUT /v1/awaken/environments/default switches default and updates catalog.
+        let initial_default: DefaultEnvironmentOutput = serde_json::from_slice(
+            &to_bytes(
+                app.clone()
+                    .oneshot(get("/v1/awaken/environments/default"))
+                    .await
+                    .unwrap()
+                    .into_body(),
+                usize::MAX,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(initial_default.environment_id, "env_default");
+        let switched_resp = app
             .clone()
-            .oneshot(post(
-                &format!(
-                    "/v1/awaken/environments/{}/sandbox-execution-policy",
-                    cloud_env.id
-                ),
-                serde_json::json!({"policy_id": "trusted-only", "version": 1}),
+            .oneshot(put(
+                "/v1/awaken/environments/default",
+                serde_json::json!({"environment_id": cloud_env.id}),
             ))
             .await
             .unwrap();
-        assert_eq!(
-            cloud_trusted.status(),
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "C4 cloud + trusted_host bind"
-        );
+        assert_eq!(switched_resp.status(), StatusCode::OK, "C2b PUT default");
+        assert_eq!(catalog.default_environment_id(), cloud_env.id);
+
+        // C4: trusted_host binds to cloud(unrestricted, no packages), rejects self_hosted,
+        // and cloud+trusted_host cannot switch to self_hosted.
         let sh_trusted = app
             .clone()
             .oneshot(post(
@@ -1099,32 +1193,46 @@ mod tests {
             .unwrap();
         assert_eq!(
             sh_trusted.status(),
-            StatusCode::OK,
+            StatusCode::UNPROCESSABLE_ENTITY,
             "C4 self_hosted + trusted_host bind"
         );
-        let switch_to_cloud = application
+        let cloud_trusted = app
+            .clone()
+            .oneshot(post(
+                &format!(
+                    "/v1/awaken/environments/{}/sandbox-execution-policy",
+                    cloud_env.id
+                ),
+                serde_json::json!({"policy_id": "trusted-only", "version": 1}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            cloud_trusted.status(),
+            StatusCode::OK,
+            "C4 cloud + trusted_host bind"
+        );
+        let switch_to_sh = application
             .update(
-                &self_hosted_env.id,
+                &cloud_env.id,
                 awaken_environment_contract::EnvUpdate {
-                    config: Some(awaken_environment_contract::EnvironmentConfigMutation::Replace(
-                        awaken_environment_contract::EnvironmentConfig::Cloud {
-                            networking:
-                                awaken_environment_contract::EnvironmentNetworking::Unrestricted {},
-                            packages: Default::default(),
-                        },
-                    )),
+                    config: Some(
+                        awaken_environment_contract::EnvironmentConfigMutation::Replace(
+                            awaken_environment_contract::EnvironmentConfig::SelfHosted,
+                        ),
+                    ),
                     ..Default::default()
                 },
             )
             .await;
         assert!(
             matches!(
-                switch_to_cloud,
+                switch_to_sh,
                 Err(EnvironmentApplicationError::Policy(
                     SandboxExecutionPolicyError::Invalid(_)
                 ))
             ),
-            "C4 switching self_hosted+trusted_host to cloud must fail closed: {switch_to_cloud:?}"
+            "C4 switching cloud+trusted_host to self_hosted must fail closed: {switch_to_sh:?}"
         );
 
         // C5: pin v1 (on_tool_use), publish v2 (eager), confirm pin stays v1 until rebind.
@@ -1229,5 +1337,152 @@ mod tests {
         )
         .unwrap();
         assert_eq!(archived_binding.version, Some(2), "C6 archived retains v2");
+    }
+
+    #[tokio::test]
+    async fn default_environment_http_api_validates_inputs_errors_and_outage_paths() {
+        let catalog = Arc::new(ExecutableEnvironmentCatalog::new());
+        let envs = Arc::new(awaken_env_store::InMemoryEnvRegistry::new(
+            awaken_time::system_clock(),
+        ));
+        let policies =
+            Arc::new(awaken_sandbox_policy_store::InMemorySandboxExecutionPolicyStore::default());
+        let application = Arc::new(EnvironmentApplication::new(
+            envs.clone(),
+            Arc::new(LocalExecutableEnvironmentRegistrar::new(catalog.clone())),
+            policies.clone(),
+        ));
+        application.bootstrap_default_environment().await.unwrap();
+        let app = environment_extensions_router(application.clone(), Some(policies.clone()));
+
+        let raw_put = |body: &'static str| {
+            Request::builder()
+                .method("PUT")
+                .uri("/v1/awaken/environments/default")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+
+        // Malformed JSON -> 400; missing field / unknown field / blank / whitespace -> 422.
+        assert_eq!(
+            app.clone()
+                .oneshot(raw_put("{not-json"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        for (label, body) in [
+            ("missing field", "{}"),
+            (
+                "unknown field",
+                r#"{"environment_id":"env_default","extra":true}"#,
+            ),
+            ("empty string", r#"{"environment_id":""}"#),
+            ("whitespace only", r#"{"environment_id":"   "}"#),
+        ] {
+            let status = app.clone().oneshot(raw_put(body)).await.unwrap().status();
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{label}");
+        }
+
+        // Missing target -> 404.
+        let missing = app
+            .clone()
+            .oneshot(raw_put(r#"{"environment_id":"env_missing"}"#))
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        // Archived target -> 409.
+        let ephemeral = application
+            .create(awaken_environment_contract::CreateEnvironmentCommand {
+                command_id: "cmd-ephemeral".into(),
+                name: "ephemeral".into(),
+                description: None,
+                metadata: Default::default(),
+                scope: None,
+                config: awaken_environment_contract::EnvironmentConfig::default(),
+                sandbox_policy: None,
+            })
+            .await
+            .unwrap();
+        application.archive(&ephemeral.id).await.unwrap();
+        let archived_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/v1/awaken/environments/default")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({"environment_id": ephemeral.id}))
+                            .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(archived_resp.status(), StatusCode::CONFLICT);
+
+        // Switching to a self-hosted Environment is permitted and updates catalog.
+        let self_hosted = application
+            .create(awaken_environment_contract::CreateEnvironmentCommand {
+                command_id: "cmd-sh-default".into(),
+                name: "worker-pool".into(),
+                description: None,
+                metadata: Default::default(),
+                scope: None,
+                config: awaken_environment_contract::EnvironmentConfig::SelfHosted,
+                sandbox_policy: None,
+            })
+            .await
+            .unwrap();
+        let sh_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/v1/awaken/environments/default")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({"environment_id": self_hosted.id}))
+                            .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sh_resp.status(), StatusCode::OK);
+        assert_eq!(catalog.default_environment_id(), self_hosted.id);
+
+        // Coordinator outage during PUT -> 503 while Control durably commits the new default.
+        let closed_listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let dead_endpoint = format!("http://{}", closed_listener.local_addr().unwrap());
+        drop(closed_listener);
+        let dead_registrar = Arc::new(
+            awaken_executable_environment_catalog::HttpExecutableEnvironmentRegistrar::new(
+                dead_endpoint,
+                "outage-token",
+            )
+            .unwrap(),
+        );
+        let outage_application = Arc::new(EnvironmentApplication::new(
+            envs,
+            dead_registrar,
+            policies.clone(),
+        ));
+        let outage_app = environment_extensions_router(outage_application.clone(), Some(policies));
+        let outage_resp = outage_app
+            .oneshot(raw_put(r#"{"environment_id":"env_default"}"#))
+            .await
+            .unwrap();
+        assert_eq!(outage_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            outage_application.default_environment_id().await.unwrap(),
+            "env_default"
+        );
     }
 }

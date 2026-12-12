@@ -18,7 +18,7 @@ export async function startAcpPermissionAwait(client, betas) {
         }],
       }],
     },
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     betas,
   });
   const receipt = await client.beta.sessions.events.send(session.id, {

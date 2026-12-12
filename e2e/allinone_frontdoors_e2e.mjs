@@ -28,7 +28,7 @@ async function checkManaged(base) {
   const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: base });
   const session = await client.beta.sessions.create({
     agent: 'assistant',
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     betas: BETAS,
   });
   assert.equal(session.type, 'session', 'managed session created');

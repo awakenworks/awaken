@@ -177,7 +177,7 @@ async function main() {
         const createSession = async () => {
           const session = await client.beta.sessions.create({
             agent: acpAgent.id,
-            environment_id: 'env_local',
+            environment_id: 'env_default',
             resources: [{
               type: 'memory_store',
               memory_store_id: storeId,
@@ -323,7 +323,7 @@ async function main() {
           recallAttempts = attempt;
           session = await client.beta.sessions.create({
             agent: acpAgent.id,
-            environment_id: 'env_local',
+            environment_id: 'env_default',
             model: selectedModel,
             resources: [{
               type: 'memory_store',

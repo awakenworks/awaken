@@ -259,7 +259,7 @@ async function main() {
   });
   let client = new Anthropic({ apiKey: 'e2e-local', baseURL: base, maxRetries: 0 }); // awaken-allow(secret): (local no-login placeholder)
   const agent = await client.beta.agents.create({ name: 'Paging interleave', model: published.model, system: 'Reply with the configured text.', betas: BETAS });
-  const session = await client.beta.sessions.create({ agent: { type: 'agent', id: agent.id, version: agent.version }, environment_id: 'env_local', betas: BETAS });
+  const session = await client.beta.sessions.create({ agent: { type: 'agent', id: agent.id, version: agent.version }, environment_id: 'env_default', betas: BETAS });
   const pages = pager(session.id);
 
   // Phase A: turn A with paging in flight and during its preview.

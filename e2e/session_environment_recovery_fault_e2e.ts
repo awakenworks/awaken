@@ -188,7 +188,7 @@ async function createRealizedSession(client: Anthropic, name: string): Promise<s
   const created = await client.beta.sessions.create({
     agent: 'namespace-agent',
     metadata: { fault: name },
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     betas: BETAS,
   });
   // Realization decision rules: R1 accepted receipt unprocessed => wait; R2

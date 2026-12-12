@@ -318,6 +318,7 @@ pub(super) async fn prepare_runtime_process_with_coordinator_services_and_instal
                 }),
             service_lifecycle: service_lifecycle.clone(),
             deployment: Some(deployment.runtime.clone()),
+            default_environment_id: deployment.default_environment_id.clone(),
             namespace_hand_path: None,
             colocated_execution: coordinator_services.colocated_execution,
             content_capture_ceiling: awaken_data_governance_contract::clamp_for_trace_file(

@@ -66,7 +66,7 @@ async function main() {
     // | A2 | F | T | E2 allow, executes without a confirmation |
     const session = await client.beta.sessions.create({
       agent: autoToolsetAgent(),
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     });
 

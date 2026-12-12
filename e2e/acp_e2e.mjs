@@ -92,7 +92,7 @@ async function main() {
           type: 'agent_with_overrides',
           skills: XLSX_SKILL,
         },
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         initial_events: [{ type: 'user.message', content: [{ type: 'text', text: 'hello' }] }],
         betas: BETAS,
       });
@@ -112,7 +112,7 @@ async function main() {
           type: 'agent_with_overrides',
           skills: XLSX_SKILL,
         },
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         initial_events: [{ type: 'user.message', content: [{ type: 'text', text: 'hello' }] }],
         betas: BETAS,
       });
@@ -181,7 +181,7 @@ async function main() {
       for (const trigger of ['acp-auth reply', 'acp-truncate reply']) {
         const s2 = await client.beta.sessions.create({
           agent: 'acp-agent',
-          environment_id: 'env_local',
+          environment_id: 'env_default',
           betas: BETAS,
         });
         const texts = agentTexts((await send(client, s2.id, trigger)).events);

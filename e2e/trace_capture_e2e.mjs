@@ -52,7 +52,7 @@ async function createAndTurn(base, text, resources = []) {
   const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: base });
   const session = await client.beta.sessions.create({
     agent: 'assistant',
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     resources,
     betas: BETAS,
   });

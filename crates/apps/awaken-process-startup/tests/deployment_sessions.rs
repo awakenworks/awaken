@@ -79,7 +79,7 @@ async fn deployment_run_creates_session_and_executes_initial_events() {
         "/v1/deployments",
         Some(json!({
             "agent": agent_id,
-            "environment_id": "env_local",
+            "environment_id": "env_default",
             "name": "release-check",
             "initial_events": [{
                 "type": "user.message",
@@ -172,7 +172,7 @@ async fn create_session(app: &Router, agent_id: &str) -> String {
         "/v1/sessions",
         Some(json!({
             "agent": agent_id,
-            "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+            "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
         })),
     )
     .await;

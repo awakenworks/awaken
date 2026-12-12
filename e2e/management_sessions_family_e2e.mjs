@@ -130,7 +130,7 @@ function semanticThreadStatusPhases(events, threadId) {
 async function exerciseBudgetResume(client, updateKind) {
   const budgeted = await client.beta.sessions.create({
     agent: 'assistant',
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     budget: { type: 'limit', max_list_cost: { amount: '1', currency: 'USD' } },
     betas: BETAS,
   });
@@ -301,7 +301,7 @@ async function main() {
               configs: [{ name: 'parallel_web_search' }],
             }],
           },
-          environment_id: 'env_local',
+          environment_id: 'env_default',
           betas: BETAS,
         }),
         (error) => error?.status === 400,
@@ -317,7 +317,7 @@ async function main() {
 
       const session = await client.beta.sessions.create({
         agent: 'assistant',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       assert.ok(session.id.startsWith('sesn_'), `id: ${session.id}`);
@@ -463,7 +463,7 @@ async function main() {
       // -- budget lifecycle -------------------------------------------------
       const budgeted = await client.beta.sessions.create({
         agent: 'assistant',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         budget: {
           type: 'limit',
           max_list_cost: { amount: '100', currency: 'USD' },
@@ -630,7 +630,7 @@ async function main() {
 
       const deletionCandidate = await client.beta.sessions.create({
         agent: 'assistant',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         title: 'delete candidate',
         betas: BETAS,
       });

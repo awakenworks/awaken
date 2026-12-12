@@ -51,7 +51,7 @@ async function main() {
       await withServer('real', Number(process.env.E2E_PORT), async (baseUrl) => {
         const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: baseUrl, maxRetries: 0 });
         const session = await client.beta.sessions.create({
-          agent: 'assistant', environment_id: 'env_local', betas: BETAS,
+          agent: 'assistant', environment_id: 'env_default', betas: BETAS,
         });
         const text = `${rule} upstream evidence`;
         const receipt = await client.beta.sessions.events.send(session.id, {

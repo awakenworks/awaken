@@ -109,7 +109,7 @@ async fn admin_and_vault_surfaces_are_served_together() {
         "/v1/sessions",
         Some(json!({
             "agent": "default",
-            "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID
+            "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID
         })),
     )
     .await;

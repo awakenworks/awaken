@@ -132,7 +132,7 @@ async function main() {
   });
   let client = sdk();
   const agent = await client.beta.agents.create({ name: 'interruption recovery', model: published.model, system: 'Reply with the configured text.', betas: BETAS });
-  const createBody = { agent: { type: 'agent', id: agent.id, version: agent.version }, environment_id: 'env_local', title: TITLE, betas: BETAS };
+  const createBody = { agent: { type: 'agent', id: agent.id, version: agent.version }, environment_id: 'env_default', title: TITLE, betas: BETAS };
   const createKey = { headers: { 'Idempotency-Key': `t30c03-create-${process.pid}` } };
 
   // R1: lost create response, retried with the same key.
@@ -202,7 +202,7 @@ async function main() {
   assert.deepEqual(duplicateViolations('R4', await sessionsTitled(client, TITLE)), [], 'R4/O1 still one Session');
 
   // R5: the same replays through the raw HTTP adapter.
-  const rawCreate = await raw('POST', '/v1/sessions', { agent: createBody.agent, environment_id: 'env_local', title: TITLE }, createKey.headers['Idempotency-Key']);
+  const rawCreate = await raw('POST', '/v1/sessions', { agent: createBody.agent, environment_id: 'env_default', title: TITLE }, createKey.headers['Idempotency-Key']);
   assert.equal(rawCreate.body.id, session.id, 'R5/O2 raw HTTP replays the same Session');
   const rawSend = await raw('POST', `/v1/sessions/${session.id}/events`, { events: sendBody.events }, sendKey.headers['Idempotency-Key']);
   assert.equal(rawSend.body.data?.[0]?.id, receipt.id, 'R5/O2 raw HTTP replays the same receipt');

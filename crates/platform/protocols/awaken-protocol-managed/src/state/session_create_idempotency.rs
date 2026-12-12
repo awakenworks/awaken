@@ -166,10 +166,8 @@ mod tests {
     use std::sync::Arc;
 
     fn request(title: &str) -> SessionCreateParams {
-        let mut request = SessionCreateParams::new(
-            "coder",
-            awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
-        );
+        let mut request =
+            SessionCreateParams::new("coder", awaken_environment_contract::DEFAULT_ENVIRONMENT_ID);
         request.title = Some(title.into());
         request
     }
@@ -202,6 +200,8 @@ mod tests {
                 wire["authorization_token"] = serde_json::json!(token);
             }
             let mut request = request("Token identity fixture");
+            // Fixed historical input literal for the captured FNV1a64 witness digests below.
+            request.environment_id = "env_local".into();
             request.resources = vec![serde_json::from_value(wire).unwrap()];
             let resource = request.resources[0].idempotency_fingerprint();
             let manifest = awaken_agent_contract::stable_fingerprint(&vec![resource.clone()]);

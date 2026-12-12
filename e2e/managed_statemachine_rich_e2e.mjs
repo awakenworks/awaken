@@ -31,7 +31,7 @@ async function main() {
   const { server } = spawnServer('statemachine-rich', PORT, realServerEnv('stateMachine', upstream, { mode: 'statemachine-rich' }));
   await waitForPort(PORT);
   try {
-    const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+    const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
     // C1=exact User receipt; C2=two successful result-gated transitions and
     // end_turn. E1=the post-C1 delta owns both transitions. K: prior terminal
     // history is ineligible. Decision R1 C1&&!C2=>retry; R2 C1+C2=>assert s2.

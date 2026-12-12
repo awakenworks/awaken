@@ -41,7 +41,7 @@ async function main() {
 
       const session = await client.beta.sessions.create({
         agent: managedAgentWithAlwaysAskTools(['bash']),
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       // Tool-loop decision T1: C0 the Session owns bash=always_ask; C1 exact

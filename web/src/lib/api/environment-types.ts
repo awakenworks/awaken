@@ -71,6 +71,11 @@ export interface SandboxPolicyBinding {
   provisioning: SandboxProvisioning;
 }
 
+export interface DefaultEnvironmentBinding {
+  environment_id: string;
+  environment: Environment;
+}
+
 /** An environment's durable work queue state (GET /v1/environments/:id/work/stats):
  * `depth` = items queued (waiting to be claimed), `pending` = items a worker has
  * claimed and is processing. */

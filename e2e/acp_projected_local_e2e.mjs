@@ -384,7 +384,7 @@ async function main() {
     const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: `http://127.0.0.1:${PORT}` });
     const session = await client.beta.sessions.create({
       agent: GEMINI_AGENT,
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     });
     // P1 receipt rule: C4 exact projected command receipt; C5 its PROJECTED
@@ -477,7 +477,7 @@ async function main() {
       agent: agentWithMcpServer(CODEX_AGENT, {
         name: 'calc-secure', type: 'url', url: fixture.url,
       }),
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       vault_ids: [vault.id],
       betas: BETAS,
     });
@@ -521,7 +521,7 @@ async function main() {
       agent: agentWithMcpServer(CODEX_AGENT, {
         name: 'calc-uncredentialed', type: 'url', url: fixture.url,
       }),
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     });
     // M2 receipt rule: C1 provider execution is rejected after realization and

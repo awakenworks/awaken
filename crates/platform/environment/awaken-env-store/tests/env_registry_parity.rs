@@ -137,6 +137,14 @@ impl EnvironmentDefinitionQueries for Divergent {
     async fn exists(&self, id: &str) -> Result<bool, EnvironmentStoreError> {
         self.inner.exists(id).await
     }
+    async fn default_environment(
+        &self,
+    ) -> Result<
+        Option<awaken_environment_contract::DefaultEnvironmentSelection>,
+        EnvironmentStoreError,
+    > {
+        self.inner.default_environment().await
+    }
 }
 
 #[async_trait]
@@ -176,6 +184,19 @@ impl EnvironmentDefinitionStore for Divergent {
     }
     async fn archive(&self, id: &str) -> Result<Option<EnvItem>, EnvironmentStoreError> {
         self.inner.archive(id).await
+    }
+    async fn ensure_seeded(
+        &self,
+        seed: awaken_environment_contract::SeedEnvironment,
+    ) -> Result<EnvItem, EnvironmentStoreError> {
+        self.inner.ensure_seeded(seed).await
+    }
+    async fn set_default_environment(
+        &self,
+        environment_id: &str,
+    ) -> Result<awaken_environment_contract::DefaultEnvironmentSelection, EnvironmentStoreError>
+    {
+        self.inner.set_default_environment(environment_id).await
     }
 }
 

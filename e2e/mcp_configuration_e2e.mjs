@@ -66,7 +66,7 @@ async function publish(binding, model, ask = false) {
 }
 async function run(client, agent, label, { vaultIds = [], resources = [], deny = false } = {}) {
   const before = fixture.state.calls.length;
-  const session = await client.beta.sessions.create({ agent, environment_id: 'env_local', vault_ids: vaultIds, resources, betas: BETAS });
+  const session = await client.beta.sessions.create({ agent, environment_id: 'env_default', vault_ids: vaultIds, resources, betas: BETAS });
   const receipt = (await client.beta.sessions.events.send(session.id, { events: [{ type: 'user.message', content: [{ type: 'text', text: 'Use read_source once and report the exact credential_account and marker from its response.' }] }], betas: BETAS })).data[0];
   let result = await waitForSessionEventReceipt(client, session.id, receipt.id, BETAS, ({ delta }) => delta.some((e) => e.type === 'session.status_idle' || e.type === 'session.status_terminated'), label, { timeoutMs: 180_000 });
   fs.writeFileSync(path.join(directory, `${label}-events.json`), JSON.stringify(result.events, null, 2));

@@ -241,7 +241,7 @@ async fn budget_reach_waits_for_its_interval_close_and_remains_in_every_old_curs
         .create_session(
             serde_json::from_value(serde_json::json!({
                 "agent":"coder",
-                "environment_id":"env_local",
+                "environment_id":"env_default",
                 "budget": {
                     "type":"limit",
                     "max_list_cost":{"amount":"1","currency":"USD"}

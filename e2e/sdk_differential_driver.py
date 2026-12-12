@@ -67,7 +67,7 @@ def lifecycle(client: anthropic.Anthropic, label: str, model: str) -> dict:
 
     agent = beta.agents.create(name=f"t30-{label}-agent", model=model, system="t30 differential")
     request_ids.append(agent._request_id)
-    session = beta.sessions.create(agent=agent.id, environment_id="env_local")
+    session = beta.sessions.create(agent=agent.id, environment_id="env_default")
     request_ids.append(session._request_id)
     same_session = beta.sessions.retrieve(session.id).id == session.id
     beta.sessions.delete(session.id)

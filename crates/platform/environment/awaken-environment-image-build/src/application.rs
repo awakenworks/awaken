@@ -338,6 +338,13 @@ impl ExecutableEnvironmentRegistrar for BuildAwareExecutableEnvironmentRegistrar
     {
         self.registrar.withdraw(withdrawal).await
     }
+
+    async fn set_default_environment(
+        &self,
+        selection: awaken_environment_contract::DefaultEnvironmentSelection,
+    ) -> Result<(), ExecutableEnvironmentRegistrationError> {
+        self.registrar.set_default_environment(selection).await
+    }
 }
 
 fn millis(duration: Duration) -> u64 {

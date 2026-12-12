@@ -23,7 +23,7 @@ async function runOne(client, idx) {
   const marker = `s${idx}`;
   const session = await client.beta.sessions.create({
     agent: 'assistant',
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     metadata: { marker },
     betas: BETAS,
   });

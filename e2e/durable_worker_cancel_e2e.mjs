@@ -66,7 +66,7 @@ async function managedSession(srv) {
   const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: srv.baseUrl });
   const session = await client.beta.sessions.create({
     agent: 'assistant',
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     betas: BETAS,
   });
   return { client, session };

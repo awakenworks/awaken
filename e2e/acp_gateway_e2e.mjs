@@ -84,7 +84,7 @@ async function main() {
         // Select the exact adapter row this scenario serves. A different `acp:*`
         // binding must fail closed instead of being silently executed by this worker.
         agent: 'acp-agent',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       // The prompt triggers the fake CLI to echo the env it was launched with.

@@ -574,13 +574,14 @@ impl Timeline for RootTimeline {
         let session = warm
             .create_session(
                 serde_json::from_value(serde_json::json!({
-                    "agent":"coder", "environment_id":"env_local"
+                    "agent":"coder", "environment_id":"env_default"
                 }))
                 .unwrap(),
                 awaken_tenancy::DEFAULT_WORKSPACE_ID,
             )
             .await
             .unwrap();
+        warm.reconcile_session_realizations().await;
         Self {
             runtime,
             repository,
@@ -999,13 +1000,14 @@ impl Timeline for ChildTimeline {
         let session = warm
             .create_session(
                 serde_json::from_value(serde_json::json!({
-                    "agent":"coder", "environment_id":"env_local"
+                    "agent":"coder", "environment_id":"env_default"
                 }))
                 .unwrap(),
                 awaken_tenancy::DEFAULT_WORKSPACE_ID,
             )
             .await
             .unwrap();
+        warm.reconcile_session_realizations().await;
         Self {
             runtime,
             repository,
@@ -1575,13 +1577,14 @@ async fn closed_interval_usage_keeps_its_committed_value_when_clock_and_activity
     let session = warm
         .create_session(
             serde_json::from_value(
-                serde_json::json!({"agent":"coder", "environment_id":"env_local"}),
+                serde_json::json!({"agent":"coder", "environment_id":"env_default"}),
             )
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    warm.reconcile_session_realizations().await;
     let session_id = SessionId::from(&session.id);
     let run = RunId("closed-interval".into());
     let activity = warm
@@ -1840,13 +1843,14 @@ async fn root_terminal_defers_idle_until_the_session_activity_cas_settles() {
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     let active = state
         .application
         .activities()

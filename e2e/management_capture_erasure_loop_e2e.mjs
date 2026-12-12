@@ -69,7 +69,7 @@ async function main() {
       // extension from being reintroduced.
       const session = await client.beta.sessions.create({
         agent: 'assistant',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       const rejected = await fetch(`${base}/v1/sessions/${session.id}/events?beta=true`, {

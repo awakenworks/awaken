@@ -54,7 +54,7 @@ async function main() {
       // ── DELETE reaps the sandbox and removes the session ──────────────────
       const s1 = await client.beta.sessions.create({
         agent: 'assistant',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       // Create accepts the empty Session before Worker preparation completes.
@@ -87,7 +87,7 @@ async function main() {
       // ── ARCHIVE reaps the sandbox and tombstones the session ──────────────
       const s2 = await client.beta.sessions.create({
         agent: 'assistant',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       const e2 = await send(client, s2.id, 'hi again');
@@ -113,7 +113,7 @@ async function main() {
       for (let i = 0; i < 8; i++) {
         const s = await client.beta.sessions.create({
           agent: 'assistant',
-          environment_id: 'env_local',
+          environment_id: 'env_default',
           betas: BETAS,
         });
         const ev = await send(client, s.id, `cycle ${i}`);

@@ -109,7 +109,7 @@ async fn open_sse_is_woken_only_by_the_managed_fanout_and_never_duplicates_a_fra
         .create_session(
             serde_json::from_value(serde_json::json!({
                 "agent": "coder",
-                "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID
+                "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,

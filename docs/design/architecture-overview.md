@@ -260,7 +260,7 @@ runtime contract.
 | Domain object | Authority and lifecycle | Downstream processing component |
 |---|---|---|
 | Agent definition | Control: draft → revised → compiled → published → archived; every publication remains immutable | executable-Agent registrar/catalog makes exact snapshots available to Coordinator Session admission |
-| Environment | Control: create revision 1 → append update/policy-binding revisions → terminal archive; `env_local` is immutable built-in truth | executable-Environment registrar/catalog supplies current/exact facts; withdrawal denies new Sessions while exact history remains |
+| Environment | Control: seed default `cloud` `env_default` (configurable via `default_environment_id` / `PUT /v1/awaken/environments/default`) → create revision 1 → append update/policy-binding revisions → terminal archive (active default protected with `409 Conflict`) | executable-Environment registrar/catalog supplies current/exact facts and default selection; withdrawal denies new Sessions while exact history remains |
 | Sandbox policy | Control: create v1 → append versions; Environment stores one exact reference | Control resolves the body into the executable Environment registration; Worker receives only the frozen Session projection |
 | Deployment | Coordinator: create/update → active/paused → terminal archived | scheduler/manual trigger creates a stable DeploymentRun; it never executes an Agent itself |
 | DeploymentRun | Coordinator: started → succeeded with `session_id` or failed with exact error | process-selected `ManagedDeploymentSessionLauncher` lowers stored Managed input and reaches the sole Session creation command, idempotent by `deployment_run_id` |

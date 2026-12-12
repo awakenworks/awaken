@@ -259,7 +259,7 @@ fn budget_request(agent: Value) -> SessionCreateParams {
     serde_json::from_value(json!({
         "agent": agent,
         "budget": {"type": "limit", "max_list_cost": {"amount": "100", "currency": "USD"}},
-        "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID
+        "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID
     }))
     .unwrap()
 }

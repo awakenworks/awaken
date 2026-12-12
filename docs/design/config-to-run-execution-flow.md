@@ -242,7 +242,7 @@ Environment transitions are:
 | create | idempotent command creates revision 1 plus one Register intent | register current; ensure one healthcheck work item | if registration is unavailable, the pending intent remains authoritative and the same drainer retries it |
 | update or policy bind | atomically append the next Environment revision and Register intent; the exact policy reference advances with it | register exact revision and move current monotonically | a same revision with different facts conflicts; older exact revisions remain readable |
 | archive or public delete | append one terminal archived revision and Withdraw intent; never erase history | withdraw current and remove Environment work | retry is idempotent; new Session admission fails while exact history remains auditable |
-| Control restart | register built-in `env_local`; read the durable Environment intent log | replay exact registrations and terminal withdrawals through the same drainer | after the first successful rebuild, normal passes select pending intents only |
+| Control restart | seed `env_default` if absent; apply optional `default_environment_id`; read the durable Environment intent log | replay exact registrations, terminal withdrawals, and active default selection through the same drainer | after the first successful rebuild, normal passes select pending intents only |
 
 Environment-to-image realization is conditional, not a universal conversion:
 

@@ -120,6 +120,7 @@ export type ContentBlock = ManagedSessionContentBlock;
 export type { FileArtifact, FileListResponse } from "./file-types";
 
 export type {
+  DefaultEnvironmentBinding,
   Environment,
   EnvironmentConfig,
   EnvironmentPackages,

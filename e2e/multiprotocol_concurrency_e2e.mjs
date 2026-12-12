@@ -34,7 +34,7 @@ const PROTOCOLS = ['managed', 'aisdk', 'agui', 'a2a'];
 async function reqManaged(ctx, marker) {
   const session = await ctx.anthropic.beta.sessions.create({
     agent: 'assistant',
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     betas: BETAS,
   });
   // M1: C1=one unique marker receipt amid concurrent protocols; C2=its matching

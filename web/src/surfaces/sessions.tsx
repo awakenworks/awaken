@@ -22,11 +22,11 @@ import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import VaultPicker from "../components/session/VaultPicker";
 import SessionEnvironmentPicker from "../components/session/SessionEnvironmentPicker";
-import { useSessionEnvironments, sessionEnvironmentAvailable } from "../lib/session-environments";
+import { useDefaultEnvironment, useSessionEnvironments, sessionEnvironmentAvailable } from "../lib/session-environments";
 import Drawer from "../components/ui/Drawer";
 import { Modal, Pill, TechnicalId, TextAreaField, TextField, useConfirm, useToast } from "../components/ui";
 import {
-  BUILTIN_LOCAL_ENVIRONMENT_ID,
+  DEFAULT_ENVIRONMENT_ID,
   api,
   createManagedSession,
   IdempotencyScope,
@@ -76,7 +76,10 @@ function NewSessionModal({ wsId, onClose }: { wsId: string; onClose: () => void 
   const app = useApp();
   const nav = useNavigate();
   const [agent, setAgent] = useState("");
-  const [environmentId, setEnvironmentId] = useState(BUILTIN_LOCAL_ENVIRONMENT_ID);
+  const defaultEnv = useDefaultEnvironment();
+  const defaultEnvironmentId = defaultEnv.data?.environment_id ?? DEFAULT_ENVIRONMENT_ID;
+  const [selectedEnvironmentId, setSelectedEnvironmentId] = useState<string | null>(null);
+  const environmentId = selectedEnvironmentId ?? defaultEnvironmentId;
   const [title, setTitle] = useState("");
   const [task, setTask] = useState("");
   const [vaultIds, setVaultIds] = useState<string[]>([]);
@@ -152,7 +155,7 @@ function NewSessionModal({ wsId, onClose }: { wsId: string; onClose: () => void 
         <details className="new-session-more">
           <summary>{uiText("More options")}</summary>
           <p className="mut">{uiText("Usually leave these as they are. The Agent's published MCP and resource configuration is included automatically.")}</p>
-          <SessionEnvironmentPicker value={environmentId} onChange={setEnvironmentId} environments={envs.data?.data}
+          <SessionEnvironmentPicker value={environmentId} onChange={setSelectedEnvironmentId} environments={envs.data?.data}
             disabled={create.isPending} error={envs.error} onRetry={() => void envs.refetch()} onManage={() => setManage("environments")} />
           <TextField
             label={uiText("Session title · optional")}
@@ -198,7 +201,7 @@ function NewSessionModal({ wsId, onClose }: { wsId: string; onClose: () => void 
           </Button>
           <Button
             variant="primary"
-            disabled={create.isPending || !agent || !sessionEnvironmentAvailable(environmentId, envs.data?.data)}
+            disabled={create.isPending || !agent || !sessionEnvironmentAvailable(environmentId, envs.data?.data, defaultEnvironmentId)}
             onClick={() => {
               const mcpServers = mcp
                 .filter((server) => server.name && server.url)

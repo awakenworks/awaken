@@ -779,7 +779,7 @@ async function main(): Promise<void> {
     await publishAgent(upstream.url, memoryId);
     const client = managedWorkspaceClient(`http://127.0.0.1:${PORT}`, WORKSPACE);
     const session = await client.beta.sessions.create({
-      agent: AGENT, environment_id: 'env_local',
+      agent: AGENT, environment_id: 'env_default',
       resources: [{
         type: 'memory_store',
         memory_store_id: memoryId,

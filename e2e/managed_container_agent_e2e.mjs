@@ -663,7 +663,7 @@ async function main() {
 
     const session = await client.beta.sessions.create({
       agent: 'namespace-agent',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       resources: [
         { type: 'file', file_id: file.id, mount_path: '/workspace/input.txt' },
         { type: 'memory_store', memory_store_id: memory.id },

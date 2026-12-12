@@ -28,7 +28,7 @@ async fn create_session(app: &Router) -> serde_json::Value {
         .body(Body::from(
             serde_json::to_vec(&serde_json::json!({
                 "agent": "assistant",
-                "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+                "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
             }))
             .unwrap(),
         ))

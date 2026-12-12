@@ -295,7 +295,7 @@ async fn exercise_background_attention(
         "/v1/sessions",
         json!({
             "agent": AGENT_ID,
-            "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+            "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
         }),
     )
     .await["id"]

@@ -95,7 +95,7 @@ async fn create(app: &Router) -> String {
         "/v1/sessions",
         serde_json::json!({
             "agent": "coder",
-            "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID
+            "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID
         }),
     )
     .await;
@@ -2346,10 +2346,11 @@ async fn updating_a_session_commits_a_session_updated_event() {
 /// projection and replay may neither reopen it nor mint another terminal fact.
 #[tokio::test]
 async fn archiving_commits_a_terminal_event_and_fences_writes() {
-    let app = router(Arc::new(
-        support::state(ScriptFake::new(|| ended(vec![assistant_text("a", "hi")]))).await,
-    ));
+    let state =
+        Arc::new(support::state(ScriptFake::new(|| ended(vec![assistant_text("a", "hi")]))).await);
+    let app = router(state.clone());
     let id = create(&app).await;
+    state.reconcile_session_realizations().await;
 
     let archived = json_call(
         &app,

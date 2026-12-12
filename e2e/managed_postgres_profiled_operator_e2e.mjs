@@ -110,7 +110,7 @@ async function main() {
         session_id: sessionId,
         mode: 'interactive',
         agent_id: 'assistant',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         tools: {
           toolsets: [
             {

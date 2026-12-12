@@ -3,7 +3,7 @@
 // rules that bind a Session to a reviewed publication — and the ordering the
 // Outcome grader depends on — are provable without driving the editor.
 
-import { BUILTIN_LOCAL_ENVIRONMENT_ID } from "./api/client";
+import { DEFAULT_ENVIRONMENT_ID } from "./api/client";
 import type { CreateSessionRequest } from "./api/types";
 import { defineOutcomeEvent } from "./session-outcome";
 import type { OutcomeDraft } from "./session-outcome";
@@ -32,7 +32,7 @@ export function initialTaskSessionRequest(input: Omit<QuickRunSessionInput, "age
     // either load that publication or fail creation closed; it must never run an
     // unversioned fallback configuration.
     agent: input.agent,
-    environment_id: input.environmentId ?? BUILTIN_LOCAL_ENVIRONMENT_ID,
+    environment_id: input.environmentId ?? DEFAULT_ENVIRONMENT_ID,
     ...(input.vaultIds?.length ? { vault_ids: input.vaultIds } : {}),
     // The official create boundary owns initial_events atomically. A second POST
     // would create a partial Session on transport failure and duplicate the

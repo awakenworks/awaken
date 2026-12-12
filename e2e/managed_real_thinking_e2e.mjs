@@ -41,7 +41,7 @@ async function main() {
   try {
     await withServer('real', PORT, async (baseUrl) => {
       const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: baseUrl });
-      const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+      const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
 
       // Cause-effect graph / decision table E3+E6:
       // C1=thinking preview opt-in; C2=provider emits reasoning; C3=connection

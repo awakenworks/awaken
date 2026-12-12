@@ -46,7 +46,7 @@ async function main() {
   try {
     // A normal turn creates the session and its durable dispatch queue.
     const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: BASE });
-    const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+    const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
     // C1=exact setup receipt; C2=healthy durable Run terminal. E1=C2 makes the
     // queue clean before ops queries. K: ops endpoints never drive Session
     // settlement. Decision O1 C1&&!C2=>retry; O2 C1+C2=>query clean queue.

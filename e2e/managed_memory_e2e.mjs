@@ -52,7 +52,7 @@ async function main() {
     )).data;
     const session = () => client.beta.sessions.create({
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
       resources: [{ type: 'memory_store', memory_store_id: store.id }],
     });

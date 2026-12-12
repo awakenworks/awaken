@@ -493,13 +493,14 @@ async fn assert_late_hitl_frontier(
     let session = warm
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent": "coder", "environment_id": "env_local"
+                "agent": "coder", "environment_id": "env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    warm.reconcile_session_realizations().await;
     let id = session.id.as_str();
     let run = RunId("outcome-worker".into());
     let call = "outcome-write-1";

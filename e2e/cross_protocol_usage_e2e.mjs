@@ -76,7 +76,7 @@ async function main() {
 
     // --- Managed wire: the SAME per-turn accounting ------------------------
     const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: base });
-    const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+    const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
     // C1=exact Managed User receipt; C2=usage commit. E1=C2 makes retrieve
     // comparable with AI-SDK finish. K: neither projection drives accounting.
     // Decision U1 C1&&!C2=>retry; U2 C1+C2=>compare exact totals.

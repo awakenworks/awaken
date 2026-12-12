@@ -87,7 +87,7 @@ async fn state_create(state: &ManagedState) -> String {
         state.create_session(
             serde_json::from_value(serde_json::json!({
                 "agent": "coder",
-                "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID
+                "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
@@ -256,7 +256,7 @@ async fn http_create(app: &Router) -> String {
         "/v1/sessions",
         serde_json::json!({
             "agent": "coder",
-            "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID
+            "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID
         }),
     )
     .await["id"]
@@ -590,6 +590,7 @@ async fn root_stream_immediately_projects_thread_live_observations_only() {
     let state = Arc::new(support::state(runtime.clone()).await);
     let app = router(state.clone());
     let id = http_create(&app).await;
+    state.reconcile_session_realizations().await;
     let (_snapshot, mut committed_rx) = state.stream_subscribe(&id).expect("R3 subscribe");
     let stream_app = app.clone();
     let uri = format!("/v1/sessions/{id}/events/stream?event_deltas[]=agent.message");
@@ -664,6 +665,7 @@ async fn replayed_interrupt_suppresses_queued_previews_before_live_delivery() {
     let state = Arc::new(support::state(runtime.clone()).await);
     let app = router(state.clone());
     let id = http_create(&app).await;
+    state.reconcile_session_realizations().await;
     state_send_interrupts(&state, &id, 1).await;
     let stream_app = app.clone();
     let uri = format!("/v1/sessions/{id}/events/stream?event_deltas[]=agent.message");
@@ -724,6 +726,7 @@ async fn child_thread_sse_is_isolated_and_archive_projects_durable_terminal() {
     let state = Arc::new(support::state(runtime.clone()).await);
     let app = router(state.clone());
     let id = http_create(&app).await;
+    state.reconcile_session_realizations().await;
 
     // A Run delegates once, creating its stable child Thread.
     http_json(
@@ -928,6 +931,7 @@ async fn stream_thread_events_backfills_the_primary_thread() {
     let state = Arc::new(support::state(runtime.clone()).await);
     let app = router(state.clone());
     let id = http_create(&app).await;
+    state.reconcile_session_realizations().await;
     http_json(
         &app,
         "POST",
@@ -986,6 +990,7 @@ async fn stream_thread_events_accepts_the_preview_opt_in() {
     let state = Arc::new(support::state(runtime.clone()).await);
     let app = router(state.clone());
     let id = http_create(&app).await;
+    state.reconcile_session_realizations().await;
     http_json(
         &app,
         "POST",
@@ -1042,6 +1047,7 @@ async fn child_stream_previews_only_ordinary_text_and_never_the_terminal_report(
     let state = Arc::new(support::state(runtime.clone()).await);
     let app = router(state.clone());
     let id = http_create(&app).await;
+    state.reconcile_session_realizations().await;
     http_json(
         &app,
         "POST",
@@ -1287,6 +1293,7 @@ async fn session_stream_event_deltas_follow_the_boundary_decision_rule() {
     let state = Arc::new(support::state(runtime.clone()).await);
     let app = router(state.clone());
     let id = http_create(&app).await;
+    state.reconcile_session_realizations().await;
     http_json(
         &app,
         "POST",
@@ -1354,6 +1361,7 @@ async fn the_stream_full_replays_and_ignores_last_event_id() {
     let state = Arc::new(support::state(runtime.clone()).await);
     let app = router(state.clone());
     let id = http_create(&app).await;
+    state.reconcile_session_realizations().await;
     http_json(
         &app,
         "POST",
@@ -1547,6 +1555,7 @@ async fn slow_http_consumers_and_reconnect_storm_recover_from_durable_replay() {
     let state = Arc::new(support::state(runtime.clone()).await);
     let app = router(state.clone());
     let id = http_create(&app).await;
+    state.reconcile_session_realizations().await;
     let uri = format!("/v1/sessions/{id}/events/stream");
     let mut slow_bodies = Vec::new();
     for _ in 0..24 {
@@ -1675,6 +1684,7 @@ async fn an_open_stream_reconciles_silent_commits_from_an_independent_replica() 
     // production history and projection ports; this slice owns cache isolation.
     let (runtime, a, b) = independent_replicas().await;
     let id = state_create(&a).await;
+    a.reconcile_session_realizations().await;
     let response = router(a)
         .oneshot(
             Request::builder()
@@ -1752,6 +1762,7 @@ async fn deletion_after_sse_snapshot_delivers_the_exact_committed_terminal_witho
     let state = Arc::new(support::state(CoordinatedRuntimeFake::default()).await);
     let app = router(state.clone());
     let id = http_create(&app).await;
+    state.reconcile_session_realizations().await;
     let response = app
         .clone()
         .oneshot(
@@ -1810,6 +1821,7 @@ async fn an_open_stream_observes_another_replicas_durable_deletion_without_local
     // No reconnect, history GET, command resend or second deletion admission.
     let (_, a, b) = independent_replicas().await;
     let id = state_create(&a).await;
+    a.reconcile_session_realizations().await;
     // Keep the aggregate's real activity fence open before subscribing. An
     // already-idle Session may legitimately finish SSE before a later delete.
     a.session_application()

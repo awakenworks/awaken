@@ -222,12 +222,10 @@ impl BuiltInDreamAgent {
                 application_origin: None,
                 agent_id: request.agent_id.clone(),
                 source_revision: None,
-                // Dream is a filesystem workflow. Pin the built-in local
-                // Environment so typed Memory inputs lower to mounts instead of
-                // selecting the semantic-tools delivery path.
-                environment_id: Some(
-                    awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID.into(),
-                ),
+                // Dream is a filesystem workflow; omit an explicit Environment
+                // so it resolves the installation's configured default managed
+                // Environment (defaulting to `env_default`).
+                environment_id: None,
                 model: Some(request.model.id.clone()),
                 mounts,
                 env: Vec::new(),

@@ -31,6 +31,8 @@ pub const EXECUTABLE_ENVIRONMENT_RESTORE_HISTORY_PATH: &str =
     "/internal/v1/executable-environments/restore-history";
 pub const EXECUTABLE_ENVIRONMENT_WITHDRAW_PATH: &str =
     "/internal/v1/executable-environments/withdraw";
+pub const EXECUTABLE_ENVIRONMENT_SET_DEFAULT_PATH: &str =
+    "/internal/v1/executable-environments/default";
 pub const EXECUTABLE_ENVIRONMENT_PUBLISH_PERMISSION: &str = "environment:publish";
 pub const EXECUTABLE_ENVIRONMENT_WITHDRAW_PERMISSION: &str = "environment:withdraw";
 /// Total per-attempt deadline for one private control-plane call.
@@ -67,6 +69,10 @@ pub fn executable_environment_registration_router_with_authenticator(
             post(restore_history),
         )
         .route(EXECUTABLE_ENVIRONMENT_WITHDRAW_PATH, post(withdraw))
+        .route(
+            EXECUTABLE_ENVIRONMENT_SET_DEFAULT_PATH,
+            post(set_default_environment),
+        )
         .with_state(RegistrationHttpState {
             registrar,
             authenticator,
@@ -168,6 +174,31 @@ async fn withdraw(
             Json(Some(Ok::<_, ExecutableEnvironmentRegistrationError>(
                 outcome,
             ))),
+        )
+            .into_response(),
+        Err(error) => error_response(error),
+    }
+}
+
+async fn set_default_environment(
+    State(state): State<RegistrationHttpState>,
+    headers: HeaderMap,
+    Json(selection): Json<awaken_environment_contract::DefaultEnvironmentSelection>,
+) -> impl IntoResponse {
+    if let Err(status) = authorize(
+        &headers,
+        state.authenticator.as_ref(),
+        ServiceAuthorizationRequirement::new(
+            COORDINATOR_SERVICE_AUDIENCE,
+            EXECUTABLE_ENVIRONMENT_PUBLISH_PERMISSION,
+        ),
+    ) {
+        return status.into_response();
+    }
+    match state.registrar.set_default_environment(selection).await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(Some(Ok::<(), ExecutableEnvironmentRegistrationError>(()))),
         )
             .into_response(),
         Err(error) => error_response(error),
@@ -357,6 +388,14 @@ impl ExecutableEnvironmentRegistrar for HttpExecutableEnvironmentRegistrar {
         self.post(EXECUTABLE_ENVIRONMENT_WITHDRAW_PATH, &withdrawal)
             .await
     }
+
+    async fn set_default_environment(
+        &self,
+        selection: awaken_environment_contract::DefaultEnvironmentSelection,
+    ) -> Result<(), ExecutableEnvironmentRegistrationError> {
+        self.post(EXECUTABLE_ENVIRONMENT_SET_DEFAULT_PATH, &selection)
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -447,6 +486,117 @@ mod tests {
             "T3"
         );
         assert_eq!(catalog.current("http-history"), Some(exact), "T3");
+        stop.send(()).unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn private_default_environment_route_enforces_monotonicity_auth_and_strict_schema() {
+        use awaken_environment_contract::DefaultEnvironmentSelection;
+
+        let catalog = Arc::new(ExecutableEnvironmentCatalog::new());
+        let router = executable_environment_registration_router(
+            Arc::new(LocalExecutableEnvironmentRegistrar::new(catalog.clone())),
+            "default-route-token",
+        )
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router)
+                .with_graceful_shutdown(async {
+                    let _ = stopped.await;
+                })
+                .await
+                .unwrap();
+        });
+
+        // Strict-schema check over live HTTP: unknown fields are rejected before reaching the registrar.
+        let raw_client = awaken_outbound_http::InternalHttpClient::new(REQUEST_TIMEOUT).unwrap();
+        let unknown_field_resp = raw_client
+            .send(
+                &awaken_outbound_http::JsonRequest::post(format!(
+                    "{endpoint}{EXECUTABLE_ENVIRONMENT_SET_DEFAULT_PATH}"
+                ))
+                .bearer("default-route-token")
+                .json_body(r#"{"environment_id":"env_forged","revision":9,"unexpected":true}"#),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            unknown_field_resp.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unknown fields must fail closed"
+        );
+        assert_eq!(
+            catalog.default_environment_id(),
+            awaken_environment_contract::DEFAULT_ENVIRONMENT_ID
+        );
+
+        let client =
+            HttpExecutableEnvironmentRegistrar::new(&endpoint, "default-route-token").unwrap();
+        let unauthorized =
+            HttpExecutableEnvironmentRegistrar::new(&endpoint, "wrong-token").unwrap();
+
+        assert!(
+            unauthorized
+                .set_default_environment(DefaultEnvironmentSelection {
+                    environment_id: "env_forged".into(),
+                    revision: EnvironmentRevision(5),
+                })
+                .await
+                .is_err(),
+            "wrong bearer must be rejected"
+        );
+        assert_eq!(
+            catalog.default_environment_id(),
+            awaken_environment_contract::DEFAULT_ENVIRONMENT_ID
+        );
+
+        client
+            .set_default_environment(DefaultEnvironmentSelection {
+                environment_id: "env_team".into(),
+                revision: EnvironmentRevision(2),
+            })
+            .await
+            .unwrap();
+        assert_eq!(catalog.default_environment_id(), "env_team");
+
+        // Out-of-order older revision is accepted as a no-op and never regresses state.
+        client
+            .set_default_environment(DefaultEnvironmentSelection {
+                environment_id: "env_default".into(),
+                revision: EnvironmentRevision(1),
+            })
+            .await
+            .unwrap();
+        assert_eq!(catalog.default_environment_id(), "env_team");
+
+        // Same revision with different target maps to Conflict; invalid selection maps to Invalid.
+        assert!(matches!(
+            client
+                .set_default_environment(DefaultEnvironmentSelection {
+                    environment_id: "env_other".into(),
+                    revision: EnvironmentRevision(2),
+                })
+                .await,
+            Err(ExecutableEnvironmentRegistrationError::Conflict(_))
+        ));
+        assert!(matches!(
+            client
+                .set_default_environment(DefaultEnvironmentSelection {
+                    environment_id: "   ".into(),
+                    revision: EnvironmentRevision(3),
+                })
+                .await,
+            Err(ExecutableEnvironmentRegistrationError::Invalid(_))
+        ));
+        assert_eq!(catalog.default_environment_id(), "env_team");
+
         stop.send(()).unwrap();
         server.await.unwrap();
     }

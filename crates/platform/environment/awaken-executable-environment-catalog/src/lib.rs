@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLockReadGuard};
 
 use async_trait::async_trait;
-use awaken_environment_contract::EnvironmentRevision;
+use awaken_environment_contract::{
+    DEFAULT_ENVIRONMENT_ID, DefaultEnvironmentSelection, EnvironmentRevision,
+};
 use awaken_executable_environment_contract::{
     ExecutableEnvironmentRegistrar, ExecutableEnvironmentRegistration,
     ExecutableEnvironmentRegistrationError, ExecutableEnvironmentRegistrationOutcome,
@@ -20,9 +22,9 @@ mod schema;
 
 pub use http::{
     EXECUTABLE_ENVIRONMENT_PUBLISH_PERMISSION, EXECUTABLE_ENVIRONMENT_REGISTER_PATH,
-    EXECUTABLE_ENVIRONMENT_RESTORE_HISTORY_PATH, EXECUTABLE_ENVIRONMENT_WITHDRAW_PATH,
-    EXECUTABLE_ENVIRONMENT_WITHDRAW_PERMISSION, HttpExecutableEnvironmentRegistrar,
-    executable_environment_registration_router,
+    EXECUTABLE_ENVIRONMENT_RESTORE_HISTORY_PATH, EXECUTABLE_ENVIRONMENT_SET_DEFAULT_PATH,
+    EXECUTABLE_ENVIRONMENT_WITHDRAW_PATH, EXECUTABLE_ENVIRONMENT_WITHDRAW_PERMISSION,
+    HttpExecutableEnvironmentRegistrar, executable_environment_registration_router,
     executable_environment_registration_router_with_authenticator,
 };
 pub use postgres::PostgresExecutableEnvironmentRegistrar;
@@ -38,6 +40,7 @@ struct CurrentEntry {
 struct CatalogState {
     current: BTreeMap<String, CurrentEntry>,
     revisions: BTreeMap<(String, EnvironmentRevision), ExecutableEnvironmentRegistration>,
+    default_environment: Option<DefaultEnvironmentSelection>,
 }
 
 #[derive(Default)]
@@ -53,7 +56,7 @@ impl ExecutableEnvironmentCatalog {
 
     /// Install one deployment-supplied immutable registration through the same
     /// state machine used by local and HTTP registrars. This synchronous seam is
-    /// used only while composing the built-in `env_local` fact.
+    /// used while composing the seeded default `env_default` fact.
     pub fn install_seed(
         &self,
         registration: ExecutableEnvironmentRegistration,
@@ -63,6 +66,22 @@ impl ExecutableEnvironmentCatalog {
             ExecutableEnvironmentRegistrationError::Storage("catalog lock poisoned".into())
         })?;
         Self::register_locked(&mut state, registration)
+    }
+
+    /// Read the currently projected default Environment identity.
+    #[must_use]
+    pub fn default_environment_id(&self) -> String {
+        self.try_default_environment_id()
+            .unwrap_or_else(|_| DEFAULT_ENVIRONMENT_ID.to_owned())
+    }
+
+    fn try_default_environment_id(&self) -> Result<String, ExecutableEnvironmentRegistrationError> {
+        Ok(self
+            .read_state()?
+            .default_environment
+            .as_ref()
+            .map(|selection| selection.environment_id.clone())
+            .unwrap_or_else(|| DEFAULT_ENVIRONMENT_ID.to_owned()))
     }
 
     /// Fail-closed: a poisoned catalog admits no current registration.
@@ -250,6 +269,42 @@ impl ExecutableEnvironmentCatalog {
         let mut state = self.read_state()?.clone();
         Self::withdraw_locked(&mut state, withdrawal)
     }
+
+    fn set_default_locked(
+        state: &mut CatalogState,
+        selection: DefaultEnvironmentSelection,
+    ) -> Result<(), ExecutableEnvironmentRegistrationError> {
+        if selection.environment_id.trim().is_empty() || selection.revision.0 == 0 {
+            return Err(ExecutableEnvironmentRegistrationError::Invalid(
+                "default Environment selection requires a non-empty id and non-zero revision"
+                    .into(),
+            ));
+        }
+        match &state.default_environment {
+            Some(current) if selection.revision < current.revision => Ok(()),
+            Some(current)
+                if selection.revision == current.revision
+                    && current.environment_id != selection.environment_id =>
+            {
+                Err(ExecutableEnvironmentRegistrationError::Conflict(format!(
+                    "default Environment revision {} already points to `{}`",
+                    selection.revision.0, current.environment_id
+                )))
+            }
+            _ => {
+                state.default_environment = Some(selection);
+                Ok(())
+            }
+        }
+    }
+
+    fn preview_default_selection(
+        &self,
+        selection: DefaultEnvironmentSelection,
+    ) -> Result<(), ExecutableEnvironmentRegistrationError> {
+        let mut state = self.read_state()?.clone();
+        Self::set_default_locked(&mut state, selection)
+    }
 }
 
 #[async_trait]
@@ -302,6 +357,12 @@ impl ExecutableEnvironmentRegistrationSource for ExecutableEnvironmentCatalog {
     {
         self.try_at_revision(environment_id, revision)
     }
+
+    async fn default_environment_id(
+        &self,
+    ) -> Result<String, ExecutableEnvironmentRegistrationError> {
+        self.try_default_environment_id()
+    }
 }
 
 #[derive(Clone)]
@@ -349,6 +410,16 @@ impl ExecutableEnvironmentRegistrar for LocalExecutableEnvironmentRegistrar {
             ExecutableEnvironmentRegistrationError::Storage("catalog lock poisoned".into())
         })?;
         ExecutableEnvironmentCatalog::withdraw_locked(&mut state, withdrawal)
+    }
+
+    async fn set_default_environment(
+        &self,
+        selection: DefaultEnvironmentSelection,
+    ) -> Result<(), ExecutableEnvironmentRegistrationError> {
+        let mut state = self.catalog.state.write().map_err(|_| {
+            ExecutableEnvironmentRegistrationError::Storage("catalog lock poisoned".into())
+        })?;
+        ExecutableEnvironmentCatalog::set_default_locked(&mut state, selection)
     }
 }
 
@@ -652,5 +723,96 @@ mod tests {
             catalog.current_lifecycle("env-a").await.unwrap(),
             Some(Lifecycle::Active)
         );
+    }
+
+    #[tokio::test]
+    async fn default_environment_selection_enforces_monotonic_revisions_and_rejects_conflicts() {
+        // Decision table:
+        // D1 unset -> fallback DEFAULT_ENVIRONMENT_ID;
+        // D2 empty/whitespace id or revision 0 -> Invalid, no mutation;
+        // D3 higher revision -> advances default;
+        // D4 stale lower revision -> no-op Ok, keeps newer default;
+        // D5 exact replay same revision/id -> idempotent Ok;
+        // D6 same revision/different id -> Conflict, keeps existing default.
+        let catalog = Arc::new(ExecutableEnvironmentCatalog::new());
+        let registrar = LocalExecutableEnvironmentRegistrar::new(catalog.clone());
+        assert_eq!(catalog.default_environment_id(), DEFAULT_ENVIRONMENT_ID);
+
+        for invalid in [
+            DefaultEnvironmentSelection {
+                environment_id: "".into(),
+                revision: EnvironmentRevision(1),
+            },
+            DefaultEnvironmentSelection {
+                environment_id: "   ".into(),
+                revision: EnvironmentRevision(1),
+            },
+            DefaultEnvironmentSelection {
+                environment_id: "env_b".into(),
+                revision: EnvironmentRevision(0),
+            },
+        ] {
+            assert!(
+                matches!(
+                    registrar.set_default_environment(invalid).await,
+                    Err(ExecutableEnvironmentRegistrationError::Invalid(_))
+                ),
+                "D2 invalid selection must be rejected"
+            );
+        }
+        assert_eq!(catalog.default_environment_id(), DEFAULT_ENVIRONMENT_ID);
+
+        registrar
+            .set_default_environment(DefaultEnvironmentSelection {
+                environment_id: "env_b".into(),
+                revision: EnvironmentRevision(2),
+            })
+            .await
+            .unwrap();
+        assert_eq!(catalog.default_environment_id(), "env_b", "D3");
+
+        // Stale revision 1 arriving out of order must not roll back revision 2.
+        registrar
+            .set_default_environment(DefaultEnvironmentSelection {
+                environment_id: "env_a".into(),
+                revision: EnvironmentRevision(1),
+            })
+            .await
+            .unwrap();
+        assert_eq!(catalog.default_environment_id(), "env_b", "D4");
+
+        // Exact replay is idempotent.
+        registrar
+            .set_default_environment(DefaultEnvironmentSelection {
+                environment_id: "env_b".into(),
+                revision: EnvironmentRevision(2),
+            })
+            .await
+            .unwrap();
+        assert_eq!(catalog.default_environment_id(), "env_b", "D5");
+
+        // Conflicting target at the same revision fails closed.
+        assert!(
+            matches!(
+                registrar
+                    .set_default_environment(DefaultEnvironmentSelection {
+                        environment_id: "env_conflict".into(),
+                        revision: EnvironmentRevision(2),
+                    })
+                    .await,
+                Err(ExecutableEnvironmentRegistrationError::Conflict(_))
+            ),
+            "D6"
+        );
+        assert_eq!(catalog.default_environment_id(), "env_b", "D6 unchanged");
+
+        registrar
+            .set_default_environment(DefaultEnvironmentSelection {
+                environment_id: "env_c".into(),
+                revision: EnvironmentRevision(3),
+            })
+            .await
+            .unwrap();
+        assert_eq!(catalog.default_environment_id(), "env_c", "D3 advance");
     }
 }

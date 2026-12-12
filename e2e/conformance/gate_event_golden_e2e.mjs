@@ -29,7 +29,7 @@ async function captureEchoRun(baseUrl) {
   const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: baseUrl, maxRetries: 0 });
   const created = await client.beta.sessions.create({
     agent: 'assistant',
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     betas: [BETA],
   });
   const id = created.id;

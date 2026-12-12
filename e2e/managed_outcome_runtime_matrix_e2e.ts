@@ -102,7 +102,7 @@ async function verifyPair(baseUrl: string, worker: RuntimeKind, judge: RuntimeKi
   const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: baseUrl });
   const session = await client.beta.sessions.create({
     agent: worker === 'acp' ? 'acp-agent' : 'assistant',
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     betas: BETAS,
   });
   await sendMessage(client, session.id, 'prepare a draft');
@@ -142,7 +142,7 @@ async function verifyDefinitionProjection(baseUrl: string) {
   for (const [rule, maxIterations] of defaultCases) {
     const session = await client.beta.sessions.create({
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     });
     const { accepted, events } = await defineOutcome(
@@ -167,7 +167,7 @@ async function verifyDefinitionProjection(baseUrl: string) {
   });
   const fileSession = await client.beta.sessions.create({
     agent: 'assistant',
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     betas: BETAS,
   });
   const { accepted, events } = await defineOutcome(
@@ -188,7 +188,7 @@ async function verifyBudgetOneAcknowledgment(baseUrl: string) {
   const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: baseUrl });
   const session = await client.beta.sessions.create({
     agent: 'acp-agent',
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     betas: BETAS,
   });
   await sendMessage(client, session.id, 'prepare a draft');
@@ -222,7 +222,7 @@ async function verifyDefinitionBoundaries(baseUrl: string) {
   for (const candidate of invalid) {
     const session = await client.beta.sessions.create({
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     });
     await assert.rejects(

@@ -128,7 +128,7 @@ async fn cold_projection_uses_the_session_pinned_agent_revision() {
     .with_config_source(profiles.clone())
     .with_executable_projection_refresh(paired_projection_refresh(refresh.clone()));
     let request = serde_json::from_value(serde_json::json!({
-        "agent":"coordinator", "environment_id":"env_local"
+        "agent":"coordinator", "environment_id":"env_default"
     }))
     .unwrap();
     let created = state
@@ -183,7 +183,7 @@ async fn cold_projection_uses_the_session_pinned_agent_revision() {
         .await
         .unwrap();
     let rejected = serde_json::from_value(serde_json::json!({
-        "agent":"coordinator", "environment_id":"env_local"
+        "agent":"coordinator", "environment_id":"env_default"
     }))
     .unwrap();
     assert!(
@@ -1699,6 +1699,7 @@ async fn live_file_attach_and_delete_survive_restart_without_projection_truth() 
             .await
             .expect("create")
             .id;
+        state.reconcile_session_realizations().await;
 
         let resource = state
             .create_resource(

@@ -126,7 +126,7 @@ async function main() {
 
       const session = await client.beta.sessions.create({
         agent: acpAgent.id,
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         vault_ids: noMcp ? [] : [vault.id],
         betas: BETAS,
       });

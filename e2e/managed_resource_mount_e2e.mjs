@@ -41,7 +41,7 @@ async function main() {
     // R4 archived frozen Memory -> next turn is refused before inference.
     const session = await client.beta.sessions.create({
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       resources: [
         { type: 'file', file_id: file.id, mount_path: '/workspace/doc.txt' },
         { type: 'memory_store', memory_store_id: mem.id },
@@ -82,7 +82,7 @@ async function main() {
 
     const memorySession = await client.beta.sessions.create({
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       resources: [{ type: 'memory_store', memory_store_id: mem.id }],
       betas: BETAS,
     });

@@ -1196,7 +1196,7 @@ export async function createCrossProtocolApplicationThread(
   };
   const threadId = existingSessionId ?? (await request('/v1/sessions', {
     agent: agentId,
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     title: 'cross-protocol application fixture',
   })).id;
   const capability = await request('/v1/application-access-tokens', {

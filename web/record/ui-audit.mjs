@@ -152,7 +152,7 @@ try {
       data: {
         name: "Release readiness review",
         agent: agentId,
-        environment_id: "env_local",
+        environment_id: "env_default",
         schedule: { type: "cron", expression: "0 16 * * 5", timezone: "Asia/Shanghai" },
         initial_events: [{ type: "user.message", content: [{ type: "text", text: "Review the release evidence." }] }],
       },
@@ -389,7 +389,7 @@ try {
       }
       for (const technicalId of [
         ...(route === "overview" || route === "sessions" || route.startsWith("sessions/") ? [sessionId] : []),
-        ...(route === "environments" ? ["env_local"] : []),
+        ...(route === "environments" ? ["env_default"] : []),
         ...(route === "agents/codex-acp-agent" ? ["codex-acp-agent"] : []),
         ...(route === "skills" ? [skillFixture.id] : []),
         ...(route === "memory" ? [memoryFixture.id] : []),

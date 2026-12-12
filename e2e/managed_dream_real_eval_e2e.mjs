@@ -94,7 +94,7 @@ async function main() {
 
     const sourceSession = await client.beta.sessions.create({
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       initial_events: [{
         type: 'user.message',
         content: [{

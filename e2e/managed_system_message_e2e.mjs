@@ -51,7 +51,7 @@ async function main() {
   try {
     await withRealServer('echo', PORT, async (baseUrl, upstream) => {
       const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: baseUrl });
-      const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+      const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
 
       const system = { type: 'system.message', content: [{ type: 'text', text: 'Be terse from now on.' }] };
       const user = { type: 'user.message', content: [{ type: 'text', text: 'first' }] };
@@ -129,7 +129,7 @@ async function main() {
       const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: baseUrl });
       const session = await client.beta.sessions.create({
         agent: 'assistant',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       const initialReceipt = await sendUser(client, session.id, 'request the custom answer');

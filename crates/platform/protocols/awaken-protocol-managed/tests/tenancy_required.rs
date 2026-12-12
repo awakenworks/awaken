@@ -380,7 +380,7 @@ async fn status_of(app: &Router, method: &str, uri: &str, body: Option<&str>) ->
         .status()
 }
 
-const CREATE_SESSION: &str = r#"{"agent":"coder","environment_id":"env_local"}"#;
+const CREATE_SESSION: &str = r#"{"agent":"coder","environment_id":"env_default"}"#;
 
 /// Cause/effect decision table for the ingress tenancy coordinate.
 ///

@@ -37,7 +37,7 @@ async function main() {
   try {
     const session = await client.beta.sessions.create({
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     });
     // C1=exact User receipt; C2=both gated calls and end_turn commit. E1=the

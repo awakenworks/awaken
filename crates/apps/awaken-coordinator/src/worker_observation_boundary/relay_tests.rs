@@ -171,7 +171,7 @@ async fn destination_boundary_requires_exact_auth_root_registry_and_pod() {
     let attachment = mcp.attachments[0].attachment_id.0.clone();
     let mut environment = environments
         .resolve_current_for_session(
-            awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+            awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
             None,
             &[],
         )

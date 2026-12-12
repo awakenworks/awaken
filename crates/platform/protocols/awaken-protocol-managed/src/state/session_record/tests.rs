@@ -208,7 +208,7 @@ async fn owner_is_part_of_projection_equality_without_changing_the_wire_dto() {
     let created = state
         .create_session(
             serde_json::from_value(
-                serde_json::json!({"agent":"coder", "environment_id":"env_local"}),
+                serde_json::json!({"agent":"coder", "environment_id":"env_default"}),
             )
             .unwrap(),
             "workspace-a",

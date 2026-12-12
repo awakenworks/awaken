@@ -323,7 +323,7 @@ async fn ai_sdk_awaits_then_managed_resumes_same_thread() {
         "/v1/sessions",
         json!({
             "agent": "assistant",
-            "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+            "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
         }),
     )
     .await;
@@ -483,7 +483,7 @@ async fn guarded_application_protocols_keep_the_external_thread_identity() {
         "/v1/sessions",
         json!({
             "agent": "assistant",
-            "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+            "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
         }),
     )
     .await;
@@ -614,7 +614,7 @@ async fn guarded_ag_ui_resume_keeps_the_external_thread_identity() {
         "/v1/sessions",
         json!({
             "agent": "assistant",
-            "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+            "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
         }),
     )
     .await;
@@ -731,7 +731,7 @@ async fn ag_ui_awaits_then_managed_resumes_visible_via_ai_sdk() {
         "/v1/sessions",
         json!({
             "agent": "assistant",
-            "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+            "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
         }),
     )
     .await;
@@ -1094,7 +1094,7 @@ async fn a2a_awaits_input_required_then_resumes_completed() {
         "/v1/sessions",
         json!({
             "agent": "assistant",
-            "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+            "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
         }),
     )
     .await;

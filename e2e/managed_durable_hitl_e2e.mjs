@@ -41,7 +41,7 @@ async function main() {
     client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: `http://127.0.0.1:${PORT}` });
     const s = await client.beta.sessions.create({
       agent: managedAgentWithAlwaysAskTools(['write']),
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     });
     const initialReceipt = await client.beta.sessions.events.send(s.id, {

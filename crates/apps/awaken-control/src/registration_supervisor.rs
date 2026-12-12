@@ -289,8 +289,7 @@ mod tests {
             registration: ExecutableEnvironmentRegistration,
         ) -> Result<ExecutableEnvironmentRegistrationOutcome, ExecutableEnvironmentRegistrationError>
         {
-            if registration.definition.id
-                != awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID
+            if registration.definition.id != awaken_environment_contract::DEFAULT_ENVIRONMENT_ID
                 && self.fail_custom_once.swap(false, Ordering::SeqCst)
             {
                 return Err(ExecutableEnvironmentRegistrationError::Unavailable(

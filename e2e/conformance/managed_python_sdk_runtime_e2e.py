@@ -108,7 +108,7 @@ def exercise_sync_session() -> None:
         # request/workspace headers.
         raw_session = client.beta.sessions.with_raw_response.create(
             agent="assistant",
-            environment_id="env_local",
+            environment_id="env_default",
         )
         request_id = raw_session.headers.get("request-id")
         workspace_id = raw_session.headers.get("anthropic-workspace-id")
@@ -206,7 +206,7 @@ async def exercise_async_session() -> None:
             assert_error_response_context(error)
         else:
             raise AssertionError("async absent Session was accepted")
-        session = await client.beta.sessions.create(agent="assistant", environment_id="env_local")
+        session = await client.beta.sessions.create(agent="assistant", environment_id="env_default")
         receipt = await client.beta.sessions.events.send(
             session.id,
             events=[{"type": "user.message", "content": [{"type": "text", "text": "python-async"}]}],
@@ -354,7 +354,7 @@ def prepare_recovery(state_path: Path) -> None:
     # and semantic expectations cross the process boundary—no Python object,
     # cursor, response cache, or in-memory server state can satisfy phase B.
     with anthropic.Anthropic(api_key="e2e-dummy", base_url=BASE_URL, max_retries=0) as client:
-        session = client.beta.sessions.create(agent="assistant", environment_id="env_local")
+        session = client.beta.sessions.create(agent="assistant", environment_id="env_default")
         event_key = f"python-recovery-{session.id}"
         receipt = client.beta.sessions.events.send(
             session.id,

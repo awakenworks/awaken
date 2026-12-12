@@ -52,7 +52,7 @@ async function main() {
     // ── create-time backfill: a session created WITH resources echoes them ──────
     const seeded = await client.beta.sessions.create({
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       resources: [
         {
           type: 'memory_store',
@@ -77,7 +77,7 @@ async function main() {
     await assert.rejects(
       () => client.beta.sessions.create({
         agent: 'assistant',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         resources: [{
           type: 'memory_store',
           memory_store_id: mem.id,
@@ -92,7 +92,7 @@ async function main() {
 
     const session = await client.beta.sessions.create({
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       resources: [{
         type: 'github_repository',
         url: 'https://github.com/owner/repo',

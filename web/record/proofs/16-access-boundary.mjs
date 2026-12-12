@@ -61,7 +61,7 @@ export async function run({ page, goto, intro, say, clearCaption, checkpoint, ah
   const sdk = new Anthropic({ apiKey: sdkKey, baseURL: BACKEND, maxRetries: 0 });
   const session = await sdk.beta.sessions.create({
     agent: "assistant",
-    environment_id: "env_local",
+    environment_id: "env_default",
     title: "Service key SDK proof",
     betas: BETAS,
   });

@@ -74,7 +74,7 @@ async function main() {
     // ── Part A: a plain session reference inherits the published agent's model ────
     const session = await client.beta.sessions.create({
       agent: AGENT,
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     });
     assert.equal(
@@ -88,7 +88,7 @@ async function main() {
     // execution route.
     const equalOverride = await client.beta.sessions.create({
       agent: { id: AGENT, type: 'agent_with_overrides', model: 'config-model' },
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     });
     assert.equal(equalOverride.agent.model.id, 'config-model');
@@ -98,7 +98,7 @@ async function main() {
     await assert.rejects(
       () => client.beta.sessions.create({
         agent: { id: AGENT, type: 'agent_with_overrides', model: 'override-model' },
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       }),
       (error) => error.status === 503

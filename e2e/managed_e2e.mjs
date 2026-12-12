@@ -32,7 +32,7 @@ async function main() {
     const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: baseUrl });
 
     // --- create + retrieve ---
-    const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+    const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
     assert.equal(session.type, 'session');
     assert.equal(session.status, 'idle');
     assert.ok(session.id.startsWith('sesn_'));
@@ -189,7 +189,7 @@ async function main() {
     const noBeta = await fetch(`${baseUrl}/v1/sessions`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ agent: 'assistant', environment_id: 'env_local' }),
+      body: JSON.stringify({ agent: 'assistant', environment_id: 'env_default' }),
     });
     assert.equal(noBeta.status, 400, 'create without the beta header is a 400');
     const noBetaBody = await noBeta.json();

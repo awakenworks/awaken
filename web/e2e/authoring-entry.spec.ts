@@ -548,7 +548,7 @@ test("an acknowledged new Agent save retains its first task while another target
   await navigateAuthoringPath(page, "/w/default/agents/other-reviewer?view=design");
   await expect(page.getByLabel("Name", { exact: true })).toHaveValue("Other reviewer");
   await openAgentFirstRun(page);
-  await expect(page.getByRole("combobox", { name: "Test Environment", exact: true })).toHaveValue("env_local");
+  await expect(page.getByRole("combobox", { name: "Test Environment", exact: true })).toHaveValue("env_default");
   await expect(task).not.toHaveValue("Keep this task after saving the Agent.");
   expect(state.writes).toEqual(["/v1/config/agents/created-reviewer"]);
 });

@@ -35,12 +35,15 @@ use crate::{ExecutableEnvironmentCatalog, LocalExecutableEnvironmentRegistrar};
 const REGISTRATION_KIND: &str = "registration";
 const HISTORICAL_REGISTRATION_KIND: &str = "history_registration";
 const WITHDRAWAL_KIND: &str = "withdrawal";
+const DEFAULT_SELECTION_KIND: &str = "default_selection";
+const DEFAULT_SELECTION_ROW_ID: &str = "__default__";
 
 #[derive(Clone, Debug, PartialEq)]
 enum CatalogCommand {
     Registration(Box<ExecutableEnvironmentRegistration>),
     HistoricalRegistration(Box<ExecutableEnvironmentRegistration>),
     Withdrawal(ExecutableEnvironmentWithdrawal),
+    DefaultSelection(awaken_environment_contract::DefaultEnvironmentSelection),
 }
 
 impl CatalogCommand {
@@ -61,13 +64,18 @@ impl CatalogCommand {
                 command.lifecycle_revision.0,
                 WITHDRAWAL_KIND,
             ),
+            Self::DefaultSelection(selection) => (
+                DEFAULT_SELECTION_ROW_ID,
+                selection.revision.0,
+                DEFAULT_SELECTION_KIND,
+            ),
         }
     }
 
     fn registration_facts(&self) -> Option<&ExecutableEnvironmentRegistration> {
         match self {
             Self::Registration(command) | Self::HistoricalRegistration(command) => Some(command),
-            Self::Withdrawal(_) => None,
+            Self::Withdrawal(_) | Self::DefaultSelection(_) => None,
         }
     }
 
@@ -77,6 +85,7 @@ impl CatalogCommand {
                 serde_json::to_string(command)
             }
             Self::Withdrawal(command) => serde_json::to_string(command),
+            Self::DefaultSelection(selection) => serde_json::to_string(selection),
         }
         .map_err(storage)
     }
@@ -97,6 +106,9 @@ impl CatalogCommand {
                 serde_json::from_str(encoded).map_err(storage)?,
             )),
             WITHDRAWAL_KIND => Self::Withdrawal(serde_json::from_str(encoded).map_err(storage)?),
+            DEFAULT_SELECTION_KIND => {
+                Self::DefaultSelection(serde_json::from_str(encoded).map_err(storage)?)
+            }
             other => return Err(storage(format!("unknown catalog command kind `{other}`"))),
         };
         let (stored_id, stored_revision, stored_kind) = command.identity();
@@ -353,6 +365,19 @@ impl DurableRegistrar {
         }
         Ok(actual)
     }
+
+    async fn set_default_environment(
+        &self,
+        selection: awaken_environment_contract::DefaultEnvironmentSelection,
+    ) -> Result<(), ExecutableEnvironmentRegistrationError> {
+        let _guard = self.refresh.lock().await;
+        self.catalog.preview_default_selection(selection.clone())?;
+        let _sequence = self
+            .log
+            .append(&CatalogCommand::DefaultSelection(selection.clone()))
+            .await?;
+        self.local.set_default_environment(selection).await
+    }
 }
 
 async fn replay_commands(
@@ -380,6 +405,14 @@ async fn replay_commands(
                     .withdraw(command)
                     .await
                     .map_err(|error| storage(format!("replay persisted withdrawal: {error}")))?;
+            }
+            CatalogCommand::DefaultSelection(selection) => {
+                local
+                    .set_default_environment(selection)
+                    .await
+                    .map_err(|error| {
+                        storage(format!("replay persisted default Environment: {error}"))
+                    })?;
             }
         }
     }
@@ -525,6 +558,13 @@ impl ExecutableEnvironmentRegistrar for PostgresExecutableEnvironmentRegistrar {
     ) -> Result<ExecutableEnvironmentWithdrawalOutcome, ExecutableEnvironmentRegistrationError>
     {
         self.inner.withdraw(withdrawal).await
+    }
+
+    async fn set_default_environment(
+        &self,
+        selection: awaken_environment_contract::DefaultEnvironmentSelection,
+    ) -> Result<(), ExecutableEnvironmentRegistrationError> {
+        self.inner.set_default_environment(selection).await
     }
 }
 
@@ -1162,6 +1202,95 @@ mod tests {
      {
         awaken_reliability_testkit::assert_postgres_fixture_child_contract(
             "postgres::tests::postgres_history_command_reopens_without_admission_and_fences_cross_mode_conflicts",
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_default_selection_log_replays_incrementally_and_survives_reopen() {
+        use awaken_environment_contract::DefaultEnvironmentSelection;
+
+        let command = CatalogCommand::DefaultSelection(DefaultEnvironmentSelection {
+            environment_id: "env_team".into(),
+            revision: EnvironmentRevision(2),
+        });
+        let (id, rev, kind) = command.identity();
+        let encoded = command.encode().unwrap();
+        assert_eq!(
+            CatalogCommand::decode(id, i64::try_from(rev).unwrap(), kind, &encoded).unwrap(),
+            command
+        );
+        assert!(
+            CatalogCommand::decode("wrong_row", 2, kind, &encoded).is_err(),
+            "mismatched row identity must fail closed on decode"
+        );
+        assert!(
+            CatalogCommand::decode(id, 3, kind, &encoded).is_err(),
+            "mismatched revision must fail closed on decode"
+        );
+
+        let log = Arc::new(MemoryCommandLog::default());
+        let writer_catalog = Arc::new(ExecutableEnvironmentCatalog::new());
+        let writer = registrar(log.clone(), writer_catalog.clone()).await;
+        let peer_catalog = Arc::new(ExecutableEnvironmentCatalog::new());
+        let peer = registrar(log.clone(), peer_catalog.clone()).await;
+
+        writer
+            .set_default_environment(DefaultEnvironmentSelection {
+                environment_id: awaken_environment_contract::DEFAULT_ENVIRONMENT_ID.into(),
+                revision: EnvironmentRevision(1),
+            })
+            .await
+            .unwrap();
+        writer
+            .set_default_environment(DefaultEnvironmentSelection {
+                environment_id: "env_team".into(),
+                revision: EnvironmentRevision(2),
+            })
+            .await
+            .unwrap();
+        assert_eq!(writer_catalog.default_environment_id(), "env_team");
+
+        peer.refresh_projection().await.unwrap();
+        assert_eq!(
+            peer_catalog.default_environment_id(),
+            "env_team",
+            "peer catches up via incremental default_selection replay"
+        );
+
+        // Conflicting target at an already-committed revision (current or older) fails closed.
+        assert!(matches!(
+            writer
+                .set_default_environment(DefaultEnvironmentSelection {
+                    environment_id: "env_conflict".into(),
+                    revision: EnvironmentRevision(2),
+                })
+                .await,
+            Err(ExecutableEnvironmentRegistrationError::Conflict(_))
+        ));
+        assert!(matches!(
+            writer
+                .set_default_environment(DefaultEnvironmentSelection {
+                    environment_id: "env_forged_stale".into(),
+                    revision: EnvironmentRevision(1),
+                })
+                .await,
+            Err(ExecutableEnvironmentRegistrationError::Conflict(_))
+        ));
+
+        // Authentic out-of-order replay of revision 1 succeeds idempotently without rolling back revision 2.
+        writer
+            .set_default_environment(DefaultEnvironmentSelection {
+                environment_id: awaken_environment_contract::DEFAULT_ENVIRONMENT_ID.into(),
+                revision: EnvironmentRevision(1),
+            })
+            .await
+            .unwrap();
+        let reopened_catalog = Arc::new(ExecutableEnvironmentCatalog::new());
+        let _reopened = registrar(log, reopened_catalog.clone()).await;
+        assert_eq!(
+            reopened_catalog.default_environment_id(),
+            "env_team",
+            "full log hydration preserves monotonic default selection"
         );
     }
 }

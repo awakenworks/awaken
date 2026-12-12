@@ -131,7 +131,7 @@ async function lifecycleTs(client, label, model) {
 
   const agent = await beta.agents.create({ name: `t30-${label}-agent`, model, system: 't30 differential', betas: BETAS });
   requestIds.push(agent._request_id);
-  const session = await beta.sessions.create({ agent: agent.id, environment_id: 'env_local', betas: BETAS });
+  const session = await beta.sessions.create({ agent: agent.id, environment_id: 'env_default', betas: BETAS });
   requestIds.push(session._request_id);
   const sameSession = (await beta.sessions.retrieve(session.id, { betas: BETAS })).id === session.id;
   await beta.sessions.delete(session.id, { betas: BETAS });

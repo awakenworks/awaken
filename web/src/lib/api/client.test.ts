@@ -152,7 +152,7 @@ describe("Managed Session create protocol decision table", () => {
     vi.stubGlobal("fetch", fetch);
     const request = {
       agent: "agent-1",
-      environment_id: "env_local",
+      environment_id: "env_default",
       initial_events: [{
         type: "user.message" as const,
         content: [{ type: "text" as const, text: "start atomically" }],

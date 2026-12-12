@@ -127,7 +127,7 @@ async function executePublishedAgent(expectedCalls: number, existingSessionId?: 
     baseURL: `http://127.0.0.1:${PORT}`,
   });
   const sessionId = existingSessionId ?? (await client.beta.sessions.create({
-    agent: AGENT, environment_id: 'env_local', betas: BETAS,
+    agent: AGENT, environment_id: 'env_default', betas: BETAS,
   })).id;
   // Durable-admission cause/effect table: R1 exact User Event receipt is still
   // unprocessed => keep observing; R2 it is processed but its later Agent

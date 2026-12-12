@@ -706,7 +706,7 @@ async function main() {
     const runBrokeredTurn = async (content, observationOptions = {}) => {
       const isolated = await client.beta.sessions.create({
         agent: brokeredAgent,
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas,
       });
       const receipt = await client.beta.sessions.events.send(isolated.id, {
@@ -743,7 +743,7 @@ async function main() {
     };
     const session = await client.beta.sessions.create({
       agent: brokeredAgent,
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas,
     });
     const taskReceipt = await client.beta.sessions.events.send(session.id, {

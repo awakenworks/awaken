@@ -35,7 +35,7 @@ async function main() {
     upstream = await startUpstream('skills');
     ({ server } = spawnServer('skills', PORT, realServerEnv('skills', upstream, { mode: 'skills' })));
     await waitForPort(PORT);
-    const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+    const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
     // Cause/effect rules: C1 exact User receipt; C2 filesystem-capable Managed
     // Session; C3 frozen configured Skills. S1 C1+C2+C3 => one `read`, SKILL.md
     // body in its result, reply uses it, and no semantic activation calls.

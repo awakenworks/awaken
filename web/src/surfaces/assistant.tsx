@@ -21,7 +21,7 @@ import { TranscriptView } from "../components/session/Transcript";
 import { Pill } from "../components/ui";
 import { assistantContextForLocation, type AssistantSurfaceContext } from "../lib/assistant-guidance";
 import {
-  BUILTIN_LOCAL_ENVIRONMENT_ID,
+  DEFAULT_ENVIRONMENT_ID,
   api,
   agentConfigQuery,
   createManagedSession,
@@ -284,7 +284,7 @@ export function AssistantPanel({
         if (published.id !== ASSISTANT_ID || !safeAgentVersion(published.version)) throw new Error(uiText("Assistant publication is unavailable. Check model access before trying again."));
         attempt.request = {
           agent: { type: "agent", id: ASSISTANT_ID, version: published.version },
-          environment_id: BUILTIN_LOCAL_ENVIRONMENT_ID,
+          environment_id: DEFAULT_ENVIRONMENT_ID,
           title: uiText("Assistant · {value0}", { values: { value0: targetAgentId || surfaceContext.label } }),
         };
       }

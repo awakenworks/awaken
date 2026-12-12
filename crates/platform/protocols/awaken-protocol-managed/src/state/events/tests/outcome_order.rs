@@ -34,13 +34,14 @@ async fn late_outcome_terminal_uses_its_state_commit_and_preserves_an_issued_pre
     let session = warm
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    warm.reconcile_session_realizations().await;
     let batch = warm
         .application
         .event_batches()
@@ -230,13 +231,14 @@ async fn terminal_committing_between_outcome_query_and_root_read_cannot_backfill
     let session = warm
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    warm.reconcile_session_realizations().await;
     let session_id = session.id.clone();
     let batch = warm
         .application

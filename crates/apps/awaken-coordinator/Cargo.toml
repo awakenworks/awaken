@@ -41,7 +41,6 @@ awaken-container-contract = { workspace = true, optional = true }
 awaken-executable-agent-contract.workspace = true
 awaken-service-auth-contract.workspace = true
 awaken-deployment-contract.workspace = true
-awaken-environment-contract.workspace = true
 awaken-deployment-application.workspace = true
 awaken-environment-application.workspace = true
 awaken-executable-environment-contract.workspace = true
@@ -191,6 +190,7 @@ awaken-lease-testkit.workspace = true
 # Restart-persistence test: a management router rebuilt over the same tempdir.
 tempfile = "3"
 awaken-observability = { workspace = true }
+awaken-environment-contract.workspace = true
 
 [lints]
 workspace = true

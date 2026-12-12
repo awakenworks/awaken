@@ -35,7 +35,7 @@ async function main() {
     const noToken = await fetch(`${base}/v1/sessions`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'anthropic-beta': BETAS.join(',') },
-      body: JSON.stringify({ agent: 'assistant', environment_id: 'env_local' }),
+      body: JSON.stringify({ agent: 'assistant', environment_id: 'env_default' }),
     });
     assert.equal(noToken.status, 401, `session create without a service key is rejected (got ${noToken.status})`);
 
@@ -44,7 +44,7 @@ async function main() {
     // raw 401 without state creation; C2 -> SDK create/retrieve both resolve the
     // same server-owned Session. No other condition combination applies here.
     const session = await client.beta.sessions.create({
-      agent: 'assistant', environment_id: 'env_local', betas: BETAS,
+      agent: 'assistant', environment_id: 'env_default', betas: BETAS,
     });
     assert.ok(session.id && session.type === 'session', `a real session was created: ${JSON.stringify(session).slice(0, 120)}`);
     pass('Managed Agents rejects anonymous access and accepts the workspace service key');

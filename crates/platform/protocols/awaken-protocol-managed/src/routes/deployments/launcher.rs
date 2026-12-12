@@ -85,28 +85,23 @@ impl DeploymentSessionLauncher for ManagedDeploymentSessionLauncher {
             }
         }
         let deployments = self.state.roles.deployments.as_ref();
-        if request.environment_id != awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID {
-            match deployments
-                .deployment_environment(&request.environment_id)
-                .await
-            {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    return failed(RunError::EnvironmentNotFoundError {
-                        message: format!(
-                            "environment `{}` no longer exists",
-                            request.environment_id
-                        ),
-                    });
-                }
-                Err(error) => {
-                    return DeploymentLaunchOutcome::Unavailable {
-                        message: format!(
-                            "environment catalog is unavailable while resolving `{}`: {error}",
-                            request.environment_id
-                        ),
-                    };
-                }
+        match deployments
+            .deployment_environment(&request.environment_id)
+            .await
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return failed(RunError::EnvironmentNotFoundError {
+                    message: format!("environment `{}` no longer exists", request.environment_id),
+                });
+            }
+            Err(error) => {
+                return DeploymentLaunchOutcome::Unavailable {
+                    message: format!(
+                        "environment catalog is unavailable while resolving `{}`: {error}",
+                        request.environment_id
+                    ),
+                };
             }
         }
         if deployments.deployment_agent_unavailable(&request.workspace_id, &request.agent.id) {

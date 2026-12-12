@@ -82,13 +82,14 @@ async fn indeterminate_root_projects_one_standard_error_across_warm_and_cold_rea
     let session = warm
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    warm.reconcile_session_realizations().await;
     let run = RunId("unconfirmed-model".into());
     let activity = warm
         .application
@@ -184,13 +185,14 @@ async fn shared_history_page_preserves_filtered_cursor_contract_with_large_paylo
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent": "coder", "environment_id": "env_local"
+                "agent": "coder", "environment_id": "env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     state
         .publish_projection_update(&session.id, |record| {
             record.events = (0..12)
@@ -383,7 +385,7 @@ async fn interrupt_freezes_a_committed_child_before_the_managed_projection_catch
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
@@ -562,13 +564,14 @@ async fn pending_tail_does_not_hide_processed_interrupt_history() {
     let session = warm
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    warm.reconcile_session_realizations().await;
     let prior_run = RunId("prior-runtime-history".into());
     let activity = warm
         .application
@@ -1043,7 +1046,7 @@ async fn exact_event_batch_replay_precedes_cold_projection_recovery() {
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
@@ -1195,13 +1198,14 @@ async fn exact_event_batch_replay_precedes_cold_projection_recovery() {
         let session = state
             .create_session(
                 serde_json::from_value(serde_json::json!({
-                    "agent":"coder", "environment_id":"env_local"
+                    "agent":"coder", "environment_id":"env_default"
                 }))
                 .unwrap(),
                 awaken_tenancy::DEFAULT_WORKSPACE_ID,
             )
             .await
             .unwrap();
+        state.reconcile_session_realizations().await;
         state
             .sessions
             .lock()
@@ -2037,7 +2041,7 @@ async fn pure_interrupt_bypasses_only_damaged_reply_authority() {
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
@@ -2262,13 +2266,14 @@ async fn pending_without_transcript_uses_awaiting_lifecycle_anchor() {
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     let run_id = RunId("run-synthetic-pending".into());
     let call_id = "call-synthetic-pending";
     *runtime.pending.lock().unwrap() = Some(Pending {
@@ -2380,13 +2385,14 @@ async fn root_projection_and_reply_admission_share_one_recovery_prefix() {
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     let run_id = RunId("run-root-one-prefix".into());
     let call_id = "call-root-one-prefix";
     runtime.push_committed_message(
@@ -2845,13 +2851,14 @@ async fn pending_child_reply_fixture(
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     let child_id = format!("sthr-route-{label}");
     let child_run = RunId(format!("run-route-{label}"));
     let call_id = format!("call-route-{label}");
@@ -3661,13 +3668,14 @@ async fn running_dto_and_aggregate_event_publish_as_one_candidate() {
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     let (snapshot, mut live) = state.stream_subscribe(&session.id).unwrap();
     assert!(snapshot.is_empty(), "O1 starts without event history");
 
@@ -3763,13 +3771,14 @@ async fn concurrent_stable_projection_readers_are_all_no_ops() {
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     state.refresh_committed_events(&session.id).await.unwrap();
     let before = {
         let sessions = state
@@ -3825,13 +3834,14 @@ async fn projection_read_budget_handles_commit_bursts_and_bounds_nonconvergence(
         let session = state
             .create_session(
                 serde_json::from_value(serde_json::json!({
-                    "agent":"coder", "environment_id":"env_local"
+                    "agent":"coder", "environment_id":"env_default"
                 }))
                 .unwrap(),
                 awaken_tenancy::DEFAULT_WORKSPACE_ID,
             )
             .await
             .unwrap();
+        state.reconcile_session_realizations().await;
         runtime.lifecycle.lock().unwrap().push(lifecycle(
             1,
             &session.id,
@@ -4059,13 +4069,14 @@ async fn cross_replica_pagination_never_rejects_a_cursor_using_an_older_prefix()
         let session = lagging
             .create_session(
                 serde_json::from_value(serde_json::json!({
-                    "agent":"coder", "environment_id":"env_local"
+                    "agent":"coder", "environment_id":"env_default"
                 }))
                 .unwrap(),
                 awaken_tenancy::DEFAULT_WORKSPACE_ID,
             )
             .await
             .unwrap();
+        lagging.reconcile_session_realizations().await;
         runtime.lifecycle.lock().unwrap().push(lifecycle(
             1,
             &session.id,
@@ -4203,13 +4214,14 @@ async fn read_only_observation_serves_the_last_complete_prefix_during_continuous
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     runtime.lifecycle.lock().unwrap().push(lifecycle(
         1,
         &session.id,
@@ -4308,13 +4320,14 @@ async fn committed_completion_is_broadcast_and_indexed_once_without_payload_repl
     let session = state
         .create_session(
             serde_json::from_value(
-                serde_json::json!({"agent":"coder", "environment_id":"env_local"}),
+                serde_json::json!({"agent":"coder", "environment_id":"env_default"}),
             )
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     let id = "processing-observation";
     state
         .publish_projection_update(&session.id, |record| {
@@ -4454,13 +4467,14 @@ async fn stale_session_root_cannot_roll_back_the_managed_cache() {
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     let stale = state
         .roles
         .roots
@@ -4577,13 +4591,14 @@ async fn failed_committed_projection_does_not_poison_warm_recovery() {
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     state
         .application
         .activities()
@@ -4757,13 +4772,14 @@ async fn newer_same_run_terminal_replaces_deferred_scheduled_awaiting_reason() {
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     let active = state
         .application
         .activities()
@@ -4935,13 +4951,14 @@ async fn recovered_terminal_brackets_output_in_warm_and_cold_projections() {
     let session = warm
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    warm.reconcile_session_realizations().await;
     let active = warm
         .application
         .activities()
@@ -5139,13 +5156,14 @@ async fn terminal_only_recovery_brackets_primary_output_with_one_aggregate_runni
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     let run_id = RunId("terminal-only-recovery".into());
     runtime.messages.lock().unwrap().push(Message::text(
         MessageId("terminal-only-output".into()),
@@ -5249,13 +5267,14 @@ async fn first_interval_lineage_preserves_the_issued_legacy_lifecycle_prefix() {
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     let run_id = RunId("legacy-lineage-run".into());
     runtime.lifecycle.lock().unwrap().extend([
         lifecycle(
@@ -5433,13 +5452,14 @@ async fn two_closed_turns_have_one_canonical_payload_and_every_cross_replica_suf
             let session = warm
                 .create_session(
                     serde_json::from_value(serde_json::json!({
-                        "agent":"coder", "environment_id":"env_local"
+                        "agent":"coder", "environment_id":"env_default"
                     }))
                     .unwrap(),
                     awaken_tenancy::DEFAULT_WORKSPACE_ID,
                 )
                 .await
                 .unwrap();
+            warm.reconcile_session_realizations().await;
 
             let first_batch = warm
                 .application
@@ -5833,13 +5853,14 @@ async fn late_compaction_uses_its_state_commit_and_preserves_an_issued_prefix() 
     let session = warm
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    warm.reconcile_session_realizations().await;
     let run_id = RunId("late-compaction-run".into());
     runtime.lifecycle.lock().unwrap().extend([
         lifecycle(
@@ -5950,13 +5971,14 @@ async fn running_user_input_exposes_committed_output_before_completion_on_warm_a
     let session = warm
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    warm.reconcile_session_realizations().await;
     let batch = warm
         .application
         .event_batches()
@@ -6146,13 +6168,14 @@ async fn local_session_update_waits_for_its_accepted_input_predecessor() {
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     let batch = state
         .application
         .event_batches()
@@ -6389,13 +6412,14 @@ async fn primary_reschedule_projects_one_complete_sequence_warm_and_after_restar
     let session = warm
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    warm.reconcile_session_realizations().await;
     let active = warm
         .application
         .activities()
@@ -6576,13 +6600,14 @@ async fn ordinary_root_failure_keeps_its_event_id_and_cursor_across_restart() {
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     let root_run = RunId("run-root-failure".into());
     runtime.lifecycle.lock().extend([
         lifecycle(
@@ -6713,7 +6738,7 @@ async fn child_reschedule_projects_running_rescheduled_running_idle_live_warm_an
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
@@ -6955,7 +6980,7 @@ async fn shared_budget_child_boundaries_project_with_terminal_priority_live_warm
         .create_session(
             serde_json::from_value(serde_json::json!({
                 "agent":"coder",
-                "environment_id":"env_local",
+                "environment_id":"env_default",
                 "budget": {
                     "type":"limit",
                     "max_list_cost":{"amount":"1","currency":"USD"}
@@ -7269,7 +7294,7 @@ async fn ordinary_child_failure_is_error_then_terminated_live_warm_and_cold() {
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
@@ -7531,13 +7556,14 @@ async fn child_pending_tool_projects_and_replies_through_the_parent_partition() 
         let session = state
             .create_session(
                 serde_json::from_value(serde_json::json!({
-                    "agent":"coder", "environment_id":"env_local"
+                    "agent":"coder", "environment_id":"env_default"
                 }))
                 .unwrap(),
                 awaken_tenancy::DEFAULT_WORKSPACE_ID,
             )
             .await
             .unwrap();
+        state.reconcile_session_realizations().await;
         let child_id = "sthr_pending_child";
         let child_run = RunId("run-pending-child".into());
         runtime.install_agent_coordination_prefix(
@@ -7853,13 +7879,14 @@ async fn completed_tool_only_child_revisits_withheld_occurrences_before_results(
     let session = warm
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    warm.reconcile_session_realizations().await;
     let child_id = "thread-tool-only-terminal";
     let child_run = RunId("run-tool-only-terminal".into());
     let first_call = "tool-only-first";
@@ -8195,13 +8222,14 @@ async fn batch_local_tool_ids_are_thread_qualified_stable_and_reply_reversible()
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     let runtime_call_id = "batch-local-call";
     let root_run = RunId("run-qualified-root".into());
     let child_a = ("thread-qualified-a", "researcher", "run-qualified-a");
@@ -8606,13 +8634,14 @@ async fn accepted_agent_cross_post_is_anchored_to_the_late_tool_result() {
     let session = warm
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    warm.reconcile_session_realizations().await;
     let root_run = RunId("late-accepted-root".into());
     let child_run = RunId("late-accepted-child".into());
     let child_id = "late-accepted-thread";
@@ -8863,7 +8892,7 @@ async fn child_message_projection_is_independent_of_refresh_batch_grouping() {
         .create_session(
             serde_json::from_value(serde_json::json!({
                 "agent":"coder",
-                "environment_id":"env_local",
+                "environment_id":"env_default",
                 "budget": {
                     "type":"limit",
                     "max_list_cost":{"amount":"100","currency":"USD"}
@@ -8874,6 +8903,7 @@ async fn child_message_projection_is_independent_of_refresh_batch_grouping() {
         )
         .await
         .unwrap();
+    warm.reconcile_session_realizations().await;
     let child_id = "thread-batch-independent";
     let child_run = RunId("run-batch-independent".into());
     let parent_call_id = "batch-independent";
@@ -9295,13 +9325,14 @@ async fn child_assistant_identity_rebuilds_from_committed_coordinates() {
     let session = warm
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    warm.reconcile_session_realizations().await;
     let child_id = "thread-preview-identity";
     let child_run = RunId("run-preview-identity".into());
     runtime.install_agent_coordination_prefix(
@@ -9442,13 +9473,14 @@ async fn root_assistant_identity_is_equal_warm_cold_and_active_active() {
     let session = warm
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    warm.reconcile_session_realizations().await;
     let root_run = RunId("run-root-response-identity".into());
     let messages = vec![
         Message::new(
@@ -9701,13 +9733,14 @@ async fn advisor_link_projects_the_closed_union_and_self_terminal_lifecycle_warm
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     let child_id = "sthr_advisor";
     let child_run = RunId("run-advisor".into());
     let root_run = RunId("advisor-root".into());
@@ -10041,13 +10074,14 @@ async fn advisor_failed_or_cancelled_terminal_never_delivers_partial_advice() {
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     let failed_thread = "sthr_advisor_failed";
     let failed_run = RunId("run-advisor-failed".into());
     let cancelled_thread = "sthr_advisor_cancelled";
@@ -10265,13 +10299,14 @@ async fn lifecycle_scope_uses_the_root_fence_and_later_relationship_snapshot() {
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     let advisor_thread_id = "run-advisor-race";
     let advisor_run = RunId(advisor_thread_id.into());
     let root_run = RunId("run-root-lifecycle-scope".into());
@@ -10446,13 +10481,14 @@ async fn terminal_read_cannot_overtake_the_child_transcript_snapshot() {
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     let child_id = "thread-terminal-skew";
     let child_run = RunId("run-terminal-skew".into());
     let root_run = RunId("run-terminal-skew-root".into());
@@ -10717,13 +10753,14 @@ async fn cold_historical_awaiting_never_fabricates_empty_requires_action() {
     let session = original
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    original.reconcile_session_realizations().await;
     drop(original);
 
     let child_id = "thread-historical-await";
@@ -10867,13 +10904,14 @@ async fn synthetic_pending_tool_uses_the_awaiting_commit_as_its_projection_ancho
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     let run = RunId("run-synthetic-pending".into());
     let call_id = "remote-input-task";
     *runtime.pending.lock().unwrap() = Some(Pending {
@@ -10979,13 +11017,14 @@ async fn closed_permission_wait_retains_aliased_call_on_warm_and_cold_reads() {
                 let session = warm
                     .create_session(
                         serde_json::from_value(serde_json::json!({
-                            "agent":"coder", "environment_id":"env_local"
+                            "agent":"coder", "environment_id":"env_default"
                         }))
                         .unwrap(),
                         awaken_tenancy::DEFAULT_WORKSPACE_ID,
                     )
                     .await
                     .unwrap();
+                warm.reconcile_session_realizations().await;
                 let run = RunId("closed-permission".into());
                 let input = serde_json::json!({"command":"echo approved"});
                 runtime.replace_committed_messages(vec![(
@@ -11161,13 +11200,14 @@ async fn closed_remote_wait_projects_its_answerable_event_before_terminal_histor
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     let run = RunId("run-closed-remote-wait".into());
     let target = awaken_agent_contract::agent::awaiting::AwaitTarget::RemoteInput {
         reason: awaken_agent_contract::agent::awaiting::RemoteInputReason::UserInput,
@@ -11318,13 +11358,14 @@ async fn committed_lifecycle_closes_cross_protocol_managed_projection_once() {
             "design_submit_artifact",
         )));
     let request = serde_json::from_value(serde_json::json!({
-        "agent":"coder", "environment_id":"env_local"
+        "agent":"coder", "environment_id":"env_default"
     }))
     .unwrap();
     let session = state
         .create_session(request, awaken_tenancy::DEFAULT_WORKSPACE_ID)
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     let thread = session.id;
     let first = Message::text(MessageId("cross-user".into()), Role::User, "build");
     runtime.push_committed_message(10, first);
@@ -11646,13 +11687,14 @@ async fn committed_tool_occurrences_project_only_after_exact_disposition_evidenc
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     let run = RunId("run-occurrence-evidence".into());
     let first_call = "call-occurrence-first";
     let sibling_call = "call-occurrence-sibling";
@@ -11974,13 +12016,14 @@ async fn committed_tool_occurrences_project_only_after_exact_disposition_evidenc
     let completed_session = completed
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent":"coder", "environment_id":"env_local"
+                "agent":"coder", "environment_id":"env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    completed.reconcile_session_realizations().await;
     let completed_run = RunId("run-occurrence-completed".into());
     let completed_call = "call-occurrence-completed";
     completed_runtime.replace_committed_messages(vec![
@@ -12104,13 +12147,14 @@ async fn model_request_spans_are_paired_and_keep_required_zero_usage_on_error() 
         .create_session(
             serde_json::from_value(serde_json::json!({
                 "agent": "coder",
-                "environment_id": "env_local"
+                "environment_id": "env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     // Cause/effect graph: C1 one successful committed model observation has
     // usage; C2 one failed observation has no usage; C3 the same recovery
     // prefix records compaction for this exact Run; C4 warm replay supplies
@@ -12797,13 +12841,14 @@ async fn recovered_running_interval_refresh_preserves_unique_events_and_terminat
                 let session = state
                     .create_session(
                         serde_json::from_value(serde_json::json!({
-                            "agent":"coder", "environment_id":"env_local"
+                            "agent":"coder", "environment_id":"env_default"
                         }))
                         .unwrap(),
                         awaken_tenancy::DEFAULT_WORKSPACE_ID,
                     )
                     .await
                     .unwrap();
+                state.reconcile_session_realizations().await;
                 let retained = state
                     .application
                     .event_batches()

@@ -29,7 +29,7 @@ export async function run({ page, goto, intro, say, beat, type, click, checkpoin
   if (!publicationVersion || !key?.token) throw new Error("A published revision and privately prepared service key are required");
   const ws = key.api_token?.workspace_id ?? "default";
   try {
-  await goto(`/w/${encodeURIComponent(ws)}/protocols?agent=${COURSE_AGENT}&version=${publicationVersion}&environment=env_local`);
+  await goto(`/w/${encodeURIComponent(ws)}/protocols?agent=${COURSE_AGENT}&version=${publicationVersion}&environment=env_default`);
   await intro("把审核 Agent 接到自己的应用，并保留可追溯的结果。", "执行页面提供的 SDK 示例，再撤销测试凭据。");
   await say("使用教学政策，执行真实 SDK 请求与模型调用。", 4800);
   await say("起点：Agent 已发布；应用 Key 已在录制外安全创建并保管。", 4600);
@@ -37,7 +37,7 @@ export async function run({ page, goto, intro, say, beat, type, click, checkpoin
     await goto(`/w/${encodeURIComponent(ws)}/access`);
     await beat("在应用访问页创建后端 Key；实际密钥只显示一次，须私密保管。", page.getByLabel("Service principal", { exact: true }), 4600);
     await beat("本片使用这个专用测试 Key，完成调用后会撤销。", page.getByRole("row").filter({ hasText: key.api_token.id }), 4100);
-    await goto(`/w/${encodeURIComponent(ws)}/protocols?agent=${COURSE_AGENT}&version=${publicationVersion}&environment=env_local`);
+    await goto(`/w/${encodeURIComponent(ws)}/protocols?agent=${COURSE_AGENT}&version=${publicationVersion}&environment=env_default`);
   }
   const setup = page.locator("#protocol-managed details.protocol-key-setup");
   if (await setup.count() && !(await setup.evaluate((element) => element.open))) {
@@ -70,7 +70,7 @@ export async function run({ page, goto, intro, say, beat, type, click, checkpoin
     openManagedSession,
     managedConsolePath,
     observe,
-    { env: { AWAKEN_BASE_URL: BACKEND, AWAKEN_API_KEY: key.token, AWAKEN_AGENT_ID: COURSE_AGENT, AWAKEN_ENVIRONMENT_ID: "env_local", AWAKEN_TEST_TASK: CLAIM, AWAKEN_SESSION_TITLE: "Hotel expense policy check" } },
+    { env: { AWAKEN_BASE_URL: BACKEND, AWAKEN_API_KEY: key.token, AWAKEN_AGENT_ID: COURSE_AGENT, AWAKEN_ENVIRONMENT_ID: "env_default", AWAKEN_TEST_TASK: CLAIM, AWAKEN_SESSION_TITLE: "Hotel expense policy check" } },
     { log: line => output.push(String(line)), error: line => output.push(String(line)) },
   );
   invocation.catch((error) => { output.push(`INVOCATION_ERROR: ${error?.message ?? error}`); });
@@ -103,7 +103,7 @@ export async function run({ page, goto, intro, say, beat, type, click, checkpoin
     const client = new Anthropic({ apiKey: key.token, baseURL: BACKEND, maxRetries: 0 });
     let refusal;
     try {
-      await client.beta.sessions.create({ agent: { id: COURSE_AGENT, type: "agent", version: publicationVersion }, environment_id: "env_local", betas: ["managed-agents-2026-04-01"] });
+      await client.beta.sessions.create({ agent: { id: COURSE_AGENT, type: "agent", version: publicationVersion }, environment_id: "env_default", betas: ["managed-agents-2026-04-01"] });
     } catch (error) { refusal = error.status; }
     expect([401, 403]).toContain(refusal);
   });

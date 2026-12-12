@@ -15,10 +15,11 @@ mod registration_delivery;
 pub use registration_delivery::EnvironmentRegistrationDelivery;
 
 use awaken_environment_contract::{
-    BUILTIN_LOCAL_ENVIRONMENT_ID, CreateEnvironmentCommand, CreateEnvironmentError, EnvItem,
-    EnvUpdate, EnvironmentAuthor, EnvironmentConfig, EnvironmentDefinitionQueries,
-    EnvironmentDefinitionStore, EnvironmentFieldUpdate, EnvironmentRegistrationOutbox,
-    EnvironmentRevision, EnvironmentSandboxPolicyRef, EnvironmentStoreError,
+    CreateEnvironmentCommand, CreateEnvironmentError, DEFAULT_ENVIRONMENT_ID,
+    DefaultEnvironmentSelection, EnvItem, EnvUpdate, EnvironmentAuthor, EnvironmentConfig,
+    EnvironmentDefinitionQueries, EnvironmentDefinitionStore, EnvironmentFieldUpdate,
+    EnvironmentNetworking, EnvironmentPackages, EnvironmentRegistrationOutbox, EnvironmentRevision,
+    EnvironmentSandboxPolicyRef, EnvironmentStoreError, SeedEnvironment,
 };
 use awaken_executable_environment_contract::{
     ExecutableEnvironmentRegistrar, ExecutableEnvironmentRegistration,
@@ -41,8 +42,10 @@ pub enum EnvironmentApplicationError {
     NotFound,
     #[error("Archived Environment definitions are immutable")]
     Archived,
-    #[error("Built-in Environment definitions are immutable")]
-    BuiltinImmutable,
+    #[error(
+        "cannot archive the current default Environment; configure another default Environment first"
+    )]
+    DefaultEnvironmentProtected,
     #[error(transparent)]
     Policy(#[from] SandboxExecutionPolicyError),
     #[error("Environment registration outbox invariant failed: {0}")]
@@ -84,6 +87,7 @@ pub struct EnvironmentApplication {
     definitions: Arc<dyn EnvironmentDefinitionStore>,
     delivery: Arc<EnvironmentRegistrationDelivery>,
     sandbox_policies: Arc<dyn SandboxExecutionPolicyStore>,
+    configured_default_environment: Option<String>,
 }
 
 impl EnvironmentApplication {
@@ -121,7 +125,18 @@ impl EnvironmentApplication {
             definitions,
             delivery,
             sandbox_policies,
+            configured_default_environment: None,
         }
+    }
+
+    /// Optional deployment-configured default Environment ID applied during
+    /// startup bootstrap when present.
+    #[must_use]
+    pub fn with_configured_default_environment(mut self, environment_id: Option<String>) -> Self {
+        self.configured_default_environment = environment_id
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        self
     }
 
     #[must_use]
@@ -146,27 +161,131 @@ impl EnvironmentApplication {
         &self,
         environment_id: &str,
     ) -> Result<Option<EnvItem>, EnvironmentApplicationError> {
-        if environment_id == BUILTIN_LOCAL_ENVIRONMENT_ID {
-            return Ok(Some(builtin_local_environment()));
-        }
         Ok(self.queries.get(environment_id).await?)
     }
 
     pub async fn list_active(&self) -> Result<Vec<EnvItem>, EnvironmentApplicationError> {
-        let mut items = self.queries.list_active().await?;
-        items.push(builtin_local_environment());
-        items.sort_by(|left, right| left.id.cmp(&right.id));
-        Ok(items)
+        Ok(self.queries.list_active().await?)
     }
 
     /// Management inventory, including archived definitions. Execution callers
     /// continue to use [`Self::list_active`] so lifecycle policy cannot leak into
     /// the store or HTTP adapter.
     pub async fn list_all(&self) -> Result<Vec<EnvItem>, EnvironmentApplicationError> {
-        let mut items = self.queries.list_all().await?;
-        items.push(builtin_local_environment());
-        items.sort_by(|left, right| left.id.cmp(&right.id));
-        Ok(items)
+        Ok(self.queries.list_all().await?)
+    }
+
+    /// Read the currently configured default Environment identity.
+    pub async fn default_environment_id(&self) -> Result<String, EnvironmentApplicationError> {
+        Ok(self
+            .queries
+            .default_environment()
+            .await?
+            .map(|selection| selection.environment_id)
+            .unwrap_or_else(|| DEFAULT_ENVIRONMENT_ID.to_owned()))
+    }
+
+    /// Read the currently configured default Environment definition.
+    pub async fn default_environment(&self) -> Result<EnvItem, EnvironmentApplicationError> {
+        let id = self.default_environment_id().await?;
+        self.queries
+            .get(&id)
+            .await?
+            .ok_or(EnvironmentApplicationError::NotFound)
+    }
+
+    /// Idempotently seed the canonical `env_default` Cloud Environment, apply an
+    /// optional startup-configured default Environment ID, and synchronize the
+    /// default pointer to Coordinator.
+    pub async fn ensure_default_environment(
+        &self,
+        configured_default_id: Option<&str>,
+    ) -> Result<DefaultEnvironmentSelection, EnvironmentApplicationError> {
+        let seeded = self
+            .definitions
+            .ensure_seeded(default_environment_seed())
+            .await?;
+        self.delivery.deliver_revision(&seeded, true).await?;
+        let selection = if let Some(configured) = configured_default_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            self.definitions
+                .set_default_environment(configured)
+                .await
+                .map_err(map_default_store_error)?
+        } else if let Some(existing) = self.queries.default_environment().await? {
+            existing
+        } else {
+            self.definitions
+                .set_default_environment(&seeded.id)
+                .await
+                .map_err(map_default_store_error)?
+        };
+        self.delivery
+            .deliver_default_environment(selection.clone())
+            .await?;
+        Ok(selection)
+    }
+
+    /// Bootstrap the canonical default Environment in Control's store and apply
+    /// any deployment-configured `default_environment_id`, then perform a
+    /// best-effort delivery to Coordinator (leaving transient Coordinator
+    /// reachability failures to the background registration supervisor).
+    pub async fn bootstrap_default_environment(
+        &self,
+    ) -> Result<DefaultEnvironmentSelection, EnvironmentApplicationError> {
+        let seeded = self
+            .definitions
+            .ensure_seeded(default_environment_seed())
+            .await?;
+        let selection = if let Some(configured) = self.configured_default_environment.as_deref() {
+            self.definitions
+                .set_default_environment(configured)
+                .await
+                .map_err(map_default_store_error)?
+        } else if let Some(existing) = self.queries.default_environment().await? {
+            existing
+        } else {
+            self.definitions
+                .set_default_environment(&seeded.id)
+                .await
+                .map_err(map_default_store_error)?
+        };
+        match self.delivery.deliver_revision(&seeded, true).await {
+            Ok(()) => {}
+            Err(EnvironmentApplicationError::Registration(_)) => return Ok(selection),
+            Err(error) => return Err(error),
+        }
+        match self
+            .delivery
+            .deliver_default_environment(selection.clone())
+            .await
+        {
+            Ok(()) | Err(EnvironmentApplicationError::Registration(_)) => Ok(selection),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Atomically configure `environment_id` as the default Environment and
+    /// synchronize the pointer into Coordinator's executable catalog.
+    pub async fn set_default_environment(
+        &self,
+        environment_id: &str,
+    ) -> Result<EnvItem, EnvironmentApplicationError> {
+        let selection = self
+            .definitions
+            .set_default_environment(environment_id)
+            .await
+            .map_err(map_default_store_error)?;
+        let item = self
+            .queries
+            .get(&selection.environment_id)
+            .await?
+            .ok_or(EnvironmentApplicationError::NotFound)?;
+        self.delivery.deliver_revision(&item, false).await?;
+        self.delivery.deliver_default_environment(selection).await?;
+        Ok(item)
     }
 
     pub async fn create(
@@ -202,12 +321,14 @@ impl EnvironmentApplication {
         patch: EnvUpdate,
         if_revision: Option<EnvironmentRevision>,
     ) -> Result<EnvItem, EnvironmentApplicationError> {
-        self.ensure_mutable(environment_id)?;
         let mut candidate = self
             .queries
             .get(environment_id)
             .await?
             .ok_or(EnvironmentApplicationError::NotFound)?;
+        if candidate.archived_at.is_some() {
+            return Err(EnvironmentApplicationError::Archived);
+        }
         let expected_revision = candidate.revision;
         if if_revision.is_some_and(|revision| revision != expected_revision) {
             return Err(EnvironmentStoreError::RevisionConflict.into());
@@ -231,11 +352,11 @@ impl EnvironmentApplication {
         &self,
         environment_id: &str,
     ) -> Result<EnvItem, EnvironmentApplicationError> {
-        self.ensure_mutable(environment_id)?;
         let item = self
             .definitions
             .archive(environment_id)
-            .await?
+            .await
+            .map_err(map_archive_store_error)?
             .ok_or(EnvironmentApplicationError::NotFound)?;
         self.deliver_committed_revision(item).await
     }
@@ -289,7 +410,6 @@ impl EnvironmentApplication {
         expected_revision: EnvironmentRevision,
         patch: EnvUpdate,
     ) -> Result<EnvItem, EnvironmentApplicationError> {
-        self.ensure_mutable(environment_id)?;
         match self
             .definitions
             .update(environment_id, expected_revision, patch)
@@ -306,19 +426,10 @@ impl EnvironmentApplication {
     }
 
     async fn ensure_active(&self, environment_id: &str) -> Result<(), EnvironmentApplicationError> {
-        self.ensure_mutable(environment_id)?;
         match self.queries.get(environment_id).await? {
             Some(item) if item.archived_at.is_some() => Err(EnvironmentApplicationError::Archived),
             Some(_) => Ok(()),
             None => Err(EnvironmentApplicationError::NotFound),
-        }
-    }
-
-    fn ensure_mutable(&self, environment_id: &str) -> Result<(), EnvironmentApplicationError> {
-        if environment_id == BUILTIN_LOCAL_ENVIRONMENT_ID {
-            Err(EnvironmentApplicationError::BuiltinImmutable)
-        } else {
-            Ok(())
         }
     }
 
@@ -330,11 +441,39 @@ impl EnvironmentApplication {
     }
 
     pub async fn recover_registration_intents(&self) -> Result<u64, EnvironmentApplicationError> {
+        let _ = self
+            .definitions
+            .ensure_seeded(default_environment_seed())
+            .await?;
+        if let Some(configured) = self.configured_default_environment.as_deref() {
+            let _ = self
+                .definitions
+                .set_default_environment(configured)
+                .await
+                .map_err(map_default_store_error)?;
+        }
         self.delivery.recover_registration_intents().await
     }
 
     pub async fn drain_registration_intents(&self) -> Result<u64, EnvironmentApplicationError> {
         self.delivery.drain_registration_intents().await
+    }
+}
+
+fn map_archive_store_error(error: EnvironmentStoreError) -> EnvironmentApplicationError {
+    match error {
+        EnvironmentStoreError::DefaultEnvironmentProtected => {
+            EnvironmentApplicationError::DefaultEnvironmentProtected
+        }
+        other => EnvironmentApplicationError::Store(other),
+    }
+}
+
+fn map_default_store_error(error: EnvironmentStoreError) -> EnvironmentApplicationError {
+    match error {
+        EnvironmentStoreError::DefaultEnvironmentNotFound => EnvironmentApplicationError::NotFound,
+        EnvironmentStoreError::DefaultEnvironmentArchived => EnvironmentApplicationError::Archived,
+        other => EnvironmentApplicationError::Store(other),
     }
 }
 
@@ -358,34 +497,71 @@ pub(crate) async fn validate_environment_policy(
         ));
     }
     policy.validate()?;
-    if policy.config.host_access == HostAccessPolicy::TrustedHost && !config.is_self_hosted() {
-        return Err(EnvironmentApplicationError::Policy(
-            SandboxExecutionPolicyError::Invalid(
-                "trusted_host access requires a self_hosted Environment".into(),
-            ),
-        ));
+    if policy.config.host_access == HostAccessPolicy::TrustedHost {
+        match config {
+            EnvironmentConfig::SelfHosted => {
+                return Err(EnvironmentApplicationError::Policy(
+                    SandboxExecutionPolicyError::Invalid(
+                        "trusted_host access requires a cloud Environment".into(),
+                    ),
+                ));
+            }
+            EnvironmentConfig::Cloud {
+                networking,
+                packages,
+            } => {
+                if !packages.is_empty()
+                    || !matches!(networking, EnvironmentNetworking::Unrestricted {})
+                {
+                    return Err(EnvironmentApplicationError::Policy(
+                        SandboxExecutionPolicyError::Invalid(
+                            "trusted_host access requires unrestricted networking and no packages"
+                                .into(),
+                        ),
+                    ));
+                }
+            }
+        }
     }
     Ok(Some(policy))
 }
 
 #[must_use]
-pub fn default_environment_registration() -> ExecutableEnvironmentRegistration {
-    ExecutableEnvironmentRegistration::new(builtin_local_environment(), None)
+pub fn default_environment_seed() -> SeedEnvironment {
+    SeedEnvironment {
+        id: DEFAULT_ENVIRONMENT_ID.into(),
+        name: "Default".into(),
+        description: Some("Default managed execution Environment".into()),
+        metadata: Default::default(),
+        scope: None,
+        config: EnvironmentConfig::Cloud {
+            networking: EnvironmentNetworking::Unrestricted {},
+            packages: EnvironmentPackages::default(),
+        },
+        sandbox_policy: None,
+        set_as_default_if_unset: true,
+    }
 }
 
 #[must_use]
-pub fn builtin_local_environment() -> EnvItem {
+pub fn default_environment_registration() -> ExecutableEnvironmentRegistration {
+    ExecutableEnvironmentRegistration::new(default_environment_template(), None)
+}
+
+#[must_use]
+pub fn default_environment_template() -> EnvItem {
     EnvItem {
-        id: BUILTIN_LOCAL_ENVIRONMENT_ID.into(),
+        id: DEFAULT_ENVIRONMENT_ID.into(),
         revision: EnvironmentRevision(1),
-        name: "Local".into(),
-        description: Some("Built-in local execution Environment".into()),
+        name: "Default".into(),
+        description: Some("Default managed execution Environment".into()),
         metadata: Default::default(),
         scope: None,
-        config: EnvironmentConfig::SelfHosted,
+        config: EnvironmentConfig::Cloud {
+            networking: EnvironmentNetworking::Unrestricted {},
+            packages: EnvironmentPackages::default(),
+        },
         sandbox_policy: None,
-        // The built-in local Environment exists by installation: nothing
-        // registered it, so there is no acceptance or commit instant to report.
         created_at: None,
         updated_at: None,
         archived_at: None,
@@ -444,10 +620,12 @@ mod tests {
     struct RecordingRegistrar {
         fail_registration: AtomicBool,
         fail_withdrawal: AtomicBool,
+        fail_default: AtomicBool,
         failed_environment: Mutex<Option<String>>,
         registrations: Mutex<Vec<ExecutableEnvironmentRegistration>>,
         histories: Mutex<Vec<ExecutableEnvironmentRegistration>>,
         withdrawals: Mutex<Vec<ExecutableEnvironmentWithdrawal>>,
+        defaults: Mutex<Vec<DefaultEnvironmentSelection>>,
     }
 
     struct OnePolicy;
@@ -533,6 +711,19 @@ mod tests {
             }
             self.withdrawals.lock().unwrap().push(withdrawal);
             Ok(ExecutableEnvironmentWithdrawalOutcome::WithdrawnCurrent)
+        }
+
+        async fn set_default_environment(
+            &self,
+            selection: DefaultEnvironmentSelection,
+        ) -> Result<(), ExecutableEnvironmentRegistrationError> {
+            if self.fail_default.load(Ordering::SeqCst) {
+                return Err(ExecutableEnvironmentRegistrationError::Unavailable(
+                    "injected default-selection outage".into(),
+                ));
+            }
+            self.defaults.lock().unwrap().push(selection);
+            Ok(())
         }
     }
 
@@ -745,7 +936,17 @@ mod tests {
         );
         assert_eq!(registrar.registrations.lock().unwrap().len(), 2, "R1/R2");
         assert_eq!(registrar.withdrawals.lock().unwrap().len(), 1, "R3");
-        assert!(application.delete("env_local").await.is_err(), "R4");
+        application
+            .ensure_default_environment(None)
+            .await
+            .expect("seed default");
+        assert!(
+            matches!(
+                application.delete(DEFAULT_ENVIRONMENT_ID).await,
+                Err(EnvironmentApplicationError::DefaultEnvironmentProtected)
+            ),
+            "R4"
+        );
     }
 
     #[tokio::test]
@@ -1674,14 +1875,204 @@ mod tests {
             no_policies(),
         );
         let error = application
-            .update(BUILTIN_LOCAL_ENVIRONMENT_ID, EnvUpdate::default())
+            .update("env_missing", EnvUpdate::default())
             .await
             .unwrap_err();
-        assert!(matches!(
-            error,
-            EnvironmentApplicationError::BuiltinImmutable
-        ));
+        assert!(matches!(error, EnvironmentApplicationError::NotFound));
         assert!(error.committed_environment().is_none());
         assert!(envs.list_all().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn configurable_default_environment_synchronizes_to_execution_catalog_and_protects_active_default()
+     {
+        use crate::execution::{CoordinatorEnvironmentRegistrar, EnvironmentExecutionApplication};
+        use awaken_executable_environment_catalog::{
+            ExecutableEnvironmentCatalog, LocalExecutableEnvironmentRegistrar,
+        };
+        use awaken_executable_environment_contract::SessionEnvironmentProjectionSource;
+
+        let clock = awaken_time::system_clock();
+        let definitions = Arc::new(awaken_env_store::InMemoryEnvRegistry::new(clock.clone()));
+        let work = Arc::new(awaken_work_store::InMemoryWorkQueue::new(clock));
+        let catalog = Arc::new(ExecutableEnvironmentCatalog::new());
+        let registrar = Arc::new(CoordinatorEnvironmentRegistrar::new(
+            Arc::new(LocalExecutableEnvironmentRegistrar::new(catalog.clone())),
+            work.clone(),
+        ));
+        let execution = Arc::new(EnvironmentExecutionApplication::new(work, catalog));
+        let application =
+            EnvironmentApplication::new(definitions.clone(), registrar.clone(), no_policies());
+        application
+            .recover_registration_intents()
+            .await
+            .expect("seed default environment");
+        assert_eq!(
+            application.default_environment_id().await.unwrap(),
+            DEFAULT_ENVIRONMENT_ID
+        );
+        assert_eq!(
+            execution.default_environment_id().await.unwrap(),
+            DEFAULT_ENVIRONMENT_ID
+        );
+
+        let custom = application
+            .create(create_command("team-cloud", "team-cloud-1"))
+            .await
+            .expect("create custom cloud environment");
+        let switched = application
+            .set_default_environment(&custom.id)
+            .await
+            .expect("switch active default");
+        assert_eq!(switched.id, custom.id);
+        assert_eq!(execution.default_environment_id().await.unwrap(), custom.id);
+        assert!(matches!(
+            application.archive(&custom.id).await,
+            Err(EnvironmentApplicationError::DefaultEnvironmentProtected)
+        ));
+
+        // Startup configuration can redirect the active default back during recovery.
+        let restarted = EnvironmentApplication::new(definitions, registrar, no_policies())
+            .with_configured_default_environment(Some(DEFAULT_ENVIRONMENT_ID.to_owned()));
+        restarted
+            .recover_registration_intents()
+            .await
+            .expect("recover with configured default");
+        assert_eq!(
+            restarted.default_environment_id().await.unwrap(),
+            DEFAULT_ENVIRONMENT_ID
+        );
+        assert_eq!(
+            execution.default_environment_id().await.unwrap(),
+            DEFAULT_ENVIRONMENT_ID
+        );
+        restarted
+            .archive(&custom.id)
+            .await
+            .expect("previous default can now be archived");
+    }
+
+    #[tokio::test]
+    async fn bootstrap_default_environment_tolerates_coordinator_outage_and_converges_on_recovery()
+    {
+        let definitions = Arc::new(awaken_env_store::InMemoryEnvRegistry::new(
+            awaken_time::system_clock(),
+        ));
+        let registrar = Arc::new(RecordingRegistrar::default());
+        registrar.fail_registration.store(true, Ordering::SeqCst);
+        registrar.fail_default.store(true, Ordering::SeqCst);
+        let application =
+            EnvironmentApplication::new(definitions.clone(), registrar.clone(), no_policies());
+
+        // Split-process startup: Coordinator is unreachable, Control still seeds and boots cleanly.
+        let selection = application
+            .bootstrap_default_environment()
+            .await
+            .expect("transient Coordinator outage must not block Control bootstrap");
+        assert_eq!(selection.environment_id, DEFAULT_ENVIRONMENT_ID);
+        assert_eq!(selection.revision, EnvironmentRevision(1));
+        assert!(
+            definitions
+                .get(DEFAULT_ENVIRONMENT_ID)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            definitions.default_environment().await.unwrap(),
+            Some(selection.clone())
+        );
+        assert!(registrar.registrations.lock().unwrap().is_empty());
+        assert!(registrar.defaults.lock().unwrap().is_empty());
+
+        // Once Coordinator comes online, background recovery delivers both the seeded revision and pointer.
+        registrar.fail_registration.store(false, Ordering::SeqCst);
+        registrar.fail_default.store(false, Ordering::SeqCst);
+        application
+            .recover_registration_intents()
+            .await
+            .expect("recovery converges Coordinator projection");
+        assert_eq!(registrar.registrations.lock().unwrap().len(), 1);
+        assert_eq!(
+            registrar.defaults.lock().unwrap().last().cloned(),
+            Some(selection)
+        );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_default_environment_fails_closed_for_missing_or_archived_configured_default()
+    {
+        let definitions = Arc::new(awaken_env_store::InMemoryEnvRegistry::new(
+            awaken_time::system_clock(),
+        ));
+        let registrar = Arc::new(RecordingRegistrar::default());
+
+        let missing_cfg =
+            EnvironmentApplication::new(definitions.clone(), registrar.clone(), no_policies())
+                .with_configured_default_environment(Some("env_does_not_exist".into()));
+        assert!(matches!(
+            missing_cfg.bootstrap_default_environment().await,
+            Err(EnvironmentApplicationError::NotFound)
+        ));
+
+        let healthy =
+            EnvironmentApplication::new(definitions.clone(), registrar.clone(), no_policies());
+        healthy.bootstrap_default_environment().await.unwrap();
+        let created = healthy
+            .create(create_command("to-archive", "ephemeral"))
+            .await
+            .unwrap();
+        healthy.archive(&created.id).await.unwrap();
+
+        let archived_cfg = EnvironmentApplication::new(definitions, registrar, no_policies())
+            .with_configured_default_environment(Some(created.id));
+        assert!(matches!(
+            archived_cfg.bootstrap_default_environment().await,
+            Err(EnvironmentApplicationError::Archived)
+        ));
+    }
+
+    #[tokio::test]
+    async fn set_default_environment_outage_preserves_committed_default_and_recovers_after_restart()
+    {
+        let definitions = Arc::new(awaken_env_store::InMemoryEnvRegistry::new(
+            awaken_time::system_clock(),
+        ));
+        let registrar = Arc::new(RecordingRegistrar::default());
+        let application =
+            EnvironmentApplication::new(definitions.clone(), registrar.clone(), no_policies());
+        application.bootstrap_default_environment().await.unwrap();
+        let custom = application
+            .create(create_command("switch-outage", "team-default"))
+            .await
+            .unwrap();
+
+        // Inject Coordinator default-pointer failure after Control commits the switch.
+        registrar.fail_default.store(true, Ordering::SeqCst);
+        let err = application
+            .set_default_environment(&custom.id)
+            .await
+            .expect_err("Coordinator outage surfaces Registration error");
+        assert!(matches!(err, EnvironmentApplicationError::Registration(_)));
+        // Control store durably holds the switched default and protects it from archival.
+        assert_eq!(
+            application.default_environment_id().await.unwrap(),
+            custom.id
+        );
+        assert!(matches!(
+            application.archive(&custom.id).await,
+            Err(EnvironmentApplicationError::DefaultEnvironmentProtected)
+        ));
+
+        // Restart without explicit config override: bootstrap preserves switched default and converges Coordinator.
+        registrar.fail_default.store(false, Ordering::SeqCst);
+        let restarted = EnvironmentApplication::new(definitions, registrar.clone(), no_policies());
+        let booted = restarted.bootstrap_default_environment().await.unwrap();
+        assert_eq!(booted.environment_id, custom.id);
+        assert_eq!(booted.revision, EnvironmentRevision(2));
+        assert_eq!(
+            registrar.defaults.lock().unwrap().last().cloned(),
+            Some(booted)
+        );
     }
 }

@@ -67,7 +67,7 @@ async function publishAgent(baseURL, id, body) {
 async function runToolTurn(client, agent, prompt, expectedTool, expectedSources) {
   const session = await client.beta.sessions.create({
     agent,
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     betas: BETAS,
   });
   if (expectedSources) {

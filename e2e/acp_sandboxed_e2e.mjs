@@ -113,7 +113,7 @@ async function main() {
     // Selection still holds: a native session on the same server runs the model.
     const native = await client.beta.sessions.create({
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     });
     texts = agentTexts((await send(client, native.id, 'hello')).delta);

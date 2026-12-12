@@ -188,7 +188,7 @@ async function exerciseDirectMatrix() {
       const initialText = `matrix-basic initial ${cell.runtime}`;
       const created = await client.beta.sessions.create({
         agent: cell.agent,
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         resources: [{
           type: 'memory_store',
           memory_store_id: memory.id,
@@ -492,7 +492,7 @@ async function exerciseNativeControlRows() {
   await withServer('probe', PORT + 1, async (baseURL) => {
     const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL });
     const session = await client.beta.sessions.create({
-      agent: 'assistant', environment_id: 'env_local', betas: BETAS,
+      agent: 'assistant', environment_id: 'env_default', betas: BETAS,
     });
     const waiting = await sendBatch(
       client,
@@ -544,7 +544,7 @@ async function exerciseNativeControlRows() {
     await waitForPort(PORT + 3, 900_000, server.server);
     const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: server.baseUrl });
     const session = await client.beta.sessions.create({
-      agent: 'assistant', environment_id: 'env_local', betas: BETAS,
+      agent: 'assistant', environment_id: 'env_default', betas: BETAS,
     });
     const active = client.beta.sessions.events.send(session.id, {
       events: [{ type: 'user.message', content: [{ type: 'text', text: 'native slow original' }] }],
@@ -604,7 +604,7 @@ async function exerciseDelegationMatrix() {
     ];
     for (const row of rows) {
       const session = await client.beta.sessions.create({
-        agent: 'assistant', environment_id: 'env_local', betas: BETAS,
+        agent: 'assistant', environment_id: 'env_default', betas: BETAS,
       });
       const completed = await sendBatch(
         client,

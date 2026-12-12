@@ -55,7 +55,7 @@ async fn managed_object_sessions_use_uuid_ids_and_preserve_legacy_ids_after_rest
     let response = Box::pin(app.clone().oneshot(Request::builder()
         .method("POST").uri("/v1/sessions").header("content-type", "application/json")
         .body(Body::from(serde_json::json!({
-            "agent": "coder", "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+            "agent": "coder", "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
         }).to_string())).unwrap())).await.unwrap();
     let (status, created) = json_response(response).await;
     assert_eq!(status, StatusCode::OK, "I1: {created}");

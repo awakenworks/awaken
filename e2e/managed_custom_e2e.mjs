@@ -21,7 +21,7 @@ async function main() {
   await withScenarioServer('custom', 'custom', PORT, async (baseUrl) => {
     const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: baseUrl });
 
-    const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+    const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
 
     // Cause/effect graph: C1=a User input makes the published custom tool
     // pending; C2=the reply uses that qualified Event id and the custom-result

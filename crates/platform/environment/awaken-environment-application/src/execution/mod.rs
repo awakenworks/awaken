@@ -296,6 +296,12 @@ impl awaken_executable_environment_contract::SessionEnvironmentProjectionSource
                 }),
         )
     }
+
+    async fn default_environment_id(
+        &self,
+    ) -> Result<String, ExecutableEnvironmentRegistrationError> {
+        self.execution_source.default_environment_id().await
+    }
 }
 
 /// The one projection of a WorkQueue failure onto the Session Run boundary. A
@@ -563,6 +569,13 @@ impl ExecutableEnvironmentRegistrar for CoordinatorEnvironmentRegistrar {
             .await
             .map_err(registration_revision_error)?;
         Ok(outcome)
+    }
+
+    async fn set_default_environment(
+        &self,
+        selection: awaken_environment_contract::DefaultEnvironmentSelection,
+    ) -> Result<(), ExecutableEnvironmentRegistrationError> {
+        self.delegate.set_default_environment(selection).await
     }
 }
 

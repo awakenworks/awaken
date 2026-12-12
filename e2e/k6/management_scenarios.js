@@ -113,7 +113,7 @@ export default function () {
   });
 
   group('managed session turn (echo)', () => {
-    const session = post('/v1/sessions', { agent: 'assistant', environment_id: 'env_local' });
+    const session = post('/v1/sessions', { agent: 'assistant', environment_id: 'env_default' });
     check(session, {
       'session 200': (r) => r.status === 200,
       'session idle': (r) => r.json('status') === 'idle',

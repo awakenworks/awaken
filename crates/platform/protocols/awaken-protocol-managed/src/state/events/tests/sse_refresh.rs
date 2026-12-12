@@ -9,7 +9,7 @@ async fn committed_subscriptions_release_only_the_last_observer_and_failed_opens
     let session = state
         .create_session(
             serde_json::from_value(
-                serde_json::json!({"agent":"coder", "environment_id":"env_local"}),
+                serde_json::json!({"agent":"coder", "environment_id":"env_default"}),
             )
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
@@ -79,7 +79,7 @@ async fn long_history_subscribers_share_frozen_payloads_and_tail_pages_stay_boun
     let session = state
         .create_session(
             serde_json::from_value(
-                serde_json::json!({"agent":"coder", "environment_id":"env_local"}),
+                serde_json::json!({"agent":"coder", "environment_id":"env_default"}),
             )
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
@@ -200,7 +200,7 @@ async fn last_observer_departure_cannot_remove_a_concurrently_opened_subscriptio
     let session = state
         .create_session(
             serde_json::from_value(
-                serde_json::json!({"agent":"coder", "environment_id":"env_local"}),
+                serde_json::json!({"agent":"coder", "environment_id":"env_default"}),
             )
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
@@ -239,7 +239,7 @@ async fn concurrent_session_and_thread_streams_share_the_in_flight_refresh() {
         state
             .create_session(
                 serde_json::from_value(serde_json::json!({
-                    "agent":"coder", "environment_id":"env_local"
+                    "agent":"coder", "environment_id":"env_default"
                 }))
                 .unwrap(),
                 awaken_tenancy::DEFAULT_WORKSPACE_ID,

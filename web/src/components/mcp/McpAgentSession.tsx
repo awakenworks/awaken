@@ -8,7 +8,7 @@ import { useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Button, Card } from "@awaken/ui";
 import { Link } from "react-router";
-import { api, ws, BUILTIN_LOCAL_ENVIRONMENT_ID } from "../../lib/api/client";
+import { api, ws, DEFAULT_ENVIRONMENT_ID } from "../../lib/api/client";
 import type { Session } from "../../lib/api/types";
 import { useSessionEnvironments, sessionEnvironmentAvailable } from "../../lib/session-environments";
 import SessionEnvironmentPicker from "../session/SessionEnvironmentPicker";
@@ -24,7 +24,7 @@ export default function McpAgentSession({ prepare, purpose, sourceName, initialM
   useTranslationUpdates();
   const app = useApp(); const models = useModels();
   const [model, setModel] = useState("");
-  const [environment, setEnvironment] = useState(BUILTIN_LOCAL_ENVIRONMENT_ID);
+  const [environment, setEnvironment] = useState(DEFAULT_ENVIRONMENT_ID);
   const [session, setSession] = useState<Session>();
   const [manageModels, setManageModels] = useState(false);
   const operation = useRef<{ request: McpAgentSessionAttempt; prepare: () => Promise<McpPreparedBinding> } | undefined>(undefined);

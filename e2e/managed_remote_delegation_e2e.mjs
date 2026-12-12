@@ -97,7 +97,7 @@ async function main() {
   });
   await waitForPort(PORT_A, 600_000, a.server);
   try {
-    const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+    const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
     // C1=exact coordinator receipt; C2=remote child/report terminal. E1=C2
     // after C1. K: remote Card and child Thread own execution. Decision R1
     // C1&&!C2=>retry; R2 C1+C2=>assert both projections.

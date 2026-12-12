@@ -90,7 +90,7 @@ test("controlled review reads every real application dependency before proposing
   } } };
   await createManagedSession(page, { agent: "reviewer", metadata }, headers);
   assert.deepEqual(requests[0], { url: BACKEND + "/v1/sessions", headers,
-    data: { environment_id: "env_local", agent: "reviewer", metadata } });
+    data: { environment_id: "env_default", agent: "reviewer", metadata } });
   for (const rawMetadata of [
     { source_files: sourcePacket.files }, { raw: { nested: true } },
     { source_files: "{" }, {},

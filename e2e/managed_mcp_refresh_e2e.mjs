@@ -183,7 +183,7 @@ async function main() {
       // --- (a) session 1, turn 1: the expired token is refreshed mid-connect ---
       const session1 = await client.beta.sessions.create({
         agent: mcpAgent(fixtureA.url),
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         vault_ids: [vault.id],
         betas: BETAS,
       });
@@ -238,7 +238,7 @@ async function main() {
       // token materializes and connects with zero additional grants ---
       const session2 = await client.beta.sessions.create({
         agent: mcpAgent(fixtureA.url),
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         vault_ids: [vault.id],
         betas: BETAS,
       });
@@ -330,7 +330,7 @@ async function main() {
       const wrongProbesBeforeRun = fixtureB.tokenRequests[WRONG_TOKEN] ?? 0;
       const rejectedSession = await client.beta.sessions.create({
         agent: mcpAgent(fixtureB.url),
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         vault_ids: [vault2.id],
         betas: BETAS,
       });
@@ -385,7 +385,7 @@ async function main() {
       // Basic header and the fresh token carried the tool call.
       const session4 = await client.beta.sessions.create({
         agent: mcpAgent(fixtureC.url),
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         vault_ids: [vault3.id],
         betas: BETAS,
       });
@@ -462,7 +462,7 @@ async function main() {
       assert.ok(!JSON.stringify(postCred).includes(POST_CLIENT_SECRET), 'post client secret is write-only');
       const postSession = await client.beta.sessions.create({
         agent: mcpAgent(fixtureD.url),
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         vault_ids: [vault4.id],
         betas: BETAS,
       });

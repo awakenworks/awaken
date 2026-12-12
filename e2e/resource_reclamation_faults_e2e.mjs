@@ -446,7 +446,7 @@ async function main() {
     // missing blob. The status plus both rollback assertions detect either mode.
     const fencedSession = await json('POST', 'sessions', {
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
     });
     assert.equal(fencedSession.status, 200, JSON.stringify(fencedSession.body));
     sqlite(
@@ -485,7 +485,7 @@ async function main() {
     // effects, so no compensating reclamation intent is manufactured.
     const repositorySession = await json('POST', 'sessions', {
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
     });
     assert.equal(repositorySession.status, 200, JSON.stringify(repositorySession.body));
     const repositoryIntentsBefore = intents(directory)

@@ -50,7 +50,7 @@ async fn coordinated_root() -> (CoordinatedRuntimeFake, Arc<ManagedState>, Strin
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent": "coder", "environment_id": "env_local"
+                "agent": "coder", "environment_id": "env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
@@ -159,7 +159,7 @@ async fn plain_session() -> (RehydrateFake, Arc<ManagedState>, String) {
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent": "coder", "environment_id": "env_local"
+                "agent": "coder", "environment_id": "env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,

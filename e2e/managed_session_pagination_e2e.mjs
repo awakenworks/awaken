@@ -57,7 +57,7 @@ async function main() {
     // below uses the same key solely to isolate cursor validation.
     const created = [];
     for (let i = 0; i < 3; i++) {
-      const s = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+      const s = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
       created.push(s.id);
     }
     assert.equal(new Set(created).size, 3, 'three distinct session ids');

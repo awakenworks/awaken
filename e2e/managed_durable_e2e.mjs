@@ -117,7 +117,7 @@ async function main() {
 
     const session = await client.beta.sessions.create({
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     });
     const first = await sendRun(session.id, 'DURABLE-ONE');

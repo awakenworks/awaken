@@ -5,7 +5,7 @@ import { text as uiText, useTranslationUpdates } from "../../i18n";
 import ApiProblemNotice from "../app/ApiProblemNotice";
 import { Button } from "@awaken/ui";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { BUILTIN_LOCAL_ENVIRONMENT_ID, createManagedSession, IdempotencyScope, issueApplicationAccessToken } from "../../lib/api/client";
+import { DEFAULT_ENVIRONMENT_ID, createManagedSession, IdempotencyScope, issueApplicationAccessToken } from "../../lib/api/client";
 import { draftPreviewSignature, registerDraftPreview, releaseDraftPreview, selectDraftPreviewAttempt, type DraftPreviewAttempt } from "../../lib/draft-preview";
 import type { AgentConfig, InputBinding } from "../../lib/api/types";
 import { EmptyState } from "../ui";
@@ -17,7 +17,7 @@ export default function SandboxPane({
   draft,
   resources,
   canPreview,
-  environmentId = BUILTIN_LOCAL_ENVIRONMENT_ID,
+  environmentId = DEFAULT_ENVIRONMENT_ID,
   onConfigure,
   environmentAvailable = true,
   initialMessage,

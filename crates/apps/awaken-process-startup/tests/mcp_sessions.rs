@@ -651,7 +651,7 @@ async fn session_inline_mcp_server_with_vault_credential_converses_across_runs()
         "/v1/sessions",
         Some(json!({
             "agent": always_allow_mcp_agent_with_server("assistant", "calc", &url),
-            "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+            "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
             "vault_ids": [vault_id],
         })),
     )
@@ -761,7 +761,7 @@ async fn record_session_work(app: &Router, session: &str, point: &str) {
         "GET",
         &format!(
             "/v1/environments/{}/work",
-            awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID
+            awaken_environment_contract::DEFAULT_ENVIRONMENT_ID
         ),
         None,
     )
@@ -835,7 +835,7 @@ async fn session_revision(app: &Router, session: &str) -> u64 {
 
 /// The state of `session`'s Work item in the builtin local Environment.
 async fn session_work_state(app: &Router, session: &str) -> String {
-    let environment = awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID;
+    let environment = awaken_environment_contract::DEFAULT_ENVIRONMENT_ID;
     let (status, work) = call(
         app,
         "GET",
@@ -1009,7 +1009,7 @@ async fn registered_worker_inline_agent_publication_is_frozen_session_scoped_and
         "/v1/sessions",
         Some(json!({
             "agent": always_allow_mcp_agent_with_server("assistant", "calc", &first_url),
-            "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+            "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
             "vault_ids": [vault_id],
         })),
     )
@@ -1171,7 +1171,7 @@ async fn published_agent_mcp_binding_takes_effect_without_session_inline_servers
         "/v1/sessions",
         Some(json!({
             "agent": "calc-agent",
-            "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+            "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
             "vault_ids": [vault_id]
         })),
     )
@@ -1222,7 +1222,7 @@ async fn missing_vault_credential_fails_initial_mcp_realization_loudly() {
         "/v1/sessions",
         Some(json!({
             "agent": always_allow_mcp_agent_with_server("assistant", "calc", &url),
-            "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+            "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
         })),
     )
     .await;
@@ -1294,7 +1294,7 @@ async fn create_mcp_session_response(
         "/v1/sessions",
         Some(json!({
             "agent": always_allow_mcp_agent_with_server("assistant", "calc", url),
-            "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+            "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
             "vault_ids": [vault_id],
         })),
     )
@@ -2167,7 +2167,7 @@ async fn create_published_mcp_session_response(
 ) -> (StatusCode, Value) {
     let mut body = json!({
         "agent": agent,
-        "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+        "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
     });
     if let Some(vault_id) = vault_id {
         body["vault_ids"] = json!([vault_id]);

@@ -10,7 +10,7 @@ fn profiled_request(
 ) -> Value {
     json!({
         "session_id": id, "mode": "work_unit", "agent_id": agent,
-        "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+        "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
         "repositories": [{ "remote_url": REMOTE, "mount_path": "/workspace/finalized",
             "credential": credential, "binding_id": "original-profiled-binding" }]
     })
@@ -174,7 +174,7 @@ async fn both_create_routes_pin_exact_credentials_and_profiled_drift_stays_after
         .with_vaults(vaults.clone()),
     );
     let ordinary = router(state.clone());
-    let profiled = profiled_router(state, "default");
+    let profiled = profiled_router(state.clone(), "default");
     let created = call(
         &ordinary,
         "POST",
@@ -186,6 +186,7 @@ async fn both_create_routes_pin_exact_credentials_and_profiled_drift_stays_after
     )
     .await
     .expect(StatusCode::OK);
+    state.reconcile_session_realizations().await;
     let original_id = created["id"].as_str().unwrap();
     let original = sessions.get(&SessionId::from(original_id)).await.unwrap();
     let awaken_session_configuration_contract::resource::ResolvedInputSource::Repository {
@@ -409,13 +410,14 @@ async fn failed_finalization_commits_no_root_or_lifecycle_fact_on_either_route()
         // NC: a root that is committed is visible to the same oracle, so a
         // root-before-finalization ordering cannot pass O1/O2.
         let created = call(
-            &router(state),
+            &router(state.clone()),
             "POST",
             "/v1/sessions",
             Some(json!({ "agent": "a" })),
         )
         .await
         .expect(StatusCode::OK);
+        state.reconcile_session_realizations().await;
         let committed = created["id"].as_str().expect("created id");
         assert_eq!(
             creation_effects(&sessions, committed).await,

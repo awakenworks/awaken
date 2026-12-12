@@ -38,7 +38,7 @@ async function main() {
   try {
     // --- echo: built-in toolset fold, empty everything else ---
     await withServer('echo', Number(process.env.E2E_PORT), async (client) => {
-      const s = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+      const s = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
       const ts = toolset(s);
       // The toolset carries a resolved `default_config` (required by the SDK): the
       // baseline every non-overridden tool inherits — enabled + auto-allow.
@@ -96,7 +96,7 @@ async function main() {
 
     // --- custom: a client tool appears as a `custom` tool definition ---
     await withServer('custom', Number(process.env.E2E_PORT), async (client) => {
-      const s = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+      const s = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
       toolset(s); // built-in toolset still present
       const custom = s.agent.tools.find((x) => x.type === 'custom');
       assert.ok(custom, `a custom tool is advertised in ${JSON.stringify(s.agent.tools)}`);
@@ -107,7 +107,7 @@ async function main() {
 
     // --- delegate: the roster becomes a coordinator multiagent object ---
     await withServer('delegate', Number(process.env.E2E_PORT), async (client) => {
-      const s = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+      const s = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
       assert.equal(s.agent.multiagent.type, 'coordinator');
       assert.ok(
         s.agent.multiagent.agents.some((agent) => agent.id === 'researcher'),

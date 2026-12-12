@@ -125,12 +125,16 @@ impl SessionCreationCommands {
         published_backend_ref: Option<&str>,
         mcp_targets: &[McpTarget],
     ) -> Result<ResolvedSessionEnvironment, RunError> {
-        let environment_id = requested_environment_id
-            .map(str::to_owned)
-            .or_else(|| published_environment.map(|binding| binding.environment_id.clone()))
-            .unwrap_or_else(|| {
-                awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID.to_string()
-            });
+        let environment_id = if let Some(requested) = requested_environment_id {
+            requested.to_owned()
+        } else if let Some(binding) = published_environment {
+            binding.environment_id.clone()
+        } else {
+            self.environment_projection
+                .default_environment_id()
+                .await
+                .map_err(|error| RunError::unavailable(error.to_string()))?
+        };
         let exact_publication = published_environment.filter(|binding| {
             requested_environment_id.is_none_or(|requested| requested == binding.environment_id)
         });

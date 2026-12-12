@@ -30,7 +30,7 @@ pub async fn check_grounding(
         app,
         "POST",
         "/v1/sessions",
-        json!({"agent":"zhike-grounding","environment_id":"env_local"}),
+        json!({"agent":"zhike-grounding","environment_id":"env_default"}),
     )
     .await;
     if !status.is_success() {

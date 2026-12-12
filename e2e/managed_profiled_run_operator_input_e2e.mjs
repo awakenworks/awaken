@@ -93,7 +93,7 @@ async function main() {
         session_id: '   ',
         mode: 'interactive',
         agent_id: agentId,
-        environment_id: 'env_local',
+        environment_id: 'env_default',
       });
       assert.equal(badCreate.status, 400, `blank session_id -> 400 (got ${badCreate.status})`);
 
@@ -101,7 +101,7 @@ async function main() {
         session_id: 'sesn_unknown_field',
         mode: 'interactive',
         agent_id: agentId,
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         extra_forbidden_field: true,
       });
       assert.equal(unknownField.status, 422, `unknown field -> 422 (got ${unknownField.status})`);
@@ -111,7 +111,7 @@ async function main() {
         session_id: profiledSessionId,
         mode: 'interactive',
         agent_id: agentId,
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         tools: askWriteTools,
       };
       const created = await api(base, 'POST', '/v1/awaken/sessions', createPayload);
@@ -132,7 +132,7 @@ async function main() {
         session_id: `${pendingSessionId}_prep`,
         mode: 'work_unit',
         agent_id: agentId,
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         request_initial_preparation: true,
       });
       assert.equal(prepRefused.status, 400, `local run-free prep refused (got ${prepRefused.status})`);
@@ -141,7 +141,7 @@ async function main() {
         session_id: pendingSessionId,
         mode: 'work_unit',
         agent_id: agentId,
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         request_initial_preparation: false,
       });
       assert.ok(
@@ -211,7 +211,7 @@ async function main() {
         session_id: releaseOnlyId,
         mode: 'work_unit',
         agent_id: agentId,
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         request_initial_preparation: false,
       });
       assert.ok(releaseOnlyCreated.status >= 200 && releaseOnlyCreated.status < 300);
@@ -585,7 +585,7 @@ async function main() {
         session_id: denySessionId,
         mode: 'interactive',
         agent_id: agentId,
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         tools: askWriteTools,
       });
       assert.ok(denySess.status >= 200 && denySess.status < 300);
@@ -674,7 +674,7 @@ async function main() {
         session_id: cancelOpSessionId,
         mode: 'interactive',
         agent_id: agentId,
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         tools: askWriteTools,
       });
       assert.ok(cancelOpSess.status >= 200 && cancelOpSess.status < 300);
@@ -743,7 +743,7 @@ async function main() {
         session_id: legacySessionId,
         mode: 'interactive',
         agent_id: agentId,
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         tools: askWriteTools,
       });
       assert.ok(legacySess.status >= 200 && legacySess.status < 300);
@@ -779,7 +779,7 @@ async function main() {
         session_id: max1SessionId,
         mode: 'interactive',
         agent_id: 'assistant-max1',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         tools: askWriteTools,
       });
       assert.ok(max1Sess.status >= 200 && max1Sess.status < 300, `P9 session failed: ${max1Sess.text}`);
@@ -876,7 +876,7 @@ async function main() {
       assert.ok(endedInput.status >= 400 && endedInput.status < 500, `P10b ended run input -> 4xx (got ${endedInput.status} ${endedInput.text})`);
       const emptySessRes = await api(base, 'POST', '/v1/sessions', {
         agent: 'assistant',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
       });
       assert.ok(emptySessRes.status >= 200 && emptySessRes.status < 300, `P10b empty session failed: ${emptySessRes.text}`);
       const emptyGet = await api(base, 'GET', `/v1/sessions/${emptySessRes.json.id}`);

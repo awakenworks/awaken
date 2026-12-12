@@ -214,7 +214,7 @@ async fn candidate_uses_committed_prefix_even_when_warm_progress_is_poisoned() {
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent": "coder", "environment_id": "env_local"
+                "agent": "coder", "environment_id": "env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,

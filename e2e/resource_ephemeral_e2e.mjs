@@ -130,7 +130,7 @@ async function main() {
     const heldFile = await upload(WORKSPACE, 'ephemeral session-held bytes');
     const heldSession = await json('POST', WORKSPACE, 'sessions', {
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
     });
     assert.equal(heldSession.status, 200, JSON.stringify(heldSession.body));
     assert.equal(

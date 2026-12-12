@@ -80,20 +80,30 @@ async fn retry_with_original_environment_revision_preserves_an_intervening_updat
 }
 
 #[tokio::test]
-async fn official_inventory_excludes_the_unregistered_execution_default() {
-    // Causes: C1 built-in / authored definition; C2 active / archived inventory;
-    // C3 list / retrieve / archive. Rules: built-in -> absent from either page,
-    // retrieve 404; authored -> immutable creation timestamp and string update
-    // timestamp through every projection. Filtering precedes pagination.
-    // Session use of env_local is owned by tests/session_environment.rs; this
-    // protocol distinction must not mutate the application definition/catalog.
+async fn official_inventory_includes_the_seeded_default_cloud_environment() {
+    // Causes: C1 seeded default Cloud Environment / authored definition; C2 active / archived inventory;
+    // C3 list / retrieve / archive. Rules: env_default is a real persisted Cloud Environment with
+    // durable timestamps, visible in list and retrievable (200), protected from archive while default (409),
+    // and legacy env_local is absent (404).
     let app = app();
     for suffix in ["", "?include_archived=true"] {
         let page = call(&app, "GET", &format!("/v1/environments{suffix}"), None)
             .await
             .expect(StatusCode::OK);
-        assert!(page["data"].as_array().unwrap().is_empty());
+        let data = page["data"].as_array().unwrap();
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0]["id"], "env_default");
+        assert_eq!(data[0]["config"]["type"], "cloud");
     }
+    let default_env = call(&app, "GET", "/v1/environments/env_default", None)
+        .await
+        .expect(StatusCode::OK);
+    assert_eq!(default_env["id"], "env_default");
+    assert_eq!(default_env["config"]["type"], "cloud");
+    assert!(default_env["created_at"].is_string());
+    call(&app, "POST", "/v1/environments/env_default/archive", None)
+        .await
+        .expect(StatusCode::CONFLICT);
     call(&app, "GET", "/v1/environments/env_local", None)
         .await
         .expect(StatusCode::NOT_FOUND);
@@ -105,12 +115,15 @@ async fn official_inventory_excludes_the_unregistered_execution_default() {
     )
     .await
     .expect(StatusCode::OK);
+    assert_eq!(
+        created["config"]["type"], "cloud",
+        "omitted config defaults to cloud"
+    );
     let id = created["id"].as_str().unwrap();
     let page = call(&app, "GET", "/v1/environments?limit=1", None)
         .await
         .expect(StatusCode::OK);
     assert_eq!(page["data"].as_array().unwrap().len(), 1);
-    assert_eq!(page["data"][0]["id"], id);
     let retrieved = call(&app, "GET", &format!("/v1/environments/{id}"), None)
         .await
         .expect(StatusCode::OK);
@@ -125,18 +138,111 @@ async fn official_inventory_excludes_the_unregistered_execution_default() {
     let all = call(&app, "GET", "/v1/environments?include_archived=true", None)
         .await
         .expect(StatusCode::OK);
-    assert_eq!(all["data"].as_array().unwrap().len(), 1);
-    for wire in [
-        &created,
-        &page["data"][0],
-        &retrieved,
-        &archived,
-        &all["data"][0],
-    ] {
+    assert_eq!(all["data"].as_array().unwrap().len(), 2);
+    let archived_row = all["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id)
+        .unwrap();
+    for wire in [&created, &retrieved, &archived, archived_row] {
         assert!(wire["created_at"].is_string());
         assert!(wire["updated_at"].is_string());
         assert_eq!(wire["created_at"], created["created_at"]);
     }
+}
+
+#[tokio::test]
+async fn default_environment_delete_protection_update_and_cursor_pagination() {
+    let app = app();
+
+    // DELETE /v1/environments/{active_default} is protected with 409 just like POST .../archive.
+    call(&app, "DELETE", "/v1/environments/env_default", None)
+        .await
+        .expect(StatusCode::CONFLICT);
+
+    // Updating env_default in-place succeeds and advances its ETag/revision.
+    let before = app
+        .clone()
+        .oneshot(
+            Request::get("/v1/environments/env_default")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let etag_v1 = before.headers()["etag"].clone();
+    let updated = call(
+        &app,
+        "POST",
+        "/v1/environments/env_default",
+        Some(json!({
+            "name": "Workspace Default",
+            "description": "Customized cloud default"
+        })),
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(updated["id"], "env_default");
+    assert_eq!(updated["name"], "Workspace Default");
+    assert_eq!(updated["description"], "Customized cloud default");
+    assert_eq!(updated["config"]["type"], "cloud");
+    let after = app
+        .clone()
+        .oneshot(
+            Request::get("/v1/environments/env_default")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(after.headers()["etag"], etag_v1);
+
+    // Cursor pagination walks env_default and subsequent authored environments with zero skips or duplicates.
+    let env_a = call(
+        &app,
+        "POST",
+        "/v1/environments",
+        Some(json!({ "name": "alpha" })),
+    )
+    .await
+    .expect(StatusCode::OK);
+    let env_b = call(
+        &app,
+        "POST",
+        "/v1/environments",
+        Some(json!({ "name": "beta" })),
+    )
+    .await
+    .expect(StatusCode::OK);
+
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let uri = match &cursor {
+            Some(page) => format!("/v1/environments?limit=1&page={page}"),
+            None => "/v1/environments?limit=1".to_string(),
+        };
+        let page = call(&app, "GET", &uri, None).await.expect(StatusCode::OK);
+        let rows = page["data"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        seen.push(rows[0]["id"].as_str().unwrap().to_string());
+        match page["next_page"].as_str() {
+            Some(next) => cursor = Some(next.to_string()),
+            None => break,
+        }
+        assert!(seen.len() <= 5, "cursor pagination must terminate");
+    }
+    let expected: std::collections::BTreeSet<String> = [
+        "env_default".to_string(),
+        env_a["id"].as_str().unwrap().to_string(),
+        env_b["id"].as_str().unwrap().to_string(),
+    ]
+    .into_iter()
+    .collect();
+    let seen_set: std::collections::BTreeSet<String> = seen.iter().cloned().collect();
+    assert_eq!(seen.len(), 3, "no duplicate rows across pages: {seen:?}");
+    assert_eq!(seen_set, expected, "every environment visited exactly once");
 }
 
 async fn call(
@@ -175,7 +281,7 @@ async fn make_env(app: &Router) -> String {
         app,
         "POST",
         "/v1/environments",
-        Some(json!({ "name": "prod" })),
+        Some(json!({ "name": "prod", "config": { "type": "self_hosted" } })),
     )
     .await
     .expect(StatusCode::OK);
@@ -428,9 +534,16 @@ async fn environment_config_admission_follows_the_official_union_decision_table(
     let page = call(&app, "GET", "/v1/environments", None)
         .await
         .expect(StatusCode::OK);
-    assert!(
-        page["data"].as_array().unwrap().is_empty(),
-        "A3-A5 persist no authored Environment; the built-in is an execution default"
+    let ids: Vec<&str> = page["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![awaken_environment_contract::DEFAULT_ENVIRONMENT_ID],
+        "A3-A5 persist no authored Environment beyond the seeded default"
     );
 
     let cloud = call(
@@ -1072,8 +1185,16 @@ async fn independent_postgres_coordinators_observe_shutdown_and_claim_only_once(
     );
     let catalog =
         Arc::new(awaken_executable_environment_catalog::ExecutableEnvironmentCatalog::new());
+    let mut self_hosted_item = awaken_environment_application::default_environment_template();
+    self_hosted_item.id = "env_self_hosted_shutdown".into();
+    self_hosted_item.config = awaken_environment_contract::EnvironmentConfig::SelfHosted;
     catalog
-        .install_seed(awaken_environment_application::default_environment_registration())
+        .install_seed(
+            awaken_executable_environment_contract::ExecutableEnvironmentRegistration::new(
+                self_hosted_item,
+                None,
+            ),
+        )
         .unwrap();
     let first = awaken_environment_application::execution::EnvironmentExecutionApplication::new(
         a.clone(),
@@ -1088,17 +1209,17 @@ async fn independent_postgres_coordinators_observe_shutdown_and_claim_only_once(
     let second = app(&second);
     let work = a
         .enqueue_session(
-            "env_local",
+            "env_self_hosted_shutdown",
             &awaken_session_types::SessionId::from("shutdown-http"),
         )
         .await
         .unwrap();
-    let poll = "/v1/environments/env_local/work/poll";
+    let poll = "/v1/environments/env_self_hosted_shutdown/work/poll";
     assert_eq!(
         call(&first, "GET", poll, None).await.expect(StatusCode::OK)["id"],
         work
     );
-    let uri = format!("/v1/environments/env_local/work/{work}");
+    let uri = format!("/v1/environments/env_self_hosted_shutdown/work/{work}");
     let request = call(&first, "POST", &format!("{uri}/stop"), Some(json!({})))
         .await
         .expect(StatusCode::OK);
@@ -1110,7 +1231,7 @@ async fn independent_postgres_coordinators_observe_shutdown_and_claim_only_once(
     assert_eq!(heartbeat["lease_extended"], false);
     let next = a
         .enqueue_session(
-            "env_local",
+            "env_self_hosted_shutdown",
             &awaken_session_types::SessionId::from("next-http"),
         )
         .await
@@ -1360,12 +1481,28 @@ async fn executable_registration_seeds_work_only_for_self_hosted_environments() 
 async fn environment_crud_and_work_lifecycle() {
     let app = app();
 
-    // Create — config defaults to self_hosted; a healthcheck work item is seeded.
+    // Create with omitted config — defaults to cloud (Anthropic Managed Agents parity).
+    let default_cloud = call(
+        &app,
+        "POST",
+        "/v1/environments",
+        Some(json!({ "name": "default-cloud" })),
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(default_cloud["type"], "environment");
+    assert_eq!(default_cloud["config"]["type"], "cloud");
+    assert_eq!(
+        default_cloud["config"]["networking"]["type"],
+        "unrestricted"
+    );
+
+    // Create explicit self_hosted environment — a healthcheck work item is seeded.
     let env = call(
         &app,
         "POST",
         "/v1/environments",
-        Some(json!({ "name": "prod" })),
+        Some(json!({ "name": "prod", "config": { "type": "self_hosted" } })),
     )
     .await
     .expect(StatusCode::OK);
@@ -1491,7 +1628,14 @@ async fn environment_crud_and_work_lifecycle() {
     let page = call(&app, "GET", "/v1/environments", None)
         .await
         .expect(StatusCode::OK);
-    assert_eq!(page["data"].as_array().unwrap()[0]["id"], id);
+    let listed_ids: Vec<&str> = page["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert!(listed_ids.contains(&id.as_str()));
+    assert!(listed_ids.contains(&awaken_environment_contract::DEFAULT_ENVIRONMENT_ID));
     let arch = call(
         &app,
         "POST",

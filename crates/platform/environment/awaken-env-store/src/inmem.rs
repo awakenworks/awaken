@@ -15,10 +15,10 @@ use async_trait::async_trait;
 #[cfg(test)]
 use awaken_environment_contract::EnvironmentConfig;
 use awaken_environment_contract::{
-    CreateEnvironmentCommand, CreateEnvironmentError, CreateEnvironmentOutcome, EnvItem, EnvUpdate,
-    EnvironmentDefinitionQueries, EnvironmentDefinitionStore, EnvironmentRegistrationIntent,
-    EnvironmentRegistrationIntentFilter, EnvironmentRegistrationOutbox, EnvironmentRevision,
-    EnvironmentStoreError,
+    CreateEnvironmentCommand, CreateEnvironmentError, CreateEnvironmentOutcome,
+    DefaultEnvironmentSelection, EnvItem, EnvUpdate, EnvironmentDefinitionQueries,
+    EnvironmentDefinitionStore, EnvironmentRegistrationIntent, EnvironmentRegistrationIntentFilter,
+    EnvironmentRegistrationOutbox, EnvironmentRevision, EnvironmentStoreError, SeedEnvironment,
 };
 
 use awaken_sync::{InvariantLock, LeafLock};
@@ -40,6 +40,7 @@ struct InMemoryEnvRegistryState {
     revisions: BTreeMap<(String, EnvironmentRevision), EnvItem>,
     commands: BTreeMap<String, (String, String)>,
     intents: BTreeMap<(String, EnvironmentRevision), EnvironmentRegistrationIntent>,
+    default_environment: Option<DefaultEnvironmentSelection>,
     seq: u64,
 }
 
@@ -65,6 +66,50 @@ impl InMemoryEnvRegistry {
     #[must_use]
     pub fn registration_intent_filters(&self) -> Vec<EnvironmentRegistrationIntentFilter> {
         self.intent_filters.lock().clone()
+    }
+
+    /// Synchronous seed helper for test fixtures that construct an in-memory
+    /// registry outside an async context.
+    pub fn seed_sync(&self, seed: SeedEnvironment) -> Result<EnvItem, EnvironmentStoreError> {
+        seed.config.validate()?;
+        let committed_at = self.clock.observed_at();
+        let mut state = self.state()?;
+        let item = if let Some(existing) = state.envs.get(&seed.id).cloned() {
+            existing
+        } else {
+            let item = EnvItem {
+                id: seed.id.clone(),
+                revision: EnvironmentRevision(1),
+                name: seed.name,
+                description: seed.description,
+                metadata: seed.metadata,
+                scope: seed.scope,
+                config: seed.config,
+                sandbox_policy: seed.sandbox_policy,
+                created_at: Some(committed_at.clone()),
+                updated_at: Some(committed_at),
+                archived_at: None,
+            };
+            state.envs.insert(item.id.clone(), item.clone());
+            state
+                .revisions
+                .insert((item.id.clone(), item.revision), item.clone());
+            state.intents.insert(
+                (item.id.clone(), item.revision),
+                EnvironmentRegistrationIntent::for_item(&item),
+            );
+            item
+        };
+        if seed.set_as_default_if_unset
+            && state.default_environment.is_none()
+            && item.archived_at.is_none()
+        {
+            state.default_environment = Some(DefaultEnvironmentSelection {
+                environment_id: item.id.clone(),
+                revision: EnvironmentRevision(1),
+            });
+        }
+        Ok(item)
     }
 
     fn state(
@@ -110,6 +155,12 @@ impl EnvironmentDefinitionQueries for InMemoryEnvRegistry {
 
     async fn exists(&self, id: &str) -> Result<bool, EnvironmentStoreError> {
         Ok(self.state()?.envs.contains_key(id))
+    }
+
+    async fn default_environment(
+        &self,
+    ) -> Result<Option<DefaultEnvironmentSelection>, EnvironmentStoreError> {
+        Ok(self.state()?.default_environment.clone())
     }
 }
 
@@ -226,6 +277,13 @@ impl EnvironmentDefinitionStore for InMemoryEnvRegistry {
     async fn archive(&self, id: &str) -> Result<Option<EnvItem>, EnvironmentStoreError> {
         let committed_at = self.clock.observed_at();
         let mut state = self.state()?;
+        if state
+            .default_environment
+            .as_ref()
+            .is_some_and(|selection| selection.environment_id == id)
+        {
+            return Err(EnvironmentStoreError::DefaultEnvironmentProtected);
+        }
         let Some(item) = state.envs.get_mut(id) else {
             return Ok(None);
         };
@@ -250,6 +308,83 @@ impl EnvironmentDefinitionStore for InMemoryEnvRegistry {
             EnvironmentRegistrationIntent::for_item(&item),
         );
         Ok(Some(item))
+    }
+
+    async fn ensure_seeded(&self, seed: SeedEnvironment) -> Result<EnvItem, EnvironmentStoreError> {
+        seed.config.validate()?;
+        let committed_at = self.clock.observed_at();
+        let mut state = self.state()?;
+        let item = if let Some(existing) = state.envs.get(&seed.id).cloned() {
+            existing
+        } else {
+            let item = EnvItem {
+                id: seed.id.clone(),
+                revision: EnvironmentRevision(1),
+                name: seed.name,
+                description: seed.description,
+                metadata: seed.metadata,
+                scope: seed.scope,
+                config: seed.config,
+                sandbox_policy: seed.sandbox_policy,
+                created_at: Some(committed_at.clone()),
+                updated_at: Some(committed_at),
+                archived_at: None,
+            };
+            state.envs.insert(item.id.clone(), item.clone());
+            state
+                .revisions
+                .insert((item.id.clone(), item.revision), item.clone());
+            state.intents.insert(
+                (item.id.clone(), item.revision),
+                EnvironmentRegistrationIntent::for_item(&item),
+            );
+            item
+        };
+        if seed.set_as_default_if_unset
+            && state.default_environment.is_none()
+            && item.archived_at.is_none()
+        {
+            state.default_environment = Some(DefaultEnvironmentSelection {
+                environment_id: item.id.clone(),
+                revision: EnvironmentRevision(1),
+            });
+        }
+        Ok(item)
+    }
+
+    async fn set_default_environment(
+        &self,
+        environment_id: &str,
+    ) -> Result<DefaultEnvironmentSelection, EnvironmentStoreError> {
+        let mut state = self.state()?;
+        let item = state
+            .envs
+            .get(environment_id)
+            .ok_or(EnvironmentStoreError::DefaultEnvironmentNotFound)?;
+        if item.archived_at.is_some() {
+            return Err(EnvironmentStoreError::DefaultEnvironmentArchived);
+        }
+        if let Some(current) = &state.default_environment
+            && current.environment_id == environment_id
+        {
+            return Ok(current.clone());
+        }
+        let next_revision = match &state.default_environment {
+            Some(current) => EnvironmentRevision(
+                current
+                    .revision
+                    .0
+                    .checked_add(1)
+                    .ok_or(EnvironmentStoreError::RevisionExhausted)?,
+            ),
+            None => EnvironmentRevision(1),
+        };
+        let selection = DefaultEnvironmentSelection {
+            environment_id: environment_id.to_owned(),
+            revision: next_revision,
+        };
+        state.default_environment = Some(selection.clone());
+        Ok(selection)
     }
 }
 

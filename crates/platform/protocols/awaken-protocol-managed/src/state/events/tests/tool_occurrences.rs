@@ -17,7 +17,7 @@ async fn wire_tool_identity_and_permission_use_the_exact_selected_message_or_pen
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent": "coder", "environment_id": "env_local"
+                "agent": "coder", "environment_id": "env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
@@ -241,7 +241,7 @@ async fn client_result_index_is_occurrence_exact_when_runtime_call_ids_repeat() 
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent": "coder", "environment_id": "env_local"
+                "agent": "coder", "environment_id": "env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
@@ -388,7 +388,7 @@ async fn overlapping_reused_calls_keep_exact_result_sources_and_families_after_r
         let session = warm
             .create_session(
                 serde_json::from_value(serde_json::json!({
-                    "agent":"coder", "environment_id":"env_local"
+                    "agent":"coder", "environment_id":"env_default"
                 }))
                 .unwrap(),
                 awaken_tenancy::DEFAULT_WORKSPACE_ID,
@@ -557,7 +557,7 @@ async fn historical_idle_keeps_exact_tool_sources_across_two_runs() {
         let session = warm
             .create_session(
                 serde_json::from_value(serde_json::json!({
-                    "agent":"coder", "environment_id":"env_local"
+                    "agent":"coder", "environment_id":"env_default"
                 }))
                 .unwrap(),
                 awaken_tenancy::DEFAULT_WORKSPACE_ID,

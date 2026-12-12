@@ -46,7 +46,7 @@ mod tests {
         // corrupt authored row must fail, never be silently dropped or given
         // fabricated time. The route separately excludes the built-in default.
         for (created, updated) in [(false, false), (true, false), (false, true), (true, true)] {
-            let mut item = awaken_environment_application::builtin_local_environment();
+            let mut item = awaken_environment_application::default_environment_template();
             item.id = "env_authored".into();
             item.created_at = created.then(|| "2026-09-22T00:00:00Z".into());
             item.updated_at = updated.then(|| "2026-09-22T01:00:00Z".into());

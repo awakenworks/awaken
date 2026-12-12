@@ -83,13 +83,13 @@ async function main(): Promise<void> {
     const serverB: McpServer = { name: 'calc', type: 'url', url: fixtureB.url };
     const session = await client.beta.sessions.create({
       agent: alwaysAllowMcpAgent('assistant', [serverA]),
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       vault_ids: [vault.id],
       betas: BETAS,
     });
     const emptySession = await client.beta.sessions.create({
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     });
     const replaced = await update(client, session.id, [serverB], 'persisted-swap-b');
@@ -216,7 +216,7 @@ async function main(): Promise<void> {
       const originalServers: McpServer[] = names.map((name, index) => ({ name, type: 'url', url: oldFixtures[index].url }));
       const desired: McpServer[] = names.slice(0, count).map((name, index) => ({ name, type: 'url', url: newFixtures[index].url }));
       const candidate = await client.beta.sessions.create({
-        agent: alwaysAllowMcpAgent('assistant', originalServers), environment_id: 'env_local', vault_ids: [caseVault.id], betas: BETAS,
+        agent: alwaysAllowMcpAgent('assistant', originalServers), environment_id: 'env_default', vault_ids: [caseVault.id], betas: BETAS,
       });
       fs.rmSync(tracePath, { force: true });
       fs.rmSync(markerPath, { force: true });
@@ -374,7 +374,7 @@ async function verifyInterruptedInitialize(): Promise<void> {
     const desired: McpServer[] = [{ ...initial, url: interruptedFixture.url }];
     const session = await client.beta.sessions.create({
       agent: alwaysAllowMcpAgent('assistant', [initial]),
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       vault_ids: [vault.id],
       betas: BETAS,
     });

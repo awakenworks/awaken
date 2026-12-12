@@ -53,7 +53,7 @@ export async function verifyAgentResources({ client, request, temp, runtime, res
   // identity; C5 Worker restart BEFORE Session release. E1 actual file I/O follows rendered
   // paths; E2 concurrent distinct writes persist; E3 remote Git is unchanged;
   // E4 restart retains both writes. Rules R1=C1+C2+C3=>E1; R2=R1+C4=>E2+E3;
-  // R3=R2+C5=>E4. Cloud+TrustedHost and invalid policy => reject before Session.
+  // R3=R2+C5=>E4. SelfHosted+TrustedHost and invalid policy => reject before Session.
   // The live adapter and deterministic peer run this SAME mission and oracle.
   // R4 independent random File/Memory/Repo bytes + exact HEAD must ALL contribute
   // to the output; apply the exported patch to a fresh checkout as a separate
@@ -95,12 +95,13 @@ export async function verifyAgentResources({ client, request, temp, runtime, res
   }, 201);
   const environment = await api('POST', '/v1/awaken/environments', {
     command_id: 'resource-host-create', name: 'Resource host',
-    config: { type: 'self_hosted' }, sandbox_policy: { policy_id: 'resource-host', version: 1 },
+    config: { type: 'cloud', networking: { type: 'unrestricted' }, packages: {} },
+    sandbox_policy: { policy_id: 'resource-host', version: 1 },
   }, 201);
   assert.deepEqual(environment.sandbox_policy, { policy_id: 'resource-host', version: 1 });
   if (trustedHost) await api('POST', '/v1/awaken/environments', {
-    command_id: 'reject-cloud-host', name: 'Rejected cloud',
-    config: { type: 'cloud', networking: { type: 'unrestricted' }, packages: {} },
+    command_id: 'reject-self-hosted-host', name: 'Rejected self-hosted',
+    config: { type: 'self_hosted' },
     sandbox_policy: { policy_id: 'resource-host', version: 1 },
   }, 422);
   await api('POST', '/v1/awaken/sandbox-execution-policies', {

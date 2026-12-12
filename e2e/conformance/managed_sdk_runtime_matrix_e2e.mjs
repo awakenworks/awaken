@@ -50,7 +50,7 @@ async function exerciseResponseContext(baseURL, clientSpec) {
     // anchor executes it, so a header renamed or dropped by composition fails.
     const created = await client.beta.sessions.create({
       agent: 'native-assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     }).withResponse();
     session = created.data;
@@ -113,7 +113,7 @@ async function exerciseCell(baseURL, runtime, creatorSpec, operatorSpec, creator
   const agent = runtime === 'acp' ? 'acp-agent' : 'native-assistant';
   const session = await creator.beta.sessions.create({
     agent,
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     betas: BETAS,
   });
   try {

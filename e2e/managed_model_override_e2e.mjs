@@ -17,7 +17,7 @@ import { startCalcFixture } from './fixtures/mcp_calc_fixture.mjs';
 
 const BETAS = ['managed-agents-2026-04-01'];
 const PORT = Number(process.env.E2E_PORT) || 38166;
-const ENVIRONMENT_ID = 'env_local';
+const ENVIRONMENT_ID = 'env_default';
 
 async function main() {
   const fixture = await startCalcFixture('unused-anonymous-token', { allowAnonymous: true }); // awaken-allow(secret):

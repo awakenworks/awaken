@@ -62,7 +62,7 @@ async function main() {
     // ticket T in the thread's queue.
     const session = await client.beta.sessions.create({
       agent: managedAgentWithAlwaysAskTools(['write']),
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     });
     const T = session.id;

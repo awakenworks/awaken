@@ -20,7 +20,7 @@ async function main() {
     // The runtime presents the WRONG key -> the upstream answers 401 (not retryable).
     await withServer('real', Number(process.env.E2E_PORT), async (base) => {
       const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: base });
-      const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+      const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
       let sendError = null;
       let receiptId;
       try {

@@ -121,7 +121,7 @@ fn agent_session_events_files_memory_and_dream_share_one_runtime_and_data_plane(
             "/v1/sessions",
             Some(json!({
                 "agent": "assistant",
-                "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+                "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
             })),
         )
         .await;

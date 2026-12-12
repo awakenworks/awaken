@@ -14,13 +14,13 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Link, useParams } from "react-router";
 import { Modal, Pill, SelectField, TechnicalId, TextAreaField, TextField, useConfirm, useToast } from "../components/ui";
-import { api, BUILTIN_LOCAL_ENVIRONMENT_ID, ws } from "../lib/api/client";
+import { api, DEFAULT_ENVIRONMENT_ID, ws } from "../lib/api/client";
 import type { AgentConfigList, CursorPage, Deployment, DeploymentRun, Page } from "../lib/api/types";
 import { useApp, type Locale } from "../lib/app-state";
 import { localeTag } from "../lib/format";
 import { authoredAgents } from "../lib/visible-agents";
 import { dateTimeLabel, entityDisplayName, identifierLabel } from "../lib/presentation";
-import { sessionEnvironmentAvailable, useSessionEnvironments } from "../lib/session-environments";
+import { sessionEnvironmentAvailable, useDefaultEnvironment, useSessionEnvironments } from "../lib/session-environments";
 import SessionEnvironmentPicker from "../components/session/SessionEnvironmentPicker";
 import { PageNextStep } from "../components/app/PageIntentHeader";
 
@@ -79,7 +79,10 @@ function CreateModal({ onClose }: { onClose: () => void }) {
   const qc = useQueryClient();
   const [name, setName] = useState("");
   const [agentId, setAgentId] = useState("");
-  const [envId, setEnvId] = useState(BUILTIN_LOCAL_ENVIRONMENT_ID);
+  const defaultEnv = useDefaultEnvironment();
+  const defaultEnvironmentId = defaultEnv.data?.environment_id ?? DEFAULT_ENVIRONMENT_ID;
+  const [selectedEnvId, setSelectedEnvId] = useState<string | null>(null);
+  const envId = selectedEnvId ?? defaultEnvironmentId;
   const [expression, setExpression] = useState("0 20 * * 5");
   const [timezone, setTimezone] = useState("UTC");
   const [message, setMessage] = useState("Run the scheduled task.");
@@ -125,7 +128,7 @@ function CreateModal({ onClose }: { onClose: () => void }) {
               </option>
             ))}
         </SelectField>
-        <SessionEnvironmentPicker value={envId} onChange={setEnvId} environments={envs.data?.data}
+        <SessionEnvironmentPicker value={envId} onChange={setSelectedEnvId} environments={envs.data?.data}
           disabled={create.isPending} error={envs.error instanceof Error ? envs.error : null}
           onRetry={() => void envs.refetch()} />
         <div className="ui-field">
@@ -153,7 +156,7 @@ function CreateModal({ onClose }: { onClose: () => void }) {
           <Button onClick={onClose}>
             {uiText("Cancel")}
           </Button>
-          <Button variant="primary" disabled={create.isPending || !agentId || !sessionEnvironmentAvailable(envId, envs.data?.data)} onClick={() => create.mutate()}>
+          <Button variant="primary" disabled={create.isPending || !agentId || !sessionEnvironmentAvailable(envId, envs.data?.data, defaultEnvironmentId)} onClick={() => create.mutate()}>
             {uiText("Create")}
           </Button>
         </div>

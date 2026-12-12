@@ -94,7 +94,7 @@ async function main() {
     // its own Namespace/Container substrate matrix.
     const session = await client.beta.sessions.create({
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       resources: [
         { type: 'memory_store', memory_store_id: mem.id },
         { type: 'github_repository', url: bare, mount_path: '/workspace/repo' },
@@ -174,7 +174,7 @@ async function main() {
     // Decision F1 C1+C2+C3=>E1+E2+E3+E4; F2 F1+C4=>the same effects still hold.
     const repoSession = await client.beta.sessions.create({
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       resources: [{ type: 'github_repository', url: `${TMP}/no-such-repo.git`, mount_path: '/workspace/repo' }],
       betas: BETAS,
     });

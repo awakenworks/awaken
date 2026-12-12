@@ -5,7 +5,7 @@ import { Button, InlineNotice, JsonInspector } from "@awaken/ui";
 import type { ReactNode } from "react";
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import type { AgentConfig, Environment, InputBinding, ValidationIssue } from "../../lib/api/types";
-import { BUILTIN_LOCAL_ENVIRONMENT_ID } from "../../lib/api/client";
+import { DEFAULT_ENVIRONMENT_ID } from "../../lib/api/client";
 import { modelSelectionLabel } from "../../lib/agent-model-selection";
 import { agentToolPolicyLabel } from "../../lib/agent-toolsets";
 import type { ContextRow } from "../ui/ContextPanel";
@@ -59,7 +59,7 @@ export function agentContextRows(facts: AgentContextFacts): ContextRow[] {
       onOpen: () => facts.openSection("knowledge"), status: facts.resourcesFailed ? "attention" : undefined },
     ...(run ? [
       { id: "environment", label: uiText("Run Environment"),
-        value: run.environmentId === BUILTIN_LOCAL_ENVIRONMENT_ID ? uiText("Local default") : run.environment?.name ?? run.environmentId,
+        value: run.environmentId === DEFAULT_ENVIRONMENT_ID ? uiText("Local default") : run.environment?.name ?? run.environmentId,
         onOpen: () => facts.openRunDrawer("environment"), status: run.environmentAvailable === false ? "attention" as const : undefined,
         detail: uiText("for trial and first runs") },
       { id: "secrets", label: uiText("Required secrets"),

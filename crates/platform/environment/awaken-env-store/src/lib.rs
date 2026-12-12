@@ -9,11 +9,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use awaken_environment_contract::{
-    CreateEnvironmentCommand, CreateEnvironmentError, CreateEnvironmentOutcome, EnvItem, EnvUpdate,
-    EnvironmentConfig, EnvironmentDefinitionQueries, EnvironmentDefinitionStore,
-    EnvironmentRegistrationIntent, EnvironmentRegistrationIntentFilter,
-    EnvironmentRegistrationOperation, EnvironmentRegistrationOutbox, EnvironmentRevision,
-    EnvironmentSandboxPolicyRef, EnvironmentStoreError,
+    CreateEnvironmentCommand, CreateEnvironmentError, CreateEnvironmentOutcome,
+    DefaultEnvironmentSelection, EnvItem, EnvUpdate, EnvironmentConfig,
+    EnvironmentDefinitionQueries, EnvironmentDefinitionStore, EnvironmentRegistrationIntent,
+    EnvironmentRegistrationIntentFilter, EnvironmentRegistrationOperation,
+    EnvironmentRegistrationOutbox, EnvironmentRevision, EnvironmentSandboxPolicyRef,
+    EnvironmentStoreError, SeedEnvironment,
 };
 use awaken_scoped_migration::sqlite::SqliteMigrationRunner;
 use awaken_scoped_migration::{Migration, MigrationBundle, MigrationError};
@@ -130,6 +131,15 @@ fn env_bundle() -> Result<MigrationBundle, MigrationError> {
             )?,
             observation_columns(11, "env")?,
             observation_columns(12, "revision")?,
+            Migration::new(
+                13,
+                "configurable default Environment pointer",
+                "CREATE TABLE {prefix}_default_environment (\
+                 slot       TEXT PRIMARY KEY, \
+                 env_id     TEXT NOT NULL REFERENCES {prefix}_env(env_id), \
+                 revision   BIGINT NOT NULL DEFAULT 1, \
+                 updated_at TEXT NOT NULL)",
+            )?,
         ],
     )
 }
@@ -466,6 +476,26 @@ impl EnvironmentDefinitionQueries for SqliteEnvRegistry {
     async fn exists(&self, id: &str) -> Result<bool, EnvironmentStoreError> {
         Ok(self.get(id).await?.is_some())
     }
+
+    async fn default_environment(
+        &self,
+    ) -> Result<Option<DefaultEnvironmentSelection>, EnvironmentStoreError> {
+        let row: Option<(String, i64)> = sqlx::query_as(
+            "SELECT env_id, revision FROM env_registry_default_environment WHERE slot = 'default'",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(environment_store)?;
+        row.map(|(environment_id, revision)| {
+            Ok(DefaultEnvironmentSelection {
+                environment_id,
+                revision: EnvironmentRevision(u64::try_from(revision).map_err(|_| {
+                    EnvironmentStoreError::Backend("invalid default Environment revision".into())
+                })?),
+            })
+        })
+        .transpose()
+    }
 }
 
 async fn committed_create_result(
@@ -649,6 +679,15 @@ impl EnvironmentDefinitionStore for SqliteEnvRegistry {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(environment_store)?;
+        let current_default: Option<String> = sqlx::query_scalar(
+            "SELECT env_id FROM env_registry_default_environment WHERE slot = 'default'",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(environment_store)?;
+        if current_default.as_deref() == Some(id) {
+            return Err(EnvironmentStoreError::DefaultEnvironmentProtected);
+        }
         let Some(mut item) = Self::read(&mut tx, id).await? else {
             return Ok(None);
         };
@@ -677,6 +716,150 @@ impl EnvironmentDefinitionStore for SqliteEnvRegistry {
         Self::insert_registration_intent(&mut tx, &item).await?;
         tx.commit().await.map_err(environment_store)?;
         Ok(Some(item))
+    }
+
+    async fn ensure_seeded(&self, seed: SeedEnvironment) -> Result<EnvItem, EnvironmentStoreError> {
+        seed.config.validate()?;
+        let committed_at = self.clock.observed_at();
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(environment_store)?;
+        let item = if let Some(existing) = Self::read(&mut tx, &seed.id).await? {
+            existing
+        } else {
+            let item = EnvItem {
+                id: seed.id.clone(),
+                revision: EnvironmentRevision(1),
+                name: seed.name,
+                description: seed.description,
+                metadata: seed.metadata,
+                scope: seed.scope,
+                config: seed.config,
+                sandbox_policy: seed.sandbox_policy,
+                created_at: Some(committed_at.clone()),
+                updated_at: Some(committed_at.clone()),
+                archived_at: None,
+            };
+            sqlx::query(
+                "INSERT INTO env_registry_env \
+                    (env_id, seq, name, description, metadata_json, config_json, scope, sandbox_policy_json, created_at, updated_at) \
+                 VALUES (?1, -1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+            )
+            .bind(&item.id)
+            .bind(&item.name)
+            .bind(encode_description(&item.description))
+            .bind(metadata_str(&item.metadata)?)
+            .bind(config_str(&item.config)?)
+            .bind(&item.scope)
+            .bind(sandbox_policy_str(&item.sandbox_policy)?)
+            .bind(&committed_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(environment_store)?;
+            Self::insert_revision(&mut tx, &item).await?;
+            Self::insert_registration_intent(&mut tx, &item).await?;
+            item
+        };
+        if seed.set_as_default_if_unset && item.archived_at.is_none() {
+            let current_default: Option<String> = sqlx::query_scalar(
+                "SELECT env_id FROM env_registry_default_environment WHERE slot = 'default'",
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(environment_store)?;
+            if current_default.is_none() {
+                sqlx::query(
+                    "INSERT INTO env_registry_default_environment (slot, env_id, revision, updated_at) \
+                     VALUES ('default', ?1, 1, ?2)",
+                )
+                .bind(&item.id)
+                .bind(&committed_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(environment_store)?;
+            }
+        }
+        tx.commit().await.map_err(environment_store)?;
+        Ok(item)
+    }
+
+    async fn set_default_environment(
+        &self,
+        environment_id: &str,
+    ) -> Result<DefaultEnvironmentSelection, EnvironmentStoreError> {
+        let committed_at = self.clock.observed_at();
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(environment_store)?;
+        let item = Self::read(&mut tx, environment_id)
+            .await?
+            .ok_or(EnvironmentStoreError::DefaultEnvironmentNotFound)?;
+        if item.archived_at.is_some() {
+            return Err(EnvironmentStoreError::DefaultEnvironmentArchived);
+        }
+        let current: Option<(String, i64)> = sqlx::query_as(
+            "SELECT env_id, revision FROM env_registry_default_environment WHERE slot = 'default'",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(environment_store)?;
+        let selection = match current {
+            Some((existing_id, existing_rev)) if existing_id == environment_id => {
+                DefaultEnvironmentSelection {
+                    environment_id: existing_id,
+                    revision: EnvironmentRevision(u64::try_from(existing_rev).map_err(|_| {
+                        EnvironmentStoreError::Backend(
+                            "invalid default Environment revision".into(),
+                        )
+                    })?),
+                }
+            }
+            Some((_, existing_rev)) => {
+                let current_rev = u64::try_from(existing_rev).map_err(|_| {
+                    EnvironmentStoreError::Backend("invalid default Environment revision".into())
+                })?;
+                let next_rev = EnvironmentRevision(
+                    current_rev
+                        .checked_add(1)
+                        .ok_or(EnvironmentStoreError::RevisionExhausted)?,
+                );
+                sqlx::query(
+                    "UPDATE env_registry_default_environment \
+                     SET env_id = ?1, revision = ?2, updated_at = ?3 WHERE slot = 'default'",
+                )
+                .bind(environment_id)
+                .bind(sqlite_revision(next_rev)?)
+                .bind(&committed_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(environment_store)?;
+                DefaultEnvironmentSelection {
+                    environment_id: environment_id.to_owned(),
+                    revision: next_rev,
+                }
+            }
+            None => {
+                sqlx::query(
+                    "INSERT INTO env_registry_default_environment (slot, env_id, revision, updated_at) \
+                     VALUES ('default', ?1, 1, ?2)",
+                )
+                .bind(environment_id)
+                .bind(&committed_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(environment_store)?;
+                DefaultEnvironmentSelection {
+                    environment_id: environment_id.to_owned(),
+                    revision: EnvironmentRevision(1),
+                }
+            }
+        };
+        tx.commit().await.map_err(environment_store)?;
+        Ok(selection)
     }
 }
 
@@ -778,6 +961,245 @@ mod tests {
         let bundle = env_bundle().expect("Environment bundle");
         awaken_scoped_migration::lint(std::slice::from_ref(&bundle))
             .expect("deterministic Environment migrations");
+    }
+
+    #[tokio::test]
+    async fn configurable_default_environment_and_archive_protection_parity() {
+        async fn verify<R>(store: &R)
+        where
+            R: EnvironmentDefinitionQueries
+                + EnvironmentDefinitionStore
+                + EnvironmentRegistrationOutbox,
+        {
+            let seed = SeedEnvironment {
+                id: awaken_environment_contract::DEFAULT_ENVIRONMENT_ID.into(),
+                name: "Default".into(),
+                description: Some("Default managed execution Environment".into()),
+                metadata: Default::default(),
+                scope: None,
+                config: EnvironmentConfig::default(),
+                sandbox_policy: None,
+                set_as_default_if_unset: true,
+            };
+            let seeded = store.ensure_seeded(seed.clone()).await.unwrap();
+            assert_eq!(
+                seeded.id,
+                awaken_environment_contract::DEFAULT_ENVIRONMENT_ID
+            );
+            assert!(!seeded.is_self_hosted());
+            assert!(seeded.created_at.is_some());
+            assert_eq!(
+                store
+                    .default_environment()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .environment_id,
+                awaken_environment_contract::DEFAULT_ENVIRONMENT_ID
+            );
+            // Active default cannot be archived.
+            assert_eq!(
+                store.archive(&seeded.id).await.unwrap_err(),
+                EnvironmentStoreError::DefaultEnvironmentProtected
+            );
+            // Missing / archived targets cannot become default.
+            assert_eq!(
+                store
+                    .set_default_environment("env_missing")
+                    .await
+                    .unwrap_err(),
+                EnvironmentStoreError::DefaultEnvironmentNotFound
+            );
+            let other = store
+                .create(
+                    "custom".into(),
+                    "custom cloud".into(),
+                    Default::default(),
+                    EnvironmentConfig::default(),
+                )
+                .await
+                .unwrap();
+            let switched = store.set_default_environment(&other.id).await.unwrap();
+            assert_eq!(switched.environment_id, other.id);
+            assert_eq!(switched.revision, EnvironmentRevision(2));
+            // Idempotent re-select preserves revision.
+            assert_eq!(
+                store.set_default_environment(&other.id).await.unwrap(),
+                switched
+            );
+            // Former default is now archivable; new default is protected.
+            assert!(
+                store
+                    .archive(&seeded.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .archived_at
+                    .is_some()
+            );
+            assert_eq!(
+                store.archive(&other.id).await.unwrap_err(),
+                EnvironmentStoreError::DefaultEnvironmentProtected
+            );
+            // Archived environment cannot be set back as default.
+            assert_eq!(
+                store.set_default_environment(&seeded.id).await.unwrap_err(),
+                EnvironmentStoreError::DefaultEnvironmentArchived
+            );
+        }
+
+        let inmem = InMemoryEnvRegistry::new(system_clock());
+        verify(&inmem).await;
+        let sqlite = r().await;
+        verify(&sqlite).await;
+    }
+
+    #[tokio::test]
+    async fn ensure_seeded_is_idempotent_and_preserves_user_edits_and_switched_default_parity() {
+        async fn verify<R>(store: &R)
+        where
+            R: EnvironmentDefinitionQueries
+                + EnvironmentDefinitionStore
+                + EnvironmentRegistrationOutbox,
+        {
+            let seed = SeedEnvironment {
+                id: awaken_environment_contract::DEFAULT_ENVIRONMENT_ID.into(),
+                name: "Default".into(),
+                description: Some("Default managed execution Environment".into()),
+                metadata: Default::default(),
+                scope: None,
+                config: EnvironmentConfig::default(),
+                sandbox_policy: None,
+                set_as_default_if_unset: true,
+            };
+            let first = store.ensure_seeded(seed.clone()).await.unwrap();
+            assert_eq!(first.revision, EnvironmentRevision(1));
+            assert_eq!(
+                store
+                    .registration_intents(EnvironmentRegistrationIntentFilter::All)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+
+            // Re-seeding with different defaults must be a pure no-op.
+            let mut altered_seed = seed.clone();
+            altered_seed.name = "Overwritten?".into();
+            let second = store.ensure_seeded(altered_seed).await.unwrap();
+            assert_eq!(second, first);
+            assert_eq!(
+                store
+                    .registration_intents(EnvironmentRegistrationIntentFilter::All)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+
+            // User edits to env_default survive subsequent startup ensure_seeded calls.
+            let edited = store
+                .update(
+                    &first.id,
+                    first.revision,
+                    EnvUpdate {
+                        name: Some("Team Default".into()),
+                        description: Some(
+                            awaken_environment_contract::EnvironmentFieldUpdate::Replace(
+                                "Edited by operator".into(),
+                            ),
+                        ),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(edited.revision, EnvironmentRevision(2));
+            let after_reseed = store.ensure_seeded(seed.clone()).await.unwrap();
+            assert_eq!(after_reseed.revision, EnvironmentRevision(2));
+            assert_eq!(after_reseed.name, "Team Default");
+            assert_eq!(
+                after_reseed.description.as_deref(),
+                Some("Edited by operator")
+            );
+
+            // Switching default and archiving env_default must NOT be reverted by re-seeding.
+            let custom = store
+                .create(
+                    "custom".into(),
+                    "custom cloud".into(),
+                    Default::default(),
+                    EnvironmentConfig::default(),
+                )
+                .await
+                .unwrap();
+            let switched = store.set_default_environment(&custom.id).await.unwrap();
+            assert_eq!(switched.environment_id, custom.id);
+            assert_eq!(switched.revision, EnvironmentRevision(2));
+            let archived = store.archive(&first.id).await.unwrap().unwrap();
+            assert!(archived.archived_at.is_some());
+
+            let reseeded_archived = store.ensure_seeded(seed).await.unwrap();
+            assert!(
+                reseeded_archived.archived_at.is_some(),
+                "ensure_seeded must not resurrect an archived env_default"
+            );
+            assert_eq!(
+                store.default_environment().await.unwrap(),
+                Some(switched),
+                "ensure_seeded must preserve an already-configured default selection"
+            );
+        }
+
+        let inmem = InMemoryEnvRegistry::new(system_clock());
+        verify(&inmem).await;
+        let sqlite = r().await;
+        verify(&sqlite).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_seeded_default_ordering_places_env_default_before_sequential_environments() {
+        let store = r().await;
+        let seeded = store
+            .ensure_seeded(SeedEnvironment {
+                id: awaken_environment_contract::DEFAULT_ENVIRONMENT_ID.into(),
+                name: "Default".into(),
+                description: None,
+                metadata: Default::default(),
+                scope: None,
+                config: EnvironmentConfig::default(),
+                sandbox_policy: None,
+                set_as_default_if_unset: true,
+            })
+            .await
+            .unwrap();
+        let first = store
+            .create(
+                "first".into(),
+                String::new(),
+                Default::default(),
+                EnvironmentConfig::default(),
+            )
+            .await
+            .unwrap();
+        let second = store
+            .create(
+                "second".into(),
+                String::new(),
+                Default::default(),
+                EnvironmentConfig::default(),
+            )
+            .await
+            .unwrap();
+        let active_ids: Vec<String> = store
+            .list_active()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(active_ids, vec![seeded.id, first.id, second.id]);
     }
 
     #[test]
@@ -955,7 +1377,7 @@ mod tests {
                 .iter()
                 .map(|migration| migration.version)
                 .collect::<Vec<_>>(),
-            [9, 10, 11, 12],
+            [9, 10, 11, 12, 13],
             "M1/M2"
         );
         assert!(runner.run_bundle(&full).await.unwrap().is_empty(), "M3");

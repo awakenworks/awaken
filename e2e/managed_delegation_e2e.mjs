@@ -107,7 +107,7 @@ async function statusOf(promise, label) {
 async function createAwaitingChild(client, prompt) {
   const session = await client.beta.sessions.create({
     agent: 'assistant',
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     betas: BETAS,
   });
   const receipt = (await client.beta.sessions.events.send(session.id, {
@@ -358,7 +358,7 @@ async function mixedBackendCoordination() {
       ['acp-coordinator', 'coordinate-native-child', 'researcher', /researched: 42/u],
     ];
     for (const [agent, prompt, child, report] of cases) {
-      const session = await client.beta.sessions.create({ agent, environment_id: 'env_local', betas: BETAS });
+      const session = await client.beta.sessions.create({ agent, environment_id: 'env_default', betas: BETAS });
       const events = await runSession(client, session.id, prompt);
       const sends = events.filter((event) => event.type === 'agent.tool_use' && event.name === 'send_message');
       assert.equal(sends.length, 1);
@@ -428,7 +428,7 @@ async function main() {
     const m1RequestStart = upstream.requests.length;
     const ok = await client.beta.sessions.create({
       agent: { type: 'agent_with_overrides', id: 'assistant', system: coordinatorSystem },
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     });
     const okEvents = await runSession(client, ok.id, 'research the answer');
@@ -1036,7 +1036,7 @@ async function main() {
       const requestStart = upstream.requests.length;
       const advisorSession = await client.beta.sessions.create({
         agent: 'assistant',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       await runSession(client, advisorSession.id, 'consult the advisor successfully');
@@ -1107,7 +1107,7 @@ async function main() {
     const m2RequestStart = upstream.requests.length;
     const selfSession = await client.beta.sessions.create({
       agent: { type: 'agent_with_overrides', id: 'assistant', system: coordinatorSystem },
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     });
     const selfEvents = await runSession(client, selfSession.id, 'use the self agent');
@@ -1142,7 +1142,7 @@ async function main() {
     // frozen backend_ref; its committed reply is another cross-Thread event.
     const acpSession = await client.beta.sessions.create({
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     });
     const acpEvents = await runSession(client, acpSession.id, 'use the acp agent');
@@ -1166,7 +1166,7 @@ async function main() {
 
     // M4: `ghost` is absent from the frozen roster, so send rejects before any
     // child Thread or child inference exists.
-    const bad = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+    const bad = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
     const badEvents = await runSession(client, bad.id, 'use the ghost agent');
     const badText = badEvents
       .filter((e) => e.type === 'agent.message' || e.type === 'agent.tool_result')
@@ -1193,7 +1193,7 @@ async function main() {
       const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: baseUrl });
       const session = await client.beta.sessions.create({
         agent: 'assistant',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       await runSession(client, session.id, 'consult the advisor with a provider failure');
@@ -1230,7 +1230,7 @@ async function main() {
       const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: baseUrl });
       const session = await client.beta.sessions.create({
         agent: 'assistant',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       const driving = client.beta.sessions.events.send(session.id, {

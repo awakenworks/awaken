@@ -15,7 +15,7 @@ import {
 
 const AGENT_ID = "customer-feedback-agent";
 const MODEL_ID = LIVE_MODEL_ID;
-const ENVIRONMENT_ID = "env_local";
+const ENVIRONMENT_ID = "env_default";
 const DEPLOYMENT_NAME = "Weekly customer feedback";
 const SNAPSHOT_PATH = "/mnt/files/customer-feedback.csv";
 const TOOL_PATH = `/mnt/session/uploads${SNAPSHOT_PATH}`;

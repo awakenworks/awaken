@@ -266,10 +266,19 @@ pub(super) async fn prepare_control_routers(
         .control
         .as_ref()
         .expect("Control process requires Control stores");
-    let environment_application = Arc::new(control.environments.application(
-        executable_environment_registrar,
-        control.sandbox_policies.clone(),
-    ));
+    let environment_application = Arc::new(
+        control
+            .environments
+            .application(
+                executable_environment_registrar,
+                control.sandbox_policies.clone(),
+            )
+            .with_configured_default_environment(process.default_environment_id.clone()),
+    );
+    environment_application
+        .bootstrap_default_environment()
+        .await
+        .map_err(|error| format!("failed to bootstrap default environment: {error}"))?;
     let managed_rate_limiter = process
         .managed_services
         .request_limiter

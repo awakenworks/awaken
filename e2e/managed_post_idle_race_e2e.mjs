@@ -63,7 +63,7 @@ async function main() {
       const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: baseUrl });
 
       // --- archive after settling ---
-      const a = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+      const a = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
       await sendAndObserveIdle(client, a.id);
       const settled = await settle(client, a.id);
       assert.equal(settled, 'idle', 'status reached exact idle before cleanup');
@@ -72,7 +72,7 @@ async function main() {
       pass('turn sent -> retrieve reaches exact idle -> archive succeeds (no write race)');
 
       // --- delete after settling ---
-      const b = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+      const b = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
       await sendAndObserveIdle(client, b.id);
       await settle(client, b.id);
       await client.beta.sessions.delete(b.id, { betas: BETAS });

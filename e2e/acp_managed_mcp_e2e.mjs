@@ -101,7 +101,7 @@ async function main() {
       // conformance slice; this composition exercises the declared Claude path.
       const authenticated = await client.beta.sessions.create({
         agent: acpAgent.id,
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         vault_ids: [vault.id],
         betas: BETAS,
       });
@@ -122,7 +122,7 @@ async function main() {
 
       const anonymous = await client.beta.sessions.create({
         agent: acpAgent.id,
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       const texts = await runAcpTurn(client, anonymous.id, 'hello', 'A2');

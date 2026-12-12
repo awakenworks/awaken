@@ -317,7 +317,7 @@ async fn durable_plane_shares_its_managed_siblings_open_local_trust_posture() {
         "/v1/sessions",
         json!({
             "agent": "assistant",
-            "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+            "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
         }),
     )
     .await;

@@ -76,7 +76,7 @@ async function driveTraffic() {
   const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: BASE, maxRetries: 0 });
   const session = await client.beta.sessions.create({
     agent: 'assistant',
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     betas: BETAS,
   });
   const receipt = await client.beta.sessions.events.send(session.id, {

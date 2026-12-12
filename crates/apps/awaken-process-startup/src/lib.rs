@@ -714,8 +714,7 @@ mod runtime_session_store_tests {
                     awaken_session_configuration_contract::resource::SessionMutationPolicy::Managed,
                 application_origin: None,
                 environment: EnvironmentSnapshot {
-                    environment_id: awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID
-                        .into(),
+                    environment_id: awaken_environment_contract::DEFAULT_ENVIRONMENT_ID.into(),
                     revision: EnvironmentRevision(1),
                     self_hosted: false,
                     config_fingerprint: EnvironmentFingerprint("env-local".into()),

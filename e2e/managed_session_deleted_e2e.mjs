@@ -32,7 +32,7 @@ async function main() {
       // than ending on a terminal backfill.
       const s = await client.beta.sessions.create({
         agent: 'assistant',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
 

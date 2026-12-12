@@ -67,7 +67,7 @@ async function main() {
 
     const sourceSession = await sdk.beta.sessions.create({
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: [...BETAS],
     });
     assert.equal(sourceSession.status, 'idle');

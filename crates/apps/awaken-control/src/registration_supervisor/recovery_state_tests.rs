@@ -104,7 +104,7 @@ impl RecordingRegistrar {
             .lock()
             .unwrap()
             .iter()
-            .any(|id| id != awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID)
+            .any(|id| id != awaken_environment_contract::DEFAULT_ENVIRONMENT_ID)
     }
 }
 
@@ -123,7 +123,7 @@ impl ExecutableEnvironmentRegistrar for RecordingRegistrar {
     ) -> Result<ExecutableEnvironmentRegistrationOutcome, ExecutableEnvironmentRegistrationError>
     {
         let custom =
-            registration.definition.id != awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID;
+            registration.definition.id != awaken_environment_contract::DEFAULT_ENVIRONMENT_ID;
         if custom && self.fail_custom_once.swap(false, Ordering::SeqCst) {
             return Err(ExecutableEnvironmentRegistrationError::Unavailable(
                 "injected Environment recovery outage".into(),

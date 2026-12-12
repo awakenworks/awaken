@@ -102,7 +102,7 @@ async function main(): Promise<void> {
       const calcServer = { name: 'calc', type: 'url' as const, url: fixture.url };
       const session = await client.beta.sessions.create({
         agent: alwaysAllowMcpAgent('assistant', [calcServer]),
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         vault_ids: [preferredVault.id, losingVault.id],
         betas: BETAS,
       });

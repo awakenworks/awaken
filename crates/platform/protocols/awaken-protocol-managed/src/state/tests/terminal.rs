@@ -308,9 +308,23 @@ async fn coordinator_only_creation_reports_durable_preparing_without_fabricated_
     );
     assert!(initial_root.has_incomplete_event_batches(), "R3/E7");
 
+    let self_hosted_env = environments
+        .application
+        .create(awaken_environment_contract::CreateEnvironmentCommand {
+            command_id: "test:worker-prepare-self-hosted".into(),
+            name: "self-hosted worker".into(),
+            description: None,
+            metadata: Default::default(),
+            scope: None,
+            config: awaken_environment_contract::EnvironmentConfig::SelfHosted,
+            sandbox_policy: None,
+        })
+        .await
+        .expect("create explicit self-hosted Environment")
+        .id;
     let self_hosted = state
         .create_session(
-            SessionCreateParams::new("assistant", "env_local"),
+            SessionCreateParams::new("assistant", self_hosted_env.as_str()),
             workspace,
         )
         .await
@@ -375,7 +389,7 @@ async fn child_thread_archive_uses_durable_disposition_and_survives_cache_loss()
         )
     });
     let request = serde_json::from_value(serde_json::json!({
-        "agent": "coder", "environment_id": "env_local"
+        "agent": "coder", "environment_id": "env_default"
     }))
     .unwrap();
     let session = state
@@ -499,7 +513,7 @@ async fn child_thread_archive_rejects_a_committed_running_child() {
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent": "coder", "environment_id": "env_local"
+                "agent": "coder", "environment_id": "env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
@@ -580,7 +594,7 @@ async fn child_thread_archive_failure_commits_no_terminal_projection() {
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent": "coder", "environment_id": "env_local"
+                "agent": "coder", "environment_id": "env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
@@ -668,7 +682,7 @@ async fn interrupt_selector_targets_one_thread_or_all_non_terminal_threads() {
     runtime.defer_child_completion();
     let state = Arc::new(ManagedState::new(runtime.clone()).await);
     let request = serde_json::from_value(serde_json::json!({
-        "agent": "coder", "environment_id": "env_local"
+        "agent": "coder", "environment_id": "env_default"
     }))
     .unwrap();
     let session = state
@@ -1011,6 +1025,7 @@ async fn archive_session_disposes_on_the_terminal_transition_only() {
         .await
         .expect("create")
         .id;
+    state.reconcile_session_realizations().await;
     // A3 first archive observes real time; A4 idempotent replay retains the
     // original observation and cannot replace it with a later clock value.
     let first = state.archive_session(&id).await.expect("archive");
@@ -1109,13 +1124,14 @@ async fn parent_terminal_closes_every_derived_child_live_and_after_restart() {
         let session = state
             .create_session(
                 serde_json::from_value(serde_json::json!({
-                    "agent":"coder", "environment_id":"env_local"
+                    "agent":"coder", "environment_id":"env_default"
                 }))
                 .unwrap(),
                 awaken_tenancy::DEFAULT_WORKSPACE_ID,
             )
             .await
             .expect(rule);
+        state.reconcile_session_realizations().await;
         let child_id = format!("thread-parent-terminal-{rule}");
         let child_run = RunId(format!("run-parent-terminal-{rule}"));
         let coordination_call_id = format!("terminal-{rule}");
@@ -1456,6 +1472,7 @@ async fn archived_session_can_be_deleted_after_projection_cache_loss() {
         .await
         .expect("create")
         .id;
+    state.reconcile_session_realizations().await;
     state.archive_session(&id).await.expect("archive");
     assert!(matches!(
         repo.get(&SessionId::from(&id)).await.unwrap().disposition,
@@ -1557,6 +1574,7 @@ async fn archive_terminal_cleanup_tears_down_each_unique_runtime_once() {
         .await
         .expect("create")
         .id;
+    state.reconcile_session_realizations().await;
     {
         let mut sessions = state
             .sessions
@@ -1643,6 +1661,7 @@ async fn archive_session_rehydrates_after_process_restart() {
         .await
         .expect("create")
         .id;
+    original.reconcile_session_realizations().await;
     drop(original);
     let runtime = EndSessionRecorder::default();
     let ended = runtime.ended.clone();
@@ -1787,7 +1806,7 @@ async fn archive_persists_release_before_and_after_sandbox_teardown() {
     };
     let request = serde_json::from_value(serde_json::json!({
         "agent": "assistant",
-        "environment_id": "env_local",
+        "environment_id": "env_default",
         "resources": [{
             "type": "file",
             "file_id": "immutable-file",
@@ -1800,6 +1819,7 @@ async fn archive_persists_release_before_and_after_sandbox_teardown() {
         .await
         .unwrap()
         .id;
+    state.reconcile_session_realizations().await;
     assert_eq!(
         repo.get(&SessionId::from(&id))
             .await
@@ -1843,7 +1863,7 @@ async fn session_create_enforces_the_500_file_boundary() {
             .collect::<Vec<_>>();
         serde_json::from_value(serde_json::json!({
             "agent": "assistant",
-            "environment_id": "env_local",
+            "environment_id": "env_default",
             "resources": resources
         }))
         .unwrap()
@@ -2768,7 +2788,7 @@ async fn delete_is_best_effort_when_sandbox_teardown_fails() {
     };
     let request = serde_json::from_value(serde_json::json!({
         "agent": "assistant",
-        "environment_id": "env_local",
+        "environment_id": "env_default",
         "resources": [{
             "type": "file",
             "file_id": "immutable-file",
@@ -2781,6 +2801,7 @@ async fn delete_is_best_effort_when_sandbox_teardown_fails() {
         .await
         .expect("create")
         .id;
+    state.reconcile_session_realizations().await;
     state
         .delete_session(&id)
         .await
@@ -2838,7 +2859,7 @@ async fn archive_commits_while_sandbox_teardown_remains_recoverable() {
     };
     let request = serde_json::from_value(serde_json::json!({
         "agent": "assistant",
-        "environment_id": "env_local",
+        "environment_id": "env_default",
         "resources": [{
             "type": "file",
             "file_id": "immutable-file",
@@ -2851,6 +2872,7 @@ async fn archive_commits_while_sandbox_teardown_remains_recoverable() {
         .await
         .expect("create")
         .id;
+    state.reconcile_session_realizations().await;
 
     let archived = state
         .archive_session(&id)

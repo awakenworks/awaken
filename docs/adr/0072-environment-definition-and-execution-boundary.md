@@ -40,15 +40,18 @@ public Managed Environment create/retrieve/list/update/archive/delete routes.
 Every successful mutation produces one immutable revision and one durable
 registration intent. A no-op replay does not mint another revision.
 
-The immutable `env_local` value is a built-in execution default, not an authored
-Managed Environment resource. It remains available to Session resolution and
-Control's execution inventory. The official `/v1/environments` list excludes it
-before pagination and retrieving it on that resource endpoint returns 404.
-Authored Environment responses require the registry's durable creation/update
-timestamps; missing observations are errors, never fabricated timestamps. UI
-Session selectors already provide the built-in local option independently of
-the authored inventory. This distinction requires no additional Environment
-store, registration path, or runtime definition.
+The canonical default Environment (`env_default`) is a real, persisted `cloud`
+Environment (`networking: unrestricted`, empty `packages`) seeded idempotently in
+Control's Environment store rather than an unregistered ghost ID. It is visible
+in `/v1/environments`, editable through the standard update and sandbox-policy
+routes, and protected against archival while selected as the active default.
+Operators can configure another active Environment as the default via
+`default_environment_id` in deployment configuration or dynamically through
+`GET`/`PUT /v1/awaken/environments/default`, which synchronizes the default
+pointer to Coordinator's executable catalog.
+`self_hosted` is reserved for developer-supplied external workers consuming the
+`/v1/environments/{id}/work/*` queue; Awaken-managed environments (cloud K8s,
+local containers, local namespace, and local `trusted_host` Workdir) use `cloud`.
 
 The existing Environment config, networking, package, id, and revision value
 objects become the one published Environment contract. Managed HTTP and the
@@ -323,7 +326,7 @@ registration intent, and executable projection all include that exact version
 in the original transaction. The Awaken-native create route exposes this field;
 the official Managed create route deliberately leaves it absent to preserve its
 wire contract. Policy existence, enabled state, intrinsic validity, and the
-TrustedHost/self-hosted compatibility rule are checked before the authority
+TrustedHost/cloud (unrestricted, no packages) compatibility rule are checked before the authority
 write. Updates and later binding reuse the same validation leaf, so no
 create-then-bind workflow or local Environment aggregate can become a competing
 source of truth.

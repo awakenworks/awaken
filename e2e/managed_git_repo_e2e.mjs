@@ -113,7 +113,7 @@ async function driveRepoSession(bare, checkout) {
   if (checkout) repo.checkout = checkout;
   const session = await client.beta.sessions.create({
     agent: managedAgentWithAlwaysAskTools(['write', 'bash']),
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     resources: [repo],
     betas: BETAS,
   });

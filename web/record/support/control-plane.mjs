@@ -68,7 +68,7 @@ export async function createManagedSession(page, data, headers = {}) {
   return requireJson(
     await page.request.post(`${BACKEND}/v1/sessions`, {
       headers,
-      data: { environment_id: "env_local", ...data },
+      data: { environment_id: "env_default", ...data },
     }),
     "Managed Session create",
   );

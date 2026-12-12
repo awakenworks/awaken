@@ -77,7 +77,7 @@ async function main() {
     {
       const session = await client.beta.sessions.create({
         agent: managedAgentWithAlwaysAskTools(['write']),
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       // Awaiting-boundary rule A1: C0=the Session owns write=always_ask;
@@ -215,7 +215,7 @@ async function main() {
     {
       const session = await client.beta.sessions.create({
         agent: 'assistant',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       const status = await statusOf(
@@ -235,7 +235,7 @@ async function main() {
     {
       const session = await client.beta.sessions.create({
         agent: 'assistant',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       const status = await statusOf(

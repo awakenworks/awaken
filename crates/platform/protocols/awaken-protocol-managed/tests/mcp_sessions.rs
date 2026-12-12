@@ -641,6 +641,8 @@ impl awaken_session_execution_contract::McpAttachmentRealizer for PreparingFake 
 
 struct Harness {
     app: Router,
+    managed: Arc<ManagedState>,
+    environments: Arc<awaken_environment_application::EnvironmentApplication>,
     vaults: Arc<VaultState>,
     captured: Arc<Mutex<Vec<SessionInit>>>,
     staged: Arc<Mutex<Vec<awaken_session_configuration_contract::mcp::StageMcpAttachment>>>,
@@ -1246,6 +1248,9 @@ async fn harness(fail_with: Option<fn() -> RunError>) -> Harness {
     let observed_durable = Arc::new(Mutex::new(Vec::new()));
     let repo: Arc<dyn awaken_session_application::SessionStore> =
         support::session_repository("open Session repository").await;
+    let env_fixture =
+        awaken_protocol_managed_testkit::environment_fixture(awaken_time::system_clock());
+    let environments = env_fixture.application;
     let state = {
         let session_fixture_runtime = std::sync::Arc::new(PreparingFake {
             captured: captured.clone(),
@@ -1259,16 +1264,18 @@ async fn harness(fail_with: Option<fn() -> RunError>) -> Harness {
             session_fixture_runtime.clone(),
             Some(session_fixture_runtime),
             repo.clone(),
-            awaken_protocol_managed_testkit::environment_fixture(session_fixture_clock.clone())
-                .execution,
+            env_fixture.execution,
             session_fixture_clock,
             std::sync::Arc::new(awaken_ext_builtin_tools::WebToolConfigurationCompiler),
         )
     }
     .with_vaults(vaults.clone());
-    let app = router(Arc::new(state)).merge(vault_router(vaults.clone()));
+    let managed = Arc::new(state);
+    let app = router(managed.clone()).merge(vault_router(vaults.clone()));
     Harness {
         app,
+        managed,
+        environments,
         vaults,
         captured,
         staged,
@@ -1299,7 +1306,7 @@ async fn check_bind_is_fail_closed_on_unknown_vault() {
 
     let bad: awaken_protocol_managed::types::SessionCreateParams = serde_json::from_value(json!({
         "agent": "a",
-        "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+        "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
         "vault_ids": ["vlt_missing"]
     }))
     .unwrap();
@@ -1311,7 +1318,7 @@ async fn check_bind_is_fail_closed_on_unknown_vault() {
     // No referenced vault → the bind is legal.
     let ok: awaken_protocol_managed::types::SessionCreateParams = serde_json::from_value(json!({
         "agent": "a",
-        "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID
+        "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID
     }))
     .unwrap();
     assert!(state.check_bind("default", &ok).await.is_ok());
@@ -1410,10 +1417,9 @@ async fn call_with_headers(
         && uri == "/v1/sessions"
         && let Some(object) = body.as_mut().and_then(Value::as_object_mut)
     {
-        object.insert(
-            "environment_id".into(),
-            json!(awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID),
-        );
+        object
+            .entry("environment_id")
+            .or_insert_with(|| json!(awaken_environment_contract::DEFAULT_ENVIRONMENT_ID));
     }
     let mut b = Request::builder().method(method).uri(uri);
     for (name, value) in headers {
@@ -1528,6 +1534,7 @@ async fn create_binds_mcp_server_to_vault_credential_and_echoes_the_wire_shape()
     )
     .await
     .expect(StatusCode::OK);
+    h.managed.reconcile_session_realizations().await;
     // The agent object echoes the accepted server in the SDK response shape.
     assert_eq!(
         session["agent"]["mcp_servers"],
@@ -1662,6 +1669,7 @@ async fn session_binding_supports_static_bearer_and_normalized_mcp_urls() {
     )
     .await
     .expect(StatusCode::OK);
+    h.managed.reconcile_session_realizations().await;
     let expected = h
         .vaults
         .application()
@@ -1729,6 +1737,7 @@ async fn session_binding_honors_vault_order_and_leaves_a_miss_unauthenticated() 
     )
     .await
     .expect(StatusCode::OK);
+    h.managed.reconcile_session_realizations().await;
     assert_eq!(
         h.staged.lock().unwrap()[0]
             .credential
@@ -1749,6 +1758,7 @@ async fn session_binding_honors_vault_order_and_leaves_a_miss_unauthenticated() 
     )
     .await
     .expect(StatusCode::OK);
+    h.managed.reconcile_session_realizations().await;
     assert!(
         h.staged.lock().unwrap()[1].credential.is_none(),
         "Anthropic-compatible optional MCP auth leaves a non-match unauthenticated"
@@ -1835,6 +1845,7 @@ async fn create_carries_the_refresh_binding_of_a_refreshable_credential() {
     )
     .await
     .expect(StatusCode::OK);
+    h.managed.reconcile_session_realizations().await;
 
     // The binding carries the stored refresh configuration next to the source
     // id — the sealed refresh token's ref, never the token itself.
@@ -1882,6 +1893,7 @@ async fn session_without_mcp_servers_echoes_empty_and_prepares_an_empty_init() {
     )
     .await
     .expect(StatusCode::OK);
+    h.managed.reconcile_session_realizations().await;
     assert_eq!(session["agent"]["mcp_servers"], json!([]));
     {
         let captured = h.captured.lock().unwrap();
@@ -2024,18 +2036,31 @@ async fn failing_complete_projection_fails_the_create_with_the_mapped_envelope()
     ];
     for (kind, failure, status, error_type) in rows {
         let h = harness(Some(failure)).await;
-        let body = call(
-            &h.app,
-            "POST",
-            "/v1/sessions",
-            Some(session_with_mcp(
-                "calc-agent",
-                vec![json!({"type": "url", "name": "calc", "url": MCP_URL})],
-                Vec::new(),
-            )),
-        )
-        .await
-        .expect_for(status, "expected status");
+        // Synchronous AwaitRealization failure mapping applies to self-hosted
+        // environments; cloud environments use ADR-0083 AcceptDurableRoot.
+        let self_hosted_env = h
+            .environments
+            .create(awaken_environment_contract::CreateEnvironmentCommand {
+                command_id: format!("test:mcp-sync-failure:{kind}"),
+                name: format!("self-hosted-{kind}"),
+                description: None,
+                metadata: Default::default(),
+                scope: None,
+                config: awaken_environment_contract::EnvironmentConfig::SelfHosted,
+                sandbox_policy: None,
+            })
+            .await
+            .expect("create explicit self-hosted environment")
+            .id;
+        let mut payload = session_with_mcp(
+            "calc-agent",
+            vec![json!({"type": "url", "name": "calc", "url": MCP_URL})],
+            Vec::new(),
+        );
+        payload["environment_id"] = json!(self_hosted_env);
+        let body = call(&h.app, "POST", "/v1/sessions", Some(payload))
+            .await
+            .expect_for(status, "expected status");
         assert_eq!(body["type"], "error");
         assert_eq!(body["error"]["type"], error_type);
         // Fail closed: no failed durable intent is exposed as a live Session.
@@ -2276,6 +2301,7 @@ async fn hot_mcp_replacement_tests_are_generated_from_decision_table() {
         )
         .await
         .expect(StatusCode::OK);
+        failed.managed.reconcile_session_realizations().await;
         let failed_id = created["id"].as_str().unwrap();
         failed.state.lock().unwrap().mode = mode;
         let desired = json!({"name": "calc", "type": "url", "url": "https://new.example/mcp"});
@@ -2583,6 +2609,7 @@ async fn mcp_recovery_retry_decision_table_case() {
         )
         .await
         .expect(StatusCode::OK);
+        h.managed.reconcile_session_realizations().await;
         let retry_id = created["id"].as_str().unwrap();
         let mut retry = h.repo.get(&SessionId::from(retry_id)).await.unwrap();
         retry
@@ -2688,6 +2715,7 @@ async fn publication_and_drain_gap_tests_are_generated_from_decision_table() {
     )
     .await
     .expect(StatusCode::OK);
+    h.managed.reconcile_session_realizations().await;
     let id = created["id"].as_str().unwrap();
     let desired = json!({"name": "gap", "type": "url", "url": "https://gap.example/mcp"});
 
@@ -3881,7 +3909,7 @@ async fn minting_namespace_cannot_alias_committed_truth() {
                 agent: awaken_protocol_managed::types::AgentRef::Id("assistant".into()),
                 budget: None,
                 initial_events: Vec::new(),
-                environment_id: "env_local".into(),
+                environment_id: "env_default".into(),
                 title: None,
                 metadata: Default::default(),
                 vault_ids: Vec::new(),
@@ -3916,7 +3944,7 @@ async fn create_session_commits_the_owned_fact_then_notifies_once() {
                 agent: awaken_protocol_managed::types::AgentRef::Id("assistant".into()),
                 budget: None,
                 initial_events: Vec::new(),
-                environment_id: "env_local".into(),
+                environment_id: "env_default".into(),
                 title: None,
                 metadata: Default::default(),
                 vault_ids: Vec::new(),
@@ -3926,6 +3954,7 @@ async fn create_session_commits_the_owned_fact_then_notifies_once() {
         )
         .await
         .expect("create session");
+    state.reconcile_session_realizations().await;
 
     let facts = repository.pending_lifecycle().await.unwrap();
     assert_eq!(facts.len(), 1, "L1/E1");
@@ -3958,7 +3987,7 @@ async fn archive_session_commits_the_terminated_fact_once() {
                 agent: awaken_protocol_managed::types::AgentRef::Id("assistant".into()),
                 budget: None,
                 initial_events: Vec::new(),
-                environment_id: "env_local".into(),
+                environment_id: "env_default".into(),
                 title: None,
                 metadata: Default::default(),
                 vault_ids: Vec::new(),
@@ -3968,6 +3997,7 @@ async fn archive_session_commits_the_terminated_fact_once() {
         )
         .await
         .expect("create session");
+    state.reconcile_session_realizations().await;
 
     // First archive → the terminated fact; second archive → nothing new.
     state.archive_session(&session.id).await.expect("archive");
@@ -4015,7 +4045,7 @@ async fn delete_session_commits_the_deleted_fact_with_the_owner() {
                 agent: awaken_protocol_managed::types::AgentRef::Id("assistant".into()),
                 budget: None,
                 initial_events: Vec::new(),
-                environment_id: "env_local".into(),
+                environment_id: "env_default".into(),
                 title: None,
                 metadata: Default::default(),
                 vault_ids: Vec::new(),
@@ -4025,6 +4055,7 @@ async fn delete_session_commits_the_deleted_fact_with_the_owner() {
         )
         .await
         .expect("create session");
+    state.reconcile_session_realizations().await;
 
     state.delete_session(&session.id).await.expect("delete");
 

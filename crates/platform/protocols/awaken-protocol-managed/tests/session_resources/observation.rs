@@ -21,6 +21,7 @@ async fn manifest_observation_is_a_read_of_exact_resources_and_existing_policy()
     )
     .await
     .expect(StatusCode::OK);
+    state.reconcile_session_realizations().await;
     let id = created["id"].as_str().unwrap();
     let queries = state.session_application().queries();
     let before = queries.session(&SessionId::from(id)).await.unwrap();
@@ -73,6 +74,7 @@ async fn observation_separates_rolled_back_manifest_from_the_mutation_watermark(
     )
     .await
     .expect(StatusCode::OK);
+    state.reconcile_session_realizations().await;
     let id = created["id"].as_str().unwrap();
     fail_next.store(true, std::sync::atomic::Ordering::SeqCst);
     call(
@@ -113,13 +115,14 @@ async fn observation_exposes_selected_input_configuration_without_credential_fie
     // content/config version. The allowlisted projection contains no credential
     // material, capability, or current-draft lookup; empty Skills stay empty.
     let state = registry_state(AcceptingFake::default()).await;
-    let app = router(state);
+    let app = router(state.clone());
     let created = call(&app, "POST", "/v1/sessions", Some(json!({
         "agent": "a", "resources": [
             {"type": "file", "file_id": "file_1"},
             {"type": "memory_store", "memory_store_id": "agent-memory", "access": "read_only", "instructions": "Use accepted release policies."}
         ]
     }))).await.expect(StatusCode::OK);
+    state.reconcile_session_realizations().await;
     let id = created["id"].as_str().unwrap();
     let view = call(
         &app,
@@ -168,6 +171,7 @@ async fn inspection_is_opt_in_scoped_and_never_substitutes_a_current_publication
     let created = call(&app, "POST", "/v1/sessions", Some(json!({"agent":"a"})))
         .await
         .expect(StatusCode::OK);
+    state.reconcile_session_realizations().await;
     let id = created["id"].as_str().unwrap();
     let reader = profiled_router(state.clone(), awaken_tenancy::DEFAULT_WORKSPACE_ID);
     let path = format!("/v1/awaken/sessions/{id}/execution-evidence");

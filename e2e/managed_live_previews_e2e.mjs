@@ -161,7 +161,7 @@ async function main() {
       {
         const session = await client.beta.sessions.create({
           agent: 'assistant',
-          environment_id: 'env_local',
+          environment_id: 'env_default',
           betas: BETAS,
         });
         // The real Provider sends many small deltas, while its canonical live
@@ -215,7 +215,7 @@ async function main() {
       {
         const session = await client.beta.sessions.create({
           agent: 'assistant',
-          environment_id: 'env_local',
+          environment_id: 'env_default',
           betas: BETAS,
         });
         const { frames } = await streamRun(baseUrl, client, session.id, 'no-previews-here', '');
@@ -234,7 +234,7 @@ async function main() {
       {
         const session = await client.beta.sessions.create({
           agent: 'assistant',
-          environment_id: 'env_local',
+          environment_id: 'env_default',
           betas: BETAS,
         });
         const { status } = await readSseToEnd(

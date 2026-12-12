@@ -22,7 +22,7 @@ const BETAS = ['managed-agents-2026-04-01'];
 async function newSession(client) {
   return client.beta.sessions.create({
     agent: managedAgentWithAlwaysAskTools(['write']),
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     betas: BETAS,
   });
 }

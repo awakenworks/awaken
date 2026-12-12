@@ -161,7 +161,7 @@ mod tests {
         let request = |title: &str| {
             let mut request = SessionCreateParams::new(
                 "deployment-agent",
-                awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+                awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
             );
             request.title = Some(title.into());
             request.initial_events = vec![InboundEvent::UserMessage {
@@ -346,7 +346,7 @@ mod tests {
             timezone: None,
             workspace_id: "workspace_a".into(),
             agent: DeploymentAgent::new("agent_a", u64::from(u32::MAX) + 1),
-            environment_id: awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID.into(),
+            environment_id: awaken_environment_contract::DEFAULT_ENVIRONMENT_ID.into(),
             metadata: BTreeMap::new(),
             initial_events: Vec::new(),
             resources: Vec::new(),

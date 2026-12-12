@@ -134,7 +134,7 @@ async function driveRemoteOperatorFlow(baseUrl, labelPrefix) {
     session_id: sessionId,
     mode: 'interactive',
     agent_id: 'assistant',
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     tools: askWriteTools,
   });
   assert.ok(
@@ -274,7 +274,7 @@ async function driveRemoteOperatorFlow(baseUrl, labelPrefix) {
     session_id: cancelSessionId,
     mode: 'interactive',
     agent_id: 'assistant',
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     tools: askWriteTools,
   });
   assert.ok(cancelCreated.status >= 200 && cancelCreated.status < 300);
@@ -369,7 +369,7 @@ async function driveRemoteOperatorFlow(baseUrl, labelPrefix) {
   const client = new Anthropic({ baseURL: baseUrl, apiKey: 'e2e-remote-worker-key' }); // awaken-allow(secret):
   const managedSess = await client.beta.sessions.create({
     agent: 'assistant',
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     betas: [BETAS],
   });
   const sent = await client.beta.sessions.events.send(managedSess.id, {
@@ -471,7 +471,7 @@ async function main() {
         session_id: nwSessionId,
         mode: 'interactive',
         agent_id: 'assistant',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
       });
       assert.ok(nwSess.status >= 200 && nwSess.status < 300, `R0 session failed: ${nwSess.text}`);
       const nwRunId = `run_no_workers_${Date.now()}`;
@@ -566,7 +566,7 @@ async function main() {
       const revClient = new Anthropic({ baseURL: revCoord.baseUrl, apiKey: 'e2e-remote-revise-key' }); // awaken-allow(secret):
       const revSess = await revClient.beta.sessions.create({
         agent: 'assistant',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: [BETAS],
       });
       const draft = await revClient.beta.sessions.events.send(revSess.id, {

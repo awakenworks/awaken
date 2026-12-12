@@ -75,7 +75,7 @@ async function main() {
       session_id: sessionId,
       mode: 'interactive',
       agent_id: 'acp-agent',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
     });
     assert.ok(
       created.status >= 200 && created.status < 300,
@@ -128,7 +128,7 @@ async function main() {
       session_id: hitlSessionId,
       mode: 'interactive',
       agent_id: 'matrix-acp-claude',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
     });
     assert.ok(
       hitlCreated.status >= 200 && hitlCreated.status < 300,
@@ -260,7 +260,7 @@ async function main() {
       session_id: denySessionId,
       mode: 'interactive',
       agent_id: 'matrix-acp-claude',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
     });
     assert.ok(denyCreated.status >= 200 && denyCreated.status < 300);
 
@@ -305,7 +305,7 @@ async function main() {
       session_id: errSessionId,
       mode: 'interactive',
       agent_id: 'acp-agent',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
     });
     const errRunId = `run_acp_err_${Date.now()}`;
     const errSub = await api(baseUrl, 'POST', `/v1/awaken/sessions/${errSessionId}/runs`, {
@@ -333,7 +333,7 @@ async function main() {
       session_id: revSessionId,
       mode: 'interactive',
       agent_id: 'acp-agent',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
     });
     assert.ok(revSess.status >= 200 && revSess.status < 300);
     const revRunId = `run_acp_review_kinds_${Date.now()}`;
@@ -380,7 +380,7 @@ async function main() {
       session_id: guideOnlySessionId,
       mode: 'interactive',
       agent_id: 'matrix-acp-claude',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
     });
     assert.ok(goSess.status >= 200 && goSess.status < 300);
     const goRunId = `run_acp_guide_only_${Date.now()}`;
@@ -446,7 +446,7 @@ async function main() {
       session_id: bSessionId,
       mode: 'interactive',
       agent_id: 'acp-agent',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
     });
     assert.ok(bCreated.status >= 200 && bCreated.status < 300, `A4 session failed: ${bCreated.text}`);
 
@@ -573,7 +573,7 @@ async function main() {
         session_id: sId,
         mode: 'interactive',
         agent_id: 'acp-agent',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
       });
       assert.ok(created.status >= 200 && created.status < 300, `${label} session failed: ${created.text}`);
       const rId = `run_acp_${label}_${Date.now()}`;

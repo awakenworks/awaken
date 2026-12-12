@@ -657,7 +657,7 @@ POST /v1/awaken/sandbox-execution-policies
 {"id":"developer-host","config":{"isolation":"workdir","host_access":"trusted_host"}}
 
 POST /v1/awaken/environments
-{"command_id":"create-dev","name":"Developer host","config":{"type":"self_hosted"},"sandbox_policy":{"policy_id":"developer-host","version":1}}
+{"command_id":"create-dev","name":"Developer host","config":{"type":"cloud","networking":{"type":"unrestricted"},"packages":{}},"sandbox_policy":{"policy_id":"developer-host","version":1}}
 ```
 
 Namespace and Container use the same two commands with `isolation` set to

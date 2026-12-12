@@ -59,7 +59,7 @@ async function main() {
   try {
     await waitForPort(PORT);
     const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: baseUrl });
-    const s = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+    const s = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
 
     // A normal Run echoes — the session is healthy before the failure.
     let events = await sendAndWait(
@@ -103,7 +103,7 @@ async function main() {
     // The occupied Session rejects overlap by remaining running. A sibling
     // Session proves the service and model route remain healthy.
     const sibling = await client.beta.sessions.create({
-      agent: 'assistant', environment_id: 'env_local', betas: BETAS,
+      agent: 'assistant', environment_id: 'env_default', betas: BETAS,
     });
     events = await sendAndWait(
       client,

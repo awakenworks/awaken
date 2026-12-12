@@ -5,7 +5,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use awaken_environment_contract::{
-    BUILTIN_LOCAL_ENVIRONMENT_ID, EnvItem, EnvironmentDefinitionQueries,
+    DefaultEnvironmentSelection, EnvItem, EnvironmentDefinitionQueries,
     EnvironmentRegistrationIntent, EnvironmentRegistrationIntentFilter,
     EnvironmentRegistrationOperation, EnvironmentRegistrationOutbox,
 };
@@ -15,10 +15,7 @@ use awaken_executable_environment_contract::{
 };
 use awaken_provisioning_contract::SandboxExecutionPolicyStore;
 
-use super::{
-    EnvironmentApplicationError, builtin_local_environment, default_environment_registration,
-    validate_environment_policy,
-};
+use super::{EnvironmentApplicationError, validate_environment_policy};
 
 /// Delivery of committed Environment revisions; this component cannot author definitions.
 pub struct EnvironmentRegistrationDelivery {
@@ -209,16 +206,18 @@ impl EnvironmentRegistrationDelivery {
     /// be slow or unavailable without invalidating an already-selected Environment.
     /// The background registration supervisor remains responsible for full-catalog
     /// recovery.
+    pub(crate) async fn deliver_default_environment(
+        &self,
+        selection: DefaultEnvironmentSelection,
+    ) -> Result<(), EnvironmentApplicationError> {
+        self.registrar.set_default_environment(selection).await?;
+        Ok(())
+    }
+
     pub async fn reconcile_registration(
         &self,
         environment_id: &str,
     ) -> Result<Option<EnvItem>, EnvironmentApplicationError> {
-        if environment_id == BUILTIN_LOCAL_ENVIRONMENT_ID {
-            self.registrar
-                .register(default_environment_registration())
-                .await?;
-            return Ok(Some(builtin_local_environment()));
-        }
         let Some(current) = self.queries.get(environment_id).await? else {
             return Ok(None);
         };
@@ -305,12 +304,13 @@ impl EnvironmentRegistrationDelivery {
     /// is a startup recovery mode of the same outbox drainer. Current definitions
     /// select an exact committed intent; they never synthesize a queue operation.
     pub async fn recover_registration_intents(&self) -> Result<u64, EnvironmentApplicationError> {
-        self.registrar
-            .register(default_environment_registration())
-            .await?;
-        Ok(1 + self
+        let delivered = self
             .deliver_registration_intents(EnvironmentRegistrationIntentFilter::All, true)
-            .await?)
+            .await?;
+        if let Some(selection) = self.queries.default_environment().await? {
+            self.registrar.set_default_environment(selection).await?;
+        }
+        Ok(delivered)
     }
 
     /// Deliver only authority-committed intents that have not yet been

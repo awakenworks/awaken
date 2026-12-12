@@ -237,7 +237,7 @@ async fn initial_event_failure_preserves_the_committed_deployment_session() {
         timezone: None,
         workspace_id,
         agent: DeploymentAgent::new("assistant", 1),
-        environment_id: "env_local".into(),
+        environment_id: "env_default".into(),
         metadata: Default::default(),
         initial_events: vec![
             DeploymentSeedEvent::UserMessage {
@@ -471,7 +471,7 @@ async fn deployment_run_identity_replays_one_session_and_rejects_payload_reuse()
         timezone: None,
         workspace_id,
         agent: DeploymentAgent::new("assistant", 1),
-        environment_id: "env_local".into(),
+        environment_id: "env_default".into(),
         metadata: Default::default(),
         initial_events: vec![DeploymentSeedEvent::UserMessage {
             content: vec![ContentBlock::text("one launch only")],
@@ -602,7 +602,7 @@ async fn deployment_manual_and_cron_runs_create_ordinary_sessions_with_initial_e
         "/v1/deployments",
         Some(json!({
             "agent":"assistant",
-            "environment_id":"env_local",
+            "environment_id":"env_default",
             "name":"Dream maintenance",
             "initial_events":[
                 {

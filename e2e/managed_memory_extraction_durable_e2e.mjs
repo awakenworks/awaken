@@ -90,7 +90,7 @@ async function recallsMarker(storeId, tries = 24) {
     await sleep(500);
     const b = await client.beta.sessions.create({
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
       resources: [{ type: 'memory_store', memory_store_id: storeId }],
     });
@@ -113,7 +113,7 @@ async function main() {
     const store = await scenarioMemoryStore(client, MEMORY_HEADERS);
     const readOnly = await client.beta.sessions.create({
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
       resources: [{
         type: 'memory_store',
@@ -162,7 +162,7 @@ async function main() {
 
     const s = await client.beta.sessions.create({
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
       resources: [{ type: 'memory_store', memory_store_id: store.id }],
     });

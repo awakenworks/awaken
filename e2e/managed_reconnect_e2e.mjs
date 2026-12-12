@@ -62,7 +62,7 @@ async function main() {
 
       const session = await client.beta.sessions.create({
         agent: 'assistant',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       assert.ok(session.id.startsWith('sesn_'));

@@ -13,7 +13,7 @@
 //
 // End-to-end FMECA / cause-effect graph (the assertions in `main` own the table):
 // C1 authoritative Skill/Memory/Repository configuration exists; C2 Session
-// freezes those resources and env_local; C3 the real provider turn completes;
+// freezes those resources and env_default; C3 the real provider turn completes;
 // C4 gated mutations are approved; C5 archive publishes its durable terminal
 // fence without implicitly publishing sandbox-local files; C6 exported
 // evidence verifies and applies externally. Effects: E1 attached and repository-local
@@ -190,7 +190,7 @@ async function main() {
     // 2) One session binds BOTH resources; the skill is offered by the host.
     const session = await c.beta.sessions.create({
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       resources: [
         { type: 'memory_store', memory_store_id: mem.id },
         { type: 'github_repository', url: bare, mount_path: '/workspace/repo' },
@@ -409,7 +409,7 @@ async function main() {
     // bodies, so tool success cannot fabricate discovery evidence.
     const frozenRepositorySession = await c.beta.sessions.create({
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       resources: [
         { type: 'memory_store', memory_store_id: mem.id },
         { type: 'github_repository', url: bare, mount_path: '/workspace/repo' },
@@ -428,7 +428,7 @@ async function main() {
 
     const freshRepositorySession = await c.beta.sessions.create({
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       resources: [
         { type: 'memory_store', memory_store_id: mem.id },
         { type: 'github_repository', url: bare, mount_path: '/workspace/repo' },
@@ -461,7 +461,7 @@ async function main() {
           }],
         }],
       },
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       resources: [
         { type: 'memory_store', memory_store_id: mem.id },
         { type: 'github_repository', url: bare, mount_path: '/workspace/repo' },
@@ -515,7 +515,7 @@ async function main() {
     const author = async (prompt) => {
       const authored = await c.beta.sessions.create({
         agent: 'assistant',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         resources: [{ type: 'memory_store', memory_store_id: mem.id }],
         betas: BETAS,
       });

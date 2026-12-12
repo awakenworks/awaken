@@ -395,7 +395,7 @@ test("Session Inputs and Artifacts are separate backend projections", async ({ p
     headers: MANAGED_HEADERS,
     data: {
       agent,
-      environment_id: "env_local",
+      environment_id: "env_default",
       title: "files-e2e",
       resources: [{ type: "memory_store", memory_store_id: storeId }],
     },
@@ -472,7 +472,7 @@ test(`Deployment: create in the UI, run once, and open its resulting Session (bu
   });
   const publish = await request.post(await workspaceApiPath(request, `/v1/config/agents/${agent}/publish`));
   expect(publish.ok(), await publish.text()).toBe(true);
-  let environmentId = "env_local";
+  let environmentId = "env_default";
   if (!builtin) {
     const environment = await request.post(await workspaceApiPath(request, "/v1/environments"), {
       headers: MANAGED_HEADERS,

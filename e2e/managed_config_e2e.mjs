@@ -242,7 +242,7 @@ async function main() {
     pass('published config agent projects onto /v1/agents');
 
     // Run: a session for the published agent runs with its own instructions.
-    const session = await client.beta.sessions.create({ agent: AGENT, environment_id: 'env_local', betas: BETAS });
+    const session = await client.beta.sessions.create({ agent: AGENT, environment_id: 'env_default', betas: BETAS });
     // C1=published Agent admits one exact User receipt; C2=its configured
     // instructions appear in the later Agent reply. E1=C2 is scoped after C1.
     // K: projection/listing is observation only. Decision P1 C1&&!C2=>retry;

@@ -1649,7 +1649,7 @@ async function exerciseBetaGaRecovery() {
     let client = clientFor(a.baseUrl, adminToken);
     const session = await client.beta.sessions.create({
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
     });
     const receipt = await client.beta.sessions.events.send(session.id, {
       events: [{
@@ -1803,7 +1803,7 @@ await withRealServer('echo', Number(process.env.E2E_PORT), async (baseURL) => {
   });
   const session = await client.beta.sessions.create({
     agent: 'assistant',
-    environment_id: 'env_local',
+    environment_id: 'env_default',
   });
   try {
     const receipt = await client.beta.sessions.events.send(session.id, {

@@ -122,6 +122,14 @@ pub enum EnvironmentStoreError {
     RevisionConflict,
     #[error("Environment revision exhausted")]
     RevisionExhausted,
+    #[error(
+        "cannot archive the current default Environment; configure another default Environment first"
+    )]
+    DefaultEnvironmentProtected,
+    #[error("default Environment target was not found")]
+    DefaultEnvironmentNotFound,
+    #[error("archived Environment cannot be configured as the default Environment")]
+    DefaultEnvironmentArchived,
     #[error("Environment store failed: {0}")]
     Backend(String),
 }
@@ -153,10 +161,34 @@ impl From<EnvironmentMutationError> for EnvironmentStoreError {
     }
 }
 
-/// Installation-global identity of the immutable built-in local Environment.
-/// Every ingress, Session default, and executable projection must reuse this
-/// value instead of maintaining a parallel literal convention.
-pub const BUILTIN_LOCAL_ENVIRONMENT_ID: &str = "env_local";
+/// Installation-global identity of the canonical seeded default Environment.
+/// Every ingress, Session default, and executable projection reuses this
+/// identity when no custom default Environment has been configured.
+pub const DEFAULT_ENVIRONMENT_ID: &str = "env_default";
+
+/// Durable pointer to the currently active default Environment.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DefaultEnvironmentSelection {
+    pub environment_id: String,
+    pub revision: EnvironmentRevision,
+}
+
+/// Deterministic seed inputs for bootstrapping a named Environment (for example
+/// the canonical default `env_default` Cloud Environment).
+#[derive(Clone, Debug)]
+pub struct SeedEnvironment {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub metadata: BTreeMap<String, String>,
+    pub scope: Option<String>,
+    pub config: EnvironmentConfig,
+    pub sandbox_policy: Option<EnvironmentSandboxPolicyRef>,
+    /// When true, initialize the default-environment pointer to `id` if no
+    /// default has been configured yet.
+    pub set_as_default_if_unset: bool,
+}
 
 /// Monotonic authored Environment revision. A Session freezes this value with
 /// the normalized snapshot so later registry edits cannot change its meaning.
@@ -178,7 +210,7 @@ pub struct EnvironmentRevision(pub u64);
 /// Canonical static Environment configuration owned by Control. Protocol
 /// adapters translate their wire unions into this closed vocabulary once; stores
 /// and executable-projection compilation never inspect arbitrary JSON.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EnvironmentConfig {
     Cloud {
@@ -187,8 +219,16 @@ pub enum EnvironmentConfig {
         #[serde(default)]
         packages: EnvironmentPackages,
     },
-    #[default]
     SelfHosted,
+}
+
+impl Default for EnvironmentConfig {
+    fn default() -> Self {
+        Self::Cloud {
+            networking: EnvironmentNetworking::default(),
+            packages: EnvironmentPackages::default(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -818,6 +858,11 @@ pub trait EnvironmentDefinitionQueries: Send + Sync {
 
     /// Whether `id` exists (archived or not).
     async fn exists(&self, id: &str) -> Result<bool, EnvironmentStoreError>;
+
+    /// Read the currently configured default Environment pointer, if any.
+    async fn default_environment(
+        &self,
+    ) -> Result<Option<DefaultEnvironmentSelection>, EnvironmentStoreError>;
 }
 
 /// Atomically author definitions, immutable revisions, and their registration intents.
@@ -893,7 +938,23 @@ pub trait EnvironmentDefinitionStore: Send + Sync {
     ) -> Result<Option<EnvItem>, EnvironmentStoreError>;
 
     /// Archive `id` (stamps `archived_at`); `None` when it does not exist.
+    /// Fails with [`EnvironmentStoreError::DefaultEnvironmentProtected`] when
+    /// `id` is currently configured as the default Environment.
     async fn archive(&self, id: &str) -> Result<Option<EnvItem>, EnvironmentStoreError>;
+
+    /// Idempotently seed a named Environment (such as `env_default`). If
+    /// `seed.id` already exists, returns its current row without overwriting
+    /// authored updates; if absent, inserts revision 1 and its registration
+    /// intent atomically.
+    async fn ensure_seeded(&self, seed: SeedEnvironment) -> Result<EnvItem, EnvironmentStoreError>;
+
+    /// Atomically configure `environment_id` as the default Environment.
+    /// Fails closed when `environment_id` is absent or archived. Re-selecting
+    /// the current default is idempotent and preserves its revision.
+    async fn set_default_environment(
+        &self,
+        environment_id: &str,
+    ) -> Result<DefaultEnvironmentSelection, EnvironmentStoreError>;
 }
 
 /// Read and acknowledge the exact registration facts committed with definitions.
@@ -927,8 +988,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn environment_default_is_the_self_hosted_decision() {
-        assert_eq!(EnvironmentConfig::default(), EnvironmentConfig::SelfHosted);
+    fn environment_default_is_the_cloud_decision() {
+        assert_eq!(
+            EnvironmentConfig::default(),
+            EnvironmentConfig::Cloud {
+                networking: EnvironmentNetworking::Unrestricted {},
+                packages: EnvironmentPackages::default(),
+            }
+        );
     }
 
     #[test]

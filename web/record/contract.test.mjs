@@ -800,7 +800,7 @@ test("the scheduled story removes its own stale fixtures before recording", () =
   assert.match(deployment, /RECORDING_FIXTURE_NAMES\.has\(deployment\.name\)/);
   assert.match(deployment, /"Recurring release decision"/);
   assert.match(deployment, /\/deployments\/\$\{deployment\.id\}\/archive/);
-  assert.match(deployment, /const ENVIRONMENT_ID = "env_local"/);
+  assert.match(deployment, /const ENVIRONMENT_ID = "env_default"/);
   assert.match(readFileSync(resolve(here, "support/customer-feedback.mjs"), "utf8"), /FICTIONAL CUSTOMER FEEDBACK SNAPSHOT/);
   assert.match(readFileSync(resolve(here, "support/customer-feedback.mjs"), "utf8"), /This fixed sample is not refreshed automatically/);
   assert.match(deployment, /mount_path: SNAPSHOT_PATH, access: "read_only"/);
@@ -814,11 +814,11 @@ test("the scheduled story removes its own stale fixtures before recording", () =
 test("Session resources, control, and Environment placement match executable all-in-one evidence", () => {
   const overview = readFileSync(resolve(flowsDir, "00-awaken-agents-overview.mjs"), "utf8");
   const control = readFileSync(resolve(flowsDir, "07-control-session.mjs"), "utf8");
-  // A release all-in-one always realizes env_local. Merely authoring a cloud
+  // A release all-in-one always realizes env_default. Merely authoring a cloud
   // Environment does not make a Worker available, so marketing runs must bind
   // to the executable Environment instead of waiting forever in rescheduling.
   assert.doesNotMatch(overview, /createEnvironment|type: "cloud"/);
-  assert.match(readFileSync(resolve(here, "support/control-plane.mjs"), "utf8"), /environment_id: "env_local"/);
+  assert.match(readFileSync(resolve(here, "support/control-plane.mjs"), "utf8"), /environment_id: "env_default"/);
   // S1 canonical source review returned a tool-use receipt and awaits human
   // approval -> Recover may cancel without an unknown in-flight model result;
   // S2 interrupt accepted + physical settlement -> idle then Archive; S3
@@ -1811,7 +1811,7 @@ test("shared write-only secrets preserve an accessible label/control contract", 
 
 test("recording copy and fixtures follow current Agent and Environment contracts", () => {
   const controlPlane = readFileSync(resolve(here, "support/control-plane.mjs"), "utf8");
-  assert.match(controlPlane, /data: \{ environment_id: "env_local", \.\.\.data \}/);
+  assert.match(controlPlane, /data: \{ environment_id: "env_default", \.\.\.data \}/);
   assert.match(controlPlane, /display_title: name/);
   assert.doesNotMatch(controlPlane, /\n\s+name,\n/);
   const assistant = readFileSync(resolve(proofsDir, "05-ai-authoring.mjs"), "utf8");
@@ -1848,7 +1848,7 @@ test("recording copy and fixtures follow current Agent and Environment contracts
   const control = readFileSync(resolve(flowsDir, "07-control-session.mjs"), "utf8");
   assert.match(control, /pendingFileReview\(writeCard, write, artifactPath, expect\)/);
   const deployment = readFileSync(resolve(flowsDir, "06-scheduled-operation.mjs"), "utf8");
-  assert.match(deployment, /const ENVIRONMENT_ID = "env_local"/);
+  assert.match(deployment, /const ENVIRONMENT_ID = "env_default"/);
   assert.match(deployment, /selectOption\(ENVIRONMENT_ID\)/);
   assert.doesNotMatch(deployment, /createEnvironment|type: "cloud"/);
   assert.doesNotMatch(deployment, /config: \{[^\n]*runtime:/);

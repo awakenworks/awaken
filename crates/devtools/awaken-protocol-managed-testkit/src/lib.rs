@@ -82,9 +82,17 @@ pub fn environment_fixture(clock: Arc<dyn awaken_time::WallClock>) -> Environmen
     let work = Arc::new(awaken_work_store::InMemoryWorkQueue::new(clock.clone()));
     let catalog =
         Arc::new(awaken_executable_environment_catalog::ExecutableEnvironmentCatalog::new());
+    let store = Arc::new(awaken_env_store::InMemoryEnvRegistry::new(clock));
+    let seeded = store
+        .seed_sync(awaken_environment_application::default_environment_seed())
+        .expect("seed default Cloud Environment");
     catalog
-        .install_seed(awaken_environment_application::default_environment_registration())
-        .expect("install built-in local Environment");
+        .install_seed(
+            awaken_executable_environment_contract::ExecutableEnvironmentRegistration::new(
+                seeded, None,
+            ),
+        )
+        .expect("install seeded default Cloud Environment");
     let registrar: Arc<dyn ExecutableEnvironmentRegistrar> =
         Arc::new(CoordinatorEnvironmentRegistrar::new(
             Arc::new(
@@ -97,7 +105,7 @@ pub fn environment_fixture(clock: Arc<dyn awaken_time::WallClock>) -> Environmen
     let sandbox_policies: Arc<dyn SandboxExecutionPolicyStore> =
         Arc::new(awaken_sandbox_policy_store::InMemorySandboxExecutionPolicyStore::default());
     let application = Arc::new(EnvironmentApplication::new(
-        Arc::new(awaken_env_store::InMemoryEnvRegistry::new(clock)),
+        store,
         registrar,
         sandbox_policies.clone(),
     ));

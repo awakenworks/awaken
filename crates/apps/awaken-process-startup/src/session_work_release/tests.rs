@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const OWNER: &str = "parking-request";
-const ENV: &str = "env_local";
+const ENV: &str = "env_default";
 const PROGRESS: Duration = Duration::from_secs(10);
 type WorkRow = (String, Option<String>, i64, Option<i64>, Option<i64>);
 

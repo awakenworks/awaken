@@ -117,7 +117,10 @@ fn map_environment_application_error(error: EnvironmentApplicationError) -> Wire
     use awaken_provisioning_contract::SandboxExecutionPolicyError;
     let message = error.to_string();
     match error {
-        EnvironmentApplicationError::NotFound => not_found("environment"),
+        EnvironmentApplicationError::NotFound
+        | EnvironmentApplicationError::Store(EnvironmentStoreError::DefaultEnvironmentNotFound) => {
+            not_found("environment")
+        }
         EnvironmentApplicationError::Policy(SandboxExecutionPolicyError::NotFound) => {
             not_found("sandbox execution policy")
         }
@@ -125,10 +128,13 @@ fn map_environment_application_error(error: EnvironmentApplicationError) -> Wire
         | EnvironmentApplicationError::Create(
             CreateEnvironmentError::OriginalResultUnavailable { .. },
         )
-        | EnvironmentApplicationError::BuiltinImmutable
+        | EnvironmentApplicationError::DefaultEnvironmentProtected
         | EnvironmentApplicationError::Archived
         | EnvironmentApplicationError::Store(
-            EnvironmentStoreError::RevisionConflict | EnvironmentStoreError::RevisionExhausted,
+            EnvironmentStoreError::RevisionConflict
+            | EnvironmentStoreError::RevisionExhausted
+            | EnvironmentStoreError::DefaultEnvironmentProtected
+            | EnvironmentStoreError::DefaultEnvironmentArchived,
         )
         | EnvironmentApplicationError::Policy(SandboxExecutionPolicyError::VersionConflict) => (
             StatusCode::CONFLICT,
@@ -309,9 +315,6 @@ async fn retrieve_env(
     State(state): State<Arc<EnvironmentApplication>>,
     Path(id): Path<String>,
 ) -> Result<VersionedEnvironment, WireError> {
-    if id == awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID {
-        return Err(not_found("environment"));
-    }
     let item = state
         .get(&id)
         .await
@@ -346,7 +349,6 @@ async fn list_envs(
     .map_err(map_environment_application_error)?;
     let data: Vec<Environment> = definitions
         .iter()
-        .filter(|item| item.id != awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID)
         .map(crate::env_registry::project_env)
         .collect::<Result<_, _>>()
         .map_err(map_environment_projection_error)?;
@@ -399,9 +401,9 @@ async fn update_env(
 
 fn environment_config_mutation(config: EnvironmentConfigUpdateParams) -> EnvironmentConfigMutation {
     match config {
-        EnvironmentConfigUpdateParams::SelfHosted {} => {
-            EnvironmentConfigMutation::Replace(Default::default())
-        }
+        EnvironmentConfigUpdateParams::SelfHosted {} => EnvironmentConfigMutation::Replace(
+            awaken_environment_contract::EnvironmentConfig::SelfHosted,
+        ),
         EnvironmentConfigUpdateParams::Cloud {
             networking,
             packages,
@@ -563,7 +565,7 @@ mod tests {
 
     #[tokio::test]
     async fn committed_pending_is_wire_compatible_and_prevents_automatic_command_retry() {
-        let mut environment = awaken_environment_application::builtin_local_environment();
+        let mut environment = awaken_environment_application::default_environment_template();
         environment.id = "env_committed".into();
         environment.revision = awaken_environment_contract::EnvironmentRevision(7);
         let response = map_environment_command_error(EnvironmentApplicationError::CommittedRegistrationPending {

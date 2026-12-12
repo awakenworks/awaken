@@ -99,7 +99,7 @@ async fn requested_and_profiled_creation_persist_the_same_exact_inheritance_and_
         let profiled_id = format!("tool-inheritance-{rule}");
         let mut profiled_body = json!({
             "session_id":profiled_id, "mode":"work_unit", "agent_id":agent_id,
-            "environment_id":awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+            "environment_id":awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
         });
         if replacement.is_some() {
             profiled_body["tools"] = serde_json::to_value(&expected).unwrap();
@@ -187,7 +187,7 @@ async fn requested_profile_and_override_cannot_skip_runtime_custom_tool_validati
     };
     call(&profiled_router(state, "default"), "POST", "/v1/awaken/sessions", Some(json!({
         "session_id":"profiled-neutral-tool-validation", "mode":"work_unit", "agent_id":"client-tool-agent",
-        "environment_id":awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+        "environment_id":awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
         "tools":expected,
     }))).await.expect_for(StatusCode::ACCEPTED, "E2 paired neutral boundary");
     assert_eq!(
@@ -245,7 +245,7 @@ async fn profiled_tool_compiler_rejection_preserves_repository_compensation_orde
     let id = "profiled-late-tool-compiler";
     let error = call(&profiled_router(state, "default"), "POST", "/v1/awaken/sessions", Some(json!({
         "session_id":id, "mode":"work_unit", "agent_id":"client-tool-agent",
-        "environment_id":awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+        "environment_id":awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
         "repositories":[{"remote_url":"https://github.com/awaken/tools.git","mount_path":"/workspace/tools"}],
         "tools":invalid,
     }))).await.expect_for(StatusCode::BAD_REQUEST, "E4");

@@ -110,6 +110,7 @@ async function main() {
       const scoped = await client.beta.environments.create({
         name: 'scoped', scope: 'organization', betas: BETAS,
       });
+      assert.equal(scoped.config.type, 'cloud', 'omitted config defaults to cloud (Anthropic Managed Agents parity)');
       assert.equal(scoped.scope, 'organization');
       assert.equal(scoped.description, null, 'omitted description projects as official null');
       const scopedUpdate = await client.beta.environments.update(scoped.id, {
@@ -507,6 +508,56 @@ async function main() {
       const del = await client.beta.environments.delete(env.id, { betas: BETAS });
       assert.equal(del.type, 'environment_deleted');
       pass('archive is terminal across update, policy binding, Work, and delete replay');
+
+      // -- Seeded default cloud environment & configurable default selection --
+      const seededDefault = await client.beta.environments.retrieve('env_default', { betas: BETAS });
+      assert.equal(seededDefault.id, 'env_default');
+      assert.equal(seededDefault.config.type, 'cloud');
+      assert.equal(seededDefault.config.networking.type, 'unrestricted');
+      const initialDefaultResp = await fetch(`${baseUrl}/v1/awaken/environments/default`);
+      assert.equal(initialDefaultResp.status, 200);
+      const initialDefault = await initialDefaultResp.json();
+      assert.equal(initialDefault.environment_id, 'env_default');
+
+      await assert.rejects(
+        client.beta.environments.archive('env_default', { betas: BETAS }),
+        (error) => error?.status === 409,
+        'active default environment is protected against archival',
+      );
+      const switchDefaultResp = await fetch(`${baseUrl}/v1/awaken/environments/default`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ environment_id: cloud.id }),
+      });
+      assert.equal(switchDefaultResp.status, 200);
+      const switchedDefault = await switchDefaultResp.json();
+      assert.equal(switchedDefault.environment_id, cloud.id);
+      assert.equal(switchedDefault.environment.id, cloud.id);
+      assert.equal(switchedDefault.environment.config.type, 'cloud');
+      await assert.rejects(
+        client.beta.environments.archive(cloud.id, { betas: BETAS }),
+        (error) => error?.status === 409,
+        'newly configured default environment is protected against archival',
+      );
+      const rejectArchivedDefault = await fetch(`${baseUrl}/v1/awaken/environments/default`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ environment_id: env.id }),
+      });
+      assert.equal(rejectArchivedDefault.status, 409);
+      const rejectMissingDefault = await fetch(`${baseUrl}/v1/awaken/environments/default`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ environment_id: 'env_missing_default' }),
+      });
+      assert.equal(rejectMissingDefault.status, 404);
+      const restoreDefaultResp = await fetch(`${baseUrl}/v1/awaken/environments/default`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ environment_id: 'env_default' }),
+      });
+      assert.equal(restoreDefaultResp.status, 200);
+      pass('seeded default cloud environment and configurable default API');
     });
 
     console.log('E2E PASS: the environments + work family round-trips through the official @anthropic-ai/sdk.');

@@ -107,7 +107,7 @@ async function fileSinkCeiling() {
       });
       assert.equal(consent.status, 200, 'F2 synthetic subject consent');
       const session = await client.beta.sessions.create({
-        agent: 'assistant', environment_id: 'env_local', betas: BETAS,
+        agent: 'assistant', environment_id: 'env_default', betas: BETAS,
       });
       const decision = await readDecisions(base, session.id);
       assert.deepEqual(decision, {
@@ -172,7 +172,7 @@ async function main() {
 
         const session = await client.beta.sessions.create({
           agent: 'assistant',
-          environment_id: 'env_local',
+          environment_id: 'env_default',
           betas: BETAS,
         });
         const turn = async (text) => {

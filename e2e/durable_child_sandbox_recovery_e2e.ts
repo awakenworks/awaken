@@ -232,7 +232,7 @@ async function main(): Promise<void> {
     const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: BASE });
     const session = await client.beta.sessions.create({
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     });
     // Settlement-gap decision table: C1 child reply and terminal commit exist;
@@ -442,7 +442,7 @@ async function main(): Promise<void> {
     // the expired Dispatch lease. C1+C2+C3 => the old physical slot remains
     // occupied, no second model request or child result is manufactured.
     const unknownSession = await client.beta.sessions.create({
-      agent: 'assistant', environment_id: 'env_local', betas: BETAS,
+      agent: 'assistant', environment_id: 'env_default', betas: BETAS,
     });
     const priorChildArrivals = requestsFor(upstream.receivedRequests, 'do the research');
     await client.beta.sessions.events.send(unknownSession.id, {

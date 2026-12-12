@@ -61,7 +61,7 @@ async function main() {
     // ---- arm 1: AWAKEN_MODEL_MODE=real over the fake upstream --------------
     await withServer('real', Number(process.env.E2E_PORT), async (baseUrl) => {
       const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: baseUrl });
-      const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+      const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
       await sendAndCommit(client, session.id, 'first turn');
       const events = await sendAndCommit(client, session.id, 'second turn');
       const replies = agentMessages(events);
@@ -76,7 +76,7 @@ async function main() {
       pass('real mode over the fake upstream: multi-turn via GenaiExecutor on the wire');
 
       // --- a tool round-trip through the wire: tool_use -> glob -> final text
-      const toolSession = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+      const toolSession = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
       const toolEvents = await sendAndCommit(client, toolSession.id, 'use-tool:glob');
       assert.ok(
         toolEvents.some((e) => e.type === 'agent.tool_use' && e.name === 'glob'),

@@ -185,7 +185,7 @@ async fn managed_multi_run_remembers_context() {
         "/v1/sessions",
         json!({
             "agent": "assistant",
-            "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+            "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
         }),
     )
     .await;
@@ -386,7 +386,7 @@ async fn multi_agent_graded_outcome_runs_a_judge_subagent() {
         "/v1/sessions",
         json!({
             "agent": "assistant",
-            "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+            "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
         }),
     )
     .await;

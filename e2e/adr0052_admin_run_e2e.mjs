@@ -24,7 +24,7 @@ async function main() {
     // Run the seeded assistant as an ordinary agent over the managed protocol.
     const session = await client.beta.sessions.create({
       agent: ASSISTANT,
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     });
     // C1=exact Admin User receipt; C2=all six tool effects and final marker.

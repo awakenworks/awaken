@@ -55,7 +55,7 @@ async function main() {
   try {
     await withServer('real', PORT, async (baseUrl) => {
       const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: baseUrl });
-      const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+      const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
 
       await ask(client, session.id, 'Remember these two facts for later: my favorite fruit is durian, and my lucky number is 47. Just acknowledge.');
       pass('Run 1: established two facts on the Session');

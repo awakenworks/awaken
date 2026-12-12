@@ -318,7 +318,7 @@ async function main() {
     // | L2   | yes        | no              | -         | reject       |
     // | L3   | yes        | yes             | stale     | reject       |
     const session = await client.beta.sessions.create({
-      agent: AGENT, environment_id: 'env_local', betas: BETAS,
+      agent: AGENT, environment_id: 'env_default', betas: BETAS,
     });
     assert.ok(session.id.startsWith('sesn_'), `session id: ${session.id}`);
     // Managed execution receipt rules: C1=exact User receipt; C2=scenario
@@ -376,7 +376,7 @@ async function main() {
     }
     assert.deepEqual(durableVersions.map((version) => version.version), [1, 2]);
     const managedSession = await client.beta.sessions.create({
-      agent: managedAgent.id, environment_id: 'env_local', betas: BETAS,
+      agent: managedAgent.id, environment_id: 'env_default', betas: BETAS,
     });
     assert.equal(managedSession.agent.model.id, MODEL);
     assert.equal(managedSession.agent.system, 'You survived a process restart.');
@@ -389,7 +389,7 @@ async function main() {
     // visible through Agent retrieval, not leaked through Session creation.
     await assert.rejects(
       () => client.beta.sessions.create({
-        agent: managedAgent.id, environment_id: 'env_local', betas: BETAS,
+        agent: managedAgent.id, environment_id: 'env_default', betas: BETAS,
       }),
       (error) => error.status === 400 && String(error.message).includes('cannot start a new session'),
     );
@@ -402,14 +402,14 @@ async function main() {
     assert.ok(archivedAfterRestart.archived_at, 'archive lifecycle survives restart');
     await assert.rejects(
       () => client.beta.sessions.create({
-        agent: managedAgent.id, environment_id: 'env_local', betas: BETAS,
+        agent: managedAgent.id, environment_id: 'env_default', betas: BETAS,
       }),
       (error) => error.status === 400 && String(error.message).includes('cannot start a new session'),
     );
     console.log('ok: archived Agent history and execution denial survive process restart');
 
     const warm = await client.beta.sessions.create({
-      agent: AGENT, environment_id: 'env_local', betas: BETAS,
+      agent: AGENT, environment_id: 'env_default', betas: BETAS,
     });
     const warmReceipt = await client.beta.sessions.events.send(warm.id, {
       events: [{ type: 'user.message', content: [{ type: 'text', text: 'warm install' }] }],
@@ -442,7 +442,7 @@ async function main() {
     );
     assert.equal(projectedAdmin.status, 200, `admin assistant projection: ${JSON.stringify(projectedAdmin.json)}`);
     const adminSession = await client.beta.sessions.create({
-      agent: '__admin_assistant', environment_id: 'env_local', betas: BETAS,
+      agent: '__admin_assistant', environment_id: 'env_default', betas: BETAS,
     });
     const adminReceipt = await client.beta.sessions.events.send(adminSession.id, {
       events: [{ type: 'user.message', content: [{ type: 'text', text: 'author an agent and environment' }] }],
@@ -485,7 +485,7 @@ async function main() {
     });
     assert.equal(r.status, 200, `archive credential: ${JSON.stringify(r.json)}`);
     const rejected = await client.beta.sessions.create({
-      agent: AGENT, environment_id: 'env_local', betas: BETAS,
+      agent: AGENT, environment_id: 'env_default', betas: BETAS,
     });
     const rejectedReceipt = await client.beta.sessions.events.send(rejected.id, {
       events: [{ type: 'user.message', content: [{ type: 'text', text: 'must fail closed' }] }],

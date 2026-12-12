@@ -59,7 +59,7 @@ pub fn sample_persisted(id: &str) -> PersistedSession {
         "awaken.workload.acp",
     );
     let environment = awaken_session_configuration_contract::EnvironmentSnapshot {
-        environment_id: "env_local".into(),
+        environment_id: "env_default".into(),
         revision: awaken_environment_contract::EnvironmentRevision(1),
         self_hosted: false,
         config_fingerprint: awaken_session_configuration_contract::EnvironmentFingerprint(

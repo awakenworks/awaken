@@ -178,7 +178,7 @@ async function main() {
 
     const session = await client.beta.sessions.create({
       agent: AGENT,
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       resources: [{
         type: 'memory_store',
         memory_store_id: memory.id,
@@ -269,7 +269,7 @@ async function main() {
     await assert.rejects(
       () => client.beta.sessions.create({
         agent: 'assistant',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         resources: [{
           type: 'memory_store',
           memory_store_id: memory.id,

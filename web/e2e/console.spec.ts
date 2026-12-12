@@ -876,7 +876,7 @@ test("new session sends the official synchronous MCP override", async ({ page })
       type: "agent_with_overrides",
       mcp_servers: [{ type: "url", name: "docs", url: "https://docs.test/mcp" }],
     },
-    environment_id: "env_local",
+    environment_id: "env_default",
   });
   expect(posted).not.toHaveProperty("mcp_servers");
   expect(postedHeaders?.prefer).toBeUndefined();
@@ -1232,7 +1232,7 @@ test("session detail toggles Chat ⇄ Trace (the log read as spans)", async ({ p
   expect((await request.post(await workspaceApiPath(request, `/v1/config/agents/${agent}/publish`))).ok()).toBe(true);
   const res = await request.post(await workspaceApiPath(request, "/v1/sessions"), {
     headers: MANAGED_HEADERS,
-    data: { agent, environment_id: "env_local", title: "trace-e2e" },
+    data: { agent, environment_id: "env_default", title: "trace-e2e" },
   });
   expect(res.ok()).toBe(true);
   const sid = (await res.json()).id as string;
@@ -1614,7 +1614,7 @@ test("Session presents the defined outcome, budget, and usage without opening ra
         }],
         created_at: "2026-08-29T00:00:00Z",
         updated_at: "2026-08-29T00:01:00Z",
-        environment_id: "env_local",
+        environment_id: "env_default",
         metadata: {},
         resources: [],
         status: "idle",
@@ -1646,7 +1646,7 @@ test("Deployments keeps successful and failed run history visible after the tran
         type: "deployment",
         name: "Repository maintenance",
         agent: { id: "agent_maintenance", type: "agent", version: 3 },
-        environment_id: "env_local",
+        environment_id: "env_default",
         schedule: { type: "cron", expression: "0 20 * * 5", timezone: "UTC", upcoming_runs_at: [] },
         paused_reason: null,
         archived_at: null,

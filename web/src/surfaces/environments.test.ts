@@ -5,6 +5,7 @@ import {
   buildDeferredSandboxPolicy,
   buildEnvironmentConfig,
   buildEnvironmentUpdateConfig,
+  canArchiveEnvironment,
   canMutateEnvironment,
   environmentCommandNeedsRead,
   isolationLabel,
@@ -119,16 +120,21 @@ describe("Environment-to-Sandbox UI state guards", () => {
     expect(normalizeEnvironmentName("   ", "existing")).toBe("existing");
   });
 
-  it("blocks mutation actions on built-in env_local and archived Environments", () => {
-    expect(canMutateEnvironment({ id: "env_local", archived_at: null })).toBe(false);
+  it("allows editing the default Environment while blocking archive of the active default and archived Environments", () => {
+    expect(canMutateEnvironment({ id: "env_default", archived_at: null })).toBe(true);
     expect(canMutateEnvironment({ id: "env_1", archived_at: "2026-12-09T00:00:00Z" })).toBe(false);
     expect(canMutateEnvironment({ id: "env_1", archived_at: null })).toBe(true);
+    expect(canArchiveEnvironment({ id: "env_default", archived_at: null }, "env_default")).toBe(false);
+    expect(canArchiveEnvironment({ id: "env_default", archived_at: null }, "env_1")).toBe(true);
+    expect(canArchiveEnvironment({ id: "env_1", archived_at: null }, "env_1")).toBe(false);
+    expect(canArchiveEnvironment({ id: "env_1", archived_at: "2026-12-09T00:00:00Z" }, "env_default")).toBe(false);
   });
 
-  it("wires placement reset, built-in archive guard, and SandboxTiming visibility in EditModal", () => {
+  it("wires placement reset, configurable default controls, error refresh, and SandboxTiming visibility", () => {
     expect(environmentSource).toContain("handlePlacementChange");
-    expect(environmentSource).toContain("BUILTIN_LOCAL_ENVIRONMENT_ID");
-    expect(environmentSource).toContain("Local · built-in");
+    expect(environmentSource).toContain("DEFAULT_ENVIRONMENT_ID");
+    expect(environmentSource).toContain("Set as default");
+    expect(environmentSource).toContain("setDefault.error && <ApiProblemNotice");
     expect(environmentSource).toContain("<SandboxTiming id={environment.id} />");
   });
 });

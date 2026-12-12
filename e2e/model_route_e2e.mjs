@@ -59,7 +59,7 @@ async function main() {
       // execution authority.
       const fast = await client.beta.sessions.create({
         agent: agentWithModel('fast'),
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       assert.equal(fast.agent.model.id, 'fast', 'R6: create echoes the requested model (ModelConfig)');
@@ -74,7 +74,7 @@ async function main() {
         'fast;provider=third-party%2Fgateway;api=open_ai_chat;endpoint=primary';
       const thirdParty = await client.beta.sessions.create({
         agent: agentWithModel(thirdPartyModel),
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       assert.equal(thirdParty.agent.model.id, thirdPartyModel);
@@ -92,7 +92,7 @@ async function main() {
       await assert.rejects(
         () => client.beta.sessions.create({
           agent: agentWithModel('fast;api=open_ai_chat'),
-          environment_id: 'env_local',
+          environment_id: 'env_default',
           betas: BETAS,
         }),
         (error) => error.status === 400,
@@ -107,7 +107,7 @@ async function main() {
       // A second session bound to `slow` resolves a distinct executor.
       const slow = await client.beta.sessions.create({
         agent: agentWithModel('slow'),
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       texts = agentTexts((await ask(client, slow.id, 'hi')).events);
@@ -117,7 +117,7 @@ async function main() {
       // A session with no model uses the host default.
       const def = await client.beta.sessions.create({
         agent: 'assistant',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       texts = agentTexts((await ask(client, def.id, 'hi')).events);
@@ -129,7 +129,7 @@ async function main() {
       // neither commit a turn nor mutate the already-frozen route.
       const sw = await client.beta.sessions.create({
         agent: agentWithModel('fast'),
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       await ask(client, sw.id, 'first');

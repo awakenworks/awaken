@@ -319,7 +319,7 @@ async function createSession(client: Anthropic): Promise<string> {
   // K1=a client is rebuilt after every server restart. Decision S1=C1=>E1.
   const created = await within(client.beta.sessions.create({
     agent: AGENT,
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     betas: BETAS,
   }), 30_000, 'Managed Session create');
   assert.ok(created.id, `session created: ${JSON.stringify(created)}`);
@@ -1264,7 +1264,7 @@ async function main(): Promise<void> {
     );
     // 8) Every corrupt row gets its own throwaway durable store. An
     // unprovable predecessor intentionally keeps Environment Work, so sharing
-    // env_local's Work store would mask later rows before they entered A2A.
+    // env_default's Work store would mask later rows before they entered A2A.
     const corruptions = [
       'missing endpoint', 'missing task', 'missing context', 'endpoint mismatch', 'missing reference',
     ];

@@ -133,7 +133,7 @@ fn session_request(mut body: serde_json::Value) -> serde_json::Value {
         .expect("Session request fixture is an object")
         .insert(
             "environment_id".into(),
-            serde_json::json!(awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID),
+            serde_json::json!(awaken_environment_contract::DEFAULT_ENVIRONMENT_ID),
         );
     body
 }
@@ -7344,8 +7344,10 @@ async fn a_scoped_session_is_invisible_to_another_workspace() {
     // Coverage rationale: `a scoped session` is one independent branch selecting `is invisible to
     // another workspace`; a multi-row decision table is not applicable, and sibling tests own
     // alternate causes.
-    let app = router(support::shared_state(EchoFake::default()).await);
+    let state = support::shared_state(EchoFake::default()).await;
+    let app = router(state.clone());
     let id = create_owned(&app, Some("ws_a")).await;
+    state.reconcile_session_realizations().await;
     let path = format!("/v1/sessions/{id}");
     // The owner reads it.
     assert_eq!(
@@ -7375,8 +7377,10 @@ async fn a_cross_tenant_write_is_also_fenced() {
     // Coverage rationale: `a cross tenant write` is one independent branch selecting `is also
     // fenced`; a multi-row decision table is not applicable, and sibling tests own alternate
     // causes.
-    let app = router(support::shared_state(EchoFake::default()).await);
+    let state = support::shared_state(EchoFake::default()).await;
+    let app = router(state.clone());
     let id = create_owned(&app, Some("ws_a")).await;
+    state.reconcile_session_realizations().await;
     // A write (archive) from another workspace is 404'd before the handler runs.
     assert_eq!(
         call_owned(

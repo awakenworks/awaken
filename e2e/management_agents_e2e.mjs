@@ -568,7 +568,7 @@ async function main() {
       ]) {
         const session = await client.beta.sessions.create({
           agent: coordinator.id,
-          environment_id: 'env_local',
+          environment_id: 'env_default',
           betas: BETAS,
         });
         const events = await runTurn(client, session.id, `delegate to ${executionWorker.id}`);
@@ -873,7 +873,7 @@ async function main() {
       // | L4 | Archived + update/start/run       | fail closed           |
       const preArchiveSession = await client.beta.sessions.create({
         agent: rich.body.id,
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       const privateDisable = await json(baseUrl, 'POST', `/v1/agents/${rich.body.id}/disable`);
@@ -891,7 +891,7 @@ async function main() {
       await assert.rejects(
         () => client.beta.sessions.create({
           agent: rich.body.id,
-          environment_id: 'env_local',
+          environment_id: 'env_default',
           betas: BETAS,
         }),
         (error) => error.status === 400 && error.message.includes('cannot start a new session'),

@@ -803,7 +803,7 @@ pub(crate) fn sample(id: &str) -> PersistedSession {
         SessionBaseline::compile(
             awaken_session_configuration_contract::SessionBaselineInputs {
                 environment: EnvironmentSnapshot {
-                    environment_id: "env_local".into(),
+                    environment_id: "env_default".into(),
                     revision: awaken_environment_contract::EnvironmentRevision(1),
                     self_hosted: false,
                     config_fingerprint: EnvironmentFingerprint("env-fingerprint".into()),

@@ -67,7 +67,7 @@ async function main() {
         const refusedManaged = await fetch(`${base}/v1/sessions`, {
           method: 'POST',
           headers: { 'anthropic-beta': BETA, 'content-type': 'application/json' },
-          body: JSON.stringify({ agent: 'assistant', environment_id: 'env_local' }),
+          body: JSON.stringify({ agent: 'assistant', environment_id: 'env_default' }),
         });
         assert.equal(refusedManaged.status, 429, 'O4');
         assert.equal(refusedManaged.headers.get('anthropic-ratelimit-requests-limit'), '3', 'O4');

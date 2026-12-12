@@ -27,7 +27,7 @@ describe("Agent context panel", () => {
   });
   it("lists the canvas rows in order, with run choices only for the managed runtime", () => {
     expect(agentContextRows(facts()).map((row) => row.id)).toEqual(["model", "tools", "mcp", "skills", "knowledge"]);
-    expect(agentContextRows(facts({ run: { environmentId: "env_local", vaultCount: 0 } })).map((row) => row.id))
+    expect(agentContextRows(facts({ run: { environmentId: "env_default", vaultCount: 0 } })).map((row) => row.id))
       .toEqual(["model", "tools", "mcp", "skills", "knowledge", "environment", "secrets"]);
   });
 

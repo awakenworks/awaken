@@ -307,6 +307,12 @@ pub async fn build_control_component(dependencies: ControlDependencies) -> Contr
                 vec![awaken_admin_assistant::ADMIN_ASSISTANT_AGENT_ID.to_string()],
             ))
         };
+    if let Err(error) = environment_application
+        .bootstrap_default_environment()
+        .await
+    {
+        tracing::error!(%error, "failed to bootstrap default environment");
+    }
     let registration_supervisor = crate::StaticRegistrationSupervisor::start(
         publication_reconciler.clone(),
         environment_application.registration_delivery(),

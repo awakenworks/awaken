@@ -119,7 +119,7 @@ impl ExecutableAgentProfileSource for ObservedProfiles {
 
 fn request(agent: serde_json::Value) -> SessionCreateParams {
     serde_json::from_value(serde_json::json!({
-        "agent": agent, "environment_id": "env_local"
+        "agent": agent, "environment_id": "env_default"
     }))
     .unwrap()
 }
@@ -225,7 +225,7 @@ async fn accepted_a_and_b_snapshots_survive_catalog_withdrawal_and_cold_peer() {
             application_origin: None,
             agent_id: "coordinator".into(),
             source_revision: Some(7),
-            environment_id: Some("env_local".into()),
+            environment_id: Some("env_default".into()),
             model: None,
             mounts: Vec::new(),
             env: Vec::new(),

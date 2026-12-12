@@ -467,7 +467,8 @@ async fn session_skill_limit_counts_the_effective_unique_agent_graph() {
             root_count,
             child_count,
         )));
-        let app = router(std::sync::Arc::new(state));
+        let state = std::sync::Arc::new(state);
+        let app = router(state.clone());
         let created = call(&app, "POST", "/v1/sessions", Some(request))
             .await
             .expect_for(expected, "expected status");
@@ -479,6 +480,7 @@ async fn session_skill_limit_counts_the_effective_unique_agent_graph() {
                 "{rule}"
             );
         } else {
+            state.reconcile_session_realizations().await;
             assert_eq!(prepared.lock().unwrap().len(), 1, "{rule}");
             if rule == "G3" {
                 // Cause: an official empty Skill override replaces 500 Agent
@@ -879,7 +881,7 @@ fn session_with_model(model: &str) -> SessionCreateParams {
 fn session_with_model_input(model: ModelInput) -> SessionCreateParams {
     let mut request = SessionCreateParams::new(
         "model-agent",
-        awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+        awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
     );
     request.agent = AgentRef::Object(Box::new(AgentRefObject::AgentWithOverrides {
         id: "model-agent".into(),
@@ -955,6 +957,7 @@ async fn session_model_override_freezes_one_complete_resolved_route() {
         )
         .await
         .expect("R1");
+    equal_state.reconcile_session_realizations().await;
     assert_eq!(
         equal_runtime.prepared.lock().unwrap()[0].model.as_deref(),
         Some("gpt-5-upstream"),
@@ -1030,6 +1033,7 @@ async fn session_model_override_freezes_one_complete_resolved_route() {
         )
         .await
         .expect("R2");
+    resolved_state.reconcile_session_realizations().await;
     assert_eq!(created.agent.model.id, requested, "R2 public echo");
     {
         let prepared = resolved_runtime.prepared.lock().unwrap();
@@ -1144,7 +1148,7 @@ async fn session_model_override_freezes_one_complete_resolved_route() {
             "type": "agent_with_overrides",
             "model": {"id": requested, "inference_geo": "eu"}
         },
-        "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID
+        "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID
     }));
     assert!(invalid_geo.is_err(), "R5");
 }
@@ -1435,7 +1439,7 @@ async fn budgeted_session_backends_follow_the_exact_publication_decision_table()
                 "type": "limit",
                 "max_list_cost": {"amount": "100", "currency": "USD"}
             },
-            "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID
+            "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID
         });
         if rule.expected_models.is_none() {
             request.as_object_mut().unwrap().insert(
@@ -1454,6 +1458,7 @@ async fn budgeted_session_backends_follow_the_exact_publication_decision_table()
 
         if let Some(expected_models) = rule.expected_models {
             let created = result.unwrap_or_else(|error| panic!("{}: {error}", rule.id));
+            state.reconcile_session_realizations().await;
             assert!(
                 repo.get(&SessionId::from(created.id)).await.is_ok(),
                 "{}",
@@ -1541,7 +1546,7 @@ async fn workspace_inference_geo_policy_is_rechecked_before_create_and_each_run(
                 "inference_geo": "us"
             }
         },
-        "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID
+        "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID
     });
 
     let _error = call(&app, "POST", "/v1/sessions", Some(request.clone()))
@@ -1655,6 +1660,7 @@ async fn publication_backend_is_the_only_session_backend_authority() {
             .await
             .unwrap()
             .id;
+        state.reconcile_session_realizations().await;
         let durable = repo.get(&SessionId::from(id)).await.unwrap();
         let baseline = durable.frozen_baseline().expect("frozen baseline");
         assert_eq!(baseline.runtime.as_deref(), expected_runtime, "{rule}");
@@ -1806,7 +1812,7 @@ fn with_session_environment(mut value: Value) -> Value {
         .expect("Session request fixture is an object")
         .insert(
             "environment_id".into(),
-            json!(awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID),
+            json!(awaken_environment_contract::DEFAULT_ENVIRONMENT_ID),
         );
     value
 }
@@ -1967,7 +1973,8 @@ async fn session_inherits_published_agent_integrations_and_echoes_the_effective_
     }
     .with_config_source(std::sync::Arc::new(AgentWithIntegrations))
     .with_vaults(vaults);
-    let app = router(std::sync::Arc::new(state));
+    let state = std::sync::Arc::new(state);
+    let app = router(state.clone());
     let session = call(
         &app,
         "POST",
@@ -1976,6 +1983,7 @@ async fn session_inherits_published_agent_integrations_and_echoes_the_effective_
     )
     .await
     .expect(StatusCode::OK);
+    state.reconcile_session_realizations().await;
     assert_eq!(session["agent"]["mcp_servers"][0]["name"], "docs");
     // The immutable transport and policy sets are one causal integration
     // authority. Session inheritance must preserve exactly one typed policy
@@ -2109,7 +2117,8 @@ async fn session_mcp_override_replaces_the_published_set() {
         )
     }
     .with_config_source(std::sync::Arc::new(AgentWithIntegrations));
-    let app = router(std::sync::Arc::new(state));
+    let state = std::sync::Arc::new(state);
+    let app = router(state.clone());
     let session = call(
         &app,
         "POST",
@@ -2129,6 +2138,7 @@ async fn session_mcp_override_replaces_the_published_set() {
     )
     .await
     .expect(StatusCode::OK);
+    state.reconcile_session_realizations().await;
     assert_eq!(prepared.lock().unwrap().len(), 1);
     assert_eq!(session["agent"]["mcp_servers"].as_array().unwrap().len(), 1);
     assert_eq!(session["agent"]["mcp_servers"][0]["name"], "docs-alias");
@@ -2231,7 +2241,8 @@ async fn implicit_memory_mounts_use_catalog_names_and_disambiguate_collisions() 
     // Every official MemoryStore input follows the same derived-path rule.
     let runtime = AcceptingFake::default();
     let prepared = runtime.prepared.clone();
-    let app = router(registry_state(runtime).await);
+    let state = registry_state(runtime).await;
+    let app = router(state.clone());
     let session = call(
         &app,
         "POST",
@@ -2248,6 +2259,7 @@ async fn implicit_memory_mounts_use_catalog_names_and_disambiguate_collisions() 
     )
     .await
     .expect_for(StatusCode::OK, "expected status");
+    state.reconcile_session_realizations().await;
     let paths = session["resources"]
         .as_array()
         .unwrap()
@@ -2288,7 +2300,8 @@ async fn memory_store_attachment_count_and_instruction_length_use_inclusive_limi
     // Decision rule: memory M1-M4.
     let runtime = AcceptingFake::default();
     let prepared = runtime.prepared.clone();
-    let app = router(registry_state(runtime).await);
+    let state = registry_state(runtime).await;
+    let app = router(state.clone());
     let resources = (1..=8)
         .map(|index| {
             json!({
@@ -2306,6 +2319,7 @@ async fn memory_store_attachment_count_and_instruction_length_use_inclusive_limi
     )
     .await
     .expect_for(StatusCode::OK, "M1/M3");
+    state.reconcile_session_realizations().await;
     assert_eq!(
         prepared.lock().unwrap().len(),
         1,
@@ -2585,11 +2599,13 @@ async fn session_resolves_scoped_defaults_and_attachments_once_before_runtime() 
     // Decision rule: C1+C2+C3 => E1+E2+E3.
     let runtime = AcceptingFake::default();
     let prepared = runtime.prepared.clone();
-    let state = support::state(runtime)
-        .await
-        .with_config_source(std::sync::Arc::new(WorkspaceScopedAgent))
-        .with_resource_registry(resource_registry().await);
-    let app = router(std::sync::Arc::new(state));
+    let state = std::sync::Arc::new(
+        support::state(runtime)
+            .await
+            .with_config_source(std::sync::Arc::new(WorkspaceScopedAgent))
+            .with_resource_registry(resource_registry().await),
+    );
+    let app = router(state.clone());
 
     let session = call(
         &app,
@@ -2606,6 +2622,7 @@ async fn session_resolves_scoped_defaults_and_attachments_once_before_runtime() 
     )
     .await
     .expect(StatusCode::OK);
+    state.reconcile_session_realizations().await;
     assert_eq!(session["resources"].as_array().unwrap().len(), 3);
     assert_eq!(session["resources"][0]["memory_store_id"], "session-memory");
     assert_eq!(session["resources"][0]["access"], "read_only");
@@ -2635,11 +2652,12 @@ async fn resource_config_publication_only_affects_later_sessions() {
     let runtime = AcceptingFake::default();
     let prepared = runtime.prepared.clone();
     let catalog = resource_registry().await;
-    let app = router(std::sync::Arc::new(
+    let state = std::sync::Arc::new(
         support::state(runtime)
             .await
             .with_resource_registry(catalog.clone()),
-    ));
+    );
+    let app = router(state.clone());
     let request = || {
         json!({
             "agent": "a",
@@ -2656,6 +2674,7 @@ async fn resource_config_publication_only_affects_later_sessions() {
             .status(),
         StatusCode::OK
     );
+    state.reconcile_session_realizations().await;
     catalog
         .publish_memory_store_config(PublishMemoryStoreConfig {
             workspace_id: "default".into(),
@@ -2676,6 +2695,7 @@ async fn resource_config_publication_only_affects_later_sessions() {
             .status(),
         StatusCode::OK
     );
+    state.reconcile_session_realizations().await;
 
     let calls = prepared.lock().unwrap();
     let version = |call: &SessionInit| match &call.resources.inputs()[0].source {
@@ -2951,6 +2971,7 @@ async fn terminal_session_retires_only_its_compatibility_repository_definition()
         .await
         .unwrap()
         .id;
+    state.reconcile_session_realizations().await;
     let persisted = repo.get(&SessionId::from(&id)).await.unwrap();
     let awaken_session_configuration_contract::resource::ResolvedInputSource::Repository {
         repository_id,
@@ -3030,7 +3051,7 @@ async fn terminal_profiled_session_retires_its_marked_repository_definition() {
             application_origin: None,
             agent_id: "a".into(),
             source_revision: None,
-            environment_id: Some(awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID.into()),
+            environment_id: Some(awaken_environment_contract::DEFAULT_ENVIRONMENT_ID.into()),
             model: None,
             mounts: Vec::new(),
             env: Vec::new(),
@@ -3149,6 +3170,7 @@ async fn terminal_repository_reclaims_only_its_exact_inline_credential() {
     )
     .await
     .expect_for(StatusCode::OK, "T1 create");
+    state.reconcile_session_realizations().await;
     let session_id = session["id"].as_str().unwrap();
     let persisted = repository.get(&SessionId::from(session_id)).await.unwrap();
     let awaken_session_configuration_contract::resource::ResolvedInputSource::Repository {
@@ -3234,6 +3256,7 @@ async fn platform_repository_default_is_shared_and_replaceable_without_a_false_p
         .await
         .unwrap()
         .id;
+    state.reconcile_session_realizations().await;
     state.archive_session(&id).await.unwrap();
 
     assert_eq!(
@@ -3259,6 +3282,7 @@ async fn platform_repository_default_is_shared_and_replaceable_without_a_false_p
         .create_session(replacement, awaken_tenancy::DEFAULT_WORKSPACE_ID)
         .await
         .expect("P2 same-mount Repository replaces the published default");
+    state.reconcile_session_realizations().await;
     let replacement = state
         .session_application()
         .queries()
@@ -3437,6 +3461,7 @@ async fn failed_live_activation_rolls_back_before_reporting_failure() {
         .await
         .unwrap()
         .id;
+    state.reconcile_session_realizations().await;
 
     fail_next.store(true, std::sync::atomic::Ordering::SeqCst);
     let error = state
@@ -3514,6 +3539,7 @@ async fn failed_activation_and_failed_compensation_remain_durably_retryable() {
         .await
         .unwrap()
         .id;
+    state.reconcile_session_realizations().await;
 
     let result = state
         .create_resource(
@@ -3650,6 +3676,7 @@ async fn assert_resource_root_cas_rule(index: usize, rule: ResourceCasRule) {
         .await
         .unwrap()
         .id;
+    state.reconcile_session_realizations().await;
 
     match rule {
         ResourceCasRule::NoConflict => {}
@@ -3784,6 +3811,7 @@ async fn file_item_resource_fence_rejects_resource_races_and_rebases_root_races(
     let session = call(&app, "POST", "/v1/sessions", Some(json!({"agent": "a"})))
         .await
         .expect(StatusCode::OK);
+    state.reconcile_session_realizations().await;
     let id = session["id"].as_str().unwrap();
 
     repo.resource_change_on_next(1);
@@ -3936,7 +3964,7 @@ async fn repository_item_delete_uses_durable_manifest_retirement() {
     //
     let catalog = resource_registry().await;
     let sessions = support::session_repository("Session repository").await;
-    let app = router(std::sync::Arc::new(
+    let state = std::sync::Arc::new(
         {
             let session_fixture_runtime = AcceptingFake::default();
             let session_fixture_clock = awaken_time::system_clock();
@@ -3951,7 +3979,8 @@ async fn repository_item_delete_uses_durable_manifest_retirement() {
             )
         }
         .with_resource_registry(catalog.clone()),
-    ));
+    );
+    let app = router(state.clone());
     let session = call(
         &app,
         "POST",
@@ -3966,6 +3995,7 @@ async fn repository_item_delete_uses_durable_manifest_retirement() {
     )
     .await
     .expect(StatusCode::OK);
+    state.reconcile_session_realizations().await;
     let session_id = session["id"].as_str().unwrap();
     let resource_id = session["resources"][0]["id"].as_str().unwrap();
     let repository_id = match &sessions
@@ -4022,7 +4052,7 @@ async fn whole_manifest_omission_uses_durable_repository_retirement() {
     // | U2 | whole manifest | yes | yes | Deleted |
     let catalog = resource_registry().await;
     let sessions = support::session_repository("Session repository").await;
-    let app = router(std::sync::Arc::new(
+    let state = std::sync::Arc::new(
         {
             let session_fixture_runtime = AcceptingFake::default();
             let session_fixture_clock = awaken_time::system_clock();
@@ -4037,7 +4067,8 @@ async fn whole_manifest_omission_uses_durable_repository_retirement() {
             )
         }
         .with_resource_registry(catalog.clone()),
-    ));
+    );
+    let app = router(state.clone());
     let session = call(
         &app,
         "POST",
@@ -4052,6 +4083,7 @@ async fn whole_manifest_omission_uses_durable_repository_retirement() {
     )
     .await
     .expect(StatusCode::OK);
+    state.reconcile_session_realizations().await;
     let session_id = session["id"].as_str().unwrap();
     let repository_id = match &sessions
         .get(&SessionId::from(session_id))
@@ -4120,10 +4152,12 @@ async fn complete_manifest_is_atomic_idempotent_and_queryable() {
     // validation eliminates both intermediate states.
     let runtime = AcceptingFake::default();
     let applied = runtime.applied.clone();
-    let app = router(registry_state(runtime).await);
+    let state = registry_state(runtime).await;
+    let app = router(state.clone());
     let session = call(&app, "POST", "/v1/sessions", Some(json!({ "agent": "a" })))
         .await
         .expect(StatusCode::OK);
+    state.reconcile_session_realizations().await;
     let id = session["id"].as_str().unwrap();
     let uri = format!("/v1/awaken/sessions/{id}/resources");
     let compatibility_uri = format!("/v1/sessions/{id}/resources");
@@ -4275,6 +4309,7 @@ async fn whole_manifest_resource_loser_compensates_its_applied_repository() {
         .await
         .unwrap()
         .id;
+    state.reconcile_session_realizations().await;
     let read_revision = repo
         .get(&SessionId::from(&id))
         .await
@@ -4376,6 +4411,7 @@ async fn whole_manifest_rebases_over_unrelated_root_revision_changes() {
         .await
         .unwrap()
         .id;
+    state.reconcile_session_realizations().await;
     let resources = repo.get(&SessionId::from(&id)).await.unwrap().resources;
     let resource_revision = resources.revision;
     let resource_version = resources.mutation_fingerprint().unwrap();
@@ -4432,7 +4468,7 @@ async fn failed_manifest_realization_keeps_active_and_exposes_durable_desired() 
         .fail_apply_remaining
         .store(2, std::sync::atomic::Ordering::SeqCst);
     let repo = support::session_repository("session repository").await;
-    let app = router(std::sync::Arc::new(
+    let state = std::sync::Arc::new(
         {
             let session_fixture_runtime = runtime;
             let session_fixture_clock = awaken_time::system_clock();
@@ -4447,10 +4483,12 @@ async fn failed_manifest_realization_keeps_active_and_exposes_durable_desired() 
             )
         }
         .with_resource_registry(resource_registry().await),
-    ));
+    );
+    let app = router(state.clone());
     let session = call(&app, "POST", "/v1/sessions", Some(json!({ "agent": "a" })))
         .await
         .expect(StatusCode::OK);
+    state.reconcile_session_realizations().await;
     let id = session["id"].as_str().unwrap();
     let uri = format!("/v1/awaken/sessions/{id}/resources");
     let _error = call(
@@ -4715,7 +4753,7 @@ async fn repository_rotation_slot_case(slot: &str) {
     let runtime = AcceptingFake::default();
     let prepared = runtime.prepared.clone();
     let applied = runtime.applied.clone();
-    let app = router(std::sync::Arc::new(
+    let state = std::sync::Arc::new(
         {
             let session_fixture_runtime = runtime;
             let session_fixture_clock = awaken_time::system_clock();
@@ -4731,7 +4769,8 @@ async fn repository_rotation_slot_case(slot: &str) {
         }
         .with_vaults(vaults)
         .with_resource_registry(resource_registry().await),
-    ));
+    );
+    let app = router(state.clone());
 
     let session = call(
         &app,
@@ -4748,6 +4787,7 @@ async fn repository_rotation_slot_case(slot: &str) {
     )
     .await
     .expect_for(StatusCode::OK, "expected status");
+    state.reconcile_session_realizations().await;
     let session_id = session["id"].as_str().unwrap();
     assert_eq!(
         prepared.lock().unwrap().len(),

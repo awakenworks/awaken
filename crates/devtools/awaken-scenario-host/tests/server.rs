@@ -130,7 +130,7 @@ async fn create_session(app: &Router) -> String {
         "/v1/sessions",
         serde_json::json!({
             "agent": "assistant",
-            "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+            "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
         }),
     )
     .await;
@@ -1748,7 +1748,7 @@ async fn managed_child_neutral_requests_keep_publication_and_history_isolated() 
             "/v1/sessions",
             serde_json::json!({
                 "agent": {"type": "agent_with_overrides", "id": "assistant", "system": REPLACEMENT},
-                "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
+                "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
             }),
         )
         .await;

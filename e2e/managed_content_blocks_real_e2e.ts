@@ -38,7 +38,7 @@ async function main() {
     });
     const session = await client.beta.sessions.create({
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     });
     // Receipt decision L2: C2 exact image-command receipt plus L1 materialized

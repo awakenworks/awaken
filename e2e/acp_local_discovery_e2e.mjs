@@ -304,7 +304,7 @@ async function runLocalTurn(
   });
   const session = await client.beta.sessions.create({
     agent,
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     betas: BETAS,
   });
   // C1=exact local-ACP User receipt; C2=CLI-owned login reply+terminal. E1=C2

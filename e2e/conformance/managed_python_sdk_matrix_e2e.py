@@ -189,7 +189,7 @@ def exercise_session(base_url: str, stream_event_names: list[str]) -> None:
 
         raw_session = client.beta.sessions.with_raw_response.create(
             agent="assistant",
-            environment_id="env_local",
+            environment_id="env_default",
         )
         request_id = raw_session.headers.get("request-id")
         workspace_id = raw_session.headers.get("anthropic-workspace-id")

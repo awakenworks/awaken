@@ -17,7 +17,7 @@ export async function verifyGeneratedFileDownload({ Client, fetch, hasGaFiles, p
   await withServer('probe', port, async (baseURL) => {
     const client = new Client({ apiKey: 'e2e-dummy', baseURL, ...(fetch ? { fetch } : {}) });
     const session = await client.beta.sessions.create({
-      agent: 'assistant', environment_id: 'env_local', betas,
+      agent: 'assistant', environment_id: 'env_default', betas,
     });
     const task = await client.beta.sessions.events.send(session.id, {
       events: [{ type: 'user.message', content: [{ type: 'text', text: content }] }], betas,

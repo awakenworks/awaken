@@ -2,7 +2,7 @@
 // @formal reason: This module owns presentation coordinates, never account tiers or configuration.
 import { configurationFieldPath } from "./agent-field-focus";
 import { useEffect, useState } from "react";
-import { BUILTIN_LOCAL_ENVIRONMENT_ID } from "../../lib/api/client";
+import { DEFAULT_ENVIRONMENT_ID } from "../../lib/api/client";
 import type { AgentTestTarget } from "./AgentTestsWorkbench";
 import { skillTestIntent } from "../../lib/agent-skill-reference";
 
@@ -55,12 +55,12 @@ export function publishedTestIntentForQuery(query: URLSearchParams) {
 /** One presentation owner for test target/environment and URL handoffs. */
 export function useAgentTestPresentation(query: URLSearchParams, scope: string, isNew = false) {
   const publishedTestIntent = publishedTestIntentForQuery(query);
-  const [runEnvironmentId, setRunEnvironmentId] = useState(() => publishedTestIntent?.environment ?? BUILTIN_LOCAL_ENVIRONMENT_ID);
+  const [runEnvironmentId, setRunEnvironmentId] = useState(() => publishedTestIntent?.environment ?? DEFAULT_ENVIRONMENT_ID);
   const [testTarget, setTestTarget] = useState<AgentTestTarget>(() => publishedTestIntent ? "published" : "draft");
   const intentKey = JSON.stringify([scope, publishedTestIntent]);
   useEffect(() => {
     setTestTarget(publishedTestIntent ? "published" : "draft");
-    setRunEnvironmentId(publishedTestIntent?.environment ?? BUILTIN_LOCAL_ENVIRONMENT_ID);
+    setRunEnvironmentId(publishedTestIntent?.environment ?? DEFAULT_ENVIRONMENT_ID);
   // A new URL intent applies once; ordinary selection and refetch retain input.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [intentKey]);

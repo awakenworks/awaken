@@ -159,7 +159,7 @@ async function main() {
       // --- archive lifecycle: archived_at is set; the session goes read-only ---
       const session = await client.beta.sessions.create({
         agent: 'assistant',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         betas: BETAS,
       });
       const archived = await client.beta.sessions.archive(session.id, { betas: BETAS });

@@ -21,13 +21,14 @@ async fn exhausted_projection_cache_revision_preserves_complete_warm_frame() {
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent": "coder", "environment_id": "env_local"
+                "agent": "coder", "environment_id": "env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     state
         .application
         .activities()
@@ -113,13 +114,14 @@ async fn read_cut_fixture(with_child: bool) -> (RehydrateFake, Arc<ManagedState>
         let session = state
             .create_session(
                 serde_json::from_value(serde_json::json!({
-                    "agent": "coder", "environment_id": "env_local"
+                    "agent": "coder", "environment_id": "env_default"
                 }))
                 .unwrap(),
                 awaken_tenancy::DEFAULT_WORKSPACE_ID,
             )
             .await
             .unwrap();
+        state.reconcile_session_realizations().await;
         let root_run = RunId("refresh-read-root".into());
         let child_run = RunId("refresh-read-child".into());
         runtime.install_agent_coordination_prefix(
@@ -513,13 +515,14 @@ async fn session_usage_reads_closed_intervals_only_and_never_the_read_clock() {
     let session = state
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent": "coder", "environment_id": "env_local"
+                "agent": "coder", "environment_id": "env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    state.reconcile_session_realizations().await;
     let opened = state
         .application
         .activities()
@@ -577,13 +580,14 @@ async fn historical_usage_prefix_failure_preserves_warm_frame_and_repair_rebuild
     let session = warm
         .create_session(
             serde_json::from_value(serde_json::json!({
-                "agent": "coder", "environment_id": "env_local"
+                "agent": "coder", "environment_id": "env_default"
             }))
             .unwrap(),
             awaken_tenancy::DEFAULT_WORKSPACE_ID,
         )
         .await
         .unwrap();
+    warm.reconcile_session_realizations().await;
     let run = RunId("historical-usage".into());
     runtime.lifecycle.lock().unwrap().extend([
         lifecycle(

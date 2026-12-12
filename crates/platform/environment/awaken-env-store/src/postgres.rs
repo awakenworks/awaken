@@ -146,6 +146,26 @@ impl EnvironmentDefinitionQueries for PostgresEnvRegistry {
     async fn exists(&self, id: &str) -> Result<bool, EnvironmentStoreError> {
         Ok(self.read(id).await?.is_some())
     }
+
+    async fn default_environment(
+        &self,
+    ) -> Result<Option<DefaultEnvironmentSelection>, EnvironmentStoreError> {
+        let row: Option<(String, i64)> = sqlx::query_as(
+            "SELECT env_id, revision FROM env_registry_default_environment WHERE slot = 'default'",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(environment_store)?;
+        row.map(|(environment_id, revision)| {
+            Ok(DefaultEnvironmentSelection {
+                environment_id,
+                revision: EnvironmentRevision(u64::try_from(revision).map_err(|_| {
+                    EnvironmentStoreError::Backend("invalid default Environment revision".into())
+                })?),
+            })
+        })
+        .transpose()
+    }
 }
 
 async fn committed_create_result(
@@ -408,6 +428,15 @@ impl EnvironmentDefinitionStore for PostgresEnvRegistry {
 
     async fn archive(&self, id: &str) -> Result<Option<EnvItem>, EnvironmentStoreError> {
         let mut tx = self.pool.begin().await.map_err(environment_store)?;
+        let current_default: Option<String> = sqlx::query_scalar(
+            "SELECT env_id FROM env_registry_default_environment WHERE slot = 'default' FOR UPDATE",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(environment_store)?;
+        if current_default.as_deref() == Some(id) {
+            return Err(EnvironmentStoreError::DefaultEnvironmentProtected);
+        }
         let Some(row) = sqlx::query(
             // Only the fixed row-codec column list and schema namespace form SQL; values are bound.
             sqlx::AssertSqlSafe(format!(
@@ -479,6 +508,201 @@ impl EnvironmentDefinitionStore for PostgresEnvRegistry {
         .map_err(environment_store)?;
         tx.commit().await.map_err(environment_store)?;
         Ok(Some(item))
+    }
+
+    async fn ensure_seeded(&self, seed: SeedEnvironment) -> Result<EnvItem, EnvironmentStoreError> {
+        seed.config.validate()?;
+        let committed_at = self.clock.observed_at();
+        let mut tx = self.pool.begin().await.map_err(environment_store)?;
+        sqlx::query("LOCK TABLE env_registry_env IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await
+            .map_err(environment_store)?;
+        let existing = sqlx::query(
+            // Only the fixed row-codec column list and schema namespace form SQL; values are bound.
+            sqlx::AssertSqlSafe(format!(
+                "SELECT {COLS} FROM env_registry_env WHERE env_id = $1"
+            )),
+        )
+        .bind(&seed.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(environment_store)?
+        .map(|row| pg_row(&row))
+        .transpose()?;
+        let item = if let Some(existing) = existing {
+            existing
+        } else {
+            let item = EnvItem {
+                id: seed.id.clone(),
+                revision: EnvironmentRevision(1),
+                name: seed.name,
+                description: seed.description,
+                metadata: seed.metadata,
+                scope: seed.scope,
+                config: seed.config,
+                sandbox_policy: seed.sandbox_policy,
+                created_at: Some(committed_at.clone()),
+                updated_at: Some(committed_at.clone()),
+                archived_at: None,
+            };
+            sqlx::query(
+                "INSERT INTO env_registry_env \
+                    (env_id, seq, name, description, metadata_json, config_json, scope, sandbox_policy_json, created_at, updated_at) \
+                 VALUES ($1, -1, $2, $3, $4, $5, $6, $7, $8, $8)",
+            )
+            .bind(&item.id)
+            .bind(&item.name)
+            .bind(encode_description(&item.description))
+            .bind(metadata_str(&item.metadata)?)
+            .bind(config_str(&item.config)?)
+            .bind(&item.scope)
+            .bind(sandbox_policy_str(&item.sandbox_policy)?)
+            .bind(&committed_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(environment_store)?;
+            sqlx::query(
+                "INSERT INTO env_registry_revision \
+                 (env_id, revision, name, description, metadata_json, config_json, archived_at, scope, sandbox_policy_json, created_at, updated_at) \
+                 VALUES ($1, 1, $2, $3, $4, $5, NULL, $6, $7, $8, $8)",
+            )
+            .bind(&item.id)
+            .bind(&item.name)
+            .bind(encode_description(&item.description))
+            .bind(metadata_str(&item.metadata)?)
+            .bind(config_str(&item.config)?)
+            .bind(&item.scope)
+            .bind(sandbox_policy_str(&item.sandbox_policy)?)
+            .bind(&committed_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(environment_store)?;
+            sqlx::query(
+                "INSERT INTO env_registry_registration_intent \
+                 (env_id, revision, operation, delivered) VALUES ($1, 1, $2, 0)",
+            )
+            .bind(&item.id)
+            .bind(operation_str(
+                EnvironmentRegistrationIntent::for_item(&item).operation,
+            ))
+            .execute(&mut *tx)
+            .await
+            .map_err(environment_store)?;
+            item
+        };
+        if seed.set_as_default_if_unset && item.archived_at.is_none() {
+            sqlx::query("LOCK TABLE env_registry_default_environment IN SHARE ROW EXCLUSIVE MODE")
+                .execute(&mut *tx)
+                .await
+                .map_err(environment_store)?;
+            let current_default: Option<String> = sqlx::query_scalar(
+                "SELECT env_id FROM env_registry_default_environment WHERE slot = 'default'",
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(environment_store)?;
+            if current_default.is_none() {
+                sqlx::query(
+                    "INSERT INTO env_registry_default_environment (slot, env_id, revision, updated_at) \
+                     VALUES ('default', $1, 1, $2)",
+                )
+                .bind(&item.id)
+                .bind(&committed_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(environment_store)?;
+            }
+        }
+        tx.commit().await.map_err(environment_store)?;
+        Ok(item)
+    }
+
+    async fn set_default_environment(
+        &self,
+        environment_id: &str,
+    ) -> Result<DefaultEnvironmentSelection, EnvironmentStoreError> {
+        let committed_at = self.clock.observed_at();
+        let mut tx = self.pool.begin().await.map_err(environment_store)?;
+        sqlx::query("LOCK TABLE env_registry_default_environment IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await
+            .map_err(environment_store)?;
+        let row = sqlx::query(
+            // Only the fixed row-codec column list and schema namespace form SQL; values are bound.
+            sqlx::AssertSqlSafe(format!(
+                "SELECT {COLS} FROM env_registry_env WHERE env_id = $1 FOR UPDATE"
+            )),
+        )
+        .bind(environment_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(environment_store)?
+        .ok_or(EnvironmentStoreError::DefaultEnvironmentNotFound)?;
+        let item = pg_row(&row)?;
+        if item.archived_at.is_some() {
+            return Err(EnvironmentStoreError::DefaultEnvironmentArchived);
+        }
+        let current: Option<(String, i64)> = sqlx::query_as(
+            "SELECT env_id, revision FROM env_registry_default_environment WHERE slot = 'default'",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(environment_store)?;
+        let selection = match current {
+            Some((existing_id, existing_rev)) if existing_id == environment_id => {
+                DefaultEnvironmentSelection {
+                    environment_id: existing_id,
+                    revision: EnvironmentRevision(u64::try_from(existing_rev).map_err(|_| {
+                        EnvironmentStoreError::Backend(
+                            "invalid default Environment revision".into(),
+                        )
+                    })?),
+                }
+            }
+            Some((_, existing_rev)) => {
+                let current_rev = u64::try_from(existing_rev).map_err(|_| {
+                    EnvironmentStoreError::Backend("invalid default Environment revision".into())
+                })?;
+                let next_rev = EnvironmentRevision(
+                    current_rev
+                        .checked_add(1)
+                        .ok_or(EnvironmentStoreError::RevisionExhausted)?,
+                );
+                let next_rev_i64 = i64::try_from(next_rev.0).map_err(environment_store)?;
+                sqlx::query(
+                    "UPDATE env_registry_default_environment \
+                     SET env_id = $1, revision = $2, updated_at = $3 WHERE slot = 'default'",
+                )
+                .bind(environment_id)
+                .bind(next_rev_i64)
+                .bind(&committed_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(environment_store)?;
+                DefaultEnvironmentSelection {
+                    environment_id: environment_id.to_owned(),
+                    revision: next_rev,
+                }
+            }
+            None => {
+                sqlx::query(
+                    "INSERT INTO env_registry_default_environment (slot, env_id, revision, updated_at) \
+                     VALUES ('default', $1, 1, $2)",
+                )
+                .bind(environment_id)
+                .bind(&committed_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(environment_store)?;
+                DefaultEnvironmentSelection {
+                    environment_id: environment_id.to_owned(),
+                    revision: EnvironmentRevision(1),
+                }
+            }
+        };
+        tx.commit().await.map_err(environment_store)?;
+        Ok(selection)
     }
 }
 

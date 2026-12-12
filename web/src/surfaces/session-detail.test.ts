@@ -73,7 +73,7 @@ function session(model: string): Session {
     archived_at: null,
     budget: null,
     created_at: "2026-01-01T00:00:00Z",
-    environment_id: "env_local",
+    environment_id: "env_default",
     updated_at: "2026-01-01T00:00:00Z",
     metadata: {},
     resources: [],

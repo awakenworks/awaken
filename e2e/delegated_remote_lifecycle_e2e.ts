@@ -244,7 +244,7 @@ async function listEvents(client: Anthropic, sessionId: string): Promise<any[]> 
 
 async function createSession(client: Anthropic): Promise<any> {
   return within(
-    client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS }),
+    client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS }),
     'Session create',
   );
 }

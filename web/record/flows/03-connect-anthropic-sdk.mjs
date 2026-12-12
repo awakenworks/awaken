@@ -67,7 +67,7 @@ export async function prepare({ page }) {
   });
   const session = await client.beta.sessions.create({
     agent: AGENT_ID,
-    environment_id: "env_local",
+    environment_id: "env_default",
     title: SESSION_TITLE,
     metadata: { source: "official-anthropic-sdk", request_marker: "SDK-HANDOFF-27" },
   });

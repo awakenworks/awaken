@@ -115,7 +115,7 @@ async function main() {
 
       const fileSession = await client.beta.sessions.create({
         agent: 'assistant',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         resources: [{ type: 'file', file_id: uploaded.id, mount_path: '/secret.txt' }],
         betas: BETAS,
       });
@@ -175,7 +175,7 @@ async function main() {
 
       const sessionA = await client.beta.sessions.create({
         agent: 'assistant',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         resources: [{ type: 'memory_store', memory_store_id: mem.id }],
         betas: BETAS,
       });
@@ -231,7 +231,7 @@ async function main() {
       // Session B: a fresh session mounts the SAME memory id — the note must be there.
       const sessionB = await client.beta.sessions.create({
         agent: 'assistant',
-        environment_id: 'env_local',
+        environment_id: 'env_default',
         resources: [{ type: 'memory_store', memory_store_id: mem.id }],
         betas: BETAS,
       });

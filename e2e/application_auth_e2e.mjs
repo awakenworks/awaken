@@ -227,10 +227,10 @@ async function main() {
     pass('Managed Agents requires and accepts the workspace service credential');
 
     const sessionA = await managed.beta.sessions.create({
-      agent: 'assistant', environment_id: 'env_local', title: 'project A', betas: BETAS,
+      agent: 'assistant', environment_id: 'env_default', title: 'project A', betas: BETAS,
     });
     const sessionB = await managed.beta.sessions.create({
-      agent: 'assistant', environment_id: 'env_local', title: 'project B', betas: BETAS,
+      agent: 'assistant', environment_id: 'env_default', title: 'project B', betas: BETAS,
     });
     assert.ok(sessionA.id.startsWith('sesn_'));
     assert.ok(sessionB.id.startsWith('sesn_'));

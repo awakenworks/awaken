@@ -215,7 +215,7 @@ async fn crud_registers_a_subscription_and_a_live_session_delivers_signed() {
         .create_session(
             serde_json::from_value(serde_json::json!({
                 "agent": "coder",
-                "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID
+                "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID
             }))
             .unwrap(),
             "wrkspc_local",

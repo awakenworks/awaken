@@ -302,6 +302,14 @@ fn the_route_table_maps_reads_to_read_actions_and_mutations_to_writes() {
         Some(WORKSPACE_READ)
     );
     assert_eq!(
+        action_for(&get, "/v1/awaken/environments/default"),
+        Some(WORKSPACE_READ)
+    );
+    assert_eq!(
+        action_for(&put, "/v1/awaken/environments/default"),
+        Some(WORKSPACE_WRITE)
+    );
+    assert_eq!(
         action_for(&get, "/v1/awaken/memory-stores/mem_1/dream-policy"),
         Some(WORKSPACE_READ)
     );

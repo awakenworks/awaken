@@ -1,5 +1,5 @@
 //! Session ↔ environment association (Managed Agents contract): the environment is
-//! bound at session creation (defaulting to `env_local` when omitted), echoed on the
+//! bound at session creation (defaulting to `env_default` when omitted), echoed on the
 //! Session, and immutable for the session's lifetime — `POST /v1/sessions/{id}`
 //! updates only `title`/`metadata`, so an `environment_id` sent to update rejects
 //! the whole mutation and the Session keeps its create-time Environment snapshot.

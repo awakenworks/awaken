@@ -17,7 +17,7 @@ import { protocolExample } from "../lib/integration-guide";
 import IntegrationInstructions from "../components/integrations/IntegrationInstructions";
 import { useCallback, useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { api, BUILTIN_LOCAL_ENVIRONMENT_ID, ws as workspaceApi } from "../lib/api/client";
+import { api, DEFAULT_ENVIRONMENT_ID, ws as workspaceApi } from "../lib/api/client";
 import type { AgentConfigList } from "../lib/api/types";
 import { authoredAgents } from "../lib/visible-agents";
 import { agentVersionFromQuery, agentVersionLifecycle, safeAgentVersion, useAgentVersions } from "../lib/agent-versions";
@@ -207,9 +207,9 @@ export default function ProtocolsSurface() {
           </SelectField>
           <SelectField label={uiText("Environment")} value={environmentId} onChange={event => update("environment", event.target.value)}>
             <option value="">{uiText("Choose an Environment")}</option>
-            <option value={BUILTIN_LOCAL_ENVIRONMENT_ID}>{uiText("Local default")}</option>
-            {environmentId && environmentId!==BUILTIN_LOCAL_ENVIRONMENT_ID && !environments.data?.data.some(environment => environment.id === environmentId) ? <option value={environmentId}>{environmentId}</option> : null}
-            {environments.data?.data.filter(environment => environment.id!==BUILTIN_LOCAL_ENVIRONMENT_ID && !environment.archived_at).map(environment => <option key={environment.id} value={environment.id}>{environment.name || environment.id}</option>)}
+            {!environments.data?.data.length ? <option value={DEFAULT_ENVIRONMENT_ID}>{uiText("Default")}</option> : null}
+            {environmentId && !environments.data?.data.some(environment => environment.id === environmentId) ? <option value={environmentId}>{environmentId}</option> : null}
+            {environments.data?.data.filter(environment => !environment.archived_at).map(environment => <option key={environment.id} value={environment.id}>{environment.name || environment.id}</option>)}
           </SelectField>
         </div>
         {invalidVersion || (requestedVersion !== null && !selectedVersion && !versions.history.isPending) ? <InlineNotice tone="warning">{uiText("Choose a valid published version. The selected version is never replaced silently.")}</InlineNotice> : null}

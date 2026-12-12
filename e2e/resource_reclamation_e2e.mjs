@@ -315,7 +315,7 @@ async function main() {
     const boundFile = await upload(WS_A, 'session-bound-content');
     const boundBlob = blobForFile(directory, WS_A, boundFile);
     const boundSession = await client.beta.sessions.create({
-      agent: AGENT, environment_id: 'env_local',
+      agent: AGENT, environment_id: 'env_default',
       betas: [MANAGED_BETA],
     });
     let binding = await json(

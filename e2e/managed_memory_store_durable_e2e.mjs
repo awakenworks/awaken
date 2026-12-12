@@ -74,7 +74,7 @@ async function main() {
 
     const session = await client.beta.sessions.create({
       agent: managedAgentWithAlwaysAskTools(['write']),
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       resources: [{ type: 'memory_store', memory_store_id: mem.id }],
       betas: BETAS,
     });

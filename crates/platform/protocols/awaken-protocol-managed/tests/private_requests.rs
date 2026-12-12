@@ -67,9 +67,17 @@ async fn call(
 }
 
 async fn create(app: &Router, key: Option<&str>) -> String {
-    let body = call(app, "POST", "/v1/sessions", json!({
-        "agent": "coder", "environment_id": awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID,
-    }), key).await.expect_for(StatusCode::OK, "native private create");
+    let body = call(
+        app,
+        "POST",
+        "/v1/sessions",
+        json!({
+            "agent": "coder", "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
+        }),
+        key,
+    )
+    .await
+    .expect_for(StatusCode::OK, "native private create");
     body["id"].as_str().unwrap().to_owned()
 }
 

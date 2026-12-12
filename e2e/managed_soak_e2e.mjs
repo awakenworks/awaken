@@ -52,7 +52,7 @@ async function main() {
           return globalThis.fetch(input, init);
         },
       });
-      const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+      const session = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
       pass(`soaking ${TURNS} turns on ${session.id}`);
 
       // Per-turn decision S1: C1 exact turn receipt; E1 processed receipt with

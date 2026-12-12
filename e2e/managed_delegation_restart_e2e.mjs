@@ -128,7 +128,7 @@ async function main() {
     let client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: server.baseUrl });
     const session = await client.beta.sessions.create({
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     });
     const researchReceipt = await client.beta.sessions.events.send(session.id, {
@@ -170,7 +170,7 @@ async function main() {
     // recovery registry is added.
     const advisorSession = await client.beta.sessions.create({
       agent: 'assistant',
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     });
     const advisorReceipt = await client.beta.sessions.events.send(advisorSession.id, {

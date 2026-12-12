@@ -69,7 +69,7 @@ async function managedRun(base, agent, marker, observation) {
   const client = new Anthropic({ apiKey: 'local-provider-certification', baseURL: base }); // awaken-allow(secret): (local fixture)
   const session = await client.beta.sessions.create({
     agent,
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     betas: BETAS,
   });
   observation.session_id = session.id;
@@ -167,7 +167,7 @@ export async function exerciseManagedMultiagentAttempt(base, coordinator, worker
   const client = new Anthropic({ apiKey: 'local-provider-certification', baseURL: base }); // awaken-allow(secret): (local fixture)
   const session = await client.beta.sessions.create({
     agent: coordinator,
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     betas: BETAS,
   });
   observation.session_id = session.id;

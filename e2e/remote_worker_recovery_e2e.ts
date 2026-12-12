@@ -391,7 +391,7 @@ async function createSession(): Promise<string> {
   const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: CONTROL });
   const created = await client.beta.sessions.create({
     agent: AGENT,
-    environment_id: 'env_local',
+    environment_id: 'env_default',
     betas: ['managed-agents-2026-04-01'],
   });
   return created.id;

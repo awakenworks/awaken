@@ -55,13 +55,14 @@ async fn cancelled_model_evidence_projects_without_rewriting_logical_outcome() {
             let session = warm
                 .create_session(
                     serde_json::from_value(serde_json::json!({
-                        "agent":"coder", "environment_id":"env_local"
+                        "agent":"coder", "environment_id":"env_default"
                     }))
                     .unwrap(),
                     awaken_tenancy::DEFAULT_WORKSPACE_ID,
                 )
                 .await
                 .unwrap();
+            warm.reconcile_session_realizations().await;
             let run = RunId("cancelled-model".into());
             let activity = warm
                 .application
@@ -234,13 +235,14 @@ async fn cancelled_child_uses_the_same_committed_execution_classifier() {
         let session = warm
             .create_session(
                 serde_json::from_value(serde_json::json!({
-                    "agent":"coder", "environment_id":"env_local"
+                    "agent":"coder", "environment_id":"env_default"
                 }))
                 .unwrap(),
                 awaken_tenancy::DEFAULT_WORKSPACE_ID,
             )
             .await
             .unwrap();
+        warm.reconcile_session_realizations().await;
         let child_id = "cancelled-child";
         let run = RunId("child-run".into());
         runtime.install_agent_coordination_prefix(

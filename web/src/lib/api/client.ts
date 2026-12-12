@@ -429,8 +429,8 @@ export class IdempotencyScope {
   }
 }
 
-/** The immutable built-in Environment selected by console-owned local flows. */
-export const BUILTIN_LOCAL_ENVIRONMENT_ID = "env_local";
+/** The canonical default Cloud Environment identity when no custom default is configured. */
+export const DEFAULT_ENVIRONMENT_ID = "env_default";
 
 /**
  * Canonical synchronous Managed Session creation seam. The standard SDK route

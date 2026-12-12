@@ -56,17 +56,18 @@ async fn session_api_date_is_consistent_across_crud_pages_threads_and_history_ti
             awaken_protocol_managed_testkit::CoordinatedRuntimeFake::default(),
         )
         .await;
-        let app = support::edge_stamped(awaken_protocol_managed::router(state));
+        let app = support::edge_stamped(awaken_protocol_managed::router(state.clone()));
         let created = call(
             &app,
             "POST",
             "/v1/sessions",
             json!({"agent":"coder",
-            "environment_id":awaken_environment_contract::BUILTIN_LOCAL_ENVIRONMENT_ID}),
+            "environment_id":awaken_environment_contract::DEFAULT_ENVIRONMENT_ID}),
             date,
             false,
         )
         .await;
+        state.reconcile_session_realizations().await;
         let id = created["id"].as_str().unwrap();
         let current = date == "2026-10-21";
         let check = |agent: &Value| {

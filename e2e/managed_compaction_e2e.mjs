@@ -47,7 +47,7 @@ async function sendRun(client, sessionId, text) {
 async function main() {
   await withScenarioServer('compaction', 'compaction', Number(process.env.E2E_PORT), async (baseUrl) => {
     const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: baseUrl });
-    const s = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_local', betas: BETAS });
+    const s = await client.beta.sessions.create({ agent: 'assistant', environment_id: 'env_default', betas: BETAS });
 
     // Cause/effect graph: C0=each accepted User Event is initially only a durable
     // receipt and later commits its own Run; C1=committed context crosses the configured threshold;

@@ -6,7 +6,7 @@ const calls = vi.hoisted(() => ({ put: vi.fn(), post: vi.fn(), create: vi.fn(), 
 vi.mock("./api/client", async original => ({ ...(await original()), api: { put: calls.put, post: calls.post }, createManagedSession: calls.create, ws: (path: string) => calls.scope + path }));
 function attempt(): PreparedAgentSessionAttempt {
   const config = modelTestAgentConfig({ mode: "target", backend_ref: "genai", target: { model_id: "m", provider_id: "p", protocol_endpoint_id: "exact", api_dialect: "open_ai_chat" } });
-  return { id: config.id, config, scope: "/v1/", environment: "env_local", title: "Model test", resourceRevision: 0, identity: new IdempotencyScope("test") };
+  return { id: config.id, config, scope: "/v1/", environment: "env_default", title: "Model test", resourceRevision: 0, identity: new IdempotencyScope("test") };
 }
 beforeEach(() => {
   vi.clearAllMocks(); calls.scope = "";

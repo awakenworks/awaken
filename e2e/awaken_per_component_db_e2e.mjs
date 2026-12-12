@@ -126,7 +126,7 @@ async function main() {
 
     // The split stores still resolve + run the configured model over the wire.
     const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: base });
-    const session = await client.beta.sessions.create({ agent: AGENT, environment_id: 'env_local', betas: BETAS });
+    const session = await client.beta.sessions.create({ agent: AGENT, environment_id: 'env_default', betas: BETAS });
     // C1=exact split-store User receipt; C2=resolved reply+terminal. E1=C2
     // after C1 proves all database owners compose. K: each component DB remains
     // authoritative for its aggregate. Decision P1 C1&&!C2=>retry; P2=>proof.

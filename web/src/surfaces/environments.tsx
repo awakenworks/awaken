@@ -1,7 +1,6 @@
 // @formal surface requirement=runtime.executable_snapshots.immutable_snapshot
 // @formal reason: Environment authoring selects snapshot inputs; browser state does not prove immutable
 // @formal reason: execution.
-import { textForLocale } from "../i18n";
 import ApiProblemNotice from "../components/app/ApiProblemNotice";
 import { text as uiText, useTranslationUpdates } from "../i18n";
 import { Info, Plus } from "@awaken/ui/icons";
@@ -12,13 +11,13 @@ import { InlineNotice, Button, Card, SegmentedControl as Segmented } from "@awak
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
-import { api, ApiClientError, BUILTIN_LOCAL_ENVIRONMENT_ID, IdempotencyScope, ws } from "../lib/api/client";
+import { api, ApiClientError, DEFAULT_ENVIRONMENT_ID, IdempotencyScope, ws } from "../lib/api/client";
+import { useDefaultEnvironment } from "../lib/session-environments";
 import { assertRequestWorkspace } from "../lib/agent-session-preparation";
 import { useUnsavedGuard } from "../lib/useUnsavedGuard";
 import type {
   Environment,
   EnvironmentConfig,
-  EnvironmentPackages,
   Page,
   SandboxExecutionPolicy,
   SandboxPolicyBinding,
@@ -28,25 +27,37 @@ import type {
 import { useApp } from "../lib/app-state";
 import { Modal, Pill, TechnicalId, TextAreaField, TextField, useConfirm, useToast } from "../components/ui";
 import { PageNextStep } from "../components/app/PageIntentHeader";
+import {
+  PACKAGE_MANAGERS,
+  assertSandboxProvisioningPlacement,
+  buildDeferredSandboxPolicy,
+  buildEnvironmentConfig,
+  buildEnvironmentUpdateConfig,
+  canArchiveEnvironment,
+  canMutateEnvironment,
+  emptyPackages,
+  hasPackageRequirements,
+  isolationLabel,
+  networkingLabel,
+  normalizeEnvironmentName,
+  packageDraft,
+  parsePackageList,
+  resolveEnvironmentProvisioning,
+  type PackageDraft,
+} from "./environments-helpers";
 
-const PACKAGE_MANAGERS = ["apt", "cargo", "gem", "go", "npm", "pip"] as const;
-type PackageManager = typeof PACKAGE_MANAGERS[number];
-type PackageDraft = Record<PackageManager, string>;
-type EnvironmentUpdateConfig = EnvironmentConfig | (Omit<EnvironmentConfig, "packages"> & { packages: null });
-
-const emptyPackages = (): PackageDraft => ({ apt: "", cargo: "", gem: "", go: "", npm: "", pip: "" });
-
-export function parsePackageList(value: string): string[] {
-  return value.split(/[\n,]/).map((item) => item.trim()).filter(Boolean);
-}
-
-function packageDraft(packages?: EnvironmentPackages): PackageDraft {
-  return Object.fromEntries(PACKAGE_MANAGERS.map((manager) => [manager, packages?.[manager]?.join("\n") ?? ""])) as PackageDraft;
-}
-
-function hasPackageRequirements(packages: PackageDraft): boolean {
-  return PACKAGE_MANAGERS.some((manager) => parsePackageList(packages[manager]).length > 0);
-}
+export {
+  buildDeferredSandboxPolicy,
+  buildEnvironmentConfig,
+  buildEnvironmentUpdateConfig,
+  canArchiveEnvironment,
+  canMutateEnvironment,
+  isolationLabel,
+  networkingLabel,
+  normalizeEnvironmentName,
+  parsePackageList,
+  resolveEnvironmentProvisioning,
+};
 
 function PackageFields({ value, onChange }: { value: PackageDraft; onChange: (value: PackageDraft) => void }) {
   useTranslationUpdates();
@@ -404,6 +415,21 @@ function EnvironmentsWorkspace() {
     queryFn: () => api.get<Page<Environment>>(ws("/v1/environments")),
     refetchInterval: 30_000,
   });
+  const defaultEnv = useDefaultEnvironment();
+  const defaultEnvironmentId = defaultEnv.data?.environment_id ?? DEFAULT_ENVIRONMENT_ID;
+  const setDefault = useMutation({
+    mutationFn: (environment_id: string) =>
+      api.put(ws("/v1/awaken/environments/default"), { environment_id }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ["default-environment", workspace] });
+      void qc.invalidateQueries({ queryKey: ["environments", workspace] });
+      toast.ok(uiText("Default environment updated."));
+    },
+    onError: () => {
+      void qc.invalidateQueries({ queryKey: ["default-environment", workspace] });
+      void qc.invalidateQueries({ queryKey: ["environments", workspace] });
+    },
+  });
   const archive = useMutation({
     mutationFn: (id: string) => api.post(ws(`/v1/environments/${id}/archive`)),
     onSuccess: () => {
@@ -430,6 +456,7 @@ function EnvironmentsWorkspace() {
           <Plus /> {uiText("New environment")}
         </Button>
       </div>
+      {setDefault.error && <ApiProblemNotice error={setDefault.error} />}
       {archive.error && <ApiProblemNotice error={archive.error} actions={<Button onClick={() => {
         // An unkeyed archive is never replayed by read recovery. A successful
         // fresh list lets the user inspect current facts before a new decision.
@@ -449,10 +476,15 @@ function EnvironmentsWorkspace() {
             </tr>
           </thead>
           <tbody>
-            {rows.map((e) => (
+            {rows.map((e) => {
+              const isDefault = e.id === defaultEnvironmentId;
+              return (
               <tr key={e.id}>
                 <td data-label={uiText("Environment")}>
-                  <strong>{e.name}</strong>
+                  <div className="row" style={{ gap: "0.4rem", alignItems: "center" }}>
+                    <strong>{e.name}</strong>
+                    {isDefault ? <Pill tone="ok">{uiText("Default")}</Pill> : null}
+                  </div>
                   <TechnicalId value={e.id} />
                 </td>
                 <td data-label={uiText("Placement")}>
@@ -462,27 +494,37 @@ function EnvironmentsWorkspace() {
                 </td>
                 <td className="mut" data-label={uiText("Networking")}>{networkingLabel(e.config, app.locale)}</td>
                 <td data-label={uiText("Sandbox creation")}><SandboxTiming id={e.id} /></td>
-                <td data-label={uiText("Queue")}>{(e.archived_at ? <span className="mut">—</span> : <EnvQueue id={e.id} />)}</td>
+                <td data-label={uiText("Queue")}>{(e.archived_at || e.config.type !== "self_hosted" ? <span className="mut">—</span> : <EnvQueue id={e.id} />)}</td>
                 <td className="responsive-table-actions" style={{ textAlign: "right" }}>
-                  {e.id === BUILTIN_LOCAL_ENVIRONMENT_ID ? (
-                    <Pill tone="neutral">{uiText("Local · built-in")}</Pill>
-                  ) : e.archived_at ? (
+                  {e.archived_at ? (
                     <Pill tone="neutral">{uiText("archived")}</Pill>
                   ) : (
                     <>
+                      {!isDefault ? (
+                        <Button
+                          variant="ghost"
+                          disabled={setDefault.isPending && setDefault.variables === e.id}
+                          onClick={() => setDefault.mutate(e.id)}
+                        >
+                          {(setDefault.isPending && setDefault.variables === e.id ? uiText("Saving…") : uiText("Set as default"))}
+                        </Button>
+                      ) : null}
                       <Button variant="ghost" onClick={() => setEditing(e)}>{uiText("Edit")}</Button>
-                      <Button
-                        variant="ghost"
-                        disabled={archive.variables === e.id && (archive.isPending || (archive.isError && environmentCommandNeedsRead(archive.error)))}
-                        onClick={() => void archiveEnvironment(e.id)}
-                      >
-                        {(archive.isPending && archive.variables === e.id ? uiText("Archiving…") : uiText("Archive"))}
-                      </Button>
+                      {canArchiveEnvironment(e, defaultEnvironmentId) ? (
+                        <Button
+                          variant="ghost"
+                          disabled={archive.variables === e.id && (archive.isPending || (archive.isError && environmentCommandNeedsRead(archive.error)))}
+                          onClick={() => void archiveEnvironment(e.id)}
+                        >
+                          {(archive.isPending && archive.variables === e.id ? uiText("Archiving…") : uiText("Archive"))}
+                        </Button>
+                      ) : null}
                     </>
                   )}
                 </td>
               </tr>
-            ))}
+              );
+            })}
             {!envs.error && rows.length === 0 && (
               <tr>
                 <td colSpan={6} className="mut">
@@ -498,99 +540,4 @@ function EnvironmentsWorkspace() {
       {editing && <EditModal environment={editing} onClose={() => setEditing(null)} />}
     </>
   );
-}
-
-export function resolveEnvironmentProvisioning(
-  placement: "cloud" | "self_hosted",
-  provisioning: SandboxProvisioning,
-): SandboxProvisioning {
-  return placement === "self_hosted" ? provisioning : "eager";
-}
-
-export function normalizeEnvironmentName(name: string, fallback = "environment"): string {
-  return name.trim() || fallback;
-}
-
-export function canMutateEnvironment(
-  environment: Pick<Environment, "id" | "archived_at">,
-): boolean {
-  return environment.id !== BUILTIN_LOCAL_ENVIRONMENT_ID && !environment.archived_at;
-}
-
-export function buildDeferredSandboxPolicy(
-  environmentId: string,
-  placement: "cloud" | "self_hosted",
-  provisioning: SandboxProvisioning,
-): Pick<SandboxExecutionPolicy, "id" | "config" | "provisioning" | "disabled"> | null {
-  if (provisioning !== "on_tool_use") return null;
-  assertSandboxProvisioningPlacement(placement, provisioning);
-  return {
-    id: `environment-${environmentId}-sandbox`,
-    config: {},
-    provisioning: "on_tool_use",
-    disabled: false,
-  };
-}
-
-function assertSandboxProvisioningPlacement(
-  placement: "cloud" | "self_hosted",
-  provisioning: SandboxProvisioning,
-): void {
-  if (provisioning === "on_tool_use" && placement !== "self_hosted") {
-    throw new Error("on_tool_use Sandbox provisioning requires a self-hosted native Awaken Environment");
-  }
-}
-
-export function isolationLabel(config: EnvironmentConfig): string {
-  return config.networking?.type ?? "provider default";
-}
-
-export function networkingLabel(config: EnvironmentConfig, locale: import("../i18n").AgentsLocale = "en"): string {
-  const value = isolationLabel(config);
-  return textForLocale(locale, value === "provider default" ? "Provider default" : value === "unrestricted" ? "Unrestricted" : "Allowlist");
-}
-
-export function buildEnvironmentConfig(
-  placement: "cloud" | "self_hosted",
-  networking: "unrestricted" | "limited",
-  hosts: string,
-  packages: PackageDraft = emptyPackages(),
-  allowMcpServers = true,
-  allowPackageManagers = true,
-): EnvironmentConfig {
-  if (placement === "self_hosted") return { type: "self_hosted" };
-  const config: EnvironmentConfig = {
-    type: "cloud",
-    networking: networking === "limited"
-      ? {
-          type: "limited",
-          allowed_hosts: hosts.split(",").map((host) => host.trim()).filter(Boolean),
-          allow_mcp_servers: allowMcpServers,
-          allow_package_managers: allowPackageManagers,
-        }
-      : { type: "unrestricted" },
-  };
-  if (hasPackageRequirements(packages)) {
-    config.packages = {
-      type: "packages",
-      ...Object.fromEntries(PACKAGE_MANAGERS.map((manager) => [manager, parsePackageList(packages[manager])])),
-    };
-  }
-  return config;
-}
-
-/** Updates must send an explicit null when the user clears every package field.
- * Omitting the field means "preserve the previous package requirements" in the
- * Managed Agents PATCH contract. */
-export function buildEnvironmentUpdateConfig(
-  placement: "cloud" | "self_hosted",
-  networking: "unrestricted" | "limited",
-  hosts: string,
-  packages: PackageDraft = emptyPackages(),
-  allowMcpServers = true,
-  allowPackageManagers = true,
-): EnvironmentUpdateConfig {
-  const config = buildEnvironmentConfig(placement, networking, hosts, packages, allowMcpServers, allowPackageManagers);
-  if (placement === "cloud" && !hasPackageRequirements(packages)) return { ...config, packages: null };
-  return config;
 }

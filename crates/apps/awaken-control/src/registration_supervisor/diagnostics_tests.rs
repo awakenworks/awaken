@@ -196,6 +196,10 @@ async fn degraded_pass() -> (RegistrationHealthSnapshot, Vec<Event>) {
         Arc::new(LeakingRegistrar),
         Arc::new(awaken_sandbox_policy_store::InMemorySandboxExecutionPolicyStore::default()),
     ));
+    environments
+        .bootstrap_default_environment()
+        .await
+        .expect("seed default environment for supervisor recovery");
     let service_lifecycle = awaken_service_lifecycle::ServiceLifecycle::new();
     let supervisor = StaticRegistrationSupervisor::start_with_config(
         Arc::new(LeakingAgentRecovery),

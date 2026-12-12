@@ -35,4 +35,10 @@ pub trait SessionEnvironmentProjectionSource: Send + Sync {
         runtime: Option<&str>,
         mcp_targets: &[McpTarget],
     ) -> Result<Option<ResolvedSessionEnvironment<Self::Snapshot>>, EnvironmentImageBuildError>;
+
+    async fn default_environment_id(
+        &self,
+    ) -> Result<String, ExecutableEnvironmentRegistrationError> {
+        Ok(awaken_environment_contract::DEFAULT_ENVIRONMENT_ID.to_owned())
+    }
 }

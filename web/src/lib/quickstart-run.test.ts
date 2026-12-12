@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BUILTIN_LOCAL_ENVIRONMENT_ID } from "./api/client";
+import { DEFAULT_ENVIRONMENT_ID } from "./api/client";
 import { STARTERS, starterOutcomeDraft } from "./agent-starters";
 import { quickRunSessionRequest } from "./quickstart-run";
 import { textForLocale } from "../i18n";
@@ -24,7 +24,7 @@ describe("quickstart first run", () => {
   });
 
   it("falls back to the built-in Environment only when none was chosen", () => {
-    expect(quickRunSessionRequest(base).environment_id).toBe(BUILTIN_LOCAL_ENVIRONMENT_ID);
+    expect(quickRunSessionRequest(base).environment_id).toBe(DEFAULT_ENVIRONMENT_ID);
     expect(quickRunSessionRequest({ ...base, environmentId: "env_1" }).environment_id).toBe("env_1");
   });
 

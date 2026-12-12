@@ -111,7 +111,7 @@ async function main(): Promise<void> {
       const created = await client.beta.sessions
         .create({
           agent: alwaysAllowMcpAgent('assistant', [serverA]),
-          environment_id: 'env_local',
+          environment_id: 'env_default',
           vault_ids: [vault.id],
           betas: BETAS,
         })

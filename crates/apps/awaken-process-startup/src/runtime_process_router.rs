@@ -87,7 +87,7 @@ pub(super) async fn prepare_runtime_routers(
     let resources = assemble_deployment_and_resources(&mut base).await?;
     let mut cloud = assemble_cloud_plane(&mut base, model_supply).await?;
     let control_component =
-        assemble_control_component(&base, &resources, &cloud, local_browser_auth).await;
+        assemble_control_component(&base, &resources, &cloud, local_browser_auth).await?;
     let execution = assemble_execution_stores(&mut base, &resources).await?;
     let mut control = assemble_control_surface(&mut base, control_component)?;
     let host =
@@ -310,7 +310,7 @@ async fn assemble_control_component(
     resources: &DeploymentAndResources,
     cloud: &CloudPlane,
     local_browser_auth: Option<awaken_control::LocalBrowserAuth>,
-) -> Option<awaken_control::ControlComponent> {
+) -> Result<Option<awaken_control::ControlComponent>, String> {
     let environment_authoring = match base.role {
         config::Role::AllInOne => {
             let control = base
@@ -318,15 +318,27 @@ async fn assemble_control_component(
                 .control
                 .as_ref()
                 .expect("AllInOne owns Control Environment stores");
-            Some(Arc::new(control.environments.application(
-                base.environments.registrar.clone(),
-                control.sandbox_policies.clone(),
-            )))
+            let application = Arc::new(
+                control
+                    .environments
+                    .application(
+                        base.environments.registrar.clone(),
+                        control.sandbox_policies.clone(),
+                    )
+                    .with_configured_default_environment(
+                        base.process.default_environment_id.clone(),
+                    ),
+            );
+            application
+                .bootstrap_default_environment()
+                .await
+                .map_err(|error| format!("failed to bootstrap default environment: {error}"))?;
+            Some(application)
         }
         config::Role::Coordinator => None,
         config::Role::Control | config::Role::Worker => unreachable!(),
     };
-    match base.role {
+    Ok(match base.role {
         config::Role::AllInOne => {
             let authoring = environment_authoring
                 .as_ref()
@@ -405,7 +417,7 @@ async fn assemble_control_component(
         config::Role::Control | config::Role::Worker => {
             unreachable!("runtime process accepts only AllInOne or Coordinator")
         }
-    }
+    })
 }
 
 /// The Coordinator-owned stores an execution process builds over: Session,

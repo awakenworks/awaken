@@ -170,7 +170,7 @@ async function main() {
   });
   const client = new Anthropic({ apiKey: 'e2e-local', baseURL: base, maxRetries: 0 }); // awaken-allow(secret): (local no-login placeholder)
   const agent = await client.beta.agents.create({ name: 'Disconnect policy', model: published.model, system: 'Reply with the configured text.', betas: BETAS });
-  const create = () => client.beta.sessions.create({ agent: { type: 'agent', id: agent.id, version: agent.version }, environment_id: 'env_local', betas: BETAS });
+  const create = () => client.beta.sessions.create({ agent: { type: 'agent', id: agent.id, version: agent.version }, environment_id: 'env_default', betas: BETAS });
 
   // ---- D: hard-close every client connection while the Run is in flight ----
   const detached = await create();

@@ -669,7 +669,7 @@ impl RawTool for DraftEnvironment {
                 Ok(args) => args,
                 Err(output) => return Ok(output),
             };
-        let config = match args.placement.unwrap_or(EnvironmentPlacement::SelfHosted) {
+        let config = match args.placement.unwrap_or(EnvironmentPlacement::Cloud) {
             EnvironmentPlacement::Cloud => EnvironmentConfig::Cloud {
                 networking: args.networking.unwrap_or_default(),
                 packages: args.packages.unwrap_or_default(),
