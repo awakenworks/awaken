@@ -86,9 +86,13 @@ async fn scenario_worker_warmup_matches_private_transport_topology_and_identity_
         .current_environment_warmups(&registration.worker.snapshot.identity)
         .await
         .expect("W1 decode the canonical warmup response");
-    assert!(
-        warmups.is_empty(),
-        "W1 default Scenario catalog has no warm demand"
+    // W1: the canonical cloud default is now an authored, registered warmup
+    // demand; the exact Worker sees that one id before any other publication.
+    assert_eq!(warmups.len(), 1, "W1 one seeded default warmup");
+    assert_eq!(
+        warmups[0].environment_id,
+        awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
+        "W1 exact default"
     );
 
     let unknown = WorkerControlClient::new(

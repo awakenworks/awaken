@@ -8,6 +8,7 @@ import { logicalApiPath, workspaceApiPath } from "./workspace";
 import { skillFilesFromTar } from "../src/lib/skill-bundle";
 import { typedAgentTools } from "../test-support/agent-tools.mjs";
 import { openAgentConfiguration, saveAgentDraft } from "./agent-editor-journey";
+import { DEFAULT_ENVIRONMENT_ID } from "../src/lib/api/client";
 
 const syntheticModels = new SyntheticModelDirectory();
 
@@ -395,7 +396,7 @@ test("Session Inputs and Artifacts are separate backend projections", async ({ p
     headers: MANAGED_HEADERS,
     data: {
       agent,
-      environment_id: "env_default",
+      environment_id: DEFAULT_ENVIRONMENT_ID,
       title: "files-e2e",
       resources: [{ type: "memory_store", memory_store_id: storeId }],
     },
@@ -449,8 +450,8 @@ test("Session Inputs and Artifacts are separate backend projections", async ({ p
 for (const builtin of [false, true]) {
 test(`Deployment: create in the UI, run once, and open its resulting Session (builtin=${builtin})`, async ({ page, request }) => {
   // DT-DEPLOY: D1 authored Environment -> retain original explicit selection;
-  // D2 builtin, absent from the real directory -> same canonical selector can
-  // select it without creating a fake Environment. Both persist the exact id,
+  // D2 builtin, seeded in the real directory -> same canonical selector can
+  // select it without creating a second Environment. Both persist the exact id,
   // create one real run and open its accepted task on the returned Session.
   const name = `Scheduled maintenance ${Date.now()}`;
   // A deployment needs a published agent + an environment — seed both via the API.
@@ -472,7 +473,7 @@ test(`Deployment: create in the UI, run once, and open its resulting Session (bu
   });
   const publish = await request.post(await workspaceApiPath(request, `/v1/config/agents/${agent}/publish`));
   expect(publish.ok(), await publish.text()).toBe(true);
-  let environmentId = "env_default";
+  let environmentId = DEFAULT_ENVIRONMENT_ID;
   if (!builtin) {
     const environment = await request.post(await workspaceApiPath(request, "/v1/environments"), {
       headers: MANAGED_HEADERS,
@@ -483,7 +484,7 @@ test(`Deployment: create in the UI, run once, and open its resulting Session (bu
   } else {
     const directory = await request.get(await workspaceApiPath(request, "/v1/environments"), { headers: MANAGED_HEADERS });
     expect(directory.ok(), await directory.text()).toBe(true);
-    expect((await directory.json()).data.some((environment: { id: string }) => environment.id === environmentId)).toBe(false);
+    expect((await directory.json()).data.some((environment: { id: string }) => environment.id === environmentId)).toBe(true);
   }
 
   await page.goto("/w/default/deployments");

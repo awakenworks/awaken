@@ -60,8 +60,9 @@ async fn authoring_and_worker_warmup_http_share_live_environment_revisions() {
     // O1: this fixture retains its exact Environment/Coordinator lifecycle until all original Work/catalog assertions complete.
     let lifecycle = awaken_service_lifecycle::ServiceLifecycle::new();
 
-    // W1 before publication -> no warm demand. W2 cloud creation -> exact id.
-    // W3 updated definition -> same id and newer revision. W4 archive -> gone.
+    // W1 seeded cloud default -> one exact warm demand. W2 cloud creation ->
+    // default plus authored id. W3 updated definition -> same two ids and
+    // newer authored revision. W4 archive -> only the default remains.
     // Use the real mount and handlers, not a separately assembled read adapter.
     // No physical Worker or cloud provisioning is claimed by this HTTP test.
     let mut deployment = awaken_deployment_config::DeploymentConfig::ephemeral();
@@ -94,7 +95,13 @@ async fn authoring_and_worker_warmup_http_share_live_environment_revisions() {
         identity.is_object(),
         "registration must contain the actual identity: {registered}"
     );
-    assert!(warmups(&app, identity).await.is_empty(), "W1");
+    let seeded = warmups(&app, identity).await;
+    assert_eq!(seeded.len(), 1, "W1 one seeded default");
+    assert_eq!(
+        seeded[0].environment_id,
+        awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
+        "W1 exact default"
+    );
     let created = request(
         &app,
         "POST",
@@ -104,8 +111,11 @@ async fn authoring_and_worker_warmup_http_share_live_environment_revisions() {
     .await;
     let id = created["id"].as_str().unwrap();
     let first = warmups(&app, identity).await;
-    assert_eq!(first.len(), 1, "W2");
-    assert_eq!(first[0].environment_id, id, "W2");
+    assert_eq!(first.len(), 2, "W2 default plus authored");
+    let authored = first
+        .iter()
+        .find(|warmup| warmup.environment_id == id)
+        .unwrap();
     request(
         &app,
         "POST",
@@ -114,9 +124,12 @@ async fn authoring_and_worker_warmup_http_share_live_environment_revisions() {
     )
     .await;
     let updated = warmups(&app, identity).await;
-    assert_eq!(updated.len(), 1, "W3");
-    assert_eq!(updated[0].environment_id, id, "W3");
-    assert!(updated[0].revision > first[0].revision, "W3");
+    assert_eq!(updated.len(), 2, "W3 default plus authored");
+    let revised = updated
+        .iter()
+        .find(|warmup| warmup.environment_id == id)
+        .unwrap();
+    assert!(revised.revision > authored.revision, "W3");
     request(
         &app,
         "POST",
@@ -124,7 +137,13 @@ async fn authoring_and_worker_warmup_http_share_live_environment_revisions() {
         json!({}),
     )
     .await;
-    assert!(warmups(&app, identity).await.is_empty(), "W4");
+    let after_archive = warmups(&app, identity).await;
+    assert_eq!(after_archive.len(), 1, "W4 authored demand gone");
+    assert_eq!(
+        after_archive[0].environment_id,
+        awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
+        "W4 default remains"
+    );
 
     lifecycle
         .shutdown(std::time::Duration::from_secs(10))

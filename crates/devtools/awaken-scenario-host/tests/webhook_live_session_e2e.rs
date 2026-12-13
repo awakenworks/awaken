@@ -177,7 +177,7 @@ async fn a_guarded_live_session_delivers_a_signed_scoped_webhook() {
             expires_at: None,
         })
         .expect("mint token");
-    let app = awaken_protocol_managed::router(managed)
+    let app = awaken_protocol_managed::router(managed.clone())
         .layer(middleware::from_fn(webhooks::stamp_workspace_scope))
         .layer(middleware::from_fn_with_state(engine, guard));
 
@@ -203,6 +203,11 @@ async fn a_guarded_live_session_delivers_a_signed_scoped_webhook() {
     );
     let session: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let session_id = session["id"].as_str().unwrap().to_string();
+
+    // L1: the seeded cloud default starts in preparing state. The explicit
+    // fixture has no background realization supervisor; the canonical
+    // ManagedState reconciler commits one ready/idle fact before delivery.
+    assert_eq!(managed.reconcile_session_realizations().await, 1, "L1");
 
     // 5. The receiver got the signed, workspace-scoped delivery for THIS
     // session. The settle condition is the committed outbox, not the arrival

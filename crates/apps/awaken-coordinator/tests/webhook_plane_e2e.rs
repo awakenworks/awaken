@@ -222,6 +222,10 @@ async fn crud_registers_a_subscription_and_a_live_session_delivers_signed() {
         )
         .await
         .expect("W1 create Session and commit lifecycle fact");
+    // W1: the seeded cloud default retains a preparing root. This fixture has
+    // no background realization supervisor, so drive the same ManagedState
+    // reconciler once; E1 the ready transition commits the idled outbox fact.
+    assert_eq!(state.reconcile_session_realizations().await, 1, "W1/E1");
 
     // 5. The receiver got exactly one signed, correctly-scoped delivery. The
     // settle condition is the committed outbox, not the arrival count: an

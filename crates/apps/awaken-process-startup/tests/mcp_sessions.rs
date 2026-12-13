@@ -66,10 +66,9 @@ async fn build_all_in_one_router() -> awaken_process_startup::ColocatedTestProce
     .await
 }
 
-/// The tests that pin the local claim pool's create-time MCP realization (an
-/// initial realization failure fails Session create) run on that pool. Their
-/// registered-Worker forms (`registered_worker_*` below) observe the
-/// realization failure on the Session after its first Run instead.
+/// The tests that pin the local claim pool's MCP realization run on that pool.
+/// The seeded cloud default admits a preparing Session; LocalWorker realization
+/// may finish after create, while RegisteredWorker realizes on the first Run.
 async fn build_local_placement_router() -> Router {
     awaken_process_startup::build_all_in_one_router_with_model(
         Arc::new(McpToolModel),
@@ -833,9 +832,8 @@ async fn session_revision(app: &Router, session: &str) -> u64 {
         .unwrap_or_else(|| panic!("execution evidence has a revision: {evidence}"))
 }
 
-/// The state of `session`'s Work item in the builtin local Environment.
-async fn session_work_state(app: &Router, session: &str) -> String {
-    let environment = awaken_environment_contract::DEFAULT_ENVIRONMENT_ID;
+/// The state of `session`'s Work item in its authored self-hosted Environment.
+async fn session_work_state(app: &Router, environment: &str, session: &str) -> String {
     let (status, work) = call(
         app,
         "GET",
@@ -886,7 +884,7 @@ fn tool_result_is(events: &[Value], text: &str) -> bool {
 
 /// A Run-free preparation under the Environment's single active Session Work
 /// (ADR-0106 run-free Work admission). Causes: C1 two Sessions share the
-/// builtin local Environment, whose WorkQueue admits one active Session Work
+/// authored self-hosted Environment, whose WorkQueue admits one active Session Work
 /// at a time; C2 Session A's Run settles, which stops A's Work; C3 only A's MCP
 /// server is then updated: the accepted update wakes A's Work and the Worker's
 /// run-free preparation takes it and connects the new server; C4 no Run
@@ -903,6 +901,15 @@ async fn registered_worker_finished_preparation_returns_the_environment_work() {
     let (second_url, second_calls, second_handshakes) = handshake_counting_calc_mcp().await;
     let process = build_all_in_one_router().await;
     let app = process.public_router.clone();
+    let (status, environment) = call(
+        &app,
+        "POST",
+        "/v1/environments",
+        Some(json!({"name":"mcp-work-queue","config":{"type":"self_hosted"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{environment}");
+    let environment = environment["id"].as_str().unwrap().to_owned();
     let vault_id = vault_with_calc_credential(&app, &first_url).await;
     let (s, _) = call(
         &app,
@@ -916,12 +923,16 @@ async fn registered_worker_finished_preparation_returns_the_environment_work() {
     )
     .await;
     assert_eq!(s, StatusCode::OK);
-    let a = create_mcp_session(&app, &vault_id, &first_url).await;
-    let b = create_mcp_session(&app, &vault_id, &first_url).await;
+    let a = create_mcp_session_in_environment(&app, &vault_id, &first_url, &environment).await;
+    let b = create_mcp_session_in_environment(&app, &vault_id, &first_url, &environment).await;
 
     let events = converse(&app, &a, "add 2 3", "A's first Run").await;
     assert!(tool_result_is(&events, "5"), "C2 {events:?}");
-    assert_eq!(session_work_state(&app, &a).await, "stopped", "C2");
+    assert_eq!(
+        session_work_state(&app, &environment, &a).await,
+        "stopped",
+        "C2"
+    );
 
     update_session_mcp_server(&app, &a, &second_url).await;
     // awaken-allow(wait): the Worker polls Run-free preparation on a one-second tick, and a finished preparation commits no Event to settle on
@@ -935,7 +946,11 @@ async fn registered_worker_finished_preparation_returns_the_environment_work() {
         0,
         "C4"
     );
-    assert_eq!(session_work_state(&app, &a).await, "stopped", "P1/E1");
+    assert_eq!(
+        session_work_state(&app, &environment, &a).await,
+        "stopped",
+        "P1/E1"
+    );
 
     let settled = session_revision(&app, &a).await;
     // awaken-allow(wait): three more one-second preparation polls, any of which would commit root revisions if A were still claimable
@@ -962,7 +977,11 @@ async fn registered_worker_finished_preparation_returns_the_environment_work() {
         1,
         "P2/E4 the Run used the updated server"
     );
-    assert_eq!(session_work_state(&app, &a).await, "stopped", "P2");
+    assert_eq!(
+        session_work_state(&app, &environment, &a).await,
+        "stopped",
+        "P2"
+    );
     shut_down_registered_worker_process(process).await;
 }
 
@@ -1208,9 +1227,9 @@ async fn published_agent_mcp_binding_takes_effect_without_session_inline_servers
 
 #[tokio::test(flavor = "multi_thread")]
 async fn missing_vault_credential_fails_initial_mcp_realization_loudly() {
-    // M1: local create + no Vault credential -> the handshake refuses,
-    // create awaits terminal cleanup on the default request stack and returns
-    // the MCP error without exposing a healthy Session.
+    // M1: local claim pool + cloud default + no Vault credential -> create
+    // retains a preparing Session, then local realization fails terminally on
+    // the MCP handshake. Neither a healthy Session nor a tool result appears.
     let url = mock_calc_mcp().await;
     let app = build_local_placement_router().await;
 
@@ -1226,13 +1245,9 @@ async fn missing_vault_credential_fails_initial_mcp_realization_loudly() {
         })),
     )
     .await;
-    // Initial MCP generation 1 is realized before the Session becomes visible.
-    // A configured server that cannot connect never produces a falsely healthy
-    // Session or silently vanishes from its tool surface.
-    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(session["type"], "error");
-    assert_eq!(session["error"]["type"], "api_error");
-    let message = session["error"]["message"].as_str().unwrap_or_default();
+    assert_eq!(s, StatusCode::OK, "{session}");
+    let id = session["id"].as_str().expect("M1 preparing Session id");
+    let message = wait_for_initial_mcp_realization_failure(&app, id).await;
     assert!(
         message.contains("mcp server `calc`"),
         "the failure names the server: {message}"
@@ -1280,13 +1295,27 @@ async fn vault_with_refreshable_credential(
     vault_id
 }
 
-/// Attempt to create a session binding `url` as MCP server `calc` through
-/// `vault_id`. Successful scenarios use [`create_mcp_session`]; failure scenarios
-/// assert this exact initial-realization response.
+/// Create a preparing Session binding `url` as MCP server `calc` through
+/// `vault_id`; failure scenarios observe the canonical realization separately.
 async fn create_mcp_session_response(
     app: &Router,
     vault_id: &str,
     url: &str,
+) -> (StatusCode, Value) {
+    create_mcp_session_response_in_environment(
+        app,
+        vault_id,
+        url,
+        awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
+    )
+    .await
+}
+
+async fn create_mcp_session_response_in_environment(
+    app: &Router,
+    vault_id: &str,
+    url: &str,
+    environment_id: &str,
 ) -> (StatusCode, Value) {
     call(
         app,
@@ -1294,7 +1323,7 @@ async fn create_mcp_session_response(
         "/v1/sessions",
         Some(json!({
             "agent": always_allow_mcp_agent_with_server("assistant", "calc", url),
-            "environment_id": awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
+            "environment_id": environment_id,
             "vault_ids": [vault_id],
         })),
     )
@@ -1302,9 +1331,25 @@ async fn create_mcp_session_response(
 }
 
 async fn create_mcp_session(app: &Router, vault_id: &str, url: &str) -> String {
-    let (s, session) = create_mcp_session_response(app, vault_id, url).await;
-    assert_eq!(s, StatusCode::OK, "{session}");
-    session["id"].as_str().unwrap().to_string()
+    create_mcp_session_in_environment(
+        app,
+        vault_id,
+        url,
+        awaken_environment_contract::DEFAULT_ENVIRONMENT_ID,
+    )
+    .await
+}
+
+async fn create_mcp_session_in_environment(
+    app: &Router,
+    vault_id: &str,
+    url: &str,
+    environment_id: &str,
+) -> String {
+    let (status, session) =
+        create_mcp_session_response_in_environment(app, vault_id, url, environment_id).await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    session["id"].as_str().unwrap().to_owned()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1419,9 +1464,9 @@ async fn expired_mcp_oauth_token_is_refreshed_mid_connect_and_resealed() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn refused_refresh_exchange_fails_initial_realization_with_the_challenge() {
-    // M2: local create + expired bearer + refused refresh -> one grant attempt,
-    // terminal cleanup on the default request stack, and the original 401
-    // challenge in the create error. The successful refresh case is M4.
+    // M2: cloud default + expired bearer + refused refresh -> preparing
+    // create, then one terminal local-realization error with the original 401
+    // challenge and one grant attempt. The successful refresh case is M4.
     // `token_response: None` = the token endpoint answers 400 invalid_grant.
     let mock = Arc::new(Mutex::new(OauthMock::default()));
     let url = mock_oauth_calc_mcp(mock.clone()).await;
@@ -1429,12 +1474,12 @@ async fn refused_refresh_exchange_fails_initial_realization_with_the_challenge()
     let vault_id =
         vault_with_refreshable_credential(&app, &url, "expired-token", json!({ "type": "none" }))
             .await;
-    // Fail closed during initial generation realization: the refresher returned
-    // None, so ext-mcp surfaces the original challenge and no Session is exposed.
+    // The retained Session stays visibly preparing until local realization
+    // tests its MCP generation; refusal cannot produce a healthy result.
     let (s, body) = create_mcp_session_response(&app, &vault_id, &url).await;
-    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(body["error"]["type"], "api_error");
-    let message = body["error"]["message"].as_str().unwrap_or_default();
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let id = body["id"].as_str().expect("M2 preparing Session id");
+    let message = wait_for_initial_mcp_realization_failure(&app, id).await;
     assert!(message.contains("mcp server `calc`"), "{message}");
     assert!(message.contains("auth challenge: HTTP 401"), "{message}");
     let m = mock.lock().unwrap();
@@ -1578,14 +1623,14 @@ async fn expired_token_run_succeeds_with_client_secret_post_refresh() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn wrong_client_secret_refuses_initial_realization_and_surfaces_the_challenge() {
-    // M3: the confidential exchange follows the same terminal cleanup as M1
-    // and M2, within the default request stack.
+    // M3: the confidential exchange follows the same local-realization
+    // terminal cleanup as M1 and M2 on the seeded cloud default.
     // Test design — Causes: an expired bearer is paired with a Basic client
     // secret that does not satisfy the token endpoint. Effects: realization
     // fails with the original MCP authentication challenge after one exchange.
-    // Constraints/invariants: no Session or replacement token is admitted on a
-    // refused confidential-client grant. Decision rule F1: wrong secret => one
-    // failed grant and a fail-closed API error containing the server challenge.
+    // Constraints/invariants: no healthy Session or replacement token follows
+    // a refused confidential-client grant. Decision rule F1: wrong secret =>
+    // one failed grant and one terminal error containing the server challenge.
     // The mock demands the right Basic creds; the credential was entered with
     // a DIFFERENT secret, so the exchange is refused and the original 401
     // challenge fails the Run loudly.
@@ -1606,9 +1651,9 @@ async fn wrong_client_secret_refuses_initial_realization_and_surfaces_the_challe
     )
     .await;
     let (s, body) = create_mcp_session_response(&app, &vault_id, &url).await;
-    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(body["error"]["type"], "api_error");
-    let message = body["error"]["message"].as_str().unwrap_or_default();
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let id = body["id"].as_str().expect("M3 preparing Session id");
+    let message = wait_for_initial_mcp_realization_failure(&app, id).await;
     assert!(message.contains("mcp server `calc`"), "{message}");
     assert!(message.contains("auth challenge: HTTP 401"), "{message}");
     let m = mock.lock().unwrap();
@@ -2182,17 +2227,41 @@ async fn create_published_mcp_session(app: &Router, agent: &str, vault_id: &str)
 }
 
 /// Drive the first Run of `session` and observe its terminal realization
-/// failure. A registered Worker realizes a Session when it claims that
-/// Session's first Run, so the accepted message is the cause; the effects are
+/// failure on registered placement. The effects are
 /// one terminal `session.error` naming the MCP server, no tool result, and the
 /// Session's terminated status. Returns the error's message.
 async fn wait_for_terminal_mcp_realization_failure(app: &Router, session: &str) -> String {
     let (s, receipt) = send_user_message(app, session, "add 2 3").await;
     assert_eq!(s, StatusCode::OK, "{receipt}");
+    observe_terminal_mcp_realization_failure(
+        app,
+        session,
+        DurableFact::committed_event_after(&receipt, "session.error"),
+    )
+    .await
+}
+
+async fn wait_for_initial_mcp_realization_failure(app: &Router, session: &str) -> String {
+    // C1 local create retained a preparing root; C2 its canonical realization
+    // commits session.error before any Run. E1 one terminal error and no MCP
+    // tool result. The committed error itself is the unkeyed settle fact.
+    observe_terminal_mcp_realization_failure(
+        app,
+        session,
+        DurableFact::committed_event("session.error"),
+    )
+    .await
+}
+
+async fn observe_terminal_mcp_realization_failure(
+    app: &Router,
+    session: &str,
+    fact: DurableFact<'_>,
+) -> String {
     let uri = format!("/v1/sessions/{session}/events?limit=500");
     let reader = app.clone();
     let list = awaken_protocol_managed_testkit::wait_for_session_events(
-        DurableFact::committed_event_after(&receipt, "session.error"),
+        fact,
         std::time::Duration::from_secs(20),
         "the initial MCP realization to fail terminally",
         move || {

@@ -1,6 +1,6 @@
 import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 import { MANAGED_HEADERS } from "./betas";
-import { BUILTIN_LOCAL_ENVIRONMENT_ID } from "../src/lib/api/client";
+import { DEFAULT_ENVIRONMENT_ID } from "../src/lib/api/client";
 import { typedAgentTools } from "../test-support/agent-tools.mjs";
 import { uploadConversationFile } from "./journeys/session-file.mjs";
 import { SyntheticModelDirectory } from "./synthetic-model";
@@ -32,7 +32,10 @@ async function emptySession(request: APIRequestContext, readFiles = false, title
   expect(configured.ok(), await configured.text()).toBe(true);
   const published = await request.post(await workspaceApiPath(request, `/v1/config/agents/${id}/publish`));
   expect(published.ok(), await published.text()).toBe(true);
-  const created = await request.post(await workspaceApiPath(request, "/v1/sessions"), { headers: MANAGED_HEADERS, data: { agent: id, environment_id: BUILTIN_LOCAL_ENVIRONMENT_ID, ...(title ? { title } : {}) } });
+  // DT-ENV: C1 published Agent + C2 server-seeded default Environment admit
+  // this Session (E1); a missing default must fail the API assertion below
+  // (E2). Use the same selection identity as the production UI.
+  const created = await request.post(await workspaceApiPath(request, "/v1/sessions"), { headers: MANAGED_HEADERS, data: { agent: id, environment_id: DEFAULT_ENVIRONMENT_ID, ...(title ? { title } : {}) } });
   expect(created.ok(), await created.text()).toBe(true);
   const session = await created.json() as { id: string };
   ownedSessions.push(session.id);

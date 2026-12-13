@@ -1,6 +1,7 @@
 import { openAgentConfiguration, openAgentDesignAssistant, openAgentRunDialog } from "./agent-editor-journey";
 import { expect, test } from "@playwright/test";
 import { logicalApiPath } from "./workspace";
+import { defaultAuthoringEnvironment } from "./authoring-fixture";
 import { createServer } from "node:http";
 
 for (const failure of ["none", "inspection", "session", "configuration"] as const) {
@@ -17,6 +18,10 @@ test(`embedded authoring selects the exact endpoint and recovers ${failure} with
   let modelConfigured = failure !== "configuration";
   let credentialsRead = 0;
   const endpoint = "https://objects.example/w/native/api/workspaces/native/mcp";
+  // DT-EM-ENV: C1 the seeded default is listed and C2 its binding resolves
+  // to that same ID. E1 Start designing can enter the existing inspect/prepare
+  // chain; without either fact the UI must block before a Session write.
+  const defaultEnvironment = defaultAuthoringEnvironment();
   await page.route("**/.well-known/awaken-suite-navigation", (route) => route.fulfill({ json: {} }));
   await page.route("**/v1/**", (route) => {
     const request = route.request(); const path = logicalApiPath(request.url());
@@ -50,7 +55,10 @@ test(`embedded authoring selects the exact endpoint and recovers ${failure} with
     if (path === "/v1/config/mcp-servers/credentials") { credentialsRead += 1; return route.fulfill({ json: { data: [] } }); }
     if (path === "/v1/vaults") return route.fulfill({ json: { data: [] } });
     if (path === "/v1/config/executable-models") return route.fulfill({ json: modelConfigured ? [{ model_id: "authoring-fixture-model", readiness: "ready" }] : [] });
-    if (path === "/v1/environments") return route.fulfill({ json: { data: [] } });
+    if (path === "/v1/environments") return route.fulfill({ json: { data: [defaultEnvironment] } });
+    if (path === "/v1/awaken/environments/default") return route.fulfill({ json: {
+      environment_id: defaultEnvironment.id, environment: defaultEnvironment,
+    } });
     if (path === "/v1/agents/__admin_assistant" && commands.includes("/v1/config/agents/__admin_assistant/ensure")) return route.fulfill({ json: { id: "__admin_assistant" } });
     if (path === "/v1/sessions/author-session") return route.fulfill({ json: { id: "author-session", status: "idle" } });
     if (path.endsWith("/events/stream")) return route.fulfill({ contentType: "text/event-stream", body: "" });

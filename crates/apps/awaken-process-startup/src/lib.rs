@@ -573,8 +573,8 @@ pub async fn build_all_in_one_service_with_execution_inputs(
 /// model injected, its Sessions running on this process's local claim pool.
 ///
 /// Retained only for the MCP tests whose behaviour exists solely on that
-/// placement (inline initial-realization failure at create, mid-connect OAuth
-/// refresh); every other test runs the shipped topology through
+/// placement (local claim-pool MCP realization and mid-connect OAuth refresh);
+/// every other test runs the shipped topology through
 /// [`start_all_in_one_with_worker`].
 #[cfg(any(test, feature = "test-support"))]
 pub async fn build_all_in_one_router_with_model(

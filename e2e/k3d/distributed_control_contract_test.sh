@@ -400,6 +400,12 @@ grep -Fq 'run_required_rust_tests -p awaken-process-startup --features container
 grep -Fq '"$TRANSPORT_TEST" --require-case="$TRANSPORT_TEST" -- --exact' <<<"$TRANSPORT_GATE"
 ! grep -Eq '^TRANSPORT_TESTS=' <<<"$TRANSPORT_GATE"
 ! grep -Fq 'grep -Fqx "$TRANSPORT_TEST: test"' <<<"$TRANSPORT_GATE"
+# T3: the exact live kube test must run before the load cohort allocates
+# Sandbox Pods. Running it after load can refuse Cargo's 16 GiB admission
+# before the test starts; a source reorder must not read as a qualified gate.
+TRANSPORT_LINE=$(grep -n '^TRANSPORT_TEST=' "$REPO_ROOT/e2e/k3d/distributed_control_e2e.sh" | cut -d: -f1)
+LOAD_LINE=$(grep -n '^run_load$' "$REPO_ROOT/e2e/k3d/distributed_control_e2e.sh" | cut -d: -f1)
+[[ "$TRANSPORT_LINE" =~ ^[0-9]+$ && "$LOAD_LINE" =~ ^[0-9]+$ && "$TRANSPORT_LINE" -lt "$LOAD_LINE" ]]
 grep -q "ALTER SYSTEM SET synchronous_commit = 'remote_apply';" "$RENDERED"
 grep -q "ALTER SYSTEM SET synchronous_standby_names = 'FIRST 1 (awaken_standby)';" "$RENDERED"
 ! grep -q -- '- synchronous_commit=remote_apply' "$RENDERED"

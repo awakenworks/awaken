@@ -1,14 +1,27 @@
 import type { Page, Route } from "@playwright/test";
+import { DEFAULT_ENVIRONMENT_ID } from "../src/lib/api/client";
 import { BLANK_AGENT_CONFIG } from "../src/components/agent/AgentEditorChrome";
 import { logicalApiPath } from "./workspace";
 import type { Environment, PluginCap } from "../src/lib/api/types";
 import type { SessionCurrentRequest } from "../src/lib/session-execution-evidence";
 
+export function defaultAuthoringEnvironment(): Environment {
+  return {
+    id: DEFAULT_ENVIRONMENT_ID, type: "environment", name: "Default",
+    config: { type: "cloud", networking: { type: "unrestricted" } },
+    metadata: {}, created_at: "2026-01-01T00:00:00Z", updated_at: "2026-01-01T00:00:00Z",
+  };
+}
+
 export async function authoringFixture(page: Page, managedRuntime = true) {
   // Controlled owner responses exercise browser composition only. They are
   // deliberately not a live Provider, backend admission or Hosted receipt.
   const draft = { ...BLANK_AGENT_CONFIG, id: "entry-reviewer", name: "Saved reviewer", system: "Saved instructions.", generation: 1, published: false };
-  const state = { draft, catalog: [] as (typeof draft)[], plugins: [] as PluginCap[], environments: [] as Environment[], reads: 0, resourceReads: [] as string[], writes: [] as string[] };
+  // DT-AUTH-ENV: C1 the seeded default is published; C2 list and default GET
+  // share its exact ID. E1 review and preview may proceed; C1/C2 missing
+  // instead exposes an Environment blocker before Session creation.
+  const defaultEnvironment = defaultAuthoringEnvironment();
+  const state = { draft, catalog: [] as (typeof draft)[], plugins: [] as PluginCap[], environments: [defaultEnvironment] as Environment[], reads: 0, resourceReads: [] as string[], writes: [] as string[] };
   await page.route("**/.well-known/awaken-suite-navigation", (route) => route.fulfill({ json: {} }));
   await page.route("**/v1/**", (route) => {
     const path = logicalApiPath(route.request().url());
@@ -20,6 +33,9 @@ export async function authoringFixture(page: Page, managedRuntime = true) {
     if (path === "/v1/config/workspace-context") return route.fulfill({ json: {
       workspace_id: decodeURIComponent(new URL(route.request().url()).pathname.match(/^\/v1\/workspaces\/([^/]+)\//)?.[1] ?? "entry-fixture"),
       workspace_display_name: "Authoring fixture",
+    } });
+    if (path === "/v1/awaken/environments/default") return route.fulfill({ json: {
+      environment_id: defaultEnvironment.id, environment: defaultEnvironment,
     } });
     if (path === "/v1/config/capabilities") return route.fulfill({ json: {
       identity: { mode: "no-login", authenticated: true, cloud_login_enabled: false },

@@ -1108,6 +1108,25 @@ DNS_NODES=$(kubectl -n kube-system get pod -l k8s-app=kube-dns \
   -o jsonpath='{range .items[?(@.status.containerStatuses[0].ready==true)]}{.spec.nodeName}{"\n"}{end}' \
   | sort -u | grep -c .)
 [ "$DNS_NODES" = "2" ] || { err "CoreDNS is not ready on two distinct nodes"; exit 1; }
+# The only live Rust kube-client case is independent of deployed product roles:
+# it creates its own Namespaces, Pods, and Control identity on this private
+# cluster. Run it after image/DNS admission and before the load cohort consumes
+# the host's build-memory floor. This retains the exact required-case executor
+# and leaves Step 11's Native crash scenario unchanged.
+source "$REPO_ROOT/scripts/ci/_cargo_target.sh"
+awaken_configure_cargo_target "$REPO_ROOT"
+source "$REPO_ROOT/scripts/ci/_rust_test_execution.sh"
+TRANSPORT_TEST=worker_transport::kubernetes::tests::live::real_pod_identity_survives_reopen_and_complete_evidence_retires_exact_attempt
+# T1 current package/feature/lib target + full case + live switches must all
+# remain. The canonical required executor lists and runs this same argv, rejects
+# zero selection/skip/failure and retains its original result/receipt. A second
+# TRANSPORT_TESTS/grep selector would duplicate that observation authority.
+# T2 inherited registry proxy + private kubeconfig -> direct Rust client.
+k3d_clear_ambient_proxy_for_private_api
+AWAKEN_K8S_E2E=1 AWAKEN_K3D_CLUSTER="$CLUSTER" AWAKEN_K8S_FIXTURE_IMAGE="$IMAGE" \
+  AWAKEN_K8S_CONTROL_IMAGE="$SANDBOX_IMAGE" \
+  run_required_rust_tests -p awaken-process-startup --features container-k8s --lib --locked \
+  "$TRANSPORT_TEST" --require-case="$TRANSPORT_TEST" -- --exact
 kubectl create namespace "$NS" >/dev/null 2>&1 || true
 
 # Worker transport TLS cause/effect decision table:
@@ -1756,24 +1775,6 @@ log "11/11 hard-crash a Pod-bound Native Worker and recover without model replay
 # E4 the successor Pod remains live and the old deletion evidence stays retained.
 # Rules K1 C1+C2+C3=>E1; K2 C4+C5+C6=>E2; K3 E2+C6=>E3+E4. Missing evidence,
 # stale UID, opaque execution history or response timeout must retain the slot.
-# The existing target/required-execution owners retain the caller's private
-# target and bind one independently listed, executed and non-skipped case.
-source "$REPO_ROOT/scripts/ci/_cargo_target.sh"
-awaken_configure_cargo_target "$REPO_ROOT"
-source "$REPO_ROOT/scripts/ci/_rust_test_execution.sh"
-TRANSPORT_TEST=worker_transport::kubernetes::tests::live::real_pod_identity_survives_reopen_and_complete_evidence_retires_exact_attempt
-# T1 current package/feature/lib target + full case + live switches must all
-# remain. The canonical required executor lists and runs this same argv, rejects
-# zero selection/skip/failure and retains its original result/receipt. A second
-# TRANSPORT_TESTS/grep selector would duplicate that observation authority.
-# T2: the outer gate's registry proxy may be present while this Rust test uses
-# the private k3d API. Clear only this child process's ambient proxy through
-# the shared helper; otherwise Connect can fail before Pod identity is read.
-k3d_clear_ambient_proxy_for_private_api
-AWAKEN_K8S_E2E=1 AWAKEN_K3D_CLUSTER="$CLUSTER" AWAKEN_K8S_FIXTURE_IMAGE="$IMAGE" \
-  AWAKEN_K8S_CONTROL_IMAGE="$SANDBOX_IMAGE" \
-  run_required_rust_tests -p awaken-process-startup --features container-k8s --lib --locked \
-  "$TRANSPORT_TEST" --require-case="$TRANSPORT_TEST" -- --exact
 qualify_first_message_worker_gap
 
 COORDINATOR_CONFIG=$(kubectl -n "$NS" get secret adr71-role-config \

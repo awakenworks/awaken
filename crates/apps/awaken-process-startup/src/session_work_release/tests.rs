@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const OWNER: &str = "parking-request";
-const ENV: &str = "env_default";
+const ENV: &str = "env_work_release_fixture";
 const PROGRESS: Duration = Duration::from_secs(10);
 type WorkRow = (String, Option<String>, i64, Option<i64>, Option<i64>);
 
@@ -155,9 +155,20 @@ impl Fixture {
         );
         let catalog =
             Arc::new(awaken_executable_environment_catalog::ExecutableEnvironmentCatalog::new());
+        // Every rule below requires a WorkQueue-bearing self-hosted Environment.
+        // The canonical env_default is cloud; reuse its complete template but
+        // register a distinct self-hosted fixture through the same catalog port.
+        let mut definition = awaken_environment_application::default_environment_template();
+        definition.id = ENV.into();
+        definition.name = "Work release fixture".into();
+        definition.config = awaken_environment_contract::EnvironmentConfig::SelfHosted;
         catalog
-            .install_seed(awaken_environment_application::default_environment_registration())
-            .expect("canonical local Environment");
+            .install_seed(
+                awaken_executable_environment_contract::ExecutableEnvironmentRegistration::new(
+                    definition, None,
+                ),
+            )
+            .expect("exact self-hosted Work fixture");
         let environments = Arc::new(
             awaken_environment_application::execution::EnvironmentExecutionApplication::new(
                 queue, catalog,
