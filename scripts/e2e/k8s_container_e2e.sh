@@ -278,6 +278,10 @@ if kubectl exec allowlist-client -- wget -q -T 3 -O - "http://${attacker_ip}:808
 fi
 
 log "running the k8s e2e test"
+# K0: inherited registry proxy + private kubeconfig -> direct Rust client
+# connection, or this test fails before any Pod assertion. The shared k3d
+# helper clears it only after image/cluster setup in this child process.
+k3d_clear_ambient_proxy_for_private_api
 AWAKEN_K8S_E2E=1 cargo test -p awaken-sandbox-kubernetes --test k8s_it -- --nocapture
 # These scenarios deliberately share one small, offline cluster and exercise
 # retained PVC deletion. Running all of them concurrently turns local-path's

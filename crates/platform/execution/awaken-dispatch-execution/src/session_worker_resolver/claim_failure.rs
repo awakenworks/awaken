@@ -143,6 +143,57 @@ mod retry_hint_tests {
     use std::time::Duration;
 
     #[test]
+    fn live_realization_owner_defers_the_claim_without_spending_its_budget() {
+        // Causes: C1 Control reports an occupied Work slot or another live
+        // realization owner; C2 a conflict or unavailable dependency; C3 a
+        // terminal Session. Effects: E1 release by Defer (attempt_count stays
+        // unchanged even across repeated probes), E2 release by Retry (one
+        // failed attempt), E3 settle as TerminalResolution before execution.
+        //
+        // | Rule | Cause | Claim outcome | Release |
+        // | D1 | NotReady/stale owner | ResolutionNotReady | Defer |
+        // | D2 | conflict/unavailable | Execution | Retry |
+        // | D3 | terminal | TerminalResolution | no release |
+        use awaken_session_execution_contract::SessionRealizationControlFailure as F;
+        for (rule, failure, expected) in [
+            ("D1 slot", F::NotReady, "defer"),
+            ("D1 owner", F::StaleOwnership, "defer"),
+            ("D2 conflict", F::Conflict, "retry"),
+            ("D2 unavailable", F::Unavailable("offline".into()), "retry"),
+            ("D3 terminal", F::Terminal, "terminal"),
+        ] {
+            let outcome =
+                crate::session_worker_resolver::claimed_session::map_claimed_session_control_error(
+                    "run-a",
+                    failure.into(),
+                );
+            match expected {
+                "defer" => {
+                    assert!(
+                        matches!(outcome, crate::Error::ResolutionNotReady(_)),
+                        "{rule}"
+                    );
+                    assert_eq!(
+                        outcome.claim_release(),
+                        crate::error::ClaimRelease::Defer,
+                        "{rule}"
+                    );
+                }
+                "retry" => {
+                    assert!(matches!(outcome, crate::Error::Execution(_)), "{rule}");
+                    assert_eq!(
+                        outcome.claim_release(),
+                        crate::error::ClaimRelease::Retry,
+                        "{rule}"
+                    );
+                }
+                "terminal" => assert!(outcome.is_terminal_resolution(), "{rule}"),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
     fn classified_admission_failures_keep_the_original_code_and_disposition() {
         // Causes: A1 classified MCP authentication refusal, A2 classified
         // connection outage, A3 an owner-defined code unknown to dispatch.

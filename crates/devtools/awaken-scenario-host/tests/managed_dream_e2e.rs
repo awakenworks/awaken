@@ -103,7 +103,11 @@ fn agent_session_events_files_memory_and_dream_share_one_runtime_and_data_plane(
     // delayed event projection cannot reverse `terminated` to `idle`; C8 the sole
     // lifecycle supervisor composes its complete recovery cycle on the repository's
     // production-equivalent composed-test runtime -> E8 the cycle reaches terminal
-    // state without exhausting the explicitly provisioned worker stack.
+    // state without exhausting the explicitly provisioned worker stack;
+    // C9 the auxiliary Session's hot Namespace Hand is still bound at archive
+    // -> E9 the exact owner stops it before quiescence observation and Dream
+    // publishes terminal only after the cleanup receipt. A cold caller without
+    // that owner must keep waiting, never signal a predecessor by path alone.
     // Decision rule R1 covers the successful end-to-end combination of all nine
     // causes, including the late-feed ordering selected by the shared ephemeral
     // Runtime authority.

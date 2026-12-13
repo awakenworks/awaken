@@ -215,6 +215,21 @@ export function sessionHistoryQuery(qc: QueryClient, base: string, queryKey: rea
   };
 }
 
+/** An accepted input can remain unprocessed after its HTTP receipt while the
+ * aggregate still reads idle. Keep the same authoritative history query alive
+ * until that input settles; idle Sessions without work need no polling. */
+export function sessionHistoryRefetchInterval(
+  live: boolean,
+  sessionStatus: ManagedSessionStatus | undefined,
+  committed: readonly SessionEvent[] | undefined,
+): number | false {
+  if (live) return 5_000;
+  if (sessionStatus === "terminated") return false;
+  const runtime = projectManagedSessionRuntime(committed ?? []);
+  if (runtime.phase === "terminated" || runtime.phase === "deleted") return false;
+  return runtime.resolvingInputIds.size > 0 ? 5_000 : false;
+}
+
 export function useSessionLog(
   base: string,
   queryKey: readonly unknown[],
@@ -255,7 +270,7 @@ export function useSessionLog(
     // A receipt may seed this cache before mount. Its freshness is not evidence
     // that the complete ascending history has ever been observed.
     ...sessionHistoryQuery(qc, base, queryKey),
-    refetchInterval: live ? 5_000 : false,
+    refetchInterval: (query) => sessionHistoryRefetchInterval(live, sessionStatus, query.state.data),
   });
   const log = useMemo(() => events.data ?? [], [events.data]);
 

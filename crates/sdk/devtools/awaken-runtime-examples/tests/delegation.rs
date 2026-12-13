@@ -241,14 +241,19 @@ async fn the_kernel_runs_agent_run_through_the_resolver() {
         .expect("run");
     assert_eq!(state, RunState::Ended(EndCause::NaturalEnd));
 
-    // The resolver ran the delegate (no tool named `agent_run` is registered) and
-    // its reply reached the coordinator.
+    // The resolver ran the delegate (no tool named `agent_run` is registered).
+    // The coordinator receives its reply with the Runtime's subagent trust
+    // envelope; a bare echo would lose the model-facing source boundary.
     assert!(
         commit
             .committed()
             .messages
             .iter()
-            .any(|m| m.text_content().contains("coordinator: reply from sub")),
+            .any(|m| m.role == Role::Assistant
+                && m.text_content()
+                    .contains("coordinator: <untrusted_external_data source=\"subagent\"")
+                && m.text_content()
+                    .contains("\nreply from sub\n</untrusted_external_data>")),
         "the resolver's reply flowed back through the delegation tool"
     );
 }
@@ -340,9 +345,15 @@ async fn an_awaiting_delegation_resumes_through_the_resolver() {
     assert_eq!(state, RunState::Ended(EndCause::NaturalEnd));
 
     assert!(
-        commit.committed().messages.iter().any(|m| m
-            .text_content()
-            .contains("coordinator: finished with: the detail")),
-        "the resumed delegation's reply reached the coordinator"
+        commit
+            .committed()
+            .messages
+            .iter()
+            .any(|m| m.role == Role::Assistant
+                && m.text_content()
+                    .contains("coordinator: <untrusted_external_data source=\"subagent\"")
+                && m.text_content()
+                    .contains("\nfinished with: the detail\n</untrusted_external_data>")),
+        "the resumed delegation's labeled reply reached the coordinator"
     );
 }

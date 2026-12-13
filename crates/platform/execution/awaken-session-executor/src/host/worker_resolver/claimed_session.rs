@@ -221,14 +221,14 @@ mod tests {
 
     #[test]
     fn claimed_session_control_uses_the_contract_disposition() {
-        // Cause/effect graph: C1 temporary Work-slot backpressure, C2 a
-        // retryable dependency failure, and C3 durable terminal Session truth.
-        // Effects: E1 defer, E2 relinquish through Execution, and E3 absorb the
-        // Run. In particular C3 must never enter the claim/relinquish hot loop.
+        // Cause/effect graph: C1 temporary Work-slot pressure or a foreign
+        // realization owner, C2 retryable conflict/dependency failure, and C3
+        // durable terminal Session truth. E1 defers without spending the Run
+        // budget; E2 relinquishes through Execution; E3 absorbs the Run.
         //
         // | Rule | Control cause | durable Dispatch effect |
-        // | R1 | NotReady | ResolutionNotReady |
-        // | R2 | stale/conflict/unavailable | Execution |
+        // | R1 | NotReady/stale owner | ResolutionNotReady |
+        // | R2 | conflict/unavailable | Execution |
         // | R3 | not-found/retired/terminal/invalid | TerminalResolution |
         let cases = [
             (
@@ -237,9 +237,9 @@ mod tests {
                 "resolution_not_ready",
             ),
             (
-                "R2 stale",
+                "R1 stale owner",
                 awaken_session_execution_contract::SessionRealizationControlFailure::StaleOwnership,
-                "execution",
+                "resolution_not_ready",
             ),
             (
                 "R2 conflict",

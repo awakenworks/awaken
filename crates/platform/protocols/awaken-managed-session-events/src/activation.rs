@@ -22,8 +22,13 @@ use crate::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActivationFailureProjection {
     NotFailed,
+    /// A sourced Run has not committed terminal truth, or accepted User work
+    /// still owns an unresolved batch/activity. Publishing the parent error
+    /// now would put a later Run fact before an already-visible frontier.
     AwaitingSourceRun,
-    Ready { error: Option<DerivedSessionEvent> },
+    Ready {
+        error: Option<DerivedSessionEvent>,
+    },
 }
 
 /// Derive the terminal projection from one durable Session root and accepted
@@ -40,6 +45,15 @@ pub fn activation_failure_projection(
         return Ok(ActivationFailureProjection::NotFailed);
     }
     let source = persisted.realization_progress().failure_source_run_id();
+    // An unsourced preparation failure can race an already accepted User
+    // batch. Keep the original parent error private until that exact work is
+    // processed and its activity closes; otherwise its later Run lifecycle
+    // would be inserted before the previously published parent terminal.
+    if source.is_none()
+        && (persisted.has_incomplete_event_batches() || persisted.has_active_activities())
+    {
+        return Ok(ActivationFailureProjection::AwaitingSourceRun);
+    }
     let source_terminal = source.and_then(|run_id| {
         lifecycle
             .iter()

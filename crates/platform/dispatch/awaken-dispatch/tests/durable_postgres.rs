@@ -365,6 +365,28 @@ async fn hold_dispatch_thread(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, th
         .bind(thread).execute(&mut **tx).await.unwrap();
 }
 
+async fn wait_for_exact_postgres_lock(pool: &sqlx::PgPool, pids: &[i32], reason: &str) {
+    // The backend's Lock wait is a database fact, not a task-start signal.
+    // Both row-race tests use this owner so their release barrier cannot drift.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE pid = ANY($1) AND wait_event_type = 'Lock'",
+        )
+        .bind(pids.to_vec())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting == pids.len() as i64 {
+            return;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{reason}");
+        // awaken-allow(wait): the exact backend pids must reach the row lock;
+        // the deadline rejects an absent waiter.
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn postgres_pending_mutations_lock_revision_before_effect_and_preserve_exhaustion() {
     // Cause/effect graph: P1 a third transaction holds this exact pending row;
@@ -439,22 +461,12 @@ async fn postgres_pending_mutations_lock_revision_before_effect_and_preserve_exh
                     .await
             }
         });
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let waiting: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_stat_activity WHERE pid = ANY($1) AND wait_event_type = 'Lock'",
-            ).bind(vec![left_pid, right_pid]).fetch_one(&pool).await.unwrap();
-            if waiting == 2 {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "P3 both exact replica backend pids must reach row-lock wait"
-            );
-            // awaken-allow(wait): wait for the two exact PostgreSQL backend pids to
-            // report their row-lock wait; the deadline above rejects expiry.
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        wait_for_exact_postgres_lock(
+            &pool,
+            &[left_pid, right_pid],
+            "P3 both exact replica backend pids must reach row-lock wait",
+        )
+        .await;
         holder.commit().await.unwrap();
         let (edited, changed) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             (
@@ -953,6 +965,99 @@ async fn postgres_epoch_guard_prevents_reclaim_until_commit_returns() {
             .expect("reclaim after the guard releases"),
     };
     assert_eq!(reclaimed.lease.epoch(), lease.epoch() + 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_claim_guard_retries_snapshot_conflict_before_checkpoint_read() {
+    use awaken_dispatch_contract::DispatchCommitAuthority as _;
+
+    // Cause/effect table: C1 a current running claim and a separate writer
+    // holding its row; C2 the guard's repeatable-read SELECT waits for that
+    // row; C3 the writer commits a new tuple with the same claim facts.
+    // R1=C1+C2+C3 -> SQLSTATE 40001 on the first read-only lock, then one
+    // fresh transaction returns the same guard. R2=wrong epoch -> fenced,
+    // without a retry granting authority. R3=closed pool -> Unavailable;
+    // a persistent source failure never becomes a fabricated absent result.
+    const SCHEMA: &str = "t_pg_claim_guard_snapshot_retry";
+    let Some(pool) = harness::schema_pool(SCHEMA).await else {
+        return;
+    };
+    let store = PostgresDispatchStore::with_pool(pool.clone())
+        .await
+        .unwrap();
+    store
+        .enqueue(RunDispatch::new(activation("snapshot-retry")))
+        .await
+        .unwrap();
+    let claim = RunClaim::from(
+        &store
+            .claim("retry-owner", 60_000, &Default::default())
+            .await
+            .unwrap()
+            .unwrap()
+            .lease,
+    );
+    let guard_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&harness::database_url_in_schema(SCHEMA))
+        .await
+        .unwrap();
+    let guard_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&guard_pool)
+        .await
+        .unwrap();
+    let guarded_store = Arc::new(
+        PostgresDispatchStore::with_pool(guard_pool.clone())
+            .await
+            .unwrap(),
+    );
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT lease_epoch FROM runtime_dispatch WHERE run_id = $1 FOR UPDATE")
+        .bind(&claim.run_id.0)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let retrying_store = guarded_store.clone();
+    let retrying_claim = claim.clone();
+    let pending =
+        tokio::spawn(async move { retrying_store.lock_commit_epoch(&retrying_claim).await });
+    wait_for_exact_postgres_lock(&pool, &[guard_pid], "C2 lock wait reached").await;
+    sqlx::query("UPDATE runtime_dispatch SET lease_until = lease_until WHERE run_id = $1")
+        .bind(&claim.run_id.0)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    holder.commit().await.unwrap();
+    let guard = tokio::time::timeout(std::time::Duration::from_secs(10), pending)
+        .await
+        .expect("R1 exact claim retry finishes")
+        .unwrap()
+        .unwrap()
+        .expect("R1 current claim remains guarded");
+    guard.release().await.unwrap();
+
+    let mut stale = claim.clone();
+    stale.epoch = awaken_lease_contract::fence::Epoch::from_persisted(stale.epoch)
+        .and_then(awaken_lease_contract::fence::Epoch::next)
+        .unwrap()
+        .get();
+    assert!(
+        guarded_store
+            .lock_commit_epoch(&stale)
+            .await
+            .unwrap()
+            .is_none(),
+        "R2 stale generation is fenced"
+    );
+    guard_pool.close().await;
+    assert!(
+        matches!(
+            guarded_store.lock_commit_epoch(&claim).await,
+            Err(awaken_dispatch::DispatchError::Unavailable(_))
+        ),
+        "R3 persistent source failure stays unavailable"
+    );
+    pool.close().await;
 }
 
 fn pending(message_id: &str, correlation: &str, allow: bool) -> PendingInput {

@@ -355,7 +355,18 @@ test("a selected conversation snapshot is immutable and message attachments surv
   await expect(page.getByRole("button", { name: "Send", exact: true })).toBeDisabled();
   // Wait for settled canonical admission, without sending another message.
   await expect.poll(async () => (await (await request.get(await workspaceApiPath(request, `/v1/sessions/${target.session.id}`), { headers: MANAGED_HEADERS })).json()).status, { timeout: 45_000 }).toBe("idle");
+  // DT-PROFILE S2: an idle aggregate without the original processed Event is
+  // not a second-turn permit. Wait for both the exact input receipt and its
+  // later idle Event, then require the browser's canonical admission to open.
+  await expect.poll(async () => {
+    const response = await request.get(await workspaceApiPath(request, `/v1/sessions/${target.session.id}/events`), { headers: MANAGED_HEADERS });
+    const events = (await response.json()).data as Array<{ id: string; type: string; processed_at?: string | null }>;
+    const input = events.findIndex((event) => event.type === "user.message");
+    return input >= 0 && Boolean(events[input].processed_at)
+      && events.slice(input + 1).some((event) => event.type === "session.status_idle");
+  }, { timeout: 45_000, intervals: [1000, 5000, 10000] }).toBe(true);
   await composer.fill("Thanks. Keep this as a draft plan.");
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled({ timeout: 45_000 });
   await page.getByRole("button", { name: "Send", exact: true }).click();
   await expect.poll(async () => {
     const response = await request.get(await workspaceApiPath(request, `/v1/sessions/${target.session.id}/events`), { headers: MANAGED_HEADERS });

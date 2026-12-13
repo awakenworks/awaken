@@ -231,7 +231,6 @@ const toolBatch = (tools) => ({ tools });
 // choreography. `send_message` returns only an admission receipt; the child
 // Agent's eventual response is projected independently on its Thread.
 function managedCoordinationReply(parsed, agentId, message) {
-  if (!hasTool(parsed, 'list_agents') || !hasTool(parsed, 'send_message')) return null;
   // A completed child is delivered to the coordinator as a later internal User
   // message. The Anthropic wire shape does not retain Awaken's typed Message id,
   // so this fake-provider port recognizes the stable text envelope produced by
@@ -240,6 +239,9 @@ function managedCoordinationReply(parsed, agentId, message) {
   if (unwrapIsolationEnvelope(lastUserText(parsed)).startsWith('Message from agent ')) {
     return text('coordination completed from child report');
   }
+  // A recovered report Run may carry no delegation tools. The report itself
+  // is the terminal input; only a new delegation needs both tool capabilities.
+  if (!hasTool(parsed, 'list_agents') || !hasTool(parsed, 'send_message')) return null;
   const results = currentRunToolResults(parsed);
   const runOrdinal = userMessages(parsed).length;
   if (results.length === 0) return tool(`list-agents-${runOrdinal}`, 'list_agents', {});

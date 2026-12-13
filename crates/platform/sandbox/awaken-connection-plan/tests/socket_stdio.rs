@@ -6,7 +6,10 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn socket(label: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("awaken-socket-{}-{label}.sock", std::process::id()))
+    // A full-gate TMPDIR can exceed Unix's socket-path limit before the owned
+    // leaf is appended. These tests own only a short rendezvous entry; the
+    // SocketEntry guard removes that exact inode after each attempt.
+    std::path::Path::new("/tmp").join(format!("awaken-socket-{}-{label}.sock", std::process::id()))
 }
 
 #[tokio::test]
@@ -15,6 +18,9 @@ async fn attached_channel_and_local_clients_preserve_independent_half_closes() {
     // identical protocol IDs. R2 one EOF drains only its own response, leaving
     // the listener and other client alive. R3 a later connection works on the
     // same socket; only physical Host closure ends the listener and unlinks it.
+    // Fixture constraint: a long full-gate TMPDIR cannot turn R1-R3 into an
+    // early-EOF path-length refusal before READY; the short socket root keeps
+    // the real Unix listener under the kernel path limit.
     let path = socket("roundtrip");
     let (mut host, physical) = tokio::io::duplex(4096);
     let (read, write) = tokio::io::split(physical);

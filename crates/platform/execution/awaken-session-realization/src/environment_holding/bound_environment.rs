@@ -403,6 +403,22 @@ impl EnvironmentHolding {
             .map(|retained| retained.environment().clone());
         let committed_candidate = retained
             .and_then(super::lifecycle::RetainedAdoptionEnvironment::into_committed_candidate);
+        if matches!(
+            mode,
+            BoundEnvironmentPreparationMode::Terminal
+                | BoundEnvironmentPreparationMode::TerminalDisposal
+        ) && let Some(environment) = resident.as_ref()
+        {
+            // The retained wrapper owns its Hand/process handles. Stop those
+            // exact hot participants before the physical observation requires
+            // quiescence; a cold caller has no wrapper and still waits for its
+            // predecessor instead of signaling an unowned process.
+            environment
+                .lifecycle()
+                .stop_bound_processes()
+                .await
+                .map_err(RealizationError::from)?;
+        }
         let observation = provider
             .adoption()
             .observe_effective(

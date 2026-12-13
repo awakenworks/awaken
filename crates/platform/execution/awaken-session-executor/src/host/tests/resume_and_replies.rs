@@ -348,10 +348,14 @@ async fn client_result_delivers_a_client_tool_result_and_ends_the_run() {
         .find(|m| m.role == Role::Assistant)
         .map(|m| block_text(&m.content))
         .unwrap_or_default();
-    assert_eq!(
-        reply, "result was sunny",
-        "the delivered client result reached the model's next inference"
+    // The model receives the client result inside the Runtime-owned untrusted
+    // envelope. The same result must remain readable without granting it
+    // instruction authority; a bare `result was sunny` would miss that fence.
+    assert!(
+        reply.starts_with("result was <untrusted_external_data source=\"client_tool\" tool=\"lookup\" status=\"ok\" trust=\"untrusted\">"),
+        "the delivered client result is labeled at inference: {reply}"
     );
+    assert!(reply.contains("\nsunny\n</untrusted_external_data>"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

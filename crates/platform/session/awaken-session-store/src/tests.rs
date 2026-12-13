@@ -2540,6 +2540,10 @@ async fn root_observation_replacement_table<R: awaken_session_application::Sessi
     repo: &R,
     prefix: &str,
 ) {
+    // Test the upper SQL BIGINT boundary with a representable fixture. u64::MAX
+    // is rejected by the real adapter before the observation decision table
+    // can reach any of its intended CAS or monotonicity rules.
+    const MAX_DB_MILLIS: u64 = i64::MAX as u64;
     let rows = [
         (None, None, Some(0), None, false),
         (Some(10), Some(10), None, Some(11), false),
@@ -2553,21 +2557,21 @@ async fn root_observation_replacement_table<R: awaken_session_application::Sessi
         (None, None, None, Some(0), true),
         (Some(0), Some(0), Some(0), Some(0), true),
         (
-            Some(u64::MAX),
-            Some(u64::MAX),
-            Some(u64::MAX),
-            Some(u64::MAX),
+            Some(MAX_DB_MILLIS),
+            Some(MAX_DB_MILLIS),
+            Some(MAX_DB_MILLIS),
+            Some(MAX_DB_MILLIS),
             true,
         ),
         (
-            Some(u64::MAX),
-            Some(u64::MAX),
-            Some(u64::MAX),
-            Some(u64::MAX - 1),
+            Some(MAX_DB_MILLIS),
+            Some(MAX_DB_MILLIS),
+            Some(MAX_DB_MILLIS),
+            Some(MAX_DB_MILLIS - 1),
             false,
         ),
         (Some(0), None, Some(0), Some(0), true),
-        (None, Some(u64::MAX), None, Some(u64::MAX), true),
+        (None, Some(MAX_DB_MILLIS), None, Some(MAX_DB_MILLIS), true),
         (None, Some(0), None, None, false),
         (Some(0), Some(0), Some(1), None, false),
     ];

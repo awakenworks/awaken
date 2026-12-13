@@ -13,6 +13,7 @@ import {
   mergeCommittedSessionCache,
   projectSessionLogPresentation,
   reconcileSessionSendResponse,
+  sessionHistoryRefetchInterval,
   sessionProjectionErrorKey,
 } from "./useSessionLog";
 
@@ -22,6 +23,30 @@ const idle = event({
   type: "session.status_idle",
   processed_at: "t0",
   stop_reason: { type: "end_turn" },
+});
+
+describe("idle Session history followup", () => {
+  it("polls an accepted unprocessed input until its committed settlement, then stops", () => {
+    // Causes: C1 the aggregate is live/idle/terminated; C2 a committed input
+    // is absent/unprocessed/processed; C3 Event phase is idle/terminal.
+    // Effects: E1 active Sessions poll; E2 an idle unprocessed input polls via
+    // the same history authority; E3 processed, absent or terminal stops.
+    // | Rule | Aggregate | Input | Event phase | Interval |
+    // | R1 | live | absent | idle | 5s |
+    // | R2 | idle | unprocessed | idle | 5s |
+    // | R3 | idle | processed/absent | idle | off |
+    // | R4 | terminated | unprocessed | idle | off |
+    // | R5 | idle | unprocessed | terminal | off |
+    const pending = event({ id: "current", type: "user.message", content: [{ type: "text", text: "task" }], processed_at: null });
+    const processed = event({ ...pending, processed_at: "t1" });
+    const terminal = event({ id: "done", type: "session.status_terminated", processed_at: "t2" });
+    expect(sessionHistoryRefetchInterval(true, "idle", [idle])).toBe(5_000);
+    expect(sessionHistoryRefetchInterval(false, "idle", [idle, pending])).toBe(5_000);
+    expect(sessionHistoryRefetchInterval(false, "idle", [idle, processed])).toBe(false);
+    expect(sessionHistoryRefetchInterval(false, "idle", [idle])).toBe(false);
+    expect(sessionHistoryRefetchInterval(false, "terminated", [idle, pending])).toBe(false);
+    expect(sessionHistoryRefetchInterval(false, "idle", [idle, pending, terminal])).toBe(false);
+  });
 });
 
 describe("Session Events tool-response transport ownership", () => {

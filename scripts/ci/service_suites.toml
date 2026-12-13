@@ -486,6 +486,7 @@ args = '''
 -p awaken-session-store --features test-support --test session_repo_conformance
 --require-case=sqlite_backend_conforms --require-case=postgres_backend_conforms
 --require-case=postgres_fixture_absence_and_configured_failure_are_distinct
+--require-case=failed_scheduled_run_and_pause_are_one_postgres_transaction
 -- --skip postgres_session_capacity_reference_and_indexed_observation --test-threads=1
 '''
 

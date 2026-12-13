@@ -2,6 +2,70 @@
 
 use super::*;
 
+#[test]
+fn unsourced_failure_waits_for_accepted_user_work_before_publishing_parent_error() {
+    // Causes: C1 an unsourced ActivationFailed root; C2 an accepted User batch
+    // is absent/pending/processed; C3 its activity is open/closed. Effects:
+    // E1 pending work withholds the parent terminal (no public prefix to move);
+    // E2 the closed batch/activity publishes the original classified cause.
+    // | Rule | Batch | Activity | Projection |
+    // | R1 | absent | closed | parent error |
+    // | R2 | pending | closed | await |
+    // | R3 | processed | open | await |
+    // | R4 | processed | closed | parent error |
+    let id = "unsourced-accepted-work";
+    let mut root = crate::state::tests::sample_persisted(id);
+    root.execution = awaken_session_contract::SessionExecutionState::ActivationFailed;
+    let mut encoded = serde_json::to_value(&root).unwrap();
+    encoded["realization_progress"]["last_error"] = "MCP authentication refused".into();
+    encoded["realization_progress"]["last_error_code"] = "mcp_authentication_failed".into();
+    root = serde_json::from_value(encoded).unwrap();
+    let project = |root: &awaken_session_contract::PersistedSession| {
+        awaken_managed_session_events::activation_failure_projection(root, &[]).unwrap()
+    };
+    assert!(
+        matches!(
+            project(&root),
+            awaken_managed_session_events::ActivationFailureProjection::Ready { error: Some(_) }
+        ),
+        "R1/E2"
+    );
+    let mut batch = awaken_session_contract::SessionEventBatch::compile(
+        &SessionId::from(id),
+        "accepted-before-failure",
+        vec![SessionEventInput::UserMessage {
+            content: vec![ContentBlock::text("task")],
+        }],
+    )
+    .unwrap();
+    batch.admitted_revision = awaken_session_types::SessionRevision(1);
+    root.event_batches.push(batch);
+    assert!(
+        matches!(
+            project(&root),
+            awaken_managed_session_events::ActivationFailureProjection::AwaitingSourceRun
+        ),
+        "R2/E1"
+    );
+    root.event_batches[0].events[0].processed = true;
+    root.active_activity_epochs.insert(1);
+    assert!(
+        matches!(
+            project(&root),
+            awaken_managed_session_events::ActivationFailureProjection::AwaitingSourceRun
+        ),
+        "R3/E1"
+    );
+    root.active_activity_epochs.clear();
+    assert!(
+        matches!(
+            project(&root),
+            awaken_managed_session_events::ActivationFailureProjection::Ready { error: Some(_) }
+        ),
+        "R4/E2"
+    );
+}
+
 #[tokio::test]
 async fn failed_terminal_times_survive_archive_and_cold_reconstruction() {
     // Causes: C1 durable ActivationFailed; C2 failure time known/unknown;

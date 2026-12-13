@@ -29,6 +29,10 @@ pub enum SessionRealizationControlFailure {
 
 /// Stable code preserving a Control deferral through the neutral Run boundary.
 pub const SESSION_REALIZATION_NOT_READY_CODE: &str = "session_realization_not_ready";
+/// Exact stale realization lease: the physical claimant stops, while its Run
+/// waits for the current lease holder without losing a failed-attempt budget.
+pub(crate) const SESSION_REALIZATION_STALE_OWNERSHIP_CODE: &str =
+    "session_realization_stale_ownership";
 
 /// Stable effect class for one Control failure at a Worker/Run boundary.
 ///
@@ -45,8 +49,10 @@ impl SessionRealizationControlFailure {
     #[must_use]
     pub const fn disposition(&self) -> SessionRealizationControlDisposition {
         match self {
-            Self::NotReady => SessionRealizationControlDisposition::NotReady,
-            Self::StaleOwnership | Self::Conflict | Self::Unavailable(_) => {
+            // A different live owner has the lease. No new physical attempt
+            // began, so waiting for that owner must not spend the Run budget.
+            Self::NotReady | Self::StaleOwnership => SessionRealizationControlDisposition::NotReady,
+            Self::Conflict | Self::Unavailable(_) => {
                 SessionRealizationControlDisposition::Retryable
             }
             Self::NotFound
@@ -98,7 +104,11 @@ impl From<SessionRealizationControlFailure> for awaken_runtime_contract::runs::R
             C::NotReady => {
                 Self::unavailable_classified(SESSION_REALIZATION_NOT_READY_CODE, error.to_string())
             }
-            C::StaleOwnership | C::Conflict => Self::conflict(error.to_string()),
+            C::StaleOwnership => Self::conflict_classified(
+                SESSION_REALIZATION_STALE_OWNERSHIP_CODE,
+                error.to_string(),
+            ),
+            C::Conflict => Self::conflict(error.to_string()),
             C::NotFound => Self::bad_request_classified("not_found", error.to_string()),
             C::Retired | C::Terminal => Self::bad_request(error.to_string()),
             C::Invalid(message) => Self::bad_request(message),
@@ -177,15 +187,15 @@ mod tests {
 
     #[test]
     fn realization_control_failures_round_trip_without_semantic_loss() {
-        // Cause/effect graph: C1 transient backpressure, C2 retryable authority
-        // or dependency failure, and C3 an absent/terminal/invalid aggregate.
-        // Effects: E1 defer without crash accounting, E2 relinquish for the
-        // existing retry path, and E3 absorb the Run instead of hot-looping.
+        // Cause/effect graph: C1 transient backpressure or a foreign live
+        // owner, C2 retryable conflict/dependency failure, and C3 an
+        // absent/terminal/invalid aggregate. E1 defers without spending the
+        // Run budget; E2 spends one failed attempt; E3 absorbs the Run.
         // Every cause also round-trips over the existing typed transport.
         //
         // | Rule | cause | disposition | current owner disproved |
         // | T1 | not ready | NotReady | no |
-        // | T2a | stale | Retryable | yes |
+        // | T1b | stale owner | NotReady | yes |
         // | T2b | conflict/unavailable | Retryable | no |
         // | T3 | not found/retired/terminal/invalid/internal | Terminal | yes |
         for (rule, failure, disposition, owner_disproved) in [
@@ -214,9 +224,9 @@ mod tests {
                 true,
             ),
             (
-                "T2a stale",
+                "T1b stale owner",
                 SessionRealizationControlFailure::StaleOwnership,
-                SessionRealizationControlDisposition::Retryable,
+                SessionRealizationControlDisposition::NotReady,
                 true,
             ),
             (
@@ -378,8 +388,8 @@ mod tests {
     #[test]
     fn begin_rejections_keep_the_failure_the_application_returned() {
         // R1 the Environment gate keeps its own projection; R2 a live foreign
-        // owner => StaleOwnership (retryable); R3 an invalid claim keeps its
-        // exact message; R4 a failed command on the candidate => Unavailable
+        // owner => StaleOwnership (deferred until replacement); R3 an invalid
+        // claim keeps its exact message; R4 a failed command => Unavailable
         // carrying the command's own message; R5 a lease-generation integrity
         // failure => Internal: terminal for every Worker and its Run
         // projection, never retried, with the stable integrity code.
@@ -533,9 +543,11 @@ mod exhaustive {
             // The oracle is derived from the variant selector, not from
             // `failure.disposition()`: changing the production table cannot
             // change the expected result at the same time.
+            // C1 NotReady or a live foreign owner keeps the claim budget;
+            // C2 conflict/unavailable spends it; C3 all other causes absorb.
             let expected = match selector {
-                1 => SessionRealizationControlDisposition::NotReady,
-                4 | 5 | 7 => SessionRealizationControlDisposition::Retryable,
+                1 | 4 => SessionRealizationControlDisposition::NotReady,
+                5 | 7 => SessionRealizationControlDisposition::Retryable,
                 _ => SessionRealizationControlDisposition::Terminal,
             };
             assert_eq!(failure(selector).disposition(), expected, "{selector}");

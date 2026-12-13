@@ -6,6 +6,15 @@ use http_body_util::BodyExt;
 use serde_json::Value;
 use tower::ServiceExt;
 
+/// The scripted model echoes a client-executed tool result. Its answer proves
+/// the exact value arrived while retaining the Runtime's model-facing trust
+/// label; accepting bare `got: 42` would miss a lost envelope.
+#[allow(dead_code)] // This shared module is compiled by integration binaries without client tools.
+pub(crate) fn labeled_client_answer(text: &str) -> bool {
+    text.starts_with("got: <untrusted_external_data source=\"client_tool\" tool=\"submit_answer\" status=\"ok\" trust=\"untrusted\">")
+        && text.contains("\n42\n</untrusted_external_data>")
+}
+
 /// Wait for one read-only Managed event projection without becoming another
 /// execution driver. The settle condition is the caller's `DurableFact` -- a
 /// committed value, never "an Event arrived" -- and `refinement` only narrows

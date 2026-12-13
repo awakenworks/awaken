@@ -60,7 +60,7 @@ pub(super) async fn assert_renewal_failure_classes(
         (C::NotReady, D::NotReady, false),
         (C::Retired, D::Terminal, true),
         (C::Terminal, D::Terminal, true),
-        (C::StaleOwnership, D::Retryable, true),
+        (C::StaleOwnership, D::NotReady, true),
         (C::Conflict, D::Retryable, false),
         (C::Invalid(detail.into()), D::Terminal, true),
         (C::Unavailable(detail.into()), D::Retryable, false),

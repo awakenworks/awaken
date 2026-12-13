@@ -44,7 +44,15 @@ impl MemoryBindingCompiler {
                 .snapshots()
                 .snapshot_heads(reference)
                 .await
-                .map_err(|error| RunError::bad_request(error.to_string()))?;
+                .map_err(|error| match error {
+                    awaken_resource_contract::MemErr::AuthorityStale => {
+                        RunError::unavailable_classified(
+                            awaken_session_execution_contract::SESSION_REALIZATION_NOT_READY_CODE,
+                            "Memory Resource authority retired before snapshot preparation",
+                        )
+                    }
+                    error => RunError::bad_request(error.to_string()),
+                })?;
         }
         let handle = Arc::new(crate::PlatformMemoryHandle::from_roles(
             self.memory.clone(),

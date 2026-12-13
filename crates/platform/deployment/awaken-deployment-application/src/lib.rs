@@ -698,9 +698,6 @@ impl DeploymentApplication {
                 self.clock.now_ms(),
             )
         });
-        self.persist_run(run_id, &run, lifecycle).await?;
-        self.runs.lock()?.insert(run_id.to_string(), run.clone());
-
         if matches!(run.trigger, DeploymentTrigger::Schedule { .. })
             && let Some(error) = run
                 .error
@@ -718,19 +715,42 @@ impl DeploymentApplication {
             deployment.updated_at = timestamp(self.clock.now_ms());
             let expected_revision = deployment.revision;
             deployment.revision = next_revision(expected_revision)?;
-            apply_write_outcome(
-                self.persist_deployment(
+            // The original pending Run and Deployment revision are the one
+            // recovery boundary. A CAS loss leaves both durable rows pending;
+            // the next tick reuses this Run id instead of exposing a failed
+            // Run while future scheduled fires remain active.
+            if let Some(repository) = &self.repository {
+                let pause_fact = lifecycle_fact(
+                    format!(
+                        "deployment:{}:deployment.paused:{}",
+                        run.deployment_id, deployment.revision
+                    ),
                     &run.deployment_id,
-                    &deployment,
-                    Some(expected_revision),
+                    &run.workspace_id,
                     "deployment.paused",
-                )
-                .await?,
-                self.scheduled_limit,
-            )?;
+                    self.clock.now_ms(),
+                );
+                apply_write_outcome(
+                    repository
+                        .finish_failed_scheduled_run(
+                            stored_run(run_id, &run)?,
+                            stored_deployment(&run.deployment_id, &deployment)?,
+                            expected_revision,
+                            lifecycle.expect("scheduled Run has a lifecycle fact"),
+                            pause_fact,
+                        )
+                        .await?,
+                    self.scheduled_limit,
+                )?;
+                self.notify_lifecycle();
+            }
+            self.runs.lock()?.insert(run_id.to_string(), run.clone());
             self.deployments
                 .lock()?
                 .insert(run.deployment_id.clone(), deployment);
+        } else {
+            self.persist_run(run_id, &run, lifecycle).await?;
+            self.runs.lock()?.insert(run_id.to_string(), run.clone());
         }
         Ok(DeploymentRunView {
             id: run_id.to_string(),
@@ -1401,6 +1421,181 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poisoned| panic!("{poisoned}"))
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_scheduled_run_and_pause_share_one_durable_cas() {
+        // Cause/effect table: C1 a pending scheduled Run has an exact id;
+        // C2 another writer advances the Deployment revision before failure
+        // completion; C3 recovery replays that same pending id; C4 an operator
+        // later unpauses. Effects: E1 C1+C2 leaves both durable rows pending /
+        // active and publishes neither terminal fact; E2 C1+C3 atomically
+        // commits one failed Run, the error pause and both facts; E3 C4 keeps
+        // the old terminal Run from re-pausing the Deployment. No Session or
+        // second scheduled occurrence is admitted by this test.
+        let path =
+            std::env::temp_dir().join(format!("deployment-pause-{}.db", uuid::Uuid::new_v4()));
+        let repository = Arc::new(
+            awaken_session_store::SqliteManagedSessionRepository::open(&path.to_string_lossy())
+                .await
+                .unwrap(),
+        );
+        let application =
+            DeploymentApplication::from_repository(repository.clone(), awaken_time::system_clock())
+                .await
+                .unwrap();
+        let deployment = application.create(command(true)).await.unwrap();
+        let run_id = "drun-atomic-failure";
+        let pending = DeploymentRunRecord {
+            created_at: timestamp(now_ms()),
+            deployment_id: deployment.id.clone(),
+            workspace_id: "workspace-a".into(),
+            agent: deployment.record.agent.clone(),
+            trigger: DeploymentTrigger::Schedule {
+                scheduled_at: timestamp(now_ms()),
+            },
+            session_id: None,
+            error: None,
+        };
+        repository
+            .upsert_deployment_run(
+                DeploymentRunView {
+                    id: run_id.into(),
+                    record: pending.clone(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        application.refresh().await.unwrap();
+        let original = application
+            .get("workspace-a", &deployment.id)
+            .await
+            .unwrap()
+            .record;
+        let mut advanced = original.clone();
+        advanced.revision = next_revision(original.revision).unwrap();
+        advanced.next_fire_ms = Some(now_ms() + 3_600_000);
+        assert_eq!(
+            repository
+                .write_deployment(
+                    stored_deployment(&deployment.id, &advanced).unwrap(),
+                    Some(original.revision),
+                    DEFAULT_SCHEDULED_LIMIT,
+                    None,
+                )
+                .await
+                .unwrap(),
+            DeploymentWriteOutcome::Applied
+        );
+        let failure = DeploymentRunFailure::AgentArchivedError {
+            message: "archived referenced subagent".into(),
+        };
+        application.bind_launcher(Arc::new(OutcomeLauncher {
+            outcome: DeploymentLaunchOutcome::Failed {
+                error: failure.clone(),
+            },
+            calls: Arc::new(AtomicUsize::new(0)),
+        }));
+        let launch = launch_for(&original, &deployment.id, run_id, &pending.trigger);
+        assert!(
+            matches!(
+                application.launch_run(run_id, launch).await,
+                Err(DeploymentApplicationError::Conflict(_))
+            ),
+            "E1 stale CAS refuses both terminal writes"
+        );
+        let recovered =
+            DeploymentApplication::from_repository(repository.clone(), awaken_time::system_clock())
+                .await
+                .unwrap();
+        assert_eq!(
+            recovered
+                .get_run("workspace-a", run_id)
+                .await
+                .unwrap()
+                .record
+                .error,
+            None,
+            "E1 pending Run"
+        );
+        assert_eq!(
+            recovered
+                .get("workspace-a", &deployment.id)
+                .await
+                .unwrap()
+                .record
+                .status,
+            DeploymentStatus::Active,
+            "E1 no auto-pause without the failed Run"
+        );
+        let before =
+            awaken_session_contract::LifecycleOutbox::pending_lifecycle(repository.as_ref())
+                .await
+                .unwrap();
+        assert!(
+            !before
+                .iter()
+                .any(|fact| fact.event_type == "deployment_run.failed"
+                    || fact.event_type == "deployment.paused"),
+            "E1 neither terminal fact escaped"
+        );
+        recovered.bind_launcher(Arc::new(OutcomeLauncher {
+            outcome: DeploymentLaunchOutcome::Failed {
+                error: failure.clone(),
+            },
+            calls: Arc::new(AtomicUsize::new(0)),
+        }));
+        let completed = recovered.tick_and_launch(now_ms()).await.unwrap();
+        assert_eq!(completed.len(), 1, "E2 same pending Run completed");
+        assert_eq!(completed[0].id, run_id, "E2 original Run identity");
+        assert_eq!(completed[0].record.error, Some(failure), "E2 exact error");
+        let paused = recovered.get("workspace-a", &deployment.id).await.unwrap();
+        assert_eq!(
+            paused.record.status,
+            DeploymentStatus::Paused,
+            "E2 pause commits with Run"
+        );
+        assert_eq!(
+            paused.record.paused_reason,
+            Some(DeploymentPauseReason::Error {
+                error: DeploymentPauseError::AgentArchivedError
+            }),
+            "E2 exact pause reason"
+        );
+        let facts =
+            awaken_session_contract::LifecycleOutbox::pending_lifecycle(repository.as_ref())
+                .await
+                .unwrap();
+        for event in ["deployment_run.failed", "deployment.paused"] {
+            assert_eq!(
+                facts.iter().filter(|fact| fact.event_type == event).count(),
+                1,
+                "E2 one {event} fact"
+            );
+        }
+        recovered
+            .unpause("workspace-a", &deployment.id)
+            .await
+            .unwrap();
+        assert!(
+            recovered
+                .tick_and_launch(now_ms())
+                .await
+                .unwrap()
+                .is_empty(),
+            "E3 no old Run replay"
+        );
+        assert_eq!(
+            recovered
+                .get("workspace-a", &deployment.id)
+                .await
+                .unwrap()
+                .record
+                .status,
+            DeploymentStatus::Active,
+            "E3 operator unpause remains authoritative"
         );
     }
 

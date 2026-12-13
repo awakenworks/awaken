@@ -161,6 +161,22 @@ async fn capabilities_are_workdir_and_not_tool_transparent() {
     assert!(!caps.enforced_readonly);
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_workdir_does_not_publish_a_linux_process_binding() {
+    // Causes: C1 the Workdir Sandbox exists on Windows; C2 its realization
+    // has no Linux scoped execution owner. Effect: no controlled process
+    // binding is advertised. R1=C1+C2 -> None; returning a synthetic binding
+    // would let a caller mistake a Workdir process for a fenced Linux scope.
+    let root = tempfile::tempdir().unwrap();
+    let provider = LocalProvider::new(root.path());
+    let sandbox = provider
+        .create_sandbox(&spec("windows-binding"))
+        .await
+        .unwrap();
+    assert!(sandbox.controlled_process_binding().is_none());
+}
+
 #[tokio::test]
 async fn spawn_agent_yields_a_duplex_channel_to_the_process() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

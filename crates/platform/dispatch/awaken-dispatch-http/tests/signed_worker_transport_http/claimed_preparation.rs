@@ -252,8 +252,8 @@ pub(super) async fn verify_preparation_floor_over_signed_http(
             if rule == "cancelled" {
                 assert_eq!(
                     error.disposition(),
-                    SessionRealizationControlDisposition::Retryable,
-                    "H1 original stale-ownership disposition"
+                    SessionRealizationControlDisposition::NotReady,
+                    "H1 stale realization waits without spending the Run budget"
                 );
             }
             // This is the fixture's original physical acknowledgment, after

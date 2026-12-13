@@ -153,6 +153,20 @@ impl awaken_deployment_contract::DeploymentRepository for RefuseRecovery {
         self.attempted()
     }
 
+    async fn finish_failed_scheduled_run(
+        &self,
+        _run: awaken_deployment_contract::DeploymentRunView,
+        _deployment: awaken_deployment_contract::DeploymentView,
+        _expected_deployment_revision: u64,
+        _run_lifecycle: awaken_deployment_contract::DeploymentLifecycleFact,
+        _pause_lifecycle: awaken_deployment_contract::DeploymentLifecycleFact,
+    ) -> Result<
+        awaken_deployment_contract::DeploymentWriteOutcome,
+        awaken_deployment_contract::DeploymentRepositoryError,
+    > {
+        self.attempted()
+    }
+
     async fn claim_scheduled_run(
         &self,
         _claim_id: &str,

@@ -227,6 +227,7 @@ impl From<awaken_resource_contract::MemErr> for SandboxError {
             M::NotFound(_) => Self::NotFound(detail),
             M::Conflict { .. } | M::PathConflict(_) => Self::Conflict(detail),
             M::InvalidPath(_) | M::TooLarge | M::AtCapacity => Self::Invalid(detail),
+            M::AuthorityStale => Self::NotReady(detail),
             M::Storage(cause) => Self::backend("memory store", cause),
         }
     }
@@ -235,6 +236,18 @@ impl From<awaken_resource_contract::MemErr> for SandboxError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_memory_authority_defers_without_granting_a_mount() {
+        // Causes: C1 the Resource authority rejected a snapshot before bytes
+        // were read; C2 a later attempt may have a fresh Session lease. Effect:
+        // C1 maps to the existing transient NotReady class, never a successful
+        // mount or a permanent Memory content conflict. This is the only
+        // Sandbox projection of the typed stale-authority result.
+        let error = SandboxError::from(awaken_resource_contract::MemErr::AuthorityStale);
+        assert!(matches!(error, SandboxError::NotReady(_)));
+        assert_eq!(error.disposition(), Disposition::Transient);
+    }
     use crate::{RepositoryPublicationExpectation, SandboxEffectFence, SecretWritebackEffect};
 
     fn class(error: &SandboxError) -> &'static str {

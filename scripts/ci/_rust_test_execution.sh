@@ -5,18 +5,16 @@
 source "$(dirname "${BASH_SOURCE[0]}")/_deadline.sh"
 
 run_required_rust_tests() (
-  local evidence evidence_native budget build_budget status=0
+  local evidence native_evidence budget build_budget status=0
   budget="${AWAKEN_REQUIRED_TEST_TIMEOUT_SECONDS:-600}"
   [[ "$budget" =~ ^[1-9][0-9]*$ ]] || { echo "invalid required-test budget" >&2; exit 2; }
   build_budget="${AWAKEN_REQUIRED_TEST_BUILD_TIMEOUT_SECONDS:-3600}"
   [[ "$build_budget" =~ ^[1-9][0-9]*$ ]] || { echo "invalid required-build budget" >&2; exit 2; }
   mkdir -p "$CARGO_TARGET_DIR/test-timings"
   evidence=$(mktemp -d "$CARGO_TARGET_DIR/test-timings/rust-execution.XXXXXX") || exit 1
-  evidence_native="$evidence"
+  native_evidence=$evidence
   case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*)
-      evidence_native="$(cygpath -m "$evidence")"
-      ;;
+    MINGW*|MSYS*|CYGWIN*) native_evidence=$(cygpath -m "$evidence") || exit 1 ;;
   esac
   # A cold build gets its own budget, so it never spends the execution deadline;
   # a successful build is never counted as a test run.
@@ -29,7 +27,7 @@ run_required_rust_tests() (
   fi
   # A run the deadline kills keeps its receipt at status "running": it never qualifies.
   run_with_deadline --admit "$budget" python3 scripts/ci/nextest_execution.py run \
-    --evidence "$evidence_native" -- "$@" || status=$?
+    --evidence "$native_evidence" -- "$@" || status=$?
   [ "$status" -eq 0 ] || cat "$evidence/results.log" 2>/dev/null || true
   echo "execution evidence: $evidence"
   exit "$status"

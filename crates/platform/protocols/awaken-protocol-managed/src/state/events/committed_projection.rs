@@ -173,10 +173,9 @@ impl ManagedState {
             &activation_failure,
             awaken_managed_session_events::ActivationFailureProjection::AwaitingSourceRun
         ) {
-            // The Session failure precedes this claimed Run's terminal commit.
-            // Reuse the existing bounded source retry; publishing either the
-            // broader error or parent terminal now would withdraw or reorder
-            // an issued Event when the Run's exact failure arrives.
+            // A sourced Run or previously accepted User batch/activity can
+            // still append its terminal facts. Reuse the bounded source retry;
+            // publishing the parent terminal now would reorder issued Events.
             return Ok(publication::ProjectionRefreshBuild::Retry);
         }
         let validation_done = started.elapsed();

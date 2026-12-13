@@ -677,7 +677,13 @@ async fn memory_snapshot_and_writeback_are_exact_claim_and_cas_fenced() {
         )
         .await
         .unwrap();
-    assert!(client.snapshot_heads(&rw).await.is_err(), "M6");
+    assert!(
+        matches!(
+            client.snapshot_heads(&rw).await,
+            Err(MemErr::AuthorityStale)
+        ),
+        "M6 a settled Run cannot read Memory and returns an exact stale authority"
+    );
 }
 
 /// Session-realization Memory cause/effect graph: C1 the authenticated Worker
@@ -835,10 +841,7 @@ async fn realization_memory_is_read_only_and_fenced_by_worker_and_session_root()
         .snapshot_heads(&stale_reference)
         .await
         .expect_err("R2/E2 stale root generation");
-    assert!(
-        stale_error.to_string().contains("409"),
-        "R2/E2: {stale_error}"
-    );
+    assert!(matches!(stale_error, MemErr::AuthorityStale), "R2/E2");
 
     let foreign_client = HttpMemoryRepository::new(
         WorkerUpstream::new(format!("http://{address}")).with_worker_identity(

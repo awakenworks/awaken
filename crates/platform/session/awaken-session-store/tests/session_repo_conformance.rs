@@ -26,9 +26,13 @@
 //! The suite lives in `awaken_store_conformance::session_store`; this file only
 //! supplies the backends.
 
-use awaken_deployment_contract::{DeploymentRepository, DeploymentWriteOutcome};
+use awaken_deployment_contract::{
+    DeploymentLifecycleFact, DeploymentPauseError, DeploymentPauseReason, DeploymentRecord,
+    DeploymentRepository, DeploymentRunFailure, DeploymentRunRecord, DeploymentRunView,
+    DeploymentStatus, DeploymentTrigger, DeploymentView, DeploymentWriteOutcome,
+};
 use awaken_session_contract::LifecycleOutbox as _;
-use awaken_session_store::SqliteManagedSessionRepository;
+use awaken_session_store::{PostgresManagedSessionRepository, SqliteManagedSessionRepository};
 use awaken_store_conformance::session_store::*;
 use sqlx::Executor as _;
 use sqlx::postgres::PgPoolOptions;
@@ -116,6 +120,155 @@ async fn drop_postgres_schema(pool: &sqlx::PgPool, schema: &str) {
 async fn close_postgres_pool(pool: sqlx::PgPool, schema: &str) {
     drop_postgres_schema(&pool, schema).await;
     pool.close().await;
+}
+
+#[test]
+fn failed_scheduled_run_and_pause_are_one_postgres_transaction() {
+    // Causes: C1 one pending scheduled Run and active Deployment; C2 wrong
+    // expected revision; C3 exact expected revision. Effects: E1 C1+C2 leaves
+    // both rows and both lifecycle facts unchanged; E2 C1+C3 commits the
+    // failed Run, error pause and facts together. Constraint: the test owns an
+    // isolated live PostgreSQL schema; an in-memory or SQLite result cannot
+    // sign this backend's transaction boundary.
+    let Some(url) = awaken_reliability_testkit::postgres_fixture_url() else {
+        return;
+    };
+    block(async {
+        let (pool, schema) = owned_postgres_pool(&url, "deployment_pause").await;
+        let repository = PostgresManagedSessionRepository::with_pool(pool.clone())
+            .await
+            .unwrap();
+        let mut record: DeploymentRecord = serde_json::from_str(include_str!(
+            "fixtures/deployment-record-v0-managed-wire.json"
+        ))
+        .unwrap();
+        record.revision = 0;
+        record.status = DeploymentStatus::Active;
+        record.paused_reason = None;
+        let deployment = DeploymentView {
+            id: "depl_atomic_pause".into(),
+            record,
+        };
+        assert_eq!(
+            repository
+                .write_deployment(deployment.clone(), None, 10, None)
+                .await
+                .unwrap(),
+            DeploymentWriteOutcome::Applied
+        );
+        let pending = DeploymentRunView {
+            id: "drun_atomic_pause".into(),
+            record: DeploymentRunRecord {
+                created_at: "2026-12-13T00:00:00Z".into(),
+                deployment_id: deployment.id.clone(),
+                workspace_id: deployment.record.workspace_id.clone(),
+                agent: deployment.record.agent.clone(),
+                trigger: DeploymentTrigger::Schedule {
+                    scheduled_at: "2026-12-13T00:00:00Z".into(),
+                },
+                session_id: None,
+                error: None,
+            },
+        };
+        repository
+            .upsert_deployment_run(pending.clone(), None)
+            .await
+            .unwrap();
+        let mut failed = pending.clone();
+        failed.record.error = Some(DeploymentRunFailure::AgentArchivedError {
+            message: "referenced subagent archived".into(),
+        });
+        let mut paused = deployment.clone();
+        paused.record.status = DeploymentStatus::Paused;
+        paused.record.paused_reason = Some(DeploymentPauseReason::Error {
+            error: DeploymentPauseError::AgentArchivedError,
+        });
+        let run_fact = DeploymentLifecycleFact {
+            id: "run:atomic:failed".into(),
+            object_id: pending.id.clone(),
+            workspace_id: pending.record.workspace_id.clone(),
+            event_type: "deployment_run.failed".into(),
+            timestamp: 1_797_091_200,
+        };
+        let pause_fact = DeploymentLifecycleFact {
+            id: "deployment:atomic:paused".into(),
+            object_id: deployment.id.clone(),
+            workspace_id: deployment.record.workspace_id.clone(),
+            event_type: "deployment.paused".into(),
+            timestamp: 1_797_091_200,
+        };
+        let mut stale = paused.clone();
+        stale.record.revision = 2;
+        assert_eq!(
+            repository
+                .finish_failed_scheduled_run(
+                    failed.clone(),
+                    stale,
+                    1,
+                    run_fact.clone(),
+                    pause_fact.clone(),
+                )
+                .await
+                .unwrap(),
+            DeploymentWriteOutcome::Conflict,
+            "E1 stale CAS"
+        );
+        assert_eq!(
+            repository.deployments().await.unwrap()[0],
+            deployment,
+            "E1 active root unchanged"
+        );
+        assert_eq!(
+            repository.deployment_runs().await.unwrap()[0],
+            pending,
+            "E1 Run still pending"
+        );
+        assert!(
+            repository
+                .pending_lifecycle()
+                .await
+                .unwrap()
+                .iter()
+                .all(|fact| fact.event_type != "deployment_run.failed"
+                    && fact.event_type != "deployment.paused"),
+            "E1 no terminal lifecycle fact escaped"
+        );
+        paused.record.revision = 1;
+        assert_eq!(
+            repository
+                .finish_failed_scheduled_run(
+                    failed.clone(),
+                    paused.clone(),
+                    0,
+                    run_fact,
+                    pause_fact,
+                )
+                .await
+                .unwrap(),
+            DeploymentWriteOutcome::Applied,
+            "E2 atomic finish"
+        );
+        assert_eq!(
+            repository.deployments().await.unwrap()[0],
+            paused,
+            "E2 paused root"
+        );
+        assert_eq!(
+            repository.deployment_runs().await.unwrap()[0],
+            failed,
+            "E2 failed Run"
+        );
+        let facts = repository.pending_lifecycle().await.unwrap();
+        for event in ["deployment_run.failed", "deployment.paused"] {
+            assert_eq!(
+                facts.iter().filter(|fact| fact.event_type == event).count(),
+                1,
+                "E2 one {event}"
+            );
+        }
+        drop(repository);
+        close_postgres_pool(pool, &schema).await;
+    });
 }
 
 #[tokio::test]

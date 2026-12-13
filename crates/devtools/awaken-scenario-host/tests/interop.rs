@@ -57,7 +57,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use support::wait_for_session_events;
+use support::{labeled_client_answer, wait_for_session_events};
 
 /// POST/GET returning the raw response body as a string (SSE bodies are not JSON).
 async fn call(app: &Router, method: &str, uri: &str, body: Value) -> (StatusCode, String) {
@@ -182,9 +182,7 @@ fn assert_ai_sdk_result_precedes_answer(messages: &[Value], body: &str) {
                 && message["parts"].as_array().is_some_and(|parts| {
                     parts.iter().any(|part| {
                         part["type"] == "text"
-                            && part["text"]
-                                .as_str()
-                                .is_some_and(|text| text.contains("got: 42"))
+                            && part["text"].as_str().is_some_and(labeled_client_answer)
                     })
                 })
         })
@@ -309,7 +307,7 @@ async fn ai_sdk_awaits_then_managed_resumes_same_thread() {
     // Causes: C1 AI SDK commits client tool call c1 on one Managed-created
     // Thread; C2 Managed accepts the exact c1=42 result receipt on that Thread.
     // Effects: the lifecycle supervisor commits the result, resumes the Run, and
-    // AI SDK history shows output-available c1=42 before the `got: 42` answer.
+    // AI SDK history shows output-available c1=42 before the labeled answer.
     // Constraints/invariants: the POST receipt is acceptance, not completion;
     // one Thread transcript is the authority shared by both protocol adapters.
     // Decision rule: X2=C1 without C2 -> awaiting; X3=C1+C2 -> committed result
@@ -381,7 +379,7 @@ async fn ai_sdk_awaits_then_managed_resumes_same_thread() {
                 event["type"] == "agent.message"
                     && event["content"][0]["text"]
                         .as_str()
-                        .is_some_and(|text| text.contains("got: 42"))
+                        .is_some_and(labeled_client_answer)
             }) && events.iter().any(|event| {
                 event["type"] == "session.status_idle" && event["stop_reason"]["type"] == "end_turn"
             })
@@ -716,7 +714,7 @@ async fn ag_ui_awaits_then_managed_resumes_visible_via_ai_sdk() {
     // Causes: C1 AG-UI commits client tool call c1 on a Managed-created Thread;
     // C2 Managed accepts the exact c1=42 result receipt on that same Thread.
     // Effects: committed Managed projection reaches end_turn, then AI SDK history
-    // shows output-available c1=42 before the resumed `got: 42` answer.
+    // shows output-available c1=42 before the resumed, labeled answer.
     // Constraints/invariants: AG-UI, Managed, and AI SDK are wire projections of
     // one committed Thread; no adapter owns a parallel resume or history track.
     // Decision rule: X2=C1 without C2 -> awaiting; X3=C1+C2 -> result-before-answer
@@ -785,7 +783,7 @@ async fn ag_ui_awaits_then_managed_resumes_visible_via_ai_sdk() {
                 event["type"] == "agent.message"
                     && event["content"][0]["text"]
                         .as_str()
-                        .is_some_and(|text| text.contains("got: 42"))
+                        .is_some_and(labeled_client_answer)
             }) && events.iter().any(|event| {
                 event["type"] == "session.status_idle" && event["stop_reason"]["type"] == "end_turn"
             })
@@ -1135,7 +1133,7 @@ async fn a2a_awaits_input_required_then_resumes_completed() {
             .iter()
             .any(|m| m["parts"][0]["text"]
                 .as_str()
-                .map(|t| t.contains("got: 42"))
+                .map(labeled_client_answer)
                 .unwrap_or(false)),
         "the resumed answer appears in the task history: {body}"
     );

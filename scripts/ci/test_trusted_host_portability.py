@@ -70,6 +70,62 @@ run_required_rust_tests() {
 
 
 class PortabilitySelectionTests(unittest.TestCase):
+    def test_required_runner_passes_native_evidence_path_to_windows_python(self) -> None:
+        # Causes: the Bash owner creates a POSIX evidence path; the child Python
+        # is native on Windows or POSIX on Linux. Effects: Windows receives a
+        # converted path, Linux receives the original path, while the Bash owner
+        # retains its original directory. R1=MINGW -> native Python argument;
+        # R2=Linux -> unchanged argument. Removing conversion fails R1.
+        source = (ROOT / "scripts/ci/_rust_test_execution.sh").read_text(encoding="utf-8")
+        for system in ("MINGW64_NT-10.0", "Linux"):
+            with self.subTest(system=system), tempfile.TemporaryDirectory(prefix="awaken-evidence-path-") as raw:
+                root = Path(raw)
+                ci = root / "scripts/ci"
+                ci.mkdir(parents=True)
+                (ci / "_rust_test_execution.sh").write_text(source, encoding="utf-8")
+                (ci / "_deadline.sh").write_text(
+                    'run_with_deadline() { printf "%s\\n" "$*" >> calls.log; }\n', encoding="utf-8"
+                )
+                script = r'''
+source scripts/ci/_rust_test_execution.sh
+uname() { printf '%s\n' "$TEST_SYSTEM"; }
+cygpath() { test "$1" = -m || return 2; printf 'C:/converted/%s\n' "${2##*/}"; }
+CARGO_TARGET_DIR=$(mktemp -d)
+run_required_rust_tests --locked -p example --lib
+'''
+                result = subprocess.run(
+                    [bash_executable(), "-c", script], cwd=root,
+                    env=dict(os.environ, TEST_SYSTEM=system), capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                calls = (root / "calls.log").read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(calls), 2)
+                evidence = calls[1].split("--evidence ", 1)[1].split(" -- ", 1)[0]
+                if system.startswith("MINGW"):
+                    self.assertTrue(evidence.startswith("C:/converted/rust-execution."), evidence)
+                else:
+                    self.assertTrue(evidence.startswith("/"), evidence)
+                self.assertIn("execution evidence: /", result.stdout)
+
+    def test_windows_job_selection_excludes_only_its_private_child(self) -> None:
+        # Causes: a required Windows package contains three named authority
+        # assertions and one ignored subprocess participant. Effects: every
+        # required case remains selected; only the participant is skipped.
+        # R1=Windows -> exact skip; deleting it makes nextest reject the suite.
+        code, calls = select("MINGW64_NT-10.0", ())
+        self.assertEqual(code, 0)
+        selected = [call for call in calls if call[:4] == ["--locked", "-p", "awaken-process-win32", "--lib"]]
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0][-3:], ["--", "--skip", "sys::lifetime_tests::child"])
+        self.assertEqual(
+            set(selected[0][4:-3]),
+            {
+                "--require-case=sys::tests::invalid_object_query_preserves_the_native_error_instead_of_empty_job",
+                "--require-case=sys::tests::poisoned_member_observation_refuses_a_successful_stop",
+                "--require-case=sys::members::tests::active_members_and_changed_membership_cannot_be_confirmed_as_quiescent",
+            },
+        )
+
     def assert_claimed_materialization_plan(self, calls: list[list[str]]) -> None:
         selected = [call for call in calls if call[:2] == ["-p", "awaken-credential-materializer"]]
         prefix = "tests::revocation_wait::"

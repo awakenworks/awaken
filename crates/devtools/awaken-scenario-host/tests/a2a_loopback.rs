@@ -189,7 +189,15 @@ async fn assert_committed_child_report(host: &ExecutorComponents, thread: &str) 
                 .map(|text| (index, text))
         })
         .expect("parent commits a reply derived from the child report");
-    assert_eq!(reply, format!("delegate said: {child_report}"));
+    // The child ToolResult stays raw in committed truth; the parent's next
+    // model request labels that same report as untrusted subagent data. This
+    // echo must preserve both the report and its model-facing trust boundary.
+    assert!(
+        reply.starts_with("delegate said: <untrusted_external_data source=\"subagent\" tool=\"agent_run\" status=\"ok\" trust=\"untrusted\">"),
+        "parent reply must retain the subagent label: {reply}"
+    );
+    assert!(reply.contains(&child_report));
+    assert!(reply.ends_with("</untrusted_external_data>"));
     assert!(
         tool_use_index < tool_result_index && tool_result_index < reply_index,
         "committed causality is ToolUse -> child ToolResult -> parent reply"

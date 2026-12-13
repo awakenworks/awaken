@@ -177,6 +177,13 @@ k3d_bind_private_kubeconfig() {
   k3d kubeconfig get "$cluster" > "$KUBECONFIG"
 }
 
+# A parent gate may use a proxy for registries. Rust kube clients must contact
+# this task's private k3d API directly; unlike kubectl, their ambient proxy
+# handling can route even a local kubeconfig endpoint away from the cluster.
+k3d_clear_ambient_proxy_for_private_api() {
+  unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+}
+
 # Validate that one exact Docker container is an ordinary server/agent node of
 # the requested k3d cluster. Fault drivers must never accept a free-form Docker
 # target: a typo or option-shaped value must stop before any network/lifecycle

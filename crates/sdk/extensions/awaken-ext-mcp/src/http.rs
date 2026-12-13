@@ -1412,8 +1412,11 @@ mod tests {
         // deadline fails without transport replay. Constraints: tool timeout
         // override never changes the control default, and every rule sends one
         // upstream request. Rules: T1 control+C2 -> E1; T2 tool+C2+C3 -> E2;
-        // T3 tool+C2+!C3 -> E3. FMECA: one shared 30s deadline truncates committed
-        // long-running tools, while automatic replay can duplicate their effects.
+        // T3 tool+C2+!C3 -> E3. An overloaded host can let either the
+        // transport deadline or the outer tools/list discovery deadline win
+        // T1; both are bounded failures and neither permits a second request.
+        // FMECA: one shared 30s deadline truncates committed long-running
+        // tools, while automatic replay can duplicate their effects.
         const SHORT: Duration = Duration::from_millis(25);
         const BETWEEN: Duration = Duration::from_millis(100);
         const LONG: Duration = Duration::from_millis(500);
@@ -1438,7 +1441,10 @@ mod tests {
             .await
             .expect_err("T1/E1: slow control request times out");
         assert!(
-            matches!(control_error, McpTransportError::TransportError(_)),
+            matches!(
+                control_error,
+                McpTransportError::TransportError(_) | McpTransportError::Timeout(_)
+            ),
             "{control_error:?}"
         );
         assert_eq!(server.await.unwrap().len(), 1, "T1 sends once");
@@ -1462,7 +1468,10 @@ mod tests {
             .await
             .expect_err("T3/E3: tool remains bounded by its own deadline");
         assert!(
-            matches!(tool_error, McpTransportError::TransportError(_)),
+            matches!(
+                tool_error,
+                McpTransportError::TransportError(_) | McpTransportError::Timeout(_)
+            ),
             "{tool_error:?}"
         );
         assert_eq!(server.await.unwrap().len(), 1, "T3 never replays");

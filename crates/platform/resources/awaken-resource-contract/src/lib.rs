@@ -1058,6 +1058,11 @@ pub enum MemErr {
     TooLarge,
     #[error("memory store contains the maximum {MAX_MEMORIES_PER_STORE} memories")]
     AtCapacity,
+    /// A claim or Session realization lease no longer authorizes a Resource
+    /// read. No Memory content was read or changed; the caller needs fresh
+    /// execution authority before trying again.
+    #[error("memory resource authority is stale")]
+    AuthorityStale,
     #[error("storage: {0}")]
     Storage(String),
 }

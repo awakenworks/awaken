@@ -352,6 +352,10 @@ async function main(): Promise<void> {
     // resumes the waiting parent through the one hydrated commit/read boundary.
     // R2: if the model response were unknown, the same root/child affinity may
     // not authorize replay; that negative partition is exercised below.
+    // R3: the recovered child report enters the parent model as labeled
+    // peer_agent input. Whether the resumed report Run advertises delegation
+    // tools or no tools, the fixture commits the same terminal report reply
+    // without a second delegation; a generic research reply is a failure.
     server = spawnServer('delegate', PORT, environment).server;
     console.log('[child-recovery] waiting for replacement server');
     await waitForPort(PORT);

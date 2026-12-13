@@ -22,7 +22,7 @@ awaken-tool-contract = { path = "../../crates/sdk/contracts/awaken-tool-contract
 awaken-agent-contract = { path = "../../crates/sdk/contracts/awaken-agent-contract" }
 awaken-store-fs = { path = "../../crates/platform/committed-truth/awaken-store-fs" }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 schemars = "1"
 tempfile = "3"
 

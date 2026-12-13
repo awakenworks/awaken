@@ -47,6 +47,9 @@ export async function installHostResourceFixture(root, temp, data, runtime) {
 }
 
 export async function verifyAgentResources({ client, request, temp, runtime, restart, nativeModel, nativeIsolation = 'namespace', requireScopedExecution = false, expectedPhysicalRoot }) {
+  // Fresh local installations use the V2 state layout; both the live aggregate
+  // and its cleanup tombstone are read from the same Session authority.
+  const sessionsDbPath = path.join(temp, 'data', 'state', 'sessions.db');
   // Cause/effect graph:
   // C1 API binds trusted_host version 1; C2 cwd={default,repo/src};
   // C3 File+Memory+Repository; C4 two Sessions share a MemoryStore and host
@@ -251,7 +254,7 @@ export async function verifyAgentResources({ client, request, temp, runtime, res
   // after verified cleanup completes (admits_tombstone is checked in the SAME
   // mutation transaction); require that terminal receipt and actual removal.
   const aggregate = (id) => {
-    const row = sqliteScalar(path.join(temp, 'data', 'sessions.db'),
+    const row = sqliteScalar(sessionsDbPath,
       'SELECT aggregate_json FROM managed_session WHERE session_id = ?', id);
     assert.equal(typeof row, 'string', 'R7 original Session row remains the authority');
     const envelope = JSON.parse(row);
@@ -342,7 +345,7 @@ export async function verifyAgentResources({ client, request, temp, runtime, res
     assert.equal(candidate.base.content_sha256, original.content_sha256);
   }
   const retired = () => cases.every(({ session }) => Number(sqliteScalar(
-    path.join(temp, 'data', 'sessions.db'),
+    sessionsDbPath,
     `SELECT COUNT(*) FROM managed_session_tombstone t
      WHERE t.session_id = ? AND t.deleted_revision > 0
      AND NOT EXISTS (SELECT 1 FROM managed_session s WHERE s.session_id = t.session_id)`,

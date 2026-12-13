@@ -458,40 +458,58 @@ impl PostgresDispatchStore {
         claim: &RunClaim,
         required_status: &'static str,
     ) -> Result<Option<CommitEpochGuard>, DispatchError> {
-        let owner = awaken_sql_storage::PgTransactionOwner::begin_repeatable_read(&self.pool)
-            .await
-            .map_err(|error| DispatchError::unavailable(error.to_string()))?;
-        let resource = owner.resource();
-        let request = {
-            let mut connection = resource
-                .borrow_same_source(&self.pool)
+        // A concurrent update can invalidate the repeatable-read snapshot at
+        // the first FOR UPDATE (SQLSTATE 40001). This is still a read-only
+        // admission attempt: discard that owner and retry the exact claim in
+        // a fresh transaction before giving the runtime an Unknown result.
+        for attempt in 0..4 {
+            let owner = awaken_sql_storage::PgTransactionOwner::begin_repeatable_read(&self.pool)
                 .await
                 .map_err(|error| DispatchError::unavailable(error.to_string()))?;
-            lock_claim_row(&mut connection, claim, required_status).await?
-        };
-        let Some(observation) = request else {
-            owner
-                .finish()
-                .await
-                .map_err(|error| DispatchError::unavailable(error.to_string()))?;
-            return Ok(None);
-        };
-        Ok(Some(migration_profiles::with_claimed_operator_reads(
-            CommitEpochGuard::new_releasing_with_resource(
-                resource.clone(),
-                async move {
+            let resource = owner.resource();
+            let request = {
+                let mut connection = resource
+                    .borrow_same_source(&self.pool)
+                    .await
+                    .map_err(|error| DispatchError::unavailable(error.to_string()))?;
+                lock_claim_row(&mut connection, claim, required_status).await
+            };
+            let observation = match request {
+                Ok(Some(observation)) => observation,
+                Ok(None) => {
                     owner
                         .finish()
                         .await
-                        .map(|_| ())
-                        .map_err(|error| error.to_string())
-                },
-                observation,
-            ),
-            resource,
-            self.pool.clone(),
-            claim.run_id.clone(),
-        )))
+                        .map_err(|error| DispatchError::unavailable(error.to_string()))?;
+                    return Ok(None);
+                }
+                Err(DispatchError::Unavailable(_)) if attempt < 3 => {
+                    drop(owner);
+                    // awaken-allow(wait): the four-attempt ceiling bounds a
+                    // fresh claim-row lock after transient database refusal.
+                    tokio::time::sleep(std::time::Duration::from_millis(5 << attempt)).await;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            return Ok(Some(migration_profiles::with_claimed_operator_reads(
+                CommitEpochGuard::new_releasing_with_resource(
+                    resource.clone(),
+                    async move {
+                        owner
+                            .finish()
+                            .await
+                            .map(|_| ())
+                            .map_err(|error| error.to_string())
+                    },
+                    observation,
+                ),
+                resource,
+                self.pool.clone(),
+                claim.run_id.clone(),
+            )));
+        }
+        unreachable!("the final claim-lock attempt returns")
     }
 }
 

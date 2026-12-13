@@ -7,8 +7,8 @@
 use async_trait::async_trait;
 use awaken_deployment_contract::{
     DeploymentLifecycleFact, DeploymentRecord, DeploymentRepository, DeploymentRepositoryError,
-    DeploymentRunRecord, DeploymentRunView, DeploymentView, DeploymentWriteOutcome,
-    MAX_DEPLOYMENT_REVISION, ScheduledRunClaimOutcome,
+    DeploymentRunRecord, DeploymentRunView, DeploymentTrigger, DeploymentView,
+    DeploymentWriteOutcome, MAX_DEPLOYMENT_REVISION, ScheduledRunClaimOutcome,
 };
 use sqlx::Row;
 
@@ -30,6 +30,35 @@ fn outbox_record(fact: &DeploymentLifecycleFact) -> String {
 }
 fn storage(error: impl std::fmt::Display) -> DeploymentRepositoryError {
     DeploymentRepositoryError::Storage(error.to_string())
+}
+
+async fn sqlite_lifecycle(
+    connection: &mut sqlx::SqliteConnection,
+    fact: &DeploymentLifecycleFact,
+) -> Result<(), DeploymentRepositoryError> {
+    sqlx::query("INSERT OR IGNORE INTO managed_lifecycle_outbox (fact_id, data) VALUES (?1, ?2)")
+        .bind(&fact.id)
+        .bind(outbox_record(fact))
+        .execute(connection)
+        .await
+        .map_err(storage)?;
+    Ok(())
+}
+
+async fn postgres_lifecycle(
+    connection: &mut sqlx::PgConnection,
+    fact: &DeploymentLifecycleFact,
+) -> Result<(), DeploymentRepositoryError> {
+    sqlx::query(
+        "INSERT INTO managed_lifecycle_outbox (fact_id, data) VALUES ($1, $2) \
+         ON CONFLICT(fact_id) DO NOTHING",
+    )
+    .bind(&fact.id)
+    .bind(outbox_record(fact))
+    .execute(connection)
+    .await
+    .map_err(storage)?;
+    Ok(())
 }
 
 struct StoredDeploymentRow {
@@ -231,14 +260,7 @@ impl DeploymentRepository for SqliteManagedSessionRepository {
             return Ok(DeploymentWriteOutcome::Conflict);
         }
         if let Some(fact) = lifecycle {
-            sqlx::query(
-                "INSERT OR IGNORE INTO managed_lifecycle_outbox (fact_id, data) VALUES (?1, ?2)",
-            )
-            .bind(&fact.id)
-            .bind(outbox_record(&fact))
-            .execute(&mut *tx)
-            .await
-            .map_err(storage)?;
+            sqlite_lifecycle(&mut tx, &fact).await?;
         }
         tx.commit().await.map_err(storage)?;
         Ok(DeploymentWriteOutcome::Applied)
@@ -264,17 +286,80 @@ impl DeploymentRepository for SqliteManagedSessionRepository {
         .await
         .map_err(storage)?;
         if let Some(fact) = lifecycle {
-            sqlx::query(
-                "INSERT OR IGNORE INTO managed_lifecycle_outbox (fact_id, data) VALUES (?1, ?2)",
-            )
-            .bind(&fact.id)
-            .bind(outbox_record(&fact))
-            .execute(&mut *tx)
-            .await
-            .map_err(storage)?;
+            sqlite_lifecycle(&mut tx, &fact).await?;
         }
         tx.commit().await.map_err(storage)?;
         Ok(())
+    }
+
+    async fn finish_failed_scheduled_run(
+        &self,
+        run: DeploymentRunView,
+        deployment: DeploymentView,
+        expected_deployment_revision: u64,
+        run_lifecycle: DeploymentLifecycleFact,
+        pause_lifecycle: DeploymentLifecycleFact,
+    ) -> Result<DeploymentWriteOutcome, DeploymentRepositoryError> {
+        if !matches!(&run.record.trigger, DeploymentTrigger::Schedule { .. })
+            || run.record.error.is_none()
+            || run.record.session_id.is_some()
+            || run.record.deployment_id != deployment.id
+        {
+            return Err(storage(
+                "scheduled failure finish requires one failed Run and its Deployment",
+            ));
+        }
+        let deployment = StoredDeploymentRow::encode(deployment)?;
+        let run = StoredDeploymentRunRow::encode(run)?;
+        if !is_exact_revision_step(deployment.revision, Some(expected_deployment_revision)) {
+            return Ok(DeploymentWriteOutcome::Conflict);
+        }
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        let affected = sqlx::query(
+            "UPDATE managed_deployment SET workspace_id=?2, revision=?3, data=?4 \
+             WHERE deployment_id=?1 AND revision=?5",
+        )
+        .bind(&deployment.deployment_id)
+        .bind(&deployment.workspace_id)
+        .bind(db_revision(deployment.revision)?)
+        .bind(&deployment.data)
+        .bind(db_revision(expected_deployment_revision)?)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?
+        .rows_affected();
+        if affected != 1 {
+            tx.rollback().await.map_err(storage)?;
+            return Ok(DeploymentWriteOutcome::Conflict);
+        }
+        let pending: Option<String> = sqlx::query_scalar(
+            "SELECT data FROM managed_deployment_run WHERE run_id=?1 AND deployment_id=?2 AND workspace_id=?3",
+        )
+        .bind(&run.run_id).bind(&run.deployment_id).bind(&run.workspace_id)
+        .fetch_optional(&mut *tx).await.map_err(storage)?;
+        let Some(pending) = pending else {
+            tx.rollback().await.map_err(storage)?;
+            return Ok(DeploymentWriteOutcome::Conflict);
+        };
+        let pending: DeploymentRunRecord = serde_json::from_str(&pending).map_err(storage)?;
+        if pending.error.is_some() || pending.session_id.is_some() {
+            tx.rollback().await.map_err(storage)?;
+            return Ok(DeploymentWriteOutcome::Conflict);
+        }
+        sqlx::query("UPDATE managed_deployment_run SET data=?2 WHERE run_id=?1")
+            .bind(&run.run_id)
+            .bind(&run.data)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+        sqlite_lifecycle(&mut tx, &run_lifecycle).await?;
+        sqlite_lifecycle(&mut tx, &pause_lifecycle).await?;
+        tx.commit().await.map_err(storage)?;
+        Ok(DeploymentWriteOutcome::Applied)
     }
 
     async fn claim_scheduled_run(
@@ -349,14 +434,7 @@ impl DeploymentRepository for SqliteManagedSessionRepository {
             tx.rollback().await.map_err(storage)?;
             return Ok(ScheduledRunClaimOutcome::StaleDeployment);
         }
-        sqlx::query(
-            "INSERT OR IGNORE INTO managed_lifecycle_outbox (fact_id, data) VALUES (?1, ?2)",
-        )
-        .bind(&lifecycle.id)
-        .bind(outbox_record(&lifecycle))
-        .execute(&mut *tx)
-        .await
-        .map_err(storage)?;
+        sqlite_lifecycle(&mut tx, &lifecycle).await?;
         tx.commit().await.map_err(storage)?;
         Ok(ScheduledRunClaimOutcome::Claimed)
     }
@@ -487,15 +565,7 @@ impl DeploymentRepository for PostgresManagedSessionRepository {
             return Ok(DeploymentWriteOutcome::Conflict);
         }
         if let Some(fact) = lifecycle {
-            sqlx::query(
-                "INSERT INTO managed_lifecycle_outbox (fact_id, data) VALUES ($1, $2) \
-                 ON CONFLICT(fact_id) DO NOTHING",
-            )
-            .bind(&fact.id)
-            .bind(outbox_record(&fact))
-            .execute(&mut *tx)
-            .await
-            .map_err(storage)?;
+            postgres_lifecycle(&mut tx, &fact).await?;
         }
         tx.commit().await.map_err(storage)?;
         Ok(DeploymentWriteOutcome::Applied)
@@ -520,18 +590,76 @@ impl DeploymentRepository for PostgresManagedSessionRepository {
         .await
         .map_err(storage)?;
         if let Some(fact) = lifecycle {
-            sqlx::query(
-                "INSERT INTO managed_lifecycle_outbox (fact_id, data) VALUES ($1, $2) \
-                 ON CONFLICT(fact_id) DO NOTHING",
-            )
-            .bind(&fact.id)
-            .bind(outbox_record(&fact))
-            .execute(&mut *tx)
-            .await
-            .map_err(storage)?;
+            postgres_lifecycle(&mut tx, &fact).await?;
         }
         tx.commit().await.map_err(storage)?;
         Ok(())
+    }
+
+    async fn finish_failed_scheduled_run(
+        &self,
+        run: DeploymentRunView,
+        deployment: DeploymentView,
+        expected_deployment_revision: u64,
+        run_lifecycle: DeploymentLifecycleFact,
+        pause_lifecycle: DeploymentLifecycleFact,
+    ) -> Result<DeploymentWriteOutcome, DeploymentRepositoryError> {
+        if !matches!(&run.record.trigger, DeploymentTrigger::Schedule { .. })
+            || run.record.error.is_none()
+            || run.record.session_id.is_some()
+            || run.record.deployment_id != deployment.id
+        {
+            return Err(storage(
+                "scheduled failure finish requires one failed Run and its Deployment",
+            ));
+        }
+        let deployment = StoredDeploymentRow::encode(deployment)?;
+        let run = StoredDeploymentRunRow::encode(run)?;
+        if !is_exact_revision_step(deployment.revision, Some(expected_deployment_revision)) {
+            return Ok(DeploymentWriteOutcome::Conflict);
+        }
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let affected = sqlx::query(
+            "UPDATE managed_deployment SET workspace_id=$2, revision=$3, data=$4 \
+             WHERE deployment_id=$1 AND revision=$5",
+        )
+        .bind(&deployment.deployment_id)
+        .bind(&deployment.workspace_id)
+        .bind(db_revision(deployment.revision)?)
+        .bind(&deployment.data)
+        .bind(db_revision(expected_deployment_revision)?)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?
+        .rows_affected();
+        if affected != 1 {
+            tx.rollback().await.map_err(storage)?;
+            return Ok(DeploymentWriteOutcome::Conflict);
+        }
+        let pending: Option<String> = sqlx::query_scalar(
+            "SELECT data FROM managed_deployment_run WHERE run_id=$1 AND deployment_id=$2 AND workspace_id=$3 FOR UPDATE",
+        )
+        .bind(&run.run_id).bind(&run.deployment_id).bind(&run.workspace_id)
+        .fetch_optional(&mut *tx).await.map_err(storage)?;
+        let Some(pending) = pending else {
+            tx.rollback().await.map_err(storage)?;
+            return Ok(DeploymentWriteOutcome::Conflict);
+        };
+        let pending: DeploymentRunRecord = serde_json::from_str(&pending).map_err(storage)?;
+        if pending.error.is_some() || pending.session_id.is_some() {
+            tx.rollback().await.map_err(storage)?;
+            return Ok(DeploymentWriteOutcome::Conflict);
+        }
+        sqlx::query("UPDATE managed_deployment_run SET data=$2 WHERE run_id=$1")
+            .bind(&run.run_id)
+            .bind(&run.data)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+        postgres_lifecycle(&mut tx, &run_lifecycle).await?;
+        postgres_lifecycle(&mut tx, &pause_lifecycle).await?;
+        tx.commit().await.map_err(storage)?;
+        Ok(DeploymentWriteOutcome::Applied)
     }
 
     async fn claim_scheduled_run(
@@ -588,15 +716,7 @@ impl DeploymentRepository for PostgresManagedSessionRepository {
             tx.rollback().await.map_err(storage)?;
             return Ok(ScheduledRunClaimOutcome::AlreadyClaimed);
         }
-        sqlx::query(
-            "INSERT INTO managed_lifecycle_outbox (fact_id, data) VALUES ($1, $2) \
-             ON CONFLICT(fact_id) DO NOTHING",
-        )
-        .bind(&lifecycle.id)
-        .bind(outbox_record(&lifecycle))
-        .execute(&mut *tx)
-        .await
-        .map_err(storage)?;
+        postgres_lifecycle(&mut tx, &lifecycle).await?;
         let affected = sqlx::query(
             "UPDATE managed_deployment SET workspace_id=$2, revision=$3, data=$4 \
              WHERE deployment_id=$1 AND revision=$5",

@@ -97,6 +97,17 @@ pub trait DeploymentRepository: Send + Sync {
         lifecycle: Option<DeploymentLifecycleFact>,
     ) -> Result<(), DeploymentRepositoryError>;
 
+    /// Commit a failed scheduled Run and its error pause as one revision-fenced
+    /// fact. Conflict leaves the Run pending so the original id can recover.
+    async fn finish_failed_scheduled_run(
+        &self,
+        run: DeploymentRunView,
+        deployment: DeploymentView,
+        expected_deployment_revision: u64,
+        run_lifecycle: DeploymentLifecycleFact,
+        pause_lifecycle: DeploymentLifecycleFact,
+    ) -> Result<DeploymentWriteOutcome, DeploymentRepositoryError>;
+
     /// Atomically claim one exact `(Deployment, scheduled instant)`, advance to
     /// the exact successor revision, and persist its first DeploymentRun.
     async fn claim_scheduled_run(

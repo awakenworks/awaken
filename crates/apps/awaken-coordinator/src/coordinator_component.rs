@@ -556,6 +556,17 @@ mod tests {
             unreachable!("restore is read-only")
         }
 
+        async fn finish_failed_scheduled_run(
+            &self,
+            _run: DeploymentRunView,
+            _deployment: DeploymentView,
+            _expected_deployment_revision: u64,
+            _run_lifecycle: DeploymentLifecycleFact,
+            _pause_lifecycle: DeploymentLifecycleFact,
+        ) -> Result<DeploymentWriteOutcome, DeploymentRepositoryError> {
+            unreachable!("restore never finishes scheduled work")
+        }
+
         async fn claim_scheduled_run(
             &self,
             _claim_id: &str,

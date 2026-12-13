@@ -1653,11 +1653,15 @@ impl LocalSandbox {
     /// execution installed, denies network egress, and owns a current fenced
     /// realization marker.
     pub fn controlled_process_binding(&self) -> Option<crate::LocalSandboxProcessBinding> {
+        #[cfg(target_os = "linux")]
+        let scoped_execution = self.has_scoped_execution();
+        #[cfg(not(target_os = "linux"))]
+        let scoped_execution = false;
         crate::realization_marker::controlled_process_binding_for(
             self.root.root(),
             self.realization.current(),
             self.deny_egress,
-            self.has_scoped_execution(),
+            scoped_execution,
         )
     }
 

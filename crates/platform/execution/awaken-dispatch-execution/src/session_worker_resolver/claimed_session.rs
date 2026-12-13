@@ -36,7 +36,7 @@ pub fn map_claimed_session_control_error(
 ) -> crate::Error {
     match session_realization_worker_effect(error.disposition()) {
         SessionRealizationWorkerEffect::Defer => crate::Error::ResolutionNotReady(
-            format!("run {run_id} is waiting for its Session Environment Work slot").into(),
+            format!("run {run_id} is waiting for Session realization: {error}").into(),
         ),
         SessionRealizationWorkerEffect::Relinquish => execution_error(format!(
             "run {run_id} frozen Session resume failed: {error}"

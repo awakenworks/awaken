@@ -215,13 +215,19 @@ pub fn is_environment_effect_code(code: &str) -> bool {
 /// every retry budget); any other Unavailable fault, a state conflict and an
 /// internal fault no producer classified are `Retryable` within the caller's
 /// retry budget; a request fault, a classified internal fault and a permanent
-/// state conflict ([`is_permanent_conflict_code`]) are `Terminal`. A not-ready
-/// code on a non-Unavailable fault is no deferral: it keeps its fault's class.
+/// state conflict ([`is_permanent_conflict_code`]) are `Terminal`. The exact
+/// stale-lease conflict defers without changing its public Conflict status.
+/// Other not-ready codes on non-Unavailable faults keep their fault class.
 #[must_use]
 pub fn effect_failure_disposition(error: &RunError) -> SessionRealizationControlDisposition {
     use awaken_runtime_contract::runs::RunErrorKind;
     match error.kind {
         RunErrorKind::Unavailable if is_not_ready_code(&error.code) => {
+            SessionRealizationControlDisposition::NotReady
+        }
+        RunErrorKind::Conflict
+            if error.code == super::control_failure::SESSION_REALIZATION_STALE_OWNERSHIP_CODE =>
+        {
             SessionRealizationControlDisposition::NotReady
         }
         // An ordinary Conflict lost a race and may win on a fresh read; a
@@ -834,8 +840,8 @@ mod tests {
         // domain that matters: every RunErrorKind x {each stable environment
         // code, the unclassified internal code, a foreign code}. Oracle derived
         // from the row, not the table: only Unavailable + capacity code defers;
-        // any other Unavailable, any Conflict and an Internal fault carrying the
-        // unclassified code retry; BadRequest and a classified Internal fault
+        // any other Unavailable, ordinary Conflict and an Internal fault carrying
+        // the unclassified code retry; stale-lease Conflict defers; BadRequest and a classified Internal fault
         // are terminal whatever the code; a Conflict carrying a permanent
         // conflict code is terminal (no retry changes committed state).
         use awaken_runtime_contract::runs::RunErrorKind;
@@ -850,6 +856,7 @@ mod tests {
                 ENVIRONMENT_CAPACITY_UNAVAILABLE_CODE,
                 ENVIRONMENT_PROVISIONING_CODE,
                 super::super::control_failure::SESSION_REALIZATION_NOT_READY_CODE,
+                super::super::control_failure::SESSION_REALIZATION_STALE_OWNERSHIP_CODE,
                 ENVIRONMENT_UNAVAILABLE_CODE,
                 ENVIRONMENT_REJECTED_CODE,
                 UNCLASSIFIED_INTERNAL_CODE,
@@ -870,8 +877,12 @@ mod tests {
                 let unclassified = code == UNCLASSIFIED_INTERNAL_CODE;
                 let permanent_conflict = kind == RunErrorKind::Conflict
                     && code == SESSION_ENVIRONMENT_REBUILD_SOURCE_UNAVAILABLE_CODE;
+                let stale_owner = kind == RunErrorKind::Conflict
+                    && code
+                        == super::super::control_failure::SESSION_REALIZATION_STALE_OWNERSHIP_CODE;
                 let expected = match (kind, capacity, unclassified) {
                     _ if permanent_conflict => SessionRealizationControlDisposition::Terminal,
+                    _ if stale_owner => SessionRealizationControlDisposition::NotReady,
                     (RunErrorKind::Unavailable, true, _) => {
                         SessionRealizationControlDisposition::NotReady
                     }

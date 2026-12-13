@@ -339,6 +339,7 @@ enum MemoryWireError {
     InvalidPath { path: String },
     TooLarge {},
     AtCapacity {},
+    AuthorityStale {},
     Storage { message: String },
 }
 
@@ -402,6 +403,7 @@ impl From<MemErr> for MemoryWireError {
             MemErr::InvalidPath(path) => Self::InvalidPath { path },
             MemErr::TooLarge => Self::TooLarge {},
             MemErr::AtCapacity => Self::AtCapacity {},
+            MemErr::AuthorityStale => Self::AuthorityStale {},
             MemErr::Storage(message) => Self::Storage { message },
         }
     }
@@ -421,6 +423,7 @@ impl From<MemoryWireError> for MemErr {
             MemoryWireError::InvalidPath { path } => Self::InvalidPath(path),
             MemoryWireError::TooLarge {} => Self::TooLarge,
             MemoryWireError::AtCapacity {} => Self::AtCapacity,
+            MemoryWireError::AuthorityStale {} => Self::AuthorityStale,
             MemoryWireError::Storage { message } => Self::Storage(message),
         }
     }
@@ -686,7 +689,15 @@ async fn memory_operation(
             };
             let guard = match authority {
                 Ok(Some(guard)) if guard.is_live_at(now_unix_ms) => guard,
-                Ok(_) => return StatusCode::CONFLICT.into_response(),
+                Ok(_) => {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(MemoryOperationResponse::Error {
+                            error: MemoryWireError::AuthorityStale {},
+                        }),
+                    )
+                        .into_response();
+                }
                 Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
             };
             if !manifest_allows(guard.request(), reference, request.operation.writes()) {
@@ -777,7 +788,13 @@ async fn memory_operation(
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
                 Err(awaken_session_execution_contract::SessionRealizationControlFailure::StaleOwnership) => {
-                    return StatusCode::CONFLICT.into_response();
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(MemoryOperationResponse::Error {
+                            error: MemoryWireError::AuthorityStale {},
+                        }),
+                    )
+                        .into_response();
                 }
                 Err(_) => return StatusCode::FORBIDDEN.into_response(),
             };
@@ -1343,7 +1360,8 @@ mod tests {
         // R5=200+invalid tag=>E3+E4; R6=200+extra field=>E3+E4;
         // R7=refusal+success=>E3+E4. A typed Storage message remains an
         // intentional authority contract (R8), distinct from arbitrary bytes;
-        // R9=refusal+Conflict=>E2 with the complete original current Memory.
+        // R9=refusal+Conflict=>E2 with the complete original current Memory;
+        // R10=refusal+AuthorityStale=>E2 with no content or new permission.
         // Every rule traverses the actual HTTP client and existing fixture;
         // no alternate decoder or transport is introduced for testing.
         use awaken_dispatch_testkit::worker_http as support;
@@ -1356,6 +1374,7 @@ mod tests {
             DecodeFailure,
             AuthorityStorage,
             Conflict,
+            AuthorityStale,
         }
         let private = "private-memory-response-sentinel";
         let memory = Memory {
@@ -1388,6 +1407,7 @@ mod tests {
             (StatusCode::CONFLICT, r#"{"kind":"snapshot","heads":[]}"#.to_owned(), Expected::HttpFailure),
             (StatusCode::INTERNAL_SERVER_ERROR, r#"{"kind":"error","error":{"kind":"storage","message":"declared-authority-failure"}}"#.to_owned(), Expected::AuthorityStorage),
             (StatusCode::CONFLICT, conflict, Expected::Conflict),
+            (StatusCode::CONFLICT, r#"{"kind":"error","error":{"kind":"authority_stale"}}"#.to_owned(), Expected::AuthorityStale),
         ];
         let reference = memory_materialization_reference(
             "workspace-memory",
@@ -1449,6 +1469,10 @@ mod tests {
                 Expected::AuthorityStorage => assert!(
                     matches!(result, Err(MemErr::Storage(message)) if message == "declared-authority-failure"),
                     "R8"
+                ),
+                Expected::AuthorityStale => assert!(
+                    matches!(result, Err(MemErr::AuthorityStale)),
+                    "R10 stale authority remains a typed refusal"
                 ),
                 Expected::Conflict => assert!(
                     matches!(result, Err(MemErr::Conflict { current }) if *current == memory),

@@ -1766,6 +1766,10 @@ TRANSPORT_TEST=worker_transport::kubernetes::tests::live::real_pod_identity_surv
 # remain. The canonical required executor lists and runs this same argv, rejects
 # zero selection/skip/failure and retains its original result/receipt. A second
 # TRANSPORT_TESTS/grep selector would duplicate that observation authority.
+# T2: the outer gate's registry proxy may be present while this Rust test uses
+# the private k3d API. Clear only this child process's ambient proxy through
+# the shared helper; otherwise Connect can fail before Pod identity is read.
+k3d_clear_ambient_proxy_for_private_api
 AWAKEN_K8S_E2E=1 AWAKEN_K3D_CLUSTER="$CLUSTER" AWAKEN_K8S_FIXTURE_IMAGE="$IMAGE" \
   AWAKEN_K8S_CONTROL_IMAGE="$SANDBOX_IMAGE" \
   run_required_rust_tests -p awaken-process-startup --features container-k8s --lib --locked \

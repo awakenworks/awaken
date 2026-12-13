@@ -163,10 +163,14 @@ async fn awaiting_run_survives_a_restart_and_resumes_from_the_durable_store() {
         .find(|m| matches!(m.role, Role::Assistant) && text_of(m).contains("got:"))
         .map(text_of)
         .expect("the resumed run commits the model's final reply");
+    // The recovered model receives the exact client result as untrusted input;
+    // the committed answer can echo its envelope, but may not flatten the
+    // client payload into an unlabeled instruction.
     assert!(
-        reply.contains("got: 42"),
-        "the resumed run should incorporate the client's result: {reply:?}"
+        reply.contains("got: <untrusted_external_data source=\"client_tool\" tool=\"submit_answer\" status=\"ok\" trust=\"untrusted\">"),
+        "the resumed run should label the client's result: {reply:?}"
     );
+    assert!(reply.contains("\n42\n</untrusted_external_data>"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

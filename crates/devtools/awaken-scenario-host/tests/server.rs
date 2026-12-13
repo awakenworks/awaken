@@ -30,7 +30,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
-use support::wait_for_session_events;
+use support::{labeled_client_answer, wait_for_session_events};
 
 async fn build_local_delegation_router(
     lifecycle: awaken_service_lifecycle::ServiceLifecycle,
@@ -819,7 +819,7 @@ async fn custom_tool_use_through_real_kernel() {
                 event["type"] == "agent.message"
                     && event["content"][0]["text"]
                         .as_str()
-                        .is_some_and(|text| text.contains("got: 42"))
+                        .is_some_and(labeled_client_answer)
             }) && events.iter().any(|event| {
                 event["type"] == "session.status_idle" && event["stop_reason"]["type"] == "end_turn"
             })
@@ -852,7 +852,7 @@ async fn custom_tool_use_through_real_kernel() {
         "R1/E3 a custom result is not re-published as an Agent-tool result"
     );
     assert!(
-        msgs.iter().any(|m| m.contains("got: 42")),
+        msgs.iter().any(|m| labeled_client_answer(m)),
         "the client's result reached the model: {msgs:?}"
     );
     assert_eq!(
@@ -1081,7 +1081,7 @@ async fn custom_result_fails_closed_on_mismatch() {
                 event["type"] == "agent.message"
                     && event["content"][0]["text"]
                         .as_str()
-                        .is_some_and(|text| text.contains("got: 42"))
+                        .is_some_and(labeled_client_answer)
             })
         },
     )
@@ -1094,7 +1094,7 @@ async fn custom_result_fails_closed_on_mismatch() {
         .map(|e| e["content"][0]["text"].as_str().unwrap())
         .collect();
     assert!(
-        msgs.iter().any(|m| m.contains("got: 42")),
+        msgs.iter().any(|m| labeled_client_answer(m)),
         "correct result resumes: {msgs:?}"
     );
 
