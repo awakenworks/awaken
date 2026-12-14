@@ -866,5 +866,49 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(checked[key], result[key])
 
 
+    def test_tlc_queue_bounds_jvm_heap_workers_and_memory_concurrency(self):
+        """Decision table for TLC OOM bounds:
+        M1 ordinary model without -Xmx -> injects -Xmx1024m before -jar
+        M2 -workers model without -Xmx -> injects -Xmx4096m before -jar
+        M3 explicit -Xmx model -> preserves caller heap without duplicate -Xmx
+        M4 -workers auto -> bounded to clamp(nproc/4, 1, 8) (at least 1, at most 8)
+        M5 low MemAvailable without AWAKEN_TLC_JOBS -> concurrency drops to 1
+        """
+        root = Path(__file__).resolve().parents[2]
+        gate = (root / "scripts/ci/check_formal.sh").read_text()
+        start = gate.index("tlc_queue=()\n")
+        end = gate.index("\n}\n", gate.index("tlc_run_queue() {")) + 3
+        runner = gate[start:end]
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            calls = work / "calls"
+            meminfo = work / "meminfo"
+            meminfo.write_text("MemAvailable: 5242880 kB\n")
+            script = work / "run.sh"
+            script.write_text(
+                "set -euo pipefail\nformal_tier=full\n"
+                "formal_tmp_root=" + shlex.quote(str(work / "tmp")) + "\n"
+                'tlc_state_root="$formal_tmp_root/tlc-states"\n'
+                'nproc() { printf "%s\\n" "$FAKE_CPUS"; }\n'
+                'java() { printf "%s\\n" "$*" >> ' + shlex.quote(str(calls)) + '; }\n'
+                + runner
+                + 'tlc_model java -XX:+UseParallelGC -jar fixture.jar -config a.cfg a.tla\n'
+                'tlc_model java -XX:+UseParallelGC -jar fixture.jar -workers auto -config b.cfg b.tla\n'
+                'tlc_model java -Xmx2048m -XX:+UseParallelGC -jar fixture.jar -workers 4 -config c.cfg c.tla\n'
+                'tlc_run_queue\n'
+            )
+            for cpus, expected_workers in (("1", "1"), ("4", "1"), ("32", "8"), ("64", "8")):
+                calls.unlink(missing_ok=True)
+                env = {k: v for k, v in os.environ.items() if k != "AWAKEN_TLC_JOBS"}
+                env.update(FAKE_CPUS=cpus, AWAKEN_TLC_MEMINFO_PATH=str(meminfo))
+                result = subprocess.run([bash_executable(), str(script)], capture_output=True, text=True, env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                lines = {line.split()[-1]: line.split() for line in calls.read_text().splitlines()}
+                self.assertIn("-Xmx1024m", lines["a.tla"], "M1")
+                self.assertIn("-Xmx4096m", lines["b.tla"], "M2")
+                self.assertEqual(lines["b.tla"][lines["b.tla"].index("-workers") + 1], expected_workers, f"M4 cpus={cpus}")
+                self.assertEqual([a for a in lines["c.tla"] if a.startswith("-Xmx")], ["-Xmx2048m"], "M3")
+
+
 if __name__ == "__main__":
     strict_unittest.main()

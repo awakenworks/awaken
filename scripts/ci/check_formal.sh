@@ -768,11 +768,50 @@ fi
 # The full tier and AWAKEN_TLC_VERDICTS=0 never read the store, and a plan that
 # cannot be made runs every model.
 tlc_queue=()
+tlc_auto_workers() {
+  local detected_cpus workers=1
+  if command -v nproc >/dev/null 2>&1; then
+    detected_cpus="$(nproc 2>/dev/null || echo 4)"
+    if [[ "$detected_cpus" =~ ^[0-9]+$ ]] && [ "$detected_cpus" -gt 0 ]; then
+      workers=$(( detected_cpus / 4 ))
+      [ "$workers" -ge 1 ] || workers=1
+      [ "$workers" -le 8 ] || workers=8
+    fi
+  fi
+  printf '%s\n' "$workers"
+}
 tlc_model() {
   local command arg model_tmp="${tlc_state_root:-$formal_tmp_root/tlc-states}/java-tmp/${#tlc_queue[@]}"
+  local has_xmx=0 has_workers=0 prev_is_workers=0 xmx_flag auto_workers
   local -a args=()
   for arg in "$@"; do
-    if [ "$arg" = -jar ]; then
+    case "$arg" in
+      -Xmx*|-XX:MaxRAMPercentage=*) has_xmx=1 ;;
+      -workers) has_workers=1 ;;
+    esac
+  done
+  for arg in "$@"; do
+    if [ "$prev_is_workers" -eq 1 ]; then
+      prev_is_workers=0
+      if [ "$arg" = auto ]; then
+        auto_workers="$(tlc_auto_workers)"
+        args+=("$auto_workers")
+        continue
+      fi
+    elif [ "$arg" = -workers ]; then
+      prev_is_workers=1
+    elif [ "$arg" = -jar ]; then
+      # Bound every queued JVM heap explicitly: without -Xmx, HotSpot defaults
+      # to 25% of host RAM (15+ GiB on a 60 GiB host) and TLC eagerly allocates
+      # 25% of maxMemory for its fingerprint set even on small models.
+      if [ "$has_xmx" -eq 0 ]; then
+        if [ "$has_workers" -eq 1 ]; then
+          xmx_flag="${AWAKEN_TLC_HEAVY_XMX:--Xmx4096m}"
+        else
+          xmx_flag="${AWAKEN_TLC_DEFAULT_XMX:--Xmx1024m}"
+        fi
+        args+=("$xmx_flag")
+      fi
       # TLC extracts standard modules into java.io.tmpdir while parsing. The
       # queued JVMs need separate scratch even with distinct -metadir roots;
       # insert this last so it also overrides an older shared -D setting.
@@ -785,15 +824,34 @@ tlc_model() {
   tlc_queue+=("$command")
 }
 tlc_run_queue() {
-  local default_tlc_jobs=4 detected_cpus
+  local default_tlc_jobs=4 detected_cpus meminfo_path="${AWAKEN_TLC_MEMINFO_PATH:-/proc/meminfo}"
+  local avail_kib avail_mib budget_mib mem_jobs
   if command -v nproc >/dev/null 2>&1; then
     detected_cpus="$(nproc 2>/dev/null || echo 16)"
     if [[ "$detected_cpus" =~ ^[0-9]+$ ]] && [ "$detected_cpus" -gt 0 ]; then
       default_tlc_jobs=$(( detected_cpus / 4 ))
-      [ "$default_tlc_jobs" -ge 4 ] || default_tlc_jobs=4
-      [ "$default_tlc_jobs" -le 6 ] || default_tlc_jobs=6
+      [ "$default_tlc_jobs" -ge 1 ] || default_tlc_jobs=1
+      [ "$default_tlc_jobs" -le 4 ] || default_tlc_jobs=4
     fi
   fi
+  if [ -r "$meminfo_path" ]; then
+    avail_kib="$(awk '/^MemAvailable:/ { print $2; exit }' "$meminfo_path" 2>/dev/null || true)"
+    if [[ "$avail_kib" =~ ^[0-9]+$ ]]; then
+      avail_mib=$(( avail_kib / 1024 ))
+      # Reserve 4 GiB host headroom, 4 GiB for the single heavy-model lane,
+      # and 1.5 GiB per concurrent ordinary JVM lane (heap + native/metaspace).
+      budget_mib=$(( avail_mib - 4096 ))
+      if [ "$budget_mib" -le 4096 ]; then
+        mem_jobs=1
+      else
+        mem_jobs=$(( 1 + (budget_mib - 4096) / 1536 ))
+      fi
+      if [ "$mem_jobs" -lt "$default_tlc_jobs" ]; then
+        default_tlc_jobs="$mem_jobs"
+      fi
+    fi
+  fi
+  [ "$default_tlc_jobs" -ge 1 ] || default_tlc_jobs=1
   local jobs="${AWAKEN_TLC_JOBS:-$default_tlc_jobs}" directory="$formal_tmp_root/tlc-models" index status first=0 failed="" key config
   local -a heavy=() order=() running=() alive=() verdict=() passed=()
   local -A reused=()
@@ -1374,7 +1432,7 @@ if [ "$tlc_available" -eq 1 ]; then
   for trace_config in "$rendered_trace_dir"/RustTrace*.cfg "$observation_rendered_dir"/RustTrace*.cfg; do
     trace_module="${trace_config%.cfg}.tla"
     trace_name="$(basename "$trace_module" .tla)"
-    java -XX:+UseParallelGC \
+    java "${AWAKEN_TLC_DEFAULT_XMX:--Xmx1024m}" -XX:+UseParallelGC \
       -jar "$tla_jar" \
       -metadir "$tlc_state_root/$trace_name" \
       -config "$trace_config" "$trace_module" 2>&1 | tee "$formal_artifact_dir/$trace_name.log"
