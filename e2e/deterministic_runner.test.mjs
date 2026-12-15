@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import {
   assertCanonicalPortOwnership,
   assignShard,
+  defaultDeterministicJobs,
   expandSuites,
   fileDigest,
   orderForConcurrency,
@@ -296,7 +297,12 @@ test('reuses only a complete explicit prebuilt artifact set', () => {
 
 test('bounds E2E worker concurrency and schedules heavy orchestrators first', () => {
   const defaultJobs = parseJobs(undefined);
-  assert.ok(Number.isInteger(defaultJobs) && defaultJobs >= 2 && defaultJobs <= 4);
+  assert.ok(Number.isInteger(defaultJobs) && defaultJobs >= 2 && defaultJobs <= 6);
+  const gib = 1024 * 1024 * 1024;
+  assert.equal(defaultDeterministicJobs(32, 24 * gib), 6);
+  assert.equal(defaultDeterministicJobs(32, 14 * gib), 4);
+  assert.equal(defaultDeterministicJobs(32, 8 * gib), 2);
+  assert.equal(defaultDeterministicJobs(8, 32 * gib), 2);
   assert.equal(parseJobs('1'), 1);
   assert.equal(parseJobs('6'), 6);
   assert.throws(() => parseJobs('0'), /invalid --jobs/);

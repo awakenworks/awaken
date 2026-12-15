@@ -909,6 +909,114 @@ class ProfileTests(unittest.TestCase):
                 self.assertEqual(lines["b.tla"][lines["b.tla"].index("-workers") + 1], expected_workers, f"M4 cpus={cpus}")
                 self.assertEqual([a for a in lines["c.tla"] if a.startswith("-Xmx")], ["-Xmx2048m"], "M3")
 
+    def test_kani_batch_queue_bounds_memory_and_serializes_same_package(self):
+        """Decision table for Kani package-disjoint batch queue:
+        K1 low MemAvailable (8 GiB) -> drops default batch jobs to 1 (serial)
+        K2 high MemAvailable (24 GiB, 32 CPUs) -> runs disjoint packages in parallel
+        K3 multiple batches of the same package -> NEVER overlap (prevents Kani 0.67 GOTO race)
+        K4 output lines -> replayed in exact planned order despite out-of-order completion
+        K5 failing batch -> propagates nonzero exit code and formal_failure_* metadata
+        """
+        root = Path(__file__).resolve().parents[2]
+        gate = (root / "scripts/ci/check_formal.sh").read_text(encoding="utf-8")
+        loop = gate[gate.index('  kani_plan="$('):gate.index("  done\n", gate.index('  kani_plan="$(')) + 7]
+        planned = [
+            "pkg-a --harness h1",
+            "pkg-a --harness h2",
+            "pkg-b --harness h3",
+            "pkg-c --harness h4",
+        ]
+        plan_cmd = "printf '%s\\n' " + " ".join(shlex.quote(line) for line in planned)
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            mem_low = work / "mem_low"
+            mem_high = work / "mem_high"
+            mem_low.write_text("MemAvailable: 8388608 kB\n")
+            mem_high.write_text("MemAvailable: 25165824 kB\n")
+            overlap_dir = work / "locks"
+            overlap_dir.mkdir()
+            active_file = work / "max_parallel"
+
+            # K1: low memory drops concurrency to 1
+            script_low = (
+                "set -euo pipefail\n"
+                f"formal_artifact_dir={shlex.quote(str(work))}; missing=0\n"
+                "formal_selection=(--tier full); formal_affected=''\n"
+                "nproc() { echo 32; }\n"
+                f"python3() {{ {plan_cmd}; }}\n"
+                "run_kani() { printf 'OUT %s %s\\n' \"$1\" \"$3\"; }\n"
+                + loop
+                + 'printf "JOBS=%s\\n" "$kani_batch_jobs"\n'
+            )
+            env_base = {k: v for k, v in os.environ.items() if k != "AWAKEN_KANI_BATCH_JOBS"}
+            res_low = subprocess.run(
+                [bash_executable(), "-c", script_low],
+                cwd=work, text=True, capture_output=True,
+                env=dict(env_base, AWAKEN_KANI_MEMINFO_PATH=str(mem_low)),
+            )
+            self.assertEqual(res_low.returncode, 0, res_low.stderr)
+            self.assertIn("JOBS=1", res_low.stdout, "K1 low MemAvailable must drop to 1")
+
+            # K2/K3/K4: high memory runs disjoint packages concurrently, never overlaps same package, replays in order
+            script_high = (
+                "set -euo pipefail\n"
+                f"formal_artifact_dir={shlex.quote(str(work))}; missing=0\n"
+                "formal_selection=(--tier full); formal_affected=''\n"
+                "nproc() { echo 32; }\n"
+                f"python3() {{ {plan_cmd}; }}\n"
+                "run_kani() {\n"
+                "  local pkg=\"$1\" harness=\"$3\"\n"
+                f"  local lock={shlex.quote(str(overlap_dir))}/\"$pkg.lock\"\n"
+                "  if ! mkdir \"$lock\" 2>/dev/null; then\n"
+                "    echo \"OVERLAP:$pkg\" >&2\n"
+                "    return 99\n"
+                "  fi\n"
+                f"  local count=$(find {shlex.quote(str(overlap_dir))} -mindepth 1 -maxdepth 1 -type d | wc -l)\n"
+                f"  printf '%s\\n' \"$count\" >> {shlex.quote(str(active_file))}\n"
+                "  case \"$harness\" in h1) sleep 0.25;; h2) sleep 0.05;; h3) sleep 0.15;; h4) sleep 0.02;; esac\n"
+                "  printf 'OUT %s %s\\n' \"$pkg\" \"$harness\"\n"
+                "  rmdir \"$lock\"\n"
+                "}\n"
+                + loop
+                + 'printf "JOBS=%s\\n" "$kani_batch_jobs"\n'
+            )
+            res_high = subprocess.run(
+                [bash_executable(), "-c", script_high],
+                cwd=work, text=True, capture_output=True,
+                env=dict(env_base, AWAKEN_KANI_MEMINFO_PATH=str(mem_high)),
+            )
+            self.assertEqual(res_high.returncode, 0, res_high.stderr + res_high.stdout)
+            self.assertIn("JOBS=5", res_high.stdout, "K2 24 GiB + 32 CPUs -> 5 workers")
+            max_seen = max(int(x) for x in active_file.read_text().splitlines() if x.strip())
+            self.assertGreaterEqual(max_seen, 2, "K2 disjoint packages must execute concurrently")
+            outs = [line for line in res_high.stdout.splitlines() if line.startswith("OUT ")]
+            self.assertEqual(outs, ["OUT pkg-a h1", "OUT pkg-a h2", "OUT pkg-b h3", "OUT pkg-c h4"], "K4 deterministic order")
+
+            # K5: failing batch propagates exit code and failure metadata
+            script_fail = (
+                "set -euo pipefail\n"
+                f"formal_artifact_dir={shlex.quote(str(work))}; missing=0\n"
+                "formal_selection=(--tier full); formal_affected=''\n"
+                "formal_failure_kind=''; formal_failure_stage=''; formal_failure_subject=''; formal_failure_deadline_seconds=''\n"
+                "trap 'printf \"META=%s|%s|%s\\n\" \"$formal_failure_kind\" \"$formal_failure_stage\" \"$formal_failure_subject\"' EXIT\n"
+                f"python3() {{ {plan_cmd}; }}\n"
+                "run_kani() {\n"
+                "  if [ \"$1\" = pkg-b ]; then\n"
+                "    formal_failure_kind=memory-bound; formal_failure_stage=cargo-kani; formal_failure_subject=pkg-b\n"
+                "    return 17\n"
+                "  fi\n"
+                "  return 0\n"
+                "}\n"
+                + loop
+            )
+            res_fail = subprocess.run(
+                [bash_executable(), "-c", script_fail],
+                cwd=work, text=True, capture_output=True,
+                env=dict(env_base, AWAKEN_KANI_BATCH_JOBS="3"),
+            )
+            self.assertEqual(res_fail.returncode, 17, res_fail.stderr + res_fail.stdout)
+            self.assertIn("META=memory-bound|cargo-kani|pkg-b", res_fail.stdout, "K5 metadata preserved")
+
 
 if __name__ == "__main__":
     strict_unittest.main()

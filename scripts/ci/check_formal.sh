@@ -639,12 +639,144 @@ if command -v cargo-kani >/dev/null 2>&1; then
     exit 1
   fi
   mapfile -t kani_batches <<< "$kani_plan"
-  kani_batches_run=0
+  kani_batch_list=()
   for kani_batch in "${kani_batches[@]}"; do
-    [ -n "$kani_batch" ] || continue
-    read -r -a kani_argv <<< "$kani_batch"
-    run_kani "${kani_argv[@]}"
+      [ -n "$kani_batch" ] || continue
+      kani_batch_list+=("$kani_batch")
+    done;
+  # Kani 0.67 can race when linking cached per-harness GOTO artifacts from the
+  # same package, so per-batch `-j` stays 1 and concurrent workers only execute
+  # package-disjoint batches. Concurrency is bounded by CPU and MemAvailable
+  # so parallel CBMC invocations stay well clear of host OOM.
+  kani_default_batch_jobs=4
+  if command -v nproc >/dev/null 2>&1; then
+    kani_detected_cpus="$(nproc 2>/dev/null || echo 16)"
+    if [[ "$kani_detected_cpus" =~ ^[0-9]+$ ]] && [ "$kani_detected_cpus" -gt 0 ]; then
+      kani_default_batch_jobs=$(( kani_detected_cpus / 4 ))
+      [ "$kani_default_batch_jobs" -ge 1 ] || kani_default_batch_jobs=1
+      [ "$kani_default_batch_jobs" -le 6 ] || kani_default_batch_jobs=6
+    fi
+  fi
+  kani_meminfo_path="${AWAKEN_KANI_MEMINFO_PATH:-/proc/meminfo}"
+  if [ -r "$kani_meminfo_path" ]; then
+    kani_avail_kib="$(awk '/^MemAvailable:/ { print $2; exit }' "$kani_meminfo_path" 2>/dev/null || true)"
+    if [[ "$kani_avail_kib" =~ ^[0-9]+$ ]]; then
+      kani_avail_mib=$(( kani_avail_kib / 1024 ))
+      # Reserve 6 GiB host headroom and 3.5 GiB per concurrent Kani/CBMC lane.
+      if [ "$kani_avail_mib" -le 9728 ]; then
+        kani_mem_jobs=1
+      else
+        kani_mem_jobs=$(( (kani_avail_mib - 6144) / 3584 ))
+        [ "$kani_mem_jobs" -ge 1 ] || kani_mem_jobs=1
+      fi
+      if [ "$kani_mem_jobs" -lt "$kani_default_batch_jobs" ]; then
+        kani_default_batch_jobs="$kani_mem_jobs"
+      fi
+    fi
+  fi
+  [ "$kani_default_batch_jobs" -ge 1 ] || kani_default_batch_jobs=1
+  kani_batch_jobs="${AWAKEN_KANI_BATCH_JOBS:-$kani_default_batch_jobs}"
+  [[ "$kani_batch_jobs" =~ ^[1-9][0-9]*$ ]] || { echo "AWAKEN_KANI_BATCH_JOBS must be a positive integer, got $kani_batch_jobs" >&2; exit 2; }
+  kani_batches_run=0
+  kani_parallel_dir=""
+  kani_first_failure=0
+  if [ "$kani_batch_jobs" -gt 1 ] && [ "${#kani_batch_list[@]}" -gt 1 ]; then
+    kani_parallel_dir="$(mktemp -d "${formal_tmp_root:-$formal_artifact_dir}/kani-batches.XXXXXX")"
+    echo "Kani: running ${#kani_batch_list[@]} batch(es) across up to $kani_batch_jobs package-disjoint worker(s)"
+    declare -A kani_pkg_count=() kani_pkg_active=() kani_pid_pkg=()
+    kani_pending=()
+    for kani_idx in "${!kani_batch_list[@]}"; do
+        read -r kani_pkg _ <<< "${kani_batch_list[$kani_idx]}"
+        kani_pkg_count["$kani_pkg"]=$(( ${kani_pkg_count["$kani_pkg"]:-0} + 1 ))
+        kani_pending+=("$kani_idx")
+      done;
+    kani_running=()
+    while [ "${#kani_pending[@]}" -gt 0 ] || [ "${#kani_running[@]}" -gt 0 ]; do
+        # Pick package-disjoint batches, prioritizing packages with the most
+        # remaining batches so large crates start first instead of forming a tail.
+        while [ "${#kani_running[@]}" -lt "$kani_batch_jobs" ] && [ "${#kani_pending[@]}" -gt 0 ]; do
+            kani_pick_pos=-1
+            kani_pick_weight=-1
+            for kani_pos in "${!kani_pending[@]}"; do
+                kani_cand_idx="${kani_pending[$kani_pos]}"
+                read -r kani_cand_pkg _ <<< "${kani_batch_list[$kani_cand_idx]}"
+                if [ "${kani_pkg_active[$kani_cand_pkg]:-0}" -eq 0 ]; then
+                  kani_cand_weight="${kani_pkg_count[$kani_cand_pkg]:-0}"
+                  if [ "$kani_cand_weight" -gt "$kani_pick_weight" ]; then
+                    kani_pick_pos="$kani_pos"
+                    kani_pick_weight="$kani_cand_weight"
+                  fi
+                fi
+              done;
+            [ "$kani_pick_pos" -ge 0 ] || break
+            kani_launch_idx="${kani_pending[$kani_pick_pos]}"
+            unset 'kani_pending[$kani_pick_pos]'
+            kani_pending=("${kani_pending[@]}")
+            read -r -a kani_argv <<< "${kani_batch_list[$kani_launch_idx]}"
+            kani_launch_pkg="${kani_argv[0]}"
+            kani_pkg_active["$kani_launch_pkg"]=1
+            kani_pkg_count["$kani_launch_pkg"]=$(( ${kani_pkg_count["$kani_launch_pkg"]:-1} - 1 ))
+            (
+              set +e
+              run_kani "${kani_argv[@]}" > "$kani_parallel_dir/$kani_launch_idx.log" 2>&1
+              kani_rc=$?
+              printf '%s\n' "$kani_rc" > "$kani_parallel_dir/$kani_launch_idx.status"
+              if [ "${missing:-0}" -ne 0 ]; then
+                : > "$kani_parallel_dir/$kani_launch_idx.missing"
+              fi
+              if [ "$kani_rc" -ne 0 ]; then
+                printf '%s\n%s\n%s\n%s\n' \
+                  "${formal_failure_kind:-}" "${formal_failure_stage:-}" \
+                  "${formal_failure_subject:-}" "${formal_failure_deadline_seconds:-}" \
+                  > "$kani_parallel_dir/$kani_launch_idx.failure"
+              fi
+              exit 0
+            ) &
+            kani_pid="$!"
+            kani_running+=("$kani_pid")
+            kani_pid_pkg["$kani_pid"]="$kani_launch_pkg"
+          done;
+        if [ "${#kani_running[@]}" -gt 0 ]; then
+          wait -n "${kani_running[@]}" || true
+          kani_alive=()
+          for kani_pid in "${kani_running[@]}"; do
+              if kill -0 "$kani_pid" 2>/dev/null; then
+                kani_alive+=("$kani_pid")
+              else
+                wait "$kani_pid" 2>/dev/null || true
+                kani_done_pkg="${kani_pid_pkg[$kani_pid]}"
+                kani_pkg_active["$kani_done_pkg"]=0
+              fi
+            done;
+          kani_running=("${kani_alive[@]}")
+        fi
+      done;
+  fi
+  for kani_idx in "${!kani_batch_list[@]}"; do
+    if [ -n "$kani_parallel_dir" ]; then
+      cat "$kani_parallel_dir/$kani_idx.log"
+      [ ! -e "$kani_parallel_dir/$kani_idx.missing" ] || missing=1
+      kani_rc="$(cat "$kani_parallel_dir/$kani_idx.status" 2>/dev/null || echo 1)"
+      if [ "$kani_rc" -ne 0 ] && [ "$kani_first_failure" -eq 0 ]; then
+        kani_first_failure="$kani_rc"
+        if [ -r "$kani_parallel_dir/$kani_idx.failure" ]; then
+          {
+            IFS= read -r formal_failure_kind || true
+            IFS= read -r formal_failure_stage || true
+            IFS= read -r formal_failure_subject || true
+            IFS= read -r formal_failure_deadline_seconds || true
+          } < "$kani_parallel_dir/$kani_idx.failure"
+        fi
+      fi
+    else
+      read -r -a kani_argv <<< "${kani_batch_list[$kani_idx]}"
+      run_kani "${kani_argv[@]}"
+    fi
     kani_batches_run=$((kani_batches_run + 1))
+    if [ "$kani_idx" -eq "$(( ${#kani_batch_list[@]} - 1 ))" ] && [ -n "$kani_parallel_dir" ]; then
+      rm -rf "$kani_parallel_dir"
+      [ "$kani_first_failure" -eq 0 ] || exit "$kani_first_failure"
+    fi
   done
   # A passing proof can still be vacuous: Kani counts an assertion no input
   # reaches as a pass, and an unsatisfied `kani::cover!` does not change the
@@ -1419,32 +1551,147 @@ if [ "$tlc_available" -eq 1 ]; then
   # family re-checks its green baseline, then requires every guard-removing
   # mutant to fail its exact named invariant. Every model above is checked
   # on every run; these mutants show its invariants are not vacuous.
+  # Each family runs TLC in its own temporary workspace, so executing them
+  # through a memory-bounded parallel queue preserves exact outputs and verdicts.
+  tlc_auxiliary_jobs() {
+    local default_jobs=4 detected_cpus meminfo_path="${AWAKEN_TLC_MEMINFO_PATH:-/proc/meminfo}"
+    local avail_kib avail_mib mem_jobs jobs
+    if command -v nproc >/dev/null 2>&1; then
+      detected_cpus="$(nproc 2>/dev/null || echo 16)"
+      if [[ "$detected_cpus" =~ ^[0-9]+$ ]] && [ "$detected_cpus" -gt 0 ]; then
+        default_jobs=$(( detected_cpus / 4 ))
+        [ "$default_jobs" -ge 1 ] || default_jobs=1
+        [ "$default_jobs" -le 4 ] || default_jobs=4
+      fi
+    fi
+    if [ -r "$meminfo_path" ]; then
+      avail_kib="$(awk '/^MemAvailable:/ { print $2; exit }' "$meminfo_path" 2>/dev/null || true)"
+      if [[ "$avail_kib" =~ ^[0-9]+$ ]]; then
+        avail_mib=$(( avail_kib / 1024 ))
+        if [ "$avail_mib" -le 6144 ]; then
+          mem_jobs=1
+        else
+          mem_jobs=$(( (avail_mib - 4096) / 2048 ))
+          [ "$mem_jobs" -ge 1 ] || mem_jobs=1
+        fi
+        [ "$mem_jobs" -ge "$default_jobs" ] || default_jobs="$mem_jobs"
+      fi
+    fi
+    jobs="${AWAKEN_TLC_JOBS:-$default_jobs}"
+    [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || { echo "AWAKEN_TLC_JOBS must be a positive integer, got $jobs" >&2; exit 2; }
+    printf '%s\n' "$jobs"
+  }
+  tlc_aux_jobs="$(tlc_auxiliary_jobs)"
   if [ "$formal_tier" = full ]; then
-    python3 scripts/ci/check_formal_mutations.py --session-budget-admission-model-mutants "$tla_jar"
-    python3 scripts/ci/check_formal_mutations.py --work-queue-stop-model-mutants "$tla_jar"
-    python3 scripts/ci/check_formal_mutations.py --session-ownership-model-mutants "$tla_jar"
-    python3 scripts/ci/check_formal_mutations.py --config-cas-model-mutant "$tla_jar"
-    python3 scripts/ci/check_formal_mutations.py --background-completion-model-mutant "$tla_jar"
-    python3 scripts/ci/check_formal_mutations.py --file-reclamation-model-mutants "$tla_jar"
-    python3 scripts/ci/check_formal_mutations.py --s3-storage-model-mutants "$tla_jar"
-    python3 scripts/ci/check_formal_mutations.py --resource-preparation-model-mutant "$tla_jar"
-    python3 scripts/ci/check_formal_mutations.py --realization-renewal-model-mutant "$tla_jar"
-    python3 scripts/ci/check_formal_mutations.py --erasure-checkpoint-model-mutants "$tla_jar"
-    python3 scripts/ci/check_formal_mutations.py --credential-creation-model-mutants "$tla_jar"
-    python3 scripts/ci/check_formal_mutations.py --mcp-credential-model-mutants "$tla_jar"
-    python3 scripts/ci/check_formal_mutations.py --credential-effect-model-mutants "$tla_jar"
-    python3 scripts/ci/check_formal_mutations.py --acp-binding-model-mutants "$tla_jar"
-    python3 scripts/ci/check_formal_mutations.py --acp-observation-model-mutants "$tla_jar"
-    python3 scripts/ci/check_formal_mutations.py --acp-projection-model-mutants "$tla_jar"
+    tlc_mutation_queue=()
+    tlc_mutation_add() {
+      local command
+      printf -v command '%q ' "$@"
+      tlc_mutation_queue+=("$command")
+    }
+    tlc_mutation_add python3 scripts/ci/check_formal_mutations.py --session-budget-admission-model-mutants "$tla_jar"
+    tlc_mutation_add python3 scripts/ci/check_formal_mutations.py --work-queue-stop-model-mutants "$tla_jar"
+    tlc_mutation_add python3 scripts/ci/check_formal_mutations.py --session-ownership-model-mutants "$tla_jar"
+    tlc_mutation_add python3 scripts/ci/check_formal_mutations.py --config-cas-model-mutant "$tla_jar"
+    tlc_mutation_add python3 scripts/ci/check_formal_mutations.py --background-completion-model-mutant "$tla_jar"
+    tlc_mutation_add python3 scripts/ci/check_formal_mutations.py --file-reclamation-model-mutants "$tla_jar"
+    tlc_mutation_add python3 scripts/ci/check_formal_mutations.py --s3-storage-model-mutants "$tla_jar"
+    tlc_mutation_add python3 scripts/ci/check_formal_mutations.py --resource-preparation-model-mutant "$tla_jar"
+    tlc_mutation_add python3 scripts/ci/check_formal_mutations.py --realization-renewal-model-mutant "$tla_jar"
+    tlc_mutation_add python3 scripts/ci/check_formal_mutations.py --erasure-checkpoint-model-mutants "$tla_jar"
+    tlc_mutation_add python3 scripts/ci/check_formal_mutations.py --credential-creation-model-mutants "$tla_jar"
+    tlc_mutation_add python3 scripts/ci/check_formal_mutations.py --mcp-credential-model-mutants "$tla_jar"
+    tlc_mutation_add python3 scripts/ci/check_formal_mutations.py --credential-effect-model-mutants "$tla_jar"
+    tlc_mutation_add python3 scripts/ci/check_formal_mutations.py --acp-binding-model-mutants "$tla_jar"
+    tlc_mutation_add python3 scripts/ci/check_formal_mutations.py --acp-observation-model-mutants "$tla_jar"
+    tlc_mutation_add python3 scripts/ci/check_formal_mutations.py --acp-projection-model-mutants "$tla_jar"
+    tlc_mutation_dir="$formal_tmp_root/tlc-mutations"
+    mkdir -p "$tlc_mutation_dir"
+    tlc_mutation_running=()
+    for tlc_mut_idx in "${!tlc_mutation_queue[@]}"; do
+      while [ "${#tlc_mutation_running[@]}" -ge "$tlc_aux_jobs" ]; do
+        wait -n "${tlc_mutation_running[@]}" || true
+        tlc_mut_alive=()
+        for tlc_mut_pid in "${tlc_mutation_running[@]}"; do
+          kill -0 "$tlc_mut_pid" 2>/dev/null && tlc_mut_alive+=("$tlc_mut_pid")
+        done
+        tlc_mutation_running=("${tlc_mut_alive[@]}")
+      done
+      (
+        set +e
+        eval "${tlc_mutation_queue[$tlc_mut_idx]}" > "$tlc_mutation_dir/$tlc_mut_idx.log" 2>&1
+        printf '%s\n' "$?" > "$tlc_mutation_dir/$tlc_mut_idx.status"
+      ) &
+      tlc_mutation_running+=("$!")
+    done
+    wait
+    tlc_mut_first=0
+    tlc_mut_failed=""
+    for tlc_mut_idx in "${!tlc_mutation_queue[@]}"; do
+      cat "$tlc_mutation_dir/$tlc_mut_idx.log"
+      tlc_mut_rc="$(cat "$tlc_mutation_dir/$tlc_mut_idx.status" 2>/dev/null || echo 1)"
+      if [ "$tlc_mut_rc" -ne 0 ] && [ "$tlc_mut_first" -eq 0 ]; then
+        tlc_mut_first="$tlc_mut_rc"
+        tlc_mut_failed="${tlc_mutation_queue[$tlc_mut_idx]}"
+      fi
+    done
+    if [ "$tlc_mut_first" -ne 0 ]; then
+      formal_failure_kind="execution-failed"
+      formal_failure_stage="tlc-mutations"
+      formal_failure_subject="$tlc_mut_failed"
+      echo "TLC mutation check failed (exit $tlc_mut_first): $tlc_mut_failed" >&2
+      exit "$tlc_mut_first"
+    fi
   fi
-  for trace_config in "$rendered_trace_dir"/RustTrace*.cfg "$observation_rendered_dir"/RustTrace*.cfg; do
+  trace_configs=("$rendered_trace_dir"/RustTrace*.cfg "$observation_rendered_dir"/RustTrace*.cfg)
+  trace_status_dir="$formal_tmp_root/tlc-traces"
+  mkdir -p "$trace_status_dir"
+  trace_running=()
+  for trace_idx in "${!trace_configs[@]}"; do
+    trace_config="${trace_configs[$trace_idx]}"
     trace_module="${trace_config%.cfg}.tla"
     trace_name="$(basename "$trace_module" .tla)"
-    java "${AWAKEN_TLC_DEFAULT_XMX:--Xmx1024m}" -XX:+UseParallelGC \
-      -jar "$tla_jar" \
-      -metadir "$tlc_state_root/$trace_name" \
-      -config "$trace_config" "$trace_module" 2>&1 | tee "$formal_artifact_dir/$trace_name.log"
+    while [ "${#trace_running[@]}" -ge "$tlc_aux_jobs" ]; do
+      wait -n "${trace_running[@]}" || true
+      trace_alive=()
+      for trace_pid in "${trace_running[@]}"; do
+        kill -0 "$trace_pid" 2>/dev/null && trace_alive+=("$trace_pid")
+      done
+      trace_running=("${trace_alive[@]}")
+    done
+    (
+      set +e
+      trace_tmp="$tlc_state_root/tmp-$trace_name"
+      mkdir -p "$trace_tmp"
+      java "${AWAKEN_TLC_DEFAULT_XMX:--Xmx1024m}" "-Djava.io.tmpdir=$trace_tmp" -XX:+UseParallelGC \
+        -jar "$tla_jar" \
+        -metadir "$tlc_state_root/$trace_name" \
+        -config "$trace_config" "$trace_module" > "$formal_artifact_dir/$trace_name.log" 2>&1
+      printf '%s\n' "$?" > "$trace_status_dir/$trace_idx.status"
+    ) &
+    trace_running+=("$!")
   done
+  wait
+  trace_first=0
+  trace_failed=""
+  for trace_idx in "${!trace_configs[@]}"; do
+    trace_config="${trace_configs[$trace_idx]}"
+    trace_module="${trace_config%.cfg}.tla"
+    trace_name="$(basename "$trace_module" .tla)"
+    cat "$formal_artifact_dir/$trace_name.log"
+    trace_rc="$(cat "$trace_status_dir/$trace_idx.status" 2>/dev/null || echo 1)"
+    if [ "$trace_rc" -ne 0 ] && [ "$trace_first" -eq 0 ]; then
+      trace_first="$trace_rc"
+      trace_failed="$trace_name"
+    fi
+  done
+  if [ "$trace_first" -ne 0 ]; then
+    formal_failure_kind="execution-failed"
+    formal_failure_stage="tlc-trace"
+    formal_failure_subject="$trace_failed"
+    echo "TLC trace refinement failed (exit $trace_first): $trace_failed" >&2
+    exit "$trace_first"
+  fi
 else
   echo "skipped TLC: set TLA2TOOLS_JAR and install Java 11+"
   missing=1

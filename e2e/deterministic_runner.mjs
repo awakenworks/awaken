@@ -396,7 +396,33 @@ function argumentValue(name) {
   return process.argv[index + 1];
 }
 
-export function parseJobs(value, defaultJobs = Math.min(3, Math.max(2, Math.floor((os.availableParallelism?.() ?? 4) / 8)))) {
+function availableMemoryBytes(meminfoPath = process.env.AWAKEN_E2E_MEMINFO_PATH || '/proc/meminfo') {
+  if (process.platform === 'linux' || process.env.AWAKEN_E2E_MEMINFO_PATH) {
+    try {
+      const content = fs.readFileSync(meminfoPath, 'utf8');
+      const match = /^MemAvailable:\s+(\d+)\s+kB/mu.exec(content);
+      if (match) return Number.parseInt(match[1], 10) * 1024;
+    } catch {
+      // Fall back to os.freemem() when meminfo is unavailable.
+    }
+  }
+  return os.freemem();
+}
+
+export function defaultDeterministicJobs(
+  cpus = os.availableParallelism?.() ?? 4,
+  availBytes = availableMemoryBytes(),
+) {
+  const cpuCap = Math.min(6, Math.max(2, Math.floor(cpus / 4)));
+  const gib = 1024 * 1024 * 1024;
+  // Reserve 6 GiB host headroom and ~2 GiB per concurrent E2E worker process tree.
+  const memCap = availBytes <= 10 * gib
+    ? 2
+    : Math.max(2, Math.floor((availBytes - 6 * gib) / (2 * gib)));
+  return Math.max(2, Math.min(cpuCap, memCap));
+}
+
+export function parseJobs(value, defaultJobs = defaultDeterministicJobs()) {
   if (value === undefined || value === null || String(value).trim() === '') return defaultJobs;
   const trimmed = String(value).trim();
   if (!/^[1-9]\d*$/u.test(trimmed)) {
