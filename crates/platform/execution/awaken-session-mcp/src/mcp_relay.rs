@@ -947,14 +947,30 @@ mod tests {
         use std::sync::Condvar;
         use std::task::Poll;
 
-        struct DropGate(Arc<(Mutex<bool>, Condvar)>);
+        struct DropGate {
+            entered: Arc<tokio::sync::Notify>,
+            gate: Arc<(Mutex<bool>, Condvar)>,
+        }
 
         impl Drop for DropGate {
             fn drop(&mut self) {
-                let (released, signal) = self.0.as_ref();
+                self.entered.notify_one();
+                let (released, signal) = self.gate.as_ref();
                 let mut released = released.lock().expect("relay drop gate mutex");
                 while !*released {
                     released = signal.wait(released).expect("relay drop gate wait");
+                }
+            }
+        }
+
+        struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let (released, signal) = self.0.as_ref();
+                if let Ok(mut guard) = released.lock() {
+                    *guard = true;
+                    signal.notify_all();
                 }
             }
         }
@@ -984,10 +1000,15 @@ mod tests {
             .capability
             .clone();
         let started = Arc::new(tokio::sync::Notify::new());
+        let drop_entered = Arc::new(tokio::sync::Notify::new());
         let drop_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let _release_guard = ReleaseOnDrop(drop_gate.clone());
         let body = {
             let started = started.clone();
-            let drop_gate = DropGate(drop_gate.clone());
+            let drop_gate = DropGate {
+                entered: drop_entered.clone(),
+                gate: drop_gate.clone(),
+            };
             let stream = futures_util::stream::poll_fn(move |_| {
                 let _keep_drop_gate = &drop_gate;
                 started.notify_one();
@@ -1010,8 +1031,13 @@ mod tests {
             .expect("timed out waiting for started.notified()");
 
         let fence = relay.route_call_fence(&generation).unwrap();
+        let entered_wait = drop_entered.notified();
+        tokio::pin!(entered_wait);
+        entered_wait.as_mut().enable();
         let close = tokio::spawn(async move { fence.close_and_wait().await });
-        tokio::task::yield_now().await;
+        tokio::time::timeout(std::time::Duration::from_secs(30), entered_wait)
+            .await
+            .expect("timed out waiting for close cancellation to enter DropGate");
         assert!(!close.is_finished(), "A2/E2");
         let rejected = forward(
             State(relay.state.clone()),
