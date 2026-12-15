@@ -154,11 +154,17 @@ export async function prepareStandaloneHostWorker({ root, temp, productDirectory
   const exactAvailable = (row) => row && row.state === 'ready' && row.expires_at_ms > Date.now()
     && (providerCredentials || hasExactCredential(row));
   const assertCustody = () => {
+    // W0 flat and V2 structured Worker roots must both lack authority stores;
+    // a current-layout write cannot make the isolation oracle falsely green.
     for (const forbidden of ['credential.db', 'files.db', 'memory_fs.db', 'resources.db',
       'sessions.db', 'worker-registry.db', 'control-seal.key']) {
-      assert.equal(fs.existsSync(path.join(workerData, forbidden)), false,
-        `standalone Worker must not create ${forbidden}`);
+      for (const stateRoot of [workerData, path.join(workerData, 'state')]) {
+        assert.equal(fs.existsSync(path.join(stateRoot, forbidden)), false,
+          `standalone Worker must not create ${forbidden}`);
+      }
     }
+    assert.equal(fs.existsSync(path.join(workerData, 'identity', 'control-seal.key')), false,
+      'standalone Worker must not hold the current-layout Control seal');
     assert.ok(!logs().includes(workerSigning.secret_base64), 'request signer is not logged');
   };
   const waitReady = async () => {

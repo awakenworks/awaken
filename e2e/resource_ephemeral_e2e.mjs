@@ -124,9 +124,16 @@ async function main() {
     assert.equal((await json('GET', OTHER, `files/${otherWorkspaceFile.id}`)).status, 200);
 
     // The no-storage composition still runs the same authorization-independent
-    // lifecycle state machine over its in-memory adapter. A live Session edge
-    // must defer physical reclamation; archiving removes the edge and lets the
-    // background reconciler converge without a durable database.
+    // lifecycle state machine over its in-memory adapter. This Session has no
+    // User Event, so the accepted binding has not realized the File and cannot
+    // use the idle-only archive command; the durable reclaimer E2E separately
+    // proves physical retention for a realized live Session edge.
+    // The existing delete lifecycle closes an unused Preparing Session and
+    // releases its binding without reading a logically deleted File.
+    // | Rule | Session | File | Effect |
+    // | R1 | Preparing | live | accept the binding command |
+    // | R2 | Preparing | deleted | deny public File; no lazy read grant |
+    // | R3 | Preparing/deleting | deleted | delete Session and its intent |
     const heldFile = await upload(WORKSPACE, 'ephemeral session-held bytes');
     const heldSession = await json('POST', WORKSPACE, 'sessions', {
       agent: 'assistant',
@@ -142,11 +149,12 @@ async function main() {
       200,
     );
     assert.equal((await json('DELETE', WORKSPACE, `files/${heldFile.id}`)).status, 200);
-    await sleep(5_500);
+    assert.equal((await json('GET', WORKSPACE, `files/${heldFile.id}`)).status, 404, 'R2 public File is denied');
     assert.equal(
-      (await json('POST', WORKSPACE, `sessions/${heldSession.body.id}/archive`)).status,
+      (await json('DELETE', WORKSPACE, `sessions/${heldSession.body.id}`)).status,
       200,
     );
+    assert.equal((await json('GET', WORKSPACE, `sessions/${heldSession.body.id}`)).status, 404, 'R3 Session is deleted');
 
     const createdStore = await json('POST', WORKSPACE, 'memory_stores', { name: 'volatile' });
     assert.equal(createdStore.status, 200);

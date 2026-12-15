@@ -122,7 +122,7 @@ async function fileSinkCeiling() {
         ({ delta }) => delta.some((event) => event.type === 'agent.message')
           && delta.some((event) => event.type === 'session.status_idle'),
         'F3 synthetic file-ceiling turn commits its reply');
-      assert.equal(sqliteRows(path.join(directory, 'captured_content.db'),
+      assert.equal(sqliteRows(path.join(directory, 'state', 'captured_content.db'),
         'SELECT content FROM coordinator_data_capture_captured WHERE subject = ?', SUBJECT).length,
       0, 'D7 Run has the same Structured ceiling as both reads');
     }, { mode: 'management', extraEnv: { ...env, AWAKEN_TRACE_FILE: traceFile } });
@@ -148,7 +148,7 @@ async function main() {
   });
   const captured = () =>
     sqliteRows(
-      path.join(directory, 'captured_content.db'),
+      path.join(directory, 'state', 'captured_content.db'),
       'SELECT content FROM coordinator_data_capture_captured WHERE subject = ?',
       SUBJECT,
     ).length;

@@ -38,7 +38,7 @@ async function main() {
     ...realServerEnv('mcp', upstream, { mode: 'management' }),
     SESSION_DEPLOYMENT_STORAGE_DIR: sandboxDir,
   };
-  const database = path.join(dataDir, 'sessions.db');
+  const database = path.join(dataDir, 'state', 'sessions.db');
   let server: ReturnType<typeof spawnServer>['server'] | null = null;
 
   try {

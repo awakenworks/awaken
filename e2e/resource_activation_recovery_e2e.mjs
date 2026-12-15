@@ -183,8 +183,8 @@ async function main() {
   // authorize a second physical attempt.
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'awaken-activation-recovery-'));
   const upstream = await startFakeAnthropic(FAKE_KEY, { models: [MODEL] });
-  const sessionsDatabase = path.join(directory, 'sessions.db');
-  const registryDatabase = path.join(directory, 'worker-registry.db');
+  const sessionsDatabase = path.join(directory, 'state', 'sessions.db');
+  const registryDatabase = path.join(directory, 'state', 'worker-registry.db');
   let server = start(directory);
   try {
     await ready();
@@ -449,7 +449,7 @@ async function main() {
       // request bodies, credentials and source contents from diagnostics.
       try {
         console.error('E2E cleanup admission observations:', JSON.stringify({
-          dispatch: sqliteRows(path.join(directory, 'dispatch.db'),
+          dispatch: sqliteRows(path.join(directory, 'state', 'dispatch.db'),
             'SELECT run_id, thread_id, status, active_attempt_owner, active_attempt_epoch, '
               + 'active_attempt_closing FROM runtime_dispatch WHERE thread_id = ?', terminating.id),
           workers: sqliteRows(registryDatabase,

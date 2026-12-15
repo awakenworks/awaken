@@ -67,8 +67,8 @@ async fn build_all_in_one_router() -> awaken_process_startup::ColocatedTestProce
 }
 
 /// The tests that pin the local claim pool's MCP realization run on that pool.
-/// The seeded cloud default admits a preparing Session; LocalWorker realization
-/// may finish after create, while RegisteredWorker realizes on the first Run.
+/// The seeded cloud default admits a preparing Session; both LocalWorker and
+/// RegisteredWorker drive initial preparation after create.
 async fn build_local_placement_router() -> Router {
     awaken_process_startup::build_all_in_one_router_with_model(
         Arc::new(McpToolModel),
@@ -2226,23 +2226,8 @@ async fn create_published_mcp_session(app: &Router, agent: &str, vault_id: &str)
     session["id"].as_str().unwrap().to_string()
 }
 
-/// Drive the first Run of `session` and observe its terminal realization
-/// failure on registered placement. The effects are
-/// one terminal `session.error` naming the MCP server, no tool result, and the
-/// Session's terminated status. Returns the error's message.
-async fn wait_for_terminal_mcp_realization_failure(app: &Router, session: &str) -> String {
-    let (s, receipt) = send_user_message(app, session, "add 2 3").await;
-    assert_eq!(s, StatusCode::OK, "{receipt}");
-    observe_terminal_mcp_realization_failure(
-        app,
-        session,
-        DurableFact::committed_event_after(&receipt, "session.error"),
-    )
-    .await
-}
-
 async fn wait_for_initial_mcp_realization_failure(app: &Router, session: &str) -> String {
-    // C1 local create retained a preparing root; C2 its canonical realization
+    // C1 create retained a preparing root; C2 its canonical initial realization
     // commits session.error before any Run. E1 one terminal error and no MCP
     // tool result. The committed error itself is the unkeyed settle fact.
     observe_terminal_mcp_realization_failure(
@@ -2367,11 +2352,11 @@ async fn registered_worker_mcp_server_with_vault_credential_converses_across_run
 }
 
 /// Registered-Worker form of [`missing_vault_credential_fails_initial_mcp_realization_loudly`]:
-/// C1 the Session binds the authenticated server but selects no Vault; C2 its
-/// first Run is accepted. Effects: E1 create is accepted (realization belongs
-/// to the Worker that claims the first Run), E2 the Worker's initial
-/// realization fails terminally with one `session.error` naming the
-/// server, E3 the Session is terminated and no tool runs. F1=C1+C2=>E1+E2+E3.
+/// C1 the Session binds the authenticated server but selects no Vault; C2 the
+/// co-located Worker claims its initial preparation. Effects: E1 create is
+/// accepted, E2 the Worker's initial realization fails terminally with one
+/// `session.error` naming the server, E3 the Session is terminated and no tool
+/// runs. F1=C1+C2=>E1+E2+E3.
 #[tokio::test(flavor = "multi_thread")]
 async fn registered_worker_missing_vault_credential_fails_initial_mcp_realization_loudly() {
     let url = mock_calc_mcp().await;
@@ -2381,7 +2366,7 @@ async fn registered_worker_missing_vault_credential_fails_initial_mcp_realizatio
     let (s, session) = create_published_mcp_session_response(&app, "calc-agent", None).await;
     assert_eq!(s, StatusCode::OK, "{session}");
     let id = session["id"].as_str().unwrap().to_string();
-    wait_for_terminal_mcp_realization_failure(&app, &id).await;
+    wait_for_initial_mcp_realization_failure(&app, &id).await;
     shut_down_registered_worker_process(process).await;
 }
 
@@ -2512,7 +2497,7 @@ async fn registered_worker_refused_refresh_exchange_fails_initial_realization_wi
         create_published_mcp_session_response(&app, "calc-agent", Some(&vault_id)).await;
     assert_eq!(s, StatusCode::OK, "{session}");
     let id = session["id"].as_str().unwrap().to_string();
-    let message = wait_for_terminal_mcp_realization_failure(&app, &id).await;
+    let message = wait_for_initial_mcp_realization_failure(&app, &id).await;
     assert!(message.contains("auth challenge: HTTP 401"), "{message}");
     {
         let m = mock.lock().unwrap();
@@ -2658,7 +2643,7 @@ async fn registered_worker_wrong_client_secret_refuses_initial_realization_with_
         create_published_mcp_session_response(&app, "calc-agent", Some(&vault_id)).await;
     assert_eq!(s, StatusCode::OK, "{session}");
     let id = session["id"].as_str().unwrap().to_string();
-    let message = wait_for_terminal_mcp_realization_failure(&app, &id).await;
+    let message = wait_for_initial_mcp_realization_failure(&app, &id).await;
     assert!(message.contains("auth challenge: HTTP 401"), "{message}");
     {
         let m = mock.lock().unwrap();

@@ -1403,7 +1403,9 @@ log "6b/11 hard-kill one Worker container in place; its incarnation settles from
 # as a new incarnation of the same Worker ID; E3 the old incarnation records
 # its exact exit 137 from `lastState` before the new one is admitted; E4 public
 # work continues. Rules K1 C1+C2 => E1+E2; K2 E1 => E3; K3 E2 => E4. If the
-# container restarted twice before observation, E3 is Unknown instead.
+# container restarted twice before observation, E3 is Unknown instead. The
+# successor's registration and predecessor's exact exit are distinct durable
+# effects; observing E2 does not imply E3 has already committed.
 CRASHED_WORKER_UID=$(kubectl -n "$NS" get pod worker-0 -o jsonpath='{.metadata.uid}')
 CRASHED_CONTAINER=$(kubectl -n "$NS" get pod worker-0 -o jsonpath='{.status.containerStatuses[0].containerID}')
 CRASHED_INCARNATION=${CRASHED_CONTAINER#containerd://}
@@ -1429,10 +1431,14 @@ for _ in $(seq 1 120); do
   sleep 1
 done
 [ "$RESTARTED_LEASES" = "1" ] || { err "restarted container never registered as a new incarnation"; exit 1; }
-CRASHED_EXIT=$(kubectl -n "$NS" exec postgres-primary-0 -- psql -U postgres -d runtime -At -v ON_ERROR_STOP=1 -c \
-  "SELECT count(*) FROM worker_registry_worker
-     WHERE worker_id = '${CRASHED_WORKER_ID}' AND incarnation_id = '${CRASHED_INCARNATION}'
-     AND process_exit_json LIKE '%k8s-container-exit%' AND process_exit_json LIKE '%exit_code%137%'")
+for _ in $(seq 1 120); do
+  CRASHED_EXIT=$(kubectl -n "$NS" exec postgres-primary-0 -- psql -U postgres -d runtime -At -v ON_ERROR_STOP=1 -c \
+    "SELECT count(*) FROM worker_registry_worker
+       WHERE worker_id = '${CRASHED_WORKER_ID}' AND incarnation_id = '${CRASHED_INCARNATION}'
+       AND process_exit_json LIKE '%k8s-container-exit%' AND process_exit_json LIKE '%exit_code%137%'")
+  [ "$CRASHED_EXIT" = "1" ] && break
+  sleep 1
+done
 [ "$CRASHED_EXIT" = "1" ] || { err "killed incarnation has no exact lastState exit 137: $CRASHED_EXIT"; exit 1; }
 node "$DRIVER" verify-durable "$API_URL" "$DEPLOYMENT_ID" "$SESSION_ID" ADR71-AFTER-WORKER-CRASH
 ok "killed Worker container restarted in place, its old incarnation settled exit 137, and work continued"
@@ -2076,10 +2082,19 @@ IFS='|' read -r CHECKPOINT_IDLE_UID CHECKPOINT_IDLE_RV <<<"$CHECKPOINT_IDLE_META
 [ "$CHECKPOINT_IDLE_UID" = "$NATIVE_INPLACE_UID" ] && [ -n "$CHECKPOINT_IDLE_RV" ] \
   || { err "Q0 auxiliary fixture identity changed"; exit 1; }
 k3d_delete_exact_pod "$CLUSTER" "$NS" "$NATIVE_INPLACE" "$CHECKPOINT_IDLE_UID" "$CHECKPOINT_IDLE_RV"
-# Coordinator maintenance scans one worker_registry_worker row per 30s tick
-# round-robin across active and retired rows before releasing process-evidence
-# finalizers, so allow enough ticks for the exited pod to be visited.
+# Q0-C1 the registered successor container may complete as deletion begins;
+# Q0-C2 its retained Worker-process finalizer stays until the Coordinator's
+# one-candidate-per-tick evidence scan records that exact exit. With seven
+# Worker IDs and a 30s maintenance interval, 120s can precede the legitimate
+# release. Q0-E1 requires both bounded Pod deletion and the exact Registry
+# exit; a DELETE response or Completed Pod alone is not closure.
 kubectl -n "$NS" wait --for=delete "pod/$NATIVE_INPLACE" --timeout=360s
+CHECKPOINT_IDLE_EXIT=$(kubectl -n "$NS" exec postgres-standby-0 -- psql -U postgres -d runtime -At -v ON_ERROR_STOP=1 -c \
+  "SELECT count(*) FROM worker_registry_worker
+     WHERE worker_id='${NATIVE_INPLACE_WORKER}' AND incarnation_id='${NATIVE_RESTART_INCARNATION}'
+       AND process_exit_json::jsonb->>'evidence_ref' LIKE 'k8s-container-exit:v1:%${NATIVE_RESTART_INCARNATION}%'")
+[ "$CHECKPOINT_IDLE_EXIT" = 1 ] \
+  || { err "Q0 auxiliary Pod disappeared without its exact successor exit receipt: $CHECKPOINT_IDLE_EXIT"; exit 1; }
 create_native_worker_pod "$NATIVE_CHECKPOINT" Always
 kubectl -n "$NS" wait --for=condition=Ready "pod/$NATIVE_CHECKPOINT" --timeout=240s
 CHECKPOINT_A_META=$(kubectl -n "$NS" get pod "$NATIVE_CHECKPOINT" \

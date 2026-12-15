@@ -6,11 +6,10 @@
 // Run: (from e2e/)  node production_postgres_shared_pool_e2e.mjs
 
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { docker, startPostgres, stopPostgres } from './fixtures/postgres_container.mjs';
 import { startFakeAnthropic } from './fixtures/fake_anthropic_fixture.mjs';
 import {
   FILES_BETA,
@@ -30,7 +29,6 @@ import {
   readIdentityFile,
 } from './harness.mjs';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PORT_SHARED = Number(process.env.E2E_PORT ?? 38462);
 const PORT_SPLIT = PORT_SHARED + 1;
 const PORT_PEER = PORT_SHARED + 2;
@@ -41,51 +39,6 @@ const AGENT = `shared-pg-agent-${process.pid}`;
 const MODEL = `shared-pg-model-${process.pid}`;
 const MANAGED_BETA = 'managed-agents-2026-04-01';
 const MEMORY_BETA = 'agent-memory-2026-07-22';
-const INHERITED_DATABASE_URL = process.env.SESSION_DEPLOYMENT_DATABASE_URL;
-
-function docker(...args) {
-  return execFileSync('docker', args, { cwd: ROOT, encoding: 'utf8' }).trim();
-}
-
-async function startPostgres() {
-  if (INHERITED_DATABASE_URL) {
-    return { container: null, url: INHERITED_DATABASE_URL, owned: false };
-  }
-  const container = `awaken-shared-pool-pg-${process.pid}-${Date.now()}`;
-  docker(
-    'run', '-d', '--name', container,
-    '-e', 'POSTGRES_PASSWORD=test',
-    '-e', 'POSTGRES_DB=awaken',
-    '-p', '127.0.0.1::5432',
-    '--health-cmd=psql -U postgres -d awaken -c "SELECT 1" >/dev/null',
-    '--health-interval=1s', '--health-timeout=2s', '--health-retries=30',
-    'postgres:16-alpine',
-  );
-  await waitForValue(
-    () => docker('inspect', '--format', '{{.State.Health.Status}}', container),
-    (health) => health === 'healthy',
-    'disposable Postgres to become healthy',
-    { timeoutMs: 60_000, pollMs: 250 },
-  );
-  const mapping = docker('port', container, '5432/tcp').split('\n')[0];
-  const hostPort = mapping.slice(mapping.lastIndexOf(':') + 1);
-  return {
-    container,
-    url: `postgres://postgres:test@127.0.0.1:${hostPort}/awaken`,
-    owned: true,
-  };
-}
-
-function stopPostgres(pg) {
-  if (pg?.owned && pg.container) {
-    try {
-      docker('rm', '-f', pg.container);
-    } catch {
-      // Best-effort cleanup of disposable container.
-    }
-  }
-}
-
 async function jsonReq(method, url, body, extraHeaders = {}) {
   const beta = url.includes('/memory_stores')
     ? MEMORY_BETA

@@ -123,13 +123,159 @@ mod tests {
     use super::{Arc, MemoryBindingCompiler};
     use awaken_ext_memory::MemoryStoreHandle as _;
     use awaken_resource_contract::{
-        ConfigVersion, LiveResourceBindingVerifier, MemoryStoreConfigVersion, ResourceAccess,
+        ConfigVersion, LiveResourceBindingVerifier, MemErr, Memory, MemoryActor,
+        MemoryCopyWriteback, MemoryEntry, MemoryExecutionContent, MemoryGeneration, MemoryQueries,
+        MemorySnapshotSource, MemoryStoreConfigVersion, MemoryWriter, ResourceAccess,
         ResourceRegistryError,
     };
     use awaken_session_configuration_contract::resource::{
         ResolvedInput, ResolvedInputSource, ResolvedSessionResources, SessionResourceManifest,
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    fn memory_input(writable: bool) -> ResolvedInput {
+        ResolvedInput {
+            created_at_unix_ms: None,
+            updated_at_unix_ms: None,
+            binding_id: "notes".into(),
+            source: ResolvedInputSource::MemoryStore {
+                memory_store_id: "memory".into(),
+                config: MemoryStoreConfigVersion {
+                    memory_store_id: "memory".into(),
+                    version: ConfigVersion(4),
+                    retention_policy: Default::default(),
+                },
+            },
+            mount_path: "/mnt/memory".into(),
+            access: if writable {
+                ResourceAccess::ReadWrite
+            } else {
+                ResourceAccess::ReadOnly
+            },
+            instructions: None,
+        }
+    }
+
+    #[derive(Default)]
+    struct StaleSnapshot(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl MemorySnapshotSource for StaleSnapshot {
+        async fn snapshot_heads(&self, _: &str) -> Result<Vec<Memory>, MemErr> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(MemErr::AuthorityStale)
+        }
+    }
+    #[async_trait::async_trait]
+    impl MemoryQueries for StaleSnapshot {
+        async fn list(&self, _: &str, _: &str) -> Result<Vec<MemoryEntry>, MemErr> {
+            unreachable!("no content query after stale snapshot")
+        }
+        async fn get_by_path(&self, _: &str, _: &str) -> Result<Option<Memory>, MemErr> {
+            unreachable!("no content query after stale snapshot")
+        }
+    }
+    #[async_trait::async_trait]
+    impl MemoryWriter for StaleSnapshot {
+        async fn create_as(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<&MemoryActor>,
+        ) -> Result<Memory, MemErr> {
+            unreachable!("no write after stale snapshot")
+        }
+        async fn update_head_as(
+            &self,
+            _: &str,
+            _: &MemoryGeneration,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&MemoryActor>,
+        ) -> Result<Memory, MemErr> {
+            unreachable!("no write after stale snapshot")
+        }
+        async fn delete_by_path_as(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&MemoryActor>,
+        ) -> Result<(), MemErr> {
+            unreachable!("no write after stale snapshot")
+        }
+        async fn delete_if_match_as(
+            &self,
+            _: &str,
+            _: &str,
+            _: &MemoryGeneration,
+            _: Option<&MemoryActor>,
+        ) -> Result<bool, MemErr> {
+            unreachable!("no write after stale snapshot")
+        }
+    }
+    #[async_trait::async_trait]
+    impl MemoryCopyWriteback for StaleSnapshot {
+        async fn create_as(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<&MemoryActor>,
+        ) -> Result<Memory, MemErr> {
+            unreachable!("no write after stale snapshot")
+        }
+        async fn update_materialized(
+            &self,
+            _: &str,
+            _: &str,
+            _: &MemoryGeneration,
+            _: &str,
+        ) -> Result<Memory, MemErr> {
+            unreachable!("no write after stale snapshot")
+        }
+        async fn delete_if_match_as(
+            &self,
+            _: &str,
+            _: &str,
+            _: &MemoryGeneration,
+            _: Option<&MemoryActor>,
+        ) -> Result<bool, MemErr> {
+            unreachable!("no write after stale snapshot")
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_materialization_snapshot_defers_before_mount_or_write() {
+        // Causes: C1 an exact frozen Memory input; C2 a materialization claim;
+        // C3 its snapshot source rejects stale authority. Effects: E1 one
+        // snapshot attempt; E2 classified realization-not-ready RunError;
+        // E3 no query, mount, or write. M1=C1+C2+C3=>E1+E2+E3.
+        let source = Arc::new(StaleSnapshot::default());
+        let compiler =
+            MemoryBindingCompiler::new(MemoryExecutionContent::new(source.clone()), None);
+        let error = compiler
+            .compile(
+                "session",
+                "workspace",
+                &memory_input(true),
+                Some("original-claim".into()),
+            )
+            .await
+            .err()
+            .expect("M1 stale source must refuse");
+        assert_eq!(source.0.load(Ordering::SeqCst), 1, "M1/E1");
+        assert_eq!(
+            error.kind,
+            awaken_runtime_contract::runs::RunErrorKind::Unavailable,
+            "M1/E2"
+        );
+        assert_eq!(
+            error.code,
+            awaken_session_execution_contract::SESSION_REALIZATION_NOT_READY_CODE,
+            "M1/E2"
+        );
+    }
 
     #[derive(Default)]
     struct LiveBinding {
@@ -182,26 +328,7 @@ mod tests {
             let content = awaken_resource_contract::MemoryExecutionContent::new(repository.clone());
             let live = Arc::new(LiveBinding::default());
             let compiler = MemoryBindingCompiler::new(content.clone(), Some(live.clone()));
-            let input = ResolvedInput {
-                created_at_unix_ms: None,
-                updated_at_unix_ms: None,
-                binding_id: "notes".into(),
-                source: ResolvedInputSource::MemoryStore {
-                    memory_store_id: "memory".into(),
-                    config: MemoryStoreConfigVersion {
-                        memory_store_id: "memory".into(),
-                        version: ConfigVersion(4),
-                        retention_policy: Default::default(),
-                    },
-                },
-                mount_path: "/mnt/memory".into(),
-                access: if writable {
-                    ResourceAccess::ReadWrite
-                } else {
-                    ResourceAccess::ReadOnly
-                },
-                instructions: None,
-            };
+            let input = memory_input(writable);
             let manifest = SessionResourceManifest::new(
                 "workspace",
                 ResolvedSessionResources::try_new(vec![input.clone()], Vec::new()).unwrap(),

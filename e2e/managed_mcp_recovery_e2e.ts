@@ -158,7 +158,8 @@ async function main(): Promise<void> {
     assert.equal(fixtureB.calls.filter((call: any) => call.method === 'tools/call').length, 2);
     pass('R3 restart never republishes a removed generation');
 
-    // Cause/effect graph: desired count -> reachable fault points;
+    // Cause/effect graph: C0 original generation is Active+ACKed and Idle
+    // before arming; desired count -> reachable fault points;
     // fault point -> durable active/ACK state at death;
     // SIGKILL -> loss of process-local projections -> new-process handshake;
     // durable desired generations + restart -> exact recovered active/ACK set;
@@ -170,7 +171,7 @@ async function main(): Promise<void> {
     // publication effects applied before ACK; F5 ACK committed before response.
     // Cross F1..F5 with one/many attachments. Empty publication is reachable
     // only through retirement, so F3..F5 also run with zero desired attachments.
-    // Each rule requires the real HTTP adapter and production driver, exact
+    // Each rule requires C0, the real HTTP adapter and production driver, exact
     // crash marker, durable generation/ACK readback, restart and a terminal
     // observation. A dropped rule must fail the formal coverage manifest.
     const rules: Array<{ boundary: string; count: number }> = [];
@@ -218,6 +219,34 @@ async function main(): Promise<void> {
       const candidate = await client.beta.sessions.create({
         agent: alwaysAllowMcpAgent('assistant', originalServers), environment_id: 'env_default', vault_ids: [caseVault.id], betas: BETAS,
       });
+      // C0 is not implied by create 200 on cloud `env_default`
+      // (`AcceptDurableRoot`): the Session starts in `Preparing` until its
+      // background initial realization commits `acknowledge-session-realization`
+      // (`Preparing -> Idle`). Wait for all original MCP endpoints to complete
+      // their initial handshake and for an idempotent no-op agent update to be
+      // accepted (which requires `SessionExecutionState::Idle`), without
+      // sending a User message so the Session's Environment stays
+      // Unmaterialized (pure MCP realization refinement without concurrent
+      // `bind-environment` adoption commits).
+      await waitForValue(
+        async () => {
+          if (!oldFixtures.every((fixture) => fixture.calls.some((call: any) => call.method === 'initialize'))) {
+            return false;
+          }
+          try {
+            await update(client, candidate.id, originalServers, `baseline-${rule}`);
+            return true;
+          } catch (error: any) {
+            if (error?.status === 400 && String(error?.message ?? '').includes('idle session')) {
+              return false;
+            }
+            throw error;
+          }
+        },
+        Boolean,
+        `${rule}: C0 initial MCP realization idle`,
+        { timeoutMs: 30_000 },
+      );
       fs.rmSync(tracePath, { force: true });
       fs.rmSync(markerPath, { force: true });
       arm(candidate.id, boundary);

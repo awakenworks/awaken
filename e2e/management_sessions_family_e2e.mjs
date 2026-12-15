@@ -14,7 +14,7 @@
 //   C2 fields equal current values + no command key -> U2 semantic no-op
 //   C3 metadata key carries null -> U3 delete key + one update event
 //   C4 malformed update body or command precondition -> U4 reject before mutation
-//   C5 wildcard precondition -> U5 apply against the current root revision
+//   C5 idle Session + wildcard precondition -> U5 apply against the current root revision
 //   C6 metadata bag is null -> U6 clear the complete bag
 //
 // Decision table:
@@ -23,8 +23,8 @@
 // | U1 | absent | any | none | 404 |
 // | U2 | present | none | none | same ETag, no event |
 // | U3 | present | delete metadata | none | new ETag, key absent, one event |
-// | U4 | present | malformed agent/header | invalid | 400, unchanged root |
-// | U5 | present | title change | If-Match: * | apply, new title |
+// | U4 | present | malformed agent/header | invalid | 400, no authored change |
+// | U5 | present + idle | title change | If-Match: * | apply, new title |
 // | U6 | present | metadata null | none | clear all metadata keys |
 //
 // Terminal-disposition cause graph: C7 archive and delete are distinct retention
@@ -48,7 +48,9 @@
 // allows the same Run's post-tool request; C14 the cap is raised or removed;
 // C15 a System Event trails that confirmation even though confirmations are not
 // valid System predecessors; C18 lifecycle attempt boundaries may project
-// adjacent `running` observations without duplicating a domain effect. Effects are U10 exact SDK
+// adjacent `running` observations without duplicating a domain effect; C19
+// each mutable-budget command requires an exact prior User Run idle receipt.
+// Effects are U10 exact SDK
 // create/retrieve/list projection, U11 exact update or removal, U12 rejection
 // before root mutation, U13 one budget pause, and U14 automatic continuation of
 // the same Run without a second User Event or duplicated tool effect; U15 is a
@@ -62,8 +64,8 @@
 // | Rule | Created budget | Update | Effect |
 // |---|---|---|---|
 // | B1 | 100 USD cents | none | all Session reads echo 100 USD |
-// | B2 | 100 | 250 | root and subsequent reads echo 250 USD |
-// | B3 | 250 | null | budget is removed |
+// | B2 | 100 + exact idle | 250 | root and subsequent reads echo 250 USD |
+// | B3 | 250 + exact idle | null | budget is removed |
 // | B4 | absent | 100 | 400; budget remains absent |
 // | B5 | 100 | noncanonical/zero | 400; budget remains 100 |
 // | B6 | 1, exact MCP confirmation reaches next request | 100 | one resume; final end_turn; cost 28 |
@@ -280,12 +282,26 @@ async function main() {
   try {
     await withScenarioServer('management', 'mcp', Number(process.env.E2E_PORT), async (baseUrl) => {
       const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: baseUrl });
+      const settleIdleRun = async (sessionId, text, description) => {
+        const receipt = await client.beta.sessions.events.send(sessionId, {
+          events: [{ type: 'user.message', content: [{ type: 'text', text }] }],
+          betas: BETAS,
+        });
+        return waitForSessionEventReceipt(
+          client, sessionId, receipt.data[0]?.id, BETAS,
+          ({ delta }) => delta.some((event) =>
+            event.type === 'session.status_idle' && event.stop_reason?.type === 'end_turn'),
+          description,
+        );
+      };
 
       // Session Agent-tool admission cause/effect graph: C1 create carries an
       // unknown member in agent_with_overrides; C2 update carries the same
       // unknown member beside otherwise valid root fields. Effects: E1 400 from
       // the shared validator; E2 create adds no Session; E3 update changes no
-      // root revision, tools, title, or event. Decision rows: S1 C1=>E1+E2;
+      // authored tools, title, or session.updated event. A concurrent lawful
+      // realization may advance the root revision or append other events.
+      // Decision rows: S1 C1=>E1+E2;
       // S2 C2=>E1+E3. K/Constraint: both ingress paths reject before the single
       // Session aggregate, so normalization never silently drops the member.
       const sessionsBeforeUnknownCreate = (await drain(
@@ -386,6 +402,11 @@ async function main() {
       // -- mid-session agent update gate ------------------------------------
       // Only tools and MCP servers are mutable. Arrays are full replacements;
       // model/system/skills are rejected instead of being silently ignored.
+      // U5/U7 and this first tools update share the same idle precondition.
+      // Create 200 and root metadata writes do not prove it: the original
+      // accepted User Event must complete before changing Agent execution.
+      await settleIdleRun(session.id, 'prepare this Session',
+        'the exact initial Run establishes idle before Agent updates');
       const clearedTools = await client.beta.sessions.update(session.id, {
         agent: { tools: [] },
         betas: BETAS,
@@ -397,7 +418,8 @@ async function main() {
       const beforeUnknownUpdate = await client.beta.sessions
         .retrieve(session.id, { betas: BETAS })
         .withResponse();
-      const beforeUnknownUpdateEvents = (await sessionEvents(client, session.id)).length;
+      const beforeUnknownUpdateEvents = (await sessionEvents(client, session.id))
+        .filter((event) => event.type === 'session.updated').map((event) => event.id);
       const unknownToolUpdate = await rawUpdate(baseUrl, session.id, {
         title: 'must-not-apply-unknown-tool',
         agent: {
@@ -412,17 +434,13 @@ async function main() {
       const afterUnknownUpdate = await client.beta.sessions
         .retrieve(session.id, { betas: BETAS })
         .withResponse();
-      assert.equal(
-        afterUnknownUpdate.response.headers.get('etag'),
-        beforeUnknownUpdate.response.headers.get('etag'),
-        'S2/E3 root revision is unchanged',
-      );
       assert.equal(afterUnknownUpdate.data.title, beforeUnknownUpdate.data.title, 'S2/E3 title');
       assert.deepEqual(afterUnknownUpdate.data.agent.tools, beforeUnknownUpdate.data.agent.tools, 'S2/E3 tools');
-      assert.equal(
-        (await sessionEvents(client, session.id)).length,
+      assert.deepEqual(
+        (await sessionEvents(client, session.id))
+          .filter((event) => event.type === 'session.updated').map((event) => event.id),
         beforeUnknownUpdateEvents,
-        'S2/E3 no Session Event is appended',
+        'S2/E3 no authored Session update Event is appended',
       );
       await assert.rejects(
         () => client.beta.sessions.update(session.id, { agent: { model: 'forbidden-model' }, betas: BETAS }),
@@ -443,17 +461,6 @@ async function main() {
       }
       const afterRejectedUpdates = await client.beta.sessions.retrieve(session.id, { betas: BETAS });
       assert.notEqual(afterRejectedUpdates.title, 'must-not-apply', 'U4 rejected commands are effect-free');
-      const wildcardUpdate = await rawUpdate(
-        baseUrl,
-        session.id,
-        { title: 'wildcard-precondition' },
-        { 'if-match': '*' },
-      );
-      assert.equal(wildcardUpdate.status, 200, `U5 wildcard precondition applies: ${await wildcardUpdate.text()}`);
-      assert.equal(
-        (await client.beta.sessions.retrieve(session.id, { betas: BETAS })).title,
-        'wildcard-precondition',
-      );
       pass('session agent/update decision gate: valid tools replace; immutable and malformed inputs reject 400');
 
       const listed = (await drain(client.beta.sessions.list({ betas: BETAS }))).map((s) => s.id);
@@ -484,6 +491,12 @@ async function main() {
         .find((candidate) => candidate.id === budgeted.id);
       assert.deepEqual(listedBudgeted?.budget, budgeted.budget, 'B1 list uses the same projection');
 
+      // B2/B3 mutate the same execution root. A create receipt and budget
+      // projection are not idle evidence; each accepted Run supplies its own
+      // processed terminal receipt before the next budget command.
+      await settleIdleRun(budgeted.id, 'prepare budgeted Session',
+        'B2 exact Run receipt establishes idle before raising the budget');
+
       const raisedBudget = await client.beta.sessions.update(budgeted.id, {
         budget: {
           type: 'limit',
@@ -507,6 +520,9 @@ async function main() {
         '250',
         'B5 invalid updates leave the root unchanged',
       );
+
+      await settleIdleRun(budgeted.id, 'settle raised budget',
+        'B3 exact Run receipt establishes idle before removing the budget');
 
       const removedBudget = await client.beta.sessions.update(budgeted.id, {
         budget: null,
@@ -603,21 +619,26 @@ async function main() {
       pass('beta.sessions.resources.delete');
 
       // -- archive + delete --------------------------------------------------
-      // U7 requires actual Idle. On the registered Worker, create and the
-      // preceding authoring calls do not execute a Run. Establish that
-      // precondition through the existing local fake upstream and one exact
-      // no-tool User receipt; archive semantics remain unchanged.
-      const idleReceipt = await client.beta.sessions.events.send(session.id, {
-        events: [{ type: 'user.message', content: [{ type: 'text', text: 'hello' }] }],
-        betas: BETAS,
-      });
-      const idleTurn = await waitForSessionEventReceipt(
-        client, session.id, idleReceipt.data[0]?.id, BETAS,
-        ({ delta }) => delta.some((event) => event.type === 'session.status_idle' && event.stop_reason?.type === 'end_turn'),
-        'U7 the first Worker Run establishes the Idle archive precondition',
-      );
+      // U7 requires a fresh exact idle edge after the intervening authoring
+      // mutations; the earlier Run cannot certify this later archive window.
+      const idleTurn = await settleIdleRun(session.id, 'hello',
+        'U7 exact Worker Run establishes the Idle archive precondition');
       assert.ok(idleTurn.delta.some((event) => event.type === 'agent.message'), 'U7 fake upstream replied');
       assert.ok(idleTurn.delta.every((event) => event.type !== 'agent.tool_use' && event.type !== 'agent.mcp_tool_use'), 'U7 no tool effect');
+      // U5 shares U7's exact processed User receipt. The accepted Run's own
+      // idle edge, not an arbitrary aggregate status sample, proves that this
+      // wildcard title update is currently admissible.
+      const wildcardUpdate = await rawUpdate(
+        baseUrl,
+        session.id,
+        { title: 'wildcard-precondition' },
+        { 'if-match': '*' },
+      );
+      assert.equal(wildcardUpdate.status, 200, `U5 wildcard precondition applies: ${await wildcardUpdate.text()}`);
+      assert.equal(
+        (await client.beta.sessions.retrieve(session.id, { betas: BETAS })).title,
+        'wildcard-precondition',
+      );
       const archived = await client.beta.sessions.archive(session.id, { betas: BETAS });
       assert.ok(archived.archived_at, 'archived session carries archived_at');
       const archivedDelete = await client.beta.sessions.delete(session.id, { betas: BETAS });

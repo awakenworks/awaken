@@ -163,8 +163,8 @@ async function main() {
   // Decision rules: C1=>E1; C1+C2+C3=>E2; repaired(C2)+C3=>E3.
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'awaken-catalog-corruption-'));
   const upstream = await startFakeAnthropic(FAKE_KEY, { models: [MODEL] });
-  const resourceDatabase = path.join(directory, 'resources.db');
-  const sessionsDatabase = path.join(directory, 'sessions.db');
+  const resourceDatabase = path.join(directory, 'state', 'resources.db');
+  const sessionsDatabase = path.join(directory, 'state', 'sessions.db');
   let server = start(directory);
   try {
     await ready(server);

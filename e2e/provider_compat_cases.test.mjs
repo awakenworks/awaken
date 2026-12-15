@@ -505,7 +505,11 @@ function certificationFixture(t, { env = {}, exitCode = 0, spans,
     providerRunSelection: driver.providerRunSelection,
     spawnServer: (_mode, _port, values) => {
       ownedDirectory = path.dirname(values.HOME);
-      fs.writeFileSync(path.join(ownedDirectory, 'platform-workspace-id'), 'workspace');
+      // C1=the real certification owner reads the V2 identity location;
+      // E1=this controlled IO leaf supplies that exact bootstrap fact so D6
+      // observes cleanup outcomes, not a fixture-only ENOENT.
+      fs.mkdirSync(path.join(ownedDirectory, 'identity'), { recursive: true });
+      fs.writeFileSync(path.join(ownedDirectory, 'identity', 'platform-workspace-id'), 'workspace');
       child = strictStopNodeChild(exitCode);
       return { server: child };
     },

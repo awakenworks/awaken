@@ -2,7 +2,7 @@
 // TypeScript SDK. A session binds an inline MCP server (`mcp_servers`) to the
 // first matching vault-held `static_bearer` credential in `vault_ids`, using
 // normalized `mcp_server_url` equality. The deterministic MCP model (`add <a> <b>` →
-// `mcp__calc__add` → `result: <sum>`) converses across THREE turns on one
+// `mcp__calc__add` → labeled `result: <sum>`) converses across THREE turns on one
 // session. The Node fixture mirrors the in-process Rust mock from
 // crates/agents/awaken-server/tests/mcp_sessions.rs and records the
 // Authorization header, so this proves the vault-materialized bearer actually
@@ -20,7 +20,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { withScenarioServer, pass } from './harness.mjs';
 // @ts-ignore -- declarations are intentionally local to the JS harness matrix.
 import { startCalcFixture } from './fixtures/mcp_calc_fixture.mjs';
-import { alwaysAllowMcpAgent, sendManagedMessage } from './fixtures/managed_mcp_session.ts';
+import { alwaysAllowMcpAgent, labeledMcpResult, sendManagedMessage } from './fixtures/managed_mcp_session.ts';
 
 const BETAS = ['managed-agents-2026-04-01'];
 const CALC_TOKEN = 'calc-bearer-token-e2e'; // awaken-allow(secret):
@@ -40,6 +40,7 @@ const textFromContent = (content: unknown): string => {
     ? block.text
     : '';
 };
+
 
 const agentMessages = (events: SessionEvent[]): string[] =>
   events.filter((e) => e.type === 'agent.message').map((e) => textFromContent(e.content));
@@ -128,11 +129,11 @@ async function main(): Promise<void> {
       );
       assert.equal(toolResult.mcp_tool_use_id, toolUse.id);
       assert.equal(textFromContent(toolResult.content), '5');
-      assert.ok(
-        agentMessages(events).some((m) => m.includes('result: 5')),
-        `final message reports result: 5 — got ${JSON.stringify(agentMessages(events))}`,
-      );
-      pass('turn 1: add 2 3 -> mcp__calc__add mcp_tool_use, mcp_tool_result 5, "result: 5"');
+      // Raw committed result stays 5; the Runtime's model request wraps that
+      // untrusted MCP text before the deterministic model echoes it.
+      assert.ok(agentMessages(events).includes(labeledMcpResult('5')),
+        `final message reports labeled result: 5 — got ${JSON.stringify(agentMessages(events))}`);
+      pass('turn 1: add 2 3 -> mcp__calc__add mcp_tool_use, mcp_tool_result 5, labeled reply');
 
       // --- turn 2 on the SAME session: the connection serves the next turn ---
       await sendManagedMessage(client, session.id, 'add 40 2', BETAS);
@@ -142,10 +143,10 @@ async function main(): Promise<void> {
         'second turn mcp tool result is 42',
       );
       assert.ok(
-        agentMessages(events).some((m) => m.includes('result: 42')),
-        'second turn final message reports result: 42',
+        agentMessages(events).includes(labeledMcpResult('42')),
+        'second turn final message reports labeled result: 42',
       );
-      pass('turn 2 (same session): add 40 2 -> tool_result 42, "result: 42"');
+      pass('turn 2 (same session): add 40 2 -> tool_result 42, labeled reply');
 
       // --- turn 3: a plain message echoes (no tool call) ---
       await sendManagedMessage(client, session.id, 'just chatting', BETAS);

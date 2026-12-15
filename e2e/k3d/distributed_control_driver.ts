@@ -766,14 +766,19 @@ async function resumeNativeCheckpoint(
   assert.equal(result.data?.length, 1, 'one exact custom-result receipt');
   const resultId = result.data?.[0]?.id;
   assert.equal(typeof resultId, 'string');
+  // A4 the original successful client result is untrusted request-view data:
+  // the Provider must echo its exact tool/status envelope before end_turn.
+  // A5 a raw echo, wrong tool/status, missing idle, or second Provider reply
+  // cannot satisfy the recovered one-result/one-response terminal rule.
+  const expectedReply = `${marker}:<untrusted_external_data source="client_tool" tool="${CHECKPOINT_TOOL}" status="ok" trust="untrusted">\nresume-original-checkpoint\n</untrusted_external_data>`;
   const observed = await waitForSessionEventReceipt(
     client, sessionId, resultId, BETAS,
-    ({ delta }: { delta: any[] }) => delta.some((event) => event.type === 'agent.message'
-      && JSON.stringify(event.content).includes(`ADR71-PROVIDER:${marker}:resume-original-checkpoint`))
-      && delta.some((event) => event.type === 'session.status_idle' && event.stop_reason?.type === 'end_turn'),
+    ({ delta }: { delta: any[] }) => hasCompletedProviderMarker(delta, expectedReply),
     'same original checkpoint Run resumes to its one real terminal response',
     { timeoutMs: 240_000, pollMs: 500, retryReadError: (error: unknown) => retryableReadStatus(error) !== null },
   );
+  assertProviderResponseCount(observed.delta, expectedReply);
+  assert.equal(providerResponseCounts(observed.delta).size, 1, 'one Provider response for original result');
   assert.equal(observed.events.filter((event: any) => event.type === 'agent.custom_tool_use'
     && event.name === CHECKPOINT_TOOL).length, 1, 'no regenerated custom call');
   assert.equal(observed.events.filter((event: any) => event.type === 'user.custom_tool_result'

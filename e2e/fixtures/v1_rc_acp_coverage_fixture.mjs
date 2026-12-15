@@ -254,7 +254,7 @@ async function runAgyAndOpencodeNamespaceAndWorkdir({
     });
     const ocSession = await clientNs.beta.sessions.create({
       agent: opencodeAgent,
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     });
     const ocDone = await sendAndWaitIdle(clientNs, ocSession.id, 'PING_OPENCODE', 'acp:opencode managed config run');
@@ -292,7 +292,7 @@ async function runAgyAndOpencodeNamespaceAndWorkdir({
     });
     const wdSession = await clientWd.beta.sessions.create({
       agent: wdAgyAgent,
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     });
     const wdDone = await sendAndWaitIdle(clientWd, wdSession.id, 'PING_AGY_WD', 'acp:agy workdir run');
@@ -343,7 +343,7 @@ async function runAgyAndOpencodeNamespaceAndWorkdir({
       body: JSON.stringify({
         command_id: 'v1-rc-wd-opaque-env-create',
         name: 'TrustedHost Unscoped Workdir',
-        config: { type: 'self_hosted' },
+        config: { type: 'cloud' },
         sandbox_policy: { policy_id: 'v1-rc-wd-opaque-th', version: 1 },
       }),
     });

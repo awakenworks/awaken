@@ -110,7 +110,7 @@ function sqlite(database, sql) {
 }
 
 function intents(directory) {
-  const database = path.join(directory, 'resources.db');
+  const database = path.join(directory, 'state', 'resources.db');
   return sqliteRows(
     database,
     'SELECT data FROM resource_lifecycle_purge_intents ORDER BY intent_id',
@@ -166,8 +166,8 @@ function encoded(value) {
 
 async function main() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'awaken-reclamation-faults-'));
-  const lifecycle = path.join(directory, 'resources.db');
-  const files = path.join(directory, 'files.db');
+  const lifecycle = path.join(directory, 'state', 'resources.db');
+  const files = path.join(directory, 'state', 'resources.db');
   let server = start(directory);
   try {
     await ready(server);

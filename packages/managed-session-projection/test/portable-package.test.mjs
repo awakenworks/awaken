@@ -91,8 +91,8 @@ test('an external consumer locked closure follows the workspace lockfile and ref
     { '@babel/runtime': '7.29.7', '@scope/hooks': '1.0.0', schema: '3.1.1', sdk: '1.0.0', zod: '4.0.0' });
   assert.throws(() => lockedClosure(lock, [['sdk', '2.0.0']]), /sdk@2.0.0 is not in the workspace lockfile/);
   assert.throws(() => lockedClosure(lock, [['sdk', '1.0.0'], ['split', '1.0.0']]), /schema is locked at both|schema@3.2.0 is not/);
-  const real = lockedClosure(workspaceLockfile(), [['@anthropic-ai/sdk', '0.132.1']]);
-  assert.equal(real['@anthropic-ai/sdk'], '0.132.1');
+  const real = lockedClosure(workspaceLockfile(), [['@anthropic-ai/sdk', '1.18.0']]);
+  assert.equal(real['@anthropic-ai/sdk'], '1.18.0');
   assert(real['@babel/runtime'] && real.standardwebhooks, JSON.stringify(real));
 });
 
@@ -108,7 +108,7 @@ test('packed projection runs and typechecks from an isolated external consumer w
       devDependencies }));
     // The consumer installs the versions the workspace lockfile verified, all
     // already in the shared store: the gate never depends on the registry.
-    const locked = lockedClosure(workspaceLockfile(), [['@anthropic-ai/sdk', '0.132.1'], ...Object.entries(devDependencies)]);
+    const locked = lockedClosure(workspaceLockfile(), [['@anthropic-ai/sdk', '1.18.0'], ...Object.entries(devDependencies)]);
     writeFileSync(join(consumer, 'pnpm-workspace.yaml'), 'overrides:\n'
       + Object.entries(locked).map(([name, version]) => `  '${name}': ${version}\n`).join(''));
     packageManager(['install', '--prefer-offline', '--ignore-scripts', '--no-frozen-lockfile'], consumer);
@@ -126,7 +126,7 @@ test('packed projection runs and typechecks from an isolated external consumer w
     assert(installed.startsWith(resolve(consumer) + sep), 'production package must not resolve to the sibling source checkout');
     const installedManifest = JSON.parse(readFileSync(join(installed, 'package.json'), 'utf8'));
     assert.equal(installedManifest.version, '0.1.2');
-    assert.deepEqual(installedManifest.dependencies, { '@anthropic-ai/sdk': '0.132.1' });
+    assert.deepEqual(installedManifest.dependencies, { '@anthropic-ai/sdk': '1.18.0' });
     const runtime = `
       import assert from 'node:assert/strict';
       import {createRequire} from 'node:module';

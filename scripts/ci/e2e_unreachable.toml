@@ -451,10 +451,10 @@ reason = "Library-embedding PgTransactionResource claimed-read preparation deleg
 evidence = "cargo test -p awaken-coordinator (crates/apps/awaken-coordinator/src/control_service_boundary.rs)"
 
 [[waiver]]
-path = "crates/platform/dispatch/awaken-dispatch/src/postgres.rs"
-ranges = ["368-375"]
-reason = "Offline PostgreSQL dispatch migration release-profile metadata delegator not invoked by the HTTP API server."
-evidence = "cargo test -p awaken-dispatch (crates/platform/dispatch/awaken-dispatch/src/postgres/migration_profiles.rs)"
+path = "crates/platform/session/awaken-session-store/src/postgres.rs"
+ranges = ["184-191"]
+reason = "Offline PostgreSQL migration release-profile metadata delegator not invoked by the HTTP API server."
+evidence = "cargo test -p awaken-session-store (crates/platform/session/awaken-session-store/src/postgres/migration_profiles.rs)"
 
 [[waiver]]
 path = "crates/platform/dispatch/awaken-dispatch-contract/src/work_parking.rs"
@@ -665,3 +665,57 @@ path = "crates/apps/awaken-process-startup/src/portable_data_transfer/archive.rs
 ranges = ["126-127", "145", "149-150", "152-155", "165", "177-180", "192-198", "214", "241-244", "251", "266", "268", "270", "371-372", "400-402", "499", "502", "506", "508-515", "527-530", "557-560", "578-581", "584-585", "593-595", "661-664"]
 reason = "Defensive ZIP archive IO, corrupt NDJSON row, column-count mismatch, digest mismatch, and streaming channel-drop error arms."
 evidence = "cargo test -p awaken-process-startup (crates/apps/awaken-process-startup/src/portable_data_transfer/archive.rs)"
+
+[[waiver]]
+path = "crates/platform/resources/awaken-resource-worker-http/src/memory_transport.rs"
+ranges = ["406", "426"]
+reason = "Worker-side typed Memory error conversion needs a stale response from a separately running Coordinator after the Worker has retained its original claim; the served Coordinator route itself returns the typed 409 without invoking this client adapter."
+evidence = "cargo test -p awaken-resource-worker-http --test memory_transport realization_memory_is_read_only_and_fenced_by_worker_and_session_root; e2e/worker_transport_e2e.mjs M2/M3/M5 covers the served refusal"
+
+[[waiver]]
+path = "crates/platform/session/awaken-session-execution-contract/src/session_realization/control_failure.rs"
+ranges = ["107-109"]
+reason = "Worker-internal stale Session owner to RunError conversion requires lease supersession between one retained Worker claim and its effect, not a choice on the served API request body."
+evidence = "cargo test -p awaken-session-execution-contract realization_control_failures_round_trip_without_semantic_loss (T1b)"
+
+[[waiver]]
+path = "crates/platform/session/awaken-session-execution-contract/src/session_realization/effect_failure.rs"
+ranges = ["231"]
+reason = "Worker-internal disposition of the classified stale-owner RunError follows the same retained-claim lease race, outside independently selectable served API input."
+evidence = "cargo test -p awaken-session-execution-contract effect_failure_disposition_is_exhaustive_over_fault_and_code"
+
+[[waiver]]
+path = "crates/platform/environment/awaken-provisioning-contract/src/sandbox/error.rs"
+ranges = ["230"]
+reason = "Sandbox-port projection of a stale Memory snapshot requires the Worker-side resource claim to retire mid-effect; the served Resource HTTP refusal is exercised separately."
+evidence = "cargo test -p awaken-provisioning-contract stale_memory_authority_defers_without_granting_a_mount; e2e/worker_transport_e2e.mjs M2/M3"
+
+[[waiver]]
+path = "crates/platform/dispatch/awaken-dispatch/src/postgres.rs"
+ranges = ["484", "486-491", "493", "512"]
+reason = "The absent guarded row and claim-row serialization retry/refusal require a stale internal Worker claim or an external concurrent PostgreSQL writer, not an HTTP request value; the final loop-exhaustion assertion is structurally unreachable because each fourth attempt returns."
+evidence = "AWAKEN_TEST_DATABASE_URL=<task-owned PostgreSQL> cargo test -p awaken-dispatch --features test-support --test durable_postgres postgres_claim_guard_retries_snapshot_conflict_before_checkpoint_read"
+
+[[waiver]]
+path = "crates/platform/execution/awaken-session-run-delivery/src/memory_binding_compiler.rs"
+ranges = ["49", "54-55"]
+reason = "Worker-side snapshot preparation needs the original Memory lease to retire between an accepted Run and physical materialization. The public API cannot select that race from a request body; the direct compiler test holds the original frozen input and refuses before mounting or writing."
+evidence = "cargo test -p awaken-session-run-delivery stale_materialization_snapshot_defers_before_mount_or_write; e2e/worker_transport_e2e.mjs M2/M3/M5 covers the served typed refusal"
+
+[[waiver]]
+path = "crates/platform/session/awaken-session-store/src/deployments.rs"
+ranges = ["293", "597"]
+reason = "LLVM assigns zero-count regions to the closing braces of the preceding SQLite and PostgreSQL persist methods; neither has a separate API behavior. Production SQLite/PG scheduled-failure cases execute the adjacent transaction and lifecycle helper."
+evidence = "e2e/managed_deployment_durable_failure_e2e.mjs; cargo test -p awaken-session-store (deployment repository conformance)"
+
+[[waiver]]
+path = "crates/platform/deployment/awaken-deployment-application/src/lib.rs"
+ranges = ["744", "746"]
+reason = "The post-write CAS error propagation needs a concurrent Deployment writer between one scheduled failure read and commit, not an API request value; LLVM also marks the closing brace as a zero-count region. The durable CAS test holds this fault cut; the production PG scenario hits the adjacent success/notification path."
+evidence = "e2e/managed_deployment_durable_failure_e2e.mjs; cargo test -p awaken-deployment-application failed_scheduled_run_and_pause_share_one_durable_cas"
+
+[[waiver]]
+path = "crates/platform/sandbox/awaken-sandbox-local/src/provider.rs"
+ranges = ["1600", "1607"]
+reason = "The Workdir-only controlled-process binding requires installed scoped PID execution plus a current physical marker; the served namespace tier uses NamespaceSandbox's separate binding, while ordinary local Workdir has no such scoped execution. No public request selects this Workdir physical combination."
+evidence = "cargo test -p awaken-sandbox-local --test local_provider; cargo test -p awaken-process-startup local_process (NamespaceSandbox binding); e2e/hand_brain_remote_worker_e2e.ts namespace"

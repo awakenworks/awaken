@@ -7,7 +7,7 @@
 // SEPARATE directory, authors the model there, runs a session over a
 // fake upstream, and asserts the stores physically landed where configured — the
 // redirected files exist in the other dir, and NOT in the bundle dir (admin/sessions
-// stay in the bundle). This is the precondition for splitting control / server into
+// stay under the bundle's V2 state root). This is the precondition for splitting control / server into
 // separate services that share per-component databases.
 //
 // Run: (from e2e/)  npm install && node awaken_per_component_db_e2e.mjs
@@ -18,7 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import Anthropic from '@anthropic-ai/sdk';
 import { startFakeAnthropic } from './fixtures/fake_anthropic_fixture.mjs';
-import { dbFilePath, spawnProduction, stopServer, waitForPort, waitForSessionEventReceipt } from './harness.mjs';
+import { spawnProduction, stopServer, waitForPort, waitForSessionEventReceipt } from './harness.mjs';
 
 const PORT = Number(process.env.E2E_PORT ?? 38421);
 const BETAS = ['managed-agents-2026-04-01'];
@@ -119,10 +119,14 @@ async function main() {
     assert.ok(!fs.existsSync(path.join(bundle, 'catalog.db')), 'catalog is not in the bundle');
     assert.ok(!fs.existsSync(path.join(bundle, 'credential.db')), 'credential is not in the bundle');
     assert.ok(!fs.existsSync(path.join(bundle, 'config.db')), 'config is not in the bundle');
-    // The un-redirected components stay in the bundle.
-    assert.ok(fs.existsSync(dbFilePath(bundle, 'admin.db')), 'admin stays in the bundle');
-    assert.ok(fs.existsSync(dbFilePath(bundle, 'sessions.db')), 'sessions stays in the bundle');
-    console.log('ok: catalog/credential/config isolated to their own DBs; admin/sessions in the bundle');
+    // C1=three Control stores redirected; C2=V2 first installation; E1=the
+    // remaining Control authorities share state/control.db and Session owns
+    // state/sessions.db, with no legacy flat copies. The split paths stay exact.
+    assert.ok(fs.existsSync(path.join(bundle, 'state', 'control.db')), 'admin stays in the V2 Control bundle');
+    assert.ok(fs.existsSync(path.join(bundle, 'state', 'sessions.db')), 'sessions stays in the V2 Session bundle');
+    assert.ok(!fs.existsSync(path.join(bundle, 'admin.db')), 'no parallel flat admin store');
+    assert.ok(!fs.existsSync(path.join(bundle, 'sessions.db')), 'no parallel flat Session store');
+    console.log('ok: catalog/credential/config isolated to their own DBs; Control/Session retain V2 bundle owners');
 
     // The split stores still resolve + run the configured model over the wire.
     const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: base });

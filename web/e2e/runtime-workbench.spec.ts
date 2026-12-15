@@ -232,16 +232,23 @@ test("quiet active work offers a read-only history check and clears on real prog
 
 test("live text grows without entering history or changing command authority", async ({ page }, info) => {
   // DT-PREVIEW: P1 idle + preview only -> no invented active state/admission;
-  // P2 committed running + matching deltas -> visible growth; P3 foreign id ->
+  // P2 committed running + its new subscription + matching deltas -> visible
+  // growth without remounting away the unsent draft; P3 foreign id ->
   // ignored; P4 matching commit -> one final message/copy, no preview duplicate.
+  // P5 the one stream requests message and thinking deltas; neither preview
+  // type supplies command authority or durable history by itself.
   // The fixture transports controlled bytes; the real-model film separately
   // proves actual provider deltas and painted growth over time.
   const state = await runtimeFixture(page);
   await controlledPreviewTransport(page);
+  // Install before mount so the idle summary's existing 15s refetch timer is
+  // owned by the test clock; installing after mount leaves that timer real.
+  await page.clock.install();
   await page.goto(`/w/default/sessions/${sid}`);
   await expect.poll(() => page.evaluate(() => (window as unknown as { __previewStreams: string[] }).__previewStreams.length)).toBeGreaterThan(0);
+  const firstStreamCount = await page.evaluate(() => (window as unknown as { __previewStreams: string[] }).__previewStreams.length);
   const url = await page.evaluate(() => (window as unknown as { __previewStreams: string[] }).__previewStreams[0]);
-  expect(new URL(url).searchParams.getAll("event_deltas[]")).toEqual(["agent.message"]);
+  expect(new URL(url).searchParams.getAll("event_deltas[]")).toEqual(["agent.message", "agent.thinking"]);
   const draft = page.getByLabel("Message to agent", { exact: true });
   await draft.fill("Keep my unsent request while this response changes.");
   const composer = page.getByRole("button", { name: "Send", exact: true });
@@ -253,7 +260,14 @@ test("live text grows without entering history or changing command authority", a
   const running = { id: "live-running", type: "session.status_running", processed_at: stamp(200) };
   state.status = "running";
   state.history.push(running);
-  await previewFrame(page, running);
+  // Idle closes SSE. Let the existing aggregate poll observe the new committed
+  // status, opening one active subscription without remounting the draft.
+  await page.clock.runFor(16_000);
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __previewStreams: string[] }).__previewStreams.length)).toBeGreaterThan(firstStreamCount);
+  await expect(draft).toHaveValue("Keep my unsent request while this response changes.");
+  await expect(composer).toBeDisabled();
+  await previewFrame(page, { type: "event_start", event: { id: "live-response", type: "agent.message" } });
+  await previewFrame(page, { type: "event_delta", event_id: "live-response", delta: { type: "content_delta", index: 0, content: { type: "text", text: "Visible" } } });
   const preview = page.locator(".transcript-live-preview");
   await expect(preview).toContainText("Visible");
   await expect(composer).toBeDisabled();
@@ -408,25 +422,32 @@ test("an unavailable history continuation cannot publish a partial ready state",
 });
 
 test("a live frame cannot admit input before complete history is observed", async ({ page }) => {
-  // R20 aggregate idle + one live frame + unread cursor tail -> retain input
-  // but block dispatch. R21 the exact full observation completes -> admit the
-  // same draft; a stream cache update cannot certify a missing history prefix.
+  // R20 aggregate idle + one live frame + blocked cursor tail -> the preview
+  // may appear or be withheld, but the missing tail cannot admit the draft.
+  // R21 the exact full observation completes -> show both history pages and
+  // admit the same draft; a stream cache update cannot certify the prefix.
   const state = await runtimeFixture(page);
   state.stream = `event: agent.message\ndata: ${JSON.stringify({ id: "history-0", type: "agent.message", processed_at: stamp(1), content: [{ type: "text", text: "Earlier evidence 0" }] })}\n\n`;
   let release = () => {};
+  let tailRequested = false;
   const tail = new Promise<void>(resolve => { release = resolve; });
   await page.route("**/v1/**", async route => {
     const url = new URL(route.request().url());
-    if (logicalApiPath(url.href) === `${origin}/events` && url.searchParams.has("page")) await tail;
+    if (logicalApiPath(url.href) === `${origin}/events` && url.searchParams.has("page")) {
+      tailRequested = true;
+      await tail;
+    }
     await route.fallback();
   });
   try {
     await page.goto(`/w/default/sessions/${sid}`);
-    await expect(page.getByText("Earlier evidence 0", { exact: true })).toBeVisible();
+    await expect.poll(() => tailRequested).toBe(true);
+    await expect(page.getByText("Latest evidence is retained after page two.", { exact: true })).toHaveCount(0);
     const input = page.getByLabel("Message to agent", { exact: true });
     await input.fill("Retain this until the history is complete.");
     await expect(page.getByRole("button", { name: "Send", exact: true })).toBeDisabled();
     release();
+    await expect(page.getByText("Earlier evidence 0", { exact: true })).toBeVisible();
     await expect(page.getByText("Latest evidence is retained after page two.", { exact: true })).toBeVisible();
     await expect(input).toHaveValue("Retain this until the history is complete.");
     await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled();

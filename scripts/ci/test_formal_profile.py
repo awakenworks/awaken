@@ -347,7 +347,7 @@ class ProfileTests(unittest.TestCase):
                       "R2: reuse the shared deadline owner")
         self.assertEqual(commands[0], [
             "tlc_model", "run_with_deadline", "1800", "java",
-            "-Djava.io.tmpdir=$tlc_state_root", "-Xmx4096m",
+            "-Xmx4096m",
             "-XX:+UseParallelGC", "-jar", "$tla_jar", "-workers", "8",
             "-metadir", "$tlc_state_root/session-execution-replacement-chain",
             "-config", "formal/tla/SessionExecutionReplacementChain.cfg",
@@ -432,6 +432,54 @@ class ProfileTests(unittest.TestCase):
                              ["d1", "d2", "w1", "w2", "a", "fail12", "b", "fail13", "c"], "Q3")
             result, rows = run("0")
             self.assertEqual((result.returncode, rows), (2, []), "Q6")
+
+    def test_tlc_parallel_parsers_keep_standard_module_scratch_per_model(self):
+        """TLC parser cause/effect table: P1 two ordinary models run together;
+        P2 a deadline model carries the former shared Java tmp setting.
+        Each parses a same-named standard module into its own directory and
+        returns 0; neither process can remove or overwrite the other's input.
+        P1/P2 without isolation would share scratch and fail the sentinel.
+        The queue still owns budgets, ordering, and the original model result.
+        """
+        root = Path(__file__).resolve().parents[2]
+        gate = (root / "scripts/ci/check_formal.sh").read_text()
+        start = gate.index("tlc_queue=()\n")
+        end = gate.index("\n}\n", gate.index("tlc_run_queue() {")) + 3
+        runner = gate[start:end]
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            script = work / "run.sh"
+            script.write_text(
+                "set -euo pipefail\nformal_tier=full\n"
+                "formal_tmp_root=" + shlex.quote(str(work / "tmp")) + "\n"
+                'tlc_state_root="$formal_tmp_root/tlc-states"\n'
+                'run_with_deadline() { shift; "$@"; }\n'
+                'java() {\n'
+                '  local arg model="${@: -1}" scratch="$tlc_state_root/shared"\n'
+                '  for arg in "$@"; do\n'
+                '    case "$arg" in -Djava.io.tmpdir=*) scratch="${arg#*=}";; esac\n'
+                '  done\n'
+                '  mkdir -p "$scratch"\n'
+                '  printf "%s\\n" "$model" > "$scratch/Standard.tla"\n'
+                '  sleep 0.2\n'
+                '  [ "$(cat "$scratch/Standard.tla")" = "$model" ]\n'
+                '}\n'
+                + runner
+                + 'tlc_model run_with_deadline 30 java -Djava.io.tmpdir="$tlc_state_root" '
+                '-jar fixture.jar -metadir "$tlc_state_root/c" -config c.cfg c.tla\n'
+                'tlc_model java -jar fixture.jar -metadir "$tlc_state_root/a" -config a.cfg a.tla\n'
+                'tlc_model java -jar fixture.jar -metadir "$tlc_state_root/b" -config b.cfg b.tla\n'
+                'tlc_run_queue\n'
+            )
+            result = subprocess.run(["bash", str(script)], capture_output=True, text=True,
+                                    env=dict(os.environ, AWAKEN_TLC_JOBS="2"))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            scratch = work / "tmp/tlc-states/java-tmp"
+            self.assertEqual(
+                {entry.name: (entry / "Standard.tla").read_text().strip()
+                 for entry in scratch.iterdir()},
+                {"0": "c.tla", "1": "a.tla", "2": "b.tla"},
+            )
 
     def test_tlc_runner_reuses_only_an_identical_recorded_pass(self):
         """The TLC verdict store, through the real runner and tlc_verdicts.py.
@@ -537,7 +585,7 @@ class ProfileTests(unittest.TestCase):
                     and not line.lstrip().startswith("#")]
         self.assertEqual(commands, [[
             "tlc_model", "run_with_deadline", "300", "java",
-            "-Djava.io.tmpdir=$tlc_state_root", "-Xmx4096m",
+            "-Xmx4096m",
             "-XX:+UseParallelGC", "-jar", "$tla_jar", "-workers", "8",
             "-metadir", "$tlc_state_root/k8s-process-observation",
             "-config", "formal/tla/K8sProcessObservation.cfg",

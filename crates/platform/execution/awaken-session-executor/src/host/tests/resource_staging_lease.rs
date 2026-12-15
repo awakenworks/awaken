@@ -2383,12 +2383,14 @@ async fn cold_staging_renews_for_ten_ttls_with_mixed_control_latency() {
         .insert("soak-00".into(), ttl * 10);
     tokio::time::timeout(std::time::Duration::from_millis(ttl * 5), async {
         while !tasks[0].is_finished() {
-            let _ = f
+            let renewed = f
                 .host
                 .run_assembly
                 .renew_due_session_realizations(timing)
                 .await;
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            if matches!(renewed, Ok(0)) {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
         }
     })
     .await

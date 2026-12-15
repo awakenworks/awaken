@@ -128,14 +128,24 @@ async function main() {
 
       // P2: WorkUnit profiled Session + unplaceable Run -> dispatch readiness + cancel.
       const pendingSessionId = `sesn_profiled_pending_${Date.now()}`;
-      const prepRefused = await api(base, 'POST', '/v1/awaken/sessions', {
-        session_id: `${pendingSessionId}_prep`,
+      // Causes: C1 a registered Worker owns the non-self-hosted Environment;
+      // C2 the caller explicitly requests run-free preparation. Effect E1:
+      // creation accepts one durable preparation intent and returns its exact
+      // Session observation without admitting a model Run. The self-hosted
+      // refusal branch is owned by placement-unit tests.
+      // | Rule | Owner | Self-hosted | Request | Result |
+      // | P2a | Worker | no | yes | 202 + same-id preparation observation |
+      const prepRequestedId = `${pendingSessionId}_prep`;
+      const prepRequested = await api(base, 'POST', '/v1/awaken/sessions', {
+        session_id: prepRequestedId,
         mode: 'work_unit',
         agent_id: agentId,
         environment_id: 'env_default',
         request_initial_preparation: true,
       });
-      assert.equal(prepRefused.status, 400, `local run-free prep refused (got ${prepRefused.status})`);
+      assert.equal(prepRequested.status, 202, `Worker run-free prep accepted (got ${prepRequested.status}): ${prepRequested.text}`);
+      assert.equal(prepRequested.json.id, prepRequestedId);
+      assert.equal(prepRequested.json.initial_preparation?.session_id, prepRequestedId);
 
       const pendingCreated = await api(base, 'POST', '/v1/awaken/sessions', {
         session_id: pendingSessionId,

@@ -9,7 +9,7 @@
 
 import assert from 'node:assert/strict';
 import Anthropic from '@anthropic-ai/sdk';
-import { withScenarioServer, pass, waitForValue } from './harness.mjs';
+import { withScenarioServer, pass, retryableReadStatus, waitForValue } from './harness.mjs';
 
 /**
  * Causal graph
@@ -419,6 +419,9 @@ async function main() {
         () => drain(client.beta.sessions.events.list(outcomeRun.session_id, { betas: BETAS })),
         (events) => events.some((event) => event.type === 'user.define_outcome'),
         'D11 initial Outcome Event to acquire its committed projection anchor',
+        // D11/R1 already accepted one Run. A transient list 503 during an
+        // evolving committed prefix retries only this read, never its command.
+        { retryReadError: (error) => retryableReadStatus(error) !== null },
       );
       const defined = outcomeEvents.find((event) => event.type === 'user.define_outcome');
       assert.equal(defined?.description, 'Produce a verified report', 'D11 exact initial event');

@@ -382,6 +382,11 @@ async fn live_postgres_http_cap_two_resumes_distinct_claims() {
     // pool, copied SQL writer, sleep or weaker authority assertion is used.
     // Both exact children also renew the same parent Work: the ordinary writer
     // must serialize those renewals, not reject one with a stale RR snapshot.
+    // H4-C4: after both Dispatch row locks release, their distinct requests
+    // may race one Session root CAS. A classified Retryable result permits one
+    // exact same-claim retry after both first replies; terminal/refusal does
+    // not. H4-E4: both original children then get directives, while the parent
+    // Work remains unchanged. No new claim or User command is issued.
     let fixture = Fixture::new(2, true, true).await;
     let http = HttpFixture::new(&fixture).await;
     let parent = fixture.entry_for(&http.identity.lease_owner()).await;
@@ -427,9 +432,10 @@ async fn live_postgres_http_cap_two_resumes_distinct_claims() {
         let session = parent.id.clone();
         let receipt = receipt.clone();
         tasks.push(tokio::spawn(async move {
-            client
+            let result = client
                 .resume_session(&identity, &claim, session.as_str(), Some(&receipt), None)
-                .await
+                .await;
+            (claim, result)
         }));
     }
     tokio::time::timeout(PROGRESS, async {
@@ -444,12 +450,35 @@ async fn live_postgres_http_cap_two_resumes_distinct_claims() {
         }
     }).await.expect("H4 both actual claim-row waiters must be observable");
     blocker.rollback().await.unwrap();
+    let mut first_replies = Vec::new();
     for task in tasks {
-        let resumed = tokio::time::timeout(PROGRESS, task)
+        let reply = tokio::time::timeout(PROGRESS, task)
             .await
             .expect("H4 actual HTTP requests cannot monopolize both shared connections")
-            .unwrap()
-            .expect("H4 exact child Resume is admitted")
+            .unwrap();
+        first_replies.push(reply);
+    }
+    for (claim, first) in first_replies {
+        let resumed = match first {
+            Ok(directive) => directive,
+            Err(error) if error.disposition()
+                == awaken_session_execution_contract::SessionRealizationControlDisposition::Retryable => {
+                    tokio::time::timeout(
+                        PROGRESS,
+                        http.client.resume_session(
+                            &http.identity,
+                            &claim,
+                            parent.id.as_str(),
+                            Some(&receipt),
+                            None,
+                        ),
+                    )
+                    .await
+                    .expect("H4 exact retry progresses after both first replies")
+                    .expect("H4 same claim retries a Session CAS conflict")
+                }
+            Err(error) => panic!("H4 initial Resume was not retryable: {error:?}"),
+        }
             .expect("H4 original Session directive");
         assert_eq!(
             resumed.authority.lease.runtime_incarnation,

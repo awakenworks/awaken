@@ -422,6 +422,9 @@ async function main() {
     // instructions. A Session-only override makes the sources distinguishable:
     // four coordinator requests must retain it; the ordinary different-Agent
     // child's exact User command must use its own publication, without it.
+    // M2: a committed child report is model-visible only through the labeled
+    // peer_agent wrapper. The fake Provider must finish that report Run; a
+    // second list_agents/send_message pair would recursively spawn children.
     // This owns deterministic Anthropic wire input provenance only, not the
     // missing real DeepSeek input or the cause of its incorrect public reply.
     const coordinatorSystem = 'Managed delegation Session-only coordinator instruction sentinel';

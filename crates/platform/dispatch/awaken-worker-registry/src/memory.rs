@@ -387,6 +387,10 @@ mod loom_tests {
 
     #[test]
     fn heartbeat_cannot_reopen_a_concurrent_drain() {
+        // Causes: one registered generation, concurrent heartbeat and drain;
+        // rules H<D and D<H both end Draining. A full Worker snapshot needs
+        // the shared Loom actor stack in either schedule. The effect is the
+        // exact terminal state, with no heartbeat reopening the worker.
         loom::model(|| {
             let scenario = snapshot_actor(|| {
                 let directory = Arc::new(MemoryWorkerDirectory::new());
@@ -444,6 +448,9 @@ mod loom_tests {
         // expiry/replacement; expiry/replacement first => successor survives,
         // old heartbeat is rejected. The real mutation mutex and transition
         // functions are used; Registry closure is not process-stop evidence.
+        // R9's two outcomes also include full snapshots. Use the existing
+        // actor stack for all three commands and the scenario coordinator;
+        // stack capacity does not restrict Loom's mutex schedules.
         loom::model(|| {
             let scenario = snapshot_actor(|| {
                 let directory = Arc::new(MemoryWorkerDirectory::new());

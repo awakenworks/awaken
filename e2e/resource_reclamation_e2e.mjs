@@ -9,7 +9,6 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   cleanupFixtureTree,
-  dbFilePath,
   managedFileUploadForm,
   managedWorkspaceClient,
   spawnProduction,
@@ -161,7 +160,7 @@ async function driveSession(client, sessionId) {
 }
 
 function receipts(directory) {
-  const database = dbFilePath(directory, 'resources.db');
+  const database = path.join(directory, 'state', 'resources.db');
   if (!fs.existsSync(database)) return [];
   return sqliteRows(database, 'SELECT data FROM resource_lifecycle_purge_intents')
     .map((row) => JSON.parse(row.data));
@@ -205,16 +204,17 @@ function sqlQuote(value) {
 function blobForFile(directory, workspace, fileId) {
   // File id is the workspace-scoped logical handle; blob id is the canonical
   // physical row. Keep that mapping in one helper so assertions never query the
-  // blob table with a logical id and pass accidentally on a missing row.
+  // blob table with a logical id and pass accidentally on a missing row. A
+  // fresh V2 installation stores File and lifecycle rows in state/resources.db.
   return String(sqliteScalar(
-    path.join(directory, 'files.db'),
+    path.join(directory, 'state', 'resources.db'),
     `SELECT blob_id FROM file_store_file
        WHERE id=${sqlQuote(fileId)} AND workspace_id=${sqlQuote(workspace)}`,
   ));
 }
 
 async function waitForLifecycleSchema(directory, timeoutMs = 20_000) {
-  const database = path.join(directory, 'resources.db');
+  const database = path.join(directory, 'state', 'resources.db');
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
@@ -275,7 +275,7 @@ async function main() {
     const crashedFile = await upload(WS_A, 'crash-recovery');
     const crashedBlob = blobForFile(directory, WS_A, crashedFile);
     sqliteExec(
-      path.join(directory, 'resources.db'),
+      path.join(directory, 'state', 'resources.db'),
       `INSERT INTO resource_lifecycle_references(
          workspace_id, resource_kind, resource_id, reference_kind, reference_id
        ) VALUES (
@@ -286,7 +286,7 @@ async function main() {
     assert.equal((await json('DELETE', scoped(WS_A, `files/${crashedFile}`))).status, 200);
     await hardKillServer(server);
     sqliteExec(
-      path.join(directory, 'resources.db'),
+      path.join(directory, 'state', 'resources.db'),
       `DELETE FROM resource_lifecycle_references
          WHERE workspace_id=${sqlQuote(WS_A)}
            AND resource_kind='file'
@@ -303,7 +303,7 @@ async function main() {
     const crashReceipt = await waitReceipt(directory, 'file', crashedFile, { workspace: WS_A });
     assert.equal(crashReceipt.receipt.evidence.blob_deleted, true);
     assert.equal(
-      scalar(path.join(directory, 'files.db'),
+      scalar(path.join(directory, 'state', 'resources.db'),
         `SELECT count(*) FROM file_store_blob WHERE id=${sqlQuote(crashedBlob)}`),
       0,
     );
@@ -385,7 +385,7 @@ async function main() {
     );
     assert.equal(
       scalar(
-        path.join(directory, 'files.db'),
+        path.join(directory, 'state', 'resources.db'),
         `SELECT count(*) FROM file_store_blob WHERE id=${sqlQuote(boundBlob)}`,
       ),
       1,
@@ -451,7 +451,7 @@ async function main() {
     assert.equal((await json('GET', scoped(WS_B, `files/${sharedB}`))).status, 200);
     assert.equal(
       scalar(
-        path.join(directory, 'files.db'),
+        path.join(directory, 'state', 'resources.db'),
         `SELECT count(*) FROM file_store_blob WHERE id=${sqlQuote(sharedBlob)}`,
       ),
       1,

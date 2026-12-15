@@ -29,7 +29,6 @@
       "e2e/management_authz_e2e.mjs": 1,
       "e2e/mcp_server_core_e2e.ts": 4,
       "e2e/resource_activation_recovery_e2e.mjs": 1,
-      "e2e/resource_ephemeral_e2e.mjs": 1,
       "e2e/resource_reclamation_e2e.mjs": 2,
       "e2e/secret_nonleak_e2e.mjs": 1
     },

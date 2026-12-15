@@ -231,12 +231,28 @@ async function uploadSkillVersion(
 }
 
 function assertNoLocalResourceTruth(directory: string): void {
+  // C1=PostgreSQL owns File/Memory/Skill state; C2=V2 may precreate an empty
+  // state/skills directory. E1=no local Resource DB or Skill payload on either
+  // flat or structured roots. Rule N1 C1&&!C2 => paths absent; N2 C1&&C2 =>
+  // an empty directory is allowed, but any file or symlink fails the check.
   for (const relative of ['files.db', 'memory_fs.db', 'resources.db', 'skills']) {
-    assert.equal(
-      fs.existsSync(path.join(directory, relative)),
-      false,
-      `${relative} must not become a node-local second resource truth`,
-    );
+    for (const stateRoot of [directory, path.join(directory, 'state')]) {
+      const candidate = path.join(stateRoot, relative);
+      if (relative === 'skills' && fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+        assert.equal(
+          fs.readdirSync(candidate, { recursive: true, withFileTypes: true })
+            .some((entry) => !entry.isDirectory()),
+          false,
+          'skills must not contain node-local aggregate or payload files',
+        );
+        continue;
+      }
+      assert.equal(
+        fs.existsSync(candidate),
+        false,
+        `${relative} must not become a node-local second resource truth`,
+      );
+    }
   }
 }
 

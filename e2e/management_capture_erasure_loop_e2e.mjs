@@ -116,7 +116,7 @@ async function main() {
       pass('removed user_profile_id is atomic 400; official Session event still completes');
 
       const captured = sqliteRows(
-        path.join(directory, 'captured_content.db'),
+        path.join(directory, 'state', 'captured_content.db'),
         'SELECT subject, purpose, content FROM coordinator_data_capture_captured WHERE subject = ?',
         'dsub_full',
       );

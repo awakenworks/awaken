@@ -12,7 +12,7 @@
 
 import assert from 'node:assert/strict';
 import Anthropic from '@anthropic-ai/sdk';
-import { withRealServer, pass } from './harness.mjs';
+import { waitForSessionEventReceipt, withRealServer, pass } from './harness.mjs';
 
 const BETAS = ['managed-agents-2026-04-01'];
 const MEMORY_BETA = 'agent-memory-2026-07-22';
@@ -162,6 +162,25 @@ async function main() {
         environment_id: 'env_default',
         betas: BETAS,
       });
+      // Causes: C1 newly created Session is Preparing or Idle; C2 one accepted
+      // User message has/has not settled. Archive requires C1=Idle. Effect E1:
+      // the exact message receipt closes into Idle before archive is attempted;
+      // E2: archive then commits the terminal/read-only contract below.
+      // | Rule | Create phase | Receipt | Archive |
+      // | A1 | Preparing | pending | withheld |
+      // | A2 | Idle | processed + idle | E2 allowed |
+      const receipt = await client.beta.sessions.events.send(session.id, {
+        events: [{ type: 'user.message', content: [{ type: 'text', text: 'ready to archive' }] }],
+        betas: BETAS,
+      });
+      await waitForSessionEventReceipt(
+        client,
+        session.id,
+        receipt.data[0]?.id,
+        BETAS,
+        ({ delta }) => delta.some((event) => event.type === 'session.status_idle'),
+        'A2 exact User receipt settles before archive',
+      );
       const archived = await client.beta.sessions.archive(session.id, { betas: BETAS });
       assert.ok(archived.archived_at, 'archive stamps archived_at');
       const reread = await client.beta.sessions.retrieve(session.id, { betas: BETAS });

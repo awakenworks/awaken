@@ -764,9 +764,36 @@ impl LlmExecutor for WebToolDrivingModel {
         &self,
         request: ChatRequest,
     ) -> awaken_runtime_contract::llm::Result<ChatResponse> {
+        let client_source_request = request
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .find_map(|block| match block {
+                ContentBlock::ToolUse { name, input, .. } if name == "supply_url" => {
+                    input.get("url").and_then(serde_json::Value::as_str)
+                }
+                _ => None,
+            });
+        let result_count = request
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter(|block| matches!(block, ContentBlock::ToolResult { .. }))
+            .count();
         if let Some(last) = request.messages.last()
             && last.role == Role::Tool
         {
+            if let (Some(url), 1) = (client_source_request, result_count) {
+                return Ok(ChatResponse {
+                    output: AssistantOutput::from_tool_calls(vec![ToolCall {
+                        call_id: "web-from-client".into(),
+                        tool_id: "web_fetch".into(),
+                        arguments: serde_json::json!({ "url": url }),
+                    }]),
+                    usage: Some(deterministic_scenario_usage()),
+                    stop_reason: None,
+                });
+            }
             let failed = last
                 .content
                 .iter()
@@ -790,9 +817,15 @@ impl LlmExecutor for WebToolDrivingModel {
             .map(|message| block_text(&message.content))
             .unwrap_or_default();
         let call = last_user
-            .strip_prefix("web-fetch ")
+            .strip_prefix("source-web ")
             .filter(|url| !url.is_empty())
-            .map(|url| ("web_fetch", serde_json::json!({ "url": url })))
+            .map(|url| ("supply_url", serde_json::json!({ "url": url })))
+            .or_else(|| {
+                last_user
+                    .strip_prefix("web-fetch ")
+                    .filter(|url| !url.is_empty())
+                    .map(|url| ("web_fetch", serde_json::json!({ "url": url })))
+            })
             .or_else(|| {
                 last_user
                     .strip_prefix("web-search ")

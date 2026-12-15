@@ -1690,8 +1690,8 @@ async fn postgres_published_prefixes_converge_and_server_open_is_read_only() {
     let compacted = compacted_published_session_bundle().unwrap();
 
     // PGV1..PGV6 retain their published prefix inputs. The current tail adds
-    // the event-receipt kind, retained abort fence and privacy bit: exact history totals
-    // are now original 29 / compacted 27. E1 must still reject a missing or
+    // the event-receipt kind, retained abort fence, privacy bit and catalog:
+    // exact history totals are now original 30 / compacted 28. E1 must still reject a missing or
     // duplicate migration; PGV7 below still requires a read-only Server open.
     for (rule, schema, source, tail, seed_root, expected_main_receipts) in [
         (
@@ -1700,20 +1700,20 @@ async fn postgres_published_prefixes_converge_and_server_open_is_read_only() {
             &original,
             1,
             false,
-            29_usize,
+            30_usize,
         ),
-        ("PGV2", "t_session_original_v9", &original, 9, false, 29),
-        ("PGV3", "t_session_original_v12", &original, 12, false, 29),
-        ("PGV4", "t_session_original_v13", &original, 13, true, 29),
+        ("PGV2", "t_session_original_v9", &original, 9, false, 30),
+        ("PGV3", "t_session_original_v12", &original, 12, false, 30),
+        ("PGV4", "t_session_original_v13", &original, 13, true, 30),
         (
             "PGV5",
             "t_session_original_v22_matrix",
             &original,
             22,
             true,
-            29,
+            30,
         ),
-        ("PGV6", "t_session_compacted_v20", &compacted, 20, true, 27),
+        ("PGV6", "t_session_compacted_v20", &compacted, 20, true, 28),
     ] {
         let _ = admin
             // SQL safety: fixture-owned identifiers are UUID/PID-derived or closed literals.
@@ -3947,6 +3947,21 @@ async fn postgres_lifecycle_outbox_upgrade_keeps_writes_and_old_schema_verificat
         .run_bundles(&[old.clone(), converged.clone(), replay.clone()])
         .await
         .unwrap();
+    // Causes: current additive table migrations are already committed, but
+    // the separately owned online delivery index is absent (as after an
+    // interrupted index build); an old writer holds a root transaction and
+    // an outbox transaction. Effects: index retry allows both writer kinds to
+    // progress and converges once; the old process can finish its work, while
+    // its strict migration verifier refuses the newer Session receipt on restart.
+    // Catalog FK DDL has a different lock contract and cannot be counted as
+    // part of the online-index decision table.
+    PostgresManagedSessionRepository::with_pool(pool.clone())
+        .await
+        .unwrap();
+    sqlx::query("DROP INDEX CONCURRENTLY managed_lifecycle_outbox_delivery_idx")
+        .execute(&pool)
+        .await
+        .unwrap();
     let old_writer = PostgresManagedSessionRepository { pool: pool.clone() };
     let fact = ManagedLifecycleFact {
         id: "old-root-write".into(),
@@ -4013,7 +4028,7 @@ async fn postgres_lifecycle_outbox_upgrade_keeps_writes_and_old_schema_verificat
     PostgresManagedSessionRepository::with_existing_pool(pool.clone())
         .await
         .expect("the new server verifies after the migration");
-    let old_can_reopen = runner.verify_bundles(&[old, converged, replay]).await;
+    let old_reopen = runner.verify_bundles(&[old, converged, replay]).await;
     assert_eq!(
         new.owner(&"sesn_rolling_upgrade".into()).await.unwrap(),
         "old-workspace"
@@ -4038,7 +4053,15 @@ async fn postgres_lifecycle_outbox_upgrade_keeps_writes_and_old_schema_verificat
     write_during_migration
         .expect("old writers must keep making progress during index creation")
         .unwrap();
-    old_can_reopen
-        .expect("the old schema verifier still accepts its own bundle after the additive rollout");
+    assert!(
+        matches!(
+            old_reopen,
+            Err(awaken_scoped_migration::MigrationError::UnknownAppliedVersion {
+                bundle_id,
+                version: 9,
+            }) if bundle_id == BUNDLE_ID
+        ),
+        "the old schema verifier must refuse a newer Session receipt on restart"
+    );
     assert_eq!(count, 10_034);
 }

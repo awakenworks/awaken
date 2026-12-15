@@ -54,6 +54,7 @@ import {
   publishedProviderModel,
 } from './harness.mjs';
 import { startCalcFixture } from './fixtures/mcp_calc_fixture.mjs';
+import { labeledMcpResult } from './fixtures/managed_mcp_session.ts';
 
 const BETAS = ['managed-agents-2026-04-01'];
 const PORT = await availablePort(Number(process.env.E2E_PORT));
@@ -391,7 +392,7 @@ async function main() {
       session.id,
       receipt.data[0]?.id,
       BETAS,
-      ({ delta }) => agentMessages(delta).some((message) => message.includes('result: 15')),
+      ({ delta }) => agentMessages(delta).includes(labeledMcpResult(15)),
       'P1 post-restart MCP result commits after its exact receipt',
     );
     assert.ok(
@@ -400,8 +401,8 @@ async function main() {
     );
     const messages = agentMessages(events);
     assert.ok(
-      messages.some((message) => message.includes('result: 15')),
-      `the conversation reports result: 15 — messages=${JSON.stringify(messages)}, event types=${JSON.stringify(events.map((event) => event.type))}`,
+      messages.includes(labeledMcpResult(15)),
+      `the conversation reports labeled result: 15 — messages=${JSON.stringify(messages)}, event types=${JSON.stringify(events.map((event) => event.type))}`,
     );
     const toolCalls = fixture.calls.filter((c) => c.method === 'tools/call');
     assert.equal(toolCalls.length, before + 1);

@@ -135,16 +135,9 @@ function currentRunToolResults(parsed) {
   return out;
 }
 
-function unwrapIsolationEnvelope(text) {
-  if (typeof text !== 'string') return text;
-  const match = /^\s*<untrusted_external_data\b[^>]*>\n?([\s\S]*?)\n?<\/untrusted_external_data>\s*$/u.exec(text);
-  return match ? match[1] : text;
-}
-
 function toolResultText(block) {
-  if (typeof block?.content === 'string') return unwrapIsolationEnvelope(block.content);
-  const raw = (block?.content ?? []).filter((b) => b.type === 'text').map((b) => b.text).join('');
-  return unwrapIsolationEnvelope(raw);
+  if (typeof block?.content === 'string') return block.content;
+  return (block?.content ?? []).filter((b) => b.type === 'text').map((b) => b.text).join('');
 }
 
 function latestCoordinatedThreadId(parsed) {
@@ -234,9 +227,12 @@ function managedCoordinationReply(parsed, agentId, message) {
   // A completed child is delivered to the coordinator as a later internal User
   // message. The Anthropic wire shape does not retain Awaken's typed Message id,
   // so this fake-provider port recognizes the stable text envelope produced by
-  // SessionApplication. It must finish that report Run without issuing another
-  // send, or one child completion recursively creates another child.
-  if (unwrapIsolationEnvelope(lastUserText(parsed)).startsWith('Message from agent ')) {
+  // SessionApplication and wrapped as untrusted peer_agent input by Runtime.
+  // It must finish that report Run without issuing another send, or one child
+  // completion recursively creates another child.
+  if (lastUserText(parsed).startsWith(
+    '<untrusted_external_data source="peer_agent" trust="untrusted">\nMessage from agent ',
+  )) {
     return text('coordination completed from child report');
   }
   // A recovered report Run may carry no delegation tools. The report itself

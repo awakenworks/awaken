@@ -24,7 +24,7 @@ import assert from 'node:assert/strict';
 import Anthropic from '@anthropic-ai/sdk';
 import { withScenarioServer, pass, waitForSessionEventReceipt } from './harness.mjs';
 import { startCalcFixture } from './fixtures/mcp_calc_fixture.mjs';
-import { alwaysAllowMcpAgent } from './fixtures/managed_mcp_session.ts';
+import { alwaysAllowMcpAgent, labeledMcpResult } from './fixtures/managed_mcp_session.ts';
 
 const BETAS = ['managed-agents-2026-04-01'];
 const EXPIRED_TOKEN = 'expired-token-e2e'; // awaken-allow(secret):
@@ -91,7 +91,7 @@ const mcpAgent = (url) => alwaysAllowMcpAgent(
   [{ name: 'calc', type: 'url', url }],
 );
 
-/// Assert one add-turn: tool_use mcp__calc__add + tool_result <sum> + "result: <sum>".
+/// Assert one add-turn: tool_use mcp__calc__add + tool_result <sum> + labeled provider echo.
 function assertAddTurn(events, sum) {
   // An MCP tool call projects as the distinct agent.mcp_tool_use / mcp_tool_result
   // events (not the builtin agent.tool_use), matching managed_mcp_e2e.
@@ -104,8 +104,8 @@ function assertAddTurn(events, sum) {
     `an mcp_tool_result of ${sum}`,
   );
   assert.ok(
-    agentMessages(events).some((m) => m.includes(`result: ${sum}`)),
-    `a final message reporting result: ${sum} — got ${JSON.stringify(agentMessages(events))}`,
+    agentMessages(events).includes(labeledMcpResult(sum)),
+    `a final message reporting labeled result: ${sum} — got ${JSON.stringify(agentMessages(events))}`,
   );
 }
 
@@ -191,7 +191,7 @@ async function main() {
         client,
         session1.id,
         'add 2 3',
-        ({ delta }) => agentMessages(delta).some((message) => message.includes('result: 5')),
+        ({ delta }) => agentMessages(delta).includes(labeledMcpResult(5)),
         'refresh turn 1 commits result 5 after its exact receipt',
       );
       assertAddTurn(observed.delta, 5);
@@ -227,7 +227,7 @@ async function main() {
         client,
         session1.id,
         'add 40 2',
-        ({ delta }) => agentMessages(delta).some((message) => message.includes('result: 42')),
+        ({ delta }) => agentMessages(delta).includes(labeledMcpResult(42)),
         'refresh turn 2 commits result 42 after its exact receipt',
       );
       assertAddTurn(observed.delta, 42);
@@ -246,7 +246,7 @@ async function main() {
         client,
         session2.id,
         'add 1 2',
-        ({ delta }) => agentMessages(delta).some((message) => message.includes('result: 3')),
+        ({ delta }) => agentMessages(delta).includes(labeledMcpResult(3)),
         'resealed-token Session commits result 3 after its exact receipt',
       );
       assertAddTurn(observed.delta, 3);
@@ -321,12 +321,13 @@ async function main() {
       // Cause/effect graph for registered-Worker exact-generation staging:
       // C1 accepted token -> activate; !C1 + C2 exact refresh succeeds ->
       // reseal and activate; !C1 + !C2 -> create remains accepted, its first
-      // Run fails terminally before any MCP tool executes. Creation does not
+      // Run fails terminally before any MCP tool executes. C3 is whether the
+      // accepted Run is claimed before or after Session failure. Creation does not
       // perform physical realization on the shipped Worker topology.
-      // | Rule | C1 accepted | C2 refresh | result |
-      // | O1 | yes | - | activate |
-      // | O2 | no | succeeds | refresh + activate |
-      // | O3 | no | absent | one terminal error naming server/challenge; no tool effect |
+      // | Rule | C1 accepted | C2 refresh | C3 claimed first | result |
+      // | O1 | yes | - | either | activate |
+      // | O2 | no | succeeds | either | refresh + activate |
+      // | O3 | no | absent | either | one auth cause; optional distinct Run refusal; no tool effect |
       const wrongProbesBeforeRun = fixtureB.tokenRequests[WRONG_TOKEN] ?? 0;
       const rejectedSession = await client.beta.sessions.create({
         agent: mcpAgent(fixtureB.url),
@@ -340,8 +341,15 @@ async function main() {
         'O3 first Worker Run commits the terminal MCP authentication failure',
       );
       const failures = rejectedTurn.delta.filter((event) => event.type === 'session.error');
-      assert.equal(failures.length, 1, 'O3 exactly one terminal failure');
-      const failure = failures[0].error;
+      const original = failures.filter((event) => event.error?.type === 'mcp_authentication_failed_error');
+      assert.equal(original.length, 1, `O3 exactly one original auth failure: ${JSON.stringify(failures)}`);
+      const secondary = failures.filter((event) => event.error?.type !== 'mcp_authentication_failed_error');
+      assert.ok(secondary.length <= 1 && secondary.every((event) =>
+        event.error?.type === 'unknown_error'
+          && event.error?.retry_status?.type === 'exhausted'
+          && event.error?.message?.includes('Session realization is terminal')),
+      `O3 only a distinct terminal Run refusal may follow: ${JSON.stringify(failures)}`);
+      const failure = original[0].error;
       assert.equal(failure.type, 'mcp_authentication_failed_error');
       assert.equal(failure.retry_status?.type, 'terminal');
       assert.equal(failure.mcp_server_name, 'calc');
@@ -393,7 +401,7 @@ async function main() {
         client,
         session4.id,
         'add 19 23',
-        ({ delta }) => agentMessages(delta).some((message) => message.includes('result: 42')),
+        ({ delta }) => agentMessages(delta).includes(labeledMcpResult(42)),
         'confidential refresh commits result 42 after its exact receipt',
       );
       assertAddTurn(observed.delta, 42);
@@ -470,7 +478,7 @@ async function main() {
         client,
         postSession.id,
         'add 20 22',
-        ({ delta }) => agentMessages(delta).some((message) => message.includes('result: 42')),
+        ({ delta }) => agentMessages(delta).includes(labeledMcpResult(42)),
         'client_secret_post refresh commits result 42 after its exact receipt',
       );
       assertAddTurn(observed.delta, 42);

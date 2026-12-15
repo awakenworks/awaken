@@ -769,30 +769,19 @@ fi
 # cannot be made runs every model.
 tlc_queue=()
 tlc_model() {
-  local command
-  if [ "${1:-}" = "java" ]; then
-    local has_tmpdir=0 arg tlc_tmpdir="" prev=""
-    for arg in "$@"; do
-      case "$arg" in
-        -Djava.io.tmpdir=*) has_tmpdir=1 ;;
-      esac
-    done
-    if [ "$has_tmpdir" -eq 0 ]; then
-      for arg in "$@"; do
-        if [ "$prev" = "-metadir" ]; then
-          tlc_tmpdir="${arg}-tmp"
-          break
-        fi
-        prev="$arg"
-      done
-      if [ -n "$tlc_tmpdir" ]; then
-        mkdir -p "$tlc_tmpdir"
-        shift
-        set -- java "-Djava.io.tmpdir=$tlc_tmpdir" "$@"
-      fi
+  local command arg model_tmp="${tlc_state_root:-$formal_tmp_root/tlc-states}/java-tmp/${#tlc_queue[@]}"
+  local -a args=()
+  for arg in "$@"; do
+    if [ "$arg" = -jar ]; then
+      # TLC extracts standard modules into java.io.tmpdir while parsing. The
+      # queued JVMs need separate scratch even with distinct -metadir roots;
+      # insert this last so it also overrides an older shared -D setting.
+      mkdir -p "$model_tmp"
+      args+=("-Djava.io.tmpdir=$model_tmp")
     fi
-  fi
-  printf -v command '%q ' "$@"
+    args+=("$arg")
+  done
+  printf -v command '%q ' "${args[@]}"
   tlc_queue+=("$command")
 }
 tlc_run_queue() {
@@ -998,7 +987,7 @@ if [ "$tlc_available" -eq 1 ]; then
     -metadir "$tlc_state_root/session-environment-convergence" \
     -config formal/tla/SessionEnvironmentConvergence.cfg \
     formal/tla/SessionEnvironmentProjection.tla
-  tlc_model java -Djava.io.tmpdir="$tlc_state_root" -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-environment-terminal-owner" \
     -config formal/tla/SessionEnvironmentTerminalOwner.cfg \
     formal/tla/SessionEnvironmentProjection.tla
@@ -1006,11 +995,11 @@ if [ "$tlc_available" -eq 1 ]; then
     -metadir "$tlc_state_root/managed-projection-publish" \
     -config formal/tla/ManagedProjectionPublish.cfg \
     formal/tla/ManagedProjectionPublish.tla
-  tlc_model java -Djava.io.tmpdir="$tlc_state_root" -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/managed-projection-inputs" \
     -config formal/tla/ManagedProjectionPublishInputs.cfg \
     formal/tla/ManagedProjectionPublish.tla
-  tlc_model java -Djava.io.tmpdir="$tlc_state_root" -XX:+UseParallelGC -jar "$tla_jar" \
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/managed-projection-topology" \
     -config formal/tla/ManagedProjectionPublishTopology.cfg \
     formal/tla/ManagedProjectionPublish.tla
@@ -1139,7 +1128,7 @@ if [ "$tlc_available" -eq 1 ]; then
   # The same complete four-generation baseline is first qualified by the
   # mutation runner at this budget. A deadline exit is a failed formal gate,
   # never evidence that the model was fully explored.
-  tlc_model run_with_deadline 1800 java -Djava.io.tmpdir="$tlc_state_root" -Xmx4096m -XX:+UseParallelGC \
+  tlc_model run_with_deadline 1800 java -Xmx4096m -XX:+UseParallelGC \
     -jar "$tla_jar" -workers 8 \
     -metadir "$tlc_state_root/session-execution-replacement-chain" \
     -config formal/tla/SessionExecutionReplacementChain.cfg formal/tla/SessionExecutionReplacement.tla
@@ -1302,11 +1291,11 @@ if [ "$tlc_available" -eq 1 ]; then
   tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-run-resolution" \
     -config formal/tla/SessionRunProtocolResolution.cfg formal/tla/SessionRunProtocol.tla
-  tlc_model run_with_deadline 600 java -Djava.io.tmpdir="$tlc_state_root" -Xmx4096m -XX:+UseParallelGC \
+  tlc_model run_with_deadline 600 java -Xmx4096m -XX:+UseParallelGC \
     -jar "$tla_jar" \
     -metadir "$tlc_state_root/session-run-commit-observation" \
     -config formal/tla/SessionRunCommitObservation.cfg formal/tla/SessionRunProtocol.tla
-  tlc_model run_with_deadline 300 java -Djava.io.tmpdir="$tlc_state_root" -Xmx2048m -XX:+UseParallelGC \
+  tlc_model run_with_deadline 300 java -Xmx2048m -XX:+UseParallelGC \
     -jar "$tla_jar" -workers 4 \
     -metadir "$tlc_state_root/session-run-stop-evidence" \
     -config formal/tla/SessionRunStopEvidence.cfg formal/tla/SessionRunStopEvidence.tla
@@ -1318,7 +1307,7 @@ if [ "$tlc_available" -eq 1 ]; then
     -config formal/tla/DispatchMaintenanceScheduling.cfg formal/tla/DispatchMaintenanceScheduling.tla
   # The complete three-generation/two-container configuration exceeded 300s
   # at 1024MiB/one worker; it completes in under a minute at this budget.
-  tlc_model run_with_deadline 300 java -Djava.io.tmpdir="$tlc_state_root" -Xmx4096m -XX:+UseParallelGC \
+  tlc_model run_with_deadline 300 java -Xmx4096m -XX:+UseParallelGC \
     -jar "$tla_jar" -workers 8 \
     -metadir "$tlc_state_root/k8s-process-observation" \
     -config formal/tla/K8sProcessObservation.cfg formal/tla/K8sProcessObservation.tla

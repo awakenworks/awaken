@@ -29,6 +29,12 @@ set -uo pipefail
 # This descriptor belongs to this runner; never log command arguments/secrets.
 exec 3>&2
 cd "$(dirname "$0")/../.."
+# Gate cause/effect rule: an inherited provider API key must be absent from
+# every spawned product test; the owned PostgreSQL URL remains available.
+# Reuse the same sanitizer as the full gate so focused runs cannot turn a
+# correct WorkerNodeBuildError into a false PostgreSQL failure.
+source scripts/ci/_provider_environment.sh
+awaken_unset_ambient_api_keys
 source scripts/ci/_cargo_target.sh
 awaken_configure_cargo_target "$PWD"
 source scripts/ci/_postgres_recovery_root.sh

@@ -27,6 +27,7 @@ import {
   withScenarioServer,
 } from './harness.mjs';
 import { startCalcFixture } from './fixtures/mcp_calc_fixture.mjs';
+import { labeledMcpResult } from './fixtures/managed_mcp_session.ts';
 
 const BETAS = ['managed-agents-2026-04-01', 'files-api-2025-04-14'];
 const CALC_TOKEN = 'calc-bearer-token-full-e2e'; // awaken-allow(secret):
@@ -284,11 +285,10 @@ async function main() {
       const toolResult = events.find((e) => e.type === 'agent.mcp_tool_result');
       assert.ok(toolResult, `an agent.mcp_tool_result event: ${JSON.stringify(events)}`);
       assert.equal(toolResult.content[0].text, '5');
-      assert.ok(
-        agentMessages(events).some((m) => m.includes('result: 5')),
-        `final message reports result: 5 (got ${JSON.stringify(agentMessages(events))})`,
-      );
-      pass('Run 1: add 2 3 -> mcp__calc__add -> tool_result 5 -> "result: 5"');
+      // R3 persists raw MCP result 5, then exposes the labeled untrusted value
+      // only to the model request; the fixture echoes that exact request view.
+      assert.ok(agentMessages(events).includes(labeledMcpResult(5)), 'final message reports the labeled MCP result');
+      pass('Run 1: add 2 3 -> mcp__calc__add -> durable tool_result 5 -> labeled model reply');
 
       // plain echo Run on the same Session
       const echoReceipt = await send(client, session.id, 'ping');

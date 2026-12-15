@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import Anthropic from '@anthropic-ai/sdk';
-import { pass, waitForSessionEventReceipt, withScenarioServer } from './harness.mjs';
+import { RED_PNG_B64, pass, waitForSessionEventReceipt, withScenarioServer } from './harness.mjs';
 
 const PORT = Number(process.env.E2E_PORT ?? 38209);
 const BETAS = ['managed-agents-2026-04-01'];
@@ -334,6 +334,83 @@ async function main() {
       }
       assert.ok(!JSON.stringify(search.delta).includes(SEARCH_SECRET), 'S1/E8 event history is secret-free');
       pass('S1: paid WebSearch resolves exact credential/location and filters provider results');
+
+      // Causes: C1 an executed client tool supplies a URL; C2 the model sees
+      // the exact committed result inside its untrusted wrapper; C3 the next
+      // WebFetch targets that URL or a different one; C4 a non-text result
+      // block accompanies the matching text. Effects: E1 matching
+      // source permits one HTTP request; E2 mismatch refuses before HTTP.
+      // | Rule | Client result | Model view | Fetch URL | Effect |
+      // | C1 | text + image | exact wrapper + unchanged image | same | E1 |
+      // | C2 | success | exact wrapper | different | E2 |
+      const clientSources = {
+        client_tool_results: { type: 'only', tools: [{ type: 'tool_reference', name: 'supply_url' }] },
+        server_tool_results: { type: 'none' },
+        user_input: { type: 'none' },
+      };
+      await publishAgent(baseURL, 'web-client-source', {
+        ...fetchDefinition,
+        name: 'Client sourced Web fetch',
+        tools: [{
+          type: 'custom', name: 'supply_url', description: 'Return a URL from the client',
+          input_schema: { type: 'object', properties: { url: { type: 'string' } } },
+        }, {
+          ...fetchDefinition.tools[0],
+          configs: [{ ...fetchDefinition.tools[0].configs[0], url_sources: clientSources }],
+        }],
+      });
+      for (const [rule, sourcePath, requestedPath, allowed] of [
+        ['C1', '/text', '/text', true],
+        ['C2', '/other', '/text', false],
+      ]) {
+        const requested = `${fixture.baseURL}${requestedPath}`;
+        const source = `${fixture.baseURL}${sourcePath}`;
+        const session = await client.beta.sessions.create({
+          agent: 'web-client-source', environment_id: 'env_default', betas: BETAS,
+        });
+        const first = await client.beta.sessions.events.send(session.id, {
+          events: [{ type: 'user.message', content: [{ type: 'text', text: `source-web ${requested}` }] }],
+          betas: BETAS,
+        });
+        const pending = await waitForSessionEventReceipt(
+          client, session.id, first.data[0]?.id, BETAS,
+          ({ delta }) => delta.some((event) => event.type === 'agent.custom_tool_use'
+            && event.name === 'supply_url'),
+          `${rule} exact client source request`,
+        );
+        const use = pending.delta.find((event) => event.type === 'agent.custom_tool_use'
+          && event.name === 'supply_url');
+        assert.ok(use, rule);
+        const before = fixture.requests.length;
+        const reply = await client.beta.sessions.events.send(session.id, {
+          events: [{
+            type: 'user.custom_tool_result', custom_tool_use_id: use.id,
+            content: [
+              { type: 'text', text: source },
+              ...(allowed ? [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: RED_PNG_B64 } }] : []),
+            ],
+          }],
+          betas: BETAS,
+        });
+        const settled = await waitForSessionEventReceipt(
+          client, session.id, reply.data[0]?.id, BETAS,
+          ({ delta }) => {
+            const fetch = delta.find((event) => event.type === 'agent.tool_use'
+              && event.name === 'web_fetch');
+            return fetch && delta.some((event) => event.type === 'agent.tool_result'
+              && event.tool_use_id === fetch.id)
+              && [...delta].reverse().find((event) => event.type === 'session.status_idle')?.stop_reason?.type === 'end_turn';
+          },
+          `${rule} exact client result reaches WebFetch source gate`,
+        );
+        const fetch = settled.delta.find((event) => event.type === 'agent.tool_use'
+          && event.name === 'web_fetch');
+        const result = settled.delta.find((event) => event.type === 'agent.tool_result'
+          && event.tool_use_id === fetch.id);
+        assert.equal(result.is_error, !allowed, `${rule} source gate result`);
+        assert.equal(fixture.requests.length, before + Number(allowed), `${rule} physical fetch count`);
+      }
+      pass('C1/C2: client ToolResult authorizes only its exact model-visible Web URL');
     });
   } finally {
     await fixture.close();

@@ -55,7 +55,10 @@ export async function verifyAgentResources({ client, request, temp, runtime, res
   // C3 File+Memory+Repository; C4 two Sessions share a MemoryStore and host
   // identity; C5 Worker restart BEFORE Session release. E1 actual file I/O follows rendered
   // paths; E2 concurrent distinct writes persist; E3 remote Git is unchanged;
-  // E4 restart retains both writes. Rules R1=C1+C2+C3=>E1; R2=R1+C4=>E2+E3;
+  // E4 restart retains both writes. R1 establishes each physical projection
+  // with its own exact receipt before concurrency; R2 runs both live Sessions
+  // concurrently after restart; R6 explicitly races shared paths.
+  // Rules R1=C1+C2+C3=>E1; R2=R1+C4=>E2+E3;
   // R3=R2+C5=>E4. SelfHosted+TrustedHost and invalid policy => reject before Session.
   // The live adapter and deterministic peer run this SAME mission and oracle.
   // R4 independent random File/Memory/Repo bytes + exact HEAD must ALL contribute
@@ -193,7 +196,10 @@ export async function verifyAgentResources({ client, request, temp, runtime, res
       && JSON.stringify(event.content).includes(`RESOURCE_OK ${marker} ${attempt}`)),
       'R1 current receipt read exact File bytes, not a prior successful turn; events='
         + JSON.stringify(events.map((event) => ({ type: event.type,
-          ...(event.type === 'session.error' ? { code: event.code, retry_status: event.retry_status?.type } : {}),
+          ...(event.type === 'session.error' ? {
+            error_type: event.error?.type,
+            retry_status: event.error?.retry_status?.type,
+          } : {}),
         }))));
     const artifact = await waitForValue(async () => {
       const files = [];
@@ -235,7 +241,7 @@ export async function verifyAgentResources({ client, request, temp, runtime, res
     assert.equal(fs.readFileSync(path.join(verification, `result-${name}.txt`), 'utf8'), expected,
       'R4 independently applying the patch reproduces all resource bytes and exact HEAD');
   };
-  await Promise.all(cases.map(execute));
+  for (const testCase of cases) await execute(testCase);
   // R3 restart keeps the SAME live Session IDs, bindings and physical projection;
   // run a new receipt through the recovered Session before releasing its mounts.
   // Stop semantics are platform-dependent; this proves process replacement,

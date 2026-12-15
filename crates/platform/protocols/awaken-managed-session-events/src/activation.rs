@@ -46,12 +46,10 @@ pub fn activation_failure_projection(
     }
     let source = persisted.realization_progress().failure_source_run_id();
     // An unsourced preparation failure can race an already accepted User
-    // batch. Keep the original parent error private until that exact work is
-    // processed and its activity closes; otherwise its later Run lifecycle
-    // would be inserted before the previously published parent terminal.
-    if source.is_none()
-        && (persisted.has_incomplete_event_batches() || persisted.has_active_activities())
-    {
+    // batch or in-flight Run. Keep the original parent error private until that
+    // exact work settles and its activity closes; otherwise its later Run
+    // lifecycle would be inserted before the previously published parent terminal.
+    if source.is_none() && has_unsettled_session_work(persisted, lifecycle) {
         return Ok(ActivationFailureProjection::AwaitingSourceRun);
     }
     let source_terminal = source.and_then(|run_id| {
@@ -60,9 +58,6 @@ pub fn activation_failure_projection(
             .find(|event| &event.run_id == run_id && matches!(event.state, RunState::Ended(_)))
     });
     if source.is_some() && source_terminal.is_none() {
-        return Ok(ActivationFailureProjection::AwaitingSourceRun);
-    }
-    if source.is_none() && has_unsettled_session_run(persisted, lifecycle) {
         return Ok(ActivationFailureProjection::AwaitingSourceRun);
     }
     if source_terminal.is_some_and(|event| {
@@ -126,7 +121,7 @@ pub(crate) fn source_realization_fault(
 /// fences Runtime writers) would place the terminal error ahead of the racing
 /// Run's `session.status_running`, violating monotonic delivery
 /// (`InsertedBeforeFrontier`).
-fn has_unsettled_session_run(
+fn has_unsettled_session_work(
     persisted: &PersistedSession,
     lifecycle: &[RunLifecycleEvent],
 ) -> bool {
@@ -135,7 +130,8 @@ fn has_unsettled_session_run(
             .iter()
             .any(|event| &event.run_id == run_id && matches!(event.state, RunState::Ended(_)))
     };
-    if lifecycle.iter().any(|event| !run_ended(&event.run_id)) {
+    if persisted.has_active_activities() || lifecycle.iter().any(|event| !run_ended(&event.run_id))
+    {
         return true;
     }
     if persisted.terminal_cleanup.runtime_commit_cursor().is_some() {
@@ -147,10 +143,11 @@ fn has_unsettled_session_run(
         .filter(|batch| !batch.admission_closed)
         .flat_map(|batch| batch.events.iter())
         .any(|entry| {
-            entry.dispatch_settlement.is_none()
-                && matches!(
-                    &entry.event,
-                    SessionEventCommand::UserMessage { run_id, .. } if !run_ended(run_id)
-                )
+            !entry.processed
+                && entry.dispatch_settlement.is_none()
+                && match &entry.event {
+                    SessionEventCommand::UserMessage { run_id, .. } => !run_ended(run_id),
+                    _ => true,
+                }
         })
 }

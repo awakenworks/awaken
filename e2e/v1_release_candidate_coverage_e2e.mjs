@@ -670,7 +670,7 @@ async function main() {
     });
     const webSession = await clientA.beta.sessions.create({
       agent: webAgent,
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     });
     const webReq = await sendAndWaitIdle(clientA, webSession.id, 'TRIGGER_WEB_PROVENANCE', 'web provenance custom tool boundary');
@@ -708,7 +708,7 @@ async function main() {
     //      and preserves URL provenance without double-wrapping.
     const webWrappedSession = await clientA.beta.sessions.create({
       agent: webAgent,
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     });
     const wrappedReq = await sendAndWaitIdle(clientA, webWrappedSession.id, 'TRIGGER_WEB_PROVENANCE_WRAPPED', 'wrapped web provenance custom tool');
@@ -758,7 +758,7 @@ async function main() {
     });
     const oaiSession = await clientA.beta.sessions.create({
       agent: oaiAgent,
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     });
     const oaiDone = await sendAndWaitIdle(clientA, oaiSession.id, 'RUN_OPENAI_FINAL_STEP', 'OpenAI final-step turn');
@@ -785,7 +785,7 @@ async function main() {
     });
     const dsSession = await clientA.beta.sessions.create({
       agent: dsAgent,
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       betas: BETAS,
     });
     const dsBodiesBefore = upstream.seenOpenAiBodies.length;
@@ -811,7 +811,7 @@ async function main() {
       try {
         const s = await clientA.beta.sessions.create({
           agent: fencedAgent,
-          environment_id: 'env_local',
+          environment_id: 'env_default',
           resources: [resource],
           betas: BETAS,
         });
@@ -860,7 +860,7 @@ async function main() {
     // 2a. Valid whitelisted local bare repo: clones cleanly and pushurl fence blocks push.
     const validGitSession = await clientB.beta.sessions.create({
       agent: gitAgent,
-      environment_id: 'env_local',
+      environment_id: 'env_default',
       resources: [{
         type: 'github_repository',
         url: `file://${gitFixtures.allowedBare}`,
@@ -923,7 +923,7 @@ async function main() {
       try {
         const s = await clientB.beta.sessions.create({
           agent: gitAgent,
-          environment_id: 'env_local',
+          environment_id: 'env_default',
           resources: [{ type: 'github_repository', url: badUrl, mount_path: '/workspace/repo' }],
           betas: BETAS,
         });
@@ -979,7 +979,7 @@ async function main() {
     const thEnv = await rawJson('POST', scopedC('awaken/environments'), {
       command_id: 'v1-rc-trusted-host-env-create',
       name: 'TrustedHost Scoped Workdir',
-      config: { type: 'self_hosted' },
+      config: { type: 'cloud' },
       sandbox_policy: { policy_id: 'v1-rc-trusted-host', version: 1 },
     });
     assert.equal(thEnv.status, 201, `POST trusted-host env: ${JSON.stringify(thEnv.body)}`);

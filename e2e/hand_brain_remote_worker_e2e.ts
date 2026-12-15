@@ -378,8 +378,11 @@ export async function runRemoteWorkerScenario(
         `/workspace/.skills/${skill.id}/assets/data.bin`]), skillBytes,
       'remote Worker materializes the exact binary Skill asset');
       for (const localAuthority of ['files.db', 'memory_fs.db', 'resources.db', 'skills']) {
-        assert.equal(fs.existsSync(path.join(workerStorage, localAuthority)), false,
-          `Worker must read ${localAuthority} from Control, not node-local Resource truth`);
+        // The negative control covers both flat and V2 state paths.
+        for (const stateRoot of [workerStorage, path.join(workerStorage, 'state')]) {
+          assert.equal(fs.existsSync(path.join(stateRoot, localAuthority)), false,
+            `Worker must read ${localAuthority} from Control, not node-local Resource truth`);
+        }
       }
       assert.deepEqual(childDirectories(path.join(controlStorage, 'sandboxes')), [],
         'Coordinator remains free of resource Sandbox state');

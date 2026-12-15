@@ -11,6 +11,11 @@ import { retryableReadStatus, waitForSessionEventReceipt } from '../harness.mjs'
 
 export type McpServer = BetaManagedAgentsURLMCPServerParams;
 
+/** Expected provider echo of the Runtime's labeled MCP result model view. */
+export function labeledMcpResult(value: string | number): string {
+  return `result: <untrusted_external_data source="mcp_tool" tool="mcp__calc__add" status="ok" trust="untrusted">\n${value}\n</untrusted_external_data>`;
+}
+
 export function alwaysAllowMcpTools(
   servers: McpServer[],
 ): BetaManagedAgentsMCPToolsetParams[] {

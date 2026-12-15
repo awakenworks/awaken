@@ -41,6 +41,14 @@ const MEMORY_MOUNT_PATH = `/mnt/memory/${MEMORY_STORE_NAME}`;
 const MARKER = 'CONTAINER-AGENT-OK';
 const ENGINE = process.env.AWAKEN_E2E_CONTAINER_ENGINE ?? 'docker';
 assert.ok(['docker', 'podman'].includes(ENGINE), `unsupported container engine ${ENGINE}`);
+const packageBuildProxy = process.env.AWAKEN_E2E_PACKAGE_BUILD_PROXY;
+if (packageBuildProxy) {
+  const proxy = new URL(packageBuildProxy);
+  assert.equal(proxy.protocol, 'http:', 'the test package proxy uses local HTTP');
+  assert.ok(['127.0.0.1', 'localhost'].includes(proxy.hostname), 'the test package proxy stays on loopback');
+  assert.equal(proxy.username, '', 'the test package proxy contains no credentials');
+  assert.equal(proxy.password, '', 'the test package proxy contains no credentials');
+}
 const IMAGE = process.env.AWAKEN_TEST_SESSION_IMAGE ?? 'awaken-sandbox:session-e2e';
 const PACKAGE_BASE_IMAGE = `${IMAGE}-package-base`;
 const ENGINE_TIMEOUT_MS = 30_000;
@@ -505,11 +513,15 @@ function ensurePackageFixtureImage() {
 // Build the brain with the selected container feature (the shared harness builds
 // default features only), and resolve the binary path from cargo's JSON output.
 function buildBrain() {
+  // C1=concurrent Docker and Podman feature builds share Cargo's final bin;
+  // E1=this scenario executes only the bytes selected by its exact feature.
+  // The existing Cargo artifact snapshot owner supplies that isolation.
   return cargoExecutable({
     cwd: REPO_ROOT,
     packageName: 'awaken-scenario-host',
     targetName: 'awaken-scenario-host',
     features: [`container-${ENGINE}`],
+    snapshotDestination: path.join(TMP, 'bin', 'awaken-scenario-host'),
   });
 }
 
@@ -544,10 +556,21 @@ async function main() {
     AWAKEN_MODEL_MODE: 'acp-container',
     AWAKEN_CONTAINER_IMAGE: IMAGE,
     SESSION_ENVIRONMENT_TIER: ENGINE,
-    // Package installation is a build-time effect. This explicit deployment
-    // opt-in uses the existing Docker/Podman package-build network decision;
-    // the resulting Session container still obeys its own network policy.
-    SESSION_DEPLOYMENT_PACKAGE_BUILD_HOST_NETWORK: '1',
+    // Package-build decision table: C1=the Environment grants unrestricted
+    // build egress; C2=Podman has an explicit local, credential-free proxy;
+    // C3=no such proxy. E1=C1+C2 uses the existing host-network opt-in with
+    // that proxy; E2=C1+C3 uses the engine default build network. The resulting
+    // Session container still obeys its frozen network policy; the builder
+    // unit matrix owns the host/default/none selection for both engines.
+    SESSION_DEPLOYMENT_PACKAGE_BUILD_HOST_NETWORK: ENGINE === 'podman' && packageBuildProxy ? '1' : '0',
+    ...(ENGINE === 'podman' && packageBuildProxy ? {
+      HTTP_PROXY: packageBuildProxy,
+      HTTPS_PROXY: packageBuildProxy,
+      http_proxy: packageBuildProxy,
+      https_proxy: packageBuildProxy,
+      NO_PROXY: 'localhost,127.0.0.1',
+      no_proxy: 'localhost,127.0.0.1',
+    } : {}),
     SESSION_DEPLOYMENT_STORAGE_DIR: `${TMP}/storage`,
     AWAKEN_SCENARIO_SKILL_ID: 'delivered-container',
     AWAKEN_ACP_ARGV: `node -e ${ACP_FIXTURE}`,

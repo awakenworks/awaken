@@ -18,7 +18,7 @@ import { Ajv2020 } from 'ajv/dist/2020.js';
 import Anthropic from '@anthropic-ai/sdk';
 import { withScenarioServer, pass, waitForSessionEventReceipt } from './harness.mjs';
 import { startCalcFixture } from './fixtures/mcp_calc_fixture.mjs';
-import { alwaysAllowMcpTools } from './fixtures/managed_mcp_session.ts';
+import { alwaysAllowMcpTools, labeledMcpResult } from './fixtures/managed_mcp_session.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CONTRACT = JSON.parse(
@@ -83,10 +83,12 @@ async function sendMessage(client, sessionId, text, predicate, description) {
 const agentMessages = (events) =>
   events.filter((e) => e.type === 'agent.message').map((e) => e.content[0].text);
 
-/// Assert one add-turn: tool_use mcp__calc__add + tool_result <sum> + "result: <sum>".
+
+/// Assert one add-turn: tool_use mcp__calc__add + raw durable result + labeled model reply.
 function assertAddTurn(events, sum) {
   // An MCP tool call projects as the distinct agent.mcp_tool_use / mcp_tool_result
-  // events (not the builtin agent.tool_use), matching managed_mcp_e2e.
+  // events (not the builtin agent.tool_use), matching managed_mcp_e2e. The
+  // request-view wrapper is untrusted data, while the committed result stays raw.
   assert.ok(
     events.some((e) => e.type === 'agent.mcp_tool_use' && e.name === 'mcp__calc__add'),
     `an mcp__calc__add mcp_tool_use: ${JSON.stringify(events.map((e) => e.type))}`,
@@ -98,8 +100,8 @@ function assertAddTurn(events, sum) {
     `an mcp_tool_result of ${sum}`,
   );
   assert.ok(
-    agentMessages(events).some((m) => m.includes(`result: ${sum}`)),
-    `a final message reporting result: ${sum} — got ${JSON.stringify(agentMessages(events))}`,
+    agentMessages(events).includes(labeledMcpResult(sum)),
+    `a final message reporting labeled result: ${sum} — got ${JSON.stringify(agentMessages(events))}`,
   );
 }
 
@@ -181,7 +183,7 @@ async function main() {
         client,
         session.id,
         'add 7 8',
-        ({ delta }) => agentMessages(delta).some((message) => message.includes('result: 15')),
+        ({ delta }) => agentMessages(delta).includes(labeledMcpResult(15)),
         'management MCP turn 1 commits result 15',
       );
       assertAddTurn(observed.delta, 15);
@@ -191,7 +193,7 @@ async function main() {
         client,
         session.id,
         'add 1 2',
-        ({ delta }) => agentMessages(delta).some((message) => message.includes('result: 3')),
+        ({ delta }) => agentMessages(delta).includes(labeledMcpResult(3)),
         'management MCP turn 2 commits result 3',
       );
       assertAddTurn(observed.delta, 3);
@@ -345,11 +347,14 @@ async function main() {
       // !C1 target unreachable                    -> E3 create 200; the first
       //   Run's realization retries within its budget, then fails the Session
       //
-      // | Rule | C1 reachable | C2 accepted | Result                                        |
-      // | F1   | yes          | yes         | the Session converses (above)                 |
-      // | F2   | yes          | no          | create 200; terminal session.error, challenge |
-      // | F3   | no           | -           | create 200; one final session.error           |
-      const firstRunFailure = async (sessionId, description) => {
+      // C3 the accepted Run is claimed before/after the Session failure.
+      // F2/F3 each require one original classified cause; C3 may add one
+      // separate terminal Run refusal, never another MCP tool effect.
+      // | Rule | Target | Credential | C3 | Result |
+      // | F1 | reachable | accepted | any | Session converses |
+      // | F2 | reachable | rejected | either | one auth cause; optional fenced Run refusal |
+      // | F3 | unreachable | - | either | one exhausted connection cause; optional fenced Run refusal |
+      const firstRunFailure = async (sessionId, description, expectedType) => {
         const receipt = await client.beta.sessions.events.send(sessionId, {
           betas: BETAS,
           events: [{ type: 'user.message', content: [{ type: 'text', text: 'add 2 3' }] }],
@@ -359,7 +364,8 @@ async function main() {
           sessionId,
           receipt.data[0]?.id,
           BETAS,
-          ({ delta: observed }) => observed.some((event) => event.type === 'session.error'),
+          ({ delta: observed }) => observed.some((event) =>
+            event.type === 'session.error' && event.error?.type === expectedType),
           description,
           { timeoutMs: 120_000 },
         );
@@ -369,7 +375,16 @@ async function main() {
         );
         const session = await client.beta.sessions.retrieve(sessionId, { betas: BETAS });
         assert.equal(session.status, 'terminated', `${description}: ${JSON.stringify(session)}`);
-        return delta.filter((event) => event.type === 'session.error').map((event) => event.error);
+        const failures = delta.filter((event) => event.type === 'session.error').map((event) => event.error);
+        const original = failures.filter((error) => error.type === expectedType);
+        assert.equal(original.length, 1, `${description}: one original cause — ${JSON.stringify(failures)}`);
+        const secondary = failures.filter((error) => error.type !== expectedType);
+        assert.ok(secondary.length <= 1 && secondary.every((error) =>
+          error.type === 'unknown_error'
+            && error.retry_status?.type === 'exhausted'
+            && error.message?.includes('Session realization is terminal')),
+        `${description}: only the distinct terminal Run refusal may follow — ${JSON.stringify(failures)}`);
+        return original[0];
       };
       const wrong = await req(base, 'POST', '/v1/config/credentials', {
         idempotency_key: 'management-mcp-wrong',
@@ -395,9 +410,7 @@ async function main() {
         environment_id: 'env_default',
         betas: BETAS,
       });
-      const rejectedErrors = await firstRunFailure(rejected.id, 'F2 rejected MCP credential');
-      assert.equal(rejectedErrors.length, 1, `F2: one terminal failure — ${JSON.stringify(rejectedErrors)}`);
-      const [rejection] = rejectedErrors;
+      const rejection = await firstRunFailure(rejected.id, 'F2 rejected MCP credential', 'mcp_authentication_failed_error');
       assert.equal(rejection.retry_status?.type, 'terminal', `F2: never retried — ${JSON.stringify(rejection)}`);
       assert.equal(rejection.mcp_server_name, 'calc', `F2: names the server — ${JSON.stringify(rejection)}`);
       assert.ok(
@@ -428,20 +441,18 @@ async function main() {
         environment_id: 'env_default',
         betas: BETAS,
       });
-      const offlineErrors = await firstRunFailure(offline.id, 'F3 unreachable MCP target');
+      const offlineFailure = await firstRunFailure(offline.id, 'F3 unreachable MCP target', 'mcp_connection_failed_error');
       // The Worker retries the unreachable server within the realization
-      // budget, then the Session fails for good: one final error, never a
-      // `retrying` status on a terminated Session.
-      assert.equal(offlineErrors.length, 1, `F3: one final failure — ${JSON.stringify(offlineErrors)}`);
+      // budget, then the Session fails for good: the original cause is final,
+      // never a `retrying` status on a terminated Session.
       assert.notEqual(
-        offlineErrors[0].retry_status?.type,
+        offlineFailure.retry_status?.type,
         'retrying',
-        `F3: the failure is final — ${JSON.stringify(offlineErrors)}`,
+        `F3: the failure is final — ${JSON.stringify(offlineFailure)}`,
       );
       // The final error carries the classified cause the Session recorded when
       // its realization retry budget was spent: the connection class, the
       // server's name, and the transport failure — not a generic refusal.
-      const [offlineFailure] = offlineErrors;
       assert.equal(
         offlineFailure.type,
         'mcp_connection_failed_error',

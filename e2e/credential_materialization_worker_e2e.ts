@@ -505,12 +505,18 @@ async function main() {
     for (const forbidden of [
       'credential.db', 'files.db', 'memory_fs.db', 'resources.db', 'control-seal.key',
     ]) {
-      assert.equal(
-        fs.existsSync(path.join(storage, 'worker', forbidden)),
-        false,
-        `${forbidden} must not become Worker authority`,
-      );
+      // Flat and V2 structured paths are both negative controls: a Worker
+      // cannot become a credential or Resource authority after rollout.
+      for (const stateRoot of [path.join(storage, 'worker'), path.join(storage, 'worker', 'state')]) {
+        assert.equal(
+          fs.existsSync(path.join(stateRoot, forbidden)),
+          false,
+          `${forbidden} must not become Worker authority`,
+        );
+      }
     }
+    assert.equal(fs.existsSync(path.join(storage, 'worker', 'identity', 'control-seal.key')), false,
+      'current-layout Control seal must not reach Worker');
     console.log('CREDENTIAL MATERIALIZATION WORKER TS E2E PASS: one exact Worker projection called the provider and committed once; payload and target replays were rejected after claim, while expired and wrong-recipient envelopes started no physical attempt; none reached provider I/O.');
   } finally {
     if (worker) await stopServer(worker).catch(() => {});

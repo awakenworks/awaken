@@ -13,6 +13,9 @@
 // Run: node e2e/worker_transport_e2e.mjs
 
 import assert from 'node:assert/strict';
+import Anthropic from '@anthropic-ai/sdk';
+import { sqliteRun, stringifyDurableJson } from './sqlite.mjs';
+import { sessionResourceEnvelope } from './fixtures/session_resource_activation.mjs';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -516,6 +519,128 @@ async function main() {
     });
     assert.equal(stale.json?.settled, false, 'a final/stale epoch cannot settle twice');
     pass('dispatch transport fences stale settlement and late artifact publication after the final outcome');
+
+    const memoryClient = new Anthropic({ apiKey: 'e2e-dummy', baseURL: BASE });
+    const memoryStore = await memoryClient.beta.memoryStores.create({
+      name: 'worker-memory-authority', betas: ['agent-memory-2026-07-22'],
+    });
+    const memorySession = await memoryClient.beta.sessions.create({
+      agent: 'assistant', environment_id: 'env_default',
+      resources: [{ type: 'memory_store', memory_store_id: memoryStore.id }],
+      betas: ['managed-agents-2026-04-01'],
+    });
+    const memoryReceipt = await memoryClient.beta.sessions.events.send(memorySession.id, {
+      events: [{ type: 'user.message', content: [{ type: 'text', text: 'memory probe' }] }],
+      betas: ['managed-agents-2026-04-01'],
+    });
+    assert.equal(typeof memoryReceipt.data[0]?.id, 'string');
+    const memoryClaim = await postJson('/v1/worker/dispatch/claim', {});
+    assert.equal(memoryClaim.status, 200, memoryClaim.text);
+    const memoryGrant = memoryClaim.json?.claimed;
+    assert.ok(memoryGrant, 'accepted Memory User Event creates a Worker claim');
+    assert.equal(memoryGrant.request.activation.thread_id, memorySession.id);
+    const frozenResources = JSON.parse(memoryGrant.request.session_resources.resolved_resources_json);
+    const memoryInput = frozenResources.inputs.find((input) =>
+      input.source.kind === 'memory_store' && input.source.memory_store_id === memoryStore.id);
+    assert.ok(memoryInput, 'claim carries the exact frozen Memory binding');
+    // Causes: C1 authenticated current Worker; C2 exact frozen Memory binding;
+    // C3 the Run lease is live or expired; C4 read or write. Effects: E1 live
+    // snapshot succeeds; E2 expired authority returns typed AuthorityStale;
+    // E3 no stale write reaches the Memory store. The Rust encoder owns the
+    // wire format; this literal is a protocol input built from the actual
+    // claim, never a second materialization implementation.
+    // | Rule | C1 | C2 | C3 | C4 | Result |
+    // | M1 | exact | exact | live | snapshot | E1 |
+    // | M2 | exact | exact | expired | snapshot | E2 |
+    // | M3 | exact | exact | expired | create | E2+E3 |
+    const memoryReference = `awaken-memory-v1:${JSON.stringify({
+      workspace_id: memoryGrant.request.session_resources.workspace_id,
+      memory_store_id: memoryStore.id,
+      config_version: memoryInput.source.config.version,
+      access: memoryInput.access,
+      claim: memoryGrant.lease,
+    })}`;
+    const memoryOperation = (operation) => postJson('/v1/worker/resources/memory/operation', {
+      reference: memoryReference, operation,
+    });
+    const liveSnapshot = await memoryOperation({ kind: 'snapshot' });
+    assert.equal(liveSnapshot.status, 200, `M1 live snapshot: ${liveSnapshot.text}`);
+    assert.equal(liveSnapshot.json?.kind, 'snapshot', 'M1 reached the Memory source');
+    const retired = sqliteRun(path.join(ENV.SESSION_DEPLOYMENT_STORAGE_DIR, 'dispatch.db'),
+      "UPDATE runtime_dispatch SET lease_until = 0 WHERE run_id = ? AND status = 'running'",
+      memoryGrant.lease.run_id);
+    assert.equal(retired.changes, 1, 'M2/M3 retire exactly the retained dispatch lease');
+    for (const [rule, operation] of [
+      ['M2', { kind: 'snapshot' }],
+      ['M3', { kind: 'create', path: 'stale.md', content: 'must not commit' }],
+    ]) {
+      const stale = await memoryOperation(operation);
+      assert.equal(stale.status, 409, `${rule} stale authority: ${stale.text}`);
+      assert.equal(stale.json?.kind, 'error', rule);
+      assert.equal(stale.json?.error?.kind, 'authority_stale', rule);
+    }
+    const retainedMemories = [];
+    for await (const memory of memoryClient.beta.memoryStores.memories.list(memoryStore.id, {
+      betas: ['agent-memory-2026-07-22'],
+    })) retainedMemories.push(memory);
+    assert.ok(!retainedMemories.some((memory) => memory.path === 'stale.md'),
+      'M3 expired claim writes no Memory');
+    pass('Memory Worker HTTP returns typed AuthorityStale after exact lease expiry');
+    const preparation = await postJson('/v1/worker/session/preparation/claim-next', {
+      target: {
+        owner: workerIdentity.worker_id,
+        runtime_incarnation: incarnation,
+        lease_expires_at_unix_ms: Date.now() + 5_000,
+      },
+    });
+    assert.equal(preparation.status, 200, preparation.text);
+    const assignment = preparation.json?.assignment;
+    assert.equal(assignment?.session_id, memorySession.id, 'M4 same Session owns preparation');
+    const projection = assignment.directive.projection;
+    const pendingMemory = projection.resources.inputs.find((input) =>
+      input.source.kind === 'memory_store' && input.source.memory_store_id === memoryStore.id);
+    assert.ok(pendingMemory, 'M4 preparation retains exact Memory input');
+    // Causes: C5 a live exact Session realization lease and frozen Resource
+    // intent; C6 the durable root retains that epoch or advances it. Effects:
+    // E4 exact current intent reads once; E5 old intent returns typed stale
+    // authority before any Memory repository effect. The retained-row edit
+    // models the crash/reassignment cut used by session_resource_activation.
+    // | Rule | Intent | Root epoch | Effect |
+    // | M4 | exact | same | E4 snapshot |
+    // | M5 | original | advanced | E5 typed 409 |
+    const intent = {
+      session_id: memorySession.id,
+      resource_revision: projection.resource_revision,
+      target: { kind: 'input', target: pendingMemory },
+      lease: assignment.directive.lease,
+    };
+    const preparationReference = `awaken-memory-v3:${JSON.stringify(intent)}`;
+    const currentPreparation = await postJson('/v1/worker/resources/memory/operation', {
+      reference: preparationReference, operation: { kind: 'snapshot' },
+    });
+    assert.equal(currentPreparation.status, 200, `M4 current preparation: ${currentPreparation.text}`);
+    assert.equal(currentPreparation.json?.kind, 'snapshot', 'M4 reached the Memory source');
+    const sessionDatabase = path.join(ENV.SESSION_DEPLOYMENT_STORAGE_DIR, 'sessions.db');
+    const envelope = sessionResourceEnvelope(sessionDatabase, memorySession.id);
+    const currentLease = envelope.aggregate.realization;
+    assert.equal(currentLease?.epoch, intent.lease.epoch, 'M5 exact original lease retained');
+    const advancedEpoch = typeof currentLease.epoch === 'bigint'
+      ? currentLease.epoch + 1n : currentLease.epoch + 1;
+    const advanced = {
+      ...envelope,
+      aggregate: { ...envelope.aggregate, realization: { ...currentLease, epoch: advancedEpoch } },
+    };
+    const changed = sqliteRun(sessionDatabase,
+      'UPDATE managed_session SET aggregate_json = ? WHERE session_id = ?',
+      stringifyDurableJson(advanced), memorySession.id);
+    assert.equal(changed.changes, 1, 'M5 advances one retained Session lease');
+    const stalePreparation = await postJson('/v1/worker/resources/memory/operation', {
+      reference: preparationReference, operation: { kind: 'snapshot' },
+    });
+    assert.equal(stalePreparation.status, 409, `M5 stale preparation: ${stalePreparation.text}`);
+    assert.equal(stalePreparation.json?.kind, 'error', 'M5 typed refusal');
+    assert.equal(stalePreparation.json?.error?.kind, 'authority_stale', 'M5 exact code');
+    pass('Memory preparation rejects a superseded Session lease with typed AuthorityStale');
   } finally {
     await stopServer(server);
   }
