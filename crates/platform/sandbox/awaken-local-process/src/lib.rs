@@ -1149,4 +1149,125 @@ mod tests {
             .unwrap()
             .unwrap();
     }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn linux_pdeathsig_spawner_handles_concurrent_spawns_and_enoent_errors() {
+        // Decision table (shared immortal spawner thread concurrency & error isolation):
+        //   C1: 12 OS threads concurrently invoke `LocalProcess::spawn` — half with valid
+        //       commands (`/bin/sh -c 'exit 0'` and `/bin/sleep 60` + drop) and half with
+        //       nonexistent binaries (`ENOENT`).
+        //   Effect: Every invalid spawn returns `ErrorKind::NotFound` without poisoning
+        //     the spawner thread; every valid spawn succeeds cleanly; a follow-up spawn
+        //     after the burst still succeeds.
+        let handle = tokio::runtime::Handle::current();
+        let mut threads = Vec::with_capacity(12);
+        for idx in 0..12usize {
+            let h = handle.clone();
+            threads.push(std::thread::spawn(move || {
+                let _guard = h.enter();
+                if idx % 2 == 0 {
+                    let mut bad = Command::new("/nonexistent-awaken-pdeathsig-bin");
+                    let err = LocalProcess::spawn(&mut bad)
+                        .err()
+                        .expect("nonexistent executable must return NotFound");
+                    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+                    None
+                } else {
+                    let mut cmd = Command::new("/bin/sleep");
+                    cmd.arg("60")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null());
+                    Some(LocalProcess::spawn(&mut cmd).expect("valid concurrent spawn succeeds"))
+                }
+            }));
+        }
+        let mut spawned = Vec::new();
+        for thread in threads {
+            if let Some(proc) = thread.join().expect("spawner caller thread joins cleanly") {
+                spawned.push(proc);
+            }
+        }
+        assert_eq!(spawned.len(), 6);
+        // Drop all 6 long-lived children without explicit signal(Kill); Drop kills them.
+        drop(spawned);
+
+        // Follow-up spawn proves the immortal spawner thread remains healthy after ENOENTs.
+        let mut follow_up = Command::new("/bin/sh");
+        follow_up
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let proc = LocalProcess::spawn(&mut follow_up).expect("spawner stays healthy");
+        let status = tokio::time::timeout(Duration::from_secs(5), proc.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.code, Some(0));
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn reaped_direct_child_keeps_explicit_group_kill_effective_and_drop_pid_reuse_safe() {
+        // Decision table (post-reap grandchild boundary):
+        //   C1: Direct child (`/bin/sh`) spawns a same-group grandchild (`sleep 60`)
+        //       and exits immediately (`exit 0`); caller observes exit via `wait()`.
+        //   C2: `signal(Signal::Kill)` is invoked explicitly after direct-child reap.
+        //   C3: `LocalProcess` is then dropped after reap (`child.id().is_none()`).
+        //   Effect: Explicit `signal(Signal::Kill)` kills the surviving grandchild via
+        //     `killpg`, and `Drop` safely avoids sending a blind `killpg` on a reaped PID.
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("orphan-grandchild.pid");
+        let script = format!(
+            "sleep 60 </dev/null >/dev/null 2>&1 & echo $! > {}; exit 0",
+            pid_file.display()
+        );
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let process = LocalProcess::spawn(&mut command).unwrap();
+
+        let status = tokio::time::timeout(Duration::from_secs(5), process.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.code, Some(0), "direct shell exited cleanly");
+
+        let grandchild_pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("grandchild pid file written before shell exit")
+            .trim()
+            .parse()
+            .expect("valid numeric grandchild pid");
+        let grandchild = nix::unistd::Pid::from_raw(grandchild_pid);
+        assert!(
+            nix::sys::signal::kill(grandchild, None).is_ok(),
+            "grandchild survives direct shell exit until group kill"
+        );
+
+        process.signal(Signal::Kill).await.unwrap();
+        let reap_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        // awaken-allow(wait): polling kernel process table until group SIGKILL terminates grandchild (ESRCH)
+        loop {
+            match nix::sys::signal::kill(grandchild, None) {
+                Err(nix::errno::Errno::ESRCH) => break,
+                _ if tokio::time::Instant::now() < reap_deadline => {
+                    // awaken-allow(wait): polling kernel process table until group SIGKILL terminates grandchild (ESRCH)
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                other => {
+                    panic!(
+                        "grandchild pid {grandchild_pid} survived explicit group kill: {other:?}"
+                    )
+                }
+            }
+        }
+
+        // Drop after direct child was already reaped completes safely without error.
+        drop(process);
+    }
 }

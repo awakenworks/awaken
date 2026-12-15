@@ -2133,4 +2133,287 @@ mod tests {
             .expect_err("B7");
         assert!(error.to_string().contains("cannot guarantee"), "B7");
     }
+
+    #[tokio::test]
+    async fn acp_canonical_publication_survives_rolling_worker_upgrade_and_reports_diagnostics() {
+        // End-to-end Control publication -> Coordinator placement readiness across
+        // an in-place / rolling ACP adapter upgrade (`acp:codex` 1.5.30 -> 1.5.31 -> 1.5.32):
+        //   E1: Two live Ready Workers on 1.5.30 (mcp_http=true, load_session=true)
+        //       and 1.5.31 (+session_list=true) report canonical fingerprints ->
+        //       `resolve_models` publishes the version-free `acp-cap-v1:...`
+        //       capability intersection token.
+        //   E2: Coordinator `fleet_readiness_for_placement` built directly from the
+        //       published `AcpExecutionProfile` admits both Workers during rolling
+        //       upgrade AND admits a later 1.5.32 Worker (+mcp_sse=true) without
+        //       re-publishing the Activation.
+        //   E3: A Worker that regresses `mcp_http=false` is rejected with
+        //       `acp_capability_unsatisfied` naming `mcp_http`.
+        //   E4: A fleet with conflicting `protocol_version` fails closed during
+        //       Control publication AND fails placement readiness.
+        use awaken_acp_contract::{
+            AcpCapabilityObservation, NegotiatedAcpCapabilities, capability_fingerprint,
+            capability_profile_token,
+        };
+        use awaken_worker_contract::{
+            AcpPlacementDiagnosticCode, PlacementRequirements, WorkerAcpCapabilityRequirement,
+            WorkerCapacity, WorkerObservationSource as _, fleet_readiness_for_placement,
+        };
+
+        let now = test_clock_ms();
+        let credentials = Arc::new(InMemoryCredentialRepo::new());
+        let codex = ensure_worker_local(
+            credentials.as_ref(),
+            "workspace-a",
+            WorkerLocalBinding::new("acp:codex", "default"),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let make_caps = |protocol: &str, load: bool, mcp_http: bool, mcp_sse: bool, list: bool| {
+            NegotiatedAcpCapabilities {
+                protocol_version: protocol.into(),
+                load_session: load,
+                prompt_image: false,
+                prompt_audio: false,
+                prompt_embedded_context: false,
+                mcp_http,
+                mcp_sse,
+                session_list: list,
+                modes: Vec::new(),
+                config_options: Vec::new(),
+            }
+        };
+        let register_worker = |dir: Arc<MemoryWorkerDirectory>,
+                               worker_id: String,
+                               version: String,
+                               caps: NegotiatedAcpCapabilities,
+                               cred_id: String| async move {
+            let mut manifest = WorkerManifest {
+                runtime_protocol: awaken_worker_contract::VersionRange::exact(
+                    awaken_worker_contract::CURRENT_RUNTIME_PROTOCOL_VERSION,
+                ),
+                capacity: WorkerCapacity {
+                    max_concurrent: 4,
+                    ..WorkerCapacity::default()
+                },
+                ..WorkerManifest::default()
+            };
+            manifest.capabilities.insert("acp:codex".into());
+            let reg = dir
+                .register(
+                    WorkerRegistration {
+                        worker_id,
+                        incarnation_id: "boot-1".into(),
+                        manifest,
+                        create_ledger: None,
+                    },
+                    now,
+                    60_000,
+                )
+                .await
+                .unwrap();
+            let canonical_fp = capability_fingerprint("codex", &version, &caps);
+            dir.heartbeat(
+                &reg.snapshot.identity,
+                WorkerHeartbeat {
+                    sequence: 1,
+                    ready: true,
+                    in_flight: 0,
+                    warm_environment_shapes: Default::default(),
+                    credential_observations: [WorkerCredentialObservation::available(
+                        CredentialRef {
+                            id: cred_id,
+                            revision: 1,
+                        },
+                        now,
+                        now + 30_000,
+                    )]
+                    .into_iter()
+                    .collect(),
+                    acp_capability_observations: vec![WorkerAcpCapabilityObservation {
+                        observation: AcpCapabilityObservation::verified(
+                            "acp:codex",
+                            version,
+                            now,
+                            canonical_fp,
+                            caps,
+                        )
+                        .unwrap(),
+                        valid_until_ms: now + 30_000,
+                    }],
+                    source_retention: Default::default(),
+                },
+                now,
+                60_000,
+            )
+            .await
+            .unwrap();
+        };
+
+        let caps_1530 = make_caps("1", true, true, false, false);
+        let caps_1531 = make_caps("1", true, true, false, true);
+        let caps_1532 = make_caps("1", true, true, true, true);
+        let caps_regressed = make_caps("1", true, false, false, true);
+        let caps_proto2 = make_caps("2", true, true, false, true);
+
+        // E1: Mixed rolling fleet (1.5.30 + 1.5.31) publishes version-free intersection token.
+        let rolling_dir = Arc::new(MemoryWorkerDirectory::new());
+        register_worker(
+            rolling_dir.clone(),
+            "worker-old".into(),
+            "1.5.30".into(),
+            caps_1530.clone(),
+            codex.id.0.clone(),
+        )
+        .await;
+        register_worker(
+            rolling_dir.clone(),
+            "worker-new".into(),
+            "1.5.31".into(),
+            caps_1531.clone(),
+            codex.id.0.clone(),
+        )
+        .await;
+
+        let resolver = direct_resolver(ProviderCatalog::default(), credentials.clone())
+            .with_acp_capabilities(test_acp_capabilities())
+            .with_worker_observations(rolling_dir.clone());
+        let resolved = resolver
+            .resolve_models(
+                &ScopeId::from("workspace-a"),
+                &ModelSelection::try_backend_default("acp:codex", Default::default()).unwrap(),
+                &[],
+            )
+            .await
+            .expect("E1 rolling fleet publication succeeds");
+        let published_acp = match resolved.primary.provisioning() {
+            ModelProvisioning::BackendOwned { acp, .. } => acp.clone(),
+            other => panic!("expected BackendOwned ACP provisioning, got {other:?}"),
+        };
+        let expected_token = capability_profile_token("codex", &caps_1530);
+        assert_eq!(
+            published_acp.capability_fingerprint, expected_token,
+            "E1 canonical publication must emit version-free intersection token"
+        );
+        assert!(
+            published_acp
+                .capability_fingerprint
+                .starts_with("acp-cap-v1:codex:"),
+            "E1 token carries structured prefix"
+        );
+
+        // E2: Coordinator readiness from the published Activation admits both rolling
+        //     Workers and a subsequently upgraded 1.5.32 Worker with zero re-publication.
+        let mut reqs = PlacementRequirements::remote_preferred();
+        reqs.required_capabilities.insert("acp:codex".into());
+        reqs.required_acp_capabilities
+            .insert(WorkerAcpCapabilityRequirement {
+                backend_ref: resolved.primary.binding().identity().2.to_owned(),
+                fingerprint: published_acp.capability_fingerprint.clone(),
+            });
+
+        let rolling_workers = rolling_dir.list().await.unwrap();
+        let rolling_readiness = fleet_readiness_for_placement(&rolling_workers, &reqs, now + 500);
+        assert!(rolling_readiness.ready, "E2 rolling fleet stays ready");
+        assert_eq!(rolling_readiness.ready_workers, 2);
+        assert!(rolling_readiness.acp_diagnostics.is_empty());
+
+        let upgraded_dir = Arc::new(MemoryWorkerDirectory::new());
+        register_worker(
+            upgraded_dir.clone(),
+            "worker-upgraded".into(),
+            "1.5.32".into(),
+            caps_1532,
+            codex.id.0.clone(),
+        )
+        .await;
+        let upgraded_workers = upgraded_dir.list().await.unwrap();
+        let upgraded_readiness = fleet_readiness_for_placement(&upgraded_workers, &reqs, now + 500);
+        assert!(
+            upgraded_readiness.ready,
+            "E2 old Activation remains routable after full upgrade to 1.5.32"
+        );
+        assert_eq!(upgraded_readiness.ready_workers, 1);
+        assert!(upgraded_readiness.acp_diagnostics.is_empty());
+
+        // E3: Capability regression (`mcp_http=false`) fails placement with exact diagnostic.
+        let regressed_dir = Arc::new(MemoryWorkerDirectory::new());
+        register_worker(
+            regressed_dir.clone(),
+            "worker-regressed".into(),
+            "2.0.0".into(),
+            caps_regressed,
+            codex.id.0.clone(),
+        )
+        .await;
+        let regressed_workers = regressed_dir.list().await.unwrap();
+        let regressed_readiness =
+            fleet_readiness_for_placement(&regressed_workers, &reqs, now + 500);
+        assert!(!regressed_readiness.ready, "E3 regressed worker refused");
+        assert_eq!(regressed_readiness.acp_diagnostics.len(), 1);
+        assert_eq!(
+            regressed_readiness.acp_diagnostics[0].code,
+            AcpPlacementDiagnosticCode::AcpCapabilityUnsatisfied
+        );
+        assert_eq!(
+            regressed_readiness.acp_diagnostics[0].missing_capabilities,
+            vec!["mcp_http".to_owned()]
+        );
+
+        // E4: Conflicting protocol_version fails closed on both publication and placement.
+        let conflict_dir = Arc::new(MemoryWorkerDirectory::new());
+        register_worker(
+            conflict_dir.clone(),
+            "worker-p1".into(),
+            "1.5.31".into(),
+            caps_1531,
+            codex.id.0.clone(),
+        )
+        .await;
+        register_worker(
+            conflict_dir.clone(),
+            "worker-p2".into(),
+            "2.0.0".into(),
+            caps_proto2.clone(),
+            codex.id.0.clone(),
+        )
+        .await;
+        let conflict_resolver = direct_resolver(ProviderCatalog::default(), credentials.clone())
+            .with_acp_capabilities(test_acp_capabilities())
+            .with_worker_observations(conflict_dir);
+        assert!(
+            conflict_resolver
+                .resolve_models(
+                    &ScopeId::from("workspace-a"),
+                    &ModelSelection::try_backend_default("acp:codex", Default::default()).unwrap(),
+                    &[],
+                )
+                .await
+                .is_err(),
+            "E4 conflicting protocol_version must fail closed during publication"
+        );
+        let proto2_only_dir = Arc::new(MemoryWorkerDirectory::new());
+        register_worker(
+            proto2_only_dir.clone(),
+            "worker-p2-only".into(),
+            "2.0.0".into(),
+            caps_proto2,
+            codex.id.0,
+        )
+        .await;
+        let proto2_readiness =
+            fleet_readiness_for_placement(&proto2_only_dir.list().await.unwrap(), &reqs, now + 500);
+        assert!(!proto2_readiness.ready);
+        assert_eq!(
+            proto2_readiness.acp_diagnostics[0].code,
+            AcpPlacementDiagnosticCode::AcpCapabilityUnsatisfied
+        );
+        assert!(
+            proto2_readiness.acp_diagnostics[0]
+                .missing_capabilities
+                .iter()
+                .any(|gap| gap == "protocol_version(required=1,offered=2)")
+        );
+    }
 }

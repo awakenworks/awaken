@@ -1830,6 +1830,55 @@ mod tests {
         );
         drop(ours);
         regressed_agent.await.unwrap();
+
+        // U3: Gate B (`session/load` with `expected_runtime`) stays fail-closed
+        //     on adapter_version drift even when Gate A carries a version-free
+        //     `acp-cap-v1:...` token.
+        let (mut ours, theirs) = channel();
+        let resume_agent = tokio::spawn(async move {
+            let mut io = AgentIo::new(theirs);
+            io.read().await; // initialize
+            io.write_line(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":true}}}}"#,
+            )
+            .await;
+            assert!(
+                io.read().await.is_none(),
+                "U3 Gate B must refuse before session/load on runtime version drift"
+            );
+        });
+        let mut sink = RecordingSink::default();
+        let mut config = TurnConfig::new(&AllowAll);
+        config.expected_capability = Some(crate::AcpCapabilityExpectation {
+            adapter_id: "agy".into(),
+            adapter_version: "1.5.30".into(),
+            fingerprint: awaken_acp_contract::capability_profile_token("agy", &pinned_caps),
+        });
+        config.runtime_identity = Some(awaken_acp_contract::AcpExecutableIdentity {
+            cli_id: "agy".into(),
+            cli_version: "1.5.31".into(),
+            adapter_package: None,
+            source: awaken_acp_contract::AcpExecutableSource::Host,
+        });
+        config.session_id = Some("s1".into());
+        config.expected_runtime = Some(awaken_acp_contract::AcpSessionBinding::verified(
+            awaken_acp_contract::AcpExecutableIdentity {
+                cli_id: "agy".into(),
+                cli_version: "1.5.30".into(),
+                adapter_package: None,
+                source: awaken_acp_contract::AcpExecutableSource::Host,
+            },
+            &pinned_caps,
+        ));
+        let err = run_turn_with_config(ours.as_mut(), "p", &mut sink, &mut config, None)
+            .await
+            .expect_err("U3 Gate B must stay strict for session/load");
+        assert!(
+            err.to_string().contains("ACP_SESSION_RUNTIME_CHANGED"),
+            "U3 Gate B error should report ACP_SESSION_RUNTIME_CHANGED, got {err}"
+        );
+        drop(ours);
+        resume_agent.await.unwrap();
     }
 
     #[tokio::test]

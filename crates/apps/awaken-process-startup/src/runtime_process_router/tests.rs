@@ -763,3 +763,622 @@ fn only_a_local_placement_installs_the_colocated_execution() {
         }
     });
 }
+
+#[test]
+fn all_in_one_http_vault_rotation_wakes_background_rollout_worker_and_converges_busy_and_archived_sessions()
+ {
+    // End-to-end production AllInOne wiring test for Bug 1:
+    //   1. Production `assemble_control_component` spawns live `control-credential-rollout`
+    //      (30s periodic interval + `rollout_reconciliation_notified()` wakeup).
+    //   2. Production `install_credential_rollout_target` wires `ClaimedCredentialRolloutPreparer`,
+    //      `add_reconciliation_wakeup(vault_state.rollout_reconciliation_wakeup())`, and
+    //      the conjunctive rollout target with zero manual test glue.
+    //   3. Real HTTP `POST /v1/vaults/{vault_id}/credentials/{cred_id}` rotates rev 1 -> 2 -> 3
+    //      while a Session is `Running` with a claimed Run; claimed realization adopts rev 3
+    //      monotonically without relinquishing the Run lease, and `acknowledge_session_realization`
+    //      wakes the live background worker to converge all outbox rows to `delivered = 1` (< 3s).
+    //   4. A further HTTP rotation rev 3 -> 4 followed by `archive_session` wakes the live
+    //      background worker and converges `delivered = 1` without stranding the rollout.
+    awaken_service_lifecycle::run_composed_async_test(|| async {
+        use awaken_credential_contract::{
+            ManagedCredentialAdoptionProgress, ManagedCredentialRollout,
+            ManagedCredentialRolloutTarget,
+        };
+        use awaken_dispatch::{
+            DispatchClaims as _, DispatchCommitAuthority as _, DispatchEnqueue as _,
+        };
+        use awaken_session_configuration_contract::mcp::{
+            McpAttachmentDraft, McpAttachmentOrigin, McpAttachmentState, McpRealizationReceipt,
+            SessionMcpAttachmentSet,
+        };
+        use awaken_session_execution_contract::{
+            AcknowledgeSessionRealization, ActivateSessionRealization, BeginSessionRealization,
+            ClaimedSessionCredentialPreparationContext, SessionRealizationAction,
+            SessionRealizationControl as _, SessionRealizationTarget,
+        };
+        use awaken_session_types::SessionId;
+        use http_body_util::BodyExt as _;
+        use tower::ServiceExt as _;
+
+        struct RolloutObserver(tokio::sync::mpsc::UnboundedSender<u64>);
+
+        #[async_trait::async_trait]
+        impl ManagedCredentialRolloutTarget for RolloutObserver {
+            async fn rollout(
+                &self,
+                event: &ManagedCredentialRollout,
+            ) -> Result<
+                ManagedCredentialAdoptionProgress,
+                awaken_credential_contract::ManagedCredentialAdoptionError,
+            > {
+                let _ = self.0.send(event.credential_revision);
+                Ok(ManagedCredentialAdoptionProgress::Converged)
+            }
+        }
+
+        struct DispatchPreparation<'a> {
+            commit: &'a dyn awaken_session_execution_contract::SessionRootCommit,
+            guard: std::sync::Mutex<awaken_dispatch::CommitEpochGuard>,
+            request: awaken_dispatch::RunDispatch,
+            claim: awaken_worker_contract::RunClaim,
+            work: awaken_session_application_contract::SessionWorkAuthorityReceipt,
+        }
+
+        #[async_trait::async_trait]
+        impl ClaimedSessionCredentialPreparationContext for DispatchPreparation<'_> {
+            fn root_commit<'a>(
+                &'a self,
+                _original: &'a dyn awaken_session_execution_contract::SessionRootCommit,
+            ) -> &'a dyn awaken_session_execution_contract::SessionRootCommit {
+                self.commit
+            }
+
+            async fn validate_root_revision(
+                &self,
+                _id: &SessionId,
+                _revision: awaken_session_types::SessionRevision,
+            ) -> Result<bool, awaken_session_execution_contract::SessionMutationError> {
+                Ok(true)
+            }
+
+            fn claim(&self) -> &awaken_worker_contract::RunClaim {
+                &self.claim
+            }
+
+            fn session_id(&self) -> &str {
+                &self.request.session_thread_id().0
+            }
+
+            fn thread_id(&self) -> &awaken_agent_contract::ThreadId {
+                self.request.thread_id()
+            }
+
+            fn activation(&self) -> &awaken_runtime_contract::activation::RunActivation {
+                &self.request.activation
+            }
+
+            fn execution_scope(&self) -> Option<&awaken_agent_contract::ExecutionScopeRef> {
+                self.request.execution_scope.as_ref()
+            }
+
+            fn session_work_authority(
+                &self,
+            ) -> &awaken_session_application_contract::SessionWorkAuthorityReceipt {
+                &self.work
+            }
+
+            fn verify_at(
+                &self,
+                now: u64,
+            ) -> Result<(), awaken_session_execution_contract::SessionRealizationControlFailure>
+            {
+                use awaken_session_execution_contract::SessionRealizationControlFailure as Failure;
+                let guard = self.guard.lock().unwrap();
+                if !guard.is_live_at(now) || guard.cancellation_requested() {
+                    return Err(Failure::StaleOwnership);
+                }
+                if !guard.permits_settlement() {
+                    return Err(Failure::NotReady);
+                }
+                Ok(())
+            }
+        }
+
+        async fn call_vault_http(
+            app: &axum::Router,
+            uri: &str,
+            body: serde_json::Value,
+        ) -> serde_json::Value {
+            let mut req = axum::http::Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap();
+            req.extensions_mut()
+                .insert(awaken_runtime_contract::runs::scope::WorkspaceScope(
+                    "workspace-a".to_owned(),
+                ));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(
+                status,
+                axum::http::StatusCode::OK,
+                "HTTP POST {uri} failed with {status}: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+            serde_json::from_slice(&bytes).unwrap()
+        }
+
+        let (stores, mut process, sessions) = fixture(Role::AllInOne).await;
+        let cred_repo = stores.control.as_ref().unwrap().credentials.clone();
+        let (obs_tx, mut obs_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+        process.managed_services.credential_rollout_target =
+            Some(Arc::new(RolloutObserver(obs_tx)));
+
+        let mut f = execution_fixture_from_inputs(stores, process, sessions, true).await;
+        let lifecycle = f.base.process.service_lifecycle.clone();
+        let vault_state = f
+            .control
+            .vault_state
+            .clone()
+            .expect("AllInOne owns VaultState");
+        let prepared = super::assemble_execution_host(
+            &mut f.base,
+            &f.resources,
+            &mut f.cloud,
+            &f.control,
+            &f.execution,
+        )
+        .await
+        .unwrap();
+        let plane = super::assemble_session_plane(
+            &mut f.base,
+            &f.resources,
+            &f.cloud,
+            &mut f.control,
+            &f.execution,
+            prepared,
+        )
+        .unwrap();
+        // Production coordinator wiring installs claimed preparer, wakeup hook, and rollout target.
+        super::install_credential_rollout_target(
+            &mut f.base,
+            &f.control,
+            &plane.session_application,
+            &plane.managed_state,
+        );
+
+        let http = awaken_protocol_managed::vault_router(vault_state.clone());
+        let mcp_url = "https://mcp.example.com/hot-rollout".to_owned();
+        let created_vault = call_vault_http(
+            &http,
+            "/v1/vaults",
+            serde_json::json!({"display_name": "hot-rollout-vault", "metadata": {}}),
+        )
+        .await;
+        let vault_id = created_vault["id"].as_str().unwrap().to_owned();
+
+        let created_cred = call_vault_http(
+            &http,
+            &format!("/v1/vaults/{vault_id}/credentials"),
+            serde_json::json!({
+                "type": "static_bearer",
+                "mcp_server_url": mcp_url,
+                "token": "write-only-rev-1", // fixture, not a credential. awaken-allow(secret):
+                "display_name": "Hot MCP"
+            }),
+        )
+        .await;
+        let cred_id = created_cred["id"].as_str().unwrap().to_owned();
+        let listed = cred_repo
+            .list_vault_credentials("workspace-a", &vault_id)
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        let source_id = listed[0].source_id.clone();
+
+        // Seed a Running Session bound to rev 1 of the HTTP-created Vault credential.
+        let holder = awaken_credential_contract::CredentialRealizationProfile::self_hosted_native()
+            .mcp_holder;
+        let target = awaken_agent_contract::McpTarget::parse_http(&mcp_url).unwrap();
+        let access = vault_state
+            .application()
+            .credential_access()
+            .mcp_access(
+                &source_id,
+                Some("workspace-a"),
+                mcp_url.clone(),
+                &holder,
+                &awaken_credential_contract::CredentialMaterialBinding::for_target(
+                    "workspace-a",
+                    &target,
+                    &awaken_agent_contract::credential::CredentialUsage::HttpHeader {
+                        name: "authorization".into(),
+                        scheme: Some("Bearer".into()),
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+
+        let sid = "s-http-hot-1";
+        let session_id = SessionId::from(sid);
+        let mut dto = awaken_protocol_managed_testkit::preparing_session_with_mcp_source(false);
+        dto.session_id = sid.into();
+        let mut baseline = dto.frozen_baseline().unwrap().clone();
+        baseline.mcp_authoring.ordered_vault_ids = vec![vault_id.clone()];
+        let mcp = SessionMcpAttachmentSet::from_initial(
+            vec![McpAttachmentDraft {
+                name: "flow".into(),
+                target: target.clone(),
+                prompts_as_skills: false,
+                credential: Some(access),
+                origin: McpAttachmentOrigin::Session,
+            }],
+            Some(holder),
+        )
+        .unwrap();
+        let dto = awaken_session_contract::PersistedSession::frozen_with_budget(
+            sid,
+            baseline,
+            dto.resources,
+            mcp,
+            dto.title,
+            dto.metadata,
+            dto.tools,
+            dto.budget,
+        );
+        awaken_protocol_managed_testkit::create_session_fixture(
+            f.sessions.as_ref(),
+            "workspace-a",
+            dto,
+        )
+        .await;
+
+        let control = plane.session_application.realizations();
+        let begin_init = control
+            .begin_session_realization(BeginSessionRealization {
+                session_id: session_id.clone(),
+                expected_resources: None,
+                target: SessionRealizationTarget {
+                    owner: "worker-a".into(),
+                    runtime_incarnation: "worker-a/boot".into(),
+                    lease_expires_at_unix_ms: u64::MAX / 2,
+                    reassign_existing_lease: false,
+                },
+            })
+            .await
+            .unwrap();
+        let SessionRealizationAction::Stage { mcp_stages, .. } = begin_init.action else {
+            panic!("initial Stage expected");
+        };
+        let stage = &mcp_stages[0];
+        let activated = control
+            .activate_session_realization(ActivateSessionRealization {
+                session_id: session_id.clone(),
+                lease: begin_init.authority.lease,
+                prepared_resource_revision: None,
+                mcp_receipts: vec![McpRealizationReceipt {
+                    generation: stage.generation.clone(),
+                    realization_id: stage.realization_id.clone(),
+                    selected_plaintext_holder: stage.selected_plaintext_holder.clone(),
+                    actual_realization_kind: None,
+                    receipt_fingerprint: stage.fingerprint(),
+                }],
+            })
+            .await
+            .unwrap();
+        let SessionRealizationAction::Publish { publish, drain } = activated.action else {
+            panic!("initial Publish expected");
+        };
+        control
+            .acknowledge_session_realization(AcknowledgeSessionRealization {
+                session_id: session_id.clone(),
+                lease: activated.authority.lease,
+                published: publish,
+                drained: drain,
+                continuation: None,
+            })
+            .await
+            .unwrap();
+
+        // Transition Session to Running with one active claimed Run.
+        let run_id = awaken_agent_contract::RunId("run-http-hot-1".into());
+        let thread_id = awaken_agent_contract::ThreadId(sid.into());
+        let mut root = awaken_session_contract::SessionAggregate::try_from(
+            f.sessions.get(&session_id).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            root.activity().open(
+                None,
+                false,
+                false,
+                1_000,
+                0,
+                Some(("op-http-main", &thread_id, &run_id))
+            ),
+            awaken_session_contract::SessionActivityAdmissionPlan::Open(1)
+        );
+        let _ = plane
+            .session_application
+            .mutations()
+            .commit_session_snapshot_with_outcome(
+                "workspace-a",
+                root,
+                "open-http-hot-run",
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+
+        let activation = awaken_runtime_contract::RunActivation::new(
+            run_id.clone(),
+            thread_id,
+            awaken_runtime_contract::ExecutableAgentSnapshot::builder("hot-agent")
+                .model(
+                    awaken_runtime_contract::resolved::ModelBinding::parse(
+                        "provider", "model", "native",
+                    )
+                    .unwrap(),
+                )
+                .build(),
+            Vec::new(),
+        );
+        plane
+            .execution
+            .coordinator_dispatch
+            .enqueue(
+                awaken_dispatch::RunDispatch::new(activation)
+                    .for_session(awaken_agent_contract::ThreadId(sid.into()))
+                    .with_session_activity_epoch(1),
+            )
+            .await
+            .unwrap();
+
+        // Two rapid hot rotations through the REAL Managed Vault HTTP route while Running.
+        let cred_uri = format!("/v1/vaults/{vault_id}/credentials/{cred_id}");
+        call_vault_http(
+            &http,
+            &cred_uri,
+            serde_json::json!({
+                "auth": {
+                    "type": "static_bearer",
+                    "token": "write-only-rev-2" // fixture, not a credential. awaken-allow(secret):
+                }
+            }),
+        )
+        .await;
+        call_vault_http(
+            &http,
+            &cred_uri,
+            serde_json::json!({
+                "auth": {
+                    "type": "static_bearer",
+                    "token": "write-only-rev-3" // fixture, not a credential. awaken-allow(secret):
+                }
+            }),
+        )
+        .await;
+        assert!(
+            !cred_repo
+                .pending_managed_rollouts()
+                .await
+                .unwrap()
+                .is_empty(),
+            "hot rotations stay pending while Running before claimed realization"
+        );
+        // Drain any initial pending notifications before claimed adoption.
+        while obs_rx.try_recv().is_ok() {}
+
+        // Claim the Run through the real Coordinator dispatch authority, then drive
+        // claimed realization through the production-wired ClaimedCredentialRolloutPreparer.
+        let claimed_dispatch = plane
+            .execution
+            .coordinator_dispatch
+            .claim("worker-a/boot", 60_000, &Default::default())
+            .await
+            .unwrap()
+            .expect("queued run is claimable");
+        let run_claim = awaken_worker_contract::RunClaim::from(&claimed_dispatch.lease);
+        let work = awaken_session_application_contract::acquire_session_work_receipt(
+            plane.session_application.work_assignments().as_ref(),
+            &session_id,
+            &run_claim.owner,
+            awaken_session_application_contract::SessionWorkAcquisition::RealizationRenewal,
+        )
+        .await
+        .unwrap()
+        .expect("session work receipt");
+        let commit_guard = plane
+            .execution
+            .coordinator_dispatch
+            .lock_commit_epoch(&run_claim)
+            .await
+            .unwrap()
+            .expect("active claim lock");
+        let prep_context = DispatchPreparation {
+            commit: plane.session_application.mutations(),
+            guard: std::sync::Mutex::new(commit_guard),
+            request: claimed_dispatch.request,
+            claim: run_claim,
+            work,
+        };
+
+        let claimed = control
+            .begin_claimed_session_realization(
+                &prep_context,
+                BeginSessionRealization {
+                    session_id: session_id.clone(),
+                    expected_resources: None,
+                    target: SessionRealizationTarget {
+                        owner: "worker-a".into(),
+                        runtime_incarnation: "worker-a/boot".into(),
+                        lease_expires_at_unix_ms: u64::MAX / 2,
+                        reassign_existing_lease: false,
+                    },
+                },
+            )
+            .await
+            .expect("claimed realization must adopt rev 3 without relinquishing lease");
+        prep_context
+            .guard
+            .into_inner()
+            .unwrap()
+            .release()
+            .await
+            .unwrap();
+        let SessionRealizationAction::Stage { mcp_stages, .. } = claimed.action else {
+            panic!("claimed hot rotation must Stage rev 3");
+        };
+        assert_eq!(mcp_stages.len(), 1);
+        let stage3 = &mcp_stages[0];
+        let activated3 = control
+            .activate_session_realization(ActivateSessionRealization {
+                session_id: session_id.clone(),
+                lease: claimed.authority.lease,
+                prepared_resource_revision: None,
+                mcp_receipts: vec![McpRealizationReceipt {
+                    generation: stage3.generation.clone(),
+                    realization_id: stage3.realization_id.clone(),
+                    selected_plaintext_holder: stage3.selected_plaintext_holder.clone(),
+                    actual_realization_kind: None,
+                    receipt_fingerprint: stage3.fingerprint(),
+                }],
+            })
+            .await
+            .unwrap();
+        let SessionRealizationAction::Publish { publish, drain } = activated3.action else {
+            panic!("claimed hot rotation must Publish rev 3");
+        };
+        control
+            .acknowledge_session_realization(AcknowledgeSessionRealization {
+                session_id: session_id.clone(),
+                lease: activated3.authority.lease,
+                published: publish,
+                drained: drain,
+                continuation: None,
+            })
+            .await
+            .unwrap();
+
+        let after_ack = f.sessions.get(&session_id).await.unwrap();
+        assert_eq!(after_ack.mcp.desired_attachments().len(), 1);
+        assert_eq!(
+            after_ack.mcp.desired_attachments()[0]
+                .credential
+                .as_ref()
+                .unwrap()
+                .credential
+                .revision,
+            3
+        );
+        assert_eq!(
+            after_ack.mcp.desired_attachments()[0].state,
+            McpAttachmentState::Active
+        );
+
+        // The live `control-credential-rollout` background worker (30s interval) must wake
+        // immediately via `add_reconciliation_wakeup` and drain both rev 2 and rev 3 rows.
+        let mut saw_rev3 = false;
+        while !saw_rev3 {
+            let rev = tokio::time::timeout(Duration::from_secs(3), obs_rx.recv())
+                .await
+                .expect("background rollout worker must wake immediately after ack")
+                .expect("observer channel stays open");
+            if rev >= 3 {
+                saw_rev3 = true;
+            }
+        }
+        // Let the background task commit its `acknowledge_managed_rollout` immediately after
+        // the observer returned `Converged`.
+        for _ in 0..64 {
+            if cred_repo
+                .pending_managed_rollouts()
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            cred_repo
+                .pending_managed_rollouts()
+                .await
+                .unwrap()
+                .is_empty(),
+            "live background rollout worker must converge delivered = 1 for rev 2 and rev 3"
+        );
+
+        // Rotate rev 3 -> rev 4 via HTTP, then archive the Session and verify the live
+        // background worker wakes immediately and converges delivered = 1.
+        while obs_rx.try_recv().is_ok() {}
+        call_vault_http(
+            &http,
+            &cred_uri,
+            serde_json::json!({
+                "auth": {
+                    "type": "static_bearer",
+                    "token": "write-only-rev-4" // fixture, not a credential. awaken-allow(secret):
+                }
+            }),
+        )
+        .await;
+        assert!(
+            !cred_repo
+                .pending_managed_rollouts()
+                .await
+                .unwrap()
+                .is_empty(),
+            "rev 4 starts pending while Running"
+        );
+        plane
+            .session_application
+            .lifecycle()
+            .settle_activity_observed(&session_id, 1, None, None)
+            .await
+            .unwrap();
+        plane
+            .session_application
+            .termination_commands()
+            .archive_session(sid)
+            .await
+            .unwrap();
+        let mut saw_rev4 = false;
+        while !saw_rev4 {
+            let rev = tokio::time::timeout(Duration::from_secs(3), obs_rx.recv())
+                .await
+                .expect("background rollout worker must wake immediately after archive")
+                .expect("observer channel stays open");
+            if rev >= 4 {
+                saw_rev4 = true;
+            }
+        }
+        for _ in 0..64 {
+            if cred_repo
+                .pending_managed_rollouts()
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            cred_repo
+                .pending_managed_rollouts()
+                .await
+                .unwrap()
+                .is_empty(),
+            "archived session must never block background rollout convergence"
+        );
+
+        drop(plane);
+        lifecycle.shutdown(Duration::from_secs(2)).await.unwrap();
+    });
+}
