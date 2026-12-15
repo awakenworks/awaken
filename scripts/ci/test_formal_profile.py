@@ -948,7 +948,11 @@ class ProfileTests(unittest.TestCase):
                 + loop
                 + 'printf "JOBS=%s\\n" "$kani_batch_jobs"\n'
             )
-            env_base = {k: v for k, v in os.environ.items() if k != "AWAKEN_KANI_BATCH_JOBS"}
+            env_base = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("AWAKEN_KANI_BATCH_JOBS", "AWAKEN_ADMISSION_PROFILE")
+            }
             res_low = subprocess.run(
                 [bash_executable(), "-c", script_low],
                 cwd=work, text=True, capture_output=True,
