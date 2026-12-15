@@ -63,7 +63,7 @@
   "Authorize this browser": "このブラウザを認証する",
   "Setup token": "セットアップトークン",
   "Continue to Awaken": "続ける Awaken",
-  "Checking access to Awaken…": "Awakenへのアクセスを確認する...",
+  "Checking access to Awaken…": "Awaken へのアクセスを確認中…",
   "CONNECTION FAILED": "コネクティオン・ファイエルド",
   "Awaken is not reachable": "Awaken は達できません",
   "Check that the Awaken service is running and that this address is correct, then try again.": "Awakenのサービスが実行されていることを確認し、このアドレスが正しいことを確認し、もう一度お試しください。",
