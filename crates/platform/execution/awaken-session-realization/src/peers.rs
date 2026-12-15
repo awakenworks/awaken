@@ -187,4 +187,10 @@ pub trait EffectsPeer: Send + Sync {
         thread: &str,
         environment: &Arc<crate::session_environment::SessionEnvironment>,
     ) -> Result<bool, RealizationError>;
+
+    fn retained_terminal_publication_owner(
+        &self,
+        thread: &str,
+        environment: &Arc<crate::session_environment::SessionEnvironment>,
+    ) -> Result<bool, RealizationError>;
 }

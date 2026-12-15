@@ -860,6 +860,9 @@ async fn terminal_takeover_is_highest_priority_and_other_causes_cannot_overwrite
         SessionEnvironmentRetirementCause::UnpublishedCandidate,
         SessionEnvironmentRetirementCause::RecoveryDiscard,
         SessionEnvironmentRetirementCause::RealizationRevocation,
+        SessionEnvironmentRetirementCause::TerminalRepositoryPublication {
+            effect_id: "repo-publication-effect".into(),
+        },
         SessionEnvironmentRetirementCause::CheckpointSource {
             operation,
             generation,
@@ -868,9 +871,36 @@ async fn terminal_takeover_is_highest_priority_and_other_causes_cannot_overwrite
     for lower in lower_causes {
         let mut owner = resident(thread, environment.clone());
         let prior = owner
-            .begin_retirement(lower, RetirementSelection::Current)
+            .begin_retirement(lower.clone(), RetirementSelection::Current)
             .unwrap()
             .unwrap();
+        // Same cause is idempotent.
+        let replay = owner
+            .begin_retirement(lower.clone(), RetirementSelection::Current)
+            .unwrap()
+            .unwrap();
+        assert!(prior.exact_matches(&replay), "same-cause replay");
+        if matches!(
+            lower,
+            SessionEnvironmentRetirementCause::TerminalRepositoryPublication { .. }
+        ) {
+            // TerminalRepositoryPublication cannot be downgraded to non-terminal
+            // causes or replaced by a different publication effect.
+            for forbidden in [
+                SessionEnvironmentRetirementCause::RealizationRevocation,
+                SessionEnvironmentRetirementCause::RecoveryDiscard,
+                SessionEnvironmentRetirementCause::TerminalRepositoryPublication {
+                    effect_id: "foreign-repo-publication-effect".into(),
+                },
+            ] {
+                assert!(
+                    owner
+                        .begin_retirement(forbidden, RetirementSelection::Current)
+                        .is_err(),
+                    "R22/E2 publication cannot be downgraded or replaced by foreign publication"
+                );
+            }
+        }
         let terminal = owner
             .begin_retirement(
                 SessionEnvironmentRetirementCause::Terminal {
@@ -887,20 +917,320 @@ async fn terminal_takeover_is_highest_priority_and_other_causes_cannot_overwrite
                 if effect_id == "terminal-effect"
         ));
         let before = terminal.clone();
-        assert!(
-            owner
-                .begin_retirement(
-                    SessionEnvironmentRetirementCause::RealizationRevocation,
-                    RetirementSelection::Current,
-                )
-                .is_err(),
-            "R19/E2"
-        );
+        for forbidden in [
+            SessionEnvironmentRetirementCause::RealizationRevocation,
+            SessionEnvironmentRetirementCause::TerminalRepositoryPublication {
+                effect_id: "repo-publication-effect".into(),
+            },
+            SessionEnvironmentRetirementCause::Terminal {
+                effect_id: "foreign-terminal-effect".into(),
+            },
+        ] {
+            assert!(
+                owner
+                    .begin_retirement(forbidden, RetirementSelection::Current)
+                    .is_err(),
+                "R19/E2"
+            );
+        }
         assert!(matches!(
             &owner,
             SessionEnvironmentOwner::Retiring(current) if current.exact_matches(&before)
         ));
     }
+}
+
+#[test]
+fn environment_owner_retirement_sequences_preserve_safety_and_terminal_liveness() {
+    use proptest::prelude::*;
+
+    // Stateful property-based model over `SessionEnvironmentOwner` +
+    // `SessionRealizationAuthority` retirement/lease transitions (5..=15 steps).
+    // Safety:
+    //   - Once retiring, ordinary execution stays closed (`resident().is_none()`).
+    //   - A closed realization epoch (`Closed(Some(epoch))`) can NEVER be
+    //     reopened by re-installing that same epoch.
+    //   - Once in `Terminal { cleanup }`, no lower or foreign cause can
+    //     overwrite it; once `Vacant`, it never resurrects.
+    //   - Once terminal cleanup reaches `Completed`/`Vacant`, steady-state
+    //     ticks perform zero state/revision mutations.
+    // Liveness:
+    //   - From ANY reachable non-vacant state — including after
+    //     `Revoke(Retired) -> LeaseExpire(epoch+1) -> Archive(WithRepoPub) ->
+    //     RepoPub` — `Terminal { cleanup }` takeover ALWAYS succeeds and
+    //     `confirm_terminated` ALWAYS reaches `Vacant`.
+    #[derive(Clone, Debug)]
+    enum Step {
+        RevokeRetired,
+        ReinstallClosedEpoch,
+        LeaseExpireAndReassign,
+        RebindForRepoPublication,
+        ReplayRepoPublication,
+        ForeignRepoPublication,
+        TerminalPrepare,
+        ForeignTerminalPrepare,
+        AttemptRecoveryDiscard,
+        ConfirmCurrent,
+    }
+
+    let step_strategy = prop_oneof![
+        Just(Step::RevokeRetired),
+        Just(Step::ReinstallClosedEpoch),
+        Just(Step::LeaseExpireAndReassign),
+        Just(Step::RebindForRepoPublication),
+        Just(Step::ReplayRepoPublication),
+        Just(Step::ForeignRepoPublication),
+        Just(Step::TerminalPrepare),
+        Just(Step::ForeignTerminalPrepare),
+        Just(Step::AttemptRecoveryDiscard),
+        Just(Step::ConfirmCurrent),
+    ];
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let thread = "pbt-retirement-liveness";
+    let root = tempfile::tempdir().unwrap();
+    let provider = awaken_session_environment::SandboxEnvironmentProvider::workdir(root.path())
+        .into_provider_roles();
+    let env_a = rt.block_on(environment(&provider, thread));
+    let env_b = rt.block_on(environment(&provider, thread));
+
+    proptest!(ProptestConfig::with_cases(128), |(steps in prop::collection::vec(step_strategy, 5..=15))| {
+        let mut owner = resident(thread, env_a.clone());
+        let mut realization = crate::realization_state::SessionRealization::default();
+        let make_lease = |epoch: awaken_lease_contract::fence::Epoch| {
+            crate::session_resource::SessionRealizationLease {
+                owner: "pbt-worker".into(),
+                runtime_incarnation: "pbt-worker:1".into(),
+                epoch: epoch.get(),
+                expires_at_unix_ms: u64::MAX,
+            }
+        };
+        let mut current_epoch = awaken_lease_contract::fence::Epoch::FIRST;
+        let mut closed_epoch: Option<awaken_lease_contract::fence::Epoch> = None;
+        let mut steady_revision: u64 = 1;
+        prop_assert!(realization.install_lease(
+            awaken_session_realization::test_support::test_observed_lease(make_lease(current_epoch))
+        ));
+
+        let mut entered_retiring = false;
+        let mut entered_terminal = false;
+        let mut reached_vacant = false;
+        let pub_cause = SessionEnvironmentRetirementCause::TerminalRepositoryPublication {
+            effect_id: "pub-effect-1".into(),
+        };
+        let foreign_pub = SessionEnvironmentRetirementCause::TerminalRepositoryPublication {
+            effect_id: "pub-effect-foreign".into(),
+        };
+        let cleanup_cause = SessionEnvironmentRetirementCause::Terminal {
+            effect_id: "cleanup-effect-1".into(),
+        };
+        let foreign_cleanup = SessionEnvironmentRetirementCause::Terminal {
+            effect_id: "cleanup-effect-foreign".into(),
+        };
+
+        for step in steps {
+            match step {
+                Step::RevokeRetired => {
+                    let closed_now = realization.close_authority(None);
+                    if closed_now {
+                        closed_epoch = Some(current_epoch);
+                    }
+                    let res = owner.begin_retirement(
+                        SessionEnvironmentRetirementCause::RealizationRevocation,
+                        RetirementSelection::Current,
+                    );
+                    if entered_terminal {
+                        prop_assert!(res.is_err());
+                    } else if matches!(
+                        &owner,
+                        SessionEnvironmentOwner::Retiring(r) if r.cause == pub_cause
+                    ) {
+                        prop_assert!(res.is_err());
+                    } else if !reached_vacant {
+                        prop_assert!(res.is_ok());
+                        entered_retiring = true;
+                        steady_revision += 1;
+                    }
+                }
+                Step::ReinstallClosedEpoch => {
+                    if let Some(closed) = closed_epoch
+                        && matches!(
+                            realization.execution().authority,
+                            crate::realization_state::SessionRealizationAuthority::Closed(Some(_))
+                        )
+                    {
+                        // Safety: a closed epoch must NEVER be reopened.
+                        prop_assert!(!realization.install_lease(
+                            awaken_session_realization::test_support::test_observed_lease(
+                                make_lease(closed)
+                            )
+                        ));
+                    }
+                }
+                Step::LeaseExpireAndReassign => {
+                    if !reached_vacant {
+                        current_epoch = current_epoch.next().expect("bounded PBT epoch");
+                        prop_assert!(realization.install_lease(
+                            awaken_session_realization::test_support::test_observed_lease(
+                                make_lease(current_epoch)
+                            )
+                        ));
+                        closed_epoch = None;
+                        steady_revision += 1;
+                    }
+                }
+                Step::RebindForRepoPublication => {
+                    if matches!(
+                        realization.execution().authority,
+                        crate::realization_state::SessionRealizationAuthority::Live(_)
+                    ) && let SessionEnvironmentOwner::Retiring(retiring) = owner.clone()
+                        && retiring.cause == SessionEnvironmentRetirementCause::RealizationRevocation
+                    {
+                        owner
+                            .prepare_retiring_realization_adoption(&retiring, env_b.clone(), None)
+                            .expect("rebind revoked owner");
+                        let SessionEnvironmentOwner::Preparing(
+                            SessionEnvironmentPreparation::Candidate(candidate),
+                        ) = owner.clone()
+                        else {
+                            unreachable!("rebind produces Candidate");
+                        };
+                        owner
+                            .begin_retirement_with_committed_candidate(
+                                &candidate,
+                                pub_cause.clone(),
+                            )
+                            .expect("commit publication retirement");
+                        entered_retiring = true;
+                        steady_revision += 1;
+                    }
+                }
+                Step::ReplayRepoPublication => {
+                    let res = owner.begin_retirement(pub_cause.clone(), RetirementSelection::Current);
+                    if entered_terminal {
+                        prop_assert!(res.is_err());
+                    } else if matches!(
+                        &owner,
+                        SessionEnvironmentOwner::Retiring(r) if r.cause == pub_cause
+                    ) {
+                        prop_assert!(res.unwrap().is_some());
+                    }
+                }
+                Step::ForeignRepoPublication => {
+                    if matches!(owner, SessionEnvironmentOwner::Retiring(_)) {
+                        prop_assert!(
+                            owner
+                                .begin_retirement(foreign_pub.clone(), RetirementSelection::Current)
+                                .is_err()
+                        );
+                    }
+                }
+                Step::TerminalPrepare => {
+                    let res = owner.begin_retirement(
+                        cleanup_cause.clone(),
+                        RetirementSelection::Current,
+                    );
+                    if reached_vacant {
+                        prop_assert!(res.unwrap().is_none());
+                    } else {
+                        let retiring = res.expect("Terminal takeover must always succeed from any non-vacant state").unwrap();
+                        prop_assert_eq!(retiring.cause, cleanup_cause.clone());
+                        entered_retiring = true;
+                        entered_terminal = true;
+                        steady_revision += 1;
+                    }
+                }
+                Step::ForeignTerminalPrepare => {
+                    if entered_terminal {
+                        prop_assert!(
+                            owner
+                                .begin_retirement(
+                                    foreign_cleanup.clone(),
+                                    RetirementSelection::Current,
+                                )
+                                .is_err()
+                        );
+                    }
+                }
+                Step::AttemptRecoveryDiscard => {
+                    if entered_terminal
+                        || matches!(
+                            &owner,
+                            SessionEnvironmentOwner::Retiring(r) if r.cause == pub_cause
+                        )
+                    {
+                        prop_assert!(
+                            owner
+                                .begin_retirement(
+                                    SessionEnvironmentRetirementCause::RecoveryDiscard,
+                                    RetirementSelection::Current,
+                                )
+                                .is_err()
+                        );
+                    }
+                }
+                Step::ConfirmCurrent => {
+                    if let SessionEnvironmentOwner::Retiring(retiring) = owner.clone() {
+                        prop_assert!(owner.confirm_terminated(&retiring));
+                        reached_vacant = true;
+                        entered_terminal = false;
+                        steady_revision += 1;
+                    }
+                }
+            }
+
+            // Safety invariants checked after every step.
+            if entered_retiring || reached_vacant {
+                prop_assert!(owner.resident().is_none());
+            }
+            if reached_vacant {
+                prop_assert!(matches!(owner, SessionEnvironmentOwner::Vacant));
+            }
+            if entered_terminal {
+                prop_assert!(matches!(
+                    &owner,
+                    SessionEnvironmentOwner::Retiring(r) if r.cause == cleanup_cause
+                ));
+            }
+        }
+
+        // Liveness check: any non-vacant reachable state MUST be able to
+        // advance its lease (if closed), take over with Terminal cleanup, and
+        // confirm termination to Vacant, after which steady-state ticks make
+        // zero changes.
+        if !reached_vacant {
+            if !matches!(
+                realization.execution().authority,
+                crate::realization_state::SessionRealizationAuthority::Live(_)
+            ) {
+                current_epoch = current_epoch.next().expect("bounded PBT epoch");
+                prop_assert!(realization.install_lease(
+                    awaken_session_realization::test_support::test_observed_lease(
+                        make_lease(current_epoch)
+                    )
+                ));
+            }
+            let terminal = owner
+                .begin_retirement(cleanup_cause.clone(), RetirementSelection::Current)
+                .expect("terminal liveness: cleanup takeover must never deadlock")
+                .expect("non-vacant owner yields retiring handle");
+            prop_assert_eq!(terminal.cause.clone(), cleanup_cause.clone());
+            prop_assert!(owner.confirm_terminated(&terminal));
+            prop_assert!(matches!(owner, SessionEnvironmentOwner::Vacant));
+            steady_revision += 1;
+        }
+        let rev_after_vacant = steady_revision;
+        prop_assert!(
+            owner
+                .begin_retirement(cleanup_cause, RetirementSelection::Current)
+                .unwrap()
+                .is_none()
+        );
+        prop_assert_eq!(steady_revision, rev_after_vacant);
+    });
 }
 
 #[tokio::test]

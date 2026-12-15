@@ -50,7 +50,10 @@ mod run_claim;
 mod source_retention;
 mod standing;
 
-pub use fleet_readiness::{FleetReadiness, fleet_readiness};
+pub use fleet_readiness::{
+    AcpPlacementDiagnostic, AcpPlacementDiagnosticCode, FleetReadiness, diagnose_acp_placement,
+    fleet_readiness, fleet_readiness_for_placement,
+};
 pub use manifest::{
     BACKGROUND_TASK_CONTROL_CAPABILITY, BROKERED_MODEL_GRANT_CAPABILITY, CURRENT_CONTRACT_VERSION,
     CURRENT_RUNTIME_PROTOCOL_VERSION, DURABLE_OPERATOR_INPUT_READER_CAPABILITY, FingerprintError,
@@ -64,9 +67,10 @@ pub use manifest::{
 #[cfg(any(test, kani))]
 pub(crate) use observation::dynamic_observation_admitted;
 pub use observation::{
+    CompatibleAcpCapabilityEvidence, CompatibleAcpCapabilitySelection,
     VerifiedAcpCapabilityEvidence, VerifiedAcpCapabilitySelection, WorkerAcpCapabilityObservation,
     WorkerAcpCapabilityRequirement, WorkerCredentialObservation, dynamic_evidence_admits,
-    select_verified_acp_capability,
+    select_compatible_acp_capability, select_verified_acp_capability,
 };
 pub use observation_budget::{observation_budget_fits, validate_observation_timing};
 pub use placement::{
@@ -1071,6 +1075,360 @@ mod tests {
             ),
             VerifiedAcpCapabilitySelection::Incompatible,
             "R3"
+        );
+    }
+
+    #[test]
+    fn acp_capability_profile_token_admits_compatible_version_upgrade_and_monotone_superset() {
+        // Decision table (Layer 1 version-decoupled placement):
+        //   U1: agy 1.5.30 published with canonical token -> agy 1.5.31 (same flags) -> ADMIT
+        //   U2: agy 1.5.30 -> agy 1.5.32 adds new flags (monotone superset)          -> ADMIT
+        //   U3: container-image:v1 -> container-image:v2 (same protocol + flags)     -> ADMIT
+        //   U4: upgraded worker drops a required flag (mcp_http: true -> false)      -> REJECT
+        //   U5: upgraded worker changes protocol_version ("1" -> "2")                -> REJECT
+        //   U6: foreign backend_ref ("acp:codex" vs token for "agy")                 -> REJECT
+        let base_caps = awaken_acp_contract::NegotiatedAcpCapabilities {
+            protocol_version: "1".into(),
+            load_session: true,
+            prompt_image: true,
+            prompt_audio: false,
+            prompt_embedded_context: true,
+            mcp_http: true,
+            mcp_sse: false,
+            session_list: false,
+            modes: Vec::new(),
+            config_options: Vec::new(),
+        };
+        let token = awaken_acp_contract::capability_profile_token("agy", &base_caps);
+        let mut req = requirements();
+        req.required_acp_capabilities
+            .insert(WorkerAcpCapabilityRequirement {
+                backend_ref: "acp:agy".into(),
+                fingerprint: token.clone(),
+            });
+
+        let make_worker =
+            |adapter_version: &str, caps: awaken_acp_contract::NegotiatedAcpCapabilities| {
+                let fp = awaken_acp_contract::capability_fingerprint("agy", adapter_version, &caps);
+                let mut w = manifest("w", 0);
+                w.acp_capability_observations = vec![WorkerAcpCapabilityObservation {
+                    observation: AcpCapabilityObservation::verified(
+                        "acp:agy",
+                        adapter_version,
+                        100,
+                        fp,
+                        caps,
+                    )
+                    .unwrap(),
+                    valid_until_ms: 200,
+                }];
+                w
+            };
+
+        // U1: patch upgrade 1.5.30 -> 1.5.31 (exact same protocol & flags)
+        assert!(make_worker("1.5.31", base_caps.clone()).accepts(&req, 150));
+
+        // U2: monotone superset (adds prompt_audio + session_list)
+        let mut superset = base_caps.clone();
+        superset.prompt_audio = true;
+        superset.session_list = true;
+        assert!(make_worker("1.5.32", superset).accepts(&req, 150));
+
+        // U3: container-image rolling upgrade
+        assert!(make_worker("container-image:sandbox:v2", base_caps.clone()).accepts(&req, 150));
+
+        // U4: removing a required flag fails closed
+        let mut regressed = base_caps.clone();
+        regressed.mcp_http = false;
+        assert!(!make_worker("1.6.0", regressed).accepts(&req, 150));
+
+        // U5: changing protocol_version fails closed
+        let mut proto2 = base_caps.clone();
+        proto2.protocol_version = "2".into();
+        assert!(!make_worker("2.0.0", proto2).accepts(&req, 150));
+
+        // U6: mismatched backend_ref in token vs requirement fails closed
+        let mut foreign_req = requirements();
+        foreign_req
+            .required_acp_capabilities
+            .insert(WorkerAcpCapabilityRequirement {
+                backend_ref: "acp:codex".into(),
+                fingerprint: token,
+            });
+        let codex_fp = awaken_acp_contract::capability_fingerprint("codex", "1.0.0", &base_caps);
+        let mut codex_worker = manifest("c", 0);
+        codex_worker.acp_capability_observations = vec![WorkerAcpCapabilityObservation {
+            observation: AcpCapabilityObservation::verified(
+                "acp:codex",
+                "1.0.0",
+                100,
+                codex_fp,
+                base_caps,
+            )
+            .unwrap(),
+            valid_until_ms: 200,
+        }];
+        assert!(!codex_worker.accepts(&foreign_req, 150));
+    }
+
+    #[test]
+    fn select_compatible_acp_capability_intersects_rolling_upgrade_workers_and_rejects_protocol_drift()
+     {
+        let caps_v1 = awaken_acp_contract::NegotiatedAcpCapabilities {
+            protocol_version: "1".into(),
+            load_session: true,
+            prompt_image: true,
+            prompt_audio: false,
+            prompt_embedded_context: true,
+            mcp_http: true,
+            mcp_sse: false,
+            session_list: false,
+            modes: vec![
+                awaken_acp_contract::AcpSessionModeDescriptor {
+                    native_id: "default".into(),
+                    name: "Default".into(),
+                    description: None,
+                    current: true,
+                },
+                awaken_acp_contract::AcpSessionModeDescriptor {
+                    native_id: "legacy-only".into(),
+                    name: "Legacy".into(),
+                    description: None,
+                    current: false,
+                },
+            ],
+            config_options: vec![awaken_acp_contract::AcpSessionConfigOptionDescriptor {
+                native_id: "model".into(),
+                name: "Model".into(),
+                description: None,
+                category: None,
+                current_value: "gemini-4-neon".into(),
+                choices: vec![
+                    awaken_acp_contract::AcpSessionConfigChoice {
+                        native_value: "gemini-4-neon".into(),
+                        name: "Neon".into(),
+                        description: None,
+                        group_id: None,
+                        group_name: None,
+                    },
+                    awaken_acp_contract::AcpSessionConfigChoice {
+                        native_value: "old-model".into(),
+                        name: "Old".into(),
+                        description: None,
+                        group_id: None,
+                        group_name: None,
+                    },
+                ],
+            }],
+        };
+        let mut caps_v2 = caps_v1.clone();
+        caps_v2.session_list = true;
+        caps_v2.modes.retain(|m| m.native_id != "legacy-only");
+        caps_v2.config_options[0]
+            .choices
+            .retain(|c| c.native_value != "old-model");
+        caps_v2.config_options[0]
+            .choices
+            .push(awaken_acp_contract::AcpSessionConfigChoice {
+                native_value: "new-model".into(),
+                name: "New".into(),
+                description: None,
+                group_id: None,
+                group_name: None,
+            });
+
+        let make_reg =
+            |id: &str, version: &str, caps: awaken_acp_contract::NegotiatedAcpCapabilities| {
+                let mut snapshot = manifest(id, 0);
+                let fp = awaken_acp_contract::capability_fingerprint("agy", version, &caps);
+                snapshot.acp_capability_observations = vec![WorkerAcpCapabilityObservation {
+                    observation: AcpCapabilityObservation::verified(
+                        "acp:agy", version, 100, fp, caps,
+                    )
+                    .unwrap(),
+                    valid_until_ms: 200,
+                }];
+                RegisteredWorker {
+                    snapshot,
+                    heartbeat_sequence: 1,
+                    observation_sequence: 1,
+                    registered_at_ms: 1,
+                    heartbeat_at_ms: 100,
+                    drain_deadline_ms: None,
+                    process_exit: None,
+                    create_ledger: None,
+                    source_retention: Default::default(),
+                }
+            };
+
+        let w1 = make_reg("w1", "1.5.30", caps_v1.clone());
+        let w2 = make_reg("w2", "1.5.31", caps_v2.clone());
+        let forward =
+            select_compatible_acp_capability(&[w1.clone(), w2.clone()], "acp:agy", None, 150);
+        let reverse =
+            select_compatible_acp_capability(&[w2.clone(), w1.clone()], "acp:agy", None, 150);
+        assert_eq!(forward, reverse, "selection must be order-independent");
+        let CompatibleAcpCapabilitySelection::Available(evidence) = forward else {
+            panic!("compatible rolling upgrade must stay Available, got {forward:?}");
+        };
+        assert_eq!(
+            evidence.observed_adapter_versions,
+            vec!["1.5.30".to_string(), "1.5.31".to_string()]
+        );
+        assert_eq!(
+            evidence.fingerprint,
+            awaken_acp_contract::capability_profile_token("agy", &evidence.negotiated)
+        );
+        assert!(
+            !evidence.negotiated.session_list,
+            "intersection keeps only flags supported by every Worker"
+        );
+        assert_eq!(evidence.negotiated.modes.len(), 1);
+        assert_eq!(evidence.negotiated.modes[0].native_id, "default");
+        assert_eq!(evidence.negotiated.config_options[0].choices.len(), 1);
+        assert_eq!(
+            evidence.negotiated.config_options[0].choices[0].native_value,
+            "gemini-4-neon"
+        );
+
+        // Both workers accept the published intersection token.
+        let mut req = requirements();
+        req.required_acp_capabilities
+            .insert(WorkerAcpCapabilityRequirement {
+                backend_ref: "acp:agy".into(),
+                fingerprint: evidence.fingerprint,
+            });
+        assert!(w1.snapshot.accepts(&req, 150));
+        assert!(w2.snapshot.accepts(&req, 150));
+
+        // Conflicting protocol_version fails closed in both orders.
+        let mut caps_proto2 = caps_v1;
+        caps_proto2.protocol_version = "2".into();
+        let w_proto2 = make_reg("w3", "2.0.0", caps_proto2);
+        assert_eq!(
+            select_compatible_acp_capability(&[w1.clone(), w_proto2.clone()], "acp:agy", None, 150),
+            CompatibleAcpCapabilitySelection::Incompatible
+        );
+        assert_eq!(
+            select_compatible_acp_capability(&[w_proto2, w1], "acp:agy", None, 150),
+            CompatibleAcpCapabilitySelection::Incompatible
+        );
+    }
+
+    #[test]
+    fn diagnose_acp_placement_classifies_absent_drift_and_unsatisfied_capabilities() {
+        let caps = awaken_acp_contract::NegotiatedAcpCapabilities {
+            protocol_version: "1".into(),
+            load_session: true,
+            prompt_image: false,
+            prompt_audio: false,
+            prompt_embedded_context: false,
+            mcp_http: true,
+            mcp_sse: false,
+            session_list: false,
+            modes: Vec::new(),
+            config_options: Vec::new(),
+        };
+        let mut snapshot = manifest("w1", 0);
+        snapshot.manifest.capabilities.insert("acp:agy".into());
+        snapshot.capability_fingerprint = snapshot.manifest.fingerprint().unwrap();
+        let live_fp = awaken_acp_contract::capability_fingerprint("agy", "1.5.31", &caps);
+        snapshot.acp_capability_observations = vec![WorkerAcpCapabilityObservation {
+            observation: AcpCapabilityObservation::verified(
+                "acp:agy",
+                "1.5.31",
+                100,
+                live_fp.clone(),
+                caps.clone(),
+            )
+            .unwrap(),
+            valid_until_ms: 200,
+        }];
+        let worker = RegisteredWorker {
+            snapshot,
+            heartbeat_sequence: 1,
+            observation_sequence: 1,
+            registered_at_ms: 1,
+            heartbeat_at_ms: 100,
+            drain_deadline_ms: None,
+            process_exit: None,
+            create_ledger: None,
+            source_retention: Default::default(),
+        };
+
+        // 1. Compatible structured token -> ready, zero diagnostics.
+        let mut ok_req = requirements();
+        ok_req.required_capabilities.insert("acp:agy".into());
+        ok_req
+            .required_acp_capabilities
+            .insert(WorkerAcpCapabilityRequirement {
+                backend_ref: "acp:agy".into(),
+                fingerprint: awaken_acp_contract::capability_profile_token("agy", &caps),
+            });
+        let ready = fleet_readiness_for_placement(std::slice::from_ref(&worker), &ok_req, 150);
+        assert!(ready.ready);
+        assert!(ready.acp_diagnostics.is_empty());
+
+        // 2. Legacy exact SHA-256 drift (e.g. 1.5.30 pinned, 1.5.31 live) -> AcpFingerprintDrift.
+        let mut drift_req = PlacementRequirements::remote_preferred();
+        drift_req
+            .required_acp_capabilities
+            .insert(WorkerAcpCapabilityRequirement {
+                backend_ref: "acp:agy".into(),
+                fingerprint: "d9a129bd-old-1.5.30".into(),
+            });
+        let drift = fleet_readiness_for_placement(std::slice::from_ref(&worker), &drift_req, 150);
+        assert!(!drift.ready);
+        assert_eq!(drift.acp_diagnostics.len(), 1);
+        assert_eq!(
+            drift.acp_diagnostics[0].code,
+            AcpPlacementDiagnosticCode::AcpFingerprintDrift
+        );
+        assert_eq!(
+            drift.acp_diagnostics[0].observed_adapter_versions,
+            vec!["1.5.31".to_string()]
+        );
+        assert_eq!(
+            drift.acp_diagnostics[0].observed_fingerprints,
+            vec![live_fp]
+        );
+
+        // 3. Structured token requiring unsupported flag -> AcpCapabilityUnsatisfied with exact missing flag.
+        let mut stricter = caps;
+        stricter.prompt_image = true;
+        let mut unsat_req = PlacementRequirements::remote_preferred();
+        unsat_req
+            .required_acp_capabilities
+            .insert(WorkerAcpCapabilityRequirement {
+                backend_ref: "acp:agy".into(),
+                fingerprint: awaken_acp_contract::capability_profile_token("agy", &stricter),
+            });
+        let unsat = fleet_readiness_for_placement(std::slice::from_ref(&worker), &unsat_req, 150);
+        assert!(!unsat.ready);
+        assert_eq!(unsat.acp_diagnostics.len(), 1);
+        assert_eq!(
+            unsat.acp_diagnostics[0].code,
+            AcpPlacementDiagnosticCode::AcpCapabilityUnsatisfied
+        );
+        assert_eq!(
+            unsat.acp_diagnostics[0].missing_capabilities,
+            vec!["prompt_image".to_string()]
+        );
+
+        // 4. Absent backend -> AcpBackendAbsent.
+        let mut absent_req = PlacementRequirements::remote_preferred();
+        absent_req
+            .required_acp_capabilities
+            .insert(WorkerAcpCapabilityRequirement {
+                backend_ref: "acp:codex".into(),
+                fingerprint: "acp-cap-v1:codex:00:1".into(),
+            });
+        let absent = fleet_readiness_for_placement(&[worker], &absent_req, 150);
+        assert!(!absent.ready);
+        assert_eq!(absent.acp_diagnostics.len(), 1);
+        assert_eq!(
+            absent.acp_diagnostics[0].code,
+            AcpPlacementDiagnosticCode::AcpBackendAbsent
         );
     }
 

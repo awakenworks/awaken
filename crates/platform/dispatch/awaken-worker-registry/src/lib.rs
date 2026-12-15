@@ -13,12 +13,14 @@ mod sqlite;
 mod transition;
 
 pub use awaken_worker_contract::{
-    ExecutionLocation, FleetReadiness, LeastLoadedPolicy, PlacementContext, PlacementError,
-    PlacementPolicy, PlacementRequirements, RankedWorker, RegisteredWorker, RegistryError,
-    RegistryMutation, WorkerAcpCapabilityObservation, WorkerAcpCapabilityRequirement,
-    WorkerAssignment, WorkerCredentialObservation, WorkerDirectory, WorkerHeartbeat,
-    WorkerIdentity, WorkerManifest, WorkerObservationSource, WorkerRegistration, WorkerSnapshot,
-    WorkerState, fleet_readiness, place, place_assignment,
+    AcpPlacementDiagnostic, AcpPlacementDiagnosticCode, ExecutionLocation, FleetReadiness,
+    LeastLoadedPolicy, PlacementContext, PlacementError, PlacementPolicy, PlacementRequirements,
+    RankedWorker, RegisteredWorker, RegistryError, RegistryMutation,
+    WorkerAcpCapabilityObservation, WorkerAcpCapabilityRequirement, WorkerAssignment,
+    WorkerCredentialObservation, WorkerDirectory, WorkerHeartbeat, WorkerIdentity, WorkerManifest,
+    WorkerObservationSource, WorkerRegistration, WorkerSnapshot, WorkerState,
+    diagnose_acp_placement, fleet_readiness, fleet_readiness_for_placement, place,
+    place_assignment,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use memory::MemoryWorkerDirectory;

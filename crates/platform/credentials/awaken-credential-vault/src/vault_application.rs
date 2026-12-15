@@ -197,6 +197,90 @@ impl VaultApplication {
         .await
     }
 
+    /// Pending `Update` rollouts for one exact `(workspace_id, source_ids)` set,
+    /// ordered deterministically by `(source_id, source_version, id)` so
+    /// claimed Session preparation adopts revisions monotonically.
+    pub async fn pending_update_rollouts_for_sources(
+        &self,
+        workspace_id: &str,
+        source_ids: &[CredentialSourceId],
+    ) -> Result<Vec<awaken_credential_contract::ManagedCredentialRollout>, CredentialError> {
+        if source_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut events: Vec<_> = self
+            .repository
+            .pending_managed_rollouts()
+            .await?
+            .into_iter()
+            .filter(|event| {
+                event.operation == ManagedCredentialOperation::Update
+                    && event.workspace_id == workspace_id
+                    && source_ids.contains(&event.source_id)
+            })
+            .collect();
+        events.sort_by(|left, right| {
+            left.source_id
+                .0
+                .cmp(&right.source_id.0)
+                .then_with(|| left.source_version.cmp(&right.source_version))
+                .then_with(|| left.credential_revision.cmp(&right.credential_revision))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        Ok(events)
+    }
+
+    /// Deliver one exact committed rollout event through the canonical delivery
+    /// reducer using a caller-scoped target.
+    pub async fn deliver_rollout_with_target(
+        &self,
+        event: &awaken_credential_contract::ManagedCredentialRollout,
+        target: &dyn ManagedCredentialRolloutTarget,
+    ) -> Result<ManagedCredentialAdoptionProgress, CredentialError> {
+        reconcile_managed_credential_rollout(event, self.repository.as_ref(), target).await
+    }
+}
+
+#[async_trait::async_trait]
+impl awaken_credential_contract::PendingManagedCredentialRollouts for VaultApplication {
+    async fn pending_update_rollouts_for_sources(
+        &self,
+        workspace_id: &str,
+        source_ids: &[CredentialSourceId],
+    ) -> Result<
+        Vec<awaken_credential_contract::ManagedCredentialRollout>,
+        awaken_credential_contract::ManagedCredentialAdoptionError,
+    > {
+        VaultApplication::pending_update_rollouts_for_sources(self, workspace_id, source_ids)
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "pending Managed credential rollout read failed");
+                awaken_credential_contract::ManagedCredentialAdoptionError::Unavailable(
+                    awaken_credential_contract::ManagedCredentialAdoptionUnavailable::Transport,
+                )
+            })
+    }
+
+    async fn deliver_rollout(
+        &self,
+        event: &awaken_credential_contract::ManagedCredentialRollout,
+        target: &dyn ManagedCredentialRolloutTarget,
+    ) -> Result<
+        ManagedCredentialAdoptionProgress,
+        awaken_credential_contract::ManagedCredentialAdoptionError,
+    > {
+        VaultApplication::deliver_rollout_with_target(self, event, target)
+            .await
+            .map_err(|error| {
+                tracing::warn!(rollout_id = %event.id, %error, "claimed Managed credential rollout delivery failed");
+                awaken_credential_contract::ManagedCredentialAdoptionError::Unavailable(
+                    awaken_credential_contract::ManagedCredentialAdoptionUnavailable::Transport,
+                )
+            })
+    }
+}
+
+impl VaultApplication {
     async fn reconcile_application_mcp_rollout(
         &self,
         event_id: Option<&str>,

@@ -179,7 +179,7 @@ impl EnvironmentHolding {
                 let candidate = candidate.clone();
                 owner.begin_retirement_with_committed_candidate(
                     &candidate,
-                    SessionEnvironmentRetirementCause::Terminal {
+                    SessionEnvironmentRetirementCause::TerminalRepositoryPublication {
                         effect_id: effect_fence.operation_id().to_owned(),
                     },
                 )?;
@@ -204,6 +204,7 @@ impl EnvironmentHolding {
             if !matches!(
                 retiring.cause,
                 SessionEnvironmentRetirementCause::Terminal { .. }
+                    | SessionEnvironmentRetirementCause::TerminalRepositoryPublication { .. }
             ) || binding != Some(retiring.owned.binding())
                 || environment.lifecycle().handle()
                     != retiring.owned.environment().lifecycle().handle()
@@ -257,7 +258,7 @@ impl EnvironmentHolding {
                         == BoundEnvironmentPreparationMode::TerminalRepositoryPublication
                         && peers
                             .effects
-                            .retained_preparation_owner(thread, &environment)?;
+                            .retained_terminal_publication_owner(thread, &environment)?;
                     if !still_resident && !retained_terminal {
                         return Err(RealizationError::pending(
                             PendingState::LiveOwnerNotResident,

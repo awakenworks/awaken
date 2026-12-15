@@ -15,4 +15,12 @@ impl crate::peers::EffectsPeer for TerminalEffects {
     ) -> Result<bool, RealizationError> {
         TerminalEffects::retained_preparation_owner(self, thread, environment)
     }
+
+    fn retained_terminal_publication_owner(
+        &self,
+        thread: &str,
+        environment: &Arc<crate::session_environment::SessionEnvironment>,
+    ) -> Result<bool, RealizationError> {
+        TerminalEffects::retained_terminal_publication_owner(self, thread, environment)
+    }
 }

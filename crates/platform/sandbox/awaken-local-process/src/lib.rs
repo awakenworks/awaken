@@ -6,6 +6,7 @@
 //! Protocol supervisors own *when* to terminate. This adapter owns the
 //! OS-specific termination boundary: Unix targets the private process group;
 //! Windows owns a kill-on-close Job; other platforms target the direct child.
+#![deny(unsafe_code)]
 
 use async_trait::async_trait;
 use awaken_provisioning_contract::{ExitStatus, ProcessHandle, SandboxError, Signal};
@@ -171,6 +172,75 @@ fn configure_process_group(command: &mut Command) {
     }
 }
 
+/// Spawn a `tokio::process::Command` from a single process-lifetime thread on
+/// Linux with `PR_SET_PDEATHSIG(SIGKILL)` installed in `pre_exec`.
+///
+/// Linux binds `PR_SET_PDEATHSIG` to the *spawning OS thread*, not merely the
+/// owning process. Routing spawns through one immortal process-scoped thread
+/// guarantees two properties simultaneously:
+/// 1. Ephemeral caller threads (`std::thread::spawn`, `tokio::spawn_blocking`)
+///    can exit without spuriously killing long-lived children.
+/// 2. If the owning OS process crashes or receives `SIGKILL`, the kernel
+///    terminates the spawned child even though Rust `Drop` never runs.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn spawn_with_linux_pdeathsig(command: &mut Command) -> std::io::Result<Child> {
+    use std::os::unix::process::CommandExt;
+    use std::sync::{OnceLock, mpsc};
+
+    struct SpawnRequest {
+        command: Command,
+        runtime: Option<tokio::runtime::Handle>,
+        reply: mpsc::SyncSender<(Command, std::io::Result<Child>)>,
+    }
+
+    static SPAWNER: OnceLock<mpsc::Sender<SpawnRequest>> = OnceLock::new();
+    let sender = SPAWNER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<SpawnRequest>();
+        std::thread::Builder::new()
+            .name("awaken-local-process-spawner".into())
+            .spawn(move || {
+                while let Ok(mut request) = rx.recv() {
+                    let parent_pid = unsafe { libc::getpid() };
+                    // SAFETY: `prctl`, `getppid`, and `_exit` are async-signal-safe.
+                    // Checking `getppid() != parent_pid` right after `prctl` closes
+                    // the fork-to-prctl race if the parent dies mid-fork.
+                    unsafe {
+                        request.command.as_std_mut().pre_exec(move || {
+                            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                            if libc::getppid() != parent_pid {
+                                libc::_exit(128 + libc::SIGKILL);
+                            }
+                            Ok(())
+                        });
+                    }
+                    let _guard = request.runtime.as_ref().map(tokio::runtime::Handle::enter);
+                    let result = request.command.spawn();
+                    let _ = request.reply.send((request.command, result));
+                }
+            })
+            .expect("spawn immortal Linux local-process spawner thread");
+        tx
+    });
+
+    let moved = std::mem::replace(command, Command::new(""));
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    sender
+        .send(SpawnRequest {
+            command: moved,
+            runtime: tokio::runtime::Handle::try_current().ok(),
+            reply: reply_tx,
+        })
+        .map_err(|_| std::io::Error::other("local-process spawner thread exited"))?;
+    let (restored, result) = reply_rx
+        .recv()
+        .map_err(|_| std::io::Error::other("local-process spawner thread dropped reply"))?;
+    *command = restored;
+    result
+}
+
 /// A locally owned process with serialized child access, never a lock held
 /// while waiting for the OS to exit. Unix signals target its private group.
 pub struct LocalProcess {
@@ -191,14 +261,19 @@ impl LocalProcess {
     /// subsequently overwrite the private process-group and drop policy.
     ///
     /// Windows assigns the suspended child to a private kill-on-close Job before
-    /// any workload executes. Unix Drop requests direct-child termination; it
-    /// is not an owner-crash guarantee, since SIGKILL does not run Drop.
+    /// any workload executes. Linux installs `PR_SET_PDEATHSIG(SIGKILL)` from a
+    /// process-lifetime spawner thread (so `SIGKILL` of the owning process kills
+    /// direct children without ephemeral-thread false kills), and Unix `Drop`
+    /// signals the child's private process group while the direct child remains
+    /// unreaped so cancelled futures cannot orphan same-group grandchildren.
     pub fn spawn(command: &mut Command) -> std::io::Result<Self> {
         configure_process_group(command);
         command.kill_on_drop(true);
         #[cfg(windows)]
         let child = windows_job::spawn(command)?;
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        let child = spawn_with_linux_pdeathsig(command)?;
+        #[cfg(all(not(windows), not(target_os = "linux")))]
         let child = command.spawn()?;
         let pid = child.id();
         Ok(Self {
@@ -300,6 +375,22 @@ impl LocalProcess {
         #[cfg(not(windows))]
         {
             self.child.get_mut().stderr.take()
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for LocalProcess {
+    fn drop(&mut self) {
+        // Only signal the private process group while the direct child is
+        // still unreaped (`id().is_some()`), guaranteeing the kernel cannot
+        // have recycled this PID as an unrelated PGID. This closes the drop /
+        // future-cancellation gap where tokio's `kill_on_drop` would signal
+        // only the direct child and orphan same-group grandchildren.
+        if self.child.get_mut().id().is_some()
+            && let Some(group) = self.process_group
+        {
+            let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
         }
     }
 }
@@ -870,5 +961,192 @@ mod tests {
                 .await
                 .expect("W1-W4 bounded lifecycle");
         }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn dropping_local_process_kills_grandchild_in_private_process_group() {
+        // Decision table (host-process drop reclamation):
+        //   C1: Child spawns a long-lived grandchild in the SAME process group.
+        //   C2: Caller drops `LocalProcess` without calling `signal(Signal::Kill)`
+        //       (simulating Future cancellation / aborted probe).
+        //   Effect: `Drop` signals `killpg(group, SIGKILL)` while the direct child
+        //     is unreaped, terminating BOTH child and grandchild without PID reuse.
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = format!(
+            "sleep 60 </dev/null >/dev/null 2>&1 & echo $! > {}; wait",
+            pid_file.display()
+        );
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let process = LocalProcess::spawn(&mut command).unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let grandchild_pid: i32 = loop {
+            if let Ok(content) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = content.trim().parse::<i32>()
+            {
+                break pid;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for grandchild pid"
+            );
+            // awaken-allow(wait): waiting for external /bin/sh subprocess to write its grandchild pid file
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let grandchild = nix::unistd::Pid::from_raw(grandchild_pid);
+        assert!(
+            nix::sys::signal::kill(grandchild, None).is_ok(),
+            "grandchild must be alive before LocalProcess drop"
+        );
+
+        // Drop without explicit signal(Kill).
+        drop(process);
+
+        let reap_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        // awaken-allow(wait): polling kernel process table until SIGKILLed grandchild returns ESRCH
+        loop {
+            match nix::sys::signal::kill(grandchild, None) {
+                Err(nix::errno::Errno::ESRCH) => break,
+                _ if tokio::time::Instant::now() < reap_deadline => {
+                    // awaken-allow(wait): polling kernel process table until SIGKILLed grandchild returns ESRCH
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                other => {
+                    panic!("grandchild pid {grandchild_pid} survived LocalProcess drop: {other:?}")
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "helper process invoked by linux_pdeathsig_kills_child_when_parent_process_is_sigkilled"]
+    #[cfg(target_os = "linux")]
+    fn pdeathsig_parent_helper() {
+        let Some(pid_file) = std::env::var_os("AWAKEN_PDEATHSIG_PID_FILE") else {
+            return;
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let mut command = Command::new("/bin/sleep");
+            command
+                .arg("60")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let _child = LocalProcess::spawn(&mut command).unwrap();
+            std::fs::write(&pid_file, _child.id()).unwrap();
+            // Park until the test SIGKILLs this parent helper process.
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn linux_pdeathsig_kills_child_when_parent_process_is_sigkilled() {
+        // Decision table (owner SIGKILL crash reclamation):
+        //   C1: Helper process spawns a long-lived child via `LocalProcess::spawn`.
+        //   C2: Helper parent is killed with `SIGKILL` (Rust Drop never executes).
+        //   Effect: Kernel `PR_SET_PDEATHSIG(SIGKILL)` terminates the child atomically.
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let mut parent_cmd = Command::new(std::env::current_exe().unwrap());
+        parent_cmd
+            .args([
+                "--exact",
+                "tests::pdeathsig_parent_helper",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("AWAKEN_PDEATHSIG_PID_FILE", &pid_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut parent = parent_cmd.spawn().expect("spawn helper parent");
+        let parent_pid = nix::unistd::Pid::from_raw(parent.id().unwrap() as i32);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let child_pid: i32 = loop {
+            if let Ok(content) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = content.trim().parse::<i32>()
+            {
+                break pid;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for helper child pid"
+            );
+            // awaken-allow(wait): waiting for external helper process to spawn sleep child and write pid file
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let child = nix::unistd::Pid::from_raw(child_pid);
+        assert!(
+            nix::sys::signal::kill(child, None).is_ok(),
+            "child must be alive before parent SIGKILL"
+        );
+
+        // Hard SIGKILL the parent helper so Drop never runs.
+        nix::sys::signal::kill(parent_pid, nix::sys::signal::Signal::SIGKILL).unwrap();
+        let _ = parent.wait().await;
+
+        let reap_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        // awaken-allow(wait): polling kernel process table until PR_SET_PDEATHSIG terminates child (ESRCH)
+        loop {
+            match nix::sys::signal::kill(child, None) {
+                Err(nix::errno::Errno::ESRCH) => break,
+                _ if tokio::time::Instant::now() < reap_deadline => {
+                    // awaken-allow(wait): polling kernel process table until PR_SET_PDEATHSIG terminates child (ESRCH)
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                other => panic!(
+                    "child pid {child_pid} survived parent SIGKILL despite PR_SET_PDEATHSIG: {other:?}"
+                ),
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn linux_pdeathsig_survives_ephemeral_spawning_thread_exit() {
+        // Decision table (anti-regression for Linux thread-scoped PDEATHSIG):
+        //   C1: Caller invokes `LocalProcess::spawn` from a short-lived OS thread.
+        //   C2: That spawning thread immediately exits while the parent process lives.
+        //   Effect: Child stays alive because the immortal spawner thread owns the
+        //     fork/PR_SET_PDEATHSIG binding, not the ephemeral caller thread.
+        let handle = tokio::runtime::Handle::current();
+        let process = std::thread::spawn(move || {
+            let _guard = handle.enter();
+            let mut command = Command::new("/bin/sleep");
+            command
+                .arg("60")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            LocalProcess::spawn(&mut command).unwrap()
+        })
+        .join()
+        .expect("ephemeral spawning thread joins cleanly");
+
+        // awaken-allow(wait): kernel-signal negative test proving child stays alive after caller thread exits
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            process.poll().await.unwrap().is_none(),
+            "child must NOT be killed when the ephemeral caller thread exits"
+        );
+
+        process.signal(Signal::Kill).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), process.wait())
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

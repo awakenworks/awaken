@@ -205,6 +205,18 @@ pub trait ConditionalSessionRealizationRenewal: Send + Sync {
     ) -> Result<SessionRealizationLeaseReceipt, SessionRealizationControlFailure>;
 }
 
+/// Composed credential-preparation hook executed under an authenticated,
+/// still-held Dispatch claim before `begin_session_realization` computes the
+/// canonical realization directive.
+#[async_trait]
+pub trait ClaimedSessionCredentialPreparer: Send + Sync {
+    async fn prepare_claimed_session_credentials(
+        &self,
+        context: &dyn ClaimedSessionCredentialPreparationContext,
+        command: &BeginSessionRealization,
+    ) -> Result<(), SessionRealizationControlFailure>;
+}
+
 /// Driving port for the Control-owned realization state machine. It performs no
 /// Runtime I/O; topology adapters execute the returned action and submit exact
 /// receipts/acknowledgements to the next phase.

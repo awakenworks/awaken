@@ -1152,6 +1152,19 @@ impl SessionRealizationControl for SessionRealizations {
             .map_err(mutation_control)
     }
 
+    async fn prepare_claimed_session_credentials(
+        &self,
+        context: &dyn awaken_session_execution_contract::ClaimedSessionCredentialPreparationContext,
+        command: &BeginSessionRealization,
+    ) -> Result<(), SessionRealizationControlFailure> {
+        if let Some(preparer) = self.claimed_credential_preparer() {
+            preparer
+                .prepare_claimed_session_credentials(context, command)
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn begin_claimed_session_realization(
         &self,
         context: &dyn awaken_session_execution_contract::ClaimedSessionCredentialPreparationContext,
@@ -1159,6 +1172,8 @@ impl SessionRealizationControl for SessionRealizations {
     ) -> Result<SessionRealizationDirective, SessionRealizationControlFailure> {
         context
             .verify_current_session_at(command.session_id.as_str(), self.clock.now_ms())
+            .await?;
+        self.prepare_claimed_session_credentials(context, &command)
             .await?;
         if let Some(condition) = context.publication_condition() {
             return self

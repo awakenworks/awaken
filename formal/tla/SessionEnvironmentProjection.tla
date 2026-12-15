@@ -27,7 +27,7 @@ projectionVars == <<ownerVars, lastSynchronization, convergence>>
 vars == <<projectionVars, terminalOwner>>
 
 NoValue == "none"
-RetirementCauses == {"Revocation", "Discard", "Terminal", "Checkpoint"}
+RetirementCauses == {"Revocation", "Discard", "TerminalRepositoryPublication", "Terminal", "Checkpoint"}
 
 
 \* The second configuration composes this owner boundary across independent
@@ -336,6 +336,7 @@ TerminalInit ==
     /\ \E origin \in TerminalOrigins:
       terminalOwner = [origin |-> origin, identity |-> IF origin = "committed" THEN 1 ELSE 0,
         rootBound |-> origin # "uncommitted", wrapper |-> 1, phase |-> "Candidate",
+        cause |-> "None",
         epoch |-> 1, captured |-> 0, caller |-> 0, cancelled |-> {},
         participants |-> {}, prepared |-> FALSE, durable |-> FALSE,
         removed |-> FALSE, acknowledged |-> FALSE, published |-> FALSE,
@@ -355,27 +356,42 @@ TerminalCancel ==
 TerminalReplace ==
     /\ terminalOwner.epoch = 1 /\ ~terminalOwner.acknowledged
     /\ terminalOwner' = [terminalOwner EXCEPT !.epoch = 2]
+TerminalRevoke ==
+    /\ terminalOwner.phase = "Candidate" /\ ~terminalOwner.acknowledged
+    /\ terminalOwner' = [terminalOwner EXCEPT !.phase = "Retiring", !.cause = "Revocation"]
+TerminalRepoPublish ==
+    /\ TerminalCurrent /\ ~terminalOwner.removed
+    /\ (terminalOwner.phase = "Candidate"
+        \/ (terminalOwner.phase = "Retiring" /\ terminalOwner.cause = "Revocation"))
+    /\ terminalOwner' = [terminalOwner EXCEPT
+         !.phase = "Retiring", !.cause = "TerminalRepositoryPublication"]
 TerminalRetire ==
-    /\ TerminalCurrent /\ terminalOwner.phase = "Candidate"
-    /\ terminalOwner' = [terminalOwner EXCEPT !.phase = "Retiring"]
+    /\ TerminalCurrent /\ ~terminalOwner.removed
+    /\ (terminalOwner.phase = "Candidate"
+        \/ (terminalOwner.phase = "Retiring"
+            /\ terminalOwner.cause \in {"Revocation", "TerminalRepositoryPublication"}))
+    /\ terminalOwner' = [terminalOwner EXCEPT !.phase = "Retiring", !.cause = "Terminal"]
 TerminalAuxiliaryRetry ==
     /\ TerminalCurrent /\ terminalOwner.phase = "Retiring"
+    /\ terminalOwner.cause = "Terminal"
     /\ ~terminalOwner.removed
     /\ terminalOwner' = [terminalOwner EXCEPT !.retried = TRUE, !.wrapper = 1]
 TerminalParticipant(p) ==
     /\ TerminalCurrent /\ terminalOwner.phase = "Retiring"
+    /\ terminalOwner.cause = "Terminal"
     /\ p \in TerminalParticipants \ terminalOwner.participants
     /\ terminalOwner' = [terminalOwner EXCEPT !.participants = @ \cup {p}]
 TerminalPrepare ==
     /\ TerminalCurrent /\ terminalOwner.phase = "Retiring"
+    /\ terminalOwner.cause = "Terminal"
     /\ terminalOwner.participants = TerminalParticipants
     /\ terminalOwner' = [terminalOwner EXCEPT !.prepared = TRUE]
 TerminalCommitPreparation ==
-    /\ TerminalCurrent /\ terminalOwner.prepared
+    /\ TerminalCurrent /\ terminalOwner.prepared /\ terminalOwner.cause = "Terminal"
     /\ terminalOwner' = [terminalOwner EXCEPT !.durable = TRUE]
 TerminalRemove(exact) ==
     /\ TerminalCurrent /\ exact /\ terminalOwner.durable
-    /\ terminalOwner.phase = "Retiring"
+    /\ terminalOwner.phase = "Retiring" /\ terminalOwner.cause = "Terminal"
     /\ terminalOwner' = [terminalOwner EXCEPT !.removed = TRUE,
          !.badEffect = (~TerminalCurrent \/ ~exact)]
 TerminalAcknowledge ==
@@ -384,12 +400,33 @@ TerminalAcknowledge ==
          !.phase = "Vacant", !.caller = 0, !.captured = 0]
 TerminalNext ==
     \/ \E c \in TerminalCallers: TerminalAcquire(c)
-    \/ TerminalRelease \/ TerminalCancel \/ TerminalReplace \/ TerminalRetire
+    \/ TerminalRelease \/ TerminalCancel \/ TerminalReplace
+    \/ TerminalRevoke \/ TerminalRepoPublish \/ TerminalRetire
     \/ TerminalAuxiliaryRetry \/ TerminalPrepare \/ TerminalCommitPreparation
     \/ \E p \in TerminalParticipants: TerminalParticipant(p)
     \/ \E exact \in BOOLEAN: TerminalRemove(exact)
     \/ TerminalAcknowledge
 TerminalSpec == TerminalInit /\ [][TerminalNext /\ UNCHANGED projectionVars]_vars
+TerminalAcquireAny == \E c \in TerminalCallers: TerminalAcquire(c)
+TerminalReleaseStale ==
+    /\ terminalOwner.caller # 0
+    /\ terminalOwner.captured # terminalOwner.epoch
+    /\ TerminalRelease
+TerminalProgressSpec ==
+    /\ TerminalSpec
+    /\ WF_vars(TerminalAcquireAny /\ UNCHANGED projectionVars)
+    /\ WF_vars(TerminalReleaseStale /\ UNCHANGED projectionVars)
+    /\ SF_vars(TerminalRetire /\ UNCHANGED projectionVars)
+    /\ \A p \in TerminalParticipants: SF_vars(TerminalParticipant(p) /\ UNCHANGED projectionVars)
+    /\ SF_vars(TerminalPrepare /\ UNCHANGED projectionVars)
+    /\ SF_vars(TerminalCommitPreparation /\ UNCHANGED projectionVars)
+    /\ SF_vars(TerminalRemove(TRUE) /\ UNCHANGED projectionVars)
+    /\ SF_vars(TerminalAcknowledge /\ UNCHANGED projectionVars)
+TerminalCleanupRequested == ~terminalOwner.acknowledged
+TerminalCleanupCompleted ==
+    terminalOwner.acknowledged /\ terminalOwner.phase = "Vacant"
+TerminalCleanupEventuallyCompletes ==
+    TerminalCleanupRequested ~> TerminalCleanupCompleted
 TerminalIdentityUnchanged ==
     /\ terminalOwner.identity = IF terminalOwner.origin = "committed" THEN 1 ELSE 0
     /\ terminalOwner.rootBound = (terminalOwner.origin # "uncommitted")
@@ -404,6 +441,11 @@ TerminalEffectsAreCurrentAndExact == ~terminalOwner.badEffect
 TerminalOwnerSafety ==
     /\ terminalOwner.origin \in TerminalOrigins
     /\ terminalOwner.phase \in {"Candidate", "Retiring", "Vacant"}
+    /\ terminalOwner.cause \in {"None", "Revocation", "TerminalRepositoryPublication", "Terminal"}
+    /\ (terminalOwner.phase = "Candidate" => terminalOwner.cause = "None")
+    /\ (terminalOwner.phase = "Retiring" =>
+          terminalOwner.cause \in {"Revocation", "TerminalRepositoryPublication", "Terminal"})
+    /\ (terminalOwner.prepared => terminalOwner.cause = "Terminal")
     /\ terminalOwner.epoch \in 1..2 /\ terminalOwner.caller \in 0..2
     /\ terminalOwner.captured \in 0..2
     /\ terminalOwner.cancelled \subseteq TerminalCallers

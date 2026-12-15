@@ -136,6 +136,7 @@ pub struct SessionLifecycle {
     notifier: OnceLock<Arc<dyn LifecycleFactNotifier>>,
     supervisor_started: AtomicBool,
     wakeup: Arc<tokio::sync::Notify>,
+    reconciliation_wakeups: awaken_sync::LeafRwLock<Vec<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 fn closed_runtime_facts(
@@ -172,6 +173,7 @@ impl SessionLifecycle {
             notifier: OnceLock::new(),
             supervisor_started: AtomicBool::new(false),
             wakeup: Arc::new(tokio::sync::Notify::new()),
+            reconciliation_wakeups: awaken_sync::LeafRwLock::new(Vec::new()),
         }
     }
 
@@ -179,9 +181,20 @@ impl SessionLifecycle {
         crate::claim_once(&self.supervisor_started)
     }
 
+    /// Register a notification-only peer wakeup (such as credential rollout
+    /// reconciliation) invoked whenever durable Session progress may unblock
+    /// pending external adoption.
+    pub fn add_reconciliation_wakeup(&self, wakeup: Arc<dyn Fn() + Send + Sync>) {
+        self.reconciliation_wakeups.write().push(wakeup);
+    }
+
     /// Ask the sole supervisor to reread durable work; this grants no authority.
     pub fn request_reconciliation(&self) {
         self.wakeup.notify_one();
+        let peers = self.reconciliation_wakeups.read().clone();
+        for wakeup in peers {
+            wakeup();
+        }
     }
 
     /// A notification-only port over this same signal. Retaining the port

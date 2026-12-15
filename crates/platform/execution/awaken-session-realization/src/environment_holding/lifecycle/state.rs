@@ -564,7 +564,8 @@ impl SessionEnvironmentOwner {
                         SessionEnvironmentRetirementCause::UnpublishedCandidate
                             | SessionEnvironmentRetirementCause::RecoveryDiscard
                             | SessionEnvironmentRetirementCause::RealizationRevocation
-                            | SessionEnvironmentRetirementCause::CheckpointSource { .. },
+                            | SessionEnvironmentRetirementCause::CheckpointSource { .. }
+                            | SessionEnvironmentRetirementCause::TerminalRepositoryPublication { .. },
                         SessionEnvironmentRetirementCause::Terminal { .. }
                     )
                 );

@@ -166,6 +166,13 @@ pub enum SessionEnvironmentRetirementCause {
     UnpublishedCandidate,
     RecoveryDiscard,
     RealizationRevocation,
+    /// Pre-cleanup terminal Repository publication over a rebound revoked
+    /// wrapper. Keeps ordinary execution closed while allowing the subsequent
+    /// terminal cleanup Preparation (`Terminal { effect_id }`) to take over
+    /// without colliding on distinct operation ids.
+    TerminalRepositoryPublication {
+        effect_id: String,
+    },
     Terminal {
         effect_id: String,
     },

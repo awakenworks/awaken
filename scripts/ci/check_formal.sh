@@ -1049,6 +1049,10 @@ if [ "$tlc_available" -eq 1 ]; then
     -metadir "$tlc_state_root/session-environment-terminal-owner" \
     -config formal/tla/SessionEnvironmentTerminalOwner.cfg \
     formal/tla/SessionEnvironmentProjection.tla
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
+    -metadir "$tlc_state_root/session-environment-terminal-progress" \
+    -config formal/tla/SessionEnvironmentTerminalProgress.cfg \
+    formal/tla/SessionEnvironmentProjection.tla
   tlc_model java -XX:+UseParallelGC -jar "$tla_jar" -workers 8 \
     -metadir "$tlc_state_root/managed-projection-publish" \
     -config formal/tla/ManagedProjectionPublish.cfg \
@@ -1267,6 +1271,10 @@ if [ "$tlc_available" -eq 1 ]; then
   tlc_model java -XX:+UseParallelGC -jar "$tla_jar" -workers 8 \
     -metadir "$tlc_state_root/managed-credential-rollout" \
     -config formal/tla/ManagedCredentialRollout.cfg \
+    formal/tla/ManagedCredentialRollout.tla
+  tlc_model java -XX:+UseParallelGC -jar "$tla_jar" -workers 8 \
+    -metadir "$tlc_state_root/managed-credential-rollout-progress" \
+    -config formal/tla/ManagedCredentialRolloutProgress.cfg \
     formal/tla/ManagedCredentialRollout.tla
   tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/rollout-event-identity" \

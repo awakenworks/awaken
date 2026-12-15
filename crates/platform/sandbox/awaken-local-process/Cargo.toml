@@ -43,5 +43,15 @@ zeroize = "1"
 tempfile = "3"
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "time"] }
 
-[lints]
-workspace = true
+# Linux PR_SET_PDEATHSIG pre_exec is isolated to one private helper in this
+# OS-isolation crate; the crate root keeps `#![deny(unsafe_code)]` while
+# ordinary workspace crates retain `unsafe_code = "forbid"`.
+[lints.rust]
+unsafe_code = "allow"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+unreachable_pub = "warn"
+
+[lints.clippy]
+wildcard_imports = "warn"
+disallowed_methods = "warn"
+disallowed_types = "warn"

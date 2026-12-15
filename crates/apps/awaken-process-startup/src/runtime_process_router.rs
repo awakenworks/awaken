@@ -971,11 +971,18 @@ fn install_credential_rollout_target(
     managed_state: &Arc<ManagedState>,
 ) {
     if let Some(vault_state) = control.vault_state.as_ref() {
+        let local_adoption = awaken_coordinator::SessionCredentialRolloutAdoption::over_managed(
+            session_application,
+            managed_state,
+        );
+        session_application
+            .realizations()
+            .set_claimed_credential_preparer(local_adoption.claimed_preparer(vault_state.clone()));
+        session_application
+            .lifecycle()
+            .add_reconciliation_wakeup(vault_state.rollout_reconciliation_wakeup());
         let local_target: Arc<dyn awaken_credential_contract::ManagedCredentialRolloutTarget> =
-            awaken_coordinator::SessionCredentialRolloutAdoption::over_managed(
-                session_application,
-                managed_state,
-            );
+            local_adoption;
         if let Some(rollout_target) = managed_platform::credential_rollout_target(
             Some(local_target),
             base.process

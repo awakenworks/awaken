@@ -12,7 +12,10 @@
 
 use std::sync::Arc;
 
-use awaken_worker_registry::{WorkerDirectory, fleet_readiness};
+use awaken_worker_registry::{
+    PlacementRequirements, WorkerAcpCapabilityRequirement, WorkerDirectory, fleet_readiness,
+    fleet_readiness_for_placement,
+};
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -27,6 +30,13 @@ struct ReadinessQuery {
     /// Worker take work at all", which is a weaker question than naming a
     /// capability, not a malformed one.
     capabilities: Option<String>,
+    /// Optional comma-joined dynamic ACP requirements formatted as
+    /// `<backend_ref>@<fingerprint>` (for example `acp:agy@acp-cap-v1:agy:15:1`
+    /// or a legacy SHA-256 fingerprint). When supplied, readiness evaluates
+    /// dynamic ACP compatibility and returns structured `acp_diagnostics` on
+    /// mismatch (`acp_backend_absent`, `acp_fingerprint_drift`,
+    /// `acp_capability_unsatisfied`).
+    acp: Option<String>,
 }
 
 /// `GET /v1/workers/readiness` over the live Worker directory.
@@ -46,6 +56,10 @@ async fn readiness(
     Query(query): Query<ReadinessQuery>,
 ) -> Response {
     let required = parse_capabilities(query.capabilities.as_deref());
+    let required_acp = match parse_acp_requirements(query.acp.as_deref()) {
+        Ok(requirements) => requirements,
+        Err(detail) => return problem(StatusCode::BAD_REQUEST, detail),
+    };
     let workers = match directory.list().await {
         Ok(workers) => workers,
         // The directory is the authority, so an unreadable directory is a
@@ -59,7 +73,49 @@ async fn readiness(
         }
     };
     let now_ms = awaken_time::WallClockExt::now_ms(clock.as_ref());
-    Json(fleet_readiness(&workers, &required, now_ms)).into_response()
+    if required_acp.is_empty() {
+        Json(fleet_readiness(&workers, &required, now_ms)).into_response()
+    } else {
+        let requirements = PlacementRequirements {
+            required_capabilities: required.into_iter().collect(),
+            required_acp_capabilities: required_acp,
+            ..PlacementRequirements::remote_preferred()
+        };
+        Json(fleet_readiness_for_placement(
+            &workers,
+            &requirements,
+            now_ms,
+        ))
+        .into_response()
+    }
+}
+
+fn parse_acp_requirements(
+    raw: Option<&str>,
+) -> Result<std::collections::BTreeSet<WorkerAcpCapabilityRequirement>, String> {
+    let mut parsed = std::collections::BTreeSet::new();
+    for entry in raw
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let Some((backend_ref, fingerprint)) = entry.split_once('@') else {
+            return Err(format!(
+                "invalid acp requirement `{entry}`; expected `<backend_ref>@<fingerprint>`"
+            ));
+        };
+        if backend_ref.trim().is_empty() || fingerprint.trim().is_empty() {
+            return Err(format!(
+                "invalid acp requirement `{entry}`; backend_ref and fingerprint must be non-empty"
+            ));
+        }
+        parsed.insert(WorkerAcpCapabilityRequirement {
+            backend_ref: backend_ref.trim().to_owned(),
+            fingerprint: fingerprint.trim().to_owned(),
+        });
+    }
+    Ok(parsed)
 }
 
 /// Split the wire form into capabilities. Blank entries are dropped rather
