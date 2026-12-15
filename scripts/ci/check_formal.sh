@@ -647,26 +647,41 @@ if command -v cargo-kani >/dev/null 2>&1; then
   # Kani 0.67 can race when linking cached per-harness GOTO artifacts from the
   # same package, so per-batch `-j` stays 1 and concurrent workers only execute
   # package-disjoint batches. Concurrency is bounded by CPU and MemAvailable
-  # so parallel CBMC invocations stay well clear of host OOM.
+  # (respecting the 16 GiB qualification admission floor plus safety headroom)
+  # so parallel CBMC invocations stay well clear of host OOM and exit 75.
   kani_default_batch_jobs=4
+  kani_max_batch_jobs=6
+  kani_headroom_mib=6144
+  kani_lane_mib=3584
+  kani_min_avail_mib=8192
+  if [ "${AWAKEN_ADMISSION_PROFILE:-}" = qualification ]; then
+    kani_max_batch_jobs=3
+    kani_headroom_mib=17408
+    kani_lane_mib=2560
+    kani_min_avail_mib=18432
+  fi
   if command -v nproc >/dev/null 2>&1; then
     kani_detected_cpus="$(nproc 2>/dev/null || echo 16)"
     if [[ "$kani_detected_cpus" =~ ^[0-9]+$ ]] && [ "$kani_detected_cpus" -gt 0 ]; then
       kani_default_batch_jobs=$(( kani_detected_cpus / 4 ))
       [ "$kani_default_batch_jobs" -ge 1 ] || kani_default_batch_jobs=1
-      [ "$kani_default_batch_jobs" -le 6 ] || kani_default_batch_jobs=6
+      [ "$kani_default_batch_jobs" -le "$kani_max_batch_jobs" ] || kani_default_batch_jobs="$kani_max_batch_jobs"
     fi
   fi
+  [ "$kani_default_batch_jobs" -le "$kani_max_batch_jobs" ] || kani_default_batch_jobs="$kani_max_batch_jobs"
   kani_meminfo_path="${AWAKEN_KANI_MEMINFO_PATH:-/proc/meminfo}"
   if [ -r "$kani_meminfo_path" ]; then
     kani_avail_kib="$(awk '/^MemAvailable:/ { print $2; exit }' "$kani_meminfo_path" 2>/dev/null || true)"
     if [[ "$kani_avail_kib" =~ ^[0-9]+$ ]]; then
       kani_avail_mib=$(( kani_avail_kib / 1024 ))
-      # Reserve 6 GiB host headroom and 3.5 GiB per concurrent Kani/CBMC lane.
-      if [ "$kani_avail_mib" -le 9728 ]; then
+      # Reserve host headroom (17 GiB under qualification, 6 GiB otherwise)
+      # plus per-lane CBMC working set so parallel workers stay above the floor.
+      if [ "$kani_avail_mib" -le $(( kani_headroom_mib + kani_lane_mib )) ]; then
         kani_mem_jobs=1
+      elif [ "${AWAKEN_ADMISSION_PROFILE:-}" = qualification ]; then
+        kani_mem_jobs=$(( 1 + (kani_avail_mib - kani_headroom_mib) / kani_lane_mib ))
       else
-        kani_mem_jobs=$(( (kani_avail_mib - 6144) / 3584 ))
+        kani_mem_jobs=$(( (kani_avail_mib - kani_headroom_mib) / kani_lane_mib ))
         [ "$kani_mem_jobs" -ge 1 ] || kani_mem_jobs=1
       fi
       if [ "$kani_mem_jobs" -lt "$kani_default_batch_jobs" ]; then
@@ -682,8 +697,8 @@ if command -v cargo-kani >/dev/null 2>&1; then
   kani_first_failure=0
   if [ "$kani_batch_jobs" -gt 1 ] && [ "${#kani_batch_list[@]}" -gt 1 ]; then
     kani_parallel_dir="$(mktemp -d "${formal_tmp_root:-$formal_artifact_dir}/kani-batches.XXXXXX")"
-    echo "Kani: running ${#kani_batch_list[@]} batch(es) across up to $kani_batch_jobs package-disjoint worker(s)"
-    declare -A kani_pkg_count=() kani_pkg_active=() kani_pid_pkg=()
+    echo "Kani: running ${#kani_batch_list[@]} batch(es) across up to $kani_batch_jobs package-disjoint worker(s) (live floor ${kani_min_avail_mib} MiB)"
+    declare -A kani_pkg_count=() kani_pkg_active=() kani_pid_pkg=() kani_pid_idx=() kani_retried=()
     kani_pending=()
     for kani_idx in "${!kani_batch_list[@]}"; do
         read -r kani_pkg _ <<< "${kani_batch_list[$kani_idx]}"
@@ -695,6 +710,14 @@ if command -v cargo-kani >/dev/null 2>&1; then
         # Pick package-disjoint batches, prioritizing packages with the most
         # remaining batches so large crates start first instead of forming a tail.
         while [ "${#kani_running[@]}" -lt "$kani_batch_jobs" ] && [ "${#kani_pending[@]}" -gt 0 ]; do
+            # Gate concurrent launches against live MemAvailable so parallel
+            # Kani workers never push the host below its admission floor.
+            if [ "${#kani_running[@]}" -gt 0 ] && [ -r "$kani_meminfo_path" ]; then
+              kani_live_kib="$(awk '/^MemAvailable:/ { print $2; exit }' "$kani_meminfo_path" 2>/dev/null || true)"
+              if [[ "$kani_live_kib" =~ ^[0-9]+$ ]] && [ $(( kani_live_kib / 1024 )) -lt "$kani_min_avail_mib" ]; then
+                break
+              fi
+            fi
             kani_pick_pos=-1
             kani_pick_weight=-1
             for kani_pos in "${!kani_pending[@]}"; do
@@ -716,6 +739,7 @@ if command -v cargo-kani >/dev/null 2>&1; then
             kani_launch_pkg="${kani_argv[0]}"
             kani_pkg_active["$kani_launch_pkg"]=1
             kani_pkg_count["$kani_launch_pkg"]=$(( ${kani_pkg_count["$kani_launch_pkg"]:-1} - 1 ))
+            rm -f "$kani_parallel_dir/$kani_launch_idx.status" "$kani_parallel_dir/$kani_launch_idx.missing" "$kani_parallel_dir/$kani_launch_idx.failure"
             (
               set +e
               run_kani "${kani_argv[@]}" > "$kani_parallel_dir/$kani_launch_idx.log" 2>&1
@@ -735,6 +759,7 @@ if command -v cargo-kani >/dev/null 2>&1; then
             kani_pid="$!"
             kani_running+=("$kani_pid")
             kani_pid_pkg["$kani_pid"]="$kani_launch_pkg"
+            kani_pid_idx["$kani_pid"]="$kani_launch_idx"
           done;
         if [ "${#kani_running[@]}" -gt 0 ]; then
           wait -n "${kani_running[@]}" || true
@@ -745,7 +770,17 @@ if command -v cargo-kani >/dev/null 2>&1; then
               else
                 wait "$kani_pid" 2>/dev/null || true
                 kani_done_pkg="${kani_pid_pkg[$kani_pid]}"
+                kani_done_idx="${kani_pid_idx[$kani_pid]}"
                 kani_pkg_active["$kani_done_pkg"]=0
+                kani_done_rc="$(cat "$kani_parallel_dir/$kani_done_idx.status" 2>/dev/null || echo 1)"
+                # If a concurrent sibling briefly dipped MemAvailable below the
+                # admission floor (exit 75), requeue once after memory settles;
+                # a solo exit 75 still fails immediately so real shortages surface.
+                if [ "$kani_done_rc" -eq 75 ] && [ "${kani_retried[$kani_done_idx]:-0}" -eq 0 ] && [ "${#kani_running[@]}" -gt 1 ]; then
+                  kani_retried["$kani_done_idx"]=1
+                  kani_pkg_count["$kani_done_pkg"]=$(( ${kani_pkg_count["$kani_done_pkg"]:-0} + 1 ))
+                  kani_pending+=("$kani_done_idx")
+                fi
               fi
             done;
           kani_running=("${kani_alive[@]}")

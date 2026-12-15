@@ -1017,6 +1017,22 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(res_fail.returncode, 17, res_fail.stderr + res_fail.stdout)
             self.assertIn("META=memory-bound|cargo-kani|pkg-b", res_fail.stdout, "K5 metadata preserved")
 
+            # K6: qualification profile respects 16 GiB admission floor and caps concurrency <= 3
+            mem_qual_low = work / "mem_qual_low"
+            mem_qual_mid = work / "mem_qual_mid"
+            mem_qual_high = work / "mem_qual_high"
+            mem_qual_low.write_text("MemAvailable: 18874368 kB\n")   # 18 GiB -> 1 lane
+            mem_qual_mid.write_text("MemAvailable: 20971520 kB\n")   # 20 GiB -> 2 lanes
+            mem_qual_high.write_text("MemAvailable: 25165824 kB\n")  # 24 GiB -> 3 lanes (capped <= 3)
+            for label, memfile, expected_jobs in (("low", mem_qual_low, "1"), ("mid", mem_qual_mid, "2"), ("high", mem_qual_high, "3")):
+                res_q = subprocess.run(
+                    [bash_executable(), "-c", script_low],
+                    cwd=work, text=True, capture_output=True,
+                    env=dict(env_base, AWAKEN_ADMISSION_PROFILE="qualification", AWAKEN_KANI_MEMINFO_PATH=str(memfile)),
+                )
+                self.assertEqual(res_q.returncode, 0, res_q.stderr)
+                self.assertIn(f"JOBS={expected_jobs}", res_q.stdout, f"K6 qualification {label}")
+
 
 if __name__ == "__main__":
     strict_unittest.main()
