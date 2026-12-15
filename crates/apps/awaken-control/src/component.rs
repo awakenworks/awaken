@@ -535,6 +535,7 @@ async fn recover_and_supervise_credentials(
             tokio::select! {
                 () = cancel.cancelled() => break,
                 _ = interval.tick() => {}
+                () = rollout_state.rollout_reconciliation_notified() => {}
             }
             if let Err(error) = rollout_state.application().reconcile_rollouts().await {
                 eprintln!("Managed credential rollout reconciliation failed: {error}");

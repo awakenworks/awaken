@@ -153,6 +153,9 @@ pub use mcp_inspection::{McpCredentialChoice, McpInspectionView};
 pub struct VaultState {
     /// The Vault use cases: every store, clock and orchestration step.
     application: VaultApplication,
+    /// Notification-only wakeup so Session realization/settlement/archival can
+    /// promptly trigger pending credential rollout reconciliation.
+    rollout_wakeup: Arc<tokio::sync::Notify>,
     /// The live MCP probe the validate route consults for `mcp_oauth`
     /// credentials, when the process startup wires one. `None` keeps every
     /// validation `unknown` (never a false `valid`).
@@ -175,6 +178,7 @@ impl VaultState {
     ) -> Self {
         Self {
             application: VaultApplication::new(secrets, repository, clock, material_delivery),
+            rollout_wakeup: Arc::new(tokio::sync::Notify::new()),
             probe: None,
             refresh_exchange: None,
         }
@@ -187,6 +191,61 @@ impl VaultState {
         &self.application
     }
 
+    /// Notification-only wake port for the background rollout reconciler.
+    #[must_use]
+    pub fn rollout_reconciliation_wakeup(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let wakeup = self.rollout_wakeup.clone();
+        Arc::new(move || wakeup.notify_one())
+    }
+
+    /// Await the next best-effort rollout reconciliation wakeup.
+    pub fn rollout_reconciliation_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.rollout_wakeup.notified()
+    }
+}
+
+#[async_trait::async_trait]
+impl awaken_credential_contract::PendingManagedCredentialRollouts for VaultState {
+    async fn pending_update_rollouts_for_sources(
+        &self,
+        workspace_id: &str,
+        source_ids: &[CredentialSourceId],
+    ) -> Result<
+        Vec<awaken_credential_contract::ManagedCredentialRollout>,
+        awaken_credential_contract::ManagedCredentialAdoptionError,
+    > {
+        self.application
+            .pending_update_rollouts_for_sources(workspace_id, source_ids)
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "pending Managed credential rollout read failed");
+                awaken_credential_contract::ManagedCredentialAdoptionError::Unavailable(
+                    awaken_credential_contract::ManagedCredentialAdoptionUnavailable::Transport,
+                )
+            })
+    }
+
+    async fn deliver_rollout(
+        &self,
+        event: &awaken_credential_contract::ManagedCredentialRollout,
+        target: &dyn awaken_credential_contract::ManagedCredentialRolloutTarget,
+    ) -> Result<
+        ManagedCredentialAdoptionProgress,
+        awaken_credential_contract::ManagedCredentialAdoptionError,
+    > {
+        self.application
+            .deliver_rollout_with_target(event, target)
+            .await
+            .map_err(|error| {
+                tracing::warn!(rollout_id = %event.id, %error, "claimed Managed credential rollout delivery failed");
+                awaken_credential_contract::ManagedCredentialAdoptionError::Unavailable(
+                    awaken_credential_contract::ManagedCredentialAdoptionUnavailable::Transport,
+                )
+            })
+    }
+}
+
+impl VaultState {
     /// Create or rotate one hosted application's stable MCP bearer in the
     /// authoritative credential aggregate. HTTP ownership stays with Awaken
     /// Control; this method returns only secret-free receipt facts.

@@ -436,12 +436,39 @@ fn stage_local_binding_batch(
     Ok(LocalBindingPublication(publication))
 }
 
+/// Secret-free audit record emitted when a live host ACP CLI upgrades its
+/// reported version in place while the Worker continues serving.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpAdapterUpgradeRecord {
+    pub backend_ref: String,
+    pub previous_version: String,
+    pub current_version: String,
+    pub previous_fingerprint: String,
+    pub current_fingerprint: String,
+    pub protocol_version: String,
+    pub compatible_with_previous: bool,
+    pub observed_at_ms: u64,
+}
+
+const MAX_RETAINED_ADAPTER_UPGRADES: usize = 64;
+
 /// Liveness-only resolver for every `acp:*` WorkerLocal source on one Worker.
 pub struct AcpLocalCredentialResolver {
     discovery: Arc<dyn AcpDiscovery>,
     clock: Arc<dyn WallClock>,
     bindings: LeafLock<BTreeMap<String, LocalBinding>>,
     last_host_observations: LeafLock<BTreeMap<String, AcpHostObservation>>,
+    last_verified_capabilities: LeafLock<
+        BTreeMap<
+            String,
+            (
+                String,
+                String,
+                awaken_acp_contract::NegotiatedAcpCapabilities,
+            ),
+        >,
+    >,
+    adapter_upgrades: LeafLock<Vec<AcpAdapterUpgradeRecord>>,
     capability: Option<CapabilityObservationConfig>,
 }
 
@@ -472,8 +499,16 @@ impl AcpLocalCredentialResolver {
             clock,
             bindings: LeafLock::new(bindings),
             last_host_observations: LeafLock::new(BTreeMap::new()),
+            last_verified_capabilities: LeafLock::new(BTreeMap::new()),
+            adapter_upgrades: LeafLock::new(Vec::new()),
             capability: None,
         })
+    }
+
+    /// Secret-free bounded history of observed host ACP CLI version upgrades.
+    #[must_use]
+    pub fn recent_adapter_upgrades(&self) -> Vec<AcpAdapterUpgradeRecord> {
+        self.adapter_upgrades.lock().clone()
     }
 
     pub fn add_bindings(
@@ -563,7 +598,10 @@ impl AcpCapabilityObservationSource for AcpLocalCredentialResolver {
             let cli = acp_cli(cli_id)
                 .ok_or_else(|| format!("ACP capability route names unknown CLI `{cli_id}`"))?;
             let observed_at_ms = self.clock.now_ms();
-            let cached = self.last_host_observations.lock().get(cli.id).cloned();
+            // Consume any observation produced by `credential_observations()`
+            // in the same refresh cycle so we avoid duplicate probes while
+            // never caching a stale startup CLI version across later cycles.
+            let cached = self.last_host_observations.lock().remove(cli.id);
             let host = match cached {
                 Some(observation) => observation,
                 None => host_discovery::discover_scoped(self.discovery.as_ref(), cli).await,
@@ -605,9 +643,55 @@ impl AcpCapabilityObservationSource for AcpLocalCredentialResolver {
                         observed_at_ms,
                     );
                     profile.runtime_identity = command.runtime.clone();
+                    let backend_ref = format!("acp:{}", cli.id);
+                    let previous = self.last_verified_capabilities.lock().insert(
+                        cli.id.to_string(),
+                        (
+                            profile.cli_version.clone(),
+                            profile.fingerprint.clone(),
+                            profile.negotiated.clone(),
+                        ),
+                    );
+                    if let Some((prev_version, prev_fingerprint, prev_negotiated)) = previous
+                        && (prev_version != profile.cli_version
+                            || prev_fingerprint != profile.fingerprint)
+                    {
+                        let prev_req =
+                            awaken_acp_contract::AcpCapabilityRequirement::from_negotiated(
+                                cli.id,
+                                &prev_negotiated,
+                            );
+                        let compatible_with_previous =
+                            prev_req.is_satisfied_by(&profile.negotiated);
+                        tracing::info!(
+                            event = "acp_adapter_version_upgraded",
+                            backend_ref = %backend_ref,
+                            previous_version = %prev_version,
+                            current_version = %profile.cli_version,
+                            previous_fingerprint = %prev_fingerprint,
+                            current_fingerprint = %profile.fingerprint,
+                            protocol_version = %profile.negotiated.protocol_version,
+                            compatible_with_previous,
+                            "Observed live host ACP adapter version/capability change"
+                        );
+                        let mut history = self.adapter_upgrades.lock();
+                        if history.len() >= MAX_RETAINED_ADAPTER_UPGRADES {
+                            history.remove(0);
+                        }
+                        history.push(AcpAdapterUpgradeRecord {
+                            backend_ref: backend_ref.clone(),
+                            previous_version: prev_version,
+                            current_version: profile.cli_version.clone(),
+                            previous_fingerprint: prev_fingerprint,
+                            current_fingerprint: profile.fingerprint.clone(),
+                            protocol_version: profile.negotiated.protocol_version.clone(),
+                            compatible_with_previous,
+                            observed_at_ms,
+                        });
+                    }
                     observations.push(
                         AcpCapabilityObservation::verified(
-                            format!("acp:{}", cli.id),
+                            backend_ref,
                             profile.cli_version,
                             observed_at_ms,
                             profile.fingerprint,

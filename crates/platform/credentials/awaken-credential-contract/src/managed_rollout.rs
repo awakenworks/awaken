@@ -76,6 +76,23 @@ pub trait ManagedCredentialRolloutTarget: Send + Sync {
     ) -> Result<ManagedCredentialAdoptionProgress, ManagedCredentialAdoptionError>;
 }
 
+/// Narrow read/deliver port over pending Managed credential rollouts used by
+/// claimed Session preparation before physical realization begins.
+#[async_trait::async_trait]
+pub trait PendingManagedCredentialRollouts: Send + Sync {
+    async fn pending_update_rollouts_for_sources(
+        &self,
+        workspace_id: &str,
+        source_ids: &[CredentialSourceId],
+    ) -> Result<Vec<ManagedCredentialRollout>, ManagedCredentialAdoptionError>;
+
+    async fn deliver_rollout(
+        &self,
+        event: &ManagedCredentialRollout,
+        target: &dyn ManagedCredentialRolloutTarget,
+    ) -> Result<ManagedCredentialAdoptionProgress, ManagedCredentialAdoptionError>;
+}
+
 /// The credential revision a Session adopts for one rollout event: never below
 /// the revision it already holds, so a duplicate or stale delivery cannot roll
 /// it back, and never below the event's revision.

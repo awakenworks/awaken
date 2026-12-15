@@ -1724,6 +1724,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn structured_capability_token_admits_compatible_upgrade_and_rejects_missing_capability()
+    {
+        // U1: Pinned publication is agy 1.5.30 (mcp_http=true) via version-free
+        //     `acp-cap-v1:...` token; live runtime upgraded to agy 1.5.31 adding
+        //     `loadSession=true` -> handshake succeeds without blocking execution.
+        // U2: Live runtime drops required `mcp_http` -> handshake fails closed
+        //     naming `mcp_http` before any prompt is sent.
+        let pinned_caps = awaken_acp_contract::NegotiatedAcpCapabilities {
+            protocol_version: "1".into(),
+            load_session: false,
+            prompt_image: false,
+            prompt_audio: false,
+            prompt_embedded_context: false,
+            mcp_http: true,
+            mcp_sse: false,
+            session_list: false,
+            modes: Vec::new(),
+            config_options: Vec::new(),
+        };
+        let token = awaken_acp_contract::capability_profile_token("agy", &pinned_caps);
+
+        // U1: upgraded agy 1.5.31 (loadSession=true, mcp.http=true) -> admitted.
+        let (mut ours, theirs) = channel();
+        let upgraded_agent = tokio::spawn(async move {
+            let mut io = AgentIo::new(theirs);
+            io.read().await; // initialize
+            io.write_line(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":true}}}}"#,
+            )
+            .await;
+            io.read().await; // session/new
+            io.write_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#)
+                .await;
+            let prompt = io
+                .read()
+                .await
+                .expect("U1 prompt admitted after compatible upgrade");
+            assert_eq!(
+                prompt.get("method").and_then(|value| value.as_str()),
+                Some(AGENT_METHOD_NAMES.session_prompt)
+            );
+            io.write_line(r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#)
+                .await;
+        });
+        let mut sink = RecordingSink::default();
+        let mut config = TurnConfig::new(&AllowAll);
+        config.expected_capability = Some(crate::AcpCapabilityExpectation {
+            adapter_id: "agy".into(),
+            adapter_version: "1.5.30".into(),
+            fingerprint: token.clone(),
+        });
+        config.runtime_identity = Some(awaken_acp_contract::AcpExecutableIdentity {
+            cli_id: "agy".into(),
+            cli_version: "1.5.31".into(),
+            adapter_package: None,
+            source: awaken_acp_contract::AcpExecutableSource::Host,
+        });
+        run_turn_with_config(ours.as_mut(), "p", &mut sink, &mut config, None)
+            .await
+            .expect("U1 compatible patch upgrade + added capability must not block execution");
+        assert_eq!(
+            config.compatible_upgrade,
+            Some(crate::AcpCompatibleUpgradeObservation {
+                adapter_id: "agy".into(),
+                pinned_adapter_version: "1.5.30".into(),
+                observed_adapter_version: Some("1.5.31".into()),
+                protocol_version: "1".into(),
+                added_capabilities: vec!["load_session"],
+            }),
+            "U1 compatible upgrade must be recorded for auditability"
+        );
+        upgraded_agent.await.unwrap();
+
+        // U2: regressed runtime (mcp.http=false) -> fail-closed before prompt.
+        let (mut ours, theirs) = channel();
+        let regressed_agent = tokio::spawn(async move {
+            let mut io = AgentIo::new(theirs);
+            io.read().await; // initialize
+            io.write_line(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"mcpCapabilities":{"http":false}}}}"#,
+            )
+            .await;
+            io.read().await; // session/new
+            io.write_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#)
+                .await;
+            assert!(
+                io.read().await.is_none(),
+                "U2 no prompt may follow a capability regression"
+            );
+        });
+        let mut sink = RecordingSink::default();
+        let mut config = TurnConfig::new(&AllowAll);
+        config.expected_capability = Some(crate::AcpCapabilityExpectation {
+            adapter_id: "agy".into(),
+            adapter_version: "1.5.30".into(),
+            fingerprint: token,
+        });
+        let err = run_turn_with_config(ours.as_mut(), "p", &mut sink, &mut config, None)
+            .await
+            .expect_err("U2 missing required mcp_http must fail closed");
+        assert!(
+            err.to_string().contains("mcp_http"),
+            "U2 error must name missing capability, got {err}"
+        );
+        drop(ours);
+        regressed_agent.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn an_unadvertised_session_mode_fails_closed() {
         // The pinned mode is not among those the agent advertised → the turn ends
         // with a fail-closed error, not a silently ignored pin.

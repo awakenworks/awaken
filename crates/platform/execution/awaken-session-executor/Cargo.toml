@@ -159,6 +159,7 @@ awaken-store-inmem = { workspace = true }
 awaken-store-sqlite = { workspace = true, features = ["test-support"] }
 awaken-lease-testkit.workspace = true
 awaken-tenancy.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true

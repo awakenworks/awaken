@@ -8,8 +8,9 @@
 
 use awaken_agent_contract::stable_fingerprint;
 use awaken_credential_contract::{
-    ManagedCredentialAdoptionError, ManagedCredentialAdoptionProgress,
+    CredentialSourceId, ManagedCredentialAdoptionError, ManagedCredentialAdoptionProgress,
     ManagedCredentialAdoptionUnavailable, ManagedCredentialRolloutTarget,
+    PendingManagedCredentialRollouts,
 };
 use std::sync::Arc;
 
@@ -191,6 +192,20 @@ impl SessionCredentialRolloutAdoption {
             updates: sessions.update_commands(),
             publication,
         }
+    }
+
+    /// Build a claimed-preparation hook over this adoption target and a pending
+    /// rollout source so Worker `/resume` commits pending credential rotations
+    /// before `begin_session_realization` computes the Stage directive.
+    #[must_use]
+    pub fn claimed_preparer(
+        self: &Arc<Self>,
+        rollouts: Arc<dyn PendingManagedCredentialRollouts>,
+    ) -> Arc<ClaimedCredentialRolloutPreparer> {
+        Arc::new(ClaimedCredentialRolloutPreparer {
+            adoption: self.clone(),
+            rollouts,
+        })
     }
 
     /// The adoption over the Session application a Managed state projects,
@@ -480,6 +495,120 @@ fn claimed_validation_failure(
             ..
         }) => ClaimedCredentialPreparationFailure::Unavailable,
         _ => ClaimedCredentialPreparationFailure::Invalid,
+    }
+}
+
+/// Claimed-Session credential preparation over pending Managed Vault `Update`
+/// rollouts. Executed under the authenticated Dispatch claim before
+/// `begin_session_realization` so a busy `Running` Session can monotonically
+/// adopt a hot-rotated MCP bearer across Run admission/retry without
+/// deadlocking against the ordinary Idle-only rollout gate.
+pub struct ClaimedCredentialRolloutPreparer {
+    adoption: Arc<SessionCredentialRolloutAdoption>,
+    rollouts: Arc<dyn PendingManagedCredentialRollouts>,
+}
+
+#[async_trait::async_trait]
+impl awaken_session_execution_contract::ClaimedSessionCredentialPreparer
+    for ClaimedCredentialRolloutPreparer
+{
+    async fn prepare_claimed_session_credentials(
+        &self,
+        context: &dyn awaken_session_execution_contract::ClaimedSessionCredentialPreparationContext,
+        command: &awaken_session_execution_contract::BeginSessionRealization,
+    ) -> Result<(), awaken_session_execution_contract::SessionRealizationControlFailure> {
+        use awaken_session_execution_contract::SessionRealizationControlFailure as Failure;
+
+        let session = match self.adoption.roots.session(&command.session_id).await {
+            Ok(session) => session,
+            Err(awaken_session_contract::SessionRepositoryError::NotFound) => return Ok(()),
+            Err(error) => return Err(Failure::Unavailable(error.to_string())),
+        };
+        if session.is_terminal() || !session.environment.admits_realization_effects() {
+            return Ok(());
+        }
+        let workspace_id = match self.adoption.roots.owner(&command.session_id).await {
+            Ok(owner) => owner,
+            Err(awaken_session_application::SessionMutationError::NotFound) => return Ok(()),
+            Err(error) => return Err(Failure::Unavailable(error.to_string())),
+        };
+        let mut source_ids = Vec::new();
+        for attachment in session.mcp.desired_attachments() {
+            if let Some(access) = attachment.credential.as_ref() {
+                let id = CredentialSourceId(access.credential.id.clone());
+                if !source_ids.contains(&id) {
+                    source_ids.push(id);
+                }
+            }
+        }
+        if source_ids.is_empty() {
+            return Ok(());
+        }
+        let events = self
+            .rollouts
+            .pending_update_rollouts_for_sources(&workspace_id, &source_ids)
+            .await
+            .map_err(|error| Failure::Unavailable(error.to_string()))?;
+        // When multiple Update rollouts are pending for the same source (e.g.
+        // rev 2 then rev 3 while the Session stayed Running), Vault serves only
+        // the latest revision. Delivering a superseded revision would fail the
+        // exact-revision check in `normalize_mcp_drafts`, whereas adopting the
+        // latest pending revision monotonically satisfies every earlier outbox
+        // event once background reconciliation observes the new revision.
+        let mut latest_by_source: std::collections::BTreeMap<
+            String,
+            awaken_credential_contract::ManagedCredentialRollout,
+        > = std::collections::BTreeMap::new();
+        for event in events {
+            let key = event.source_id.0.clone();
+            let replace = latest_by_source.get(&key).is_none_or(|existing| {
+                (
+                    event.source_version,
+                    event.credential_revision,
+                    event.id.as_str(),
+                ) > (
+                    existing.source_version,
+                    existing.credential_revision,
+                    existing.id.as_str(),
+                )
+            });
+            if replace {
+                latest_by_source.insert(key, event);
+            }
+        }
+        for event in latest_by_source.into_values() {
+            let scoped = self.adoption.for_claimed_preparation(context);
+            let delivered = self.rollouts.deliver_rollout(&event, &scoped).await;
+            match scoped.outcome() {
+                Some(Ok(
+                    ClaimedCredentialPreparationProgress::AlreadyAdopted
+                    | ClaimedCredentialPreparationProgress::DesiredCommitted,
+                ))
+                | Some(Err(ClaimedCredentialPreparationFailure::NotFound)) => {}
+                Some(Err(ClaimedCredentialPreparationFailure::NotReady)) => {
+                    return Err(Failure::NotReady);
+                }
+                Some(Err(ClaimedCredentialPreparationFailure::Conflict)) => {
+                    return Err(Failure::Conflict);
+                }
+                Some(Err(ClaimedCredentialPreparationFailure::Invalid)) => {
+                    return Err(Failure::Invalid(
+                        "claimed Session credential preparation was rejected".into(),
+                    ));
+                }
+                Some(Err(ClaimedCredentialPreparationFailure::Unavailable)) => {
+                    return Err(Failure::Unavailable(
+                        "claimed Session credential preparation is unavailable".into(),
+                    ));
+                }
+                None => {
+                    if let Err(error) = delivered {
+                        return Err(Failure::Unavailable(error.to_string()));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 

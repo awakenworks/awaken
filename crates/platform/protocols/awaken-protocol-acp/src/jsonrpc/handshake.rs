@@ -486,18 +486,59 @@ pub(super) async fn configure_session(
     };
     let deadline = config.handshake_step_deadline;
     let resolver = config.resolver;
+    let mut observed_compatible_upgrade = None;
     if let Some(expected) = &config.expected_capability {
-        let actual = awaken_acp_contract::capability_fingerprint(
-            &expected.adapter_id,
-            &expected.adapter_version,
-            negotiated,
-        );
-        if actual != expected.fingerprint {
-            return Err(AcpError::Frame(
-                "ACP capability fingerprint changed after publication".into(),
-            ));
+        if let Some(requirement) =
+            awaken_acp_contract::parse_capability_profile_token(&expected.fingerprint)
+        {
+            if requirement.adapter_id != expected.adapter_id
+                || !requirement.is_satisfied_by(negotiated)
+            {
+                let missing = requirement.missing_capabilities(negotiated);
+                return Err(AcpError::Frame(format!(
+                    "ACP capability requirement no longer satisfied for `{}`: {}",
+                    expected.adapter_id,
+                    if missing.is_empty() {
+                        format!(
+                            "adapter mismatch (required={}, actual={})",
+                            requirement.adapter_id, expected.adapter_id
+                        )
+                    } else {
+                        missing.join(", ")
+                    }
+                )));
+            }
+            let observed_version = config
+                .runtime_identity
+                .as_ref()
+                .map(|identity| identity.cli_version.as_str());
+            let version_upgraded = observed_version.is_some_and(|observed| {
+                !expected.adapter_version.is_empty() && observed != expected.adapter_version
+            });
+            let added_capabilities = requirement.added_capabilities(negotiated);
+            if version_upgraded || !added_capabilities.is_empty() {
+                observed_compatible_upgrade = Some(crate::AcpCompatibleUpgradeObservation {
+                    adapter_id: expected.adapter_id.clone(),
+                    pinned_adapter_version: expected.adapter_version.clone(),
+                    observed_adapter_version: observed_version.map(str::to_owned),
+                    protocol_version: negotiated.protocol_version.clone(),
+                    added_capabilities,
+                });
+            }
+        } else {
+            let actual = awaken_acp_contract::capability_fingerprint(
+                &expected.adapter_id,
+                &expected.adapter_version,
+                negotiated,
+            );
+            if actual != expected.fingerprint {
+                return Err(AcpError::Frame(
+                    "ACP capability fingerprint changed after publication".into(),
+                ));
+            }
         }
     }
+    config.compatible_upgrade = observed_compatible_upgrade;
     let runtime = config
         .runtime_identity
         .clone()

@@ -14,14 +14,14 @@ VARIABLE sourceRevision, childRevision, lifecycle,
          pendingOperation, pendingExpectedSource, pendingExpectedChild,
          committed, outbox, adopted, acknowledged,
          deliveryPhase, deliveryEvent,
-         serviceRevision, serviceLifecycle, serviceBusy, processUp,
+         serviceRevision, serviceLifecycle, serviceBusy, serviceArchived, processUp,
          staleWriterRejected, failedDeliverySeen, duplicateDeliverySeen
 
 vars == <<sourceRevision, childRevision, lifecycle,
           pendingOperation, pendingExpectedSource, pendingExpectedChild,
           committed, outbox, adopted, acknowledged,
           deliveryPhase, deliveryEvent,
-          serviceRevision, serviceLifecycle, serviceBusy, processUp,
+          serviceRevision, serviceLifecycle, serviceBusy, serviceArchived, processUp,
           staleWriterRejected, failedDeliverySeen, duplicateDeliverySeen>>
 
 NoEvent == [revision |-> 1, lifecycle |-> "Active"]
@@ -32,7 +32,7 @@ Init == /\ sourceRevision = 1 /\ childRevision = 1
         /\ committed = {} /\ outbox = {} /\ adopted = {} /\ acknowledged = {}
         /\ deliveryPhase = "None" /\ deliveryEvent = NoEvent
         /\ serviceRevision = [t \in Targets |-> 1] /\ serviceLifecycle = [t \in Targets |-> "Active"]
-        /\ serviceBusy = {} /\ processUp = TRUE
+        /\ serviceBusy = {} /\ serviceArchived = {} /\ processUp = TRUE
         /\ staleWriterRejected = FALSE /\ failedDeliverySeen = FALSE
         /\ duplicateDeliverySeen = FALSE
 
@@ -50,7 +50,7 @@ Begin(op, expectedSource, expectedChild) ==
     /\ UNCHANGED <<sourceRevision, childRevision, lifecycle, committed,
                     outbox, adopted, acknowledged, deliveryPhase,
                     deliveryEvent, serviceRevision, serviceLifecycle,
-                    serviceBusy, processUp, staleWriterRejected,
+                    serviceBusy, serviceArchived, processUp, staleWriterRejected,
                     failedDeliverySeen, duplicateDeliverySeen>>
 
 NextLifecycle ==
@@ -75,7 +75,7 @@ Commit ==
     /\ pendingExpectedSource' = 1 /\ pendingExpectedChild' = 1
     /\ UNCHANGED <<adopted,
                     acknowledged, deliveryPhase, deliveryEvent,
-                    serviceRevision, serviceLifecycle, serviceBusy,
+                    serviceRevision, serviceLifecycle, serviceBusy, serviceArchived,
                     processUp, staleWriterRejected, failedDeliverySeen,
                     duplicateDeliverySeen>>
 
@@ -91,21 +91,38 @@ RejectStaleWriter ==
                     committed,
                     outbox, adopted, acknowledged, deliveryPhase,
                     deliveryEvent, serviceRevision, serviceLifecycle,
-                    serviceBusy, processUp, failedDeliverySeen,
+                    serviceBusy, serviceArchived, processUp, failedDeliverySeen,
                     duplicateDeliverySeen>>
 
 SetBusy(target, value) ==
-    /\ target \in Targets /\ value \in BOOLEAN
+    /\ target \in Targets \ serviceArchived /\ value \in BOOLEAN
     /\ serviceBusy' = IF value THEN serviceBusy \cup {target} ELSE serviceBusy \ {target}
     /\ UNCHANGED <<sourceRevision, childRevision, lifecycle,
                     pendingOperation, pendingExpectedSource,
                     pendingExpectedChild, committed, outbox, adopted,
                     acknowledged, deliveryPhase, deliveryEvent,
-                    serviceRevision, serviceLifecycle, processUp,
+                    serviceRevision, serviceLifecycle, serviceArchived, processUp,
                     staleWriterRejected, failedDeliverySeen,
                     duplicateDeliverySeen>>
 
-BecomeAvailable(target) == /\ processUp /\ SetBusy(target, FALSE)
+BecomeAvailable(target) ==
+    /\ processUp /\ target \in serviceBusy
+    /\ SetBusy(target, FALSE)
+
+\* Archived target coordinates are unobservable once terminal; canonicalizing
+\* them removes equivalent TLC states without restricting archive timing.
+ArchiveSession(target) ==
+    /\ processUp /\ target \in Targets \ serviceArchived
+    /\ serviceArchived' = serviceArchived \cup {target}
+    /\ serviceBusy' = serviceBusy \ {target}
+    /\ serviceRevision' = [serviceRevision EXCEPT ![target] = 1]
+    /\ serviceLifecycle' = [serviceLifecycle EXCEPT ![target] = "Active"]
+    /\ UNCHANGED <<sourceRevision, childRevision, lifecycle,
+                    pendingOperation, pendingExpectedSource,
+                    pendingExpectedChild, committed, outbox, adopted,
+                    acknowledged, deliveryPhase, deliveryEvent,
+                    processUp, staleWriterRejected, failedDeliverySeen,
+                    duplicateDeliverySeen>>
 
 AttemptDelivery(event) ==
     /\ processUp /\ deliveryPhase = "None"
@@ -115,7 +132,7 @@ AttemptDelivery(event) ==
                     pendingOperation, pendingExpectedSource,
                     pendingExpectedChild, committed, outbox, adopted,
                     acknowledged, serviceRevision, serviceLifecycle,
-                    serviceBusy, processUp, staleWriterRejected,
+                    serviceBusy, serviceArchived, processUp, staleWriterRejected,
                     failedDeliverySeen, duplicateDeliverySeen>>
 
 DeliveryFailed ==
@@ -126,14 +143,15 @@ DeliveryFailed ==
                     pendingOperation, pendingExpectedSource,
                     pendingExpectedChild, committed, outbox, adopted,
                     acknowledged, serviceRevision, serviceLifecycle,
-                    serviceBusy, processUp, staleWriterRejected,
+                    serviceBusy, serviceArchived, processUp, staleWriterRejected,
                     duplicateDeliverySeen>>
 
 \* Session adoption is independent per target. One busy/failed target never
-\* prevents its sibling from adopting, and only the complete target set can
-\* authorize ACK. This is a bounded consumer set, not Session query refinement.
+\* prevents its sibling from adopting, and only live (non-archived) targets
+\* can block ACK. A busy target adopts hot Update rotations through claimed
+\* realization without waiting for Idle; revocation still waits for Idle or archive.
 AdoptTarget(target) ==
-    /\ processUp /\ target \in Targets \ serviceBusy
+    /\ processUp /\ target \in Targets \ (serviceBusy \cup serviceArchived)
     /\ deliveryPhase = "Attempted" /\ deliveryEvent \in outbox
     /\ serviceRevision[target] < sourceRevision
     /\ serviceRevision' = [serviceRevision EXCEPT ![target] = sourceRevision]
@@ -141,32 +159,44 @@ AdoptTarget(target) ==
     /\ UNCHANGED <<sourceRevision, childRevision, lifecycle,
                     pendingOperation, pendingExpectedSource, pendingExpectedChild,
                     committed, outbox, acknowledged, adopted, deliveryPhase,
-                    deliveryEvent, serviceBusy, processUp,
+                    deliveryEvent, serviceBusy, serviceArchived, processUp,
+                    staleWriterRejected, failedDeliverySeen, duplicateDeliverySeen>>
+
+AdoptClaimedTarget(target) ==
+    /\ processUp /\ target \in serviceBusy \ serviceArchived
+    /\ lifecycle = "Active"
+    /\ serviceRevision[target] < sourceRevision
+    /\ serviceRevision' = [serviceRevision EXCEPT ![target] = sourceRevision]
+    /\ serviceLifecycle' = [serviceLifecycle EXCEPT ![target] = lifecycle]
+    /\ UNCHANGED <<sourceRevision, childRevision, lifecycle,
+                    pendingOperation, pendingExpectedSource, pendingExpectedChild,
+                    committed, outbox, acknowledged, adopted, deliveryPhase,
+                    deliveryEvent, serviceBusy, serviceArchived, processUp,
                     staleWriterRejected, failedDeliverySeen, duplicateDeliverySeen>>
 
 AdoptDelivery ==
     /\ processUp /\ deliveryPhase = "Attempted"
     /\ deliveryEvent \in outbox
-    /\ \A target \in Targets: serviceRevision[target] >= deliveryEvent.revision
+    /\ \A target \in Targets \ serviceArchived: serviceRevision[target] >= deliveryEvent.revision
     /\ deliveryPhase' = "Adopted"
     /\ adopted' = adopted \cup {deliveryEvent}
     /\ UNCHANGED <<sourceRevision, childRevision, lifecycle,
                     pendingOperation, pendingExpectedSource, pendingExpectedChild,
                     committed, outbox, acknowledged, serviceRevision, serviceLifecycle,
-                    deliveryEvent, serviceBusy, processUp,
+                    deliveryEvent, serviceBusy, serviceArchived, processUp,
                     staleWriterRejected, failedDeliverySeen, duplicateDeliverySeen>>
 
 AckCommit ==
     /\ processUp /\ deliveryPhase = "Adopted"
     /\ deliveryEvent \in outbox /\ deliveryEvent \in adopted
-    /\ \A target \in Targets: serviceRevision[target] >= deliveryEvent.revision
+    /\ \A target \in Targets \ serviceArchived: serviceRevision[target] >= deliveryEvent.revision
     /\ acknowledged' = acknowledged \cup {deliveryEvent}
     /\ outbox' = outbox \ {deliveryEvent}
     /\ deliveryPhase' = "None" /\ deliveryEvent' = NoEvent
     /\ UNCHANGED <<sourceRevision, childRevision, lifecycle,
                     pendingOperation, pendingExpectedSource,
                     pendingExpectedChild, committed, adopted,
-                    serviceRevision, serviceLifecycle, serviceBusy,
+                    serviceRevision, serviceLifecycle, serviceBusy, serviceArchived,
                     processUp, staleWriterRejected, failedDeliverySeen,
                     duplicateDeliverySeen>>
 
@@ -179,7 +209,7 @@ DuplicateDelivery(event) ==
                     pendingOperation, pendingExpectedSource,
                     pendingExpectedChild, committed, outbox, adopted,
                     acknowledged, deliveryPhase, deliveryEvent, serviceBusy,
-                    processUp, staleWriterRejected, failedDeliverySeen,
+                    serviceArchived, processUp, staleWriterRejected, failedDeliverySeen,
                     serviceRevision, serviceLifecycle>>
 
 \* Crash after adoption but before the local ack forgets only the in-flight
@@ -192,7 +222,7 @@ Crash ==
                     pendingOperation, pendingExpectedSource,
                     pendingExpectedChild, committed, outbox, adopted,
                     acknowledged, serviceRevision, serviceLifecycle,
-                    serviceBusy, staleWriterRejected, failedDeliverySeen,
+                    serviceBusy, serviceArchived, staleWriterRejected, failedDeliverySeen,
                     duplicateDeliverySeen>>
 
 Restart ==
@@ -201,7 +231,7 @@ Restart ==
                     pendingOperation, pendingExpectedSource,
                     pendingExpectedChild, committed, outbox, adopted,
                     acknowledged, deliveryPhase, deliveryEvent,
-                    serviceRevision, serviceLifecycle, serviceBusy,
+                    serviceRevision, serviceLifecycle, serviceBusy, serviceArchived,
                     staleWriterRejected, failedDeliverySeen,
                     duplicateDeliverySeen>>
 
@@ -229,7 +259,9 @@ TypeOK == /\ sourceRevision \in 1..MaxRevision
           /\ deliveryEvent \in EventSet \cup {NoEvent}
           /\ serviceRevision \in [Targets -> 1..MaxRevision]
           /\ serviceLifecycle \in [Targets -> Lifecycles]
-          /\ serviceBusy \subseteq Targets /\ processUp \in BOOLEAN
+          /\ serviceBusy \subseteq Targets /\ serviceArchived \subseteq Targets
+          /\ serviceBusy \cap serviceArchived = {}
+          /\ processUp \in BOOLEAN
           /\ staleWriterRejected \in BOOLEAN /\ failedDeliverySeen \in BOOLEAN
           /\ duplicateDeliverySeen \in BOOLEAN
 
@@ -240,7 +272,8 @@ OutboxOnlyNamesCommittedFences == outbox \subseteq committed
 AcknowledgedOnlyNamesCommittedFences == acknowledged \subseteq committed
 AcknowledgedOnlyAfterAdoption == acknowledged \subseteq adopted
 AdoptionCoversEveryNamedFence ==
-    \A event \in adopted, target \in Targets: event.revision <= serviceRevision[target]
+    \A event \in adopted, target \in Targets \ serviceArchived:
+        event.revision <= serviceRevision[target]
 InFlightDeliveryIsDurable ==
     deliveryPhase \in {"Attempted", "Adopted"} => deliveryEvent \in outbox
 ServiceNeverRunsAheadOfTruth == \A target \in Targets: serviceRevision[target] <= sourceRevision
@@ -260,13 +293,13 @@ RolloutSafety ==
 
 Spec == Init /\ [][Next]_vars
 
-\* Conditional progress: the process and every target eventually stay available.
-\* Intermittent availability alone need not overlap delivery; it is insufficient.
-\* Under that explicit environmental assumption,
-\* and commit/delivery/adoption/ack work that remains enabled is retried fairly.
+AdoptAnyTarget(target) == AdoptTarget(target) \/ AdoptClaimedTarget(target)
+
+\* Conditional progress: the process eventually stays up and every non-archived
+\* target eventually settles so both updates and revocations can complete.
 FairSpec ==
     /\ Spec
-    /\ <>[](processUp /\ serviceBusy = {})
+    /\ <>[](processUp /\ (serviceBusy \ serviceArchived = {}))
     /\ WF_vars(Restart)
     /\ SF_vars(Commit)
     /\ SF_vars(RejectStaleWriter)
@@ -276,9 +309,50 @@ FairSpec ==
     /\ SF_vars(AdoptDelivery)
     /\ SF_vars(AckCommit)
 
+\* Dedicated liveness check proving that hot Update rotations converge even
+\* when target 1 stays permanently busy (never transitions to Idle) and target 2
+\* may be archived at any time without ever adopting the latest revision.
+BusyUpdateInit ==
+    /\ sourceRevision = 1 /\ childRevision = 1
+    /\ lifecycle = "Active" /\ pendingOperation = "None"
+    /\ pendingExpectedSource = 1 /\ pendingExpectedChild = 1
+    /\ committed = {} /\ outbox = {} /\ adopted = {} /\ acknowledged = {}
+    /\ deliveryPhase = "None" /\ deliveryEvent = NoEvent
+    /\ serviceRevision = [t \in Targets |-> 1] /\ serviceLifecycle = [t \in Targets |-> "Active"]
+    /\ serviceBusy = {1} /\ serviceArchived = {} /\ processUp = TRUE
+    /\ staleWriterRejected = FALSE /\ failedDeliverySeen = FALSE
+    /\ duplicateDeliverySeen = FALSE
+
+BeginUpdate ==
+    \E source \in 1..MaxRevision, child \in 1..MaxRevision:
+        Begin("Update", source, child)
+
+BusyUpdateNext ==
+    \/ BeginUpdate \/ Commit \/ RejectStaleWriter
+    \/ (\E target \in Targets: ArchiveSession(target))
+    \/ AdoptClaimedTarget(1)
+    \/ AdoptTarget(2)
+    \/ AttemptAny \/ DeliveryFailed \/ AdoptDelivery \/ AckCommit
+    \/ DuplicateAny
+
+BusyOrArchivedUpdateSpec ==
+    /\ BusyUpdateInit /\ [][BusyUpdateNext]_vars
+    /\ SF_vars(Commit)
+    /\ SF_vars(RejectStaleWriter)
+    /\ SF_vars(AdoptClaimedTarget(1))
+    /\ SF_vars(AdoptTarget(2))
+    /\ SF_vars(AttemptAny)
+    /\ SF_vars(AdoptDelivery)
+    /\ SF_vars(AckCommit)
+
 \* Commit increases a revision bounded by MaxRevision, so only finitely many
 \* events can be added. Complete drain after every nonempty observation is
 \* equivalent to per-event eventual ACK under CompleteOutboxAccounting. This
 \* avoids one redundant temporal product graph for each possible event value.
 EveryCommittedEventEventuallyAcknowledged == outbox # {} ~> outbox = {}
+
+\* An archived Session never strands an uncommitted or pending rollout even if
+\* its last adopted revision stays behind the current credential revision.
+SessionArchivedNeverBlocksRollout ==
+    (\E t \in Targets: t \in serviceArchived /\ outbox # {}) ~> outbox = {}
 =====================================================================

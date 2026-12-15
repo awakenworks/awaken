@@ -1369,10 +1369,15 @@ async fn terminal_repository_publication_fixture(retained_terminal: bool, source
             .read_realization(session_id, |r| {
                 assert!(
                     matches!(
-                        r.environment().owner,
-                        crate::environment_owner::SessionEnvironmentOwner::Retiring(_)
+                        &r.environment().owner,
+                        crate::environment_owner::SessionEnvironmentOwner::Retiring(retiring)
+                            if matches!(
+                                &retiring.cause,
+                                crate::environment_owner::SessionEnvironmentRetirementCause::TerminalRepositoryPublication { effect_id }
+                                    if effect_id == &command.effect_id
+                            )
                     ),
-                    "P7 not Resident"
+                    "P7 rebound owner must be tagged with TerminalRepositoryPublication, not generic Terminal"
                 );
                 r.environment().owner.terminal_bound_environment().unwrap()
             })

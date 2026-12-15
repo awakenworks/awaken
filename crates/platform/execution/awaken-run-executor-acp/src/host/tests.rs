@@ -417,3 +417,114 @@ fn default_local_discovery_timeout_covers_cold_oauth_refresh_probes() {
         "cold OAuth login probes such as `agy models` need at least 20s"
     );
 }
+
+#[tokio::test]
+async fn host_capability_resolver_detects_and_records_inplace_adapter_upgrade() {
+    // Decision table (host in-place CLI upgrade without Worker restart):
+    //   H1: First refresh observes `agy 1.5.30` (mcp_http=true) -> 0 upgrades recorded.
+    //   H2: Host upgrades in-place to `agy 1.5.31` (adds session_list=true) ->
+    //       resolver refreshes without stale version cache and records 1 compatible upgrade.
+    //   H3: Host changes to `agy 2.0.0` (drops mcp_http=false) ->
+    //       resolver records 2nd upgrade marked `compatible_with_previous = false`.
+    use std::sync::Mutex;
+
+    struct ScriptedUpgradeDiscovery {
+        version: Mutex<String>,
+    }
+
+    #[async_trait]
+    impl AcpDiscovery for ScriptedUpgradeDiscovery {
+        async fn discover(&self, cli: &AcpCli) -> AcpHostObservation {
+            AcpHostObservation {
+                cli_id: cli.id.into(),
+                display_name: cli.display_name.into(),
+                detection: AcpDetectionState::Detected,
+                version: Some(self.version.lock().unwrap().clone()),
+                credential_state: Some(CredentialObservationState::Available),
+                reason_code: Some("acp_login_available".into()),
+                capability_state: None,
+                capability_fingerprint: None,
+                capability_reason_code: None,
+            }
+        }
+    }
+
+    struct ScriptedUpgradeNegotiator {
+        caps: Mutex<awaken_acp_contract::NegotiatedAcpCapabilities>,
+    }
+
+    #[async_trait]
+    impl AcpCapabilityNegotiator for ScriptedUpgradeNegotiator {
+        async fn negotiate_command(
+            &self,
+            _: &awaken_acp_contract::AcpCommand,
+            _: &Path,
+            _: Option<&str>,
+        ) -> Result<awaken_acp_contract::NegotiatedAcpCapabilities, String> {
+            Ok(self.caps.lock().unwrap().clone())
+        }
+    }
+
+    let clock = Arc::new(ManualClock::new(1_000));
+    let discovery = Arc::new(ScriptedUpgradeDiscovery {
+        version: Mutex::new("1.5.30".into()),
+    });
+    let base_caps = awaken_acp_contract::NegotiatedAcpCapabilities {
+        protocol_version: "1".into(),
+        load_session: true,
+        prompt_image: false,
+        prompt_audio: false,
+        prompt_embedded_context: false,
+        mcp_http: true,
+        mcp_sse: false,
+        session_list: false,
+        modes: vec![],
+        config_options: vec![],
+    };
+    let negotiator = Arc::new(ScriptedUpgradeNegotiator {
+        caps: Mutex::new(base_caps.clone()),
+    });
+    let resolver = AcpLocalCredentialResolver::from_bindings(discovery.clone(), [], clock.clone())
+        .unwrap()
+        .with_capability_commands(
+            negotiator.clone(),
+            BTreeMap::from([("agy".into(), AcpCommand::new(vec!["agy".into()]))]),
+            PathBuf::from("/tmp"),
+        );
+
+    // H1: initial observation 1.5.30
+    let first = resolver.capability_observations().await.unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].adapter_version(), "1.5.30");
+    assert!(resolver.recent_adapter_upgrades().is_empty());
+
+    // H2: in-place compatible upgrade to 1.5.31 (adds session_list)
+    clock.set(2_000);
+    *discovery.version.lock().unwrap() = "1.5.31".into();
+    let mut upgraded_caps = base_caps.clone();
+    upgraded_caps.session_list = true;
+    *negotiator.caps.lock().unwrap() = upgraded_caps;
+    let second = resolver.capability_observations().await.unwrap();
+    assert_eq!(second[0].adapter_version(), "1.5.31");
+    let upgrades = resolver.recent_adapter_upgrades();
+    assert_eq!(upgrades.len(), 1);
+    assert_eq!(upgrades[0].backend_ref, "acp:agy");
+    assert_eq!(upgrades[0].previous_version, "1.5.30");
+    assert_eq!(upgrades[0].current_version, "1.5.31");
+    assert!(upgrades[0].compatible_with_previous);
+    assert_eq!(upgrades[0].observed_at_ms, 2_000);
+
+    // H3: incompatible regression 2.0.0 (drops mcp_http)
+    clock.set(3_000);
+    *discovery.version.lock().unwrap() = "2.0.0".into();
+    let mut regressed_caps = base_caps;
+    regressed_caps.mcp_http = false;
+    *negotiator.caps.lock().unwrap() = regressed_caps;
+    let third = resolver.capability_observations().await.unwrap();
+    assert_eq!(third[0].adapter_version(), "2.0.0");
+    let upgrades = resolver.recent_adapter_upgrades();
+    assert_eq!(upgrades.len(), 2);
+    assert_eq!(upgrades[1].previous_version, "1.5.31");
+    assert_eq!(upgrades[1].current_version, "2.0.0");
+    assert!(!upgrades[1].compatible_with_previous);
+}

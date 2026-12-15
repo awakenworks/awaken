@@ -216,6 +216,7 @@ fn an_empty_fleet_is_not_ready_and_names_every_requirement() {
             ready_workers: 0,
             total_workers: 0,
             missing_capabilities: vec!["coding".to_owned()],
+            acp_diagnostics: Vec::new(),
         }
     );
 }

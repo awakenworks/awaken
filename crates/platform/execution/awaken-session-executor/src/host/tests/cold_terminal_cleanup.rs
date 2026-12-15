@@ -1463,6 +1463,486 @@ async fn coordinated_thread_archive_uses_disposition_and_dispatch_as_one_recover
         .expect("A4/E4 one replay converges after raced work settles");
 }
 
+#[tokio::test]
+async fn revoked_session_terminal_repository_publication_converges_through_prepare_and_dispose() {
+    // Regression for Bug 2 (`b80b6a12` infinite cold-cleanup loop):
+    // Cause/effect chain:
+    //   C1: Resident Session Environment (epoch=1) with a read-write Repository
+    //       binding and a committed branch ready to publish.
+    //   C2: Renewal receives Retired -> Worker revokes local realization
+    //       (`authority = Closed(Some(epoch=1))`, `owner = Retiring(RealizationRevocation)`).
+    //   C3: Session archives with a `SessionRepositoryPublicationIntent` whose
+    //       `effect_id` (`session-repository-publication-effect-v1`) differs
+    //       from the subsequent `SessionCleanupCommand.effect_id`
+    //       (`session-terminal-cleanup-thread-v1`).
+    //   C4: First cold sweep offers closed `epoch=1` (must fail closed without
+    //       corrupting the Retiring owner); next sweep offers successor `epoch=2`.
+    // Effects:
+    //   E1: `TerminalRepositoryPublication` rebinds the revoked owner under
+    //       `TerminalRepositoryPublication { effect_id }`, pushes the exact Git
+    //       commit to the bare remote, and records its receipt.
+    //   E2: Immediately in the SAME driver loop, `prepare_terminal_cleanup_effect`
+    //       takes over with `Terminal { effect_id: cleanup_id }` without
+    //       hitting `"lower-priority Session Environment retirement cannot
+    //       replace its in-flight cause"`.
+    //   E3: `dispose_terminal_cleanup_effect` disposes the physical sandbox and
+    //       terminal cleanup converges to `Completed` in ONE sweep; a subsequent
+    //       sweep performs zero work (no infinite revision/log loop).
+    use awaken_provisioning_contract::RepositoryPublicationExpectation;
+    use awaken_resource_contract::{
+        BindingId, ClonePolicy, ConfigVersion, RepositoryConfigVersion, RepositoryId,
+        ResourceAccess,
+    };
+    use awaken_session_configuration_contract::resource::{
+        ResolvedInput, ResolvedInputSource, ResolvedSessionResources, SessionResourceManifest,
+    };
+    use awaken_session_environment::{
+        SandboxEnvironmentProvider,
+        test_support::{FakeContainerProvider, FakeHandExecutorFactory},
+    };
+    use std::sync::atomic::Ordering;
+
+    let initial_branch = "main".to_string();
+    let remote_url = "https://example.invalid/org/repo.git".to_string();
+    let expected_commit = "a".repeat(40);
+
+    struct RepoCapableFakeContainerProvider(Arc<FakeContainerProvider>);
+
+    #[async_trait::async_trait]
+    impl awaken_provisioning_contract::SandboxReadiness for RepoCapableFakeContainerProvider {
+        fn supports_resident_quiescence(&self) -> bool {
+            self.0.supports_resident_quiescence()
+        }
+        fn capabilities(&self) -> awaken_provisioning_contract::SandboxCapabilities {
+            let mut caps = self.0.capabilities();
+            caps.control_services
+                .insert(awaken_sandbox_control::SandboxControlServiceKind::RepositoryGitCredential);
+            caps
+        }
+        fn checkpoint_formats(&self) -> Vec<String> {
+            self.0.checkpoint_formats()
+        }
+        async fn probe_ready(&self) -> Result<(), awaken_provisioning_contract::SandboxError> {
+            self.0.probe_ready().await
+        }
+    }
+
+    impl awaken_provisioning_contract::SandboxInstallation for RepoCapableFakeContainerProvider {
+        fn install_memory_mounter(
+            &self,
+            mounter: Arc<dyn awaken_provisioning_contract::MemoryMounter>,
+        ) {
+            self.0.install_memory_mounter(mounter);
+        }
+        fn install_secret_broker(
+            &self,
+            broker: Arc<dyn awaken_provisioning_contract::SecretBroker>,
+        ) {
+            self.0.install_secret_broker(broker);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl awaken_provisioning_contract::SandboxProvider for RepoCapableFakeContainerProvider {
+        type Environment = dyn awaken_provisioning_contract::SessionSandbox;
+        fn restoration(
+            &self,
+        ) -> awaken_provisioning_contract::SandboxRestoration<
+            '_,
+            Arc<dyn awaken_provisioning_contract::SessionSandbox>,
+        > {
+            self.0.restoration()
+        }
+        async fn prewarm_images(
+            &self,
+            specs: &[awaken_provisioning_contract::SandboxSpec],
+        ) -> Result<(), awaken_provisioning_contract::SandboxError> {
+            self.0.prewarm_images(specs).await
+        }
+        fn adoption_layout(
+            &self,
+            handle: &awaken_provisioning_contract::SandboxHandle,
+        ) -> Result<
+            awaken_provisioning_contract::SandboxAdoptionLayout,
+            awaken_provisioning_contract::SandboxError,
+        > {
+            self.0.adoption_layout(handle)
+        }
+        fn validate_closed_observation(
+            &self,
+            handle: &awaken_provisioning_contract::SandboxHandle,
+            observation: &awaken_provisioning_contract::SandboxObservation,
+        ) -> Result<(), awaken_provisioning_contract::SandboxError> {
+            self.0.validate_closed_observation(handle, observation)
+        }
+        fn claim_for_effect<'a>(
+            &'a self,
+            spec: &'a awaken_provisioning_contract::SandboxSpec,
+            effect: awaken_provisioning_contract::SandboxEffect<'a>,
+            intent: awaken_provisioning_contract::SandboxRealizationIntent,
+        ) -> awaken_provisioning_contract::ClaimedEffect<
+            'a,
+            Arc<dyn awaken_provisioning_contract::SessionSandbox>,
+        > {
+            self.0.claim_for_effect(spec, effect, intent)
+        }
+        async fn observe(
+            &self,
+            adoption: awaken_provisioning_contract::SandboxAdoption<'_>,
+            basis: awaken_provisioning_contract::SandboxObservationBasis<'_>,
+        ) -> Result<
+            awaken_provisioning_contract::SandboxObservation,
+            awaken_provisioning_contract::SandboxError,
+        > {
+            self.0.observe(adoption, basis).await
+        }
+        async fn adopt_for_effect(
+            &self,
+            adoption: awaken_provisioning_contract::SandboxAdoption<'_>,
+            effect: awaken_provisioning_contract::SandboxEffect<'_>,
+        ) -> Result<
+            Arc<dyn awaken_provisioning_contract::SessionSandbox>,
+            awaken_provisioning_contract::SandboxError,
+        > {
+            self.0.adopt_for_effect(adoption, effect).await
+        }
+        async fn prepare_terminal_for_effect(
+            &self,
+            spec: &awaken_provisioning_contract::SandboxSpec,
+            handle: Option<&awaken_provisioning_contract::SandboxHandle>,
+            expected_effect_fence: Option<&awaken_provisioning_contract::SandboxEffectFence>,
+            terminal_effect_fence: &awaken_provisioning_contract::SandboxEffectFence,
+            authority: &dyn awaken_provisioning_contract::CurrentExecutionAuthority,
+        ) -> Result<
+            Option<Arc<dyn awaken_provisioning_contract::SessionSandbox>>,
+            awaken_provisioning_contract::SandboxError,
+        > {
+            self.0
+                .prepare_terminal_for_effect(
+                    spec,
+                    handle,
+                    expected_effect_fence,
+                    terminal_effect_fence,
+                    authority,
+                )
+                .await
+        }
+    }
+
+    let session_id = "session-container";
+    let control = Arc::new(RemoteTerminalCleanupControl::default());
+    let fake = Arc::new(FakeContainerProvider::default());
+    *fake.observation.lock() = Some(Ok(awaken_provisioning_contract::SandboxObservation::Ready));
+    fake.shared
+        .lock()
+        .insert("__allow_prepare_disposal".into(), Vec::new());
+    let provider = SandboxEnvironmentProvider::container(
+        Arc::new(RepoCapableFakeContainerProvider(fake.clone())),
+        Vec::new(),
+        Arc::new(FakeHandExecutorFactory),
+        "awaken-sandbox",
+    )
+    .into_provider_roles();
+    let host = crate::host::with_test_resource_validation(
+        crate::SessionExecutorBuilder::ephemeral(Arc::new(OkModel), "stub")
+            .await
+            .with_session_environment_provider(provider.clone(), None)
+            .with_session_realization_control(control.clone())
+            .with_authority(
+                crate::UpstreamAuthority::default().with_terminal_cleanup_control(control.clone()),
+            ),
+    )
+    .build()
+    .expect("validated Host dependencies");
+
+    let repo_input = ResolvedInput {
+        created_at_unix_ms: Some(1_000),
+        updated_at_unix_ms: Some(1_000),
+        binding_id: BindingId::new("repo-binding"),
+        source: ResolvedInputSource::Repository {
+            repository_id: RepositoryId::new("repo-1"),
+            config: RepositoryConfigVersion {
+                repository_id: RepositoryId::new("repo-1"),
+                version: ConfigVersion::INITIAL,
+                remote_url: remote_url.clone(),
+                credential_binding: None,
+                initial_branch: Some(initial_branch.clone()),
+                initial_commit: None,
+                clone_policy: ClonePolicy::default(),
+            },
+            credential: None,
+        },
+        mount_path: "/workspace/repository".into(),
+        access: ResourceAccess::ReadWrite,
+        instructions: None,
+    };
+    let resolved_resources =
+        ResolvedSessionResources::try_new(vec![repo_input.clone()], Vec::new())
+            .expect("valid repository resource");
+    let mut projection = remote_terminal_cleanup_projection();
+    projection.resource_revision = 1;
+    projection.resources = resolved_resources.clone();
+    projection.previous_resource_manifest = Some(SessionResourceManifest::at_revision(
+        &projection.workspace_id,
+        1,
+        resolved_resources.clone(),
+    ));
+
+    let epoch1 = crate::session_resource::SessionRealizationLease {
+        owner: "remote-worker".into(),
+        runtime_incarnation: "remote-worker:incarnation".into(),
+        epoch: 1,
+        expires_at_unix_ms: awaken_session_realization::test_support::wall_clock_now_ms() + 60_000,
+    };
+    awaken_session_execution_contract::RealizationRuntime::install_session_projection(
+        &*host.run_assembly,
+        session_id,
+        projection.clone(),
+        awaken_session_execution_contract::SessionProjectionInstallMode::Realization {
+            lease: awaken_session_realization::test_support::test_observed_lease(epoch1.clone()),
+            prepare_session: true,
+        },
+    )
+    .await
+    .expect("C1 install initial projection under epoch 1");
+
+    let create_fence = epoch1
+        .sandbox_effect_fence("bug2-create")
+        .expect("create fence");
+    let environment = Arc::new(
+        host.realization_executor
+            .environments()
+            .create_session_environment(
+                host.realization_executor.peers(),
+                &provider,
+                &host.realization_executor.sandbox_spec(session_id),
+            )
+            .await
+            .expect("C1 create container sandbox environment"),
+    );
+    let binding = serde_json::to_string(&environment.lifecycle().handle()).expect("encode handle");
+    let environment_generation = awaken_session_contract::SandboxGeneration::new(
+        &awaken_session_types::SessionId::from(session_id),
+        epoch1.epoch,
+        epoch1.expires_at_unix_ms,
+        "bug2-environment",
+        "bug2-image",
+    );
+    let environment_effect_id = create_fence.operation_id().to_owned();
+    projection.revision.0 += 1;
+    projection.environment = awaken_session_contract::SessionEnvironmentState::Resident {
+        binding,
+        effect_id: Some(environment_effect_id.clone()),
+        generation: Some(environment_generation.clone()),
+        idle_since_unix_ms: None,
+    };
+    let candidate = host
+        .realization_executor
+        .environments()
+        .begin_session_environment_preparation(
+            host.realization_executor.peers(),
+            session_id,
+            environment.clone(),
+            None,
+        )
+        .expect("retain candidate");
+    host.run_assembly
+        .install_session_environment_owner_projection(
+            session_id,
+            &projection.workspace_id,
+            &projection.environment,
+        )
+        .expect("project durable environment identity");
+    host.realization_executor
+        .environments()
+        .publish_prepared_session_environment(
+            session_id,
+            &candidate,
+            crate::environment_owner::BoundSessionEnvironmentIdentity::Durable {
+                effect_id: environment_effect_id,
+                generation: environment_generation,
+            },
+        )
+        .expect("publish resident environment");
+
+    // C2: Revoke epoch 1 (simulating `Retired` on lease renewal).
+    assert!(
+        host.run_assembly
+            .revoke_session_realization(session_id, None)
+            .await
+            .expect("revoke epoch 1 realization"),
+        "C2 revocation transitions owner to Retiring(RealizationRevocation)"
+    );
+    assert!(
+        host.run_assembly
+            .installed_sessions
+            .realizations()
+            .read_realization(session_id, |r| {
+                matches!(
+                    &r.environment().owner,
+                    crate::environment_owner::SessionEnvironmentOwner::Retiring(retiring)
+                        if retiring.cause
+                            == crate::environment_owner::SessionEnvironmentRetirementCause::RealizationRevocation
+                )
+            })
+            .unwrap()
+            .unwrap(),
+        "C2 owner is Retiring(RealizationRevocation)"
+    );
+
+    // C3: Build archived Session with RepositoryPublicationIntent.
+    let publication_intent = awaken_session_contract::SessionRepositoryPublicationIntent {
+        input: repo_input,
+        expectation: RepositoryPublicationExpectation {
+            branch: "awf/bug2-fix".into(),
+            commit: expected_commit.clone(),
+            expected_prior_commit: None,
+        },
+    };
+    let build_terminal_session = |lease: crate::session_resource::SessionRealizationLease| {
+        let mut s = terminal_test_session(
+            session_id,
+            &projection,
+            lease,
+            std::iter::empty(),
+            Some(publication_intent.clone()),
+        );
+        s.resources.revision = 1;
+        s
+    };
+
+    // C4a: Stale closed epoch 1 offered by cold sweep must fail closed without
+    // corrupting the Retiring(RealizationRevocation) owner.
+    let stale_assignment = awaken_session_execution_contract::SessionTerminalCleanupAssignment {
+        environment_creation_not_attempted: false,
+        session_id: session_id.into(),
+        projection: projection.clone(),
+        authority: awaken_session_realization::test_support::test_lease_receipt(epoch1.clone()),
+    };
+    control
+        .assignments
+        .lock()
+        .unwrap()
+        .push_back(stale_assignment);
+    *control.session.lock().unwrap() = Some(build_terminal_session(epoch1.clone()));
+    let target1 = awaken_session_execution_contract::SessionRealizationTarget {
+        owner: epoch1.owner.clone(),
+        runtime_incarnation: epoch1.runtime_incarnation.clone(),
+        lease_expires_at_unix_ms: epoch1.expires_at_unix_ms,
+        reassign_existing_lease: false,
+    };
+    let closed_err = host
+        .run_assembly
+        .recover_terminal_cleanup_assignments(target1)
+        .await
+        .expect_err("C4a closed epoch 1 cannot be reopened");
+    assert!(
+        closed_err
+            .message
+            .contains("Session realization time proof is not current"),
+        "C4a expected closed-proof rejection, got: {}",
+        closed_err.message
+    );
+
+    // C4b: Successor epoch 2 granted -> ONE sweep must publish repo, prepare
+    // cleanup (taking over from TerminalRepositoryPublication), dispose
+    // sandbox, and reach Completed without hitting lower-priority error.
+    let epoch2 = crate::session_resource::SessionRealizationLease {
+        epoch: 2,
+        expires_at_unix_ms: awaken_session_realization::test_support::wall_clock_now_ms() + 60_000,
+        ..epoch1
+    };
+    let assignment2 = awaken_session_execution_contract::SessionTerminalCleanupAssignment {
+        environment_creation_not_attempted: false,
+        session_id: session_id.into(),
+        projection: projection.clone(),
+        authority: awaken_session_realization::test_support::test_lease_receipt(epoch2.clone()),
+    };
+    control.assignments.lock().unwrap().push_back(assignment2);
+    *control.session.lock().unwrap() = Some(build_terminal_session(epoch2.clone()));
+    let target2 = awaken_session_execution_contract::SessionRealizationTarget {
+        owner: epoch2.owner.clone(),
+        runtime_incarnation: epoch2.runtime_incarnation.clone(),
+        lease_expires_at_unix_ms: epoch2.expires_at_unix_ms,
+        reassign_existing_lease: false,
+    };
+    let recovered = host
+        .run_assembly
+        .recover_terminal_cleanup_assignments(target2.clone())
+        .await
+        .expect("E1+E2+E3 epoch 2 sweep must converge through publication, prepare, and dispose");
+    assert_eq!(recovered, 1, "E3 converged in a single sweep");
+
+    // E1: Publication receipt recorded with exact expected commit/branch.
+    {
+        let receipts = control.publication_receipts.lock().unwrap();
+        assert_eq!(receipts.len(), 1, "E1 publication receipt recorded");
+        assert_eq!(
+            receipts[0].effect_receipt.branch, "awf/bug2-fix",
+            "E1 published branch"
+        );
+        assert_eq!(
+            receipts[0].effect_receipt.commit, expected_commit,
+            "E1 published commit"
+        );
+    }
+    assert_eq!(
+        control.preparations.lock().unwrap().len(),
+        1,
+        "E2 terminal preparation recorded after repository publication"
+    );
+    assert_eq!(
+        control.disposals.lock().unwrap().len(),
+        1,
+        "E3 terminal disposal recorded"
+    );
+    // E2+E3: Terminal cleanup reached Completed and physical sandbox is disposed.
+    assert!(
+        control
+            .session
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .terminal_cleanup
+            .is_completed(),
+        "E2+E3 terminal cleanup is Completed"
+    );
+    assert_eq!(
+        fake.disposals.load(Ordering::SeqCst),
+        1,
+        "E3 physical container sandbox disposed exactly once"
+    );
+    assert!(
+        !host.run_assembly.installed_sessions.contains(session_id),
+        "E3 local projection retired after Completed"
+    );
+    // Steady-state Liveness: next sweeps find zero pending assignments and
+    // leave the terminal Session revision completely unchanged (zero growth).
+    let settled_revision = control.session.lock().unwrap().as_ref().unwrap().revision;
+    let settled_events = control.events.lock().unwrap().len();
+    for _ in 0..3 {
+        assert_eq!(
+            host.run_assembly
+                .recover_terminal_cleanup_assignments(target2.clone())
+                .await
+                .expect("steady-state sweep"),
+            0,
+            "E3 no infinite loop after completion"
+        );
+    }
+    assert_eq!(
+        control.session.lock().unwrap().as_ref().unwrap().revision,
+        settled_revision,
+        "E3 steady-state revision must not grow after terminal cleanup completes"
+    );
+    assert_eq!(
+        control.events.lock().unwrap().len(),
+        settled_events,
+        "E3 no spurious terminal cleanup control traffic after completion"
+    );
+}
+
 use awaken_dispatch_contract::{
     DispatchAdministration as _, DispatchClaims as _, DispatchEnqueue as _, DispatchReads as _,
     DispatchSettlement as _,

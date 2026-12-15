@@ -466,6 +466,203 @@ fn hash_value(hash: &mut Sha256, value: &str) {
     hash.update(value.as_bytes());
 }
 
+const CAPABILITY_PROFILE_TOKEN_PREFIX: &str = "acp-cap-v1:";
+
+/// Structured, version-independent ACP protocol capability requirement.
+///
+/// Decouples scheduling and new-session handshake compatibility from
+/// `adapter_version` (both host CLI patch versions such as `1.5.30 -> 1.5.31`
+/// and container image tags such as `container-image:v1 -> v2`) while strictly
+/// enforcing `protocol_version` equality and monotone capability supersets:
+/// an upgraded Worker that retains every required capability flag (and may
+/// add new ones) stays compatible, whereas removing a required flag or
+/// changing `protocol_version` fails closed.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct AcpCapabilityRequirement {
+    pub adapter_id: String,
+    pub protocol_version: String,
+    pub load_session: bool,
+    pub prompt_image: bool,
+    pub prompt_audio: bool,
+    pub prompt_embedded_context: bool,
+    pub mcp_http: bool,
+    pub mcp_sse: bool,
+    pub session_list: bool,
+}
+
+impl AcpCapabilityRequirement {
+    #[must_use]
+    pub fn from_negotiated(
+        adapter_id: impl Into<String>,
+        capabilities: &NegotiatedAcpCapabilities,
+    ) -> Self {
+        Self {
+            adapter_id: adapter_id.into(),
+            protocol_version: capabilities.protocol_version.clone(),
+            load_session: capabilities.load_session,
+            prompt_image: capabilities.prompt_image,
+            prompt_audio: capabilities.prompt_audio,
+            prompt_embedded_context: capabilities.prompt_embedded_context,
+            mcp_http: capabilities.mcp_http,
+            mcp_sse: capabilities.mcp_sse,
+            session_list: capabilities.session_list,
+        }
+    }
+
+    #[must_use]
+    pub fn flags_mask(&self) -> u8 {
+        u8::from(self.load_session)
+            | (u8::from(self.prompt_image) << 1)
+            | (u8::from(self.prompt_audio) << 2)
+            | (u8::from(self.prompt_embedded_context) << 3)
+            | (u8::from(self.mcp_http) << 4)
+            | (u8::from(self.mcp_sse) << 5)
+            | (u8::from(self.session_list) << 6)
+    }
+
+    #[must_use]
+    pub fn from_mask(adapter_id: String, protocol_version: String, mask: u8) -> Option<Self> {
+        if adapter_id.is_empty()
+            || adapter_id.trim() != adapter_id
+            || adapter_id.contains(':')
+            || protocol_version.is_empty()
+            || protocol_version.trim() != protocol_version
+            || (mask & !0x7f) != 0
+        {
+            return None;
+        }
+        Some(Self {
+            adapter_id,
+            protocol_version,
+            load_session: (mask & (1 << 0)) != 0,
+            prompt_image: (mask & (1 << 1)) != 0,
+            prompt_audio: (mask & (1 << 2)) != 0,
+            prompt_embedded_context: (mask & (1 << 3)) != 0,
+            mcp_http: (mask & (1 << 4)) != 0,
+            mcp_sse: (mask & (1 << 5)) != 0,
+            session_list: (mask & (1 << 6)) != 0,
+        })
+    }
+
+    /// Encode this requirement into its canonical wire token (`acp-cap-v1:...`).
+    #[must_use]
+    pub fn to_token(&self) -> String {
+        format!(
+            "{CAPABILITY_PROFILE_TOKEN_PREFIX}{}:{:02x}:{}",
+            self.adapter_id,
+            self.flags_mask(),
+            self.protocol_version
+        )
+    }
+
+    /// Whether a live negotiated capability set satisfies every requirement
+    /// (exact `protocol_version` + monotone superset of required flags).
+    #[must_use]
+    pub fn is_satisfied_by(&self, offered: &NegotiatedAcpCapabilities) -> bool {
+        offered.protocol_version == self.protocol_version
+            && (!self.load_session || offered.load_session)
+            && (!self.prompt_image || offered.prompt_image)
+            && (!self.prompt_audio || offered.prompt_audio)
+            && (!self.prompt_embedded_context || offered.prompt_embedded_context)
+            && (!self.mcp_http || offered.mcp_http)
+            && (!self.mcp_sse || offered.mcp_sse)
+            && (!self.session_list || offered.session_list)
+    }
+
+    /// Named capability gaps explaining why `offered` fails `is_satisfied_by`.
+    #[must_use]
+    pub fn missing_capabilities(&self, offered: &NegotiatedAcpCapabilities) -> Vec<String> {
+        let mut missing = Vec::new();
+        if offered.protocol_version != self.protocol_version {
+            missing.push(format!(
+                "protocol_version(required={},offered={})",
+                self.protocol_version, offered.protocol_version
+            ));
+        }
+        for (required, actual, name) in [
+            (self.load_session, offered.load_session, "load_session"),
+            (self.prompt_image, offered.prompt_image, "prompt_image"),
+            (self.prompt_audio, offered.prompt_audio, "prompt_audio"),
+            (
+                self.prompt_embedded_context,
+                offered.prompt_embedded_context,
+                "prompt_embedded_context",
+            ),
+            (self.mcp_http, offered.mcp_http, "mcp_http"),
+            (self.mcp_sse, offered.mcp_sse, "mcp_sse"),
+            (self.session_list, offered.session_list, "session_list"),
+        ] {
+            if required && !actual {
+                missing.push(name.to_string());
+            }
+        }
+        missing
+    }
+
+    /// Named capabilities monotonically added by `offered` relative to `self`.
+    #[must_use]
+    pub fn added_capabilities(&self, offered: &NegotiatedAcpCapabilities) -> Vec<&'static str> {
+        let mut added = Vec::new();
+        for (required, actual, name) in [
+            (self.load_session, offered.load_session, "load_session"),
+            (self.prompt_image, offered.prompt_image, "prompt_image"),
+            (self.prompt_audio, offered.prompt_audio, "prompt_audio"),
+            (
+                self.prompt_embedded_context,
+                offered.prompt_embedded_context,
+                "prompt_embedded_context",
+            ),
+            (self.mcp_http, offered.mcp_http, "mcp_http"),
+            (self.mcp_sse, offered.mcp_sse, "mcp_sse"),
+            (self.session_list, offered.session_list, "session_list"),
+        ] {
+            if !required && actual {
+                added.push(name);
+            }
+        }
+        added
+    }
+
+    /// Intersect two requirements with identical adapter and protocol version
+    /// (used for multi-Worker rolling upgrades so published capabilities are
+    /// guaranteed satisfied by every live Worker in the fleet).
+    #[must_use]
+    pub fn intersect(&self, other: &Self) -> Option<Self> {
+        if self.adapter_id != other.adapter_id || self.protocol_version != other.protocol_version {
+            return None;
+        }
+        Self::from_mask(
+            self.adapter_id.clone(),
+            self.protocol_version.clone(),
+            self.flags_mask() & other.flags_mask(),
+        )
+    }
+}
+
+/// Canonical version-free capability profile token shared by publication,
+/// placement, and new-session handshake admission.
+#[must_use]
+pub fn capability_profile_token(
+    adapter_id: &str,
+    capabilities: &NegotiatedAcpCapabilities,
+) -> String {
+    AcpCapabilityRequirement::from_negotiated(adapter_id, capabilities).to_token()
+}
+
+/// Parse a canonical version-free capability profile token (`acp-cap-v1:...`).
+/// Returns `None` for legacy opaque SHA-256 fingerprints or malformed inputs.
+#[must_use]
+pub fn parse_capability_profile_token(token: &str) -> Option<AcpCapabilityRequirement> {
+    let body = token.strip_prefix(CAPABILITY_PROFILE_TOKEN_PREFIX)?;
+    let (adapter_id, rest) = body.split_once(':')?;
+    let (mask_hex, protocol_version) = rest.split_once(':')?;
+    if mask_hex.len() != 2 || !mask_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mask = u8::from_str_radix(mask_hex, 16).ok()?;
+    AcpCapabilityRequirement::from_mask(adapter_id.to_owned(), protocol_version.to_owned(), mask)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -740,5 +937,64 @@ mod exhaustive {
                 present && verified
             );
         }
+    }
+
+    #[test]
+    fn capability_profile_token_decouples_version_and_enforces_monotone_subset() {
+        let caps = NegotiatedAcpCapabilities {
+            protocol_version: "1".into(),
+            load_session: true,
+            prompt_image: true,
+            prompt_audio: false,
+            prompt_embedded_context: true,
+            mcp_http: true,
+            mcp_sse: false,
+            session_list: true,
+            modes: Vec::new(),
+            config_options: Vec::new(),
+        };
+        let req = AcpCapabilityRequirement::from_negotiated("agy", &caps);
+        let token = capability_profile_token("agy", &caps);
+        assert!(token.starts_with("acp-cap-v1:agy:"));
+        assert_eq!(parse_capability_profile_token(&token), Some(req.clone()));
+        assert_eq!(
+            parse_capability_profile_token(&capability_fingerprint("agy", "1.5.30", &caps)),
+            None,
+            "legacy opaque SHA-256 fingerprints stay distinct from structured capability tokens"
+        );
+        assert!(req.is_satisfied_by(&caps));
+        assert!(req.missing_capabilities(&caps).is_empty());
+
+        // Monotone superset (e.g. agy 1.5.31 adds prompt_audio + mcp_sse) is admitted.
+        let mut upgraded = caps.clone();
+        upgraded.prompt_audio = true;
+        upgraded.mcp_sse = true;
+        assert!(req.is_satisfied_by(&upgraded));
+        assert_eq!(
+            req.added_capabilities(&upgraded),
+            vec!["prompt_audio", "mcp_sse"]
+        );
+
+        // Dropping a required capability fails closed with exact missing flag name.
+        let mut regressed = caps.clone();
+        regressed.mcp_http = false;
+        assert!(!req.is_satisfied_by(&regressed));
+        assert_eq!(req.missing_capabilities(&regressed), vec!["mcp_http"]);
+
+        // Changing protocol_version fails closed.
+        let mut next_proto = caps.clone();
+        next_proto.protocol_version = "2".into();
+        assert!(!req.is_satisfied_by(&next_proto));
+        assert_eq!(
+            req.missing_capabilities(&next_proto),
+            vec!["protocol_version(required=1,offered=2)"]
+        );
+
+        // Rolling-upgrade intersection keeps only flags common to both Workers.
+        let req_a = AcpCapabilityRequirement::from_negotiated("agy", &caps);
+        let req_b = AcpCapabilityRequirement::from_negotiated("agy", &upgraded);
+        assert_eq!(req_a.intersect(&req_b), Some(req_a.clone()));
+        let req_proto2 = AcpCapabilityRequirement::from_negotiated("agy", &next_proto);
+        assert_eq!(req_a.intersect(&req_proto2), None);
     }
 }

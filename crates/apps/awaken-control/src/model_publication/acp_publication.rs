@@ -132,18 +132,30 @@ impl CatalogModelPublicationResolver {
                 reason: format!("Worker capability observations are unavailable: {error}"),
             }
         })?;
-        match awaken_worker_contract::select_verified_acp_capability(
+        match awaken_worker_contract::select_compatible_acp_capability(
             &snapshots,
             backend_ref,
             credential,
             now_ms,
         ) {
-            awaken_worker_contract::VerifiedAcpCapabilitySelection::Available(evidence) => Ok((
-                evidence.adapter_version,
-                evidence.fingerprint,
-                evidence.negotiated,
-            )),
-            awaken_worker_contract::VerifiedAcpCapabilitySelection::Unavailable => {
+            awaken_worker_contract::CompatibleAcpCapabilitySelection::Available(evidence) => {
+                if evidence.observed_adapter_versions.len() > 1 {
+                    tracing::info!(
+                        event = "acp_rolling_upgrade_publication_intersection",
+                        backend_ref,
+                        observed_adapter_versions = ?evidence.observed_adapter_versions,
+                        selected_adapter_version = %evidence.adapter_version,
+                        capability_token = %evidence.fingerprint,
+                        "Published ACP model across compatible Worker adapter versions"
+                    );
+                }
+                Ok((
+                    evidence.adapter_version,
+                    evidence.fingerprint,
+                    evidence.negotiated,
+                ))
+            }
+            awaken_worker_contract::CompatibleAcpCapabilitySelection::Unavailable => {
                 Err(PublicationResolutionError::CandidateUnavailable {
                     binding: candidate,
                     reason: format!(
@@ -151,7 +163,7 @@ impl CatalogModelPublicationResolver {
                     ),
                 })
             }
-            awaken_worker_contract::VerifiedAcpCapabilitySelection::Incompatible => {
+            awaken_worker_contract::CompatibleAcpCapabilitySelection::Incompatible => {
                 Err(PublicationResolutionError::CandidateUnavailable {
                     binding: candidate,
                     reason: format!(

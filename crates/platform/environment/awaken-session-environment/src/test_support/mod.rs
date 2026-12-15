@@ -426,9 +426,14 @@ impl SandboxControlServicePublisher for FakeContainer {
 impl pc::Sandbox for FakeContainer {
     async fn prepare_disposal_for_effect(
         &self,
-        _effect_fence: &pc::SandboxEffectFence,
-        _authority: &dyn pc::CurrentExecutionAuthority,
+        effect_fence: &pc::SandboxEffectFence,
+        authority: &dyn pc::CurrentExecutionAuthority,
     ) -> Result<pc::SandboxEffectFence, pc::SandboxError> {
+        if self.shared.lock().contains_key("__allow_prepare_disposal") {
+            return pc::with_current_sandbox_effect(effect_fence, authority, |_| {
+                Ok(effect_fence.clone())
+            });
+        }
         Err(pc::SandboxError::unsupported(
             "test double does not prepare disposal",
         ))

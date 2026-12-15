@@ -89,6 +89,36 @@ impl crate::terminal_effects::TerminalEffects {
             .unwrap_or(false))
     }
 
+    /// Read back an exact terminal owner retained behind either pre-cleanup
+    /// Repository publication or terminal Preparation so publication retries
+    /// reuse that exact Arc without reopening ordinary execution.
+    pub fn retained_terminal_publication_owner(
+        &self,
+        thread: &str,
+        environment: &Arc<crate::session_environment::SessionEnvironment>,
+    ) -> Result<bool, RealizationError> {
+        Ok(
+            self.sessions
+                .read_realization(thread, |r| match &r.environment().owner {
+                    SessionEnvironmentOwner::Retiring(retirement)
+                        if matches!(
+                        retirement.cause,
+                        SessionEnvironmentRetirementCause::Terminal { .. }
+                            | SessionEnvironmentRetirementCause::TerminalRepositoryPublication {
+                                ..
+                            }
+                    ) =>
+                    {
+                        let current = retirement.owned.environment();
+                        Arc::ptr_eq(&current, environment)
+                            && current.lifecycle().handle() == environment.lifecycle().handle()
+                    }
+                    _ => false,
+                })?
+                .unwrap_or(false),
+        )
+    }
+
     /// Lower the aggregate's durable preparation predecessor and current
     /// successor lease into the sole provider-neutral destructive authority.
     pub fn disposal_authorization(

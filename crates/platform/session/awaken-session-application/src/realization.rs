@@ -218,6 +218,9 @@ pub struct SessionRealizations {
     runtime_incarnation: String,
     realization_retry_budget: u32,
     local_realization_locks: Arc<LocalRealizationLocks>,
+    claimed_credential_preparer: awaken_sync::LeafRwLock<
+        Option<Arc<dyn awaken_session_execution_contract::ClaimedSessionCredentialPreparer>>,
+    >,
     session_preparation_cursors: tokio::sync::Mutex<
         std::collections::BTreeMap<
             String,
@@ -275,8 +278,24 @@ impl SessionRealizations {
             runtime_incarnation,
             realization_retry_budget,
             local_realization_locks: Arc::default(),
+            claimed_credential_preparer: awaken_sync::LeafRwLock::new(None),
             session_preparation_cursors: tokio::sync::Mutex::default(),
         }
+    }
+
+    /// Install the process-composed credential preparer executed under an
+    /// authenticated Dispatch claim before `begin_session_realization`.
+    pub fn set_claimed_credential_preparer(
+        &self,
+        preparer: Arc<dyn awaken_session_execution_contract::ClaimedSessionCredentialPreparer>,
+    ) {
+        *self.claimed_credential_preparer.write() = Some(preparer);
+    }
+
+    pub(super) fn claimed_credential_preparer(
+        &self,
+    ) -> Option<Arc<dyn awaken_session_execution_contract::ClaimedSessionCredentialPreparer>> {
+        self.claimed_credential_preparer.read().clone()
     }
 
     #[must_use]

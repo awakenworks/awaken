@@ -51,8 +51,8 @@ pub use credential_rollout_delivery::{
 };
 pub use session_credential_rollout::{
     ClaimedCredentialPreparationFailure, ClaimedCredentialPreparationProgress,
-    ClaimedCredentialRolloutAdoption, SessionCredentialRolloutAdoption,
-    SessionProjectionPublication,
+    ClaimedCredentialRolloutAdoption, ClaimedCredentialRolloutPreparer,
+    SessionCredentialRolloutAdoption, SessionProjectionPublication,
 };
 pub mod data_subject_boundary;
 mod execution_ports;

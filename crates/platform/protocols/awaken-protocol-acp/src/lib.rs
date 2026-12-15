@@ -403,6 +403,9 @@ pub struct TurnConfig<'a> {
     pub expected_runtime: Option<awaken_acp_contract::AcpSessionBinding>,
     /// Output: set only after all prompt-free setup has succeeded.
     pub verified_runtime: Option<awaken_acp_contract::AcpSessionBinding>,
+    /// Output: populated when Gate A admitted a compatible adapter version
+    /// upgrade or monotone capability expansion relative to the publication pin.
+    pub compatible_upgrade: Option<AcpCompatibleUpgradeObservation>,
     /// Per-step wall-clock bound for the prompt-free ACP handshake. This is not
     /// the turn/job deadline: it fences `initialize` (including optional auth),
     /// `session/new|load`, and every selected Session configuration step so a live
@@ -418,6 +421,17 @@ pub struct AcpCapabilityExpectation {
     pub adapter_id: String,
     pub adapter_version: String,
     pub fingerprint: String,
+}
+
+/// Audit observation populated when a live ACP handshake runs on a compatibly
+/// upgraded adapter version or monotone capability superset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcpCompatibleUpgradeObservation {
+    pub adapter_id: String,
+    pub pinned_adapter_version: String,
+    pub observed_adapter_version: Option<String>,
+    pub protocol_version: String,
+    pub added_capabilities: Vec<&'static str>,
 }
 
 impl<'a> TurnConfig<'a> {
@@ -443,6 +457,7 @@ impl<'a> TurnConfig<'a> {
             runtime_identity: None,
             expected_runtime: None,
             verified_runtime: None,
+            compatible_upgrade: None,
             handshake_step_deadline: std::time::Duration::from_secs(30),
             permission_settle_deadline: std::time::Duration::from_secs(5),
         }

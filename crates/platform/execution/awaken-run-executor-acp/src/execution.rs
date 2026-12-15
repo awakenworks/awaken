@@ -1014,6 +1014,17 @@ impl AcpRunExecutor {
             if let Some(verified) = config.verified_runtime.take() {
                 acp_runtime = Some(verified);
             }
+            if let Some(upgrade) = config.compatible_upgrade.take() {
+                tracing::info!(
+                    event = "acp_compatible_upgrade_observed",
+                    adapter_id = %upgrade.adapter_id,
+                    pinned_adapter_version = %upgrade.pinned_adapter_version,
+                    observed_adapter_version = upgrade.observed_adapter_version.as_deref().unwrap_or("unknown"),
+                    protocol_version = %upgrade.protocol_version,
+                    added_capabilities = ?upgrade.added_capabilities,
+                    "ACP adapter upgraded compatibly; execution continued without blocking"
+                );
+            }
             run_usage = run_usage.saturating_add(appender.usage);
             next_assistant_step = appender.next_assistant_step;
 
