@@ -181,6 +181,10 @@ def artifact_policy_errors(workflow):
     common = {'target/test-timings/', 'target/cargo-timings/', exclusion}
     owners = {
         'Retain native build and cache observations': common,
+        'Retain stage core evidence': common,
+        'Retain stage formal evidence': common,
+        'Retain stage cluster evidence': common,
+        'Retain stage e2e-web evidence': common | {'web/test-results/'},
         'Retain exact-SHA quality evidence': common | {'web/test-results/', 'scripts/ci/gate_record.json'},
     }
     errors = []
@@ -195,8 +199,8 @@ def artifact_policy_errors(workflow):
         actual = [path.strip() for path in actual]
         if set(actual) != expected or len(actual) != len(expected):
             errors.append(owner + ': retain raw evidence and exclude only benchmark debug payload')
-    for name in ('dependency_fetch', 'trusted_host_portability', 'full_quality'):
-        job = re.search(r'^  ' + name + r':\n(.*?)(?=^  [a-z_]+:|\Z)', workflow, re.MULTILINE | re.DOTALL)
+    for name in ('dependency_fetch', 'trusted_host_portability', 'quality_core', 'quality_formal', 'quality_cluster', 'quality_e2e_web', 'full_quality'):
+        job = re.search(r'^  ' + name + r':\n(.*?)(?=^  [a-z0-9_]+:|\Z)', workflow, re.MULTILINE | re.DOTALL)
         body = job[1] if job else ''
         begin = 'run: python3 scripts/ci/ci_performance.py begin --label ' + name + ' --github'
         finish = 'run: python3 scripts/ci/ci_performance.py finish --conclusion "${{ job.status }}"'

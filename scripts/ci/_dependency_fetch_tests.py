@@ -89,7 +89,7 @@ class DependencyFetchTests(unittest.TestCase):
         setup = ('      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6\n'
                  '        with:\n          python-version: "3.12"\n')
         self.assertEqual(fetch.workflow_errors(workflow), [])
-        for job in ("dependency_fetch", "trusted_host_portability", "full_quality", "performance_summary"):
+        for job in ("dependency_fetch", "trusted_host_portability", "quality_core", "quality_formal", "quality_cluster", "quality_e2e_web", "full_quality", "performance_summary"):
             match = re.search(r"(?ms)^  " + job + r":\n(.*?)(?=^  \S|\Z)", workflow)
             body = match.group(0)
             self.assertEqual(body.count(setup), 1)

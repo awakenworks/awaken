@@ -1,6 +1,7 @@
 # The sole branch/PR quality workflow. Full-gate composition stays in
-# check-all.sh; the portability matrix delegates its focused composition to one
-# cross-platform script and supplies the operating systems it must prove.
+# scripts/ci/check-all.sh; CI executes disjoint group stages so a transient
+# failure only retries its owning stage, then aggregates SHA-bound stage
+# receipts into one canonical `full_quality` gate record and artifact bundle.
 name: awaken-full-quality
 
 on:
@@ -95,14 +96,15 @@ jobs:
           if-no-files-found: error
 
   trusted_host_portability:
+    # Non-Linux portability platforms run here; Linux supervision and SDK
+    # consumer checks run once inside quality_core to avoid duplicating builds
+    # and session observations on the Linux runner.
     needs: dependency_fetch
     environment: local-runners
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: linux-x64
-            runner: [self-hosted, linux, x64]
           - name: macos-arm64
             runner: [self-hosted, macos, arm64, awaken-mac]
           - name: macos-intel
@@ -142,10 +144,6 @@ jobs:
         uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
         with:
           tool: nextest
-      - name: Ensure bubblewrap is available on Linux
-        if: runner.os == 'Linux'
-        shell: bash
-        run: command -v bwrap >/dev/null || (sudo apt-get update && sudo apt-get install -y bubblewrap)
       - name: Restore Rust dependency cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         id: rust_cache
@@ -167,15 +165,13 @@ jobs:
         if: runner.os != 'Windows'
         run: pnpm install --frozen-lockfile
       - name: Verify TrustedHost filesystem and native Sandbox contracts
-        # Linux must run the real scoped/Session gates; other matrix platforms
-        # keep their native portability gates without requesting Linux support.
         shell: bash
-        run: scripts/ci/check-trusted-host-portability.sh ${{ runner.os == 'Linux' && '--linux-supervision' || '' }}
+        run: scripts/ci/check-trusted-host-portability.sh
       - name: Verify the independent SDK consumer on the native platform
         shell: bash
         run: python3 scripts/ci/check_sdk_consumer.py
       # Same exact candidate SHA must exercise the Session/MCP crash matrix on
-      # native Linux/macOS before merge, independently of tag publication.
+      # native macOS before merge, independently of tag publication.
       - name: Verify native Session observations and MCP recovery
         if: runner.os != 'Windows'
         shell: bash
@@ -204,20 +200,16 @@ jobs:
             !target/test-timings/build-benchmark-*/round-*-jobs-*/debug/**
           if-no-files-found: error
 
-  full_quality:
+  quality_core:
     needs: dependency_fetch
     environment: local-runners
     env:
       AWAKEN_STATIC_JOBS: "4"
+      AWAKEN_ADMISSION_PROFILE: qualification
       AWAKEN_BUILD_WORKLOAD_KIND: qualification
       AWAKEN_BUILD_OBSERVATION_KIND: project
-    # The strict sandbox group requires Docker, unprivileged user namespaces,
-    # /dev/fuse, k3d and kubectl. A named runner contract makes missing
-    # substrates a scheduling failure instead of a successful test skip.
-    # On the nightly schedule this is the full formal run: every event but a
-    # pull request keeps the full Kani tier, nightly harnesses included.
     runs-on: [self-hosted, linux, x64, awaken-full-gate]
-    timeout-minutes: 360
+    timeout-minutes: 120
     steps:
       - name: Check out the exact candidate revision
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -228,7 +220,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Begin build observations
-        run: python3 scripts/ci/ci_performance.py begin --label full_quality --github
+        run: python3 scripts/ci/ci_performance.py begin --label quality_core --github
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 11.6.0
@@ -260,7 +252,7 @@ jobs:
           key: full-quality
           cache-workspace-crates: false
       - name: Observe restored Cargo footprint
-        run: python3 scripts/ci/ci_performance.py cache --hit "${{ steps.rust_cache.outputs.cache-hit || 'unknown' }}" --output target/test-timings/cache-full-quality.json
+        run: python3 scripts/ci/ci_performance.py cache --hit "${{ steps.rust_cache.outputs.cache-hit || 'unknown' }}" --output target/test-timings/cache-quality-core.json
       - name: Bind evidence to the exact workflow SHA
         shell: bash
         run: |
@@ -282,32 +274,18 @@ jobs:
         run: python3 scripts/ci/check_sdk_consumer.py --qualify-semver --baseline-rev bc827fddd1560d2bc3edc6624118b17bcedf31aa
       - name: Install repository test dependencies
         run: |
-          # E2E lock decision table: C1 package.json and package-lock.json agree
-          # on the exact official SDK version -> npm ci installs that reviewed
-          # tree. C2 either declaration or resolved lock entry drifts -> npm ci
-          # fails before any E2E or cluster effect. Never repair C2 with npm
-          # install in CI; update the existing lock in the source change.
           pnpm install --frozen-lockfile
           npm ci --prefix e2e --prefer-offline
-          pnpm -C web exec playwright install chromium
-      - name: Narrow a pull request's Kani run to its pr tier
-        # A pull request runs the pr tier over the packages its changes can
-        # alter; a push, a release call and the schedule keep the full tier,
-        # the only formal receipt a release accepts. No merge-base fails the
-        # step rather than silently running nothing.
-        if: github.event_name == 'pull_request'
+      - name: Verify Linux TrustedHost supervision and SDK consumer
         shell: bash
-        env:
-          BASE_REF: ${{ github.base_ref }}
         run: |
-          set -euo pipefail
-          base="$(git merge-base HEAD "origin/$BASE_REF")"
-          printf 'AWAKEN_FORMAL_TIER=pr\nAWAKEN_FORMAL_AFFECTED_BASE=%s\n' "$base" >> "$GITHUB_ENV"
-      - name: Run the one complete repository gate
+          scripts/ci/check-trusted-host-portability.sh --linux-supervision
+          python3 scripts/ci/check_sdk_consumer.py
+      - name: Run core repository gate groups
         env:
-          AWAKEN_TEST_TIMINGS_FILE: target/test-timings/check-all.tsv
+          AWAKEN_TEST_TIMINGS_FILE: target/test-timings/check-all-core.tsv
           AWAKEN_RELIABILITY_EVIDENCE_DIR: target/test-timings/reliability
-        run: scripts/ci/check-all.sh --full-gate --record
+        run: scripts/ci/check-all.sh --groups static,docs,rust,api,contracts,reliability --stage-receipt target/test-timings/stage-core.receipt.json
       - name: Compare representative ordinary Cargo builds
         if: github.event_name == 'workflow_dispatch' && inputs.build_benchmark
         shell: bash
@@ -317,6 +295,330 @@ jobs:
           awaken_append_repo_tools
           awaken_unset_ambient_api_keys
           python3 scripts/ci/benchmark_rust_build.py -p awaken-resource-worker-http --jobs 1 2 --rounds 2 --timeout 1800
+      - name: Finish build observations
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
+        run: python3 scripts/ci/ci_performance.py finish --conclusion "${{ job.status }}"
+      - name: Summarize stage build observations
+        if: always()
+        run: python3 scripts/ci/ci_performance.py report --output target/test-timings/performance-core.json
+      - name: Retain stage core evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: quality-stage-core-${{ github.sha }}-${{ github.run_id }}
+          overwrite: true
+          path: |
+            target/test-timings/
+            target/cargo-timings/
+            !target/test-timings/build-benchmark-*/round-*-jobs-*/debug/**
+          if-no-files-found: error
+
+  quality_formal:
+    needs: dependency_fetch
+    environment: local-runners
+    env:
+      AWAKEN_ADMISSION_PROFILE: qualification
+      AWAKEN_BUILD_WORKLOAD_KIND: qualification
+      AWAKEN_BUILD_OBSERVATION_KIND: project
+    runs-on: [self-hosted, linux, x64, awaken-full-gate]
+    timeout-minutes: 240
+    steps:
+      - name: Check out the exact candidate revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Begin build observations
+        run: python3 scripts/ci/ci_performance.py begin --label quality_formal --github
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 11.6.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Check local Rust toolchain
+        id: rust_toolchain_check
+        shell: bash
+        run: |
+          if rustc +1.96.0 --version >/dev/null 2>&1; then
+            rustup default 1.96.0 >/dev/null 2>&1 || true
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        if: steps.rust_toolchain_check.outputs.installed != 'true'
+        with:
+          toolchain: 1.96.0
+      - name: Restore Rust dependency cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        id: rust_cache
+        with:
+          key: full-quality
+          cache-workspace-crates: false
+      - name: Bind evidence to the exact workflow SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_revision="$(git rev-parse "$GITHUB_SHA^{commit}")"
+          test "$(git rev-parse HEAD)" = "$source_revision"
+      - name: Install repository test dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          npm ci --prefix e2e --prefer-offline
+      - name: Narrow a pull request's Kani run to its pr tier
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          base="$(git merge-base HEAD "origin/$BASE_REF")"
+          printf 'AWAKEN_FORMAL_TIER=pr\nAWAKEN_FORMAL_AFFECTED_BASE=%s\n' "$base" >> "$GITHUB_ENV"
+      - name: Run formal repository gate group
+        env:
+          AWAKEN_TEST_TIMINGS_FILE: target/test-timings/check-all-formal.tsv
+        run: scripts/ci/check-all.sh --groups formal --stage-receipt target/test-timings/stage-formal.receipt.json
+      - name: Finish build observations
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
+        run: python3 scripts/ci/ci_performance.py finish --conclusion "${{ job.status }}"
+      - name: Summarize stage build observations
+        if: always()
+        run: python3 scripts/ci/ci_performance.py report --output target/test-timings/performance-formal.json
+      - name: Retain stage formal evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: quality-stage-formal-${{ github.sha }}-${{ github.run_id }}
+          overwrite: true
+          path: |
+            target/test-timings/
+            target/cargo-timings/
+            !target/test-timings/build-benchmark-*/round-*-jobs-*/debug/**
+          if-no-files-found: error
+
+  quality_cluster:
+    needs: dependency_fetch
+    environment: local-runners
+    env:
+      AWAKEN_ADMISSION_PROFILE: qualification
+      AWAKEN_BUILD_WORKLOAD_KIND: qualification
+      AWAKEN_BUILD_OBSERVATION_KIND: project
+    runs-on: [self-hosted, linux, x64, awaken-full-gate]
+    timeout-minutes: 150
+    steps:
+      - name: Check out the exact candidate revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Begin build observations
+        run: python3 scripts/ci/ci_performance.py begin --label quality_cluster --github
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 11.6.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Check local Rust toolchain
+        id: rust_toolchain_check
+        shell: bash
+        run: |
+          if rustc +1.96.0 --version >/dev/null 2>&1; then
+            rustup default 1.96.0 >/dev/null 2>&1 || true
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        if: steps.rust_toolchain_check.outputs.installed != 'true'
+        with:
+          toolchain: 1.96.0
+      - name: Restore Rust dependency cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        id: rust_cache
+        with:
+          key: full-quality
+          cache-workspace-crates: false
+      - name: Bind evidence to the exact workflow SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_revision="$(git rev-parse "$GITHUB_SHA^{commit}")"
+          test "$(git rev-parse HEAD)" = "$source_revision"
+      - name: Install repository test dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          npm ci --prefix e2e --prefer-offline
+      - name: Run cluster repository gate groups
+        env:
+          AWAKEN_TEST_TIMINGS_FILE: target/test-timings/check-all-cluster.tsv
+        run: scripts/ci/check-all.sh --groups postgres,kubernetes,k3d --stage-receipt target/test-timings/stage-cluster.receipt.json
+      - name: Finish build observations
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
+        run: python3 scripts/ci/ci_performance.py finish --conclusion "${{ job.status }}"
+      - name: Summarize stage build observations
+        if: always()
+        run: python3 scripts/ci/ci_performance.py report --output target/test-timings/performance-cluster.json
+      - name: Retain stage cluster evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: quality-stage-cluster-${{ github.sha }}-${{ github.run_id }}
+          overwrite: true
+          path: |
+            target/test-timings/
+            target/cargo-timings/
+            !target/test-timings/build-benchmark-*/round-*-jobs-*/debug/**
+          if-no-files-found: error
+
+  quality_e2e_web:
+    needs: dependency_fetch
+    environment: local-runners
+    env:
+      AWAKEN_ADMISSION_PROFILE: qualification
+      AWAKEN_BUILD_WORKLOAD_KIND: qualification
+      AWAKEN_BUILD_OBSERVATION_KIND: project
+    runs-on: [self-hosted, linux, x64, awaken-full-gate]
+    timeout-minutes: 120
+    steps:
+      - name: Check out the exact candidate revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Begin build observations
+        run: python3 scripts/ci/ci_performance.py begin --label quality_e2e_web --github
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 11.6.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Check local Rust toolchain
+        id: rust_toolchain_check
+        shell: bash
+        run: |
+          if rustc +1.96.0 --version >/dev/null 2>&1; then
+            rustup default 1.96.0 >/dev/null 2>&1 || true
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        if: steps.rust_toolchain_check.outputs.installed != 'true'
+        with:
+          toolchain: 1.96.0
+      - name: Restore Rust dependency cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        id: rust_cache
+        with:
+          key: full-quality
+          cache-workspace-crates: false
+      - name: Bind evidence to the exact workflow SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_revision="$(git rev-parse "$GITHUB_SHA^{commit}")"
+          test "$(git rev-parse HEAD)" = "$source_revision"
+      - name: Install repository test dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          npm ci --prefix e2e --prefer-offline
+          pnpm -C web exec playwright install chromium
+      - name: Run frontend, E2E, and sandbox repository gate groups
+        env:
+          AWAKEN_TEST_TIMINGS_FILE: target/test-timings/check-all-e2e-web.tsv
+        run: scripts/ci/check-all.sh --groups frontend,e2e,sandbox --stage-receipt target/test-timings/stage-e2e-web.receipt.json
+      - name: Finish build observations
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
+        run: python3 scripts/ci/ci_performance.py finish --conclusion "${{ job.status }}"
+      - name: Summarize stage build observations
+        if: always()
+        run: python3 scripts/ci/ci_performance.py report --output target/test-timings/performance-e2e-web.json
+      - name: Retain stage e2e-web evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: quality-stage-e2e-web-${{ github.sha }}-${{ github.run_id }}
+          overwrite: true
+          path: |
+            target/test-timings/
+            target/cargo-timings/
+            web/test-results/
+            !target/test-timings/build-benchmark-*/round-*-jobs-*/debug/**
+          if-no-files-found: error
+
+  full_quality:
+    # Aggregates all four disjoint Linux quality stages bound to the exact
+    # GITHUB_SHA into one canonical gate_record.json and quality evidence bundle.
+    needs: [quality_core, quality_formal, quality_cluster, quality_e2e_web]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the exact candidate revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Begin build observations
+        run: python3 scripts/ci/ci_performance.py begin --label full_quality --github
+      - name: Bind evidence to the exact workflow SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_revision="$(git rev-parse "$GITHUB_SHA^{commit}")"
+          test "$(git rev-parse HEAD)" = "$source_revision"
+          mkdir -p target/test-timings target/cargo-timings web/test-results
+          printf 'revision=%s\nref=%s\nrun_id=%s\nrun_attempt=%s\n' \
+            "$source_revision" "$GITHUB_REF" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
+            > target/test-timings/source.env
+      - name: Download stage core evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: quality-stage-core-${{ github.sha }}-${{ github.run_id }}
+          path: .
+      - name: Download stage formal evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: quality-stage-formal-${{ github.sha }}-${{ github.run_id }}
+          path: .
+      - name: Download stage cluster evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: quality-stage-cluster-${{ github.sha }}-${{ github.run_id }}
+          path: .
+      - name: Download stage e2e-web evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: quality-stage-e2e-web-${{ github.sha }}-${{ github.run_id }}
+          path: .
+      - name: Verify disjoint quality stage receipts and record canonical gate
+        shell: bash
+        run: |
+          python3 scripts/ci/aggregate_quality_stages.py \
+            --expected-commit "$GITHUB_SHA" \
+            --receipt target/test-timings/stage-core.receipt.json \
+            --receipt target/test-timings/stage-formal.receipt.json \
+            --receipt target/test-timings/stage-cluster.receipt.json \
+            --receipt target/test-timings/stage-e2e-web.receipt.json \
+            --merged-timings target/test-timings/check-all.tsv \
+            --formal-evidence target/test-timings/formal-run.json \
+            --record-freshness
       - name: Finish build observations
         if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         run: python3 scripts/ci/ci_performance.py finish --conclusion "${{ job.status }}"
