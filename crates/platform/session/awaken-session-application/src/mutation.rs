@@ -302,49 +302,54 @@ impl SessionMutations {
         }
     }
 
-    /// Explicitly close (expiry zero) exactly the assignment `attempted`, by
-    /// root CAS, when it is still the root's current lease.
-    ///
-    /// For a lease its caller minted but never issued: no directive left the
-    /// process, so no effect can run under it. An only time-expired lease is
-    /// not explicit closure, so leaving it would keep the Session leased.
-    ///
-    /// | current root lease | effect                      |
-    /// |--------------------|-----------------------------|
-    /// | `attempted`        | expired (explicitly closed) |
-    /// | another / none     | unchanged                   |
-    /// | Session absent     | unchanged                   |
-    pub(crate) async fn expire_exact_assignment(
+    /// Withdraw only an unissued run-free preparation lease through the
+    /// aggregate's guarded `withdraw_unused_preparation` transition. Consumes
+    /// the move-only [`awaken_session_contract::UnissuedPreparationGrant`]
+    /// minted by `begin_run_free_preparation`, making it a compile-time error
+    /// to pass an arbitrary Run lease or withdraw the same grant twice.
+    pub(crate) async fn withdraw_unused_preparation(
         &self,
         session_id: &awaken_session_types::SessionId,
-        attempted: &crate::session_resource::SessionRealizationLease,
-    ) -> Result<(), SessionMutationError> {
+        grant: awaken_session_contract::UnissuedPreparationGrant,
+    ) -> Result<awaken_session_contract::SessionRealizationRetirement, SessionMutationError> {
         for attempt in 0..ROOT_CAS_ATTEMPTS {
             let owner_scope = match self.owner(session_id).await {
                 Ok(owner_scope) => owner_scope,
-                Err(SessionMutationError::NotFound) => return Ok(()),
+                Err(SessionMutationError::NotFound) => {
+                    return Ok(
+                        awaken_session_contract::SessionRealizationRetirement::Superseded {},
+                    );
+                }
                 Err(error) => return Err(error),
             };
             let mut session = match self.session_aggregate(session_id).await {
                 Ok(session) => session,
-                Err(SessionRepositoryError::NotFound) => return Ok(()),
+                Err(SessionRepositoryError::NotFound) => {
+                    return Ok(
+                        awaken_session_contract::SessionRealizationRetirement::Superseded {},
+                    );
+                }
                 Err(error) => return Err(repository_failure(error)),
             };
-            if session.realization.as_ref() != Some(attempted) {
-                return Ok(());
+            let before = session.realization.clone();
+            let outcome = session.assignment().withdraw_unused_preparation(&grant);
+            if outcome != (awaken_session_contract::SessionRealizationRetirement::Retired {})
+                || session.realization == before
+            {
+                return Ok(outcome);
             }
-            session.assignment().expire();
             match self
                 .commit_session_snapshot_with_outcome(
                     &owner_scope,
                     session,
-                    "expire-exact-assignment",
+                    "withdraw-unused-preparation",
                     Vec::new(),
                 )
                 .await
             {
+                Ok(_) => return Ok(outcome),
                 Err(SessionMutationError::Conflict) if attempt + 1 < ROOT_CAS_ATTEMPTS => {}
-                result => return result.map(|_| ()),
+                Err(error) => return Err(error),
             }
         }
         Err(SessionMutationError::Conflict)

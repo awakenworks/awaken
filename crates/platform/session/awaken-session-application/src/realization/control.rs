@@ -246,7 +246,16 @@ impl SessionRealizations {
         'a,
         Result<SessionRealizationDirective, SessionRealizationControlFailure>,
     > {
-        self.begin_session_realization_after_refresh_using(command, self.mutations.as_ref())
+        Box::pin(async move {
+            let (directive, _) = self
+                .begin_session_realization_after_refresh_using(
+                    command,
+                    self.mutations.as_ref(),
+                    false,
+                )
+                .await?;
+            Ok(directive)
+        })
     }
 
     pub fn begin_session_realization_with_commit<'a>(
@@ -260,9 +269,12 @@ impl SessionRealizations {
         Box::pin(async move {
             command.validate_at(self.clock.now_ms())?;
             let admission = self.refresh_executable_admission().await?;
-            admission
-                .enter(|| self.begin_session_realization_after_refresh_using(command, commit))
-                .await
+            let (directive, _) = admission
+                .enter(|| {
+                    self.begin_session_realization_after_refresh_using(command, commit, false)
+                })
+                .await?;
+            Ok(directive)
         })
     }
 
@@ -270,16 +282,25 @@ impl SessionRealizations {
         &'a self,
         command: BeginSessionRealization,
         commit: &'a dyn crate::SessionRootCommit,
+        require_run_free_preparation: bool,
     ) -> futures_util::future::BoxFuture<
         'a,
-        Result<SessionRealizationDirective, SessionRealizationControlFailure>,
+        Result<
+            (
+                SessionRealizationDirective,
+                Option<awaken_session_contract::UnissuedPreparationGrant>,
+            ),
+            SessionRealizationControlFailure,
+        >,
     > {
         Box::pin(async move {
             #[cfg(feature = "test-support")]
             let id = command.session_id.clone();
             #[cfg(feature = "test-support")]
             self.observe_realization_root("begin-before", &id).await;
-            let result = self.begin_session_realization_inner(command, commit).await;
+            let result = self
+                .begin_session_realization_inner(command, commit, require_run_free_preparation)
+                .await;
             #[cfg(feature = "test-support")]
             self.observe_realization_root(
                 if result.is_ok() {
@@ -435,13 +456,72 @@ impl SessionRealizations {
         Err(SessionRealizationControlFailure::Conflict)
     }
 
+    fn begin_session_realization_assignment(
+        &self,
+        session: &mut awaken_session_contract::SessionAggregate,
+        owner_scope: &str,
+        command: &BeginSessionRealization,
+        require_run_free_preparation: bool,
+    ) -> Result<
+        (
+            awaken_session_contract::SessionRealizationBegin,
+            Option<awaken_session_contract::UnissuedPreparationGrant>,
+        ),
+        SessionRealizationControlFailure,
+    > {
+        let target = &command.target;
+        let now = self.clock.now_ms();
+        if require_run_free_preparation {
+            let (decision, grant) = session
+                .assignment()
+                .begin_run_free_preparation(
+                    awaken_session_contract::SessionPreparationBeginRequest::new(
+                        owner_scope,
+                        &target.owner,
+                        &target.runtime_incarnation,
+                        target.lease_expires_at_unix_ms,
+                    ),
+                    now,
+                )
+                .map_err(|rejection| {
+                    super::begin_refusal(command.session_id.as_str(), rejection)
+                })?;
+            Ok((decision, Some(grant)))
+        } else {
+            let decision = session
+                .assignment()
+                .begin(
+                    awaken_session_contract::SessionRealizationBeginRequest::new(
+                        owner_scope,
+                        &target.owner,
+                        &target.runtime_incarnation,
+                        target.lease_expires_at_unix_ms,
+                        target.reassign_existing_lease,
+                        command.expected_resources.as_ref(),
+                    ),
+                    now,
+                )
+                .map_err(|rejection| {
+                    super::begin_refusal(command.session_id.as_str(), rejection)
+                })?;
+            Ok((decision, None))
+        }
+    }
+
     fn begin_session_realization_inner<'a>(
         &'a self,
         command: BeginSessionRealization,
         gate: &'a dyn crate::SessionRootCommit,
+        require_run_free_preparation: bool,
     ) -> futures_util::future::BoxFuture<
         'a,
-        Result<SessionRealizationDirective, SessionRealizationControlFailure>,
+        Result<
+            (
+                SessionRealizationDirective,
+                Option<awaken_session_contract::UnissuedPreparationGrant>,
+            ),
+            SessionRealizationControlFailure,
+        >,
     > {
         Box::pin(async move {
             command.validate_at(self.clock.now_ms())?;
@@ -461,37 +541,26 @@ impl SessionRealizations {
                 } else {
                     false
                 };
-                let target = &command.target;
                 if !session.environment.admits_realization_effects() {
                     crate::continuation::verify_registered_target(
                         &self.execution_admission,
-                        target,
+                        &command.target,
                         &session,
                         self.clock.now_ms(),
                     )
                     .await?;
                 }
-                let decision = session
-                    .assignment()
-                    .begin(
-                        awaken_session_contract::SessionRealizationBeginRequest::new(
-                            &owner_scope,
-                            &target.owner,
-                            &target.runtime_incarnation,
-                            target.lease_expires_at_unix_ms,
-                            target.reassign_existing_lease,
-                            command.expected_resources.as_ref(),
-                        ),
-                        self.clock.now_ms(),
-                    )
-                    .map_err(|rejection| {
-                        super::begin_refusal(command.session_id.as_str(), rejection)
-                    })?;
+                let (decision, preparation_grant) = self.begin_session_realization_assignment(
+                    &mut session,
+                    &owner_scope,
+                    &command,
+                    require_run_free_preparation,
+                )?;
                 let (assigned, activate_pending_resources) = match decision {
                     awaken_session_contract::SessionRealizationBegin::Unchanged {
                         activate_pending_resources,
                     } if !adopted => {
-                        return self
+                        let directive = self
                             .next_action_using(
                                 gate,
                                 owner_scope,
@@ -499,7 +568,8 @@ impl SessionRealizations {
                                 false,
                                 activate_pending_resources,
                             )
-                            .await;
+                            .await?;
+                        return Ok((directive, preparation_grant));
                     }
                     awaken_session_contract::SessionRealizationBegin::Unchanged {
                         activate_pending_resources,
@@ -530,7 +600,7 @@ impl SessionRealizations {
                     .await
                 {
                     Ok(commit) => {
-                        return self
+                        let directive = self
                             .next_action_using(
                                 gate,
                                 owner_scope,
@@ -538,7 +608,8 @@ impl SessionRealizations {
                                 assigned,
                                 activate_pending_resources,
                             )
-                            .await;
+                            .await?;
+                        return Ok((directive, preparation_grant));
                     }
                     Err(SessionMutationError::Conflict) if attempt + 1 < ROOT_CAS_ATTEMPTS => {
                         continue;
@@ -956,10 +1027,10 @@ impl SessionRealizations {
                 command.source_run_id.clone(),
             );
             // The driver closed this generation locally, so every successor
-            // (a retry, Idle recovery, terminal cleanup) needs a new epoch; a
-            // live lease would hand the closed one back to cleanup, which the
-            // Worker refuses ("time proof is not current") until it lapses.
-            session.assignment().expire();
+            // (a retry, Idle recovery, terminal cleanup) needs a new epoch
+            // unless retrying initial realization while this exact generation
+            // still owns an unfinished `pending` materialization intent.
+            session.assignment().close_for_failure(retry_initial);
             if retry_initial {
                 // The retry intent's response carries no applied/replayed
                 // distinction: a replay observes the same realization progress.
@@ -1337,15 +1408,22 @@ impl awaken_session_execution_contract::SessionPreparationControl for SessionRea
                     if awaken_worker_contract::can_claim(&worker.manifest, &requirements).is_err() {
                         continue;
                     }
-                    let directive = match self
-                        .begin_session_realization_after_refresh(BeginSessionRealization {
-                            session_id: session_id.clone(),
-                            target: target.clone(),
-                            expected_resources: None,
-                        })
+                    let (directive, preparation_grant) = match self
+                        .begin_session_realization_after_refresh_using(
+                            BeginSessionRealization {
+                                session_id: session_id.clone(),
+                                target: target.clone(),
+                                expected_resources: None,
+                            },
+                            self.mutations.as_ref(),
+                            true,
+                        )
                         .await
                     {
-                        Ok(directive) => directive,
+                        Ok((directive, Some(grant))) => (directive, grant),
+                        Ok((_, None)) => unreachable!(
+                            "run-free preparation always mints its UnissuedPreparationGrant"
+                        ),
                         Err(
                             SessionRealizationControlFailure::StaleOwnership
                             | SessionRealizationControlFailure::NotReady
@@ -1355,24 +1433,23 @@ impl awaken_session_execution_contract::SessionPreparationControl for SessionRea
                     };
                     let work = self
                         .work_assignments
-                        .acquire_for_preparation(&session_id, &directive.authority.lease)
+                        .acquire_for_preparation(&session_id, preparation_grant.lease())
                         .await;
                     // A withdrawn Worker cannot start physical effects from
                     // a lease minted just before its Registry transition. The
-                    // refused directive never leaves this process, so its lease
-                    // is closed rather than left live on a retiring Worker.
-                    let (current_root, admitted) = self
+                    // aggregate withdraws the unissued grant only if the root
+                    // is still an untouched run-free preparation candidate with
+                    // no active Run or pending materialization intent.
+                    let (_current_root, admitted) = self
                         .current_preparation_admission(&session_id, &directive, &target)
                         .await?;
                     let work_admitted = work.as_ref().is_ok_and(|ownership| {
                         ownership.permits_effect_for(&target.runtime_incarnation)
                     });
                     if !admitted || !work_admitted {
-                        if current_root.environment.admits_realization_effects() {
-                            self.mutations
-                                .expire_exact_assignment(&session_id, &directive.authority.lease)
-                                .await?;
-                        }
+                        self.mutations
+                            .withdraw_unused_preparation(&session_id, preparation_grant)
+                            .await?;
                         // A continuation retains its source generation for retry;
                         // withholding a directive is not physical closure.
                         let _ = work?;

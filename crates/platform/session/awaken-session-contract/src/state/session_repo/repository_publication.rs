@@ -142,6 +142,12 @@ impl PersistedSession {
         let Some(placement) = self.placement_class() else {
             return false;
         };
+        if self.is_terminal()
+            || !placement.requires_external_environment_owner()
+            || self.running_interval.is_some()
+        {
+            return false;
+        }
         let initial = needs_run_free_initial_preparation(self);
         let mcp_update = self.execution == crate::state::SessionExecutionState::Idle
             && self.environment.admits_realization_effects()
@@ -160,12 +166,10 @@ impl PersistedSession {
                     | crate::state::SessionEnvironmentState::Restoring { .. }
                     | crate::state::SessionEnvironmentState::Hibernated { .. }
             );
-        !self.is_terminal()
-            && placement.requires_external_environment_owner()
-            && (initial
-                || mcp_update
-                || continuation
-                || crate::state::session_needs_run_free_environment_preparation(self))
+        initial
+            || mcp_update
+            || continuation
+            || crate::state::session_needs_run_free_environment_preparation(self)
     }
 
     #[must_use]

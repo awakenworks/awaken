@@ -122,7 +122,11 @@ async fn worker_continuation_reloads_root_receipts_and_releases_then_restores_on
     // Its expiry-zero grant must never be copied into a new source operation;
     // otherwise a delayed ordinary ACK can retire the very grant Suspend needs.
     let mut retired = awaken_session_contract::SessionAggregate::try_from(source.clone()).unwrap();
-    retired.assignment().expire();
+    let issued = source.realization.clone().unwrap();
+    assert_eq!(
+        retired.assignment().retire_issued(&issued),
+        awaken_session_contract::SessionRealizationRetirement::Retired {}
+    );
     assert!(
         retired
             .environment()

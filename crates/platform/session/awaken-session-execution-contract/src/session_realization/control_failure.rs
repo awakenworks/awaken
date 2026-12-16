@@ -149,6 +149,9 @@ impl From<awaken_session_contract::SessionRealizationBeginRejection>
                 Self::Invalid(rejection.to_string())
             }
             Rejection::LeaseIntegrity(violation) => violation.into(),
+            Rejection::Assignment(
+                awaken_session_contract::SessionAggregateCommandError::PreparationNotReady,
+            ) => Self::NotReady,
             Rejection::Resources(_) | Rejection::Mcp(_) | Rejection::Assignment(_) => {
                 Self::Unavailable(rejection.to_string())
             }

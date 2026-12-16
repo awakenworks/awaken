@@ -545,3 +545,635 @@ async fn aborted_preparation_reuses_the_current_root_and_work_tenure_on_duplicat
     );
     assert_eq!(fixture.work.releases.load(Ordering::SeqCst), 0);
 }
+
+fn tracked_external_preparing_session(id: &str) -> PersistedSession {
+    let template = externally_placed(id, "preparing", false);
+    let mut baseline = template.frozen_baseline().unwrap().clone();
+    baseline.environment.self_hosted = false;
+    baseline.environment.sandbox_provisioning =
+        awaken_provisioning_contract::SandboxProvisioning::Eager;
+    let mut fresh = PersistedSession::frozen_with_budget(
+        id,
+        baseline,
+        template.resources,
+        template.mcp,
+        template.title,
+        template.metadata,
+        template.tools,
+        template.budget,
+    );
+    fresh.execution = awaken_session_contract::SessionExecutionState::Preparing;
+    fresh.created_at_unix_ms = Some(100);
+    fresh.updated_at_unix_ms = Some(100);
+    let mut agg = awaken_session_contract::SessionAggregate::try_from(fresh).unwrap();
+    agg.assignment().request_run_free_preparation().unwrap();
+    let session = agg.into_snapshot();
+    assert!(
+        session.is_run_free_preparation_candidate(),
+        "fixture must be a run-free preparation candidate"
+    );
+    session
+}
+
+struct PausingWorkerObservations {
+    ready: awaken_worker_contract::RegisteredWorker,
+    draining: awaken_worker_contract::RegisteredWorker,
+    calls: AtomicUsize,
+    reached: Notify,
+    proceed: Semaphore,
+}
+
+#[async_trait::async_trait]
+impl awaken_worker_contract::WorkerObservationSource for PausingWorkerObservations {
+    async fn list(
+        &self,
+    ) -> Result<Vec<awaken_worker_contract::RegisteredWorker>, awaken_worker_contract::RegistryError>
+    {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call == 1 {
+            // Pause inside `current_preparation_admission` right after
+            // `begin_session_realization` minted epoch=1, then return Draining
+            // so `claim_next_session_preparation` enters withdrawal.
+            self.reached.notify_waiters();
+            let _ = self.proceed.acquire().await;
+            return Ok(vec![self.draining.clone()]);
+        }
+        Ok(vec![self.ready.clone()])
+    }
+}
+
+#[async_trait::async_trait]
+impl awaken_worker_contract::WorkerIncarnationSource for PausingWorkerObservations {
+    async fn incarnation(
+        &self,
+        identity: &awaken_worker_contract::WorkerIdentity,
+    ) -> Result<
+        Option<awaken_worker_contract::RegisteredWorker>,
+        awaken_worker_contract::RegistryError,
+    > {
+        Ok((self.ready.snapshot.identity == *identity).then(|| self.ready.clone()))
+    }
+}
+
+#[tokio::test]
+async fn preparation_withdrawal_preserves_live_lease_when_concurrent_run_takes_over_and_admits_environment()
+ {
+    for mode in ["run-admitted", "run-with-pending-create"] {
+        let id = SessionId::from(format!("prep-run-takeover-{mode}"));
+        let repo = Arc::new(
+            awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
+                .await
+                .unwrap(),
+        );
+        let clock = Arc::new(awaken_lease_testkit::ManualClock::new(1_000));
+        create(
+            repo.as_ref(),
+            tracked_external_preparing_session(id.as_str()),
+        )
+        .await;
+        let target = awaken_session_execution_contract::SessionRealizationTarget {
+            owner: "worker".into(),
+            runtime_incarnation: "worker:1:boot".into(),
+            lease_expires_at_unix_ms: 10_000,
+            reassign_existing_lease: false,
+        };
+        let ready = terminal_cleanup_worker(&target, terminal_cleanup_manifest());
+        let mut draining = ready.clone();
+        draining.snapshot.state = awaken_worker_contract::WorkerState::Draining;
+        let observations = Arc::new(PausingWorkerObservations {
+            ready,
+            draining,
+            calls: AtomicUsize::new(0),
+            reached: Notify::new(),
+            proceed: Semaphore::new(0),
+        });
+        let probe = Arc::new(crate::ExecutionObservationProbe::default());
+        let app = Arc::new(configured_application(
+            Arc::new(NoopRuntime),
+            SessionPersistence::new(repo.clone(), clock.clone()),
+            Arc::new(RecordingEnvironmentSource::default()),
+            Default::default(),
+            None,
+            crate::SessionExecutionAdmission::new(
+                probe,
+                observations.clone(),
+                Arc::new(FixtureSessionPlacement),
+            ),
+        ));
+
+        let app_bg = app.clone();
+        let target_bg = target.clone();
+        let reached = observations.reached.notified();
+        tokio::pin!(reached);
+        reached.as_mut().enable();
+        let pending = tokio::spawn(async move {
+            app_bg
+                .realizations
+                .claim_next_session_preparation(target_bg)
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), reached)
+            .await
+            .expect("preparation reached post-begin admission recheck");
+
+        // Concurrent Run arrives on the same Worker while preparation is paused
+        // before withdrawal: it opens an active Run on the exact same epoch=1
+        // lease and (in mode 2) admits Create intent into pending.
+        let current = repo.get(&id).await.unwrap();
+        let minted_lease = current.realization.clone().expect("minted epoch=1 lease");
+        assert_eq!(minted_lease.epoch, 1, "{mode}");
+        let mut agg = awaken_session_contract::SessionAggregate::try_from(current).unwrap();
+        let _ = agg.activity().open(Some(4), true, false, 1_000, 0, None);
+        assert!(
+            agg.snapshot().has_active_activities(),
+            "{mode} concurrent Run opened active activity"
+        );
+        let fingerprint = agg
+            .snapshot()
+            .frozen_baseline()
+            .unwrap()
+            .environment
+            .config_fingerprint
+            .0
+            .clone();
+        let create_intent = awaken_session_contract::SessionEnvironmentEffectIntent::new(
+            id.as_str(),
+            awaken_session_contract::SessionEnvironmentEffectKind::Create,
+            Some(minted_lease.clone()),
+        )
+        .for_environment(fingerprint);
+        if mode == "run-with-pending-create" {
+            agg.environment()
+                .admit_environment_effect("workspace", &create_intent, 1_000)
+                .unwrap();
+        } else {
+            // Simulate a concurrent Run that already finished realization into
+            // Running on the exact same epoch=1 lease before environment admission.
+            let _ = agg.activity().realization_ready(1_000).unwrap();
+            assert_eq!(
+                agg.snapshot().execution,
+                SessionExecutionState::Running,
+                "{mode} concurrent Run entered Running"
+            );
+        }
+        let _ = app
+            .mutations
+            .commit_session_snapshot_with_outcome(
+                "workspace",
+                agg,
+                &format!("concurrent-run-takeover-{mode}"),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+
+        // Resume background preparation: post-begin admission sees !admitted
+        // and calls withdraw_unused_preparation, which MUST preserve the live
+        // epoch=1 lease rather than expiring it underneath the active Run.
+        observations.proceed.add_permits(1);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), pending)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .is_none(),
+            "{mode} preparation yields cleanly to active Run"
+        );
+        let after = repo.get(&id).await.unwrap();
+        let lease_after = after
+            .realization
+            .as_ref()
+            .expect("{mode} live lease retained");
+        assert_eq!(lease_after.epoch, 1, "{mode}");
+        assert_eq!(
+            lease_after.expires_at_unix_ms, 10_000,
+            "{mode} active Run lease must NOT be expired to 0"
+        );
+        if mode == "run-with-pending-create" {
+            let mut verify_agg =
+                awaken_session_contract::SessionAggregate::try_from(after).unwrap();
+            assert!(
+                verify_agg
+                    .environment()
+                    .admit_environment_effect("workspace", &create_intent, 1_000)
+                    .is_ok(),
+                "{mode} active Run can still replay/complete Create(epoch=1) without MaterializationPending"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn work_gated_preparation_withdrawal_preserves_live_lease_when_concurrent_run_opens_activity()
+{
+    let fixture = PreparationFixture::new(
+        "preparation-work-run-takeover",
+        PreparationWorkState::Queued,
+        true,
+    )
+    .await;
+    let app = fixture.app.clone();
+    let target = fixture.target.clone();
+    let pending = tokio::spawn(async move {
+        app.realizations
+            .claim_next_session_preparation(target)
+            .await
+    });
+    fixture.work.wait_until_acquired().await;
+
+    let before = fixture.repo.get(&fixture.id).await.unwrap();
+    let mut running = before.clone();
+    running.execution = awaken_session_contract::SessionExecutionState::Running;
+    running.activity_epoch = 1;
+    running.active_activity_epochs.insert(1);
+    let _ = fixture
+        .app
+        .mutations
+        .commit_session_snapshot_with_outcome(
+            "workspace",
+            awaken_store_conformance::session_store::record_update(&before, running, 1_000),
+            "work-gated-concurrent-run-open",
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+    fixture.work.proceed.add_permits(1);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(3), pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    let after = fixture.repo.get(&fixture.id).await.unwrap();
+    assert_eq!(
+        after.realization.as_ref().unwrap().expires_at_unix_ms,
+        10_000,
+        "concurrent Run takeover must preserve the live lease"
+    );
+}
+
+#[tokio::test]
+async fn retryable_realization_failure_preserves_lease_when_pending_create_belongs_to_current_epoch()
+ {
+    let id = SessionId::from("retry-pending-create-preserves-epoch");
+    let repo = Arc::new(
+        awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
+            .await
+            .unwrap(),
+    );
+    let clock = Arc::new(awaken_lease_testkit::ManualClock::new(1_000));
+    create(
+        repo.as_ref(),
+        tracked_external_preparing_session(id.as_str()),
+    )
+    .await;
+    let target = awaken_session_execution_contract::SessionRealizationTarget {
+        owner: "worker".into(),
+        runtime_incarnation: "worker:1:boot".into(),
+        lease_expires_at_unix_ms: 10_000,
+        reassign_existing_lease: false,
+    };
+    let observations = Arc::new(RecordingWorkerObservations::default());
+    observations.replace(vec![terminal_cleanup_worker(
+        &target,
+        terminal_cleanup_manifest(),
+    )]);
+    let probe = Arc::new(crate::ExecutionObservationProbe::default());
+    let app = configured_application(
+        Arc::new(NoopRuntime),
+        SessionPersistence::new(repo.clone(), clock.clone()),
+        Arc::new(RecordingEnvironmentSource::default()),
+        Default::default(),
+        None,
+        crate::SessionExecutionAdmission::new(
+            probe,
+            observations,
+            Arc::new(FixtureSessionPlacement),
+        ),
+    );
+    let directive = app
+        .realizations
+        .begin_session_realization(awaken_session_execution_contract::BeginSessionRealization {
+            session_id: id.clone(),
+            target: target.clone(),
+            expected_resources: None,
+        })
+        .await
+        .unwrap();
+    let lease = directive.authority.lease.clone();
+    assert_eq!(lease.epoch, 1);
+
+    // Admit Create(epoch=1) into environment_materialization.pending.
+    let current = repo.get(&id).await.unwrap();
+    let mut agg = awaken_session_contract::SessionAggregate::try_from(current).unwrap();
+    let fingerprint = agg
+        .snapshot()
+        .frozen_baseline()
+        .unwrap()
+        .environment
+        .config_fingerprint
+        .0
+        .clone();
+    let create_intent = awaken_session_contract::SessionEnvironmentEffectIntent::new(
+        id.as_str(),
+        awaken_session_contract::SessionEnvironmentEffectKind::Create,
+        Some(lease.clone()),
+    )
+    .for_environment(fingerprint);
+    agg.environment()
+        .admit_environment_effect("workspace", &create_intent, 1_000)
+        .unwrap();
+    let _ = app
+        .mutations
+        .commit_session_snapshot_with_outcome(
+            "workspace",
+            agg,
+            "admit-pending-create-epoch-1",
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+    // Report a retryable failure under epoch=1: must preserve epoch=1 live so
+    // the same incarnation can reuse epoch=1 and replay Create(epoch=1) rather
+    // than advancing to epoch=2 and deadlocking on MaterializationPending.
+    app.realizations
+        .fail_session_realization(awaken_session_execution_contract::FailSessionRealization {
+            session_id: id.clone(),
+            lease: lease.clone(),
+            prepared_resource_revision: None,
+            reason: "transient sandbox hiccup".into(),
+            code: Some("temporary_unavailable".into()),
+            retryable: true,
+            not_ready: false,
+            source_run_id: None,
+        })
+        .await
+        .unwrap();
+
+    let after_fail = repo.get(&id).await.unwrap();
+    assert_eq!(
+        after_fail.realization.as_ref().unwrap().epoch,
+        1,
+        "epoch=1 retained"
+    );
+    assert_eq!(
+        after_fail.realization.as_ref().unwrap().expires_at_unix_ms,
+        10_000,
+        "retryable failure preserves live lease owning pending Create"
+    );
+    let retried = app
+        .realizations
+        .begin_session_realization(awaken_session_execution_contract::BeginSessionRealization {
+            session_id: id.clone(),
+            target,
+            expected_resources: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        retried.authority.lease, lease,
+        "same incarnation reuses epoch=1 and avoids MaterializationPending deadlock"
+    );
+}
+
+#[tokio::test]
+async fn retire_session_realization_preserves_live_lease_taken_over_by_active_run_before_environment_admission()
+ {
+    let repo = Arc::new(
+        awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
+            .await
+            .unwrap(),
+    );
+    let id = SessionId::from("retire-after-run-takeover");
+    let mut seed = externally_placed(id.as_str(), "preparing", true);
+    if let awaken_session_configuration_contract::SessionBaselineState::Frozen(baseline) =
+        &mut seed.baseline
+    {
+        baseline.runtime_placement = SessionRuntimePlacement::Worker;
+        baseline.environment.self_hosted = false;
+        baseline.environment.sandbox_provisioning =
+            awaken_provisioning_contract::SandboxProvisioning::Eager;
+    }
+    seed.execution = SessionExecutionState::Activating;
+    create(repo.as_ref(), seed).await;
+
+    let target = awaken_session_execution_contract::SessionRealizationTarget {
+        owner: "worker".into(),
+        runtime_incarnation: "worker:1:boot".into(),
+        lease_expires_at_unix_ms: 10_000,
+        reassign_existing_lease: false,
+    };
+    let observations = Arc::new(RecordingWorkerObservations::default());
+    observations.replace(vec![terminal_cleanup_worker(
+        &target,
+        terminal_cleanup_manifest(),
+    )]);
+    let probe = Arc::new(crate::ExecutionObservationProbe::default());
+    let app = configured_application(
+        Arc::new(super::super::super::creation::RecordingCreateRuntime::default()),
+        crate::SessionPersistence::new(
+            repo.clone(),
+            Arc::new(awaken_lease_testkit::ManualClock::new(1_000)),
+        ),
+        Arc::new(RecordingEnvironmentSource::default()),
+        SessionApplicationConfiguration {
+            execution_placement: SessionExecutionPlacement::RegisteredWorker,
+            ..Default::default()
+        },
+        None,
+        crate::SessionExecutionAdmission::new(
+            probe,
+            observations,
+            Arc::new(FixtureSessionPlacement),
+        ),
+    );
+
+    // 1. Background run-free preparation claims epoch=1 while Session has no Run.
+    let assignment = app
+        .realizations
+        .claim_next_session_preparation(target.clone())
+        .await
+        .unwrap()
+        .expect("run-free preparation claims epoch=1");
+    let lease = assignment.directive.authority.lease.clone();
+    assert_eq!(lease.epoch, 1);
+
+    // 2. Concurrent user Run arrives, opens an active activity, and transitions
+    //    the Session to Running on the exact same epoch=1 lease BEFORE
+    //    environment admission has persisted `pending`.
+    let current = repo.get(&id).await.unwrap();
+    let mut agg = awaken_session_contract::SessionAggregate::try_from(current).unwrap();
+    let _ = agg.activity().open(Some(1), true, false, 1_000, 0, None);
+    let _ = agg.activity().realization_ready(1_000).unwrap();
+    assert_eq!(agg.snapshot().execution, SessionExecutionState::Running);
+    let committed_running = app
+        .mutations
+        .commit_session_snapshot_with_outcome(
+            "workspace",
+            agg,
+            "concurrent-run-running",
+            Vec::new(),
+        )
+        .await
+        .unwrap()
+        .into_session();
+
+    // Once a Run is active, run-free preparation is no longer a candidate.
+    assert!(!committed_running.is_run_free_preparation_candidate());
+
+    // 3. Stale preparation handoff rejection (e.g. HTTP preparation_work.rs or
+    //    run-free driver error cleanup) calls retire_session_realization(epoch=1):
+    //    must Preserve the live lease without mutating the root revision.
+    let outcome = app
+        .realizations
+        .retire_session_realization(
+            awaken_session_execution_contract::RetireSessionRealization {
+                session_id: id.clone(),
+                lease: lease.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        awaken_session_contract::SessionRealizationRetirement::Preserved {},
+        "stale preparation retirement must preserve active Run lease"
+    );
+    let after = repo.get(&id).await.unwrap();
+    assert_eq!(
+        after, committed_running,
+        "Preserved retirement writes no root revision and leaves epoch=1 live"
+    );
+    assert_eq!(
+        after.realization.as_ref().unwrap().expires_at_unix_ms,
+        10_000
+    );
+}
+
+#[tokio::test]
+async fn retire_session_realization_unblocks_waiting_run_when_activating_preparation_conflicts() {
+    // Exact A#7 / D#1 liveness regression:
+    // 1. Run-free preparation claims epoch=1 while Session is Activating.
+    // 2. Concurrent Run opens an active activity while Session is STILL
+    //    Activating (not Running, no pending Create) -> Run's reassign=true
+    //    Begin is blocked on NotReady (MaterializationPending) while epoch=1
+    //    stays live.
+    // 3. Preparation hits CAS conflict and calls retire_session_realization:
+    //    must return Retired (expiry 0), immediately unblocking the waiting
+    //    Run's reassign=true Begin into epoch=2.
+    let repo = Arc::new(
+        awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
+            .await
+            .unwrap(),
+    );
+    let id = SessionId::from("retire-unblocks-activating-run");
+    let mut seed = externally_placed(id.as_str(), "preparing", true);
+    if let awaken_session_configuration_contract::SessionBaselineState::Frozen(baseline) =
+        &mut seed.baseline
+    {
+        baseline.runtime_placement = SessionRuntimePlacement::Worker;
+        baseline.environment.self_hosted = false;
+        baseline.environment.sandbox_provisioning =
+            awaken_provisioning_contract::SandboxProvisioning::Eager;
+    }
+    seed.execution = SessionExecutionState::Activating;
+    create(repo.as_ref(), seed).await;
+
+    let target = awaken_session_execution_contract::SessionRealizationTarget {
+        owner: "worker".into(),
+        runtime_incarnation: "worker:1:boot".into(),
+        lease_expires_at_unix_ms: 10_000,
+        reassign_existing_lease: false,
+    };
+    let observations = Arc::new(RecordingWorkerObservations::default());
+    observations.replace(vec![terminal_cleanup_worker(
+        &target,
+        terminal_cleanup_manifest(),
+    )]);
+    let probe = Arc::new(crate::ExecutionObservationProbe::default());
+    let app = configured_application(
+        Arc::new(super::super::super::creation::RecordingCreateRuntime::default()),
+        crate::SessionPersistence::new(
+            repo.clone(),
+            Arc::new(awaken_lease_testkit::ManualClock::new(1_000)),
+        ),
+        Arc::new(RecordingEnvironmentSource::default()),
+        SessionApplicationConfiguration {
+            execution_placement: SessionExecutionPlacement::RegisteredWorker,
+            ..Default::default()
+        },
+        None,
+        crate::SessionExecutionAdmission::new(
+            probe,
+            observations,
+            Arc::new(FixtureSessionPlacement),
+        ),
+    );
+
+    let assignment = app
+        .realizations
+        .claim_next_session_preparation(target.clone())
+        .await
+        .unwrap()
+        .expect("run-free preparation claims epoch=1");
+    let lease = assignment.directive.authority.lease.clone();
+    assert_eq!(lease.epoch, 1);
+
+    // Concurrent Run opens active activity while Session is still Activating.
+    let current = repo.get(&id).await.unwrap();
+    let mut agg = awaken_session_contract::SessionAggregate::try_from(current).unwrap();
+    let _ = agg.activity().open(Some(1), true, false, 1_000, 0, None);
+    let _ = app
+        .mutations
+        .commit_session_snapshot_with_outcome("workspace", agg, "waiting-run-activity", Vec::new())
+        .await
+        .unwrap();
+
+    // Waiting Run calling Begin with reassign_existing_lease=true is deferred
+    // with NotReady while epoch=1 is live.
+    let mut run_target = target.clone();
+    run_target.reassign_existing_lease = true;
+    assert!(matches!(
+        app.realizations
+            .begin_session_realization(awaken_session_execution_contract::BeginSessionRealization {
+                session_id: id.clone(),
+                target: run_target.clone(),
+                expected_resources: None,
+            })
+            .await,
+        Err(awaken_session_execution_contract::SessionRealizationControlFailure::NotReady)
+    ));
+
+    // Preparation retires its conflicted epoch=1 -> must return Retired and
+    // immediately unblock the waiting Run into epoch=2!
+    let outcome = app
+        .realizations
+        .retire_session_realization(
+            awaken_session_execution_contract::RetireSessionRealization {
+                session_id: id.clone(),
+                lease,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        awaken_session_contract::SessionRealizationRetirement::Retired {},
+        "Activating preparation retirement must unblock waiting Run"
+    );
+    let unblocked = app
+        .realizations
+        .begin_session_realization(awaken_session_execution_contract::BeginSessionRealization {
+            session_id: id.clone(),
+            target: run_target,
+            expected_resources: None,
+        })
+        .await
+        .expect("waiting Run immediately acquires epoch=2 after preparation retirement");
+    assert_eq!(unblocked.authority.lease.epoch, 2);
+}

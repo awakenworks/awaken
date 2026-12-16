@@ -270,8 +270,11 @@ pub struct SessionAssignmentOperations<'a> {
 }
 mod assignment;
 pub use assignment::{
+    IssuedRetirementFacts, PreparationWithdrawalFacts, SessionPreparationBeginRequest,
     SessionRealizationAssignment, SessionRealizationBegin, SessionRealizationBeginRejection,
-    SessionRealizationBeginRequest, SessionRealizationRetirement, session_realization_assignment,
+    SessionRealizationBeginRequest, SessionRealizationRetirement, UnissuedPreparationGrant,
+    session_failure_lease_should_expire, session_issued_retirement_decision,
+    session_preparation_withdrawal_decision, session_realization_assignment,
 };
 /// Borrowed budget command capability; no mutable snapshot escape.
 pub struct SessionBudgetOperations<'a> {
