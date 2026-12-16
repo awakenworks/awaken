@@ -290,7 +290,7 @@ async fn worker_retirement_of_idle_no_create_sessions_requires_positive_closed_r
                     .environment()
                     .admit_environment_effect("workspace", &intent, 1)
                     .unwrap();
-                aggregate.assignment().expire();
+                aggregate.assignment().close_for_failure(false);
                 root = aggregate.into_snapshot();
             }
             "live-lease" => root.realization.as_mut().unwrap().expires_at_unix_ms = u64::MAX,

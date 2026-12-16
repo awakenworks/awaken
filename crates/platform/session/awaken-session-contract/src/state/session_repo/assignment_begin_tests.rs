@@ -1139,3 +1139,351 @@ fn issued_retirement_decision_table_preserves_sources_and_newer_observations() {
         }
     }
 }
+
+#[test]
+fn withdraw_unused_preparation_preserves_active_runs_and_pending_materialization() {
+    use crate::{SessionPreparationBeginRequest, SessionRealizationRetirement as Outcome};
+    let make_candidate_and_grant = || {
+        let mut dto = root(SessionExecutionState::Preparing).into_snapshot();
+        if let awaken_session_configuration_contract::SessionBaselineState::Frozen(baseline) =
+            &mut dto.baseline
+        {
+            baseline.runtime_placement = awaken_session_types::SessionRuntimePlacement::Worker;
+            baseline.environment.self_hosted = false;
+            baseline.environment.sandbox_provisioning =
+                awaken_provisioning_contract::SandboxProvisioning::Eager;
+        }
+        dto.realization_progress.run_free_initial_preparation = true;
+        let mut agg = SessionAggregate::try_from(dto).unwrap();
+        let (_, grant) = agg
+            .assignment()
+            .begin_run_free_preparation(
+                SessionPreparationBeginRequest::new(
+                    "workspace",
+                    "worker-a",
+                    "worker-a:1:boot",
+                    100_000,
+                ),
+                1_000,
+            )
+            .expect("mint unissued preparation grant");
+        (agg.into_snapshot(), grant)
+    };
+
+    // Non-candidate session is rejected directly by begin_run_free_preparation.
+    let mut non_candidate = root(SessionExecutionState::Preparing).into_snapshot();
+    non_candidate
+        .realization_progress
+        .run_free_initial_preparation = false;
+    let mut non_cand_agg = SessionAggregate::try_from(non_candidate).unwrap();
+    assert!(
+        non_cand_agg
+            .assignment()
+            .begin_run_free_preparation(
+                SessionPreparationBeginRequest::new(
+                    "workspace",
+                    "worker-a",
+                    "worker-a:1:boot",
+                    100_000,
+                ),
+                1_000,
+            )
+            .is_err(),
+        "begin_run_free_preparation rejects non-candidate inside the aggregate"
+    );
+
+    // W6: exact unissued run-free preparation lease with no Run/pending -> Retired (expiry 0).
+    let (dto, grant) = make_candidate_and_grant();
+    let mut agg = SessionAggregate::try_from(dto).unwrap();
+    assert_eq!(
+        agg.assignment().withdraw_unused_preparation(&grant),
+        Outcome::Retired {},
+        "W6 exact unissued preparation closes lease"
+    );
+    assert_eq!(
+        agg.snapshot()
+            .realization
+            .as_ref()
+            .unwrap()
+            .expires_at_unix_ms,
+        0
+    );
+    // W4: idempotent replay on already-expired same generation.
+    let after_retire = agg.snapshot().clone();
+    assert_eq!(
+        agg.assignment().withdraw_unused_preparation(&grant),
+        Outcome::Retired {},
+        "W4 replay is idempotent"
+    );
+    assert_eq!(agg.snapshot(), &after_retire);
+
+    // W2: absent lease -> Superseded.
+    let (mut absent, grant) = make_candidate_and_grant();
+    absent.realization = None;
+    let mut agg = SessionAggregate::try_from(absent).unwrap();
+    assert_eq!(
+        agg.assignment().withdraw_unused_preparation(&grant),
+        Outcome::Superseded {},
+        "W2 absent lease"
+    );
+
+    // W5: renewed / different epoch / different owner -> Superseded.
+    for axis in ["renewed", "epoch", "owner"] {
+        let (mut changed, grant) = make_candidate_and_grant();
+        match axis {
+            "renewed" => changed.realization.as_mut().unwrap().expires_at_unix_ms += 1,
+            "epoch" => changed.realization.as_mut().unwrap().epoch = nth(2).get(),
+            _ => changed.realization.as_mut().unwrap().owner = "worker-b".into(),
+        }
+        let mut agg = SessionAggregate::try_from(changed).unwrap();
+        let before = agg.snapshot().clone();
+        assert_eq!(
+            agg.assignment().withdraw_unused_preparation(&grant),
+            Outcome::Superseded {},
+            "W5 {axis}"
+        );
+        assert_eq!(agg.snapshot(), &before);
+    }
+
+    // W3a: active Running / running_interval -> Preserved.
+    {
+        let (mut dto, grant) = make_candidate_and_grant();
+        dto.execution = SessionExecutionState::Idle;
+        let mut agg = SessionAggregate::try_from(dto).unwrap();
+        let _ = agg.activity().open(None, true, false, 1_000, 0, None);
+        assert_eq!(agg.snapshot().execution, SessionExecutionState::Running);
+        assert!(agg.snapshot().running_interval.is_some());
+        let before = agg.snapshot().clone();
+        assert_eq!(
+            agg.assignment().withdraw_unused_preparation(&grant),
+            Outcome::Preserved {},
+            "W3a Running/running_interval must never expire a live Run lease"
+        );
+        assert_eq!(agg.snapshot(), &before);
+    }
+
+    // Liveness: while still Preparing/Activating (not Running, no running_interval,
+    // no pending Create), an opened activity is waiting on MaterializationPending
+    // for the unissued preparation grant to close -> Retired unblocks it.
+    {
+        let (dto, grant) = make_candidate_and_grant();
+        let mut agg = SessionAggregate::try_from(dto).unwrap();
+        let _ = agg.activity().open(None, true, false, 1_000, 0, None);
+        assert!(agg.snapshot().has_active_activities());
+        assert_eq!(agg.snapshot().execution, SessionExecutionState::Preparing);
+        assert!(agg.snapshot().running_interval.is_none());
+        assert_eq!(
+            agg.assignment().withdraw_unused_preparation(&grant),
+            Outcome::Retired {},
+            "unissued grant in Preparing with waiting activity must retire to avoid deadlock"
+        );
+        assert_eq!(
+            agg.snapshot()
+                .realization
+                .as_ref()
+                .unwrap()
+                .expires_at_unix_ms,
+            0
+        );
+    }
+
+    // W3b: persisted pending Create materialization -> Preserved.
+    let (dto, grant) = make_candidate_and_grant();
+    let mut agg = SessionAggregate::try_from(dto).unwrap();
+    let fingerprint = agg
+        .snapshot()
+        .frozen_baseline()
+        .unwrap()
+        .environment
+        .config_fingerprint
+        .0
+        .clone();
+    let intent = crate::SessionEnvironmentEffectIntent::new(
+        agg.snapshot().session_id.as_str(),
+        crate::SessionEnvironmentEffectKind::Create,
+        Some(grant.lease().clone()),
+    )
+    .for_environment(fingerprint);
+    agg.environment()
+        .admit_environment_effect("workspace", &intent, 1_000)
+        .unwrap();
+    let before = agg.snapshot().clone();
+    assert_eq!(
+        agg.assignment().withdraw_unused_preparation(&grant),
+        Outcome::Preserved {},
+        "W3b pending Create intent must preserve its live lease"
+    );
+    assert_eq!(agg.snapshot(), &before);
+}
+
+#[test]
+fn retire_issued_and_close_for_failure_preserve_pending_materialization_lease() {
+    use crate::SessionRealizationRetirement as Outcome;
+    let lease = SessionRealizationLease {
+        owner: "worker-a".into(),
+        runtime_incarnation: "worker-a:1:boot".into(),
+        epoch: nth(1).get(),
+        expires_at_unix_ms: 100_000,
+    };
+    let mut dto = root(SessionExecutionState::Preparing).into_snapshot();
+    dto.realization = Some(lease.clone());
+    let mut agg = SessionAggregate::try_from(dto).unwrap();
+    let fingerprint = agg
+        .snapshot()
+        .frozen_baseline()
+        .unwrap()
+        .environment
+        .config_fingerprint
+        .0
+        .clone();
+    let intent = crate::SessionEnvironmentEffectIntent::new(
+        agg.snapshot().session_id.as_str(),
+        crate::SessionEnvironmentEffectKind::Create,
+        Some(lease.clone()),
+    )
+    .for_environment(fingerprint);
+    agg.environment()
+        .admit_environment_effect("workspace", &intent, 1_000)
+        .unwrap();
+    let before = agg.snapshot().clone();
+
+    // Live lease owning pending Create cannot be retired via retire_issued.
+    assert_eq!(
+        agg.assignment().retire_issued(&lease),
+        Outcome::Preserved {},
+        "retire_issued preserves live lease owning pending Create"
+    );
+    assert_eq!(agg.snapshot(), &before);
+
+    // Retryable failure preserves the lease so same incarnation replays Create(epoch=1).
+    assert!(
+        !agg.assignment().close_for_failure(true),
+        "retry_initial=true preserves lease owning pending Create"
+    );
+    assert_eq!(agg.snapshot(), &before);
+
+    // Terminal failure (retry_initial=false) closes the lease for cleanup.
+    assert!(
+        agg.assignment().close_for_failure(false),
+        "retry_initial=false closes lease for terminal cleanup"
+    );
+    assert_eq!(
+        agg.snapshot()
+            .realization
+            .as_ref()
+            .unwrap()
+            .expires_at_unix_ms,
+        0
+    );
+
+    // Already-expired same generation remains replayable as Retired for local
+    // projection invalidation even while pending/active-run state exists.
+    assert_eq!(
+        agg.assignment().retire_issued(&lease),
+        Outcome::Retired {},
+        "already-expired lease remains replayable"
+    );
+}
+
+#[test]
+fn active_run_excludes_run_free_preparation_and_blocks_live_retire_issued() {
+    use crate::SessionRealizationRetirement as Outcome;
+    let lease = SessionRealizationLease {
+        owner: "worker-a".into(),
+        runtime_incarnation: "worker-a:1:boot".into(),
+        epoch: nth(1).get(),
+        expires_at_unix_ms: 100_000,
+    };
+    let make_cloud_preparing = |state: SessionExecutionState| {
+        let mut dto = root(state).into_snapshot();
+        if let awaken_session_configuration_contract::SessionBaselineState::Frozen(baseline) =
+            &mut dto.baseline
+        {
+            baseline.runtime_placement = awaken_session_types::SessionRuntimePlacement::Worker;
+            baseline.environment.self_hosted = false;
+            baseline.environment.sandbox_provisioning =
+                awaken_provisioning_contract::SandboxProvisioning::Eager;
+        }
+        dto.realization = Some(lease.clone());
+        let mut agg = SessionAggregate::try_from(dto).unwrap();
+        let _ = agg.assignment().request_run_free_preparation();
+        agg
+    };
+
+    // Baseline: Preparing with no active activity is a run-free candidate, and
+    // an unbound Preparing root (realization == None) with an open activity
+    // also remains claimable by initial preparation (M4 contract).
+    let baseline = make_cloud_preparing(SessionExecutionState::Preparing);
+    assert!(baseline.snapshot().is_run_free_preparation_candidate());
+    let mut unbound_active_dto = baseline.into_snapshot();
+    unbound_active_dto.realization = None;
+    let mut unbound_active = SessionAggregate::try_from(unbound_active_dto).unwrap();
+    let _ = unbound_active
+        .activity()
+        .open(Some(1), true, false, 1_000, 0, None);
+    assert!(unbound_active.snapshot().has_active_activities());
+    assert!(
+        unbound_active
+            .snapshot()
+            .is_run_free_preparation_candidate(),
+        "unbound Preparing root with open activity remains claimable for initial preparation"
+    );
+
+    // Case 1 (Liveness + no live Reuse): Active activity opened while still
+    // Activating with an existing live lease: begin_run_free_preparation must
+    // refuse to silently Reuse that live lease, while retire_issued still closes
+    // an Activating preparation lease so a waiting Run (`reassign=true`) is
+    // immediately unblocked.
+    let mut active_activating = make_cloud_preparing(SessionExecutionState::Activating);
+    let _ = active_activating
+        .activity()
+        .open(Some(1), true, false, 1_000, 0, None);
+    assert!(active_activating.snapshot().has_active_activities());
+    assert!(
+        active_activating
+            .assignment()
+            .begin_run_free_preparation(
+                crate::SessionPreparationBeginRequest::new(
+                    "workspace",
+                    "worker-a",
+                    "worker-a:1:boot",
+                    100_000,
+                ),
+                1_000,
+            )
+            .is_err(),
+        "begin_run_free_preparation refuses to reuse a live lease alongside an active activity"
+    );
+    assert_eq!(
+        active_activating.assignment().retire_issued(&lease),
+        Outcome::Retired {},
+        "retire_issued closes Activating preparation lease to unblock waiting Run"
+    );
+    assert_eq!(
+        active_activating
+            .snapshot()
+            .realization
+            .as_ref()
+            .unwrap()
+            .expires_at_unix_ms,
+        0
+    );
+
+    // Case 2: Session already transitioned to Running (before admit-environment):
+    // retire_issued must Preserve the live lease, while an already-expired
+    // generation still replays as Retired.
+    let mut running = make_cloud_preparing(SessionExecutionState::Running);
+    let before_running = running.snapshot().clone();
+    assert_eq!(
+        running.assignment().retire_issued(&lease),
+        Outcome::Preserved {},
+        "retire_issued preserves live lease while Session is Running"
+    );
+    assert_eq!(running.snapshot(), &before_running);
+    assert!(running.assignment().close_for_failure(false));
+    assert_eq!(
+        running.assignment().retire_issued(&lease),
+        Outcome::Retired {},
+        "already-expired lease on Running replays Retired without mutating root"
+    );
+}

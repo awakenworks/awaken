@@ -301,7 +301,12 @@ impl SessionRealizationTarget {
 #[cfg(kani)]
 use awaken_lease_contract::fence::EpochIntegrityViolation;
 #[cfg(kani)]
-use awaken_session_contract::{SessionRealizationAssignment, session_realization_assignment};
+use awaken_session_contract::{
+    IssuedRetirementFacts, PreparationWithdrawalFacts, SessionRealizationAssignment,
+    SessionRealizationRetirement, session_failure_lease_should_expire,
+    session_issued_retirement_decision, session_preparation_withdrawal_decision,
+    session_realization_assignment,
+};
 
 #[cfg(kani)]
 /// @obligation session_realization.concurrent_drivers_preserve_one_owner_fence
@@ -373,6 +378,124 @@ fn session_realization_assignment_never_shares_a_live_foreign_owner_or_reuses_an
                 Some(epoch) => SessionRealizationAssignment::Assign { epoch: epoch + 1 },
             }
         );
+    }
+}
+
+#[cfg(kani)]
+/// @obligation session_realization.concurrent_drivers_preserve_one_owner_fence
+#[kani::proof]
+fn preparation_withdrawal_never_expires_active_run_or_pending_materialization() {
+    let admits_realization_effects = kani::any::<bool>();
+    let is_terminal = kani::any::<bool>();
+    let has_current_lease = kani::any::<bool>();
+    let lease_matches_asserted = kani::any::<bool>();
+    let current_already_expired_same_generation = kani::any::<bool>();
+    let is_run_free_preparation_candidate = kani::any::<bool>();
+    let has_active_activities = kani::any::<bool>();
+    let is_running = kani::any::<bool>();
+    let has_running_interval = kani::any::<bool>();
+    let has_pending_materialization = kani::any::<bool>();
+
+    let decision = session_preparation_withdrawal_decision(
+        PreparationWithdrawalFacts::new()
+            .with_admits_realization_effects(admits_realization_effects)
+            .with_terminal(is_terminal)
+            .with_current_lease(
+                has_current_lease,
+                lease_matches_asserted,
+                current_already_expired_same_generation,
+            )
+            .with_run_free_preparation_candidate(is_run_free_preparation_candidate)
+            .with_active_run_state(
+                has_active_activities,
+                is_running,
+                has_running_interval,
+                has_pending_materialization,
+            ),
+    );
+
+    if !admits_realization_effects || is_terminal {
+        assert_eq!(decision, SessionRealizationRetirement::Preserved {});
+        return;
+    }
+    if !has_current_lease {
+        assert_eq!(decision, SessionRealizationRetirement::Superseded {});
+        return;
+    }
+    // Safety: any Running/running-interval takeover or persisted pending
+    // materialization intent must unconditionally preserve the current lease.
+    // Liveness: an exact unissued grant in Preparing/Activating (even if a
+    // waiting Run opened an activity) retires so the Run is not deadlocked on
+    // MaterializationPending.
+    if is_running || has_running_interval || has_pending_materialization {
+        assert_eq!(decision, SessionRealizationRetirement::Preserved {});
+        return;
+    }
+    if current_already_expired_same_generation || lease_matches_asserted {
+        assert_eq!(decision, SessionRealizationRetirement::Retired {});
+    } else {
+        assert_eq!(decision, SessionRealizationRetirement::Superseded {});
+    }
+}
+
+#[cfg(kani)]
+/// @obligation session_realization.concurrent_drivers_preserve_one_owner_fence
+#[kani::proof]
+fn issued_retirement_never_expires_live_lease_with_active_run_or_pending_materialization() {
+    let admits_realization_effects = kani::any::<bool>();
+    let is_terminal = kani::any::<bool>();
+    let has_current_lease = kani::any::<bool>();
+    let lease_matches_asserted = kani::any::<bool>();
+    let current_already_expired_same_generation = kani::any::<bool>();
+    let has_pending_materialization_for_lease = kani::any::<bool>();
+    let has_active_run = kani::any::<bool>();
+
+    let decision = session_issued_retirement_decision(
+        IssuedRetirementFacts::new()
+            .with_admits_realization_effects(admits_realization_effects)
+            .with_terminal(is_terminal)
+            .with_current_lease(
+                has_current_lease,
+                lease_matches_asserted,
+                current_already_expired_same_generation,
+            )
+            .with_active_work(has_pending_materialization_for_lease, has_active_run),
+    );
+
+    if !admits_realization_effects {
+        assert_eq!(decision, SessionRealizationRetirement::Preserved {});
+        return;
+    }
+    if !has_current_lease {
+        assert_eq!(decision, SessionRealizationRetirement::Superseded {});
+        return;
+    }
+    if current_already_expired_same_generation {
+        assert_eq!(decision, SessionRealizationRetirement::Retired {});
+        return;
+    }
+    if is_terminal || has_pending_materialization_for_lease || has_active_run {
+        assert_eq!(decision, SessionRealizationRetirement::Preserved {});
+        return;
+    }
+    if lease_matches_asserted {
+        assert_eq!(decision, SessionRealizationRetirement::Retired {});
+    } else {
+        assert_eq!(decision, SessionRealizationRetirement::Superseded {});
+    }
+}
+
+#[cfg(kani)]
+/// @obligation session_realization.concurrent_drivers_preserve_one_owner_fence
+#[kani::proof]
+fn retryable_failure_never_expires_lease_owning_pending_materialization() {
+    let retry_initial = kani::any::<bool>();
+    let has_pending = kani::any::<bool>();
+    let should_expire = session_failure_lease_should_expire(retry_initial, has_pending);
+    if retry_initial && has_pending {
+        assert!(!should_expire);
+    } else {
+        assert!(should_expire);
     }
 }
 
