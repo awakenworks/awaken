@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { gzipSync, gunzipSync } from 'node:zlib';
-import { lockedClosure, packPortable, packageManager, portableArtifacts, removeOwnedTemporary, sourceInputsSha256, canonicalPackageBytes, workspaceLockfile } from '../scripts/pack-portable.mjs';
+import { consumerLockfile, lockedClosure, packPortable, packageManager, portableArtifacts, removeOwnedTemporary, sourceInputsSha256, canonicalPackageBytes, workspaceLockfile, workspaceStoreDir } from '../scripts/pack-portable.mjs';
 
 const manifest = { name: '@awaken/managed-session-projection', version: '0.1.2', description: 'Projection', license: 'Apache-2.0' };
 const fixtures = {
@@ -109,9 +109,18 @@ test('packed projection runs and typechecks from an isolated external consumer w
     // The consumer installs the versions the workspace lockfile verified, all
     // already in the shared store: the gate never depends on the registry.
     const locked = lockedClosure(workspaceLockfile(), [['@anthropic-ai/sdk', '1.18.0'], ...Object.entries(devDependencies)]);
-    writeFileSync(join(consumer, 'pnpm-workspace.yaml'), 'overrides:\n'
-      + Object.entries(locked).map(([name, version]) => `  '${name}': ${version}\n`).join(''));
-    packageManager(['install', '--prefer-offline', '--ignore-scripts', '--no-frozen-lockfile'], consumer);
+    const tarballName = tarball.slice(dirname(tarball).length + 1);
+    // Every locked version already passed workspace supply-chain policy; disable
+    // minimumReleaseAge re-fetch in this isolated consumer so --offline never
+    // contacts registry.npmjs.org to re-query publish timestamps.
+    writeFileSync(join(consumer, 'pnpm-workspace.yaml'), 'minimumReleaseAge: 0\n');
+    writeFileSync(
+      join(consumer, 'pnpm-lock.yaml'),
+      consumerLockfile(workspaceLockfile(), tarballName, readFileSync(tarball), '1.18.0', devDependencies),
+    );
+    const storeDir = workspaceStoreDir();
+    const installEnv = storeDir ? { ...process.env, pnpm_config_store_dir: storeDir } : process.env;
+    packageManager(['install', '--offline', '--ignore-scripts', '--frozen-lockfile'], consumer, { env: installEnv });
     const store = join(consumer, 'node_modules/.pnpm');
     for (const [name, version] of Object.entries(locked)) {
       const prefix = name.replace('/', '+') + '@';
@@ -121,7 +130,7 @@ test('packed projection runs and typechecks from an isolated external consumer w
     const modules = resolve(consumer, 'node_modules');
     assert(modules.startsWith(resolve(owned) + sep));
     rmSync(modules, { recursive: true, force: true });
-    packageManager(['install', '--offline', '--ignore-scripts', '--frozen-lockfile'], consumer);
+    packageManager(['install', '--offline', '--ignore-scripts', '--frozen-lockfile'], consumer, { env: installEnv });
     const installed = realpathSync(join(consumer, 'node_modules/@awaken/managed-session-projection'));
     assert(installed.startsWith(resolve(consumer) + sep), 'production package must not resolve to the sibling source checkout');
     const installedManifest = JSON.parse(readFileSync(join(installed, 'package.json'), 'utf8'));

@@ -130,6 +130,125 @@ export function workspaceLockfile() {
   return readFileSync(join(repositoryRoot, 'pnpm-lock.yaml'), 'utf8');
 }
 
+export function workspaceStoreDir() {
+  if (process.env.pnpm_config_store_dir) return process.env.pnpm_config_store_dir;
+  try {
+    const modules = readFileSync(join(repositoryRoot, 'node_modules/.modules.yaml'), 'utf8');
+    const match = /"storeDir":\s*"([^"]+)"|^\s*storeDir:\s*(\S+)/mu.exec(modules);
+    if (match) return (match[1] ?? match[2]).replace(/\/v\d+$/u, '');
+  } catch {
+    // Fall back to pnpm's configured store directory when .modules.yaml is absent.
+  }
+  return undefined;
+}
+
+function parseLockBlocks(lockText, sectionName) {
+  const blocks = new Map();
+  let inSection = false, currentKey = null, currentLines = [];
+  const flush = () => { if (currentKey) blocks.set(currentKey, currentLines.join('\n')); };
+  for (const line of lockText.split('\n')) {
+    if (/^\S/.test(line)) {
+      if (inSection) { flush(); break; }
+      inSection = line === `${sectionName}:`;
+      continue;
+    }
+    if (!inSection) continue;
+    const match = /^  (\S.*?):( \{\})?$/.exec(line);
+    if (match) {
+      flush();
+      currentKey = unquote(match[1]);
+      currentLines = [line];
+    } else if (currentKey && (line.startsWith('    ') || line === '')) {
+      if (line !== '') currentLines.push(line);
+    }
+  }
+  if (inSection) flush();
+  return blocks;
+}
+
+const yamlKey = key => (/^[@\[]/.test(key) || key.includes(':') ? `'${key}'` : key);
+
+// Synthesize an exact pnpm-lock.yaml for an isolated external consumer from
+// the workspace lockfile so `--offline --frozen-lockfile` resolves every
+// transitive dependency from the local pnpm store with zero registry traffic.
+export function consumerLockfile(lockText, tarballFile, tarballBytes, sdkVersion, devDependencies) {
+  const pkgBlocks = parseLockBlocks(lockText, 'packages');
+  const snapBlocks = parseLockBlocks(lockText, 'snapshots');
+  const roots = [['@anthropic-ai/sdk', sdkVersion], ...Object.entries(devDependencies)];
+  const chosenSnaps = new Map();
+  const chosenPkgs = new Map();
+  const queue = [...roots];
+  while (queue.length) {
+    const [name, locked] = queue.pop();
+    const version = locked.replace(/\(.*$/, '');
+    const pkgKey = `${name}@${version}`;
+    if (!chosenPkgs.has(pkgKey)) {
+      const block = pkgBlocks.get(pkgKey);
+      if (!block) throw Error(`${pkgKey} is missing from workspace packages`);
+      chosenPkgs.set(pkgKey, block);
+    }
+    const snapKey = snapBlocks.has(`${name}@${locked}`)
+      ? `${name}@${locked}`
+      : [...snapBlocks.keys()].find(k => k === pkgKey || k.startsWith(`${pkgKey}(`));
+    if (!snapKey) throw Error(`${pkgKey} is missing from workspace snapshots`);
+    if (chosenSnaps.has(snapKey)) continue;
+    const block = snapBlocks.get(snapKey);
+    chosenSnaps.set(snapKey, block);
+    let depSection = null;
+    for (const line of block.split('\n').slice(1)) {
+      const sec = /^    (\w+):$/.exec(line);
+      if (sec) { depSection = sec[1]; continue; }
+      const dep = /^      (\S.*?): (\S+)$/.exec(line);
+      if (dep && /^(optionalD|d)ependencies$/.test(depSection ?? '')) {
+        queue.push([unquote(dep[1]), dep[2]]);
+      }
+    }
+  }
+  const sdkSnapKey = [...chosenSnaps.keys()].find(k => k === `@anthropic-ai/sdk@${sdkVersion}` || k.startsWith(`@anthropic-ai/sdk@${sdkVersion}(`));
+  const tarballSpec = `file:../${tarballFile}`;
+  const tarballIntegrity = 'sha512-' + createHash('sha512').update(tarballBytes).digest('base64');
+  const tarballPkgKey = `@awaken/managed-session-projection@${tarballSpec}`;
+  const lines = [
+    "lockfileVersion: '9.0'",
+    '',
+    'settings:',
+    '  autoInstallPeers: true',
+    '  excludeLinksFromLockfile: false',
+    '',
+    'importers:',
+    '',
+    '  .:',
+    '    dependencies:',
+    "      '@awaken/managed-session-projection':",
+    `        specifier: ${tarballSpec}`,
+    `        version: ${tarballSpec}`,
+    '    devDependencies:',
+  ];
+  for (const [name, version] of Object.entries(devDependencies)) {
+    const depSnapKey = [...chosenSnaps.keys()].find(k => k === `${name}@${version}` || k.startsWith(`${name}@${version}(`));
+    const depVer = depSnapKey.slice(name.length + 1);
+    lines.push(`      ${yamlKey(name)}:`);
+    lines.push(`        specifier: ${version}`);
+    lines.push(`        version: ${yamlKey(depVer)}`);
+  }
+  lines.push('', 'packages:', '');
+  lines.push(`  ${yamlKey(tarballPkgKey)}:`);
+  lines.push(`    resolution: {integrity: ${tarballIntegrity}, tarball: ${tarballSpec}}`);
+  lines.push('');
+  for (const key of [...chosenPkgs.keys()].sort()) {
+    lines.push(chosenPkgs.get(key), '');
+  }
+  lines.push('snapshots:', '');
+  lines.push(`  ${yamlKey(tarballPkgKey)}:`);
+  lines.push('    dependencies:');
+  lines.push(`      '@anthropic-ai/sdk': ${yamlKey(sdkSnapKey.slice('@anthropic-ai/sdk@'.length))}`);
+  lines.push('');
+  for (const key of [...chosenSnaps.keys()].sort()) {
+    lines.push(chosenSnaps.get(key), '');
+  }
+  return lines.join('\n');
+}
+
 export function removeOwnedTemporary(root, prefix) {
   const parent = resolve(tmpdir());
   if (!resolve(root).startsWith(parent + sep) || !dirname(resolve(root)).startsWith(parent)
