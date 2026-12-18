@@ -199,6 +199,38 @@ pub enum SessionRealizationRetirement {
     Superseded {},
 }
 
+/// Mandatory local-projection action derived from a root retirement outcome.
+///
+/// Drivers must consume this exhaustive disposition instead of matching only
+/// `SessionRealizationRetirement::Retired {}`: when an abandoned driver learns
+/// the root reported `Superseded {}` (either a successor epoch or a monotonic
+/// renewal of the abandoned generation), leaving its background renewal task
+/// running would keep renewing an abandoned preparation lease indefinitely.
+#[must_use = "every retirement outcome must explicitly decide whether to invalidate or preserve local projection state"]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalProjectionDisposition {
+    /// Stop and drop this Worker's process-local projection and background
+    /// renewal loop for the abandoned generation.
+    InvalidateLocalProjection,
+    /// The root explicitly preserved this live generation (e.g. an active
+    /// `Running` execution, continuation, or unfinished `pending`
+    /// materialization intent).
+    PreserveLocalProjection,
+}
+
+impl SessionRealizationRetirement {
+    /// Exhaustively map a durable retirement outcome to its mandatory local
+    /// projection action. No wildcard arm is permitted.
+    pub const fn local_projection_disposition(self) -> LocalProjectionDisposition {
+        match self {
+            Self::Retired {} | Self::Superseded {} => {
+                LocalProjectionDisposition::InvalidateLocalProjection
+            }
+            Self::Preserved {} => LocalProjectionDisposition::PreserveLocalProjection,
+        }
+    }
+}
+
 /// Why `begin` refused. A refusal leaves the candidate unchanged except for
 /// the three command failures, which the caller discards with the candidate.
 /// `reassign` refuses with the `LeaseIntegrity` and `Assignment` subset.

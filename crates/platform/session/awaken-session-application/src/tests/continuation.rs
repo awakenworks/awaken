@@ -1839,6 +1839,100 @@ async fn checkpoint_release_artifact_authorization_is_exact_root_truth() {
         Err(awaken_session_execution_contract::SessionRealizationControlFailure::NotReady),
         "C3"
     );
+
+    // C4/C5 root clock liveness under monotonic renewal:
+    // original operation lease expires at 10_000, root is renewed to 25_000.
+    // At clock=15_000 (past asserted, before current): authorized!
+    // At clock=25_000 (current root expired): StaleOwnership!
+    let timed_clock = Arc::new(awaken_lease_testkit::ManualClock::new(1_000));
+    let timed_repo = Arc::new(
+        awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
+            .await
+            .unwrap(),
+    );
+    let mut timed = generated_session("checkpoint-artifact-clock");
+    let original_lease = crate::session_resource::SessionRealizationLease {
+        owner: "worker".into(),
+        runtime_incarnation: "worker:boot".into(),
+        epoch: 7,
+        expires_at_unix_ms: 10_000,
+    };
+    timed.realization = Some(original_lease.clone());
+    create(timed_repo.as_ref(), timed).await;
+    let timed_runtime = Arc::new(ContinuationRuntime::default());
+    timed_runtime
+        .fail_prepare_once
+        .store(true, Ordering::SeqCst);
+    let timed_probe = Arc::new(crate::ExecutionObservationProbe::default());
+    let timed_app = configured_application(
+        timed_runtime,
+        crate::SessionPersistence::new(timed_repo.clone(), timed_clock.clone()),
+        Arc::new(RecordingEnvironmentSource::default()),
+        SessionApplicationConfiguration::default(),
+        None,
+        crate::SessionExecutionAdmission::new(
+            timed_probe.clone(),
+            Arc::new(RecordingWorkerObservations::default()),
+            timed_probe,
+        ),
+    );
+    assert!(
+        timed_app
+            .continuations
+            .reconcile_environment_continuation(
+                &SessionId::from("checkpoint-artifact-clock"),
+                2_000
+            )
+            .await
+            .is_err()
+    );
+    let ready_timed = timed_repo
+        .get(&SessionId::from("checkpoint-artifact-clock"))
+        .await
+        .unwrap();
+    let awaken_session_contract::SessionEnvironmentState::Suspending {
+        operation: timed_op,
+        ..
+    } = &ready_timed.environment
+    else {
+        panic!("timed fixture is not suspending")
+    };
+    // Renew root lease from 10_000 -> 25_000 while operation retains 10_000.
+    timed_clock.set(6_000);
+    awaken_session_execution_contract::SessionRealizationControl::renew_session_realization(
+        timed_app.realizations.as_ref(),
+        awaken_session_execution_contract::RenewSessionRealization {
+            session_id: SessionId::from("checkpoint-artifact-clock"),
+            asserted_lease: original_lease,
+            requested_expires_at_unix_ms: 25_000,
+        },
+    )
+    .await
+    .unwrap();
+    // Cross original asserted expiry (10_000) while current root (25_000) is live.
+    timed_clock.set(15_000);
+    assert_eq!(
+        awaken_session_execution_contract::SessionCheckpointArtifactControl::authorize_checkpoint_release_artifact_effect(
+            timed_app.resource_effect_authorization().as_ref(),
+            &SessionId::from("checkpoint-artifact-clock"),
+            timed_op,
+        )
+        .await,
+        Ok("workspace".into()),
+        "C4 expired asserted + live renewed current root must authorize"
+    );
+    // Advance clock to current root expiry (25_000) -> must reject StaleOwnership.
+    timed_clock.set(25_000);
+    assert_eq!(
+        awaken_session_execution_contract::SessionCheckpointArtifactControl::authorize_checkpoint_release_artifact_effect(
+            timed_app.resource_effect_authorization().as_ref(),
+            &SessionId::from("checkpoint-artifact-clock"),
+            timed_op,
+        )
+        .await,
+        Err(awaken_session_execution_contract::SessionRealizationControlFailure::StaleOwnership),
+        "C5 expired current root must reject"
+    );
 }
 
 // Cause/effect design: C1=upload failure after Quiescing committed at T1;

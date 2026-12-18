@@ -103,12 +103,12 @@ pub use repository::{
 };
 pub use state::{
     ActivationState, CheckpointReceipt, IdempotencyRecord, IssuedRetirementFacts,
-    MaterializationKind, PersistedSession, PreparationWithdrawalFacts, QuiescenceReceipt,
-    RealizationLeaseStanding, RebuildSourceAccess, RebuildSourceEvidence, ResourceActivationError,
-    RestoreReceipt, SandboxCheckpointRequest, SandboxGeneration, ScopedPersistedSession,
-    SessionActivityAdmissionPlan, SessionActivityBoundary, SessionActivityOperations,
-    SessionActivitySettlementPlan, SessionAggregate, SessionAggregateCommandError,
-    SessionArchiveAdmission, SessionArchiveBusinessIntent,
+    LocalProjectionDisposition, MaterializationKind, PersistedSession, PreparationWithdrawalFacts,
+    QuiescenceReceipt, RealizationLeaseStanding, RebuildSourceAccess, RebuildSourceEvidence,
+    ResourceActivationError, RestoreReceipt, SandboxCheckpointRequest, SandboxGeneration,
+    ScopedPersistedSession, SessionActivityAdmissionPlan, SessionActivityBoundary,
+    SessionActivityOperations, SessionActivitySettlementPlan, SessionAggregate,
+    SessionAggregateCommandError, SessionArchiveAdmission, SessionArchiveBusinessIntent,
     SessionArchiveWithRepositoryPublicationError, SessionAssignmentOperations,
     SessionBudgetOperations, SessionCleanupCommand, SessionCleanupDisposalCommand,
     SessionCleanupDisposalReceipt, SessionCleanupError, SessionCleanupOperation,

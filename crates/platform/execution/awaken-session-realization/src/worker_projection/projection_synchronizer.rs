@@ -379,6 +379,15 @@ where
             .map_err(Into::into)
     }
 
+    async fn current_generation_lease(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+        lease: &session_resource::SessionRealizationLease,
+    ) -> Option<session_resource::SessionRealizationLease> {
+        self.execution
+            .current_realization_generation_lease(session_id.as_str(), lease)
+    }
+
     async fn invalidate_session_realization_lease(
         &self,
         session_id: &awaken_session_types::SessionId,

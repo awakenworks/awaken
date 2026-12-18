@@ -142,21 +142,22 @@ impl ClaimFencedArtifactPublisher {
         })
     }
 
-    fn checkpoint_control_for_live_lease(
+    /// Accept only an issued ownership projection (which omits
+    /// `expires_at_unix_ms`) so this topology wrapper cannot re-implement
+    /// Session Root wall-clock liveness on an immutable operation lease.
+    fn checkpoint_control(
         &self,
-        lease: &awaken_session_configuration_contract::resource::SessionRealizationLease,
+        claim: Option<
+            awaken_session_configuration_contract::resource::RealizationOwnershipClaim<'_>,
+        >,
         effect_kind: &str,
     ) -> Result<
         &Arc<dyn awaken_session_execution_contract::SessionCheckpointArtifactControl>,
         ArtifactPublicationError,
     > {
-        let now_unix_ms = self.clock.now_ms();
-        if !awaken_session_configuration_contract::resource::realization_lease_is_live_at(
-            lease.expires_at_unix_ms,
-            now_unix_ms,
-        ) {
-            return Err(ArtifactPublicationError::Conflict {
-                detail: format!("{effect_kind} Artifact effect is expired"),
+        if claim.is_none() {
+            return Err(ArtifactPublicationError::InvalidRequest {
+                detail: format!("{effect_kind} Artifact has no issued realization lease"),
             });
         }
         self.checkpoint_artifact_control.get().ok_or_else(|| {
@@ -208,13 +209,10 @@ impl ClaimFencedArtifactPublisher {
                         .into(),
             });
         }
-        let lease =
-            operation
-                .realization()
-                .ok_or_else(|| ArtifactPublicationError::InvalidRequest {
-                    detail: "checkpoint source-release Artifact has no realization lease".into(),
-                })?;
-        let control = self.checkpoint_control_for_live_lease(lease, "checkpoint source-release")?;
+        let claim = operation
+            .realization()
+            .and_then(|lease| lease.issued_ownership_claim());
+        let control = self.checkpoint_control(claim, "checkpoint source-release")?;
         let authorized_workspace = control
             .authorize_checkpoint_release_artifact_effect(session_id, operation)
             .await
@@ -453,8 +451,20 @@ mod tests {
             session: &awaken_session_types::SessionId,
             operation: &awaken_session_contract::SessionEnvironmentOperation,
         ) -> Result<String, SessionRealizationControlFailure> {
+            let now_unix_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or_default();
+            let Some(asserted) = operation.realization() else {
+                return Err(SessionRealizationControlFailure::StaleOwnership);
+            };
             if *session != self.asserted_effect.command.thread_id
                 || self.checkpoint.as_ref() != Some(operation)
+                || !awaken_session_configuration_contract::resource::realization_lease_authorizes(
+                    &self.current_lease,
+                    asserted,
+                    now_unix_ms,
+                )
             {
                 return Err(SessionRealizationControlFailure::StaleOwnership);
             }
@@ -765,6 +775,158 @@ mod tests {
         }
         assert_eq!(inner.capture_reads.load(Ordering::SeqCst), 1, "T5");
         assert_eq!(inner.capture_replaces.load(Ordering::SeqCst), 1, "T5");
+    }
+
+    #[tokio::test]
+    async fn checkpoint_release_artifacts_use_the_current_root_for_an_expired_asserted_generation()
+    {
+        // Symmetric decision table C1-C4 mirroring Terminal artifacts:
+        // C1 expired asserted + live same-generation root renewal => authorized
+        // C2 expired asserted + expired current root              => rejected
+        // C3 zero-expiry sentinel on asserted operation           => rejected before Control
+        // C4 foreign workspace / unexpected idempotency_scope     => rejected
+        let now_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or_default();
+        let expired_asserted =
+            awaken_session_configuration_contract::resource::SessionRealizationLease {
+                owner: "worker".into(),
+                runtime_incarnation: "worker:1:boot".into(),
+                epoch: 3,
+                expires_at_unix_ms: now_unix_ms.saturating_sub(20_001).max(1),
+            };
+        let renewed_current =
+            awaken_session_configuration_contract::resource::SessionRealizationLease {
+                expires_at_unix_ms: now_unix_ms.saturating_add(60_000),
+                ..expired_asserted.clone()
+            };
+        let session_id = awaken_session_types::SessionId::from("session");
+        let generation = awaken_session_contract::SandboxGeneration::new(
+            &session_id,
+            0,
+            1_000,
+            "env-fp",
+            "base-fp",
+        );
+        let operation = awaken_session_contract::SessionEnvironmentOperation::new(
+            "workspace",
+            &session_id,
+            "suspend",
+            &generation,
+            0,
+            Some(expired_asserted.clone()),
+            None,
+        );
+        let dummy_terminal = awaken_session_contract::SessionTerminalCleanupEffect::new(
+            awaken_session_contract::SessionCleanupCommand::new(
+                &awaken_session_types::SessionId::from("session"),
+                "session",
+                "cleanup",
+            ),
+            expired_asserted.clone(),
+        );
+        let dispatch = Arc::new(
+            awaken_dispatch::AnyCoordinatorDispatch::from_durable_dispatch(Arc::new(
+                MemoryDispatchStore::new(awaken_time::system_clock()),
+            )
+                as Arc<dyn awaken_dispatch::DurableDispatch>),
+        );
+        let publisher_for = |current_lease, checkpoint_op| {
+            let inner = Arc::new(RecordingPublisher::default());
+            let publisher = ClaimFencedArtifactPublisher::new(
+                inner.clone(),
+                dispatch.clone(),
+                awaken_time::system_clock(),
+            );
+            let control = Arc::new(ExactResourceControl {
+                workspace_id: "workspace".into(),
+                asserted_effect: dummy_terminal.clone(),
+                current_lease,
+                checkpoint: Some(checkpoint_op),
+            });
+            publisher
+                .install_session_control(control.clone(), control)
+                .expect("install exact root authority");
+            (publisher, inner)
+        };
+        let publication = |workspace_id: &str, scope: Option<&str>, op| ArtifactPublication {
+            effect_id: "checkpoint-artifact".into(),
+            workspace_id: workspace_id.into(),
+            session_id: "session".into(),
+            logical_path: "result.txt".into(),
+            mime_type: "text/plain".into(),
+            content_id: "artifact-content".into(),
+            bytes: b"artifact".to_vec(),
+            idempotency_scope: scope.map(str::to_owned),
+            fence: Some(ResourceOperationFence::CheckpointRelease(op)),
+        };
+
+        // C1: expired asserted + live renewed current root => passes outer wrapper & reaches inner.
+        let (publisher, inner) = publisher_for(renewed_current.clone(), operation.clone());
+        assert!(
+            publisher
+                .publish(publication("workspace", None, operation.clone()))
+                .await
+                .expect_err("C1 authorized publication reaches recording inner")
+                .to_string()
+                .contains("inner owner"),
+            "C1"
+        );
+        assert_eq!(inner.publications.load(Ordering::SeqCst), 1, "C1");
+
+        // C4: foreign workspace or non-empty idempotency_scope => rejected before inner.
+        assert!(
+            publisher
+                .publish(publication("foreign", None, operation.clone()))
+                .await
+                .is_err(),
+            "C4 foreign workspace"
+        );
+        assert!(
+            publisher
+                .publish(publication("workspace", Some("scope"), operation.clone()))
+                .await
+                .is_err(),
+            "C4 unexpected scope"
+        );
+        assert_eq!(inner.publications.load(Ordering::SeqCst), 1, "C4");
+
+        // C2: expired current root => rejected by root renewal law.
+        let (expired_publisher, expired_inner) =
+            publisher_for(expired_asserted.clone(), operation.clone());
+        assert!(
+            expired_publisher
+                .publish(publication("workspace", None, operation.clone()))
+                .await
+                .is_err(),
+            "C2 expired current root"
+        );
+        assert_eq!(expired_inner.publications.load(Ordering::SeqCst), 0, "C2");
+
+        // C3: zero-expiry sentinel on operation lease => rejected at outer boundary.
+        let zero_lease = awaken_session_configuration_contract::resource::SessionRealizationLease {
+            expires_at_unix_ms: 0,
+            ..expired_asserted
+        };
+        let zero_op = awaken_session_contract::SessionEnvironmentOperation::new(
+            "workspace",
+            &session_id,
+            "suspend",
+            &generation,
+            0,
+            Some(zero_lease),
+            None,
+        );
+        let (zero_publisher, zero_inner) = publisher_for(renewed_current, zero_op.clone());
+        assert!(
+            zero_publisher
+                .publish(publication("workspace", None, zero_op))
+                .await
+                .is_err(),
+            "C3 zero sentinel rejected"
+        );
+        assert_eq!(zero_inner.publications.load(Ordering::SeqCst), 0, "C3");
     }
     #[tokio::test]
     async fn local_run_effects_match_the_locked_scope_and_live_epoch() {

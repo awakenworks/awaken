@@ -419,37 +419,25 @@ async fn claim_authority(
     })
 }
 
-/// Distinguish the authority assertion from the immutable Environment operation
-/// coordinates without creating another authentication path.
-#[derive(Clone, Copy)]
-enum RealizationAuthorityPurpose {
-    /// Environment intents/receipts retain their original lease coordinates.
-    /// The repository-backed Session Root applies the current exact/live,
-    /// nonregressed renewal law; this boundary must not decide that law again.
-    EnvironmentEffect,
-    /// Ordinary control commands still require a live asserted lease.
-    ActiveControl,
-}
-
+/// Authenticate only the Worker identity, live Registry lease, issued lease
+/// ownership coordinates (without reading `expires_at_unix_ms`), and Session
+/// Work. Wall-clock liveness and monotonic same-generation renewal belong
+/// exclusively to the repository-backed Session Root (`verify_lease` /
+/// `realization_lease_authorizes`); taking `RealizationOwnershipClaim` makes it
+/// a compile error for this HTTP boundary to invent a second expiry rule.
 async fn verify_session_realization_authority(
     service: &WorkerDispatchService,
     worker: &VerifiedWorkerContext,
     identity: &WorkerIdentity,
     session_id: &str,
-    lease: &awaken_session_configuration_contract::resource::SessionRealizationLease,
-    purpose: RealizationAuthorityPurpose,
+    claim: Option<awaken_session_configuration_contract::resource::RealizationOwnershipClaim<'_>>,
 ) -> Result<(), RealizationHttpError> {
     verify_worker_identity(worker, identity)
         .map_err(ApplicationError::invalid)
         .map_err(RealizationHttpError::from)?;
-    let authority = claim_authority(service, worker, Some(identity), false).await?;
-    if lease.owner != identity.worker_id
-        || lease.runtime_incarnation != identity.lease_owner()
-        || (matches!(purpose, RealizationAuthorityPurpose::ActiveControl)
-            && !awaken_session_configuration_contract::resource::realization_lease_is_live_at(
-                lease.expires_at_unix_ms,
-                authority.now_ms,
-            ))
+    let _authority = claim_authority(service, worker, Some(identity), false).await?;
+    if !claim
+        .is_some_and(|claim| claim.matches_worker(&identity.worker_id, &identity.lease_owner()))
     {
         return Err(RealizationHttpError::from(ApplicationError::invalid(
             "Session realization lease is not owned by the authenticated Worker incarnation",

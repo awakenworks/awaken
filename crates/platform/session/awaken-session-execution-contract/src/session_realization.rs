@@ -592,6 +592,19 @@ pub trait SessionProjectionSynchronizer: Send + Sync {
         false
     }
 
+    /// Return the current locally installed lease for the same
+    /// `(owner, runtime_incarnation, epoch)` generation as `lease` when
+    /// background renewal has monotonically advanced its expiry beyond `lease`.
+    /// Defaults to `None` for stateless/test synchronizers that do not renew
+    /// leases asynchronously.
+    async fn current_generation_lease(
+        &self,
+        _session_id: &crate::SessionId,
+        _lease: &SessionRealizationLease,
+    ) -> Option<SessionRealizationLease> {
+        None
+    }
+
     /// Invalidate only the disposable projection of a failed exact lease. A
     /// retry must reload aggregate truth instead of reusing the fence that the
     /// failure command expired (or may have expired before response loss).

@@ -1177,3 +1177,300 @@ async fn retire_session_realization_unblocks_waiting_run_when_activating_prepara
         .expect("waiting Run immediately acquires epoch=2 after preparation retirement");
     assert_eq!(unblocked.authority.lease.epoch, 2);
 }
+
+#[tokio::test]
+async fn run_free_preparation_abort_after_background_renewal_stops_renewal_and_unblocks_waiting_run()
+ {
+    use awaken_session_execution_contract::{
+        AcknowledgeSessionRealization, ActivateSessionRealization, BeginSessionRealization,
+        FailSessionRealization, RenewSessionRealization, RetireSessionRealization,
+        SessionProjectionSynchronizer, SessionRealizationControl, SessionRealizationControlFailure,
+        SessionRealizationDirective, SessionRealizationEffectFailure,
+        SessionRealizationLeaseReceipt, SessionRealizationPermit,
+    };
+
+    // Full driver + application liveness regression for the K8s ADR71-CHAOS-6
+    // compound failure:
+    // Case A (no in-flight renewal race): background renewal advances epoch=1
+    //   from exp=10_000 -> exp=25_000 while a waiting Run opens an active
+    //   activity. When activate fails with Unavailable, drive_session_realization
+    //   reads the renewed local lease, retires it (Retired), stops local renewal,
+    //   and IMMEDIATELY unblocks the waiting Run into epoch=2 at t=12_000.
+    // Case B (in-flight renewal race): a renewal advances the root to exp=30_000
+    //   after the driver reads exp=25_000 and before retire hits the root. Root
+    //   returns Superseded, driver STILL invalidates the local renewal loop so
+    //   zero zombie renewals occur, and the waiting Run unblocks cleanly at t=30_000.
+    struct FailingActivateControl<'a> {
+        inner: &'a crate::SessionRealizations,
+        race_renew_to: Option<u64>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionRealizationControl for FailingActivateControl<'_> {
+        async fn begin_session_realization(
+            &self,
+            command: BeginSessionRealization,
+        ) -> Result<SessionRealizationDirective, SessionRealizationControlFailure> {
+            self.inner.begin_session_realization(command).await
+        }
+        async fn renew_session_realization(
+            &self,
+            command: RenewSessionRealization,
+        ) -> Result<SessionRealizationLeaseReceipt, SessionRealizationControlFailure> {
+            self.inner.renew_session_realization(command).await
+        }
+        async fn activate_session_realization(
+            &self,
+            _: ActivateSessionRealization,
+        ) -> Result<SessionRealizationDirective, SessionRealizationControlFailure> {
+            Err(SessionRealizationControlFailure::Unavailable(
+                "injected activate transport failure".into(),
+            ))
+        }
+        async fn acknowledge_session_realization(
+            &self,
+            command: AcknowledgeSessionRealization,
+        ) -> Result<SessionRealizationDirective, SessionRealizationControlFailure> {
+            self.inner.acknowledge_session_realization(command).await
+        }
+        async fn fail_session_realization(
+            &self,
+            command: FailSessionRealization,
+        ) -> Result<(), SessionRealizationControlFailure> {
+            self.inner.fail_session_realization(command).await
+        }
+        async fn retire_session_realization(
+            &self,
+            command: RetireSessionRealization,
+        ) -> Result<
+            awaken_session_contract::SessionRealizationRetirement,
+            SessionRealizationControlFailure,
+        > {
+            if let Some(raced_expiry) = self.race_renew_to {
+                let _ = self
+                    .inner
+                    .renew_session_realization(RenewSessionRealization {
+                        session_id: command.session_id.clone(),
+                        asserted_lease: command.lease.clone(),
+                        requested_expires_at_unix_ms: raced_expiry,
+                    })
+                    .await
+                    .unwrap();
+            }
+            self.inner.retire_session_realization(command).await
+        }
+    }
+
+    struct LocalRenewalProjection {
+        current_lease:
+            Mutex<Option<awaken_session_configuration_contract::resource::SessionRealizationLease>>,
+        renewal_stopped: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionProjectionSynchronizer for LocalRenewalProjection {
+        async fn execute_environment_continuation(
+            &self,
+            _: &SessionRealizationPermit,
+            _: &awaken_session_execution_contract::FrozenSessionProjection,
+            _: &awaken_session_configuration_contract::resource::SessionRealizationLease,
+            _: awaken_session_contract::SessionEnvironmentInstruction,
+        ) -> Result<
+            awaken_session_execution_contract::SessionContinuationReceipt,
+            SessionRealizationEffectFailure,
+        > {
+            unreachable!()
+        }
+        fn observe_realization_request(
+            &self,
+        ) -> Result<
+            awaken_lease_contract::authority::AuthorityProofStarted,
+            SessionRealizationEffectFailure,
+        > {
+            super::super::super::test_realization_request_started().map_err(Into::into)
+        }
+        async fn synchronize_session_projection(
+            &self,
+            _: &SessionId,
+            _: &awaken_session_execution_contract::FrozenSessionProjection,
+            _: &awaken_session_execution_contract::ObservedSessionRealizationLease,
+            _: bool,
+        ) -> Result<(), SessionRealizationEffectFailure> {
+            Ok(())
+        }
+        async fn current_generation_lease(
+            &self,
+            _: &SessionId,
+            _: &awaken_session_configuration_contract::resource::SessionRealizationLease,
+        ) -> Option<awaken_session_configuration_contract::resource::SessionRealizationLease>
+        {
+            self.current_lease.lock().unwrap().clone()
+        }
+        async fn invalidate_session_realization_lease(
+            &self,
+            _: &SessionId,
+            _: &awaken_session_configuration_contract::resource::SessionRealizationLease,
+        ) -> Result<(), SessionRealizationEffectFailure> {
+            *self.current_lease.lock().unwrap() = None;
+            self.renewal_stopped.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct NoopMcp;
+    #[async_trait::async_trait]
+    impl awaken_session_execution_contract::McpAttachmentRealizer for NoopMcp {
+        async fn stage_mcp_attachment(
+            &self,
+            _: awaken_session_configuration_contract::mcp::StageMcpAttachment,
+        ) -> Result<awaken_session_configuration_contract::mcp::McpRealizationReceipt, RunError>
+        {
+            unreachable!()
+        }
+        async fn publish_mcp_generation(
+            &self,
+            _: awaken_session_configuration_contract::mcp::McpGenerationRef,
+        ) -> Result<(), RunError> {
+            unreachable!()
+        }
+        async fn drain_mcp_generation(
+            &self,
+            _: awaken_session_configuration_contract::mcp::McpGenerationRef,
+        ) -> Result<(), RunError> {
+            unreachable!()
+        }
+    }
+
+    for (case, race_renew_to, unblock_clock_ms) in [
+        ("exact-renewed-retire", None, 12_000_u64),
+        ("in-flight-renewal-race", Some(30_000_u64), 30_000_u64),
+    ] {
+        let clock = Arc::new(awaken_lease_testkit::ManualClock::new(1_000));
+        let repo = Arc::new(
+            awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
+                .await
+                .unwrap(),
+        );
+        let id = SessionId::from(format!("prep-abort-renew-{case}"));
+        let mut seed = externally_placed(id.as_str(), "preparing", true);
+        if let awaken_session_configuration_contract::SessionBaselineState::Frozen(baseline) =
+            &mut seed.baseline
+        {
+            baseline.runtime_placement = SessionRuntimePlacement::Worker;
+            baseline.environment.self_hosted = false;
+            baseline.environment.sandbox_provisioning =
+                awaken_provisioning_contract::SandboxProvisioning::Eager;
+        }
+        create(repo.as_ref(), seed).await;
+
+        let target = awaken_session_execution_contract::SessionRealizationTarget {
+            owner: "worker-0".into(),
+            runtime_incarnation: "worker-0:1:boot".into(),
+            lease_expires_at_unix_ms: 10_000,
+            reassign_existing_lease: false,
+        };
+        let observations = Arc::new(RecordingWorkerObservations::default());
+        observations.replace(vec![terminal_cleanup_worker(
+            &target,
+            terminal_cleanup_manifest(),
+        )]);
+        let probe = Arc::new(crate::ExecutionObservationProbe::default());
+        let app = configured_application(
+            Arc::new(super::super::super::creation::RecordingCreateRuntime::default()),
+            crate::SessionPersistence::new(repo.clone(), clock.clone()),
+            Arc::new(RecordingEnvironmentSource::default()),
+            SessionApplicationConfiguration {
+                execution_placement: SessionExecutionPlacement::RegisteredWorker,
+                ..Default::default()
+            },
+            None,
+            crate::SessionExecutionAdmission::new(
+                probe,
+                observations,
+                Arc::new(FixtureSessionPlacement),
+            ),
+        );
+
+        let assignment = app
+            .realizations
+            .claim_next_session_preparation(target.clone())
+            .await
+            .unwrap()
+            .expect("claims epoch=1");
+        let initial_lease = assignment.directive.authority.lease.clone();
+
+        // Waiting Run arrives while preparation is in flight.
+        let current = repo.get(&id).await.unwrap();
+        let mut agg = awaken_session_contract::SessionAggregate::try_from(current).unwrap();
+        let _ = agg.activity().open(Some(1), true, false, 2_000, 0, None);
+        let _ = app
+            .mutations
+            .commit_session_snapshot_with_outcome("workspace", agg, "waiting-run", Vec::new())
+            .await
+            .unwrap();
+
+        // Background renewal extends epoch=1 from 10_000 -> 25_000.
+        clock.set(6_000);
+        let renewed_receipt = app
+            .realizations
+            .renew_session_realization(RenewSessionRealization {
+                session_id: id.clone(),
+                asserted_lease: initial_lease.clone(),
+                requested_expires_at_unix_ms: 25_000,
+            })
+            .await
+            .unwrap();
+        let renewed_lease = renewed_receipt.lease;
+        assert_eq!(renewed_lease.expires_at_unix_ms, 25_000);
+
+        // Slow stage crosses initial_lease expiry (10_000 -> 12_000) and hits
+        // an activate failure; driver exits and runs retire_projection.
+        clock.set(12_000);
+        let projection = LocalRenewalProjection {
+            current_lease: Mutex::new(Some(renewed_lease)),
+            renewal_stopped: AtomicBool::new(false),
+        };
+        let failing_control = FailingActivateControl {
+            inner: app.realizations.as_ref(),
+            race_renew_to,
+        };
+        let err = crate::realization::drive_test_directive(
+            app.realizations.as_ref(),
+            &failing_control,
+            &id,
+            &projection,
+            assignment.directive,
+            &NoopMcp,
+        )
+        .await
+        .expect_err("activate fault aborts run-free preparation");
+        assert!(matches!(
+            err,
+            awaken_session_execution_contract::SessionRealizationDriveError::Control(_)
+        ));
+        assert!(
+            projection.renewal_stopped.load(Ordering::SeqCst),
+            "{case}: local background renewal MUST stop when preparation driver exits"
+        );
+
+        // Waiting Run now unblocks cleanly (immediately for Case A, or at expiry
+        // for Case B because no zombie renewal keeps extending the lease).
+        clock.set(unblock_clock_ms);
+        let run_target = awaken_session_execution_contract::SessionRealizationTarget {
+            owner: "worker-1".into(),
+            runtime_incarnation: "worker-1:1:boot".into(),
+            lease_expires_at_unix_ms: unblock_clock_ms + 30_000,
+            reassign_existing_lease: true,
+        };
+        let unblocked = app
+            .realizations
+            .begin_session_realization(BeginSessionRealization {
+                session_id: id.clone(),
+                target: run_target,
+                expected_resources: None,
+            })
+            .await
+            .expect("waiting Run must unblock cleanly without livelock");
+        assert_eq!(unblocked.authority.lease.epoch, 2, "{case}");
+    }
+}

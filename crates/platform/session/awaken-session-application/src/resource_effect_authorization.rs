@@ -175,6 +175,7 @@ impl SessionCheckpointArtifactControl for SessionResourceEffectAuthorization {
             .session_aggregate(session_id)
             .await
             .map_err(repository_control)?;
+        require_live_root_lease(&session, self.clock.now_ms())?;
         session
             .authorize_checkpoint_release_artifact_effect(operation)
             .map_err(|error| match error {

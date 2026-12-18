@@ -38,6 +38,13 @@ pub trait SessionProjectionExecution: Send + Sync {
         synchronize_resources: bool,
         lease: Option<ObservedSessionRealizationLease>,
     ) -> Result<(), RealizationError>;
+    fn current_realization_generation_lease(
+        &self,
+        _session: &str,
+        _lease: &SessionRealizationLease,
+    ) -> Option<SessionRealizationLease> {
+        None
+    }
     fn invalidate_realization_lease(
         &self,
         session: &str,
