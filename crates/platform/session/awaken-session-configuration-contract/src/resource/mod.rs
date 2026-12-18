@@ -5,6 +5,7 @@
 
 pub mod binding_checks;
 mod inputs;
+mod ownership_claim;
 mod realization_lease;
 
 pub use inputs::{
@@ -14,6 +15,7 @@ pub use inputs::{
     SessionResourceTransition, repository_transport_credential_target,
     repository_transport_credential_usage, repository_transport_material_binding,
 };
+pub use ownership_claim::RealizationOwnershipClaim;
 pub use realization_lease::{
     SessionRealizationLease, realization_lease_authorizes, realization_lease_generation_authorizes,
     realization_lease_is_live_at,

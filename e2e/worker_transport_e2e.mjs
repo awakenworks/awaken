@@ -202,11 +202,12 @@ async function main() {
     // | Rule | owner/incarnation | asserted/requested expiry | Result |
     // | S1 | wrong owner | live/monotonic | reject at C2 |
     // | S2 | wrong incarnation | live/monotonic | reject at C2 |
-    // | S3 | exact | asserted expired | reject at C3 |
+    // | S3 | exact | asserted zero sentinel (0) | reject at C2 |
     // | S4 | exact | requested expired | reject at C3 |
     // | S5 | exact | requested regresses | reject at C3 |
     // | S6 | exact | beyond registry | cap at C4; reaches Control |
     // | S7 | exact | bounded | reaches Control |
+    // | S8 | exact | non-zero historical asserted (1) | reaches Control (Root decides liveness) |
     const incarnation = `${workerIdentity.worker_id}:${workerIdentity.generation}:${workerIdentity.incarnation_id}`;
     const boundedExpiry = Date.now() + 5_000;
     const renewCommand = (leaseOverrides = {}, requestedExpiresAt = boundedExpiry + 1_000) => ({
@@ -223,7 +224,7 @@ async function main() {
     const authorityCases = [
       ['S1', { owner: 'another-worker' }, boundedExpiry + 1_000, /does not match authenticated Worker authority/u],
       ['S2', { runtime_incarnation: 'another-incarnation' }, boundedExpiry + 1_000, /does not match authenticated Worker authority/u],
-      ['S3', { expires_at_unix_ms: 1 }, boundedExpiry + 1_000, /does not match authenticated Worker authority/u],
+      ['S3', { expires_at_unix_ms: 0 }, boundedExpiry + 1_000, /does not match authenticated Worker authority/u],
       ['S4', {}, 1, /does not match authenticated Worker authority/u],
       ['S5', {}, boundedExpiry - 1, /cannot extend the asserted Session realization lease/u],
     ];
@@ -234,12 +235,13 @@ async function main() {
       assert.equal(response.status, 400, `${rule}: ${response.text}`);
       assert.match(response.text, errorPattern, rule);
     }
-    for (const [rule, requestedExpiry] of [
-      ['S6', Number.MAX_SAFE_INTEGER],
-      ['S7', boundedExpiry + 1_000],
+    for (const [rule, leaseOverride, requestedExpiry] of [
+      ['S6', {}, Number.MAX_SAFE_INTEGER],
+      ['S7', {}, boundedExpiry + 1_000],
+      ['S8', { expires_at_unix_ms: 1 }, boundedExpiry + 1_000],
     ]) {
       const admitted = await postJson('/v1/worker/session/realization/renew', {
-        command: renewCommand({}, requestedExpiry),
+        command: renewCommand(leaseOverride, requestedExpiry),
       });
       assert.equal(admitted.status, 404, `${rule}: ${admitted.text}`);
       assert.equal(

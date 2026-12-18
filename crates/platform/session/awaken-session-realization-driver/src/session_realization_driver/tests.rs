@@ -275,3 +275,184 @@ async fn cancelling_failure_reporting_drops_the_original_wait_without_detached_e
         "D5 no detached invalidation"
     );
 }
+
+#[tokio::test]
+async fn retire_projection_uses_renewed_local_lease_and_invalidates_non_preserved_outcomes() {
+    use awaken_session_contract::SessionRealizationRetirement as Outcome;
+
+    struct ScriptedRetireControl {
+        outcome: Result<Outcome, ControlError>,
+        retired: Mutex<Vec<SessionRealizationLease>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionRealizationControl for ScriptedRetireControl {
+        async fn begin_session_realization(
+            &self,
+            _: awaken_session_execution_contract::BeginSessionRealization,
+        ) -> Result<SessionRealizationDirective, ControlError> {
+            unreachable!()
+        }
+        async fn renew_session_realization(
+            &self,
+            _: RenewSessionRealization,
+        ) -> Result<SessionRealizationLeaseReceipt, ControlError> {
+            unreachable!()
+        }
+        async fn activate_session_realization(
+            &self,
+            _: ActivateSessionRealization,
+        ) -> Result<SessionRealizationDirective, ControlError> {
+            unreachable!()
+        }
+        async fn acknowledge_session_realization(
+            &self,
+            _: AcknowledgeSessionRealization,
+        ) -> Result<SessionRealizationDirective, ControlError> {
+            unreachable!()
+        }
+        async fn fail_session_realization(
+            &self,
+            _: FailSessionRealization,
+        ) -> Result<(), ControlError> {
+            unreachable!()
+        }
+        async fn retire_session_realization(
+            &self,
+            command: awaken_session_execution_contract::RetireSessionRealization,
+        ) -> Result<Outcome, ControlError> {
+            self.retired.lock().unwrap().push(command.lease);
+            self.outcome.clone()
+        }
+    }
+
+    struct RenewingProjection {
+        current_local: Option<SessionRealizationLease>,
+        invalidated: Mutex<Vec<SessionRealizationLease>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionProjectionSynchronizer for RenewingProjection {
+        async fn execute_environment_continuation(
+            &self,
+            _: &SessionRealizationPermit,
+            _: &awaken_session_execution_contract::FrozenSessionProjection,
+            _: &SessionRealizationLease,
+            _: awaken_session_contract::SessionEnvironmentInstruction,
+        ) -> Result<
+            awaken_session_execution_contract::SessionContinuationReceipt,
+            SessionRealizationEffectFailure,
+        > {
+            unreachable!()
+        }
+        fn observe_realization_request(
+            &self,
+        ) -> Result<
+            awaken_lease_contract::authority::AuthorityProofStarted,
+            SessionRealizationEffectFailure,
+        > {
+            unreachable!()
+        }
+        async fn synchronize_session_projection(
+            &self,
+            _: &SessionId,
+            _: &awaken_session_execution_contract::FrozenSessionProjection,
+            _: &awaken_session_execution_contract::ObservedSessionRealizationLease,
+            _: bool,
+        ) -> Result<(), SessionRealizationEffectFailure> {
+            unreachable!()
+        }
+        async fn current_generation_lease(
+            &self,
+            _: &SessionId,
+            _: &SessionRealizationLease,
+        ) -> Option<SessionRealizationLease> {
+            self.current_local.clone()
+        }
+        async fn invalidate_session_realization_lease(
+            &self,
+            _: &SessionId,
+            lease: &SessionRealizationLease,
+        ) -> Result<(), SessionRealizationEffectFailure> {
+            self.invalidated.lock().unwrap().push(lease.clone());
+            Ok(())
+        }
+    }
+
+    let initial = lease();
+    let mut renewed = initial.clone();
+    renewed.expires_at_unix_ms += 15_000;
+    let mut newer_epoch = initial.clone();
+    newer_epoch.epoch = awaken_lease_contract::fence::Epoch::from_persisted(initial.epoch)
+        .unwrap()
+        .next()
+        .unwrap()
+        .get();
+    newer_epoch.expires_at_unix_ms += 20_000;
+
+    for (label, outcome, local, expected_sent, expect_invalidated) in [
+        (
+            "retired-renewed",
+            Ok(Outcome::Retired {}),
+            Some(renewed.clone()),
+            renewed.clone(),
+            true,
+        ),
+        (
+            "superseded-stops-zombie-renewal",
+            Ok(Outcome::Superseded {}),
+            Some(renewed.clone()),
+            renewed.clone(),
+            true,
+        ),
+        (
+            "preserved-keeps-projection",
+            Ok(Outcome::Preserved {}),
+            Some(renewed.clone()),
+            renewed.clone(),
+            false,
+        ),
+        (
+            "transport-error-preserves-unproved",
+            Err(ControlError::Unavailable("lost response".into())),
+            Some(renewed.clone()),
+            renewed.clone(),
+            false,
+        ),
+        (
+            "foreign-epoch-from-local-is-ignored",
+            Ok(Outcome::Superseded {}),
+            Some(newer_epoch),
+            initial.clone(),
+            true,
+        ),
+    ] {
+        let control = ScriptedRetireControl {
+            outcome,
+            retired: Mutex::new(Vec::new()),
+        };
+        let projection = RenewingProjection {
+            current_local: local,
+            invalidated: Mutex::new(Vec::new()),
+        };
+        retire_projection(&SessionId::from("session"), &initial, &control, &projection).await;
+        assert_eq!(
+            control.retired.lock().unwrap().as_slice(),
+            std::slice::from_ref(&expected_sent),
+            "{label}: exact retirement lease sent to Control"
+        );
+        let invalidated = projection.invalidated.lock().unwrap();
+        if expect_invalidated {
+            assert_eq!(
+                invalidated.as_slice(),
+                [expected_sent],
+                "{label}: local projection and background renewal must be stopped"
+            );
+        } else {
+            assert!(
+                invalidated.is_empty(),
+                "{label}: preserved/unproved outcome must keep local projection"
+            );
+        }
+    }
+}

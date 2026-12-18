@@ -577,6 +577,28 @@ impl SessionProjectionExecution for crate::RunAssembly {
             .await
             .map_err(Into::into)
     }
+    fn current_realization_generation_lease(
+        &self,
+        session: &str,
+        lease: &crate::session_resource::SessionRealizationLease,
+    ) -> Option<crate::session_resource::SessionRealizationLease> {
+        self.installed_sessions
+            .realizations()
+            .read_realization(session, |r| {
+                r.execution()
+                    .authority
+                    .lease()
+                    .filter(|current| {
+                        awaken_session_configuration_contract::resource::realization_lease_generation_authorizes(
+                            current, lease,
+                        )
+                    })
+                    .cloned()
+            })
+            .ok()
+            .flatten()
+            .flatten()
+    }
     fn invalidate_realization_lease(
         &self,
         session: &str,

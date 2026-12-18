@@ -9,16 +9,17 @@ pub use update_history::{
 };
 mod aggregate;
 pub use aggregate::{
-    IssuedRetirementFacts, PreparationWithdrawalFacts, SessionActivityAdmissionPlan,
-    SessionActivityOperations, SessionAggregate, SessionAggregateCommandError,
-    SessionAssignmentOperations, SessionBudgetOperations, SessionCleanupOperations,
-    SessionConfigurationOperations, SessionEnvironmentOperations, SessionEventsOperations,
-    SessionLifecycleOperations, SessionMcpOperations, SessionPreparationBeginRequest,
-    SessionRealizationAssignment, SessionRealizationBegin, SessionRealizationBeginRejection,
-    SessionRealizationBeginRequest, SessionRealizationRetirement, SessionResourcesOperations,
-    UnissuedPreparationGrant, session_activity_open_plan, session_failure_lease_should_expire,
-    session_issued_retirement_decision, session_preparation_withdrawal_decision,
-    session_realization_assignment, session_root_update_observation,
+    IssuedRetirementFacts, LocalProjectionDisposition, PreparationWithdrawalFacts,
+    SessionActivityAdmissionPlan, SessionActivityOperations, SessionAggregate,
+    SessionAggregateCommandError, SessionAssignmentOperations, SessionBudgetOperations,
+    SessionCleanupOperations, SessionConfigurationOperations, SessionEnvironmentOperations,
+    SessionEventsOperations, SessionLifecycleOperations, SessionMcpOperations,
+    SessionPreparationBeginRequest, SessionRealizationAssignment, SessionRealizationBegin,
+    SessionRealizationBeginRejection, SessionRealizationBeginRequest, SessionRealizationRetirement,
+    SessionResourcesOperations, UnissuedPreparationGrant, session_activity_open_plan,
+    session_failure_lease_should_expire, session_issued_retirement_decision,
+    session_preparation_withdrawal_decision, session_realization_assignment,
+    session_root_update_observation,
 };
 mod archive_intent;
 mod environment;

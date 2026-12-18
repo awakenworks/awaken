@@ -1150,91 +1150,438 @@ mod environment_renewal {
         }
     }
 
+    struct RootRenewalCheckControl {
+        current_lease: SessionRealizationLease,
+        clock: Arc<ManualClock>,
+        calls: std::sync::Mutex<Vec<&'static str>>,
+    }
+
+    #[async_trait::async_trait]
+    impl awaken_session_execution_contract::SessionRealizationControl for RootRenewalCheckControl {
+        async fn begin_session_realization(
+            &self,
+            _: awaken_session_execution_contract::BeginSessionRealization,
+        ) -> Result<
+            awaken_session_execution_contract::SessionRealizationDirective,
+            awaken_session_execution_contract::SessionRealizationControlFailure,
+        > {
+            unreachable!("not exercised by active-control timeline matrix")
+        }
+
+        async fn renew_session_realization(
+            &self,
+            command: awaken_session_execution_contract::RenewSessionRealization,
+        ) -> Result<
+            awaken_session_execution_contract::SessionRealizationLeaseReceipt,
+            awaken_session_execution_contract::SessionRealizationControlFailure,
+        > {
+            use awaken_time::WallClockExt as _;
+            self.calls.lock().unwrap().push("renew");
+            self.verify_root_lease(&command.asserted_lease)?;
+            let mut next = self.current_lease.clone();
+            next.expires_at_unix_ms = next
+                .expires_at_unix_ms
+                .max(command.requested_expires_at_unix_ms);
+            awaken_session_execution_contract::SessionRealizationLeaseReceipt::issued_at(
+                next,
+                self.clock.now_ms(),
+            )
+        }
+
+        async fn activate_session_realization(
+            &self,
+            command: awaken_session_execution_contract::ActivateSessionRealization,
+        ) -> Result<
+            awaken_session_execution_contract::SessionRealizationDirective,
+            awaken_session_execution_contract::SessionRealizationControlFailure,
+        > {
+            self.calls.lock().unwrap().push("activate");
+            self.verify_root_lease(&command.lease)?;
+            Ok(self.complete_directive(&command.session_id))
+        }
+
+        async fn acknowledge_session_realization(
+            &self,
+            command: awaken_session_execution_contract::AcknowledgeSessionRealization,
+        ) -> Result<
+            awaken_session_execution_contract::SessionRealizationDirective,
+            awaken_session_execution_contract::SessionRealizationControlFailure,
+        > {
+            self.calls.lock().unwrap().push("acknowledge");
+            self.verify_root_lease(&command.lease)?;
+            Ok(self.complete_directive(&command.session_id))
+        }
+
+        async fn fail_session_realization(
+            &self,
+            command: awaken_session_execution_contract::FailSessionRealization,
+        ) -> Result<(), awaken_session_execution_contract::SessionRealizationControlFailure>
+        {
+            self.calls.lock().unwrap().push("fail");
+            self.verify_root_lease(&command.lease)
+        }
+
+        async fn retire_session_realization(
+            &self,
+            _: awaken_session_execution_contract::RetireSessionRealization,
+        ) -> Result<
+            awaken_session_contract::SessionRealizationRetirement,
+            awaken_session_execution_contract::SessionRealizationControlFailure,
+        > {
+            unreachable!("not exercised by active-control timeline matrix")
+        }
+    }
+
+    impl RootRenewalCheckControl {
+        fn verify_root_lease(
+            &self,
+            asserted: &SessionRealizationLease,
+        ) -> Result<(), awaken_session_execution_contract::SessionRealizationControlFailure>
+        {
+            use awaken_time::WallClockExt as _;
+            if awaken_session_configuration_contract::resource::realization_lease_authorizes(
+                &self.current_lease,
+                asserted,
+                self.clock.now_ms(),
+            ) {
+                Ok(())
+            } else {
+                Err(awaken_session_execution_contract::SessionRealizationControlFailure::StaleOwnership)
+            }
+        }
+
+        fn complete_directive(
+            &self,
+            session_id: &awaken_session_types::SessionId,
+        ) -> awaken_session_execution_contract::SessionRealizationDirective {
+            use awaken_time::WallClockExt as _;
+            let persisted = root(session_id.as_str(), self.current_lease.clone());
+            let baseline = persisted.frozen_baseline().unwrap().clone();
+            awaken_session_execution_contract::SessionRealizationDirective {
+                projection: awaken_session_execution_contract::FrozenSessionProjection {
+                    workspace_id: "workspace".into(),
+                    revision: awaken_session_types::SessionRevision(1),
+                    baseline,
+                    agent_publication: None,
+                    environment: SessionEnvironmentState::Unmaterialized,
+                    environment_materialization: None,
+                    resource_revision: 1,
+                    resources: Default::default(),
+                    previous_resource_manifest: None,
+                    tools: Default::default(),
+                    mcp: Vec::new(),
+                    request_context: Vec::new(),
+                    bound_source_end: None,
+                },
+                authority:
+                    awaken_session_execution_contract::SessionRealizationLeaseReceipt::issued_at(
+                        self.current_lease.clone(),
+                        self.clock.now_ms(),
+                    )
+                    .expect("live root lease receipt"),
+                action: awaken_session_execution_contract::SessionRealizationAction::Complete,
+            }
+        }
+    }
+
     #[tokio::test]
     async fn active_realization_http_still_rejects_expired_assertions() {
-        // C1 exact Registry/Worker identity is live; C2 the submitted realization
-        // lease is already expired; C3 activate/ack/fail share the same boundary.
-        // Rule A1=C1+C2 for each C3 => HTTP400 before any Control port call.
-        // A missing Control port would instead yield HTTP500, so this rejects
-        // widening the Environment exception to ordinary active controls.
-        let clock = Arc::new(ManualClock::new(100));
-        let directory = Arc::new(MemoryWorkerDirectory::new());
-        let registered = awaken_worker_registry::WorkerDirectory::register(
-            directory.as_ref(),
-            awaken_worker_contract::WorkerRegistration {
-                worker_id: "active-worker".into(),
-                incarnation_id: "boot".into(),
-                manifest: current_manifest(),
-                create_ledger: None,
-            },
-            100,
-            1_000,
-        )
-        .await
-        .unwrap();
-        let identity = registered.snapshot.identity;
-        let service = WorkerDispatchService::new({
-            let selected_0 = Arc::new(FixedWorkerLeasePolicy::new(1_000));
-            let selected_1 = 1_000;
-            let selected_2 = Arc::new(ObservedWork(SessionWorkOwnership::NotRequired));
-            let mut selected_dependencies = worker_dispatch_dependencies(
-                Arc::new(MemoryDispatchStore::new(clock.clone()))
-                    as Arc<dyn WorkerDispatchAuthority>,
-                directory,
-                clock.clone(),
-            );
-            selected_dependencies.lease_policy = selected_0;
-            selected_dependencies.registry_ttl_ms = selected_1;
-            selected_dependencies.session_work = selected_2;
-            awaken_dispatch_testkit::resolve_worker_dispatch_dependencies(selected_dependencies)
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                dispatch_transport_router_with_service(Arc::new(service)),
+        // 5-row timeline matrix M1-M5 across activate, acknowledge, and fail:
+        // M1 unexpired:          now(150) < asserted(200) == current(200) <= registry(1100) => 200
+        // M2 renewed_past_ttl:   0 < asserted(120) <= now(150) < current(500) <= registry(1100) => 200
+        //    (Exact K8s ADR71-CHAOS-6 scenario: slow pod startup crosses initial lease TTL while
+        //     background renewal keeps the same-generation root lease live.)
+        // M3 root_expired:       0 < asserted(120) <= current(150) <= now(150) => 409 StaleOwnership
+        // M4 zero_sentinel:      asserted.expires_at == 0 (or epoch == 0) => 400 before Control
+        // M5 registry_expired:   registry(140) <= now(150) < current(500) => 400 before Control
+        for (rule, asserted_exp, current_exp, registry_ttl, epoch, expect_status, expect_calls) in [
+            (
+                "M1-unexpired",
+                200_u64,
+                200_u64,
+                1_000_u64,
+                1_u64,
+                200_u16,
+                3_usize,
+            ),
+            ("M2-renewed-past-ttl", 120, 500, 1_000, 1, 200, 3),
+            ("M3-root-expired", 120, 150, 1_000, 1, 409, 3),
+            ("M4-zero-expiry", 0, 500, 1_000, 1, 400, 0),
+            ("M4-zero-epoch", 200, 500, 1_000, 0, 400, 0),
+            ("M5-registry-expired", 200, 500, 40, 1, 400, 0),
+        ] {
+            let clock = Arc::new(ManualClock::new(100));
+            let directory = Arc::new(MemoryWorkerDirectory::new());
+            let registered = awaken_worker_registry::WorkerDirectory::register(
+                directory.as_ref(),
+                awaken_worker_contract::WorkerRegistration {
+                    worker_id: format!("active-worker-{rule}"),
+                    incarnation_id: "boot".into(),
+                    manifest: current_manifest(),
+                    create_ledger: None,
+                },
+                100,
+                registry_ttl,
             )
             .await
             .unwrap();
-        });
-        let lease = SessionRealizationLease {
-            owner: identity.worker_id.clone(),
-            runtime_incarnation: identity.lease_owner(),
-            epoch: 1,
-            expires_at_unix_ms: 100,
-        };
-        clock.set(150);
-        let http = awaken_outbound_http::InternalHttpClient::new(std::time::Duration::from_secs(5))
-            .unwrap();
-        let mut responses = Vec::new();
-        for operation in ["activate", "acknowledge", "fail"] {
-            let mut command = serde_json::json!({"session_id":"active-session", "lease":lease});
-            if operation == "fail" {
-                command["reason"] = serde_json::json!("failure");
+            let identity = registered.snapshot.identity;
+            let current_lease = SessionRealizationLease {
+                owner: identity.worker_id.clone(),
+                runtime_incarnation: identity.lease_owner(),
+                epoch: epoch.max(1),
+                expires_at_unix_ms: current_exp,
+            };
+            let control = Arc::new(RootRenewalCheckControl {
+                current_lease,
+                clock: clock.clone(),
+                calls: std::sync::Mutex::new(Vec::new()),
+            });
+            let service = WorkerDispatchService::new({
+                let mut selected_dependencies = worker_dispatch_dependencies(
+                    Arc::new(MemoryDispatchStore::new(clock.clone()))
+                        as Arc<dyn WorkerDispatchAuthority>,
+                    directory,
+                    clock.clone(),
+                );
+                selected_dependencies.lease_policy = Arc::new(FixedWorkerLeasePolicy::new(1_000));
+                selected_dependencies.registry_ttl_ms = 1_000;
+                selected_dependencies.session_work =
+                    Arc::new(ObservedWork(SessionWorkOwnership::NotRequired));
+                selected_dependencies.realizations = control.clone();
+                awaken_dispatch_testkit::resolve_worker_dispatch_dependencies(selected_dependencies)
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    dispatch_transport_router_with_service(Arc::new(service)),
+                )
+                .await
+                .unwrap();
+            });
+            let asserted_lease = SessionRealizationLease {
+                owner: identity.worker_id.clone(),
+                runtime_incarnation: identity.lease_owner(),
+                epoch,
+                expires_at_unix_ms: asserted_exp,
+            };
+            clock.set(150);
+            let http =
+                awaken_outbound_http::InternalHttpClient::new(std::time::Duration::from_secs(5))
+                    .unwrap();
+            let mut responses = Vec::new();
+            for operation in ["activate", "acknowledge", "fail"] {
+                let mut command =
+                    serde_json::json!({"session_id":"active-session", "lease":asserted_lease});
+                if operation == "fail" {
+                    command["reason"] = serde_json::json!("failure");
+                }
+                let response = http
+                    .send(
+                        &awaken_outbound_http::JsonRequest::post(format!(
+                            "http://{address}/v1/worker/session/realization/{operation}"
+                        ))
+                        .header("x-awaken-worker-id", identity.worker_id.clone())
+                        .json_body(
+                            serde_json::json!({"identity":identity,"command":command}).to_string(),
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                responses.push((operation, response.status(), response.body().to_owned()));
             }
+            server.abort();
+            let _ = server.await;
+            for (operation, status, body) in responses {
+                assert_eq!(status, expect_status, "{rule} {operation}: {body}");
+            }
+            assert_eq!(
+                control.calls.lock().unwrap().len(),
+                expect_calls,
+                "{rule}: expected Control dispatch count"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn renew_session_realization_http_follows_root_renewal_law_matrix() {
+        // R1 normal:              now(150) < asserted(200) == current(200) < requested(400) <= registry(1100) => 200
+        // R2 stale-asserted-live: 0 < asserted(120) <= now(150) < current(300) < requested(500) <= registry(1100) => 200
+        // R3 root-expired:        0 < asserted(120) <= current(150) <= now(150) < requested(500) => 409 StaleOwnership
+        // R4 requested-expired:   requested(150) <= now(150) => 400 before Control
+        // R4 requested-regressed: requested(180) < asserted(200) => 400 before Control
+        // R5 zero-sentinel:       asserted(0) => 400 before Control
+        // R5 registry-expired:    registry(140) <= now(150) => 400 before Control
+        for (
+            rule,
+            asserted_exp,
+            current_exp,
+            requested_exp,
+            registry_ttl,
+            expect_status,
+            expect_calls,
+        ) in [
+            (
+                "R1-normal",
+                200_u64,
+                200_u64,
+                400_u64,
+                1_000_u64,
+                200_u16,
+                1_usize,
+            ),
+            ("R2-stale-asserted-live-root", 120, 300, 500, 1_000, 200, 1),
+            ("R3-root-expired", 120, 150, 500, 1_000, 409, 1),
+            ("R4-requested-expired", 120, 300, 150, 1_000, 400, 0),
+            ("R4-requested-regressed", 200, 300, 180, 1_000, 400, 0),
+            ("R5-zero-sentinel", 0, 300, 500, 1_000, 400, 0),
+            ("R5-registry-expired", 200, 300, 500, 40, 400, 0),
+        ] {
+            let clock = Arc::new(ManualClock::new(100));
+            let directory = Arc::new(MemoryWorkerDirectory::new());
+            let registered = awaken_worker_registry::WorkerDirectory::register(
+                directory.as_ref(),
+                awaken_worker_contract::WorkerRegistration {
+                    worker_id: format!("renew-worker-{rule}"),
+                    incarnation_id: "boot".into(),
+                    manifest: current_manifest(),
+                    create_ledger: None,
+                },
+                100,
+                registry_ttl,
+            )
+            .await
+            .unwrap();
+            let identity = registered.snapshot.identity;
+            let current_lease = SessionRealizationLease {
+                owner: identity.worker_id.clone(),
+                runtime_incarnation: identity.lease_owner(),
+                epoch: 1,
+                expires_at_unix_ms: current_exp,
+            };
+            let control = Arc::new(RootRenewalCheckControl {
+                current_lease,
+                clock: clock.clone(),
+                calls: std::sync::Mutex::new(Vec::new()),
+            });
+            let service = WorkerDispatchService::new({
+                let mut selected_dependencies = worker_dispatch_dependencies(
+                    Arc::new(MemoryDispatchStore::new(clock.clone()))
+                        as Arc<dyn WorkerDispatchAuthority>,
+                    directory,
+                    clock.clone(),
+                );
+                selected_dependencies.lease_policy = Arc::new(FixedWorkerLeasePolicy::new(1_000));
+                selected_dependencies.registry_ttl_ms = 1_000;
+                selected_dependencies.session_work =
+                    Arc::new(ObservedWork(SessionWorkOwnership::NotRequired));
+                selected_dependencies.realizations = control.clone();
+                awaken_dispatch_testkit::resolve_worker_dispatch_dependencies(selected_dependencies)
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    dispatch_transport_router_with_service(Arc::new(service)),
+                )
+                .await
+                .unwrap();
+            });
+            let asserted_lease = SessionRealizationLease {
+                owner: identity.worker_id.clone(),
+                runtime_incarnation: identity.lease_owner(),
+                epoch: 1,
+                expires_at_unix_ms: asserted_exp,
+            };
+            clock.set(150);
+            let http =
+                awaken_outbound_http::InternalHttpClient::new(std::time::Duration::from_secs(5))
+                    .unwrap();
             let response = http
                 .send(
                     &awaken_outbound_http::JsonRequest::post(format!(
-                        "http://{address}/v1/worker/session/realization/{operation}"
+                        "http://{address}/v1/worker/session/realization/renew"
                     ))
                     .header("x-awaken-worker-id", identity.worker_id.clone())
                     .json_body(
-                        serde_json::json!({"identity":identity,"command":command}).to_string(),
+                        serde_json::json!({
+                            "identity": identity,
+                            "command": {
+                                "session_id": "renew-session",
+                                "asserted_lease": asserted_lease,
+                                "requested_expires_at_unix_ms": requested_exp,
+                            }
+                        })
+                        .to_string(),
                     ),
                 )
                 .await
                 .unwrap();
-            responses.push((operation, response.status(), response.body().to_owned()));
-        }
-        server.abort();
-        let _ = server.await;
-        for (operation, status, body) in responses {
-            assert_eq!(status, 400, "A1 {operation}: {body}");
-            assert!(
-                body.contains("Session realization lease is not owned"),
-                "A1 {operation}: authorization, not DTO failure"
+            server.abort();
+            let _ = server.await;
+            assert_eq!(
+                response.status(),
+                expect_status,
+                "{rule}: {}",
+                response.body()
             );
+            assert_eq!(
+                control.calls.lock().unwrap().len(),
+                expect_calls,
+                "{rule}: expected Control dispatch count"
+            );
+        }
+    }
+
+    #[test]
+    fn transport_and_artifact_boundaries_never_check_asserted_lease_liveness() {
+        // Static architecture guard: outer transport/artifact wrappers must not
+        // re-implement Session Root wall-clock liveness on an already-issued
+        // asserted lease. Only newly proposed future deadlines (`target.*` or
+        // `requested_expires_at_unix_ms`) may call `realization_lease_is_live_at`.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(3)
+            .expect("workspace root");
+        for (rel, allowed_proposals) in [
+            (
+                "crates/platform/dispatch/awaken-dispatch-http/src/worker_dispatch.rs",
+                &[][..],
+            ),
+            (
+                "crates/platform/dispatch/awaken-dispatch-http/src/worker_dispatch/session_realization.rs",
+                &[
+                    "request.target.lease_expires_at_unix_ms",
+                    "command.requested_expires_at_unix_ms",
+                ][..],
+            ),
+            (
+                "crates/platform/dispatch/awaken-dispatch-http/src/worker_dispatch/preparation_work.rs",
+                &[][..],
+            ),
+            (
+                "crates/apps/awaken-coordinator/src/artifact_publication.rs",
+                &[][..],
+            ),
+        ] {
+            let source = std::fs::read_to_string(root.join(rel)).expect(rel);
+            let prod = source.split("#[cfg(test)]").next().unwrap_or(&source);
+            for (idx, line) in prod.lines().enumerate() {
+                if line.contains("realization_lease_is_live_at(") {
+                    let window: String =
+                        prod.lines().skip(idx).take(4).collect::<Vec<_>>().join(" ");
+                    assert!(
+                        allowed_proposals
+                            .iter()
+                            .any(|allowed| window.contains(allowed)),
+                        "{rel}:{}: outer boundary must not check asserted lease wall-clock liveness; delegate to Session Root (`realization_lease_authorizes`). snippet: {window}",
+                        idx + 1
+                    );
+                }
+            }
         }
     }
 }

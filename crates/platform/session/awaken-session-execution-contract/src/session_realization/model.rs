@@ -488,6 +488,35 @@ fn issued_retirement_never_expires_live_lease_with_active_run_or_pending_materia
 #[cfg(kani)]
 /// @obligation session_realization.concurrent_drivers_preserve_one_owner_fence
 #[kani::proof]
+fn abandoned_ordinary_preparation_always_invalidates_local_projection() {
+    use awaken_session_contract::LocalProjectionDisposition;
+
+    let has_current_lease = kani::any::<bool>();
+    let lease_matches_asserted = kani::any::<bool>();
+    let current_already_expired_same_generation = kani::any::<bool>();
+
+    let decision = session_issued_retirement_decision(
+        IssuedRetirementFacts::new()
+            .with_admits_realization_effects(true)
+            .with_terminal(false)
+            .with_current_lease(
+                has_current_lease,
+                lease_matches_asserted,
+                current_already_expired_same_generation,
+            )
+            .with_active_work(false, false),
+    );
+    // In every non-terminal, non-Running, non-pending ordinary state, retirement
+    // never preserves an abandoned preparation's local renewal loop.
+    assert_eq!(
+        decision.local_projection_disposition(),
+        LocalProjectionDisposition::InvalidateLocalProjection
+    );
+}
+
+#[cfg(kani)]
+/// @obligation session_realization.concurrent_drivers_preserve_one_owner_fence
+#[kani::proof]
 fn retryable_failure_never_expires_lease_owning_pending_materialization() {
     let retry_initial = kani::any::<bool>();
     let has_pending = kani::any::<bool>();

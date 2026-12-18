@@ -24,30 +24,7 @@ use awaken_session_execution_contract::{
 };
 use awaken_session_types::SessionId;
 
-/// Only the Session root may authorize abandoning an issued local grant.
-/// Failed/missing responses preserve it; the caller still holds the same permit.
-async fn retire_projection(
-    session_id: &SessionId,
-    lease: &SessionRealizationLease,
-    control: &dyn SessionRealizationControl,
-    synchronizer: &dyn SessionProjectionSynchronizer,
-) {
-    if matches!(
-        control
-            .retire_session_realization(
-                awaken_session_execution_contract::RetireSessionRealization {
-                    session_id: session_id.clone(),
-                    lease: lease.clone(),
-                }
-            )
-            .await,
-        Ok(awaken_session_contract::SessionRealizationRetirement::Retired {})
-    ) {
-        let _ = synchronizer
-            .invalidate_session_realization_lease(session_id, lease)
-            .await;
-    }
-}
+use crate::projection_retirement::retire_projection;
 
 /// Close the one repeated effect-failure path. Control owns the durable failure
 /// transition; the synchronizer owns only invalidation of its disposable lease

@@ -407,8 +407,7 @@ pub(super) async fn authorize_session_environment_effect(
             &worker,
             &request.identity,
             request.intent.session_id().as_str(),
-            lease,
-            RealizationAuthorityPurpose::EnvironmentEffect,
+            lease.issued_ownership_claim(),
         )
         .await?;
         let authorization = service
@@ -449,8 +448,7 @@ pub(super) async fn persist_session_environment_receipt(
             &worker,
             &request.identity,
             request.receipt.session_id.as_str(),
-            lease,
-            RealizationAuthorityPurpose::EnvironmentEffect,
+            lease.issued_ownership_claim(),
         )
         .await?;
         let environment = service
@@ -553,13 +551,18 @@ pub(super) async fn renew_session_realization(
             .await?;
         let registry_expiry = authority.snapshot.expires_at_ms;
         let mut command = request.command;
-        let asserted = &command.asserted_lease;
-        if asserted.owner != request.identity.worker_id
-            || asserted.runtime_incarnation != request.identity.lease_owner()
-            || !awaken_session_configuration_contract::resource::realization_lease_is_live_at(
-                asserted.expires_at_unix_ms,
-                authority.now_ms,
-            )
+        // Authenticate only the issued ownership coordinates of `asserted_lease`
+        // (via `issued_ownership_claim`, which omits wall-clock expiry); the
+        // repository-backed Session Root applies `realization_lease_authorizes`
+        // against the current renewed lease. Only the newly proposed
+        // `requested_expires_at_unix_ms` must be in the future here.
+        let asserted_matches = command
+            .asserted_lease
+            .issued_ownership_claim()
+            .is_some_and(|claim| {
+                claim.matches_worker(&request.identity.worker_id, &request.identity.lease_owner())
+            });
+        if !asserted_matches
             || !awaken_session_configuration_contract::resource::realization_lease_is_live_at(
                 command.requested_expires_at_unix_ms,
                 authority.now_ms,
@@ -643,8 +646,7 @@ pub(super) async fn activate_session_realization(
             &worker,
             &request.identity,
             request.command.session_id.as_str(),
-            &request.command.lease,
-            RealizationAuthorityPurpose::ActiveControl,
+            request.command.lease.issued_ownership_claim(),
         )
         .await?;
         let realization = service
@@ -671,8 +673,7 @@ pub(super) async fn acknowledge_session_realization(
             &worker,
             &request.identity,
             request.command.session_id.as_str(),
-            &request.command.lease,
-            RealizationAuthorityPurpose::ActiveControl,
+            request.command.lease.issued_ownership_claim(),
         )
         .await?;
         let realization = service
@@ -699,8 +700,7 @@ pub(super) async fn fail_session_realization(
             &worker,
             &request.identity,
             request.command.session_id.as_str(),
-            &request.command.lease,
-            RealizationAuthorityPurpose::ActiveControl,
+            request.command.lease.issued_ownership_claim(),
         )
         .await?;
         service

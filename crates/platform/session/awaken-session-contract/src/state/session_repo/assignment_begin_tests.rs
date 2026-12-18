@@ -1487,3 +1487,156 @@ fn active_run_excludes_run_free_preparation_and_blocks_live_retire_issued() {
         "already-expired lease on Running replays Retired without mutating root"
     );
 }
+
+#[test]
+fn three_entry_preparation_liveness_has_no_deadlock_cycle() {
+    use crate::{
+        LocalProjectionDisposition, SessionPreparationBeginRequest,
+        SessionRealizationBeginRejection, SessionRealizationBeginRequest,
+        SessionRealizationRetirement as Outcome,
+    };
+
+    // Deadlock-freedom matrix across all three coupled entry points:
+    //   E1: begin(reassign_existing_lease = true)         (waiting Run)
+    //   E2: begin_run_free_preparation                    (background prep loop)
+    //   E3: retire_issued -> local_projection_disposition (exiting prep driver)
+    // Invariant: whenever E1 defers with MaterializationPending AND E2 refuses
+    // Reuse, retiring with the renewed current lease MUST immediately unblock
+    // E1, and even retiring with the stale initial lease MUST invalidate the
+    // local renewal loop so E1 unblocks cleanly once the lease expires.
+    for execution in [
+        SessionExecutionState::Preparing,
+        SessionExecutionState::Activating,
+    ] {
+        for renewed in [false, true] {
+            let mut dto = root(execution).into_snapshot();
+            if let awaken_session_configuration_contract::SessionBaselineState::Frozen(baseline) =
+                &mut dto.baseline
+            {
+                baseline.runtime_placement = awaken_session_types::SessionRuntimePlacement::Worker;
+                baseline.environment.self_hosted = false;
+                baseline.environment.sandbox_provisioning =
+                    awaken_provisioning_contract::SandboxProvisioning::Eager;
+            }
+            dto.realization_progress.run_free_initial_preparation = true;
+            let mut agg = SessionAggregate::try_from(dto).unwrap();
+
+            let (_, grant) = agg
+                .assignment()
+                .begin_run_free_preparation(
+                    SessionPreparationBeginRequest::new(
+                        "workspace",
+                        "worker-a",
+                        "worker-a:1:boot",
+                        10_000,
+                    ),
+                    1_000,
+                )
+                .unwrap();
+            let initial_lease = grant.lease().clone();
+            let mut current_lease = initial_lease.clone();
+            if renewed {
+                current_lease.expires_at_unix_ms = 25_000;
+                agg.assignment().renew(current_lease.clone()).unwrap();
+            }
+
+            // Waiting Run opens active activity while Session is Preparing/Activating.
+            let _ = agg.activity().open(Some(1), true, false, 2_000, 0, None);
+
+            // E1: waiting Run is blocked on MaterializationPending while prep lease is live.
+            assert!(matches!(
+                agg.assignment().begin(
+                    SessionRealizationBeginRequest::new(
+                        "workspace",
+                        "worker-b",
+                        "worker-b:1:boot",
+                        30_000,
+                        true,
+                        None,
+                    ),
+                    2_000,
+                ),
+                Err(SessionRealizationBeginRejection::Environment(
+                    crate::SessionEnvironmentRejection::MaterializationPending
+                ))
+            ));
+
+            // E2: run-free preparation refuses Reuse because an active activity exists.
+            assert!(matches!(
+                agg.assignment().begin_run_free_preparation(
+                    SessionPreparationBeginRequest::new(
+                        "workspace",
+                        "worker-a",
+                        "worker-a:1:boot",
+                        30_000,
+                    ),
+                    2_000,
+                ),
+                Err(SessionRealizationBeginRejection::Assignment(
+                    crate::SessionAggregateCommandError::PreparationNotReady
+                ))
+            ));
+
+            // E3a: retiring with the current local lease immediately closes the root
+            // lease and unblocks E1 without waiting for TTL expiry.
+            let mut immediate = agg.clone();
+            let immediate_outcome = immediate.assignment().retire_issued(&current_lease);
+            assert_eq!(
+                immediate_outcome,
+                Outcome::Retired {},
+                "{execution:?}/renewed={renewed}"
+            );
+            assert_eq!(
+                immediate_outcome.local_projection_disposition(),
+                LocalProjectionDisposition::InvalidateLocalProjection
+            );
+            assert!(
+                immediate
+                    .assignment()
+                    .begin(
+                        SessionRealizationBeginRequest::new(
+                            "workspace",
+                            "worker-b",
+                            "worker-b:1:boot",
+                            30_000,
+                            true,
+                            None,
+                        ),
+                        2_000,
+                    )
+                    .is_ok(),
+                "{execution:?}/renewed={renewed}: E1 must unblock immediately after exact retire"
+            );
+
+            // E3b: even if an in-flight renewal raced so retire_issued sees the stale
+            // initial lease (Superseded), local_projection_disposition MUST still stop
+            // background renewal so E1 unblocks cleanly after current_lease expires.
+            if renewed {
+                let mut raced = agg.clone();
+                let raced_outcome = raced.assignment().retire_issued(&initial_lease);
+                assert_eq!(raced_outcome, Outcome::Superseded {});
+                assert_eq!(
+                    raced_outcome.local_projection_disposition(),
+                    LocalProjectionDisposition::InvalidateLocalProjection
+                );
+                assert!(
+                    raced
+                        .assignment()
+                        .begin(
+                            SessionRealizationBeginRequest::new(
+                                "workspace",
+                                "worker-b",
+                                "worker-b:1:boot",
+                                60_000,
+                                true,
+                                None,
+                            ),
+                            current_lease.expires_at_unix_ms,
+                        )
+                        .is_ok(),
+                    "{execution:?}: once local renewal stops, E1 unblocks at lease expiry"
+                );
+            }
+        }
+    }
+}

@@ -10,6 +10,7 @@
 //! without one context reaching into the other's application.
 
 mod control_deadline;
+mod projection_retirement;
 mod session_realization_driver;
 mod terminal_cleanup_driver;
 mod terminal_cleanup_lease;
