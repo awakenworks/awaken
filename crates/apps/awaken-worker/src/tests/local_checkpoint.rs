@@ -72,8 +72,20 @@ async fn a_workdir_worker_advertises_its_checkpoint_format_only_with_custody() {
         "L3"
     );
 
-    let mut local_fs = workdir;
-    local_fs.sandbox.checkpoint_local_dir = Some(base.path().join("archives/checkpoints"));
+    let mut local_fs = workdir.clone();
+    let local_checkpoint_dir = base.path().join("archives/checkpoints");
+    // Plant a real FM8 `.tmp` crash leftover before building the WorkerNode.
+    // `PreparedCheckpointStore` must open and sweep it synchronously during
+    // `prepare_session_environment_from_deployment` / `build()`, never lazily
+    // inside `WorkerNode::run()`.
+    let stale_tmp_dir = local_checkpoint_dir
+        .join("v1")
+        .join("scopes")
+        .join("boot-sweep");
+    std::fs::create_dir_all(&stale_tmp_dir).unwrap();
+    let stale_tmp = stale_tmp_dir.join(".deadbeef.88888.0.tmp");
+    std::fs::write(&stale_tmp, b"crash-before-startup").unwrap();
+    local_fs.sandbox.checkpoint_local_dir = Some(local_checkpoint_dir);
     let local_deployed = local_worker(local_fs, false).await;
     assert!(
         local_deployed
@@ -81,5 +93,33 @@ async fn a_workdir_worker_advertises_its_checkpoint_format_only_with_custody() {
             .checkpoint_formats
             .contains(&format),
         "L4"
+    );
+    assert!(
+        !stale_tmp.exists(),
+        "L4/FM8: WorkerNode build must sweep stale checkpoint .tmp leftovers before run()"
+    );
+
+    // Invalid S3 checkpoint custody must fail fast during build() before a
+    // WorkerNode can be constructed or registered.
+    let mut invalid_s3 = workdir;
+    invalid_s3.sandbox.checkpoint_s3 = Some(awaken_deployment_config::SandboxCheckpointS3Config {
+        bucket: "   ".into(),
+        region: "us-east-1".into(),
+        prefix: "awaken".into(),
+    });
+    let invalid_err = WorkerNodeBuilder::new(
+        awaken_worker_transport_security::WorkerUpstream::new("http://control"),
+        awaken_time::system_clock(),
+    )
+    .with_deployment_config(invalid_s3, false)
+    .with_standard_manifest(Default::default())
+    .prepare_session_environment_from_deployment()
+    .await
+    .and_then(WorkerNodeBuilder::build)
+    .err()
+    .expect("L5: blank S3 checkpoint bucket must fail during build");
+    assert!(
+        invalid_err.to_string().contains("sandbox_checkpoint_s3"),
+        "L5: {invalid_err}"
     );
 }

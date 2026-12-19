@@ -585,15 +585,15 @@ async fn serve_prepared_process(
     let private_app =
         private_app.layer(axum::middleware::from_fn(awaken_observability::trace_http));
 
-    let admin_listener = match &deployment.admin_listen {
-        Some(admin_addr) => Some(
-            tokio::net::TcpListener::bind(admin_addr)
-                .await
-                .map_err(|error| friendly_bind_error("admin", admin_addr, error))?,
-        ),
-        None => None,
-    };
-    let (public_listener, private_listener) = bind_application_listeners(&deployment).await?;
+    let (public_listener, private_listener, startup_ready) =
+        bind_application_listeners_after_worker_validation(
+            &deployment,
+            prepared_worker.as_ref(),
+            &worker_inputs,
+            process_clock.clone(),
+        )
+        .await?;
+    let admin_listener = bind_admin_listener(&deployment, &startup_ready).await?;
 
     if let (Some(listener), Some(admin_addr)) = (admin_listener, &deployment.admin_listen) {
         let admin = crate::process_admin_router(controller);
@@ -615,18 +615,6 @@ async fn serve_prepared_process(
             listener.local_addr().expect("bound listener address")
         )
     });
-    if let Some(prepared) = &prepared_worker {
-        // Validate the reusable composition before advertising readiness. The
-        // supervisor constructs a fresh incarnation from this same secret-safe
-        // composition whenever registry authority is lost.
-        let upstream = worker_url
-            .clone()
-            .expect("AllInOne binds its private Worker surface");
-        let clock = process_clock.clone();
-        prepared
-            .validate(upstream, &deployment, &worker_inputs, clock)
-            .await?;
-    }
     if role == ServiceRole::AllInOne {
         eprintln!("\n  Awaken is ready\n");
         eprintln!("  Console   {url}");
@@ -799,21 +787,131 @@ fn configured_process_admin_controller(
     controller
 }
 
+mod startup_readiness {
+    use std::sync::Arc;
+
+    use crate::config::ResolvedDeployment;
+
+    /// Non-forgeable witness proving startup worker validation (including local
+    /// checkpoint store opening and FM8 stale `.tmp` cleanup) has completed
+    /// before public or admin TCP listeners are bound.
+    ///
+    /// ```compile_fail
+    /// // Outer callers cannot forge a StartupReadinessProof directly.
+    /// use awaken_process_startup::StartupReadinessProof;
+    /// let _forged = StartupReadinessProof { _sealed: () };
+    /// ```
+    #[derive(Debug, Clone, Copy)]
+    pub struct StartupReadinessProof {
+        _sealed: (),
+    }
+
+    pub(super) async fn validate_colocated_worker(
+        prepared: &Arc<dyn crate::ColocatedWorker>,
+        upstream: String,
+        deployment: &ResolvedDeployment,
+        worker_inputs: &crate::ColocatedWorkerInputs,
+        clock: Arc<dyn awaken_time::WallClock>,
+    ) -> Result<StartupReadinessProof, String> {
+        prepared
+            .validate(upstream, deployment, worker_inputs, clock)
+            .await?;
+        Ok(StartupReadinessProof { _sealed: () })
+    }
+
+    pub(super) const fn without_colocated_worker() -> StartupReadinessProof {
+        StartupReadinessProof { _sealed: () }
+    }
+}
+
+pub use startup_readiness::StartupReadinessProof;
+
+async fn bind_public_listener(
+    deployment: &ResolvedDeployment,
+    _ready: &StartupReadinessProof,
+) -> Result<tokio::net::TcpListener, String> {
+    tokio::net::TcpListener::bind(&deployment.bind)
+        .await
+        .map_err(|error| friendly_bind_error("public server", &deployment.bind, error))
+}
+
+async fn bind_admin_listener(
+    deployment: &ResolvedDeployment,
+    _ready: &StartupReadinessProof,
+) -> Result<Option<tokio::net::TcpListener>, String> {
+    match &deployment.admin_listen {
+        Some(admin_addr) => Ok(Some(
+            tokio::net::TcpListener::bind(admin_addr)
+                .await
+                .map_err(|error| friendly_bind_error("admin", admin_addr, error))?,
+        )),
+        None => Ok(None),
+    }
+}
+
+async fn bind_private_listener(
+    deployment: &ResolvedDeployment,
+) -> Result<Option<tokio::net::TcpListener>, String> {
+    match deployment.internal_bind.as_deref() {
+        Some(address) => {
+            Ok(Some(tokio::net::TcpListener::bind(address).await.map_err(
+                |error| friendly_bind_error("private server", address, error),
+            )?))
+        }
+        None => Ok(None),
+    }
+}
+
 async fn bind_application_listeners(
     deployment: &ResolvedDeployment,
 ) -> Result<(tokio::net::TcpListener, Option<tokio::net::TcpListener>), String> {
-    let public = tokio::net::TcpListener::bind(&deployment.bind)
-        .await
-        .map_err(|error| friendly_bind_error("public server", &deployment.bind, error))?;
-    let private = match deployment.internal_bind.as_deref() {
-        Some(address) => Some(
-            tokio::net::TcpListener::bind(address)
-                .await
-                .map_err(|error| friendly_bind_error("private server", address, error))?,
-        ),
-        None => None,
-    };
+    let ready = startup_readiness::without_colocated_worker();
+    let public = bind_public_listener(deployment, &ready).await?;
+    let private = bind_private_listener(deployment).await?;
     Ok((public, private))
+}
+
+async fn bind_application_listeners_after_worker_validation(
+    deployment: &ResolvedDeployment,
+    prepared_worker: Option<&Arc<dyn crate::ColocatedWorker>>,
+    worker_inputs: &crate::ColocatedWorkerInputs,
+    clock: Arc<dyn awaken_time::WallClock>,
+) -> Result<
+    (
+        tokio::net::TcpListener,
+        Option<tokio::net::TcpListener>,
+        StartupReadinessProof,
+    ),
+    String,
+> {
+    let Some(prepared) = prepared_worker else {
+        let ready = startup_readiness::without_colocated_worker();
+        let (public, private) = bind_application_listeners(deployment).await?;
+        return Ok((public, private, ready));
+    };
+    let private_listener = bind_private_listener(deployment).await?;
+    let upstream = format!(
+        "http://{}",
+        private_listener
+            .as_ref()
+            .expect("AllInOne binds its private Worker surface")
+            .local_addr()
+            .expect("bound listener address")
+    );
+    // Validate the reusable composition (including local checkpoint store
+    // startup cleanup) to mint `StartupReadinessProof` before binding any
+    // public or admin listener so TCP/HTTP probes cannot observe an open port
+    // before startup recovery finishes.
+    let ready = startup_readiness::validate_colocated_worker(
+        prepared,
+        upstream,
+        deployment,
+        worker_inputs,
+        clock,
+    )
+    .await?;
+    let public_listener = bind_public_listener(deployment, &ready).await?;
+    Ok((public_listener, private_listener, ready))
 }
 
 pub(crate) async fn wait_for_surface_shutdown(mut receiver: tokio::sync::watch::Receiver<bool>) {
@@ -2399,5 +2497,157 @@ control_service_token_file = {token:?}
         let mut coord = crate::CoordinatorServiceAdapters::default();
         attach_colocated_local_transport(&base_deployment, None, &mut coord, clock).expect("T6");
         assert!(coord.worker_transport_override.is_none(), "T6");
+    }
+
+    #[tokio::test]
+    async fn public_listener_stays_closed_until_colocated_worker_validation_finishes() {
+        // Cause/effect matrix for `bind_application_listeners_after_worker_validation`:
+        // V1 colocated worker `validate()` is still running (e.g. sweeping stale
+        //    checkpoint `.tmp` files) -> public port rejects TCP connect.
+        // V2 `validate()` finishes cleanup and returns Ok -> public port binds
+        //    and accepts TCP connect with startup cleanup already complete.
+        // V3 `validate()` returns Err -> public port is never bound and the
+        //    private listener is dropped immediately.
+        struct GatedValidationWorker {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            cleanup_file: Option<std::path::PathBuf>,
+            fail: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::ColocatedWorker for GatedValidationWorker {
+            async fn validate(
+                &self,
+                _upstream: String,
+                _deployment: &ResolvedDeployment,
+                _inputs: &crate::ColocatedWorkerInputs,
+                _clock: Arc<dyn awaken_time::WallClock>,
+            ) -> Result<(), String> {
+                self.entered.notify_one();
+                tokio::time::timeout(std::time::Duration::from_secs(5), self.release.notified())
+                    .await
+                    .expect("test releases gated worker validation");
+                if let Some(path) = &self.cleanup_file {
+                    std::fs::remove_file(path).map_err(|error| error.to_string())?;
+                }
+                if self.fail {
+                    Err("injected worker validation failure".into())
+                } else {
+                    Ok(())
+                }
+            }
+
+            async fn run_incarnation(
+                &self,
+                _upstream: String,
+                _deployment: &ResolvedDeployment,
+                _inputs: &crate::ColocatedWorkerInputs,
+                _clock: Arc<dyn awaken_time::WallClock>,
+                _shutdown: tokio::sync::watch::Receiver<
+                    Option<awaken_worker_contract::WorkerShutdown>,
+                >,
+            ) -> Result<Result<(), String>, String> {
+                Ok(Ok(()))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = dir.path().join(".deadbeef.88888.0.tmp");
+        std::fs::write(&sentinel, b"stale").unwrap();
+
+        let reserved_public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let public_addr = reserved_public.local_addr().unwrap();
+        drop(reserved_public);
+
+        let mut deployment = crate::config::local_test_deployment(dir.path().to_path_buf());
+        deployment.bind = public_addr.to_string();
+        deployment.internal_bind = Some("127.0.0.1:0".to_string());
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let worker: Arc<dyn crate::ColocatedWorker> = Arc::new(GatedValidationWorker {
+            entered: entered.clone(),
+            release: release.clone(),
+            cleanup_file: Some(sentinel.clone()),
+            fail: false,
+        });
+        let deployment_v1 = deployment.clone();
+        let bind_task = tokio::spawn(async move {
+            bind_application_listeners_after_worker_validation(
+                &deployment_v1,
+                Some(&worker),
+                &crate::ColocatedWorkerInputs::default(),
+                awaken_time::system_clock(),
+            )
+            .await
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+            .await
+            .expect("bind helper enters colocated worker validation");
+        assert!(
+            tokio::net::TcpStream::connect(public_addr).await.is_err(),
+            "V1: public listener must stay closed while colocated worker validation runs"
+        );
+        assert!(sentinel.exists(), "V1: cleanup not yet released");
+
+        release.notify_one();
+        let (public_listener, private_listener, _ready) = bind_task
+            .await
+            .expect("join")
+            .expect("V2: bind succeeds after validation");
+        assert!(
+            !sentinel.exists(),
+            "V2: startup cleanup finished before bind"
+        );
+        assert!(
+            private_listener.is_some(),
+            "V2: private listener bound for colocated worker"
+        );
+        assert!(
+            tokio::net::TcpStream::connect(public_listener.local_addr().unwrap())
+                .await
+                .is_ok(),
+            "V2: public listener accepts connections once validation completes"
+        );
+        drop(public_listener);
+        drop(private_listener);
+
+        // V3: validation error keeps public port unbound and drops private listener.
+        let reserved_private = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let private_addr = reserved_private.local_addr().unwrap();
+        drop(reserved_private);
+        let mut fail_deployment = deployment;
+        fail_deployment.internal_bind = Some(private_addr.to_string());
+        let fail_entered = Arc::new(tokio::sync::Notify::new());
+        let fail_release = Arc::new(tokio::sync::Notify::new());
+        fail_release.notify_one();
+        let failing_worker: Arc<dyn crate::ColocatedWorker> = Arc::new(GatedValidationWorker {
+            entered: fail_entered,
+            release: fail_release,
+            cleanup_file: None,
+            fail: true,
+        });
+        let err = bind_application_listeners_after_worker_validation(
+            &fail_deployment,
+            Some(&failing_worker),
+            &crate::ColocatedWorkerInputs::default(),
+            awaken_time::system_clock(),
+        )
+        .await
+        .expect_err("V3: failing validation aborts bind");
+        assert!(
+            err.contains("injected worker validation failure"),
+            "V3: {err}"
+        );
+        assert!(
+            tokio::net::TcpStream::connect(public_addr).await.is_err(),
+            "V3: public listener was never bound"
+        );
+        assert!(
+            tokio::net::TcpListener::bind(private_addr).await.is_ok(),
+            "V3: private listener was released on validation error"
+        );
     }
 }

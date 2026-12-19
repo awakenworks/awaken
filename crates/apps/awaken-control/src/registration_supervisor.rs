@@ -107,9 +107,35 @@ const REGISTRATION_RECOVERY_PENDING: &str = "registration_recovery_pending";
 /// The supervisor retries the domain itself; operators need not resubmit.
 const RETRY_WITH_BACKOFF: &str = "retry_with_backoff";
 
+/// Non-forgeable witness proving [`StaticRegistrationSupervisor::wait_for_initial_pass`]
+/// has completed (settled or bounded-degraded) before the Control component is
+/// returned to process startup.
+///
+/// ```compile_fail
+/// // Outer crates cannot forge an InitialRegistrationPassProof without
+/// // awaiting `StaticRegistrationSupervisor::wait_for_initial_pass`.
+/// use awaken_control::InitialRegistrationPassProof;
+/// let _forged = InitialRegistrationPassProof { completed: true };
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InitialRegistrationPassProof {
+    completed: bool,
+}
+
+impl InitialRegistrationPassProof {
+    /// Returns `true` when the initial recovery pass recorded its result
+    /// before the startup timeout elapsed, or `false` when the bounded timeout
+    /// fired and recovery continues in the background.
+    #[must_use]
+    pub const fn completed(self) -> bool {
+        self.completed
+    }
+}
+
 pub struct StaticRegistrationSupervisor {
     health: Arc<RegistrationHealth>,
     wake: tokio::sync::watch::Sender<u64>,
+    initial_pass: tokio::sync::watch::Receiver<bool>,
 }
 
 impl StaticRegistrationSupervisor {
@@ -136,10 +162,12 @@ impl StaticRegistrationSupervisor {
     ) -> Arc<Self> {
         let health = Arc::new(RegistrationHealth::default());
         let (wake, mut wake_rx) = tokio::sync::watch::channel(0_u64);
+        let (initial_pass_tx, initial_pass) = tokio::sync::watch::channel(false);
         let task_health = health.clone();
         service_lifecycle.spawn("control-static-registration", move |cancel| async move {
             let mut failures = 0_u32;
             let mut environment_projection_recovered = false;
+            let mut initial_pass_announced = false;
             loop {
                 let environment_recovery = async {
                     if environment_projection_recovered {
@@ -156,6 +184,10 @@ impl StaticRegistrationSupervisor {
                 let pending =
                     usize::from(agent_result.is_err()) + usize::from(environment_result.is_err());
                 task_health.record(pending);
+                if !initial_pass_announced {
+                    initial_pass_announced = true;
+                    let _ = initial_pass_tx.send(true);
+                }
                 // Recovery errors can carry store URLs and credentials, so
                 // diagnostics name only the stable code, the pending domain and
                 // the recovery direction, never the raw error text.
@@ -197,12 +229,41 @@ impl StaticRegistrationSupervisor {
             }
             Ok(())
         });
-        Arc::new(Self { health, wake })
+        Arc::new(Self {
+            health,
+            wake,
+            initial_pass,
+        })
     }
 
     #[must_use]
     pub fn health(&self) -> Arc<RegistrationHealth> {
         self.health.clone()
+    }
+
+    /// Wait for the supervisor's first recovery pass to record its result
+    /// (whether settled or degraded), bounded by `timeout`.
+    ///
+    /// Returns an [`InitialRegistrationPassProof`] whose
+    /// [`completed()`](InitialRegistrationPassProof::completed) is `true` once
+    /// the first pass recorded its result and `false` if `timeout` elapsed or
+    /// the task stopped beforehand.
+    pub async fn wait_for_initial_pass(&self, timeout: Duration) -> InitialRegistrationPassProof {
+        let mut rx = self.initial_pass.clone();
+        if *rx.borrow_and_update() {
+            return InitialRegistrationPassProof { completed: true };
+        }
+        let completed = tokio::time::timeout(timeout, async {
+            while rx.changed().await.is_ok() {
+                if *rx.borrow_and_update() {
+                    return true;
+                }
+            }
+            *rx.borrow_and_update()
+        })
+        .await
+        .unwrap_or(false);
+        InitialRegistrationPassProof { completed }
     }
 
     /// Request an immediate idempotent recovery pass. Durable facts remain the
@@ -481,5 +542,158 @@ mod tests {
             .shutdown(Duration::from_secs(1))
             .await
             .expect("test supervisor stops cooperatively");
+    }
+
+    #[tokio::test]
+    async fn wait_for_initial_pass_gates_cold_start_without_blocking_degraded_or_hung_peers() {
+        // Decision table for `wait_for_initial_pass(timeout)`:
+        // I1 first pass succeeds after async work -> returns true only after
+        //    both agent and environment catalogs are hydrated (pending_domains == 0)
+        // I2 first pass degrades (remote outage) -> returns true promptly once
+        //    the first attempt records pending_domains > 0, ready remains true
+        // I3 first pass stalls beyond timeout -> returns false when timeout
+        //    elapses so process startup never deadlocks.
+        struct GatedAgentRecovery {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            fail: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl PublicationBindingReconciler for GatedAgentRecovery {
+            async fn reconcile(&self) -> Result<usize, String> {
+                Ok(0)
+            }
+
+            async fn reconcile_all(&self) -> Result<usize, String> {
+                Ok(0)
+            }
+
+            async fn recover_registrations(&self) -> Result<usize, String> {
+                self.entered.notify_one();
+                tokio::time::timeout(Duration::from_secs(5), self.release.notified())
+                    .await
+                    .expect("test releases gated agent recovery");
+                if self.fail {
+                    Err("agent unavailable".into())
+                } else {
+                    Ok(1)
+                }
+            }
+        }
+
+        // I1: settled pass completes hydration before returning true.
+        let env_store = Arc::new(awaken_env_store::InMemoryEnvRegistry::new(
+            awaken_time::system_clock(),
+        ));
+        let custom = env_store
+            .create_once(awaken_environment_contract::CreateEnvironmentCommand {
+                command_id: "cold-start-initial-pass".into(),
+                name: "custom-cold-start".into(),
+                description: None,
+                metadata: Default::default(),
+                scope: None,
+                config: awaken_environment_contract::EnvironmentConfig::SelfHosted,
+                sandbox_policy: None,
+            })
+            .await
+            .unwrap();
+        let registrar = Arc::new(EnvironmentRegistrar::default());
+        let environments = Arc::new(EnvironmentApplication::new(
+            env_store,
+            registrar.clone(),
+            Arc::new(awaken_sandbox_policy_store::InMemorySandboxExecutionPolicyStore::default()),
+        ));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let agents = Arc::new(GatedAgentRecovery {
+            entered: entered.clone(),
+            release: release.clone(),
+            fail: false,
+        });
+        let lifecycle = awaken_service_lifecycle::ServiceLifecycle::new();
+        let supervisor = StaticRegistrationSupervisor::start_with_config(
+            agents,
+            environments.registration_delivery(),
+            RegistrationSupervisorConfig {
+                retry_min: Duration::from_secs(60),
+                retry_max: Duration::from_secs(60),
+                settled_interval: Duration::from_secs(60),
+            },
+            &lifecycle,
+        );
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("supervisor enters initial agent recovery pass");
+        // I3: while the first pass is still blocked, a short timeout returns completed=false.
+        assert!(
+            !supervisor
+                .wait_for_initial_pass(Duration::from_millis(20))
+                .await
+                .completed(),
+            "I3: bounded timeout must return completed=false while initial pass is still running"
+        );
+        release.notify_one();
+        assert!(
+            supervisor
+                .wait_for_initial_pass(Duration::from_secs(2))
+                .await
+                .completed(),
+            "I1: wait_for_initial_pass must return completed=true once the initial pass completes"
+        );
+        assert!(
+            *registrar.registrations.lock().unwrap() >= 1,
+            "I1: user-created environment `{custom:?}` must be registered before returning",
+        );
+        assert_eq!(supervisor.health().snapshot().pending_domains, 0, "I1");
+        // Calling again after completion returns immediately.
+        assert!(
+            supervisor
+                .wait_for_initial_pass(Duration::from_millis(1))
+                .await
+                .completed(),
+            "I1: subsequent wait returns immediately"
+        );
+        lifecycle
+            .shutdown(Duration::from_secs(1))
+            .await
+            .expect("I1 lifecycle stops");
+
+        // I2: degraded first pass still completes promptly and keeps ready=true.
+        let degraded_envs = Arc::new(EnvironmentApplication::new(
+            Arc::new(awaken_env_store::InMemoryEnvRegistry::new(
+                awaken_time::system_clock(),
+            )),
+            Arc::new(EnvironmentRegistrar::default()),
+            Arc::new(awaken_sandbox_policy_store::InMemorySandboxExecutionPolicyStore::default()),
+        ));
+        let degraded_agents = Arc::new(AgentRecovery {
+            fail: AtomicBool::new(true),
+        });
+        let degraded_lifecycle = awaken_service_lifecycle::ServiceLifecycle::new();
+        let degraded_supervisor = StaticRegistrationSupervisor::start_with_config(
+            degraded_agents,
+            degraded_envs.registration_delivery(),
+            RegistrationSupervisorConfig {
+                retry_min: Duration::from_secs(60),
+                retry_max: Duration::from_secs(60),
+                settled_interval: Duration::from_secs(60),
+            },
+            &degraded_lifecycle,
+        );
+        assert!(
+            degraded_supervisor
+                .wait_for_initial_pass(Duration::from_secs(2))
+                .await
+                .completed(),
+            "I2: degraded first pass must still unblock startup promptly"
+        );
+        let degraded_snapshot = degraded_supervisor.health().snapshot();
+        assert!(degraded_snapshot.ready, "I2: process stays ready");
+        assert_eq!(degraded_snapshot.pending_domains, 1, "I2: pending recorded");
+        degraded_lifecycle
+            .shutdown(Duration::from_secs(1))
+            .await
+            .expect("I2 lifecycle stops");
     }
 }

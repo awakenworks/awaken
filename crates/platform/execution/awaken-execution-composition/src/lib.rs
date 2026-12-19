@@ -31,6 +31,75 @@ pub use acp_provision::PublishedAcpLaunchResolver;
 pub use checkpoint_fs::FsCheckpointStore;
 pub use sandbox_source::{AcpLaunchRegistry, LaunchSource};
 
+/// Non-forgeable witness that a deployment's Sandbox checkpoint byte-custody
+/// configuration has been validated and synchronously opened (for local
+/// filesystem stores, including FM8 stale `.tmp` crash-leftover sweeping)
+/// before a Worker enters its runtime loop or a process opens public traffic.
+///
+/// ```compile_fail
+/// // Outer crates cannot forge a PreparedCheckpointStore without calling
+/// // `PreparedCheckpointStore::open_from_deployment`.
+/// use awaken_execution_composition::PreparedCheckpointStore;
+/// let _forged = PreparedCheckpointStore { store: None };
+/// ```
+///
+/// ```compile_fail
+/// // `with_prepared_session_environment` requires a `PreparedCheckpointStore`
+/// // witness rather than an unvalidated `Option` or raw deployment reference.
+/// # async fn check(
+/// #     host: awaken_session_executor::SessionExecutorBuilder,
+/// #     deployment: &awaken_deployment_config::DeploymentConfig,
+/// #     policy: &awaken_execution_composition::ContainerTierPolicy,
+/// # ) {
+/// let _ = awaken_execution_composition::with_prepared_session_environment(
+///     host,
+///     deployment,
+///     None,
+///     None,
+///     policy,
+/// )
+/// .await;
+/// # }
+/// ```
+#[derive(Clone)]
+pub struct PreparedCheckpointStore {
+    store: Option<Arc<dyn awaken_provisioning_contract::SandboxCheckpointStore>>,
+}
+
+impl PreparedCheckpointStore {
+    /// Validate checkpoint custody settings on `deployment` and synchronously
+    /// open the configured store (`S3CheckpointStore` builds lazily in memory
+    /// with zero network I/O; `FsCheckpointStore::open` creates the root and
+    /// sweeps stale `.tmp` leftovers).
+    pub fn open_from_deployment(deployment: &DeploymentConfig) -> Result<Self, String> {
+        deployment.validate_checkpoint_configuration()?;
+        let store: Option<Arc<dyn awaken_provisioning_contract::SandboxCheckpointStore>> = match (
+            &deployment.sandbox.checkpoint_s3,
+            &deployment.sandbox.checkpoint_local_dir,
+        ) {
+            (Some(config), None) => Some(Arc::new(checkpoint_s3::S3CheckpointStore::from_config(
+                config,
+            )?)),
+            (None, Some(dir)) => Some(Arc::new(checkpoint_fs::FsCheckpointStore::open(dir)?)),
+            (None, None) | (Some(_), Some(_)) => None,
+        };
+        Ok(Self { store })
+    }
+
+    /// Whether this deployment opened a checkpoint byte-custody store.
+    #[must_use]
+    pub fn is_configured(&self) -> bool {
+        self.store.is_some()
+    }
+
+    fn install_into(self, host: SessionExecutorBuilder) -> SessionExecutorBuilder {
+        match self.store {
+            Some(store) => host.with_environment_checkpoint_store(store),
+            None => host,
+        }
+    }
+}
+
 pub use container::{ContainerTierPolicy, build_container_environment_for_realization};
 pub use local::{
     local_tier_readiness, resolve_sandbox_tier, select_local_session_environment,
@@ -217,6 +286,28 @@ pub async fn with_session_environment_from_deployment(
     .await
 }
 
+/// [`with_session_environment_from_deployment`] using a checkpoint store that
+/// was already validated and opened during Worker startup (`WorkerNodeBuilder`),
+/// guaranteeing `WorkerNode::run` never lazily opens `FsCheckpointStore` or
+/// `S3CheckpointStore` after readiness has been advertised.
+pub async fn with_prepared_session_environment(
+    host: SessionExecutorBuilder,
+    deployment: &DeploymentConfig,
+    prepared_checkpoint_store: PreparedCheckpointStore,
+    hand_factory: Option<Arc<dyn HandExecutorFactory>>,
+    policy: &ContainerTierPolicy,
+) -> Result<SessionExecutorBuilder, String> {
+    with_prepared_session_environment_at(
+        host,
+        deployment,
+        prepared_checkpoint_store,
+        hand_factory,
+        local::installed_namespace_hand_path(),
+        policy,
+    )
+    .await
+}
+
 /// [`with_session_environment_from_deployment`] with the installed namespace
 /// Hand companion supplied by the caller (installed-binary qualification):
 /// Cargo's exact artifact rather than the release installation directory.
@@ -224,6 +315,26 @@ pub async fn with_session_environment_from_deployment(
 pub async fn with_session_environment_from_deployment_at(
     host: SessionExecutorBuilder,
     deployment: &DeploymentConfig,
+    hand_factory: Option<Arc<dyn HandExecutorFactory>>,
+    namespace_hand_path: std::path::PathBuf,
+    policy: &ContainerTierPolicy,
+) -> Result<SessionExecutorBuilder, String> {
+    let prepared_checkpoint_store = PreparedCheckpointStore::open_from_deployment(deployment)?;
+    with_prepared_session_environment_at(
+        host,
+        deployment,
+        prepared_checkpoint_store,
+        hand_factory,
+        namespace_hand_path,
+        policy,
+    )
+    .await
+}
+
+async fn with_prepared_session_environment_at(
+    host: SessionExecutorBuilder,
+    deployment: &DeploymentConfig,
+    prepared_checkpoint_store: PreparedCheckpointStore,
     hand_factory: Option<Arc<dyn HandExecutorFactory>>,
     namespace_hand_path: std::path::PathBuf,
     policy: &ContainerTierPolicy,
@@ -244,19 +355,7 @@ pub async fn with_session_environment_from_deployment_at(
     let host =
         select_local_session_environment(host, deployment, hand_factory, namespace_hand_path)
             .await?;
-    deployment.validate_checkpoint_configuration()?;
-    let host = match (
-        &deployment.sandbox.checkpoint_s3,
-        &deployment.sandbox.checkpoint_local_dir,
-    ) {
-        (Some(config), None) => host.with_environment_checkpoint_store(Arc::new(
-            checkpoint_s3::S3CheckpointStore::from_config(config)?,
-        )),
-        (None, Some(dir)) => host.with_environment_checkpoint_store(Arc::new(
-            checkpoint_fs::FsCheckpointStore::open(dir)?,
-        )),
-        (None, None) | (Some(_), Some(_)) => host,
-    };
+    let host = prepared_checkpoint_store.install_into(host);
     Ok(if deployment.acp.is_some() {
         with_backend_owned_environment(host, deployment)
     } else {

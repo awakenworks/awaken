@@ -179,6 +179,7 @@ pub struct WorkerNodeBuilder {
     #[cfg(feature = "container-k8s")]
     k8s_create_client: Option<Arc<WorkerK8sCreateClient>>,
     prepared_local_sandbox: Option<manifest::PreparedLocalSandbox>,
+    prepared_checkpoint_store: Option<awaken_execution_composition::PreparedCheckpointStore>,
     mcp_attachment_realizer:
         Option<Arc<dyn awaken_session_execution_contract::McpAttachmentRealizer>>,
     memory_mounter_factory: Option<RegisteredMemoryMounterFactory>,
@@ -289,6 +290,7 @@ impl WorkerNodeBuilder {
             #[cfg(feature = "container-k8s")]
             k8s_create_client: None,
             prepared_local_sandbox: None,
+            prepared_checkpoint_store: None,
             mcp_attachment_realizer: None,
             memory_mounter_factory: None,
             admin_tools: Vec::new(),
@@ -374,6 +376,7 @@ impl WorkerNodeBuilder {
         self.deployment = deployment;
         self.trace_file_present = trace_file_present;
         self.prepared_local_sandbox = None;
+        self.prepared_checkpoint_store = None;
         self
     }
 
@@ -718,6 +721,14 @@ impl WorkerNodeBuilder {
         }
         self.manifest
             .require_capacity(&self.standard_manifest_config, &self.deployment)?;
+        if self.prepared_checkpoint_store.is_none() {
+            self.prepared_checkpoint_store = Some(
+                awaken_execution_composition::PreparedCheckpointStore::open_from_deployment(
+                    &self.deployment,
+                )
+                .map_err(WorkerNodeBuildError)?,
+            );
+        }
         if !self.deployment.sandbox_tier.is_container()
             && self.session_container_provider.is_none()
             && self.enclosing_sandbox_boundary.is_none()
@@ -891,13 +902,20 @@ impl WorkerNodeBuilder {
             .application
             .capabilities()
             .map_err(WorkerNodeBuildError)?;
-        // The deployment's checkpoint byte custody is installed beside the
-        // local Session provider by the shared composition
-        // (`with_session_environment_from_deployment`), exactly as the
-        // builder's explicit store is.
+        // Open and validate deployment-configured checkpoint byte custody
+        // synchronously at build time (zero network I/O for S3, immediate FM8
+        // `.tmp` sweep for local filesystem stores) so `WorkerNode` carries a
+        // non-optional `PreparedCheckpointStore` witness into `run()`.
+        let prepared_checkpoint_store = match self.prepared_checkpoint_store {
+            Some(prepared) => prepared,
+            None => awaken_execution_composition::PreparedCheckpointStore::open_from_deployment(
+                &self.deployment,
+            )
+            .map_err(WorkerNodeBuildError)?,
+        };
         let checkpoint_store = dependency_capabilities.checkpoint_store
             || (self.session_container_provider.is_none()
-                && self.deployment.sandbox.has_checkpoint_custody());
+                && prepared_checkpoint_store.is_configured());
         let provider_checkpoint_formats = match (
             &self.session_container_provider,
             &self.prepared_local_sandbox,
@@ -1034,6 +1052,7 @@ impl WorkerNodeBuilder {
             #[cfg(feature = "container-k8s")]
             k8s_create_client: self.k8s_create_client,
             prepared_local_sandbox: self.prepared_local_sandbox,
+            prepared_checkpoint_store,
             mcp_attachment_realizer: self.mcp_attachment_realizer,
             memory_mounter_factory: self.memory_mounter_factory,
             admin_tools: self.admin_tools,
@@ -1145,6 +1164,7 @@ pub struct WorkerNode {
     #[cfg(feature = "container-k8s")]
     k8s_create_client: Option<Arc<WorkerK8sCreateClient>>,
     prepared_local_sandbox: Option<manifest::PreparedLocalSandbox>,
+    prepared_checkpoint_store: awaken_execution_composition::PreparedCheckpointStore,
     mcp_attachment_realizer:
         Option<Arc<dyn awaken_session_execution_contract::McpAttachmentRealizer>>,
     memory_mounter_factory: Option<RegisteredMemoryMounterFactory>,
@@ -1697,9 +1717,12 @@ impl WorkerNode {
         }
         // Serve only the ACP CLI capability this worker advertises. The run's snapshot
         // selects the matching backend and supplies its published provider access.
-        deps = awaken_execution_composition::with_session_environment_from_deployment(
+        // Checkpoint custody was already validated and opened into
+        // `self.prepared_checkpoint_store` before this WorkerNode was constructed.
+        deps = awaken_execution_composition::with_prepared_session_environment(
             deps,
             &deployment,
+            self.prepared_checkpoint_store,
             self.hand_executor_factory,
             &container_policy,
         )
