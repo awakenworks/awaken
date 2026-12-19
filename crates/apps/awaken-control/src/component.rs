@@ -49,6 +49,7 @@ use crate::{
 
 const CREDENTIAL_RECONCILIATION_INTERVAL: Duration = Duration::from_secs(60);
 const CREDENTIAL_ROLLOUT_INTERVAL: Duration = Duration::from_secs(5);
+const INITIAL_REGISTRATION_RECOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Hosted tenant Workspaces are selected at authenticated request time. A
 /// process-local coordinate cannot safely recover or refresh their reserved
@@ -162,6 +163,10 @@ pub struct ControlComponent {
     pub management_audit: ManagementAuditPlane,
     pub publication_reconciler: Arc<dyn PublicationBindingReconciler>,
     pub registration_supervisor: Arc<crate::StaticRegistrationSupervisor>,
+    /// Compile-time witness proving the initial static registration recovery
+    /// pass completed (or reached its bounded startup timeout) before this
+    /// Control component was returned.
+    pub initial_registration_pass: crate::InitialRegistrationPassProof,
     pub admin_tools: Vec<Arc<dyn RawTool>>,
     pub vault_state: Arc<VaultState>,
     pub repository_credentials: Arc<dyn awaken_resource_contract::RepositoryCredentialValidator>,
@@ -318,6 +323,15 @@ pub async fn build_control_component(dependencies: ControlDependencies) -> Contr
         environment_application.registration_delivery(),
         &service_lifecycle,
     );
+    let initial_registration_pass = registration_supervisor
+        .wait_for_initial_pass(INITIAL_REGISTRATION_RECOVERY_TIMEOUT)
+        .await;
+    if !initial_registration_pass.completed() {
+        tracing::warn!(
+            timeout_secs = INITIAL_REGISTRATION_RECOVERY_TIMEOUT.as_secs(),
+            "Initial static registration recovery pass did not finish before startup timeout; continuing in background"
+        );
+    }
     let capability_reader = Arc::new(if request_scoped_execution_workspace {
         CatalogCapabilityReader::request_scoped(
             catalog.clone(),
@@ -443,6 +457,7 @@ pub async fn build_control_component(dependencies: ControlDependencies) -> Contr
         management_audit: config_plane.management_audit_plane(),
         publication_reconciler,
         registration_supervisor,
+        initial_registration_pass,
         admin_tools,
         vault_state,
         capture_policy,

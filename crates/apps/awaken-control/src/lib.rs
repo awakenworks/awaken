@@ -92,8 +92,8 @@ pub use crate::credential_reference::CredentialRevisionValidator;
 pub use crate::data_subject::{consent_router, erasure_router};
 pub use crate::managed_agents::ConfigPlaneManagedAgentRepository;
 pub use crate::registration_supervisor::{
-    RegistrationHealth, RegistrationHealthSnapshot, RegistrationSupervisorConfig,
-    StaticRegistrationSupervisor,
+    InitialRegistrationPassProof, RegistrationHealth, RegistrationHealthSnapshot,
+    RegistrationSupervisorConfig, StaticRegistrationSupervisor,
 };
 mod config_routes;
 mod managed_agent;

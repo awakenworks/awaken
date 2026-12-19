@@ -149,9 +149,9 @@ use process_stores::{
 use process_stores::{role_owns_control_component, role_owns_managed_execution};
 use runtime_process_router::prepare_runtime_routers;
 pub use service::{
-    ServiceRole, migrate_service, migrate_service_with_request, run_all_in_one,
-    run_all_in_one_with_services, run_service, run_service_binary, serve_prepared_control,
-    serve_prepared_coordinator,
+    ServiceRole, StartupReadinessProof, migrate_service, migrate_service_with_request,
+    run_all_in_one, run_all_in_one_with_services, run_service, run_service_binary,
+    serve_prepared_control, serve_prepared_coordinator,
 };
 
 // Embedded management-plane IAM (ADR-0042/0043 P1) + the mint spec and bootstrap
