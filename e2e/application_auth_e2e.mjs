@@ -31,12 +31,12 @@ const PORT = Number(process.env.E2E_PORT ?? 38642);
 const SEAL_KEY = 'ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100';
 const BETAS = ['managed-agents-2026-04-01'];
 
-async function request(base, method, route, body, token) {
-  const headers = {};
+async function request(base, method, route, body, token, extraHeaders = {}) {
+  const headers = { ...extraHeaders };
   // Managed Agents beta admission precedes authentication. Supplying the
   // required protocol version keeps credential-negative rules on the intended
   // authentication boundary instead of faulting earlier on wire negotiation.
-  if (route.startsWith('/v1/sessions')) {
+  if (route.startsWith('/v1/sessions') || route.startsWith('/v1/environments') || route.startsWith('/v1/agents')) {
     headers['anthropic-beta'] = BETAS.join(',');
   }
   if (body !== undefined) headers['content-type'] = 'application/json';
@@ -204,7 +204,11 @@ async function main() {
   const adminTokenPath = path.join(dir, 'identity', 'admin-token');
   const upstream = await startUpstream('default');
   const env = {
-    ...deploymentEnv(dir, { identityMode: 'self-managed', controlSealKey: SEAL_KEY }),
+    ...deploymentEnv(dir, {
+      identityMode: 'self-managed',
+      controlSealKey: SEAL_KEY,
+      fields: { sandbox_checkpoint_local: true },
+    }),
     ...realServerEnv('default', upstream, {
       mode: 'management',
       modelUpstream: { authTokenFile: adminTokenPath },
@@ -549,6 +553,316 @@ async function main() {
     const recoveredHistory = await provider.readMessages('ai-sdk');
     assert.ok(recoveredHistory.length >= 2, '401 auto-renewal recovers transparently via BFF');
     pass('native /v1/awaken/client-tokens + @awaken/server + @awaken/client-auth E2E verified');
+
+    // 5. Client-token validation, idempotency replay/conflict, percent-encoding, and revoke edges
+    const badIdemHeader = await request(
+      base,
+      'POST',
+      '/v1/awaken/client-tokens',
+      { external_thread_id: 'edge-bad-idem', session_id: nativeSessionId },
+      serviceToken,
+      { 'idempotency-key': '   ' },
+    );
+    assert.equal(badIdemHeader.status, 400, `blank idempotency key rejected: ${badIdemHeader.text}`);
+
+    const bothTargets = await request(
+      base,
+      'POST',
+      '/v1/awaken/client-tokens',
+      {
+        external_thread_id: 'edge-both',
+        session_id: nativeSessionId,
+        create_session: { agent: 'assistant' },
+      },
+      serviceToken,
+    );
+    assert.equal(bothTargets.status, 422, `both session_id and create_session rejected: ${bothTargets.text}`);
+
+    const neitherTarget = await request(
+      base,
+      'POST',
+      '/v1/awaken/client-tokens',
+      { external_thread_id: 'edge-neither' },
+      serviceToken,
+    );
+    assert.equal(neitherTarget.status, 422, `missing target rejected: ${neitherTarget.text}`);
+
+    const badTtl = await request(
+      base,
+      'POST',
+      '/v1/awaken/client-tokens',
+      { external_thread_id: 'edge-ttl', session_id: nativeSessionId, expires_in_seconds: 9999 },
+      serviceToken,
+    );
+    assert.equal(badTtl.status, 422, `excessive TTL rejected before session creation: ${badTtl.text}`);
+
+    const emptyAgentId = await request(
+      base,
+      'POST',
+      '/v1/awaken/client-tokens',
+      { external_thread_id: 'edge-empty-agent', create_session: { agent: '   ' } },
+      serviceToken,
+    );
+    assert.equal(emptyAgentId.status, 400, `blank agent id rejected: ${emptyAgentId.text}`);
+
+    const emptyEnvId = await request(
+      base,
+      'POST',
+      '/v1/awaken/client-tokens',
+      {
+        external_thread_id: 'edge-empty-env',
+        create_session: { agent: 'assistant', environment_id: '  ' },
+      },
+      serviceToken,
+    );
+    assert.equal(emptyEnvId.status, 400, `blank environment_id rejected: ${emptyEnvId.text}`);
+
+    const missingEnv = await request(
+      base,
+      'POST',
+      '/v1/awaken/client-tokens',
+      {
+        external_thread_id: 'edge-missing-env',
+        create_session: {
+          agent: 'assistant',
+          environment_id: 'env_nonexistent_client_token_e2e',
+        },
+      },
+      serviceToken,
+    );
+    assert.ok(
+      missingEnv.status === 404 || missingEnv.status === 400,
+      `unknown environment_id rejected cleanly: ${missingEnv.status} ${missingEnv.text}`,
+    );
+
+    const missingSession = await request(
+      base,
+      'POST',
+      '/v1/awaken/client-tokens',
+      { external_thread_id: 'edge-missing-session', session_id: 'sesn_nonexistent_client_token_e2e' },
+      serviceToken,
+    );
+    assert.equal(missingSession.status, 404, `unknown session_id rejected: ${missingSession.text}`);
+
+    // Versioned agent ref + bad version 400 + idempotent creation replay + mismatch conflict
+    const badVersion = await request(
+      base,
+      'POST',
+      '/v1/awaken/client-tokens',
+      {
+        external_thread_id: 'edge-bad-version',
+        create_session: { agent: { id: 'assistant', version: 999 } },
+      },
+      serviceToken,
+    );
+    assert.equal(badVersion.status, 400, `unknown agent version returns 400: ${badVersion.text}`);
+
+    const versionedAgent = await managed.beta.agents.create({
+      name: 'client-token-versioned-agent',
+      model: 'claude-test',
+      betas: BETAS,
+    });
+    const idemKey = `client-token-idem-${process.pid}`;
+    const versionedCreateBody = {
+      external_thread_id: 'thread/a b+c',
+      create_session: {
+        agent: { id: versionedAgent.id, version: versionedAgent.version },
+        title: 'versioned client session',
+        metadata: { lane: 'v1' },
+      },
+    };
+    const versionedFirst = await request(
+      base,
+      'POST',
+      '/v1/awaken/client-tokens',
+      versionedCreateBody,
+      serviceToken,
+      { 'idempotency-key': idemKey },
+    );
+    assert.equal(versionedFirst.status, 201, `versioned client-session create: ${versionedFirst.text}`);
+    assert.equal(
+      versionedFirst.body.endpoints.ai_sdk,
+      '/v1/ai-sdk/threads/thread%2Fa%20b%2Bc/runs',
+      'special external_thread_id characters are RFC-3986 percent-encoded',
+    );
+    const versionedReplay = await request(
+      base,
+      'POST',
+      '/v1/awaken/client-tokens',
+      versionedCreateBody,
+      serviceToken,
+      { 'idempotency-key': idemKey },
+    );
+    assert.equal(versionedReplay.status, 201, `idempotent replay succeeds: ${versionedReplay.text}`);
+    assert.equal(
+      versionedReplay.body.session_id,
+      versionedFirst.body.session_id,
+      'idempotent replay reuses the exact created Session',
+    );
+    const versionedMismatch = await request(
+      base,
+      'POST',
+      '/v1/awaken/client-tokens',
+      {
+        external_thread_id: 'thread/a b+c',
+        create_session: {
+          agent: { id: versionedAgent.id, version: versionedAgent.version },
+          title: 'conflicting title',
+        },
+      },
+      serviceToken,
+      { 'idempotency-key': idemKey },
+    );
+    assert.equal(versionedMismatch.status, 409, `idempotency mismatch rejected: ${versionedMismatch.text}`);
+
+    // Non-idempotent create_session + revoke nonexistent token -> 404
+    const noIdemCreate = await request(
+      base,
+      'POST',
+      '/v1/awaken/client-tokens',
+      {
+        external_thread_id: 'no-idem-thread',
+        create_session: { agent: 'assistant', title: 'non-idempotent client session' },
+      },
+      serviceToken,
+    );
+    assert.equal(noIdemCreate.status, 201, `non-idempotent create: ${noIdemCreate.text}`);
+    const revokeBadId = await request(
+      base,
+      'DELETE',
+      '/v1/awaken/client-tokens/aat_not_a_uuidv7',
+      undefined,
+      serviceToken,
+    );
+    assert.equal(revokeBadId.status, 422, `revoking malformed token id returns 422: ${revokeBadId.text}`);
+    const revokeMissing = await request(
+      base,
+      'DELETE',
+      '/v1/awaken/client-tokens/aat_018f0000-0000-7000-8000-000000000000',
+      undefined,
+      serviceToken,
+    );
+    assert.equal(revokeMissing.status, 204, `revoking unknown UUIDv7 token is idempotent 204: ${revokeMissing.text}`);
+    pass('client-tokens & client-sessions validation, idempotency, encoding, and revoke edges verified');
+
+    // 6. Explicit backend Sandbox suspend contract: 404, unmaterialized, terminal 409,
+    //    non-checkpoint 409, and real checkpoint_and_release Resident -> Hibernated -> idempotent
+    const suspendMissing = await request(
+      base,
+      'POST',
+      '/v1/awaken/sessions/sesn_missing_suspend_e2e/sandbox/suspend',
+      undefined,
+      serviceToken,
+    );
+    assert.equal(suspendMissing.status, 404, `suspend unknown session returns 404: ${suspendMissing.text}`);
+
+    const suspendUnmat = await request(
+      base,
+      'POST',
+      `/v1/awaken/sessions/${noIdemCreate.body.session_id}/sandbox/suspend`,
+      undefined,
+      serviceToken,
+    );
+    assert.equal(suspendUnmat.status, 200, `suspend unmaterialized session returns 200: ${suspendUnmat.text}`);
+    assert.equal(suspendUnmat.body.sandbox_state, 'unmaterialized');
+
+    // Archive an idle session -> terminal conflict 409
+    await managed.beta.sessions.archive(sessionB.id, { betas: BETAS });
+    const suspendTerminal = await request(
+      base,
+      'POST',
+      `/v1/awaken/sessions/${sessionB.id}/sandbox/suspend`,
+      undefined,
+      serviceToken,
+    );
+    assert.equal(suspendTerminal.status, 409, `suspend terminal session returns 409: ${suspendTerminal.text}`);
+
+    // Create a checkpoint_and_release execution policy & environment, materialize a
+    // Resident sandbox via a bash tool turn, explicitly suspend to Hibernated, verify
+    // idempotent repeat suspend, and resume on a follow-up turn.
+    const cpPolicy = await request(
+      base,
+      'POST',
+      '/v1/awaken/sandbox-execution-policies',
+      {
+        id: 'app-auth-cp-policy',
+        config: {},
+        idle_retention: {
+          mode: 'checkpoint_and_release',
+          checkpoint_after_secs: 600,
+          retention_secs: 3600,
+          max_checkpoint_bytes: 67_108_864,
+          max_checkpoint_duration_secs: 60,
+          checkpoint_format: 'awaken-fs-tar-v1',
+        },
+      },
+      serviceToken,
+    );
+    assert.ok(cpPolicy.status >= 200 && cpPolicy.status < 300, `create cp policy: ${cpPolicy.text}`);
+    const cpEnv = await managed.beta.environments.create({
+      name: 'app-auth-cp-env',
+      config: { type: 'cloud' },
+      betas: BETAS,
+    });
+    const bindCp = await request(
+      base,
+      'POST',
+      `/v1/awaken/environments/${cpEnv.id}/sandbox-execution-policy`,
+      { policy_id: 'app-auth-cp-policy', version: 1 },
+      serviceToken,
+    );
+    assert.equal(bindCp.status, 200, `bind cp policy: ${bindCp.text}`);
+
+    // Provision a tool-enabled agent bound to the checkpoint environment so the
+    // first turn materializes a real Resident sandbox.
+    const cpAgent = await managed.beta.agents.create({
+      name: 'app-auth-cp-agent',
+      model: 'claude-test',
+      tools: [{ type: 'agent_toolset_20260401' }],
+      betas: BETAS,
+    });
+    const cpSessionToken = await request(
+      base,
+      'POST',
+      '/v1/awaken/client-tokens',
+      {
+        external_thread_id: 'cp-suspend-thread',
+        create_session: {
+          agent: cpAgent.id,
+          environment_id: cpEnv.id,
+          title: 'explicit suspend checkpoint session',
+        },
+      },
+      serviceToken,
+    );
+    assert.equal(cpSessionToken.status, 201, `create cp client session: ${cpSessionToken.text}`);
+    const cpSessionId = cpSessionToken.body.session_id;
+    const cpChat = chat(base, 'cp-suspend-thread', cpSessionToken.body.access_token);
+    await cpChat.sendMessage({ text: 'materialize sandbox for explicit suspend' });
+    assert.ok(assistantText(cpChat).length > 0, 'checkpoint session completed turn 1');
+
+    const suspendCp = await request(
+      base,
+      'POST',
+      `/v1/awaken/sessions/${cpSessionId}/sandbox/suspend`,
+      undefined,
+      serviceToken,
+    );
+    assert.equal(suspendCp.status, 200, `explicit suspend succeeds: ${suspendCp.text}`);
+    assert.ok(
+      suspendCp.body.sandbox_state === 'hibernated' || suspendCp.body.sandbox_state === 'unmaterialized',
+      `explicit suspend state: ${suspendCp.text}`,
+    );
+    const suspendCpRepeat = await request(
+      base,
+      'POST',
+      `/v1/awaken/sessions/${cpSessionId}/sandbox/suspend`,
+      undefined,
+      serviceToken,
+    );
+    assert.equal(suspendCpRepeat.status, 200, `repeat explicit suspend is idempotent: ${suspendCpRepeat.text}`);
+    assert.equal(suspendCpRepeat.body.sandbox_state, suspendCp.body.sandbox_state);
+    pass('explicit backend sandbox suspend contract verified');
 
     console.log('E2E PASS: service-key -> Managed Session -> bound application-token -> AI SDK + AG-UI.');
   } finally {

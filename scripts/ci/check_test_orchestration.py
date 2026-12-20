@@ -47,6 +47,7 @@ REQUIRED_DETERMINISTIC_SUITES = (
     "test",
     "test:protocols",
     "test:management",
+    "test:application-auth",
     "test:durable",
     "test:fs",
     "test:extended",

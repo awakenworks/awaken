@@ -6,6 +6,8 @@
 // Run: (from e2e/)  node production_postgres_shared_pool_e2e.mjs
 
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,6 +17,8 @@ import {
   FILES_BETA,
   createCrossProtocolApplicationThread,
   deploymentEnv,
+  ensureProductionBuilt,
+  initializeE2EInstallation,
   managedFileUploadForm,
   managedWorkspaceClient,
   pass,
@@ -28,11 +32,16 @@ import {
   waitForValue,
   readIdentityFile,
 } from './harness.mjs';
+import { withoutAmbientProviderKeys } from './process_environment.mjs';
 
 const PORT_SHARED = Number(process.env.E2E_PORT ?? 38462);
 const PORT_SPLIT = PORT_SHARED + 1;
 const PORT_PEER = PORT_SHARED + 2;
 const PORT_AUTHZ = PORT_SHARED + 3;
+const PORT_SPLIT_COORD_PUB = PORT_SHARED + 4;
+const PORT_SPLIT_COORD_INT = PORT_SHARED + 5;
+const PORT_SPLIT_CTRL_PUB = PORT_SHARED + 6;
+const PORT_SPLIT_CTRL_INT = PORT_SHARED + 7;
 const WORKSPACE = `shared-pg-${process.pid}`;
 const SPLIT_WORKSPACE = `split-pg-${process.pid}`;
 const AGENT = `shared-pg-agent-${process.pid}`;
@@ -375,6 +384,53 @@ async function main() {
         );
       }
       pass('S1 production awaken single shared PostgreSQL pool (files, memory, credentials, session, dispatch)');
+
+      // S1e: PostgreSQL default Environment store read/update/conflict/archive-protection.
+      const pgDefaultBefore = await jsonReq('GET', `${sharedBase}/v1/workspaces/${WORKSPACE}/awaken/environments/default`);
+      assert.equal(pgDefaultBefore.status, 200, `S1e get default failed: ${pgDefaultBefore.status} ${pgDefaultBefore.text}`);
+      assert.equal(pgDefaultBefore.body?.environment_id, 'env_default');
+
+      const pgBlankDefault = await jsonReq('PUT', `${sharedBase}/v1/workspaces/${WORKSPACE}/awaken/environments/default`, {
+        environment_id: '   ',
+      });
+      assert.equal(pgBlankDefault.status, 422, `S1e blank default -> 422 (got ${pgBlankDefault.status})`);
+
+      const pgMissingDefault = await jsonReq('PUT', `${sharedBase}/v1/workspaces/${WORKSPACE}/awaken/environments/default`, {
+        environment_id: 'env_missing_pg_default',
+      });
+      assert.equal(pgMissingDefault.status, 404, `S1e missing default -> 404 (got ${pgMissingDefault.status})`);
+
+      const pgArchEnv = await jsonReq('POST', scoped('environments'), {
+        name: `shared-pg-arch-${process.pid}`,
+        config: { type: 'cloud' },
+      });
+      assert.ok(pgArchEnv.status === 200 || pgArchEnv.status === 201, `S1e create arch env: ${pgArchEnv.text}`);
+      const pgArchived = await jsonReq('POST', scoped(`environments/${pgArchEnv.body.id}/archive`));
+      assert.equal(pgArchived.status, 200, `S1e archive env: ${pgArchived.text}`);
+      const pgSetArchived = await jsonReq('PUT', `${sharedBase}/v1/workspaces/${WORKSPACE}/awaken/environments/default`, {
+        environment_id: pgArchEnv.body.id,
+      });
+      assert.equal(pgSetArchived.status, 409, `S1e archived env as default -> 409 (got ${pgSetArchived.status})`);
+
+      const pgSwitched = await jsonReq('PUT', `${sharedBase}/v1/workspaces/${WORKSPACE}/awaken/environments/default`, {
+        environment_id: envCreated.body.id,
+      });
+      assert.equal(pgSwitched.status, 200, `S1e switch default: ${pgSwitched.status} ${pgSwitched.text}`);
+      assert.equal(pgSwitched.body?.environment_id, envCreated.body.id);
+
+      const pgSwitchedIdem = await jsonReq('PUT', `${sharedBase}/v1/workspaces/${WORKSPACE}/awaken/environments/default`, {
+        environment_id: envCreated.body.id,
+      });
+      assert.equal(pgSwitchedIdem.status, 200, `S1e idempotent repeat switch: ${pgSwitchedIdem.status}`);
+
+      const pgArchProtected = await jsonReq('POST', scoped(`environments/${envCreated.body.id}/archive`));
+      assert.equal(pgArchProtected.status, 409, `S1e archive active default -> 409 (got ${pgArchProtected.status})`);
+
+      const pgRestoredDefault = await jsonReq('PUT', `${sharedBase}/v1/workspaces/${WORKSPACE}/awaken/environments/default`, {
+        environment_id: 'env_default',
+      });
+      assert.equal(pgRestoredDefault.status, 200, `S1e restore env_default: ${pgRestoredDefault.status}`);
+      pass('S1e PostgreSQL default Environment store (read, switch, idempotency, archive protection)');
 
       // S1b: Production control authz tool_review & execution-evidence query checks.
       const evOk = await jsonReq('GET', `${sharedBase}/v1/workspaces/${WORKSPACE}/awaken/sessions/${sessionId}/execution-evidence?include_tool_review=true`);
@@ -807,6 +863,149 @@ async function main() {
         pass('S3 independent-scope FileStore and ResourceReferenceIndex under PostgreSQL runtime');
       } finally {
         await stopServer(splitProc);
+      }
+
+      // S3b: Split Coordinator + Control on PostgreSQL — default Environment HTTP delivery,
+      // internal endpoint auth/validation/idempotency/conflict, and PG startup replay.
+      docker('exec', pg.container, 'psql', '-U', 'postgres', '-c', 'CREATE DATABASE awaken_split_default_env');
+      const splitRolesUrl = pg.url.replace(/\/awaken(\?.*)?$/, '/awaken_split_default_env$1');
+      const splitRolesRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'awaken-prod-split-roles-'));
+      let splitCoordinator = null;
+      let splitControl = null;
+      try {
+        const binary = ensureProductionBuilt();
+        const serviceTokenPath = path.join(splitRolesRoot, 'service-token');
+        const registrationTokenPath = path.join(splitRolesRoot, 'registration-token');
+        const workerTrustPath = path.join(splitRolesRoot, 'worker-trust.json');
+        const regToken = 's3b-registration-token'; // awaken-allow(secret): local E2E registration token
+        fs.writeFileSync(serviceTokenPath, 's3b-service-token\n', { mode: 0o600 });
+        fs.writeFileSync(registrationTokenPath, `${regToken}\n`, { mode: 0o600 });
+        fs.writeFileSync(workerTrustPath, JSON.stringify([{
+          worker_id: 's3b-worker',
+          key_id: 's3b-worker-key',
+          credential_id: 's3b-worker-request',
+          secret_base64: randomBytes(32).toString('base64'),
+        }]), { mode: 0o600 });
+
+        const writeSplitRoleConfig = (role, extraLines) => {
+          const dir = path.join(splitRolesRoot, role);
+          fs.mkdirSync(path.join(dir, 'home', '.awaken'), { recursive: true });
+          const configPath = path.join(dir, 'config.toml');
+          const lines = [
+            `data_dir = ${JSON.stringify(path.join(dir, 'data'))}`,
+            `expected_platform_workspace_id = ${JSON.stringify(SPLIT_WORKSPACE)}`,
+            'mode = "server"',
+            `role = ${JSON.stringify(role)}`,
+            'no_browser = true',
+            'identity_mode = "no-login"',
+            'log_filter = "warn"',
+            `control_service_token_file = ${JSON.stringify(serviceTokenPath)}`,
+            `executable_agent_registration_token_file = ${JSON.stringify(registrationTokenPath)}`,
+            ...extraLines,
+          ];
+          fs.writeFileSync(configPath, `${lines.join('\n')}\n`);
+          const env = {
+            ...withoutAmbientProviderKeys(process.env),
+            HOME: path.join(dir, 'home'),
+            USERPROFILE: path.join(dir, 'home'),
+          };
+          initializeE2EInstallation(env, { binary, cwd: dir, configPath });
+          return { dir, configPath, env };
+        };
+
+        const coordCfg = writeSplitRoleConfig('coordinator', [
+          `bind = "127.0.0.1:${PORT_SPLIT_COORD_PUB}"`,
+          `internal_bind = "127.0.0.1:${PORT_SPLIT_COORD_INT}"`,
+          `control_internal_url = "http://127.0.0.1:${PORT_SPLIT_CTRL_INT}"`,
+          `runtime_database_url = ${JSON.stringify(splitRolesUrl)}`,
+          `resource_database_url = ${JSON.stringify(splitRolesUrl)}`,
+          `sessions_db = ${JSON.stringify(splitRolesUrl)}`,
+          `captured_content_db = ${JSON.stringify(splitRolesUrl)}`,
+          `worker_trust_credentials_file = ${JSON.stringify(workerTrustPath)}`,
+          'dispatch_owner = "s3b-coordinator"',
+          'sandbox_tier = "local"',
+          'acp_clis = []',
+        ]);
+        const ctrlCfg = writeSplitRoleConfig('control', [
+          `bind = "127.0.0.1:${PORT_SPLIT_CTRL_PUB}"`,
+          `internal_bind = "127.0.0.1:${PORT_SPLIT_CTRL_INT}"`,
+          `coordinator_internal_url = "http://127.0.0.1:${PORT_SPLIT_COORD_INT}"`,
+          'control_seal_key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"',
+          `environment_db = ${JSON.stringify(splitRolesUrl)}`,
+        ]);
+
+        const spawnSplit = (role, cfg) => spawn(binary, [role, '--config', cfg.configPath], {
+          cwd: cfg.dir,
+          env: cfg.env,
+          stdio: ['ignore', 'inherit', 'inherit'],
+        });
+
+        splitCoordinator = spawnSplit('coordinator', coordCfg);
+        await waitForPort(PORT_SPLIT_COORD_PUB, 90_000, splitCoordinator);
+        splitControl = spawnSplit('control', ctrlCfg);
+        await waitForPort(PORT_SPLIT_CTRL_PUB, 90_000, splitControl);
+
+        const ctrlBase = `http://127.0.0.1:${PORT_SPLIT_CTRL_PUB}`;
+        const coordIntBase = `http://127.0.0.1:${PORT_SPLIT_COORD_INT}`;
+        const createdSplitEnv = await jsonReq('POST', `${ctrlBase}/v1/environments`, {
+          name: `split-default-env-${process.pid}`,
+          config: { type: 'cloud' },
+        });
+        assert.ok(
+          createdSplitEnv.status === 200 || createdSplitEnv.status === 201,
+          `S3b create env on split control failed: ${createdSplitEnv.status} ${createdSplitEnv.text}`,
+        );
+        const setSplitDefault = await jsonReq('PUT', `${ctrlBase}/v1/awaken/environments/default`, {
+          environment_id: createdSplitEnv.body.id,
+        });
+        assert.equal(setSplitDefault.status, 200, `S3b set default via split control -> coordinator failed: ${setSplitDefault.status} ${setSplitDefault.text}`);
+        assert.equal(setSplitDefault.body?.environment_id, createdSplitEnv.body.id);
+
+        // Direct internal endpoint auth, validation, idempotent replay, and revision conflict.
+        const intDefaultUrl = `${coordIntBase}/internal/v1/executable-environments/default`;
+        const unauthInt = await jsonReq('POST', intDefaultUrl, {
+          environment_id: createdSplitEnv.body.id,
+          revision: 1,
+        });
+        assert.equal(unauthInt.status, 401, `S3b internal default without token -> 401 (got ${unauthInt.status})`);
+
+        const regAuth = { authorization: `Bearer ${regToken}` };
+        const blankInt = await jsonReq('POST', intDefaultUrl, {
+          environment_id: '   ',
+          revision: 99,
+        }, regAuth);
+        assert.equal(blankInt.status, 400, `S3b internal default blank env -> 400 (got ${blankInt.status})`);
+
+        const okInt = await jsonReq('POST', intDefaultUrl, {
+          environment_id: createdSplitEnv.body.id,
+          revision: 50,
+        }, regAuth);
+        assert.equal(okInt.status, 200, `S3b internal default explicit revision -> 200 (got ${okInt.status} ${okInt.text})`);
+
+        const replayInt = await jsonReq('POST', intDefaultUrl, {
+          environment_id: createdSplitEnv.body.id,
+          revision: 50,
+        }, regAuth);
+        assert.equal(replayInt.status, 200, `S3b internal default idempotent replay -> 200 (got ${replayInt.status})`);
+
+        const conflictInt = await jsonReq('POST', intDefaultUrl, {
+          environment_id: 'env_default',
+          revision: 50,
+        }, regAuth);
+        assert.equal(conflictInt.status, 409, `S3b internal default conflicting revision -> 409 (got ${conflictInt.status})`);
+
+        // Restart Coordinator to replay persisted DEFAULT_SELECTION_KIND rows from PostgreSQL.
+        await stopServer(splitCoordinator);
+        splitCoordinator = spawnSplit('coordinator', coordCfg);
+        await waitForPort(PORT_SPLIT_COORD_PUB, 90_000, splitCoordinator);
+        const afterRestartGet = await jsonReq('GET', `${ctrlBase}/v1/awaken/environments/default`);
+        assert.equal(afterRestartGet.status, 200, `S3b get default after restart: ${afterRestartGet.status}`);
+        assert.equal(afterRestartGet.body?.environment_id, createdSplitEnv.body.id);
+        pass('S3b split Coordinator + Control PostgreSQL default Environment HTTP delivery, conflict, and startup replay');
+      } finally {
+        if (splitControl) await stopServer(splitControl);
+        if (splitCoordinator) await stopServer(splitCoordinator);
+        fs.rmSync(splitRolesRoot, { recursive: true, force: true });
       }
     }
 

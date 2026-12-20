@@ -641,6 +641,90 @@ async function main() {
         assert.ok(retiredControls.cmek.retired_keys.length >= 1);
         assert.equal(retiredControls.storage.type, 'disabled');
         assert.ok(retiredControls.storage.retired_buckets.length >= 1);
+
+        // Idempotent disable-when-disabled, blank region rejection, multi-region removal + sort,
+        // last-region removal rejection, and duplicate bucket across regions rejection.
+        const stillDisabled = await client.beta.userProfiles.providers.google.dataControls.update(
+          gaCreated.id,
+          { cmek: { type: 'disabled' }, storage: { type: 'disabled' } },
+        );
+        assert.equal(stillDisabled.cmek.type, 'disabled');
+        assert.equal(stillDisabled.storage.type, 'disabled');
+
+        const blankCmekRegion = await fetch(`${baseUrl}/v1/user_profiles/${gaCreated.id}/providers/google/data_controls`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'anthropic-beta': GOOGLE_DATA_CONTROLS_BETA },
+          body: JSON.stringify({ cmek: { type: 'enabled', external_key_ids: { '  ': 'ekey_blank' } } }),
+        });
+        await assertInvalidRequest(blankCmekRegion, /region/u, 'blank CMEK region rejected');
+
+        const blankStorageRegion = await fetch(`${baseUrl}/v1/user_profiles/${gaCreated.id}/providers/google/data_controls`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'anthropic-beta': GOOGLE_DATA_CONTROLS_BETA },
+          body: JSON.stringify({
+            storage: { type: 'enabled', buckets: { '  ': { bucket_name: 'b', project_number: '1' } } },
+          }),
+        });
+        await assertInvalidRequest(blankStorageRegion, /region/u, 'blank storage region rejected');
+
+        const dupBucketRegions = await fetch(`${baseUrl}/v1/user_profiles/${gaCreated.id}/providers/google/data_controls`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'anthropic-beta': GOOGLE_DATA_CONTROLS_BETA },
+          body: JSON.stringify({
+            storage: {
+              type: 'enabled',
+              buckets: {
+                us: { bucket_name: 'shared-bucket', project_number: '123456789012' },
+                eu: { bucket_name: 'shared-bucket', project_number: '123456789012' },
+              },
+            },
+          }),
+        });
+        await assertInvalidRequest(dupBucketRegions, /only one region/u, 'duplicate storage bucket across regions rejected');
+
+        const twoRegions = await client.beta.userProfiles.providers.google.dataControls.update(
+          gaCreated.id,
+          {
+            cmek: {
+              type: 'enabled',
+              external_key_ids: { us: 'ekey_us_multi', eu: 'ekey_eu_multi' },
+            },
+            storage: {
+              type: 'enabled',
+              buckets: {
+                us: { bucket_name: 'bucket-us-multi', project_number: '123456789012' },
+                eu: { bucket_name: 'bucket-eu-multi', project_number: '123456789012' },
+              },
+            },
+          },
+        );
+        assert.equal(twoRegions.cmek.external_key_ids.eu, 'ekey_eu_multi');
+        const removedEu = await fetch(`${baseUrl}/v1/user_profiles/${gaCreated.id}/providers/google/data_controls`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'anthropic-beta': GOOGLE_DATA_CONTROLS_BETA },
+          body: JSON.stringify({
+            cmek: { type: 'enabled', external_key_ids: { eu: null } },
+            storage: { type: 'enabled', buckets: { eu: null } },
+          }),
+        });
+        assert.equal(removedEu.status, 200, await removedEu.clone().text());
+        const removedEuBody = await removedEu.json();
+        assert.ok(removedEuBody.cmek.retired_keys.length >= 2);
+        assert.ok(removedEuBody.storage.retired_buckets.length >= 2);
+
+        const removeLastCmek = await fetch(`${baseUrl}/v1/user_profiles/${gaCreated.id}/providers/google/data_controls`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'anthropic-beta': GOOGLE_DATA_CONTROLS_BETA },
+          body: JSON.stringify({ cmek: { type: 'enabled', external_key_ids: { us: null } } }),
+        });
+        await assertInvalidRequest(removeLastCmek, /at least one region key/u, 'removing last CMEK key rejected');
+
+        const removeLastStorage = await fetch(`${baseUrl}/v1/user_profiles/${gaCreated.id}/providers/google/data_controls`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'anthropic-beta': GOOGLE_DATA_CONTROLS_BETA },
+          body: JSON.stringify({ storage: { type: 'enabled', buckets: { us: null } } }),
+        });
+        await assertInvalidRequest(removeLastStorage, /at least one region bucket/u, 'removing last storage bucket rejected');
         pass('beta.userProfiles.providers.google.dataControls.update -> CMEK & storage lifecycle');
 
         // Delete via both GA and Beta roots (+ 404 on unknown delete)

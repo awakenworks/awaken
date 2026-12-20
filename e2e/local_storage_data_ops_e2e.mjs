@@ -2083,6 +2083,153 @@ with zipfile.ZipFile(sys.argv[1], 'r') as zin, zipfile.ZipFile(sys.argv[2], 'w')
     await stopServer(server);
     server = null;
 
+    // Fast CLI negative & --config target coverage for data_layout & portable_data_transfer:
+    {
+    const layoutEdgeRoot = path.join(root, 'layout-transfer-edges');
+    fs.mkdirSync(layoutEdgeRoot, { recursive: true });
+
+    // 1. data_layout.rs: ambiguous v1+v2 directory, v1 conflict on v2, v2 conflict on v1
+    const ambigDir = path.join(layoutEdgeRoot, 'ambiguous');
+    fs.mkdirSync(path.join(ambigDir, 'state'), { recursive: true });
+    fs.writeFileSync(path.join(ambigDir, 'sessions.db'), '');
+    const ambigRes = runAwaken(bin, home, ['data', 'status', '--data-dir', ambigDir]);
+    assert.notEqual(ambigRes.status, 0, 'ambiguous v1+v2 dir must fail');
+    assert.match(ambigRes.stderr + ambigRes.stdout, /ambiguous local data directory/iu);
+
+    const v2NoManifest = path.join(layoutEdgeRoot, 'v2-no-manifest');
+    fs.mkdirSync(path.join(v2NoManifest, 'state'), { recursive: true });
+    const v1ConflictCfg = path.join(layoutEdgeRoot, 'v1-conflict.toml');
+    fs.writeFileSync(v1ConflictCfg, [
+      `data_dir = ${JSON.stringify(v2NoManifest)}`,
+      'data_layout = "v1"',
+      'identity_mode = "no-login"',
+      `control_seal_key = ${JSON.stringify(SEAL_KEY)}`,
+    ].join('\n'));
+    const v1ConflictRes = runAwaken(bin, home, [
+      'data', 'export', '--config', v1ConflictCfg, '--output', path.join(layoutEdgeRoot, 'unused1.zip'),
+    ]);
+    assert.notEqual(v1ConflictRes.status, 0, 'data_layout=v1 on v2 dir must fail');
+    assert.match(v1ConflictRes.stderr + v1ConflictRes.stdout, /data_layout=v1 conflicts/iu);
+
+    const v1NoManifest = path.join(layoutEdgeRoot, 'v1-no-manifest');
+    fs.mkdirSync(v1NoManifest, { recursive: true });
+    fs.writeFileSync(path.join(v1NoManifest, 'sessions.db'), '');
+    const v2ConflictCfg = path.join(layoutEdgeRoot, 'v2-conflict.toml');
+    fs.writeFileSync(v2ConflictCfg, [
+      `data_dir = ${JSON.stringify(v1NoManifest)}`,
+      'data_layout = "v2"',
+      'identity_mode = "no-login"',
+      `control_seal_key = ${JSON.stringify(SEAL_KEY)}`,
+    ].join('\n'));
+    const v2ConflictRes = runAwaken(bin, home, [
+      'data', 'export', '--config', v2ConflictCfg, '--output', path.join(layoutEdgeRoot, 'unused2.zip'),
+    ]);
+    assert.notEqual(v2ConflictRes.status, 0, 'data_layout=v2 on v1 dir must fail');
+    assert.match(v2ConflictRes.stderr + v2ConflictRes.stdout, /data_layout=v2 requested for existing v1/iu);
+
+    // 2. portable_data_transfer.rs: unsupported backends (store="fs", agent_object_storage),
+    // PG flag/data-dir rejections, URL-file validation, and SQLite --config export/import.
+    const fsStoreCfg = path.join(layoutEdgeRoot, 'fs-store.toml');
+    fs.writeFileSync(fsStoreCfg, [
+      `data_dir = ${JSON.stringify(roundtripSqliteDir)}`,
+      'store = "fs"',
+      'identity_mode = "no-login"',
+      `control_seal_key = ${JSON.stringify(SEAL_KEY)}`,
+    ].join('\n'));
+    const fsStoreRes = runAwaken(bin, home, [
+      'data', 'export', '--config', fsStoreCfg, '--output', path.join(layoutEdgeRoot, 'unused3.zip'),
+    ]);
+    assert.notEqual(fsStoreRes.status, 0, 'store="fs" export must fail');
+    assert.match(fsStoreRes.stderr + fsStoreRes.stdout, /store = "fs"/iu);
+
+    const agentObjCfg = path.join(layoutEdgeRoot, 'agent-obj.toml');
+    fs.writeFileSync(agentObjCfg, [
+      `data_dir = ${JSON.stringify(roundtripSqliteDir)}`,
+      'identity_mode = "no-login"',
+      `control_seal_key = ${JSON.stringify(SEAL_KEY)}`,
+      '[agent_object_storage]',
+      'bucket = "awaken-test-bucket"',
+      'region = "us-east-1"',
+    ].join('\n'));
+    const agentObjRes = runAwaken(bin, home, [
+      'data', 'export', '--config', agentObjCfg, '--output', path.join(layoutEdgeRoot, 'unused4.zip'),
+    ]);
+    assert.notEqual(agentObjRes.status, 0, 'agent_object_storage export must fail');
+    assert.match(agentObjRes.stderr + agentObjRes.stdout, /agent_object_storage/iu);
+
+    const pgDataDirRes = runAwaken(bin, home, [
+      'data', 'export', '--config', pgSmCfg, '--data-dir', roundtripSqliteDir,
+      '--output', path.join(layoutEdgeRoot, 'unused5.zip'),
+    ]);
+    assert.notEqual(pgDataDirRes.status, 0, 'PG --config + --data-dir must fail');
+    assert.match(pgDataDirRes.stderr + pgDataDirRes.stdout, /cannot combine --data-dir with a PostgreSQL/iu);
+
+    const pgCkptRes = runAwaken(bin, home, [
+      'data', 'export', '--config', pgSmCfg, '--include-checkpoints',
+      '--output', path.join(layoutEdgeRoot, 'unused6.zip'),
+    ]);
+    assert.notEqual(pgCkptRes.status, 0, 'PG --include-checkpoints must fail');
+    assert.match(pgCkptRes.stderr + pgCkptRes.stdout, /include-checkpoints is only supported for local SQLite/iu);
+
+    const pgSealRes = runAwaken(bin, home, [
+      'data', 'export', '--config', pgSmCfg, '--include-seal-key',
+      '--output', path.join(layoutEdgeRoot, 'unused7.zip'),
+    ]);
+    assert.notEqual(pgSealRes.status, 0, 'PG --include-seal-key must fail');
+    assert.match(pgSealRes.stderr + pgSealRes.stdout, /include-seal-key is only supported for local SQLite/iu);
+
+    const emptyUrlFile = path.join(layoutEdgeRoot, 'empty.url');
+    fs.writeFileSync(emptyUrlFile, '   \n');
+    const emptyUrlRes = runAwaken(bin, home, [
+      'data', 'export', '--database-url-file', emptyUrlFile,
+      '--output', path.join(layoutEdgeRoot, 'unused8.zip'),
+    ]);
+    assert.notEqual(emptyUrlRes.status, 0, 'empty database-url-file must fail');
+    assert.match(emptyUrlRes.stderr + emptyUrlRes.stdout, /is empty/iu);
+
+    const badSchemeUrlFile = path.join(layoutEdgeRoot, 'bad.url');
+    fs.writeFileSync(badSchemeUrlFile, 'mysql://127.0.0.1/test\n');
+    const badSchemeRes = runAwaken(bin, home, [
+      'data', 'export', '--database-url-file', badSchemeUrlFile,
+      '--output', path.join(layoutEdgeRoot, 'unused9.zip'),
+    ]);
+    assert.notEqual(badSchemeRes.status, 0, 'non-postgres URL scheme must fail');
+    assert.match(badSchemeRes.stderr + badSchemeRes.stdout, /must start with postgres:\/\//iu);
+
+    const missingUrlRes = runAwaken(bin, home, [
+      'data', 'export', '--database-url-file', path.join(layoutEdgeRoot, 'does-not-exist.url'),
+      '--output', path.join(layoutEdgeRoot, 'unused10.zip'),
+    ]);
+    assert.notEqual(missingUrlRes.status, 0, 'missing database-url-file must fail');
+    assert.match(missingUrlRes.stderr + missingUrlRes.stdout, /read database URL file/iu);
+
+    const sqliteExportCfg = path.join(layoutEdgeRoot, 'sqlite-export.toml');
+    fs.writeFileSync(sqliteExportCfg, [
+      `data_dir = ${JSON.stringify(roundtripSqliteDir)}`,
+      'data_layout = "v2"',
+      'identity_mode = "no-login"',
+      `control_seal_key = ${JSON.stringify(SEAL_KEY)}`,
+    ].join('\n'));
+    const sqliteCfgZip = path.join(layoutEdgeRoot, 'sqlite-cfg-export.zip');
+    assertOk(
+      runAwaken(bin, home, ['data', 'export', '--config', sqliteExportCfg, '--output', sqliteCfgZip]),
+      'portable SQLite --config export',
+    );
+    const sqliteImportTargetDir = path.join(layoutEdgeRoot, 'sqlite-import-target');
+    const sqliteImportCfg = path.join(layoutEdgeRoot, 'sqlite-import.toml');
+    fs.writeFileSync(sqliteImportCfg, [
+      `data_dir = ${JSON.stringify(sqliteImportTargetDir)}`,
+      'data_layout = "v2"',
+      'identity_mode = "no-login"',
+      `control_seal_key = ${JSON.stringify(SEAL_KEY)}`,
+    ].join('\n'));
+    assertOk(
+      runAwaken(bin, home, ['data', 'import', '--input', sqliteCfgZip, '--config', sqliteImportCfg, '--dry-run']),
+      'portable SQLite --config --dry-run import',
+    );
+    pass('layout conflict & portable_data_transfer --config/negative CLI edges verified');
+    }
+
     console.log('E2E PASS: local-storage three-flow hardening (doctor matrix, v1->v2 shared ledger, FsCheckpointStore tamper/retire/FM1/FM8, concurrent --online, PG rollback, MinIO PostgresObject, and V2 unknown-time fail-closed) verified.');
     process.exitCode = 0;
   } catch (err) {

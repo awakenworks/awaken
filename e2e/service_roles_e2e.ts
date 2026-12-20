@@ -177,6 +177,71 @@ async function main() {
     response = await fetch(`${base}/v1/does-not-exist`);
     assert.equal(response.status, 404);
 
+    // Exercise default Environment read/update/protection edges on all-in-one
+    const betaHeaders = {
+      'content-type': 'application/json',
+      'anthropic-beta': 'managed-agents-2026-04-01',
+    };
+    const defaultBefore = await fetch(`${base}/v1/awaken/environments/default`);
+    assert.equal(defaultBefore.status, 200, await defaultBefore.clone().text());
+    assert.equal((await defaultBefore.json()).environment_id, 'env_default');
+
+    const blankDefault = await fetch(`${base}/v1/awaken/environments/default`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ environment_id: '   ' }),
+    });
+    assert.equal(blankDefault.status, 422, 'blank default environment_id rejected');
+
+    const missingDefault = await fetch(`${base}/v1/awaken/environments/default`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ environment_id: 'env_missing_service_roles' }),
+    });
+    assert.equal(missingDefault.status, 404, 'unknown default environment_id returns 404');
+
+    const customEnvRes = await fetch(`${base}/v1/environments`, {
+      method: 'POST',
+      headers: betaHeaders,
+      body: JSON.stringify({ name: 'service-roles-custom-default', config: { type: 'cloud' } }),
+    });
+    assert.equal(customEnvRes.status, 200, await customEnvRes.clone().text());
+    const customEnv = await customEnvRes.json();
+
+    const archivedEnvRes = await fetch(`${base}/v1/environments`, {
+      method: 'POST',
+      headers: betaHeaders,
+      body: JSON.stringify({ name: 'service-roles-archived', config: { type: 'cloud' } }),
+    });
+    assert.equal(archivedEnvRes.status, 200, await archivedEnvRes.clone().text());
+    const archivedEnv = await archivedEnvRes.json();
+    const archiveRes = await fetch(`${base}/v1/environments/${archivedEnv.id}/archive`, {
+      method: 'POST',
+      headers: betaHeaders,
+    });
+    assert.equal(archiveRes.status, 200, await archiveRes.clone().text());
+
+    const archivedDefault = await fetch(`${base}/v1/awaken/environments/default`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ environment_id: archivedEnv.id }),
+    });
+    assert.equal(archivedDefault.status, 409, 'archived environment cannot become default');
+
+    const switchedDefault = await fetch(`${base}/v1/awaken/environments/default`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ environment_id: customEnv.id }),
+    });
+    assert.equal(switchedDefault.status, 200, await switchedDefault.clone().text());
+    assert.equal((await switchedDefault.json()).environment_id, customEnv.id);
+
+    const archiveProtected = await fetch(`${base}/v1/environments/${customEnv.id}/archive`, {
+      method: 'POST',
+      headers: betaHeaders,
+    });
+    assert.equal(archiveProtected.status, 409, 'active default environment cannot be archived');
+
     await stop();
     // Split-role continuity rule K5a: C10=the combined process published the
     // installation coordinate; E10=the later Server-mode Control pins that
@@ -193,6 +258,7 @@ async function main() {
       `control_service_token_file = ${JSON.stringify(serviceToken)}`,
       'coordinator_internal_url = "http://127.0.0.1:1"',
       `executable_agent_registration_token_file = ${JSON.stringify(serviceToken)}`,
+      `default_environment_id = ${JSON.stringify(customEnv.id)}`,
     ].join('\n'));
     server = spawn(bin, ['control', '--config', path.join(configDir, 'config.toml')], {
       cwd: temp,
@@ -202,6 +268,9 @@ async function main() {
     await waitForPort(PORT, 180_000, server);
     response = await fetch(`${base}/v1/config/catalog`);
     assert.equal(response.status, 200, await response.text());
+    response = await fetch(`${base}/v1/awaken/environments/default`);
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.equal((await response.json()).environment_id, customEnv.id);
     response = await fetch(`${base}/v1/sessions`, {
       headers: { 'anthropic-beta': 'managed-agents-2026-04-01' },
     });
