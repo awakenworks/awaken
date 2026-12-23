@@ -1,7 +1,7 @@
 // @formal surface requirement=control.admin_publication.audited_publication
 // @formal reason: Draft review coordinates publication requests and cache state; commit atomicity is not
 // @formal reason: proved here.
-import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { agentConfigQuery, agentResourcesQuery, api, ws } from "../../lib/api/client";
 import type { AgentConfig, ValidationIssue, ValidationResult } from "../../lib/api/types";
@@ -61,19 +61,31 @@ export function useAgentDraftReview(options: DraftReviewOptions) {
   const editSequence = useRef(0);
   const configRef = useRef(options.config);
   const dirtyRef = useRef(options.dirty);
+  const prevDirtyProp = useRef(options.dirty);
   const optionsRef = useRef(options);
   const repairInFlight = useRef(false);
   const draftRefreshInFlight = useRef(false);
+  const publishPreparationInFlight = useRef(false);
   const repairAttempts = useRef(0);
   const observeSavedDraft = useRef<((detail: AgentDraftChangedDetail, cause: "operation" | "read") => void) | undefined>(undefined);
   const reviewScopeIsCurrent = (evidence: AssistantDraftReviewSnapshot | undefined): evidence is AssistantDraftReviewSnapshot =>
     Boolean(evidence && optionsRef.current.workspaceId === evidence.workspaceId && optionsRef.current.agentId === evidence.agentId);
 
-  useEffect(() => {
-    configRef.current = options.config;
-    dirtyRef.current = options.dirty;
+  // Keep optionsRef/configRef/dirtyRef synchronized in a layout effect rather
+  // than during render: layout effects commit synchronously before paint (so an
+  // immediate Publish click after `new` -> `<id>` commits still sees the latest
+  // `agentId`/`workspaceId`/`config` before passive `useEffect` hooks run),
+  // while uncommitted concurrent `startTransition` renders (such as React
+  // Router route transitions whose transient render computes `canSave: false`)
+  // never mutate refs read by event handlers on the still-committed DOM.
+  useLayoutEffect(() => {
     optionsRef.current = options;
-  }, [options]);
+    configRef.current = options.config;
+    if (prevDirtyProp.current !== options.dirty) {
+      prevDirtyProp.current = options.dirty;
+      dirtyRef.current = options.dirty;
+    }
+  });
 
   const reset = () => {
     refreshSequence.current += 1;
@@ -83,6 +95,7 @@ export function useAgentDraftReview(options: DraftReviewOptions) {
     dirtyRef.current = false;
     repairInFlight.current = false;
     draftRefreshInFlight.current = false;
+    publishPreparationInFlight.current = false;
     repairAttempts.current = 0;
     setChangedPaths([]);
     setStatus("idle");
@@ -183,7 +196,8 @@ export function useAgentDraftReview(options: DraftReviewOptions) {
 
   const preparePublish = async (publishPending: boolean, repairInvalid = false) => {
     const current = optionsRef.current;
-    if (!current.canSave || publishPending) return;
+    if (!current.canSave || publishPending || publishPreparationInFlight.current) return;
+    publishPreparationInFlight.current = true;
     const body = { ...configRef.current, id: current.agentId };
     const reviewedEdit = editSequence.current;
     const context = refreshSequence.current;
@@ -215,6 +229,8 @@ export function useAgentDraftReview(options: DraftReviewOptions) {
     } catch (error) {
       setStatus("needs_input");
       current.onError(error);
+    } finally {
+      publishPreparationInFlight.current = false;
     }
   };
 
@@ -334,5 +350,5 @@ export function useAgentDraftReview(options: DraftReviewOptions) {
   const assistantChoicesReady = Boolean(canRereadSavedDraft && reviewScopeIsCurrent(assistantReview)
     && assistantReview.workspaceId === options.workspaceId && assistantReview.agentId === options.agentId
     && assistantReview.sequence === refreshSequence.current);
-  return { status, changedPaths, conflictPaths, assistantBaseline, assistantReview, assistantChanges, assistantChoicesReady, canRereadSavedDraft, rereadSavedDraft, chooseAssistantValue, validation, refreshingDraft: () => draftRefreshInFlight.current, editVersion: () => editSequence.current, saveDraft, reset, onManualEdit, markSaved, setValidationResult, markReady, preparePublish };
+  return { status, changedPaths, conflictPaths, assistantBaseline, assistantReview, assistantChanges, assistantChoicesReady, canRereadSavedDraft, rereadSavedDraft, chooseAssistantValue, validation, refreshingDraft: () => draftRefreshInFlight.current, preparingPublish: () => publishPreparationInFlight.current, editVersion: () => editSequence.current, saveDraft, reset, onManualEdit, markSaved, setValidationResult, markReady, preparePublish };
 }

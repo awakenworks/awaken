@@ -5,6 +5,46 @@ from pathlib import Path
 from formal_model_mutation_runner import ROOT, check_tlc_model_mutations
 
 
+def check_acp_boundary_model_mutants(tlc_jar: Path) -> None:
+    # M1 acknowledge on local process exit alone without opaque providerReceipt
+    # (the exact Run 51068829332 Attempt 4 bug); M2 acknowledge on providerReceipt
+    # without observed local exit; M3 treat SIGKILL delivery as exit evidence;
+    # M4 suppress KILL escalation after a failed TERM request. Each mutant must
+    # fail its exact named invariant. Three reachability witnesses prove late
+    # exit+receipt after cleanup timeout, failed-TERM->KILL escalation, and
+    # local-reap-without-providerReceipt staying unacknowledged are all reachable.
+    source = (ROOT / "formal/tla/AcpBoundary.tla").read_text()
+    config = (ROOT / "formal/tla/AcpBoundary.cfg").read_text()
+    header = "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n"
+    ack_guard = r"/\ exitCode # 0 /\ providerReceipt /\ observing /\ ~ack /\ ack' = TRUE"
+    kill_guard = r"/\ termSent /\ ~killSent /\ exitCode = 0 /\ killSent' = TRUE"
+    mutations = []
+    for anchor, replacement, invariant in (
+        (ack_guard, r"/\ exitCode # 0 /\ observing /\ ~ack /\ ack' = TRUE", "NoFabricatedQuiescence"),
+        (ack_guard, r"/\ providerReceipt /\ observing /\ ~ack /\ ack' = TRUE", "NoFabricatedQuiescence"),
+        (
+            ack_guard,
+            r"/\ (exitCode # 0 \/ killSent) /\ providerReceipt /\ observing /\ ~ack /\ ack' = TRUE",
+            "NoFabricatedQuiescence",
+        ),
+        (
+            kill_guard,
+            r"/\ termSent /\ ~termFailed /\ ~killSent /\ exitCode = 0 /\ killSent' = TRUE",
+            "TermFailureAllowsEscalation",
+        ),
+    ):
+        if source.count(anchor) != 1:
+            raise SystemExit(f"ACP boundary mutation anchor drifted: {invariant}")
+        mutations.append((source.replace(anchor, replacement), header + f"INVARIANTS {invariant}\n", invariant))
+    for witness in (
+        "NoLateExitAcknowledged",
+        "NoFailedTermEscalationReached",
+        "NoUnconfirmedReapRetained",
+    ):
+        mutations.append((source, header + f"INVARIANTS {witness}\n", witness))
+    check_tlc_model_mutations(tlc_jar, "AcpBoundary", source, config, mutations)
+    print("ACP boundary cleanup: 4/4 mutants killed; 3/3 positive witnesses reachable")
+
 
 def check_acp_projection_model_mutants(tlc_jar: Path) -> None:
     # P1 omit the post-probe equality; P2 accept another CLI at the same revision;

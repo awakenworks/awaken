@@ -27,7 +27,9 @@ use awaken_agent_contract::agent::awaiting::AwaitReason;
 use awaken_agent_contract::agent::run::RunState;
 use awaken_lease_contract::authority::AuthorityLeaseTiming;
 use awaken_runtime_contract::execution::{AttemptRecoveryMode, LiveInput};
-use awaken_runtime_contract::runtime_context::{ModelCancellationObservation, RuntimeRunContext};
+use awaken_runtime_contract::runtime_context::{
+    AttemptQuiescence, ModelCancellationObservation, RuntimeRunContext,
+};
 use awaken_time::WallClock;
 use awaken_time::WallClockExt;
 use awaken_worker_contract::RunClaim;
@@ -239,7 +241,7 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
         // the policy alone is never proof that the provider stopped.
         attempt_context.model_cancellation_observation =
             ModelCancellationObservation::RetainClaimedUntilReceipt;
-        let quiescence = attempt_context.physical_quiescence.clone();
+        let quiescence_gate = QuiescenceGate::new(attempt_context.physical_quiescence.clone());
         let attempt = self.runtime.begin_active_attempt(
             &claim.run_id,
             thread_id,
@@ -251,60 +253,65 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
         // the production Worker's cancellation composition over rustc's layout
         // query depth. Ownership/cancellation are unchanged: no spawned task,
         // detached cleanup, or increased recursion limit hides the problem.
-        let mut operation: Pin<Box<dyn Future<Output = Result<RunState, Error>> + Send + '_>> =
-            Box::pin(async {
-                let context = attempt.context().clone();
-                let mut state = operation(context.clone()).await.map_err(Error::from)?;
-                // A committed ScheduledAction is a continuation of this claimed
-                // execution, not a second physical identity. Keep its Thread lock,
-                // cancellation carrier and uncertainty latch through every stage;
-                // ACK exactly once after the complete local drive returns.
-                // Never enter another stage after an unknown effect or cancellation.
-                while state == RunState::Awaiting
-                    && !claimed.cancellation_requested
-                    && !cancellation.is_cancelled()
-                    && quiescence.permits_execution()
-                {
-                    let Some(ticket) = self.reader.resume_ticket(&claim.run_id) else {
-                        break;
-                    };
-                    if ticket.reason() != AwaitReason::ScheduledAction {
-                        break;
+        let result = {
+            let mut operation: Pin<Box<dyn Future<Output = Result<RunState, Error>> + Send + '_>> =
+                Box::pin(async {
+                    let context = attempt.context().clone();
+                    let mut state = operation(context.clone()).await.map_err(Error::from)?;
+                    // A committed ScheduledAction is a continuation of this claimed
+                    // execution, not a second physical identity. Keep its Thread lock,
+                    // cancellation carrier and uncertainty latch through every stage;
+                    // ACK exactly once after the complete local drive returns.
+                    // Never enter another stage after an unknown effect or cancellation.
+                    while state == RunState::Awaiting
+                        && !claimed.cancellation_requested
+                        && !cancellation.is_cancelled()
+                        && quiescence_gate.permits_execution()
+                    {
+                        let Some(ticket) = self.reader.resume_ticket(&claim.run_id) else {
+                            break;
+                        };
+                        if ticket.reason() != AwaitReason::ScheduledAction {
+                            break;
+                        }
+                        state = self
+                            .perform_scheduled(claimed, &ticket, clock.now_ms(), context.clone())
+                            .await?;
                     }
-                    state = self
-                        .perform_scheduled(claimed, &ticket, clock.now_ms(), context.clone())
-                        .await?;
-                }
-                Ok(state)
-            });
-        let result = tokio::select! {
-            result = &mut operation => result,
-            _ = cancellation.cancelled() => {
-                match tokio::time::timeout(timing.request_timeout(), &mut operation).await {
-                    Ok(result) => result,
-                    Err(_) => {
-                        // The executor owns process termination and its grace
-                        // periods. Dropping it here could preempt TERM -> KILL
-                        // and lose the only late-return ACK observer. Retain this
-                        // structured drive (and Thread lock), never spawn an
-                        // untracked cleanup task or manufacture a receipt.
-                        tracing::warn!(run_id = %claim.run_id.0, owner = %claim.owner,
-                            lease_epoch = claim.epoch, phase = "physical_quiescence",
-                            "Physical attempt cleanup exceeded lease request budget; awaiting actual return");
-                        operation.await
+                    Ok(state)
+                });
+            tokio::select! {
+                result = &mut operation => result,
+                _ = cancellation.cancelled() => {
+                    match tokio::time::timeout(timing.request_timeout(), &mut operation).await {
+                        Ok(result) => result,
+                        Err(_) => {
+                            // The executor owns process termination and its grace
+                            // periods. Dropping it here could preempt TERM -> KILL
+                            // and lose the only late-return ACK observer. Retain this
+                            // structured drive (and Thread lock), never spawn an
+                            // untracked cleanup task or manufacture a receipt.
+                            tracing::warn!(run_id = %claim.run_id.0, owner = %claim.owner,
+                                lease_epoch = claim.epoch, phase = "physical_quiescence",
+                                "Physical attempt cleanup exceeded lease request budget; awaiting actual return");
+                            operation.await
+                        }
                     }
                 }
             }
         };
-        if !quiescence.close_and_wait().await {
-            if quiescence.local_entry_closed() {
-                let _ = self.store.close_attempt(&claim).await?;
+        let quiescence_proof = match quiescence_gate.confirm_quiescence().await {
+            Ok(proof) => proof,
+            Err(unconfirmed) => {
+                if unconfirmed.local_entry_closed {
+                    let _ = self.store.close_attempt(&claim).await?;
+                }
+                tracing::warn!(run_id = %claim.run_id.0, owner = %claim.owner,
+                    lease_epoch = claim.epoch, phase = "physical_quiescence",
+                    "Executor returned without physical termination evidence; retaining attempt slot");
+                return Ok(PhysicalAttemptOutcome::Returned(result));
             }
-            tracing::warn!(run_id = %claim.run_id.0, owner = %claim.owner,
-                lease_epoch = claim.epoch, phase = "physical_quiescence",
-                "Executor returned without physical termination evidence; retaining attempt slot");
-            return Ok(PhysicalAttemptOutcome::Returned(result));
-        }
+        };
         // Structured/nested return can coexist with response-only result
         // uncertainty. Retain the local observation, never an All stop claim.
         if finish_observed_attempt(
@@ -312,6 +319,7 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
             &claim,
             &timing,
             AttemptReturnCause::StructuredReturnObserved,
+            quiescence_proof,
         )
         .await?
             != SettleOutcome::Applied
@@ -334,7 +342,10 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
         timing: &AuthorityLeaseTiming,
         abandoned: Option<awaken_runtime_contract::cancellation::CancellationCause>,
     ) -> Result<PhysicalAttemptOutcome, Error> {
-        if !admission.permits_pre_start_no_effect_ack() {
+        let Some(quiescence_proof) = admission
+            .permits_pre_start_no_effect_ack()
+            .then_some(QuiescenceProof(()))
+        else {
             // Causes: C1 cancellation arrives before this invocation builds
             // the executor Future; C2 admission freshly installed an empty
             // slot, stuttered an earlier admission, or replaced a predecessor.
@@ -345,7 +356,7 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
             // In particular, local "not started" cannot prove that a prior
             // caller or handed-off remote operation did not start.
             return Ok(PhysicalAttemptOutcome::PredecessorUnconfirmed);
-        }
+        };
         // This proves only that this operation Future was not constructed.
         // Earlier resolver/Sandbox/MCP IO is outside this local fact.
         let _ = finish_observed_attempt(
@@ -353,6 +364,7 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
             claim,
             timing,
             AttemptReturnCause::OperationFutureNotEntered,
+            quiescence_proof,
         )
         .await?;
         // An authority-loss cause abandons the unentered attempt like an entered
@@ -367,12 +379,58 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
     }
 }
 
+/// Private proof token required to call [`finish_observed_attempt`].
+///
+/// Only [`QuiescenceGate::confirm_quiescence`] and the fresh-install unentered
+/// path may construct this value, preventing any caller from clearing the
+/// durable physical attempt slot without draining [`AttemptQuiescence`].
+struct QuiescenceProof(());
+
+/// Observation returned when [`QuiescenceGate::confirm_quiescence`] declines
+/// to mint a [`QuiescenceProof`].
+struct UnconfirmedQuiescence {
+    local_entry_closed: bool,
+}
+
+/// Read-only closing capability held by [`DispatchWorker`] for one physical
+/// attempt.
+///
+/// Deliberately omits `mark_uncertain()` and takes no logical `RunState`/`Error`
+/// so the worker host cannot conflate logical or `ResponseOnly` `Indeterminate`
+/// outcomes with physical uncertainty or short-circuit participant draining in
+/// `AttemptQuiescence::close_and_wait()`. Physical uncertainty is owned solely
+/// by executors and RAII guards (e.g. `OpaqueTurnGuard`, `observe_return`).
+struct QuiescenceGate {
+    quiescence: AttemptQuiescence,
+}
+
+impl QuiescenceGate {
+    fn new(quiescence: AttemptQuiescence) -> Self {
+        Self { quiescence }
+    }
+
+    fn permits_execution(&self) -> bool {
+        self.quiescence.permits_execution()
+    }
+
+    async fn confirm_quiescence(self) -> Result<QuiescenceProof, UnconfirmedQuiescence> {
+        if self.quiescence.close_and_wait().await {
+            Ok(QuiescenceProof(()))
+        } else {
+            Err(UnconfirmedQuiescence {
+                local_entry_closed: self.quiescence.local_entry_closed(),
+            })
+        }
+    }
+}
+
 // The ACK retry law depends only on the original Dispatch role, not Worker state.
 async fn finish_observed_attempt(
     store: &impl DispatchExecution,
     claim: &RunClaim,
     timing: &AuthorityLeaseTiming,
     cause: AttemptReturnCause,
+    _proof: QuiescenceProof,
 ) -> Result<SettleOutcome, Error> {
     loop {
         match tokio::time::timeout(

@@ -48,6 +48,8 @@ use awaken_runtime_contract::{ExecutableAgentSnapshot, RuntimeRunContext};
 mod claim_path_stack;
 #[path = "tests/operation_receipts.rs"]
 mod operation_receipts;
+#[path = "tests/physical_quiescence.rs"]
+mod physical_quiescence;
 #[path = "tests/terminal_pending.rs"]
 mod terminal_pending;
 

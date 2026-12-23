@@ -208,7 +208,7 @@ export default function AgentEditorSurface() {
     setConfigurationIssue(undefined);
     setPermissionPreset(null);
     importedMemory.current = "";
-    review.reset();
+    if (!savedCreation || !review.preparingPublish()) review.reset();
     if (!savedCreation) {
       resources.reset();
       setCfg(BLANK);
@@ -242,7 +242,7 @@ export default function AgentEditorSurface() {
   }, [requestedView, managedRuntime, deploymentCapabilities.data]);
 
   useEffect(() => {
-    if (!existing.data || (sameEditor(editorContext) && (dirty || review.refreshingDraft() || review.assistantBaseline))) return;
+    if (!existing.data || (sameEditor(editorContext) && (dirty || review.refreshingDraft() || review.preparingPublish() || review.assistantBaseline))) return;
     setPermissionPreset(null);
     const { published: _published, ...rest } = existing.data;
     setCfg({

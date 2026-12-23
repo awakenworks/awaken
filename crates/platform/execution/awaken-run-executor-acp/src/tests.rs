@@ -13,6 +13,7 @@ mod permission_narrowing;
 mod permission_source;
 #[cfg(feature = "real-acp")]
 mod permission_source_identity;
+mod physical_quiescence;
 mod prompt;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

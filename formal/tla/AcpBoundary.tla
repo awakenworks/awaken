@@ -1,16 +1,16 @@
 ------------------------------ MODULE AcpBoundary ------------------------------
 EXTENDS Naturals, FiniteSets, Sequences
 
-VARIABLES waiters, exitCode, termSent, termFailed, killSent, cleanupExpired, observing, ack
+VARIABLES waiters, exitCode, providerReceipt, termSent, termFailed, killSent, cleanupExpired, observing, ack
 VARIABLES handshake, permissionCall, projectedOption, promptCount, finalCount
-processVars == <<waiters, exitCode, termSent, termFailed, killSent, cleanupExpired, observing, ack>>
+processVars == <<waiters, exitCode, providerReceipt, termSent, termFailed, killSent, cleanupExpired, observing, ack>>
 protocolVars == <<handshake, permissionCall, projectedOption, promptCount, finalCount>>
 VARIABLES hostLeft, peerLeft, peerChunks, uplink, downlink, queue, delivered, wireOutcome
 wireVars == <<hostLeft, peerLeft, peerChunks, uplink, downlink, queue, delivered, wireOutcome>>
 vars == <<processVars, protocolVars, wireVars>>
 
 Init ==
-  /\ waiters = {} /\ exitCode = 0
+  /\ waiters = {} /\ exitCode = 0 /\ providerReceipt = FALSE
   /\ termSent = FALSE /\ termFailed = FALSE /\ killSent = FALSE /\ cleanupExpired = FALSE
   /\ observing = TRUE /\ ack = FALSE
   /\ handshake = FALSE
@@ -54,39 +54,44 @@ ProjectReject ==
 
 
 \* Two independently cancellable observers share one process-owned completion.
-\* Exit is an external observation. TERM/KILL requests and lease timeouts are
-\* never that observation; no provider terminal API is assumed by this model.
+\* Exit and remote/protocol provider receipt are orthogonal external
+\* observations: TERM/KILL requests, lease timeouts, and local process exit
+\* alone never prove an opaque remote provider stopped.
 BeginWait(w) ==
   /\ w \in {1, 2} /\ w \notin waiters /\ exitCode = 0
   /\ waiters' = waiters \cup {w}
-  /\ UNCHANGED <<protocolVars, exitCode, termSent, termFailed, killSent, cleanupExpired, observing, ack>>
+  /\ UNCHANGED <<protocolVars, exitCode, providerReceipt, termSent, termFailed, killSent, cleanupExpired, observing, ack>>
 DropWait(w) ==
   /\ w \in waiters
   /\ waiters' = waiters \ {w}
-  /\ UNCHANGED <<protocolVars, exitCode, termSent, termFailed, killSent, cleanupExpired, observing, ack>>
+  /\ UNCHANGED <<protocolVars, exitCode, providerReceipt, termSent, termFailed, killSent, cleanupExpired, observing, ack>>
 \* termSent records a returned request, including failure; it is not delivery proof.
 SendTerm ==
   /\ ~termSent /\ exitCode = 0 /\ termSent' = TRUE
   /\ termFailed' \in BOOLEAN
-  /\ UNCHANGED <<protocolVars, waiters, exitCode, killSent, cleanupExpired, observing, ack>>
+  /\ UNCHANGED <<protocolVars, waiters, exitCode, providerReceipt, killSent, cleanupExpired, observing, ack>>
 SendKill ==
   /\ termSent /\ ~killSent /\ exitCode = 0 /\ killSent' = TRUE
-  /\ UNCHANGED <<protocolVars, waiters, exitCode, termSent, termFailed, cleanupExpired, observing, ack>>
+  /\ UNCHANGED <<protocolVars, waiters, exitCode, providerReceipt, termSent, termFailed, cleanupExpired, observing, ack>>
 CleanupTimeout ==
   /\ termSent /\ ~cleanupExpired /\ cleanupExpired' = TRUE
-  /\ UNCHANGED <<protocolVars, waiters, exitCode, termSent, termFailed, killSent, observing, ack>>
+  /\ UNCHANGED <<protocolVars, waiters, exitCode, providerReceipt, termSent, termFailed, killSent, observing, ack>>
 ObserveExit(code) ==
   /\ code \in {7, 137} /\ exitCode = 0
   /\ exitCode' = code
-  /\ UNCHANGED <<protocolVars, waiters, termSent, termFailed, killSent, cleanupExpired, observing, ack>>
+  /\ UNCHANGED <<protocolVars, waiters, providerReceipt, termSent, termFailed, killSent, cleanupExpired, observing, ack>>
+ObserveProviderReceipt ==
+  /\ ~providerReceipt /\ providerReceipt' = TRUE
+  /\ UNCHANGED <<protocolVars, waiters, exitCode, termSent, termFailed, killSent, cleanupExpired, observing, ack>>
 Acknowledge ==
-  /\ exitCode # 0 /\ observing /\ ~ack /\ ack' = TRUE
-  /\ UNCHANGED <<protocolVars, waiters, exitCode, termSent, termFailed, killSent, cleanupExpired, observing>>
+  /\ exitCode # 0 /\ providerReceipt /\ observing /\ ~ack /\ ack' = TRUE
+  /\ UNCHANGED <<protocolVars, waiters, exitCode, providerReceipt, termSent, termFailed, killSent, cleanupExpired, observing>>
 
 LifecycleNext == CompleteHandshake \/ BeginPermission \/ ProjectAllow \/ ProjectReject
         \/ (\E w \in {1, 2}: BeginWait(w) \/ DropWait(w))
         \/ SendTerm \/ SendKill \/ CleanupTimeout
-        \/ (\E code \in {7, 137}: ObserveExit(code)) \/ Acknowledge
+        \/ (\E code \in {7, 137}: ObserveExit(code))
+        \/ ObserveProviderReceipt \/ Acknowledge
 \* A one-slot duplex transports two outbound chunks while its synchronous peer
 \* writes two/three notifications before reading. The bounded read-ahead queue
 \* drains during send; projection still consumes it only after send completes.
@@ -143,20 +148,23 @@ WireSafety ==
   /\ queue = SubSeq(<<1, 2, 3>>, Len(delivered) + 1, Len(delivered) + Len(queue))
   /\ (wireOutcome = "Done" => Len(delivered) = peerChunks)
   /\ WireCanAdvance
-ActualExitEventuallyAcknowledged == exitCode # 0 ~> ack
-NoFabricatedQuiescence == ack => exitCode # 0
+ActualExitEventuallyAcknowledged == (exitCode # 0 /\ providerReceipt) ~> ack
+NoFabricatedQuiescence == ack => (exitCode # 0 /\ providerReceipt)
 CleanupObserverRetained == observing
 \* Request failure does not prove exit or revoke the same-handle KILL stage.
 TermFailureAllowsEscalation ==
   (termSent /\ termFailed /\ ~killSent /\ ~cleanupExpired /\ exitCode = 0)
     => ENABLED SendKill
-\* Reachability control: timeout retains the observer, allowing a later exit ACK.
-\* This assumes the original owner survives; it does not release orphaned slots.
+\* Reachability controls: timeout retains the observer, allowing a later exit+receipt ACK;
+\* failed TERM still escalates to KILL; a reaped local process without a provider receipt
+\* remains unacknowledged.
 NoLateExitAcknowledged == ~(cleanupExpired /\ ack)
 NoFailedTermEscalationReached == ~(termFailed /\ killSent)
+NoUnconfirmedReapRetained == ~(exitCode # 0 /\ ~providerReceipt /\ ~ack)
 
 TypeOK ==
   /\ waiters \subseteq {1, 2} /\ exitCode \in {0, 7, 137}
+  /\ providerReceipt \in BOOLEAN
   /\ termSent \in BOOLEAN /\ termFailed \in BOOLEAN /\ killSent \in BOOLEAN
   /\ cleanupExpired \in BOOLEAN /\ observing \in BOOLEAN /\ ack \in BOOLEAN
   /\ handshake \in BOOLEAN

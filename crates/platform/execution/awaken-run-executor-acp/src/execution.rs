@@ -27,7 +27,7 @@ use awaken_agent_contract::thread::commit::staged::ResumeCommit;
 use cleanup::CleanupScope;
 #[cfg(test)]
 use cleanup::preserve_terminal_outcome;
-pub use cleanup::{ChannelOpenDoor, open_session as open_agent_session};
+pub use cleanup::{ChannelOpenDoor, OpaqueTurnGuard, open_session as open_agent_session};
 use entry::PermissionResume;
 
 use async_trait::async_trait;
@@ -49,10 +49,10 @@ use awaken_agent_contract::agent::state::{
 use awaken_agent_contract::agent::thread::Id as ThreadId;
 use awaken_agent_contract::thread::commit::RunDisposition;
 use awaken_protocol_acp::{
-    AcpError, AcpFailure, AcpFailureClass, AcpProjectedEvent, AllowAll, AppendError, Injection,
-    LaunchSink, PermissionAsk, PermissionConsensus, PermissionResolver, PermissionVerdict,
-    RawAcpError, RunFactAppender, Stage, SupervisePolicy, TerminationReason, TurnConfig,
-    classify_error, combine_permission_consensus, permission_consensus_class,
+    AcpError, AcpFailure, AcpFailureClass, AcpProjectedEvent, AcpTurnQuiescenceReceipt, AllowAll,
+    AppendError, Injection, LaunchSink, PermissionAsk, PermissionConsensus, PermissionResolver,
+    PermissionVerdict, RawAcpError, RunFactAppender, Stage, SupervisePolicy, TerminationReason,
+    TurnConfig, classify_error, combine_permission_consensus, permission_consensus_class,
 };
 // Transitional executor facade for existing composition callers. The neutral
 // declarations live only in awaken-acp-contract; new consumers use that owner.
@@ -770,9 +770,9 @@ impl AcpRunExecutor {
 
         // The host opens the channel (sandbox launch / remote dial). A failure here
         // is a launch/config fault → classify at the Initialize stage.
-        cleanup.session = Some(
-            match open_agent_session(source, &activation, context).await {
-                Ok(session) => session,
+        let (opened_session, opened_guard) =
+            match cleanup::open_guarded_session(source, &activation, context).await {
+                Ok(opened) => opened,
                 Err(open) => {
                     notify(
                         launch_sink,
@@ -787,9 +787,10 @@ impl AcpRunExecutor {
                     )
                     .await;
                 }
-            },
-        );
+            };
+        cleanup.session = Some(opened_session);
         cleanup.complete = false;
+        let mut session_guard = Some(opened_guard);
         let session = cleanup.session.as_mut().expect("opened ACP session");
         self.apply_session_mcp_projection(session, &context.tool_capability_narrowing);
 
@@ -974,7 +975,10 @@ impl AcpRunExecutor {
                     .map(str::to_string),
                 _ => None,
             };
-            let outcome = Supervisor::supervise_with_config(
+            let turn_guard = session_guard
+                .take()
+                .expect("every opened ACP session carries its Bind-on-Open OpaqueTurnGuard");
+            let supervised = Supervisor::supervise_with_config(
                 session.channel.as_mut(),
                 process.as_ref(),
                 &prompt,
@@ -988,7 +992,7 @@ impl AcpRunExecutor {
             )
             .await;
             let (outcome, reaped) =
-                cleanup::finish_step(session, self.policy.reap_grace, outcome).await;
+                cleanup::finish_step(session, self.policy.reap_grace, supervised.outcome).await;
             cleanup.complete = reaped;
             // The Step is over — stop the cancellation→interrupt forwarder so it does
             // not outlive this Step's injection channel.
@@ -998,16 +1002,34 @@ impl AcpRunExecutor {
             // A claim may be revoked while the opaque ACP Step is in flight.
             // Recheck before projecting any returned fact into local Run truth;
             // the replacement owner remains the only attempt allowed to commit.
+            // Returning early here drops `turn_guard` unconfirmed, retaining
+            // physical uncertainty for the opaque Step.
             verify_attempt_ownership(context.ownership.as_deref()).await?;
             // A poisoned client-execution slot cannot tell whether the CLI
-            // left a tool call pending, so the Step ends indeterminate.
+            // left a tool call pending, so the Step ends indeterminate and
+            // `turn_guard` drops unconfirmed.
             let automatic_call = tool_continuation::take_runtime_execution(
                 &client_execution,
                 self.owned_tool_continuation.as_deref(),
             )
             .map_err(|_| Error::Indeterminate)?;
+            let client_execution_intercepted = client_execution
+                .lock()
+                .map_err(|_| Error::Indeterminate)?
+                .is_some();
             let outcome = tool_continuation::client_execution_outcome(&client_execution, outcome)
                 .map_err(|_| Error::Indeterminate)?;
+            if let Some(receipt) = supervised.receipt {
+                turn_guard.confirm_stopped(receipt);
+            } else if (automatic_call.is_some() || client_execution_intercepted)
+                && !context.is_cancelled()
+                && cleanup.complete
+            {
+                turn_guard
+                    .confirm_owned_tool_interception(cleanup::OwnedToolInterceptionReceipt(()));
+            } else {
+                drop(turn_guard);
+            }
             // Keep the negotiated session id for the next relaunched Step, and fold
             // this Step's token usage into the Run total.
             acp_session_id = config.session_id.take();
@@ -1059,10 +1081,11 @@ impl AcpRunExecutor {
                     )
                     .await?;
                 match handoff {
-                    (RunState::Running, Some((next_prompt, next_session))) => {
+                    (RunState::Running, Some((next_prompt, next_session, next_guard))) => {
                         prompt = next_prompt;
                         *session = next_session;
                         cleanup.complete = false;
+                        session_guard = Some(next_guard);
                     }
                     (state, _) => return Ok(state),
                 }
@@ -1093,23 +1116,28 @@ impl AcpRunExecutor {
                             "ACP handshake interrupted; relaunching once",
                         ),
                     );
-                    *session = match open_agent_session(source, &activation, context).await {
-                        Ok(session) => session,
-                        Err(open) => {
-                            let failure =
-                                classify_error(Stage::Initialize, &RawAcpError::message(open.0));
-                            return finish_failure(
-                                context,
-                                &activation,
-                                &failure,
-                                resumed_permission
-                                    .as_ref()
-                                    .and_then(ResumedPermissionResolver::unconsumed_decision),
-                            )
-                            .await;
-                        }
-                    };
+                    let (reopened_session, reopened_guard) =
+                        match cleanup::open_guarded_session(source, &activation, context).await {
+                            Ok(opened) => opened,
+                            Err(open) => {
+                                let failure = classify_error(
+                                    Stage::Initialize,
+                                    &RawAcpError::message(open.0),
+                                );
+                                return finish_failure(
+                                    context,
+                                    &activation,
+                                    &failure,
+                                    resumed_permission
+                                        .as_ref()
+                                        .and_then(ResumedPermissionResolver::unconsumed_decision),
+                                )
+                                .await;
+                            }
+                        };
+                    *session = reopened_session;
                     cleanup.complete = false;
+                    session_guard = Some(reopened_guard);
                     self.apply_session_mcp_projection(session, &context.tool_capability_narrowing);
                     continue;
                 }
@@ -1428,39 +1456,44 @@ impl AcpRunExecutor {
                     boundary::refuse_gap(context, gap).await?;
                     // Relaunch the CLI for the next Step (ACP is per-Step).
                     verify_attempt_ownership(context.ownership.as_deref()).await?;
-                    *session = match open_agent_session(source, &activation, context).await {
-                        Ok(session) => session,
-                        Err(open) => {
-                            let failure =
-                                classify_error(Stage::Initialize, &RawAcpError::message(open.0));
-                            let disposition =
-                                RunDisposition::ended(run_id.clone(), failure_cause(&failure));
-                            let state = disposition.state();
-                            commit(
-                                context,
-                                audit.drain(),
-                                resumed_permission
-                                    .as_ref()
-                                    .and_then(ResumedPermissionResolver::unconsumed_decision),
-                                &activation.thread_id,
-                                disposition,
-                                committed,
-                                run_state(
+                    let (reopened_session, reopened_guard) =
+                        match cleanup::open_guarded_session(source, &activation, context).await {
+                            Ok(opened) => opened,
+                            Err(open) => {
+                                let failure = classify_error(
+                                    Stage::Initialize,
+                                    &RawAcpError::message(open.0),
+                                );
+                                let disposition =
+                                    RunDisposition::ended(run_id.clone(), failure_cause(&failure));
+                                let state = disposition.state();
+                                commit(
                                     context,
+                                    audit.drain(),
+                                    resumed_permission
+                                        .as_ref()
+                                        .and_then(ResumedPermissionResolver::unconsumed_decision),
                                     &activation.thread_id,
-                                    &run_usage,
-                                    &model_ref,
-                                    &backend_ref,
-                                    acp_session_id.as_deref(),
-                                    acp_runtime.as_ref(),
-                                )?,
-                                None,
-                            )
-                            .await?;
-                            return Ok(state);
-                        }
-                    };
+                                    disposition,
+                                    committed,
+                                    run_state(
+                                        context,
+                                        &activation.thread_id,
+                                        &run_usage,
+                                        &model_ref,
+                                        &backend_ref,
+                                        acp_session_id.as_deref(),
+                                        acp_runtime.as_ref(),
+                                    )?,
+                                    None,
+                                )
+                                .await?;
+                                return Ok(state);
+                            }
+                        };
+                    *session = reopened_session;
                     cleanup.complete = false;
+                    session_guard = Some(reopened_guard);
                     self.apply_session_mcp_projection(session, &context.tool_capability_narrowing);
                 }
                 // Operator pause (ADR-0054 P5/U2): commit any in-flight steer that

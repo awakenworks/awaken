@@ -293,6 +293,42 @@ pub(super) fn owned_tool_result_context(
     )))
 }
 
+/// The only two valid reasons `wait_for_tool_execution` may interrupt an active
+/// ACP Step. A closed/inert `OwnedToolContinuation` channel cannot construct
+/// either variant — it remains pending so it can never impersonate cancellation.
+enum StepInterruptReason {
+    OwnerCancelled,
+    ToolArrival(ToolCall),
+}
+
+async fn next_step_interrupt(
+    context: &RuntimeRunContext,
+    continuation: Option<Arc<dyn awaken_runtime_contract::resume::OwnedToolContinuation>>,
+) -> StepInterruptReason {
+    let owner_cancel = async {
+        match &context.cancellation {
+            Some(token) => token.cancelled().await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    let tool_arrival = async {
+        match continuation {
+            Some(owner) => match owner.next_tool_execution().await {
+                Some(call) => call,
+                // A closed/inert tool-arrival channel has no tool call to
+                // hand off and cannot construct a `StepInterruptReason`.
+                None => std::future::pending::<ToolCall>().await,
+            },
+            None => std::future::pending::<ToolCall>().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        () = owner_cancel => StepInterruptReason::OwnerCancelled,
+        call = tool_arrival => StepInterruptReason::ToolArrival(call),
+    }
+}
+
 /// Both client and ordinary exported calls enter through this one cancellation
 /// edge. Owner cancellation wins; closed/inert receivers do not fabricate calls.
 pub(super) async fn wait_for_tool_execution(
@@ -300,27 +336,12 @@ pub(super) async fn wait_for_tool_execution(
     continuation: Option<Arc<dyn awaken_runtime_contract::resume::OwnedToolContinuation>>,
     pending: Arc<awaken_sync::InvariantLock<Option<ToolCall>>>,
 ) {
-    let owner_cancel = async {
-        match &context.cancellation {
-            Some(token) => token.cancelled().await,
-            None => std::future::pending::<()>().await,
-        }
-    };
-    let request = async {
-        match continuation {
-            Some(owner) => owner.next_tool_execution().await,
-            None => std::future::pending::<Option<ToolCall>>().await,
-        }
-    };
-    tokio::select! {
-        biased;
-        () = owner_cancel => {},
-        call = request => {
+    match next_step_interrupt(context, continuation).await {
+        StepInterruptReason::OwnerCancelled => {}
+        StepInterruptReason::ToolArrival(call) => {
             // A poisoned slot drops the call; the Step's outcome then reads
             // the same poison and ends indeterminate.
-            if let Some(call) = call
-                && let Ok(mut pending) = pending.lock()
-            {
+            if let Ok(mut pending) = pending.lock() {
                 *pending = Some(call);
             }
         }

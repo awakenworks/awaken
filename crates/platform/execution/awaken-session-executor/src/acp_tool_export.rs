@@ -184,10 +184,17 @@ impl awaken_runtime_contract::permission::PermissionGrantObserver for AcpToolExe
 /// Uses the same frozen export membership as one-shot MCP grants. A durable
 /// permission continuation enters Runtime directly; it never mints an extra MCP
 /// grant or creates another tool catalog/connection.
+///
+/// Co-owns `Arc<Vec<AcpToolExport>>` alongside `SessionCtx` so evicting the
+/// rebuildable `SessionCtx` cache mid-Run never tears down the in-flight Run's
+/// local MCP export server or drops its `Sender<ToolCall>` before Step 2+.
+/// When the Run finishes (or an idle `SessionCtx` is evicted), dropping the
+/// last `Arc` releases the export leases immediately.
 pub(crate) struct AcpToolContinuation {
     pub(crate) runtime: Arc<awaken_runtime::Runtime>,
     pub(crate) host_exports: Option<Arc<AcpToolExecutionGrants>>,
     pub(crate) client_requests: Option<Arc<AcpToolRequests>>,
+    pub(crate) _export_leases: Arc<Vec<AcpToolExport>>,
 }
 
 #[async_trait::async_trait]
@@ -517,6 +524,7 @@ mod tests {
                     std::slice::from_ref(&descriptor),
                 ))),
                 client_requests: None,
+                _export_leases: Arc::new(Vec::new()),
             };
             let call = ToolCall {
                 tool_id: "tool".into(),
@@ -875,6 +883,7 @@ mod tests {
                 ),
             ]))),
             client_requests: None,
+            _export_leases: Arc::new(Vec::new()),
         };
         assert_eq!(
             continuation.tool_await_reason("desktop_search"),
@@ -1053,6 +1062,7 @@ mod tests {
                     runtime,
                     host_exports: Some(exports.clone()),
                     client_requests: None,
+                    _export_leases: Arc::new(Vec::new()),
                 };
                 assert_eq!(
                     continuation.tool_await_reason("write"),
@@ -1315,5 +1325,89 @@ mod environment_tool_tests {
         call.tool_id = "bash".into();
         assert!(tool.invoke(call).await.is_err());
         assert_eq!(executor.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn acp_tool_continuation_retains_export_leases_across_session_ctx_eviction() {
+        // Cause: C1=SessionCtx holds an Arc<Vec<AcpToolExport>> lease whose
+        // underlying MCP server owns Sender<ToolCall>; C2=AcpToolContinuation
+        // inside an in-flight claimed_worker co-owns the same Arc; C3=SessionCtx
+        // is evicted mid-Run (dropping its Arc clone).
+        // Effect: E1=the export lease and tool-arrival channel remain live across
+        // eviction so Step 2+ can still receive exported tool calls; E2=once the
+        // in-flight AcpToolContinuation drops, the export lease shuts down
+        // immediately without leaking.
+        use awaken_runtime_contract::resume::OwnedToolContinuation as _;
+        use std::sync::atomic::AtomicBool;
+
+        struct LeaseGuard {
+            dropped: Arc<AtomicBool>,
+            _sender: tokio::sync::mpsc::Sender<ToolCall>,
+        }
+        impl Drop for LeaseGuard {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (sender, requests) = acp_tool_arrivals(4);
+        let lease_dropped = Arc::new(AtomicBool::new(false));
+        let export = AcpToolExport::new(
+            awaken_runtime_contract::resolved::AcpMcpServer {
+                name: "awaken_session".into(),
+                transport: awaken_runtime_contract::resolved::AcpMcpTransport::Http {
+                    url: "http://127.0.0.1:0/mcp".into(),
+                },
+            },
+            LeaseGuard {
+                dropped: lease_dropped.clone(),
+                _sender: sender.clone(),
+            },
+        );
+        let session_ctx_leases = Arc::new(vec![export]);
+        let continuation = AcpToolContinuation {
+            runtime: Arc::new(awaken_runtime::Runtime::new()),
+            host_exports: None,
+            client_requests: Some(requests.clone()),
+            _export_leases: session_ctx_leases.clone(),
+        };
+
+        // Simulate `evict_session_for_rebuild` dropping SessionCtx mid-Run.
+        drop(session_ctx_leases);
+        assert!(
+            !lease_dropped.load(Ordering::SeqCst),
+            "evicting SessionCtx mid-Run must not drop the in-flight MCP export lease"
+        );
+
+        // Step 2+ exported tool call still arrives over the live channel.
+        sender
+            .send(ToolCall {
+                call_id: "step2-call".into(),
+                tool_id: "send_message".into(),
+                arguments: serde_json::json!({"to":"researcher"}),
+            })
+            .await
+            .expect("channel must stay open while AcpToolContinuation is live");
+        let received = continuation
+            .next_tool_execution()
+            .await
+            .expect("Step 2 tool call must be received after SessionCtx eviction");
+        assert_eq!(received.call_id, "step2-call");
+
+        // Drop the local test sender and finish the in-flight Run: lease drops cleanly.
+        drop(sender);
+        assert!(
+            !lease_dropped.load(Ordering::SeqCst),
+            "lease must remain alive until AcpToolContinuation drops"
+        );
+        drop(continuation);
+        assert!(
+            lease_dropped.load(Ordering::SeqCst),
+            "export lease must release immediately when in-flight AcpToolContinuation drops"
+        );
+        assert!(
+            requests.next().await.is_none(),
+            "channel closes cleanly once every owner has released the lease"
+        );
     }
 }

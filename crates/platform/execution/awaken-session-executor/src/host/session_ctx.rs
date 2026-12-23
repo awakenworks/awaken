@@ -187,9 +187,11 @@ pub(crate) struct SessionCtx {
     /// every run context so an inference drop flushes durably at its boundary.
     pub(crate) stream_checkpoint: Option<Arc<dyn StreamCheckpointStore>>,
     /// Session-lifetime leases for every Host-owned tool exported to an ACP
-    /// workload (WebSearch plus semantic Skill/Memory tools).
+    /// workload (WebSearch plus semantic Skill/Memory tools). Co-owned by
+    /// `AcpToolContinuation` so mid-Run `SessionCtx` eviction never tears down
+    /// an in-flight Run's MCP export server before Step 2+ completes.
     pub(crate) _acp_tool_exports:
-        Vec<awaken_session_environment_contract::tool_export::AcpToolExport>,
+        Arc<Vec<awaken_session_environment_contract::tool_export::AcpToolExport>>,
     pub(crate) thread_id: ThreadId,
     /// The thread's sandbox environment, reused to build an Outcome Worker runtime
     /// for `define_outcome` (same tools, same environment).

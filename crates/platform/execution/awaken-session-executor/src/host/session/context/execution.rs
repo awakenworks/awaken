@@ -15,7 +15,7 @@ pub(super) struct ExecutionWiring {
     pub(super) runtime: Arc<Runtime>,
     pub(super) acp_executor: Option<Arc<dyn RunAttemptExecutor>>,
     pub(super) acp_tool_exports:
-        Vec<awaken_session_environment_contract::tool_export::AcpToolExport>,
+        Arc<Vec<awaken_session_environment_contract::tool_export::AcpToolExport>>,
     pub(super) acp_provider_server_tools:
         Vec<awaken_runtime_contract::resolved::ProviderServerTool>,
 }
@@ -242,6 +242,7 @@ pub(super) async fn prepare(
         )?),
         _ => None,
     };
+    let acp_tool_exports = Arc::new(acp_tool_exports);
     let acp_executor = host
         .capabilities
         .exec
@@ -255,6 +256,7 @@ pub(super) async fn prepare(
                         runtime: runtime.clone(),
                         host_exports: Some(exports),
                         client_requests: acp_client_tool_requests.clone(),
+                        _export_leases: acp_tool_exports.clone(),
                     });
                 port
             });

@@ -823,7 +823,7 @@ impl awaken_dispatch_contract::DispatchClaims for HttpDispatchQueue {
 impl awaken_dispatch_contract::DispatchClaimOwnership for HttpDispatchQueue {
     async fn claim_is_current(&self, claim: &RunClaim) -> Result<bool, DispatchError> {
         let value = self
-            .post(
+            .post_idempotent(
                 "/v1/worker/dispatch/claim_is_current",
                 &RecoveryRequest {
                     claim: claim.clone(),

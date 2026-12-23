@@ -3,10 +3,84 @@
 //! Dispatch owns durable occupancy; this scope owns only the existing handle
 //! and duplex channel, including after a bounded cleanup attempt failed.
 
-use super::{AcpError, AgentChannelSource, AgentSession, OpenError, Supervisor};
+use super::{
+    AcpError, AcpTurnQuiescenceReceipt, AgentChannelSource, AgentSession, OpenError, Supervisor,
+};
 use awaken_runtime_contract::activation::RunActivation;
 use awaken_runtime_contract::runtime_context::{AttemptQuiescence, RuntimeRunContext};
 use std::time::Duration;
+
+/// Sealed local-only confirmation minted solely when an ACP subprocess paused
+/// synchronously on an Awaken-owned MCP tool interception (never on external
+/// cancellation or deadline expiry) and was cleanly reaped.
+pub(super) struct OwnedToolInterceptionReceipt(pub(super) ());
+
+/// Fail-closed RAII guard for one supervised opaque ACP turn.
+///
+/// Unless disarmed via [`confirm_stopped`](Self::confirm_stopped) with a
+/// protocol-sealed [`AcpTurnQuiescenceReceipt`] (or the crate-private
+/// synchronous Awaken-owned MCP interception receipt), dropping this guard —
+/// whether on supervisor cancellation, interrupt, turn deadline, ownership loss,
+/// `Indeterminate` continuation error, early `?`, or unwind — marks
+/// [`AttemptQuiescence`] uncertain so the durable Dispatch physical slot stays
+/// occupied.
+///
+/// ```compile_fail,E0308
+/// use awaken_run_executor_acp::OpaqueTurnGuard;
+/// use awaken_runtime_contract::runtime_context::AttemptQuiescence;
+///
+/// let quiescence = AttemptQuiescence::default();
+/// let guard = OpaqueTurnGuard::enter(&quiescence);
+/// guard.confirm_stopped(());
+/// ```
+///
+/// ```compile_fail,E0423
+/// use awaken_protocol_acp::AcpTurnQuiescenceReceipt;
+/// use awaken_run_executor_acp::OpaqueTurnGuard;
+/// use awaken_runtime_contract::runtime_context::AttemptQuiescence;
+///
+/// let quiescence = AttemptQuiescence::default();
+/// let guard = OpaqueTurnGuard::enter(&quiescence);
+/// guard.confirm_stopped(AcpTurnQuiescenceReceipt(()));
+/// ```
+#[must_use = "dropping OpaqueTurnGuard without confirm_stopped marks physical quiescence uncertain"]
+pub struct OpaqueTurnGuard<'a> {
+    quiescence: &'a AttemptQuiescence,
+    confirmed: bool,
+}
+
+impl<'a> OpaqueTurnGuard<'a> {
+    /// Enter an opaque ACP turn guarded fail-closed until explicitly confirmed.
+    pub fn enter(quiescence: &'a AttemptQuiescence) -> Self {
+        Self {
+            quiescence,
+            confirmed: false,
+        }
+    }
+
+    /// Disarm the uncertainty latch using a protocol-sealed
+    /// [`AcpTurnQuiescenceReceipt`].
+    pub fn confirm_stopped(mut self, _receipt: AcpTurnQuiescenceReceipt) {
+        self.confirmed = true;
+    }
+
+    /// Disarm the uncertainty latch after a synchronous Awaken-owned MCP tool
+    /// interception with clean local process reap.
+    pub(super) fn confirm_owned_tool_interception(
+        mut self,
+        _receipt: OwnedToolInterceptionReceipt,
+    ) {
+        self.confirmed = true;
+    }
+}
+
+impl Drop for OpaqueTurnGuard<'_> {
+    fn drop(&mut self) {
+        if !self.confirmed {
+            self.quiescence.mark_uncertain();
+        }
+    }
+}
 
 /// Proof that a channel open was reached through [`open_session`], the one door
 /// that wraps the launch in the attempt's canonical return observer.
@@ -44,6 +118,22 @@ pub async fn open_session(
         .physical_quiescence
         .observe_return(source.open(activation, context, ChannelOpenDoor(())))
         .await
+}
+
+/// Bind-on-Open production launcher: pairs every newly opened [`AgentSession`]
+/// with an armed [`OpaqueTurnGuard`] at the exact instant the channel opens so
+/// no executor launch/relaunch path can forget to guard ownership-loss or
+/// cancellation windows before `supervise_with_config`.
+pub(crate) async fn open_guarded_session<'a>(
+    source: &dyn AgentChannelSource,
+    activation: &RunActivation,
+    context: &'a RuntimeRunContext,
+) -> std::result::Result<(AgentSession, OpaqueTurnGuard<'a>), OpenError> {
+    let session = open_session(source, activation, context).await?;
+    Ok((
+        session,
+        OpaqueTurnGuard::enter(&context.physical_quiescence),
+    ))
 }
 
 /// Reap the per-Step SDK process after any business outcome. A terminal frame

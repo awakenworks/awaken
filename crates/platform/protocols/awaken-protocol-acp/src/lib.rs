@@ -643,6 +643,40 @@ async fn drain_during_cleanup<T>(
     }
 }
 
+/// Proof that an ACP turn reached a confirmed protocol boundary rather than
+/// being cut off mid-flight by supervisor cancellation or deadline expiry.
+///
+/// The tuple field is private, so only `awaken-protocol-acp` can construct a
+/// receipt when the wire protocol itself reported a terminal frame, a clean
+/// permission await, a deterministic frame/handshake error, or a pre-session
+/// handshake drop before any prompt was sent. Reaping a local subprocess on
+/// interrupt, cancellation, or turn deadline never mints this receipt because
+/// local process exit does not prove an opaque remote provider stopped.
+///
+/// ```compile_fail,E0423
+/// use awaken_protocol_acp::AcpTurnQuiescenceReceipt;
+///
+/// let _ = AcpTurnQuiescenceReceipt(());
+/// ```
+#[derive(Debug)]
+pub struct AcpTurnQuiescenceReceipt(());
+
+/// Outcome of driving one supervised ACP turn, pairing the logical turn result
+/// with an optional [`AcpTurnQuiescenceReceipt`].
+pub struct SupervisedTurnOutcome {
+    pub outcome: Result<TerminationReason, AcpError>,
+    pub receipt: Option<AcpTurnQuiescenceReceipt>,
+}
+
+impl SupervisedTurnOutcome {
+    fn unconfirmed(outcome: Result<TerminationReason, AcpError>) -> Self {
+        Self {
+            outcome,
+            receipt: None,
+        }
+    }
+}
+
 /// The supervisor: a consumer policy over the process/channel primitives — the
 /// session-runner shape. It drives a turn, bounds it with a hard deadline, honors
 /// mid-turn interrupts, and reaps the agent `SIGTERM`→(grace)→`SIGKILL` on exit.
@@ -849,12 +883,22 @@ impl Supervisor {
             launch_sink,
         )
         .await
+        .outcome
     }
 
     /// [`supervise`](Self::supervise) with the [`TurnConfig`]: the executor wires
     /// its neutral permission resolver and the ACP session to resume here, so an
     /// external CLI's tool requests are decided by the single `ToolPermissionPolicy`
     /// and its session survives the per-turn relaunch.
+    ///
+    /// Returns both the logical turn outcome and an optional
+    /// [`AcpTurnQuiescenceReceipt`]. A receipt is minted ONLY when the wire
+    /// protocol itself reached a confirmed stop boundary (any agent-emitted
+    /// terminal frame, `PermissionAwait`, deterministic protocol/adapter error,
+    /// or CLI channel close/EOF observed by `AcpBridge`, excluding local store
+    /// `Append` failures). Supervisor interrupts, cancellations, and turn
+    /// deadlines reap the local subprocess with `receipt: None` so callers
+    /// retain physical uncertainty for the opaque remote provider.
     #[allow(clippy::too_many_arguments)]
     pub async fn supervise_with_config(
         channel: &mut dyn AgentChannel,
@@ -867,7 +911,7 @@ impl Supervisor {
         codec: Codec,
         config: &mut TurnConfig<'_>,
         launch_sink: Option<LaunchSink<'_>>,
-    ) -> Result<TerminationReason, AcpError> {
+    ) -> SupervisedTurnOutcome {
         let deadline = async {
             match policy.turn_deadline {
                 Some(d) => tokio::time::sleep(d).await,
@@ -876,20 +920,47 @@ impl Supervisor {
         };
         tokio::select! {
             biased;
-            outcome = AcpBridge::run_turn_with_config(channel, prompt, sink, codec, config, launch_sink) => outcome,
-            Some(Injection::Interrupt) = injections.recv() => {
-                drain_during_cleanup(channel, Self::reap(process, policy.reap_grace)).await?;
-                Ok(TerminationReason::Cancelled)
+            outcome = AcpBridge::run_turn_with_config(channel, prompt, sink, codec, config, launch_sink) => {
+                let confirmed = wire_outcome_confirms_quiescence(&outcome);
+                SupervisedTurnOutcome {
+                    outcome,
+                    receipt: confirmed.then_some(AcpTurnQuiescenceReceipt(())),
+                }
             }
-            () = cancel => {
-                drain_during_cleanup(channel, Self::reap(process, policy.reap_grace)).await?;
-                Ok(TerminationReason::Cancelled)
-            }
-            () = deadline => {
-                drain_during_cleanup(channel, Self::reap(process, policy.reap_grace)).await?;
-                Ok(TerminationReason::TimedOut)
-            }
+            Some(Injection::Interrupt) = injections.recv() => SupervisedTurnOutcome::unconfirmed(
+                drain_during_cleanup(channel, Self::reap(process, policy.reap_grace))
+                    .await
+                    .map(|_| TerminationReason::Cancelled),
+            ),
+            () = cancel => SupervisedTurnOutcome::unconfirmed(
+                drain_during_cleanup(channel, Self::reap(process, policy.reap_grace))
+                    .await
+                    .map(|_| TerminationReason::Cancelled),
+            ),
+            () = deadline => SupervisedTurnOutcome::unconfirmed(
+                drain_during_cleanup(channel, Self::reap(process, policy.reap_grace))
+                    .await
+                    .map(|_| TerminationReason::TimedOut),
+            ),
         }
+    }
+}
+
+/// Exhaustive decision kernel for wire-returned ACP outcomes (no wildcards on
+/// `AcpError`: adding a new error variant is a compile-time error until its
+/// quiescence classification is explicitly chosen).
+fn wire_outcome_confirms_quiescence(outcome: &Result<TerminationReason, AcpError>) -> bool {
+    match outcome {
+        Ok(_) => true,
+        Err(AcpError::PermissionAwait { .. })
+        | Err(AcpError::Frame(_))
+        | Err(AcpError::UnsupportedSessionMode(_))
+        | Err(AcpError::HardLimit(_))
+        | Err(AcpError::Truncated)
+        | Err(AcpError::Io(_)) => true,
+        // Local persistence/append failed while the external CLI may still be
+        // actively executing its turn; retain physical uncertainty.
+        Err(AcpError::Append(_)) => false,
     }
 }
 
@@ -1744,6 +1815,170 @@ mod exhaustive {
                     );
                 }
             }
+        }
+    }
+
+    #[cfg(feature = "real-acp")]
+    #[tokio::test]
+    async fn supervise_mints_receipt_when_cli_exits_truncated_after_session_new() {
+        // Reproduces `acp_projected_local_e2e.mjs` M2: `initialize` and
+        // `session/new` succeed (populating `config.session_id`), then the CLI
+        // rejects `session/prompt` by exiting non-zero (`AcpError::Truncated`).
+        // Because the CLI itself terminated on the wire (not a supervisor
+        // interrupt/timeout), `supervise_with_config` must mint a receipt so the
+        // reusable Session settles `EndCause::Error` and returns to `idle`.
+        let (mut ours, mut theirs) = tokio::io::duplex(8192);
+        tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+            let mut reader = BufReader::new(&mut theirs);
+            let mut line = String::new();
+            while matches!(reader.read_line(&mut line).await, Ok(n) if n > 0) {
+                let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let id = req.get("id").cloned();
+                match req.get("method").and_then(|m| m.as_str()) {
+                    Some("initialize") => {
+                        let resp = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "protocolVersion": 1, "agentCapabilities": { "loadSession": true } }
+                        });
+                        reader
+                            .get_mut()
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    Some("session/new") => {
+                        let resp = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "sessionId": "projected-codex-session" }
+                        });
+                        reader
+                            .get_mut()
+                            .write_all(format!("{resp}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    Some("session/prompt") => {
+                        // Simulate CLI `process.exit(1)` on provider rejection.
+                        break;
+                    }
+                    _ => {}
+                }
+                line.clear();
+            }
+        });
+
+        struct ExitedProcess;
+        #[async_trait]
+        impl pc::ProcessHandle for ExitedProcess {
+            fn id(&self) -> &str {
+                "cli-exit-1"
+            }
+            async fn wait(&self) -> std::result::Result<pc::ExitStatus, pc::SandboxError> {
+                Ok(pc::ExitStatus {
+                    code: Some(1),
+                    signaled: false,
+                })
+            }
+            async fn signal(
+                &self,
+                _signal: pc::Signal,
+            ) -> std::result::Result<(), pc::SandboxError> {
+                Ok(())
+            }
+            async fn poll(&self) -> std::result::Result<Option<pc::ExitStatus>, pc::SandboxError> {
+                Ok(Some(pc::ExitStatus {
+                    code: Some(1),
+                    signaled: false,
+                }))
+            }
+        }
+
+        let mut sink = tests::RecordingSink::default();
+        let (_tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let mut config = TurnConfig::new(&AllowAll);
+        let supervised = Supervisor::supervise_with_config(
+            &mut ours,
+            &ExitedProcess,
+            "exercise provider rejection",
+            &mut sink,
+            std::future::pending::<()>(),
+            &mut rx,
+            SupervisePolicy::default(),
+            Codec::Acp,
+            &mut config,
+            None,
+        )
+        .await;
+        assert_eq!(
+            config.session_id.as_deref(),
+            Some("projected-codex-session"),
+            "session/new must have completed before the CLI exited on prompt"
+        );
+        assert!(
+            matches!(supervised.outcome, Err(AcpError::Truncated)),
+            "expected AcpError::Truncated, got {:?}",
+            supervised.outcome
+        );
+        assert!(
+            supervised.receipt.is_some(),
+            "CLI self-exit (Truncated) after session/new must mint AcpTurnQuiescenceReceipt so reusable Session settles to idle"
+        );
+    }
+
+    #[test]
+    fn every_acp_wire_outcome_has_explicit_quiescence_classification() {
+        // Exhaustive decision table across all 7 AcpError variants + Ok(_):
+        // verifies both anti-false-negative (`Append` retains uncertainty) and
+        // anti-false-positive (CLI self-exit `Truncated`/`Io` and protocol
+        // boundaries mint a receipt so reusable Sessions settle cleanly).
+        let cases: [(Result<TerminationReason, AcpError>, bool, &str); 8] = [
+            (Ok(TerminationReason::NaturalEnd), true, "NaturalEnd"),
+            (
+                Err(AcpError::PermissionAwait {
+                    correlation_id: "c1".into(),
+                    ask: Box::new(PermissionAsk {
+                        call_id: "call".into(),
+                        tool: "bash".into(),
+                        arguments: serde_json::json!({}),
+                        review: None,
+                    }),
+                }),
+                true,
+                "PermissionAwait",
+            ),
+            (Err(AcpError::Frame("bad json".into())), true, "Frame"),
+            (
+                Err(AcpError::UnsupportedSessionMode("nope".into())),
+                true,
+                "UnsupportedSessionMode",
+            ),
+            (
+                Err(AcpError::HardLimit(AcpFailure {
+                    class: AcpFailureClass::RateLimited {
+                        retry_after_secs: None,
+                    },
+                    message: "limit".into(),
+                })),
+                true,
+                "HardLimit",
+            ),
+            (Err(AcpError::Truncated), true, "Truncated"),
+            (Err(AcpError::Io("eof".into())), true, "Io"),
+            (
+                Err(AcpError::Append(AppendError::Append("store down".into()))),
+                false,
+                "Append",
+            ),
+        ];
+        for (outcome, expected, label) in cases {
+            assert_eq!(
+                wire_outcome_confirms_quiescence(&outcome),
+                expected,
+                "quiescence classification mismatch for {label}"
+            );
         }
     }
 }

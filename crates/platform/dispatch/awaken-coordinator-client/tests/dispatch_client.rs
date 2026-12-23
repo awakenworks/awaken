@@ -1136,6 +1136,44 @@ async fn legacy_checkpoint_payload_still_requires_a_live_claim() {
 }
 
 #[tokio::test]
+async fn claim_is_current_retries_transient_server_errors() {
+    use awaken_dispatch_contract::DispatchClaimOwnership;
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempts_route = std::sync::Arc::clone(&attempts);
+    let app = Router::new().route(
+        "/v1/worker/dispatch/claim_is_current",
+        post(move || {
+            let attempts = std::sync::Arc::clone(&attempts_route);
+            async move {
+                if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    return (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"error": "transient loopback restart"})),
+                    );
+                }
+                (axum::http::StatusCode::OK, Json(json!({"current": true})))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let identity = WorkerIdentity::new("claim-retry-worker", "claim-retry-incarnation", 1);
+    let claim = RunClaim {
+        run_id: RunId("claim-retry-run".into()),
+        owner: identity.lease_owner(),
+        epoch: 1,
+    };
+    let current = HttpDispatchQueue::new(url, identity)
+        .claim_is_current(&claim)
+        .await
+        .expect("idempotent claim_is_current should recover from transient 5xx");
+    server.abort();
+    assert!(current);
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn worker_preview_burst_is_sent_in_order_in_bounded_batches() {
     let (batches, mut received) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let app = Router::new().route(
