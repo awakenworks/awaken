@@ -76,9 +76,11 @@ use sqlx::types::Json;
 use sqlx::{Postgres, Transaction};
 
 mod replay;
+mod thread_cache;
 pub use replay::{
     RunArchive, read_run_archives, replay_head, replay_run_prefix, replay_thread_prefix,
 };
+use thread_cache::ThreadHistoryCache;
 
 pub use awaken_store_schema::{COMMIT_BUNDLE_ID as BUNDLE_ID, commit_bundle};
 
@@ -206,19 +208,16 @@ pub enum StoreError {
 
 /// Process-local execution view. A Coordinator creates one for an active Thread
 /// from a committed recovery snapshot and advances it after its own commits.
+/// History entries are bounded by thread count and byte budget; events are
+/// always queried directly from PostgreSQL in `list_events`.
 #[derive(Debug, Default)]
 struct Projection {
     sequence: u64,
-    messages: Vec<(ThreadId, Message)>,
-    /// Committed state commands per thread, in commit order (for `committed_state`).
-    /// A resumed run rebuilds its materialized state from these durable rows.
-    state: Vec<(ThreadId, StateCommand)>,
+    /// Bounded LRU cache of active thread message & state prefixes.
+    history: ThreadHistoryCache,
     run_records: HashMap<RunId, RunRecord>,
     /// The latest committed run per thread, in commit order (for `latest_run`).
     latest_by_thread: HashMap<ThreadId, RunRecord>,
-    /// Committed events in commit order (for `list_events`), a fact-derived cache
-    /// rebuilt from the durable event table on construction.
-    events: Vec<EventRecord>,
     resume_tickets: HashMap<RunId, ResumeTicket>,
 }
 
@@ -396,17 +395,27 @@ impl PostgresCommitCoordinator {
         self.projection.lock().map(|p| p.sequence).unwrap_or(0)
     }
 
+    /// Number of threads currently held in the process-local history LRU cache.
+    pub fn cached_history_thread_count(&self) -> usize {
+        self.projection
+            .lock()
+            .map(|p| p.history.cached_thread_count())
+            .unwrap_or(0)
+    }
+
+    /// Approximate byte footprint of the process-local history LRU cache.
+    pub fn cached_history_bytes(&self) -> usize {
+        self.projection
+            .lock()
+            .map(|p| p.history.cached_bytes())
+            .unwrap_or(0)
+    }
+
     /// Committed messages for a thread, in commit order.
     pub fn committed_messages(&self, thread_id: &ThreadId) -> Vec<Message> {
         self.projection
             .lock()
-            .map(|p| {
-                p.messages
-                    .iter()
-                    .filter(|(tid, _)| tid == thread_id)
-                    .map(|(_, m)| m.clone())
-                    .collect()
-            })
+            .map(|mut p| p.history.get_messages(thread_id))
             .unwrap_or_default()
     }
 
@@ -424,13 +433,7 @@ impl PostgresCommitCoordinator {
     pub fn committed_state(&self, thread_id: &ThreadId) -> Vec<StateCommand> {
         self.projection
             .lock()
-            .map(|p| {
-                p.state
-                    .iter()
-                    .filter(|(tid, _)| tid == thread_id)
-                    .map(|(_, c)| c.clone())
-                    .collect()
-            })
+            .map(|mut p| p.history.get_state(thread_id))
             .unwrap_or_default()
     }
 
@@ -541,7 +544,7 @@ impl CommitCoordinator for PostgresCommitCoordinator {
             .await
             .map_err(|err| Error::Rejected(err.to_string()))?;
         let current_version = lock_thread_version(&mut tx, &commit.thread_id).await?;
-        let (next, committed_events) = append_commit(&mut tx, &commit).await?;
+        let (next, _committed_events) = append_commit(&mut tx, &commit).await?;
         set_thread_version(
             &mut tx,
             &commit.thread_id,
@@ -550,7 +553,7 @@ impl CommitCoordinator for PostgresCommitCoordinator {
         .await?;
         tx.commit().await.map_err(reject)?;
         let mut projection = lock(&self.projection)?;
-        advance_projection(&mut projection, commit, next, committed_events);
+        advance_projection(&mut projection, commit, next);
         Ok(CommitRecord { sequence: next })
     }
 }
@@ -569,14 +572,9 @@ impl OperationCoordinator for PostgresCommitCoordinator {
                 }
                 other => Error::Rejected(other.to_string()),
             })?;
-        if let Some(events) = events {
+        if events.is_some() {
             let mut projection = lock(&self.projection)?;
-            advance_projection(
-                &mut projection,
-                operation.commit,
-                receipt.commit_sequence,
-                events,
-            );
+            advance_projection(&mut projection, operation.commit, receipt.commit_sequence);
         }
         Ok(receipt)
     }
@@ -926,19 +924,11 @@ fn projection_from_snapshot(snapshot: RunRecoverySnapshot) -> Projection {
     let thread_id = snapshot.thread_id;
     let mut projection = Projection {
         sequence: snapshot.store_cursor,
-        messages: snapshot
-            .messages
-            .into_iter()
-            .map(|message| (thread_id.clone(), message))
-            .collect(),
-        state: snapshot
-            .state
-            .into_iter()
-            .map(|command| (thread_id.clone(), command))
-            .collect(),
-        events: snapshot.events,
         ..Projection::default()
     };
+    projection
+        .history
+        .insert_complete(thread_id.clone(), snapshot.messages, snapshot.state);
     if let Some(latest_id) = snapshot.latest_run_id
         && let Some(latest) = snapshot.runs.iter().find(|record| record.id == latest_id)
     {
@@ -955,25 +945,16 @@ fn projection_from_snapshot(snapshot: RunRecoverySnapshot) -> Projection {
     projection
 }
 
-fn advance_projection(
-    projection: &mut Projection,
-    commit: ThreadCommit,
-    sequence: u64,
-    committed_events: Vec<EventRecord>,
-) {
+fn advance_projection(projection: &mut Projection, commit: ThreadCommit, sequence: u64) {
     let run_id = commit.run_id().clone();
     let thread_id = commit.thread_id.clone();
     let run_state = commit.run_state();
     let resume_ticket = commit.resume_ticket().cloned();
     let awaiting = matches!(run_state, RunState::Awaiting);
     projection.sequence = projection.sequence.max(sequence);
-    for message in commit.messages {
-        projection.messages.push((thread_id.clone(), message));
-    }
-    for command in commit.state {
-        projection.state.push((thread_id.clone(), command));
-    }
-    projection.events.extend(committed_events);
+    projection
+        .history
+        .append(&thread_id, commit.messages, commit.state);
     let record = RunRecord {
         id: run_id.clone(),
         thread_id: thread_id.clone(),

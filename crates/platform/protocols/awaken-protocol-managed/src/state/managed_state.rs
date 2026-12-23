@@ -99,6 +99,87 @@ pub struct ManagedState {
         Arc<std::sync::Mutex<Option<super::rehydration::ColdPublicationPause>>>,
 }
 
+/// Maximum number of disposable wire `SessionRecord` projections retained in
+/// `ManagedState.sessions`. Durable truth always lives in the application
+/// repository and cold reads transparently rehydrate evicted sessions.
+pub(super) const MAX_CACHED_MANAGED_SESSIONS: usize = 256;
+
+/// Pure eviction selector over cached disposable session metadata: prefers
+/// oldest `Terminated` sessions before `Idle`, and never selects `Running`,
+/// `Rescheduling`, `protect_id`, or any session with active SSE subscribers.
+fn select_disposable_session_victims<'a>(
+    entries: impl IntoIterator<Item = (&'a str, crate::types::SessionStatus, u64)>,
+    live: &HashMap<String, broadcast::Sender<Event>>,
+    protect_id: Option<&str>,
+    total_len: usize,
+    limit: usize,
+) -> Vec<String> {
+    if total_len <= limit {
+        return Vec::new();
+    }
+    let excess = total_len - limit;
+    let mut candidates: Vec<(u8, u64, String)> = entries
+        .into_iter()
+        .filter(|(id, _, _)| protect_id != Some(*id))
+        .filter(|(id, _, _)| {
+            live.get(*id)
+                .is_none_or(|sender| sender.receiver_count() == 0)
+        })
+        .filter_map(|(id, status, recency)| {
+            let priority = match status {
+                crate::types::SessionStatus::Terminated => 0,
+                crate::types::SessionStatus::Idle => 1,
+                crate::types::SessionStatus::Running
+                | crate::types::SessionStatus::Rescheduling => return None,
+            };
+            Some((priority, recency, id.to_owned()))
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    candidates
+        .into_iter()
+        .take(excess)
+        .map(|(_, _, id)| id)
+        .collect()
+}
+
+/// Evict disposable cached `SessionRecord` entries above
+/// `MAX_CACHED_MANAGED_SESSIONS`, preferring terminated sessions first and
+/// never evicting `protect_id` or sessions with active SSE subscribers in
+/// `live`.
+///
+/// Lock ordering: caller holds `sessions`, then acquires `live` (`LeafLock`),
+/// matching `delete_session` and `broadcast_committed_delta`.
+pub(super) fn evict_disposable_sessions(
+    sessions: &mut HashMap<String, SessionRecord>,
+    live: &awaken_sync::LeafLock<HashMap<String, broadcast::Sender<Event>>>,
+    protect_id: Option<&str>,
+) {
+    if sessions.len() <= MAX_CACHED_MANAGED_SESSIONS {
+        return;
+    }
+    let victims = {
+        let live_guard = live.lock();
+        select_disposable_session_victims(
+            sessions.iter().map(|(id, record)| {
+                let recency = record
+                    .root_time
+                    .updated_at_unix_ms
+                    .or(record.root_time.created_at_unix_ms)
+                    .unwrap_or(0);
+                (id.as_str(), record.session.status, recency)
+            }),
+            &live_guard,
+            protect_id,
+            sessions.len(),
+            MAX_CACHED_MANAGED_SESSIONS,
+        )
+    };
+    for id in victims {
+        sessions.remove(&id);
+    }
+}
+
 impl ManagedState {
     pub(super) async fn authorize_inference_geo(
         &self,
@@ -120,5 +201,49 @@ impl ManagedState {
                     awaken_runtime_contract::runs::RunError::unavailable(error.to_string()),
                 ),
             })
+    }
+}
+
+#[cfg(test)]
+mod eviction_tests {
+    use super::*;
+    use crate::types::SessionStatus;
+
+    #[test]
+    fn evict_prefers_terminated_before_idle_and_protects_running_live_and_current() {
+        let entries = [
+            ("term-old", SessionStatus::Terminated, 10),
+            ("term-live", SessionStatus::Terminated, 20),
+            ("idle-old", SessionStatus::Idle, 30),
+            ("running", SessionStatus::Running, 5),
+            ("rescheduling", SessionStatus::Rescheduling, 6),
+            ("protected", SessionStatus::Terminated, 1),
+        ];
+
+        // Hold an active SSE subscriber on `term-live` so it must NOT be evicted.
+        let mut live = HashMap::new();
+        let (tx, _rx) = broadcast::channel(8);
+        live.insert("term-live".to_owned(), tx);
+
+        let victims = select_disposable_session_victims(entries, &live, Some("protected"), 6, 4);
+        assert_eq!(victims, vec!["term-old".to_owned(), "idle-old".to_owned()]);
+    }
+
+    #[test]
+    fn evict_allows_eviction_after_last_sse_subscriber_drops() {
+        let entries = [
+            ("term-live", SessionStatus::Terminated, 20),
+            ("running", SessionStatus::Running, 5),
+        ];
+        let mut live = HashMap::new();
+        let (tx, rx) = broadcast::channel(8);
+        live.insert("term-live".to_owned(), tx);
+        assert!(select_disposable_session_victims(entries, &live, None, 2, 1).is_empty());
+
+        drop(rx);
+        assert_eq!(
+            select_disposable_session_victims(entries, &live, None, 2, 1),
+            vec!["term-live".to_owned()]
+        );
     }
 }

@@ -124,10 +124,11 @@ impl ManagedState {
             }
         };
         let record = SessionRecord::new(owner_scope, agent_id, session, &persisted, Vec::new());
-        self.sessions
-            .lock()?
-            .entry(id.to_string())
-            .or_insert(record);
+        {
+            let mut sessions = self.sessions.lock()?;
+            sessions.entry(id.to_string()).or_insert(record);
+            super::managed_state::evict_disposable_sessions(&mut sessions, &self.live, Some(id));
+        }
         // The lock publishes owner and content together; no reader can observe
         // a warm record while its authorization projection is still missing.
         #[cfg(test)]

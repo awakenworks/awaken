@@ -374,7 +374,15 @@ impl ManagedState {
             Vec::new(),
         );
         let session = record.session_projection();
-        self.sessions.lock()?.insert(id.clone(), record);
+        {
+            let mut sessions = self.sessions.lock()?;
+            sessions.insert(id.clone(), record);
+            super::managed_state::evict_disposable_sessions(
+                &mut sessions,
+                &self.live,
+                Some(id.as_str()),
+            );
+        }
         Ok(session)
     }
 
@@ -637,6 +645,13 @@ impl ManagedState {
             )?;
             self.broadcast_committed_delta(id, &delta);
             sessions.remove(id);
+            let mut live = self.live.lock();
+            if live
+                .get(id)
+                .is_some_and(|sender| sender.receiver_count() == 0)
+            {
+                live.remove(id);
+            }
         }
         Ok(())
     }
@@ -671,6 +686,14 @@ impl ManagedState {
             .release_profiled_session(id)
             .await
             .map_err(Self::map_preparation_error)?;
+        // Keep the released Session readable for immediate same-process checks
+        // while enforcing the disposable cache bound across older terminated entries.
+        if let Ok(mut sessions) = self.sessions.lock() {
+            if let Some(record) = sessions.get_mut(id) {
+                record.session.status = SessionStatus::Terminated;
+            }
+            super::managed_state::evict_disposable_sessions(&mut sessions, &self.live, Some(id));
+        }
         Ok(())
     }
 }

@@ -57,5 +57,9 @@ required-features = ["test-support"]
 name = "capacity_exhaustion"
 required-features = ["test-support"]
 
+[[test]]
+name = "bounded_memory"
+required-features = ["test-support"]
+
 [lints]
 workspace = true

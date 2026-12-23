@@ -135,30 +135,43 @@ impl EmbeddedSqlite {
         };
         let _opening = ClockHold::take();
         // `min_connections(1)` with no idle or lifetime limit keeps the single
-        // connection open, so an in-memory database is never dropped and
-        // recreated empty behind the store's back.
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .min_connections(1)
+        // writer/in-memory connection open, so an in-memory database is never
+        // dropped and recreated empty behind the store's back. Read-only file
+        // pools use a small multi-connection pool without an `after_release`
+        // write-rollback hook so synchronous cold reads from a `current_thread`
+        // runtime can never deadlock waiting for a release task queued on the
+        // blocked caller thread.
+        let pool_options = SqlitePoolOptions::new()
             .idle_timeout(None)
             .max_lifetime(None)
             .acquire_timeout(ADMISSION_WAIT)
-            .test_before_acquire(false)
-            .after_release(|connection, _| {
-                Box::pin(async move {
-                    // Settle any orphaned driver transaction before reuse,
-                    // including cancellation cleanup still in flight. Use the
-                    // driver's rollback so its depth agrees with SQLite;
-                    // sqlx retires the connection if that cleanup fails.
-                    while connection.is_in_transaction() {
-                        sqlx::sqlite::SqliteTransactionManager::rollback(connection).await?;
-                    }
-                    Ok(true)
+            .test_before_acquire(false);
+        let pool = match &self.location {
+            Location::ReadOnlyFile(_) => pool_options
+                .max_connections(4)
+                .min_connections(0)
+                .connect_with(options)
+                .await
+                .map_err(SqlitePoolError::Open)?,
+            Location::File(_) | Location::Memory => pool_options
+                .max_connections(1)
+                .min_connections(1)
+                .after_release(|connection, _| {
+                    Box::pin(async move {
+                        // Settle any orphaned driver transaction before reuse,
+                        // including cancellation cleanup still in flight. Use the
+                        // driver's rollback so its depth agrees with SQLite;
+                        // sqlx retires the connection if that cleanup fails.
+                        while connection.is_in_transaction() {
+                            sqlx::sqlite::SqliteTransactionManager::rollback(connection).await?;
+                        }
+                        Ok(true)
+                    })
                 })
-            })
-            .connect_with(options)
-            .await
-            .map_err(SqlitePoolError::Open)?;
+                .connect_with(options)
+                .await
+                .map_err(SqlitePoolError::Open)?,
+        };
         let private_memory = matches!(self.location, Location::Memory)
             || self
                 .file_path()
@@ -323,6 +336,51 @@ mod tests {
             "R3"
         );
         assert!(!missing.exists(), "R3");
+    }
+
+    #[tokio::test]
+    async fn read_only_pool_admits_sync_bridge_read_from_current_thread_without_deadlock() {
+        // Immediately after `EmbeddedSqlite::read_only(&path).open().await` on a
+        // single-threaded Tokio runtime, a synchronous helper-thread read must
+        // never deadlock waiting for a single-connection `after_release` task
+        // queued on the blocked caller thread.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sync-read.db");
+        {
+            let writer = EmbeddedSqlite::file(&path).open().await.unwrap();
+            sqlx::query("CREATE TABLE fact (value INTEGER)")
+                .execute(&writer)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO fact (value) VALUES (42)")
+                .execute(&writer)
+                .await
+                .unwrap();
+            writer.close().await;
+        }
+        let reader = EmbeddedSqlite::read_only(&path).open().await.unwrap();
+        let observed: i64 = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    rt.block_on(async {
+                        let mut tx = reader.begin().await.unwrap();
+                        let value: i64 = sqlx::query_scalar("SELECT value FROM fact")
+                            .fetch_one(&mut *tx)
+                            .await
+                            .unwrap();
+                        let _ = tx.rollback().await;
+                        value
+                    })
+                })
+                .join()
+                .unwrap()
+        });
+        assert_eq!(observed, 42);
+        reader.close().await;
     }
 
     /// Paused-clock decision table (a current-thread runtime with paused time):

@@ -186,6 +186,14 @@ pub async fn create_client_session(
         Vec::new(),
     );
     let session = record.session_projection();
-    state.sessions.lock()?.insert(id, record);
+    {
+        let mut sessions = state.sessions.lock()?;
+        sessions.insert(id.clone(), record);
+        super::managed_state::evict_disposable_sessions(
+            &mut sessions,
+            &state.live,
+            Some(id.as_str()),
+        );
+    }
     Ok(session)
 }

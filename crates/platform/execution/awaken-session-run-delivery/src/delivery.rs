@@ -97,6 +97,22 @@ pub struct WorkerPlacement {
     pub default_model: String,
 }
 
+/// Threshold above which idle per-session serialization mutexes are swept.
+const IDLE_SESSION_LOCK_PRUNE_THRESHOLD: usize = 256;
+
+/// Remove uncontended per-session mutex entries (`Arc::strong_count == 1`) once
+/// the map grows past `IDLE_SESSION_LOCK_PRUNE_THRESHOLD`. Holding the map lock
+/// while checking `strong_count == 1` guarantees no concurrent caller holds or
+/// awaits the evicted mutex.
+fn prune_idle_session_locks(
+    locks: &mut HashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    keep_session: &str,
+) {
+    if locks.len() >= IDLE_SESSION_LOCK_PRUNE_THRESHOLD {
+        locks.retain(|session_id, lock| session_id == keep_session || Arc::strong_count(lock) > 1);
+    }
+}
+
 /// The Coordinator's Session execution for Worker-placed Sessions. Consumers:
 /// the Session application, through its Worker-placement roles.
 pub struct WorkerPlacedSessions {
@@ -213,23 +229,21 @@ impl WorkerPlacedSessions {
     }
 
     fn outcome_command(&self, session: &str) -> Result<Arc<tokio::sync::Mutex<()>>, RunError> {
-        Ok(self
+        let mut locks = self
             .outcome_commands
             .lock()
-            .map_err(|_| DeliveryLock::OutcomeCommands)?
-            .entry(session.to_owned())
-            .or_default()
-            .clone())
+            .map_err(|_| DeliveryLock::OutcomeCommands)?;
+        prune_idle_session_locks(&mut locks, session);
+        Ok(locks.entry(session.to_owned()).or_default().clone())
     }
 
     fn step_projection(&self, session: &str) -> Result<Arc<tokio::sync::Mutex<()>>, RunError> {
-        Ok(self
+        let mut locks = self
             .step_projections
             .lock()
-            .map_err(|_| DeliveryLock::StepProjections)?
-            .entry(session.to_owned())
-            .or_default()
-            .clone())
+            .map_err(|_| DeliveryLock::StepProjections)?;
+        prune_idle_session_locks(&mut locks, session);
+        Ok(locks.entry(session.to_owned()).or_default().clone())
     }
 
     /// Reserve the Session application's admitted Run over the Session's
@@ -2787,5 +2801,26 @@ mod tests {
             );
         }
         sql.close().await;
+    }
+
+    #[test]
+    fn prune_idle_session_locks_sweeps_uncontended_entries_and_preserves_active_ones() {
+        let mut locks: HashMap<String, Arc<tokio::sync::Mutex<()>>> = HashMap::new();
+        for i in 0..IDLE_SESSION_LOCK_PRUNE_THRESHOLD {
+            locks.insert(format!("idle-{i}"), Arc::new(tokio::sync::Mutex::new(())));
+        }
+        let active_handle = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert("active-session".to_owned(), Arc::clone(&active_handle));
+        locks.insert(
+            "keep-session".to_owned(),
+            Arc::new(tokio::sync::Mutex::new(())),
+        );
+
+        prune_idle_session_locks(&mut locks, "keep-session");
+
+        assert_eq!(locks.len(), 2);
+        assert!(locks.contains_key("active-session"));
+        assert!(locks.contains_key("keep-session"));
+        drop(active_handle);
     }
 }
