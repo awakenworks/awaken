@@ -87,23 +87,30 @@
     {
       "name": "cargo",
       "locate": "path",
-      "gates": ["rust", "api", "formal", "reliability", "frontend"],
+      "gates": ["rust", "api", "contracts", "formal", "reliability", "postgres", "kubernetes", "k3d", "frontend", "e2e", "sandbox"],
       "requirement": "required",
       "install": "https://rustup.rs"
     },
     {
       "name": "rustup",
       "locate": "path",
-      "gates": ["rust", "api", "formal"],
+      "gates": ["rust", "api", "formal", "e2e"],
       "requirement": "required",
       "install": "https://rustup.rs"
     },
     {
       "name": "cargo-nextest",
       "locate": "cargo-bin",
-      "gates": ["rust", "reliability"],
+      "gates": ["rust", "formal", "reliability", "postgres", "kubernetes", "k3d", "sandbox"],
       "requirement": "required",
       "install": "cargo install cargo-nextest --locked"
+    },
+    {
+      "name": "cargo-llvm-cov",
+      "locate": "cargo-bin",
+      "gates": ["e2e"],
+      "requirement": "required",
+      "install": "cargo install cargo-llvm-cov --locked"
     },
     {
       "name": "cargo-deny",

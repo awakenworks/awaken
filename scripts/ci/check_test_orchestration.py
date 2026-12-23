@@ -159,6 +159,7 @@ BOUNDED_WAIT = re.compile(r"time::timeout|tokio::select!|select!|signaled\(")
 QUALITY_WORKFLOW = ".github/workflows/quality.yml"
 RELEASE_WORKFLOW = ".github/workflows/release.yml"
 SDK_DRIFT_WORKFLOW = ".github/workflows/sdk-drift-canary.yml"
+PR_FAST_WORKFLOW = ".github/workflows/pr-fast.yml"
 # A workflow suite command either comes from check-all.sh or has a distinct
 # documented owner here. Resolve upstream versions only in the drift workflow.
 #
@@ -449,8 +450,21 @@ def workflow_gate_errors(workflows: dict[str, str]) -> list[str]:
     errors: list[str] = []
     quality = workflows.get(QUALITY_WORKFLOW, "")
     release = workflows.get(RELEASE_WORKFLOW, "")
-    full_job = re.search(r"^  full_quality:\n(?:(?!^  \S).|\n)*", quality, re.MULTILINE)
+    full_job = re.search(r"^  quality_gate_aggregate:\n(?:(?!^  \S).|\n)*", quality, re.MULTILINE)
     portability = re.search(r"^  trusted_host_portability:\n(?:(?!^  \S).|\n)*", quality, re.MULTILINE)
+    stage_defs = (
+        ("quality_core", "static,docs,rust,api,contracts,reliability", None, "target/test-timings/stage-core.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate]"),
+        ("quality_formal_kani", "formal", "kani", "target/test-timings/stage-formal-kani.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate, awaken-heavy]"),
+        ("quality_formal_tla", "formal", "tla", "target/test-timings/stage-formal-tla.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate, awaken-heavy]"),
+        ("quality_cluster", "postgres,kubernetes,k3d", None, "target/test-timings/stage-cluster.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate, awaken-heavy]"),
+        ("quality_frontend", "frontend,sandbox", None, "target/test-timings/stage-frontend.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate]"),
+        ("quality_e2e", "e2e", None, "target/test-timings/stage-e2e.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate]"),
+    )
+    stage_jobs: dict[str, str] = {}
+    for stage_name, _, _, _, _ in stage_defs:
+        matched = re.search(rf"^  {stage_name}:\n(?:(?!^  \S).|\n)*", quality, re.MULTILINE)
+        if matched:
+            stage_jobs[stage_name] = matched.group(0)
     if portability:
         portable_job = portability.group(0)
         pnpm_marker = "      - uses: pnpm/action-setup@"
@@ -468,9 +482,9 @@ def workflow_gate_errors(workflows: dict[str, str]) -> list[str]:
             r"^        run: scripts/ci/check-trusted-host-portability\.sh.*$",
             portability.group(0), re.MULTILINE,
         )
-        expected = "run: scripts/ci/check-trusted-host-portability.sh ${{ runner.os == 'Linux' && '--linux-supervision' || '' }}"
+        expected = "run: scripts/ci/check-trusted-host-portability.sh"
         if calls != ["        " + expected]:
-            errors.append("portability matrix must select Linux supervision through one canonical call")
+            errors.append("portability matrix must invoke the canonical cross-platform contract once")
         step = re.search(
             r"^      - name: Verify TrustedHost filesystem and native Sandbox contracts\n"
             r"(?:(?!^      - ).|\n)*", portability.group(0), re.MULTILINE,
@@ -479,22 +493,79 @@ def workflow_gate_errors(workflows: dict[str, str]) -> list[str]:
             or re.search(r"^        if:", step.group(0), re.MULTILINE)
             or re.search(r"^    if:", portability.group(0), re.MULTILINE)):
             errors.append("portability matrix may not conditionally skip its canonical gate")
+    core_job = stage_jobs.get("quality_core", "")
+    if "scripts/ci/check-trusted-host-portability.sh --linux-supervision" not in core_job:
+        errors.append("quality_core must own the Linux TrustedHost supervision gate once")
     for trigger in ("workflow_call:", "pull_request:", "push:", "workflow_dispatch:"):
         if trigger not in quality:
             errors.append(f"quality workflow does not declare {trigger}")
-    required_quality = (
-        "runs-on: [self-hosted, linux, x64, awaken-full-gate]",
+    required_stage_markers = (
         "persist-credentials: false",
         'source_revision="$(git rev-parse "$GITHUB_SHA^{commit}")"',
         'test "$(git rev-parse HEAD)" = "$source_revision"',
-        "AWAKEN_TEST_TIMINGS_FILE: target/test-timings/check-all.tsv",
-        "run: scripts/ci/check-all.sh --full-gate --record",
         "pnpm install --frozen-lockfile",
         "npm ci --prefix e2e",
     )
-    for marker in required_quality:
-        if not full_job or marker not in full_job.group(0):
-            errors.append(f"quality workflow does not require: {marker}")
+    covered_groups: list[str] = []
+    covered_formal_scopes: list[str] = []
+    for stage_name, expected_groups_csv, expected_formal_scope, expected_receipt, expected_runs_on in stage_defs:
+        body = stage_jobs.get(stage_name, "")
+        if not body:
+            errors.append(f"quality workflow is missing required stage job: {stage_name}")
+            continue
+        if re.search(r"^    if:", body, re.MULTILINE):
+            errors.append(f"quality stage {stage_name} may not be conditionally skipped")
+        if expected_runs_on not in body:
+            errors.append(f"{stage_name} does not require: {expected_runs_on}")
+        for marker in required_stage_markers:
+            if marker not in body:
+                errors.append(f"{stage_name} does not require: {marker}")
+        scope_flag = f" --formal-scope {expected_formal_scope}" if expected_formal_scope else ""
+        expected_cmd = (
+            f"run: scripts/ci/check-all.sh --groups {expected_groups_csv}"
+            f"{scope_flag} --stage-receipt {expected_receipt}"
+        )
+        if body.count(expected_cmd) != 1:
+            errors.append(f"{stage_name} must run its exact canonical group set once: {expected_groups_csv}{scope_flag}")
+        if expected_formal_scope:
+            covered_formal_scopes.append(expected_formal_scope)
+            expected_evidence = f"AWAKEN_FORMAL_RUN_EVIDENCE: target/test-timings/formal-run-{expected_formal_scope}.json"
+            if expected_evidence not in body:
+                errors.append(f"{stage_name} must bind scoped formal evidence: {expected_evidence}")
+        else:
+            covered_groups.extend(expected_groups_csv.split(","))
+    if sorted(covered_formal_scopes) == ["kani", "tla"]:
+        covered_groups.append("formal")
+    else:
+        errors.append("quality workflow must cover both kani and tla formal scopes once")
+    expected_canonical = [
+        "static", "docs", "rust", "api", "contracts", "formal",
+        "reliability", "postgres", "kubernetes", "k3d", "frontend", "e2e", "sandbox",
+    ]
+    if sorted(covered_groups) != sorted(expected_canonical) or len(covered_groups) != len(expected_canonical):
+        errors.append("quality stage jobs must partition all canonical check-all.sh groups without gaps or duplicates")
+    if not full_job:
+        errors.append("quality workflow does not declare quality_gate_aggregate aggregator job")
+    else:
+        full_body = full_job.group(0)
+        if re.search(r"^    if:", full_body, re.MULTILINE):
+            errors.append("quality workflow may not conditionally skip quality_gate_aggregate aggregation")
+        for marker in (
+            "persist-credentials: false",
+            'source_revision="$(git rev-parse "$GITHUB_SHA^{commit}")"',
+            'test "$(git rev-parse HEAD)" = "$source_revision"',
+            "python3 scripts/ci/aggregate_quality_stages.py",
+            "--merged-timings target/test-timings/check-all.tsv",
+            "--formal-evidence target/test-timings/formal-run.json",
+            "--formal-scope-evidence target/test-timings/formal-run-kani.json",
+            "--formal-scope-evidence target/test-timings/formal-run-tla.json",
+            "--record-freshness",
+        ):
+            if marker not in full_body:
+                errors.append(f"quality_gate_aggregate aggregator does not require: {marker}")
+        for _, _, _, expected_receipt, _ in stage_defs:
+            if f"--receipt {expected_receipt}" not in full_body:
+                errors.append(f"quality_gate_aggregate aggregator does not verify stage receipt: {expected_receipt}")
     # Explicit SDK qualification is a dispatch-only supplement, not a second
     # full-gate manifest. Its caller supplies the one first Source baseline.
     choice = re.search(r"^      sdk_qualification:\n(?:(?!^      \S).|\n)*", quality, re.MULTILINE)
@@ -510,15 +581,15 @@ def workflow_gate_errors(workflows: dict[str, str]) -> list[str]:
          "python3 scripts/ci/check_sdk_consumer.py --qualify-semver --baseline-rev bc827fddd1560d2bc3edc6624118b17bcedf31aa"),
     ):
         step = re.search(r"^      - name: " + re.escape(label) + r"\n(?:(?!^      - ).|\n)*",
-                         full_job.group(0) if full_job else "", re.MULTILINE)
+                         core_job, re.MULTILINE)
         condition = "if: github.event_name == 'workflow_dispatch' && inputs.sdk_qualification == '" + option + "'"
         if (not step or "        " + condition not in step.group(0).splitlines()
                 or "        run: " + command not in step.group(0).splitlines()
                 or quality.count("run: " + command + "\n") != 1):
             errors.append("SDK qualification must invoke its exact opted-in source-bound command once: " + option)
-        elif (step.start() < full_job.group(0).find("- name: Bind evidence to the exact workflow SHA")
-              or step.end() > full_job.group(0).find("- name: Run the one complete repository gate")):
-            errors.append("SDK qualification must follow Source binding and precede the unchanged Native gate")
+        elif (step.start() < core_job.find("- name: Bind evidence to the exact workflow SHA")
+              or step.end() > core_job.find("- name: Run core repository gate groups")):
+            errors.append("SDK qualification must follow Source binding and precede the core gate")
     evidence_step = re.search(
         r"^      - name: Retain exact-SHA quality evidence\n"
         r"(?:(?!^      - ).|\n)*",
@@ -536,25 +607,10 @@ def workflow_gate_errors(workflows: dict[str, str]) -> list[str]:
     ):
         if not evidence_step or marker not in [line.split(" #", 1)[0] for line in evidence_step.group(0).splitlines()]:
             errors.append(f"full quality evidence step does not require: {marker.strip()}")
-    gate_step = re.search(
-        r"^      - name: Run the one complete repository gate\n"
-        r"(?:(?!^      - ).|\n)*",
-        full_job.group(0) if full_job else "",
-        re.MULTILINE,
-    )
-    if (
-        quality.count("run: scripts/ci/check-all.sh") != 1
-        or not gate_step
-        or not re.search(r"^        run: scripts/ci/check-all\.sh --full-gate --record$", gate_step.group(0), re.MULTILINE)
-    ):
-        errors.append("quality workflow must invoke the exact canonical full gate once")
-    if (
-        full_job and re.search(r"^    if:", full_job.group(0), re.MULTILINE)
-        or gate_step and re.search(r"^        if:", gate_step.group(0), re.MULTILINE)
-    ):
-        errors.append("quality workflow may not conditionally skip the full gate")
-    if "check-all.sh --group" in quality or "check-rust.sh --full" in quality:
-        errors.append("quality workflow contains a partial or parallel test manifest")
+    if quality.count("run: scripts/ci/check-all.sh") != len(stage_defs):
+        errors.append("quality workflow must invoke scripts/ci/check-all.sh exactly once per canonical stage")
+    if "check-rust.sh --full" in quality:
+        errors.append("quality workflow contains a parallel Rust gate invocation")
     if "continue-on-error:" in quality:
         errors.append("quality workflow may not suppress a gate failure")
 
@@ -569,7 +625,12 @@ def workflow_gate_errors(workflows: dict[str, str]) -> list[str]:
         quality.splitlines().count(drift_call) != 1
         or not drift_job
         or drift_job.group(0).strip().splitlines()
-        != ["sdk_drift:", "    if: inputs.require_sdk_drift == true", drift_call]
+        != [
+            "sdk_drift:",
+            "    name: Preflight / SDK Drift Canary",
+            "    if: inputs.require_sdk_drift == true",
+            drift_call,
+        ]
         or "  workflow_call:\n    inputs:\n      require_sdk_drift:\n"
         "        type: boolean\n        default: false\n" not in quality
         or not release_quality
@@ -601,6 +662,30 @@ def workflow_gate_errors(workflows: dict[str, str]) -> list[str]:
             "canonical full gate must have exactly one workflow owner: "
             + ", ".join(gate_owners)
         )
+    # Advisory PR fast feedback must stay strictly GitHub-hosted, read-only,
+    # and never claim self-hosted runners or write-capable cache credentials.
+    pr_fast = workflows.get(PR_FAST_WORKFLOW, "")
+    if pr_fast:
+        for forbidden, label in (
+            ("self-hosted", "self-hosted runners"),
+            ("local-runners", "local-runners environment"),
+            ("AWAKEN_SCCACHE_OSS_ACCESS_KEY_ID", "write-capable OSS credentials"),
+            ("AWAKEN_SCCACHE_OSS_SECRET_ACCESS_KEY", "write-capable OSS credentials"),
+        ):
+            if forbidden in pr_fast:
+                errors.append(f"{PR_FAST_WORKFLOW}: advisory PR feedback may not use {label}")
+        if "permissions:\n  contents: read\n" not in pr_fast:
+            errors.append(f"{PR_FAST_WORKFLOW}: must restrict permissions to contents: read")
+        if "persist-credentials: false" not in pr_fast:
+            errors.append(f"{PR_FAST_WORKFLOW}: must disable checkout credential persistence")
+    # rust-cache's post-save cleanup owns its cache, but a persistent runner
+    # already owns Cargo's binaries, registry and credentials. Every invocation
+    # must be fenced to GitHub-hosted runners, including mixed runner matrices.
+    for path, workflow in workflows.items():
+        for step in re.split(r"(?m)(?=^      - |^  \S)", workflow):
+            if re.search(r"(?m)^ *(?:- )?uses: Swatinem/rust-cache@", step):
+                if "        if: runner.environment == 'github-hosted'" not in step.splitlines():
+                    errors.append(f"{path}: Rust cache must run only on GitHub-hosted runners")
     errors += workflow_only_registry_errors(workflows)
     return errors
 
@@ -625,6 +710,13 @@ def workflow_command_copy_errors(workflows: dict[str, str], check_all: str) -> l
             # prefix of `test:sdk-latest-canary`, and a rule that cannot tell
             # those apart is the rule that let the two lanes drift.
             if f"{command}\n" in check_all:
+                continue
+            if (
+                relative == PR_FAST_WORKFLOW
+                and f"{command} --full\n" in check_all
+                and f"{command} --quick" in workflow
+                and f"{command} --full" not in workflow
+            ):
                 continue
             errors.append(
                 f"{relative}: runs `{command}`, which scripts/ci/check-all.sh does not run. A "
@@ -1502,6 +1594,27 @@ def self_test() -> None:
     }
     check_all_text = (ROOT / "scripts/ci/check-all.sh").read_text(encoding="utf-8")
     assert not workflow_gate_errors(workflows), "W1"
+    # WC1: a cache action is hosted-only => allowed, including a mixed matrix.
+    # WC2: no condition, opposite condition, or unconditional condition =>
+    # rejected before it can clean the persistent runner's Cargo environment.
+    # WC3: adding a second unprotected invocation anywhere => also rejected.
+    hosted_only = "        if: runner.environment == 'github-hosted'\n"
+    for path, workflow in workflows.items():
+        if "Swatinem/rust-cache@" not in workflow:
+            continue
+        for condition in ("", "        if: runner.environment == 'self-hosted'\n",
+                          "        if: always()\n"):
+            changed = dict(workflows)
+            changed[path] = workflow.replace(hosted_only, condition, 1)
+            assert any("Rust cache must run only" in error
+                       for error in workflow_gate_errors(changed)), "WC2"
+    changed = dict(workflows)
+    changed[QUALITY_WORKFLOW] = workflows[QUALITY_WORKFLOW].replace(
+        "      - name: Observe local Cargo footprint",
+        "      - uses: Swatinem/rust-cache@fixture\n"
+        "      - name: Observe local Cargo footprint", 1)
+    assert any("Rust cache must run only" in error
+               for error in workflow_gate_errors(changed)), "WC3"
     # WSDK cause/effect: dispatch choice none/package/artifact/semver defaults none;
     # each exact SDK command has one matching dispatch condition and follows
     # exact SHA binding, before the unchanged mandatory Native gate. Accept only
@@ -1577,6 +1690,27 @@ def self_test() -> None:
         {QUALITY_WORKFLOW: "run: pnpm --filter @awaken/managed-sdk-oracle check:python:online\n"},
         "",
     ), "W13 online SDK checks have one workflow owner"
+    assert not workflow_command_copy_errors(
+        {PR_FAST_WORKFLOW: "run: scripts/ci/check-rust.sh --quick\nrun: scripts/ci/check-frontend.sh --quick\n"},
+        check_all_text,
+    ), "W14 PR fast workflow may run --quick modes of --full check-all gates"
+    assert workflow_command_copy_errors(
+        {PR_FAST_WORKFLOW: "run: scripts/ci/check-rust.sh --full\n"},
+        check_all_text,
+    ), "W14 PR fast workflow may not duplicate --full gate runs"
+    assert workflow_command_copy_errors(
+        {PR_FAST_WORKFLOW: "run: scripts/ci/invented-suite.sh --quick\n"},
+        check_all_text,
+    ), "W14 PR fast workflow may not invent non-canonical suite commands"
+    if PR_FAST_WORKFLOW in workflows:
+        for forbidden_snippet in (
+            "runs-on: [self-hosted, linux]",
+            "environment: local-runners",
+            "AWAKEN_SCCACHE_OSS_ACCESS_KEY_ID",
+            "scripts/ci/check-all.sh",
+        ):
+            mutated = {**workflows, PR_FAST_WORKFLOW: workflows[PR_FAST_WORKFLOW] + f"\n# {forbidden_snippet}\n"}
+            assert workflow_gate_errors(mutated), f"W14 PR fast must reject {forbidden_snippet}"
     assert workflow_only_registry_errors({canary: "run: true\n"}), \
         "W13 a registered command no workflow runs is stale"
     assert not workflow_only_registry_errors(workflows), "W13 the live registry is current"
@@ -1615,16 +1749,12 @@ def self_test() -> None:
         changed = dict(workflows)
         changed[RELEASE_WORKFLOW] = broken
         assert any("canonical E2E npm lock" in error for error in workflow_gate_errors(changed)), "W12b"
-    # W11 cause/effect table: a portability job is configured; selector is
-    # Linux/foreign/absent, invocation count is one/two, job/step is unconditional
-    # or skipped. Only Linux + one unconditional call retains real scoped
-    # qualification without forcing it on Windows/macOS.
-    # Keep the existing full-gate-only projection test independent below.
+    # W11 cause/effect table: non-Linux portability job calls the cross-platform
+    # contract once unconditionally, while quality_core owns Linux supervision.
     call = next(line for line in quality.splitlines()
                 if "run: scripts/ci/check-trusted-host-portability.sh" in line)
     for broken in (
-        call.replace("'Linux'", "'Windows'"),
-        "        run: scripts/ci/check-trusted-host-portability.sh",
+        call + " --linux-supervision",
         call + "\n" + call,
         "        if: false\n" + call,
     ):
@@ -1636,6 +1766,9 @@ def self_test() -> None:
         "  trusted_host_portability:\n", "  trusted_host_portability:\n    if: false\n", 1,
     )
     assert any("portability matrix" in error for error in workflow_gate_errors(changed)), "W11 job skip"
+    changed = dict(workflows)
+    changed[QUALITY_WORKFLOW] = quality.replace("scripts/ci/check-trusted-host-portability.sh --linux-supervision", "true", 1)
+    assert any("Linux TrustedHost supervision" in error for error in workflow_gate_errors(changed)), "W11 Linux supervision"
     # W11b: C1 one pnpm 11.6 setup follows Node; C2 it precedes npm and the
     # Rust gate on every runner. E1 the CLI build script sees the exact tool;
     # E2 absent/late/conditional/duplicate/wrong-version setup fails the check.
@@ -1654,28 +1787,33 @@ def self_test() -> None:
         changed = dict(workflows)
         changed[QUALITY_WORKFLOW] = broken
         assert any("install one pinned pnpm" in error for error in workflow_gate_errors(changed)), "W11b"
-    prefix, full_quality = quality.split("  full_quality:\n", 1)
+    prefix, gate_aggregate = quality.split("  quality_gate_aggregate:\n", 1)
     workflow_mutations = (
         quality.replace('test "$(git rev-parse HEAD)" = "$source_revision"', "true", 1),
-        quality.replace("run: scripts/ci/check-all.sh", "run: scripts/ci/check-all.sh --group rust", 1),
+        quality.replace("run: scripts/ci/check-all.sh --groups formal --formal-scope kani", "run: scripts/ci/check-all.sh --group rust", 1),
         quality.replace("pull_request:", "pull_request_removed:", 1),
         quality.replace("      - name: Retain exact-SHA quality evidence\n        if: always()", "      - name: Retain exact-SHA quality evidence\n        if: success()", 1),
         quality.replace("awaken-full-gate", "generic-runner", 1),
-        quality.replace("run: scripts/ci/check-all.sh", "run: scripts/ci/check-all.sh || true", 1),
-        quality.replace("run: scripts/ci/check-all.sh", "if: false\n        run: scripts/ci/check-all.sh", 1),
-        quality.replace("  full_quality:", "  full_quality:\n    if: false", 1),
+        quality.replace("awaken-heavy", "awaken-wsl2", 1),
+        quality.replace("run: scripts/ci/check-all.sh --groups formal --formal-scope kani", "run: scripts/ci/check-all.sh --groups formal --formal-scope kani || true", 1),
+        quality.replace("  quality_formal_kani:", "  quality_formal_kani:\n    if: false", 1),
+        quality.replace("  quality_formal_tla:", "  quality_formal_tla:\n    if: false", 1),
+        quality.replace("  quality_gate_aggregate:", "  quality_gate_aggregate:\n    if: false", 1),
     )
     for rule, mutated in enumerate(workflow_mutations, 2):
         changed = dict(workflows)
         changed[QUALITY_WORKFLOW] = mutated
         assert workflow_gate_errors(changed), f"W{rule}"
-    # E1 complete recorded gate + root-preserving upload/download + original
-    # proof consumer => accept. E2 remove record selection/file, nest extraction
-    # again, or move the consumer => reject before packaging. These mutations
-    # keep the remaining quality workflow intact, preventing token-only green.
+    # E1 complete staged gate + aggregator freshness record + root-preserving
+    # upload/download + original proof consumer => accept. E2 remove record
+    # selection/file, nest extraction, or move consumer => reject before packaging.
     for broken in (
-        quality.replace(" --full-gate --record", "", 1),
+        quality.replace("            --record-freshness\n", "", 1),
         quality.replace("            scripts/ci/gate_record.json\n", "", 1),
+        quality.replace("            --receipt target/test-timings/stage-formal-kani.receipt.json \\\n", "", 1),
+        quality.replace("            --receipt target/test-timings/stage-formal-tla.receipt.json \\\n", "", 1),
+        quality.replace("            --formal-scope-evidence target/test-timings/formal-run-kani.json \\\n", "", 1),
+        quality.replace("            --formal-scope-evidence target/test-timings/formal-run-tla.json \\\n", "", 1),
     ):
         changed = dict(workflows); changed[QUALITY_WORKFLOW] = broken
         assert workflow_gate_errors(changed), "E2 missing executed full-gate record"
@@ -1688,24 +1826,19 @@ def self_test() -> None:
     # W10 cause/effect table: C1 exact full-quality upload exists; C2 its
     # condition is unconditional-on-result; C3 its artifact binds SHA/attempt
     # and includes both evidence owners; C4 another job also uploads evidence.
-    # W10a C1+C2+C3, either C4 => accept. W10b !C1|!C2|!C3 => reject even
-    # with C4. Target the owning step, never the first matching token: the
-    # portability job must neither mask a broken upload nor make a valid one fail.
     evidence_name = "      - name: Retain exact-SHA quality evidence\n"
-    before_evidence, evidence = full_quality.split(evidence_name, 1)
+    before_evidence, evidence = gate_aggregate.split(evidence_name, 1)
     for condition in ("if: success()", "if: always() && false", "if: false"):
         changed = dict(workflows)
-        changed[QUALITY_WORKFLOW] = prefix + "  full_quality:\n" + before_evidence + evidence_name + evidence.replace("if: always()", condition)
+        changed[QUALITY_WORKFLOW] = prefix + "  quality_gate_aggregate:\n" + before_evidence + evidence_name + evidence.replace("if: always()", condition)
         assert workflow_gate_errors(changed), f"W10b {condition}"
     for marker in (evidence_name, "target/test-timings/", "web/test-results/", "${{ github.sha }}", "${{ github.run_attempt }}", "if-no-files-found: error", "actions/upload-artifact@"):
         changed = dict(workflows)
-        changed[QUALITY_WORKFLOW] = prefix + "  full_quality:\n" + before_evidence + (evidence_name + evidence).replace(marker, "removed")
+        changed[QUALITY_WORKFLOW] = prefix + "  quality_gate_aggregate:\n" + before_evidence + (evidence_name + evidence).replace(marker, "removed")
         assert workflow_gate_errors(changed), f"W10b missing {marker}"
     changed = dict(workflows)
-    changed[QUALITY_WORKFLOW] = prefix.replace("if: always()", "if: success()") + "  full_quality:\n" + full_quality
+    changed[QUALITY_WORKFLOW] = prefix.replace("if: always()", "if: success()") + "  quality_gate_aggregate:\n" + gate_aggregate
     assert not workflow_gate_errors(changed), "W10a unrelated job condition"
-    changed[QUALITY_WORKFLOW] = "\n".join(quality.splitlines()[:quality.splitlines().index("  trusted_host_portability:")]) + "\n  full_quality:\n" + full_quality
-    assert not workflow_gate_errors(changed), "W10a full upload alone"
     duplicate = dict(workflows)
     duplicate[".github/workflows/parallel-quality.yml"] = quality
     assert workflow_gate_errors(duplicate), "W3 duplicate owner"

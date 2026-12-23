@@ -219,14 +219,15 @@ if [ "$mode" = "--self-test" ]; then
     echo "check-rust self-test: a failed test step did not print its repro command" >&2
     exit 1
   fi
-  # Commit-time lint (guard-consolidation.md, 2026-11-14). Causes: L1 the
-  # change has an affected Rust package; L2 it has none (scope none, or only
-  # gate scripts no lint executes). Effects: L1 --quick runs both workspace
-  # lint passes with the argv --push runs, byte for byte (the arguments each
-  # step recorded), so a commit --quick accepts cannot fail them at push on
-  # what it changed; L2 --quick starts no Cargo command and prints one "↷"
-  # line for the lints. The rows run this script's own Cargo half, with Cargo
-  # and the push-only ledger scans replaced by a recorder.
+  # Commit-time lint fast-path (P1):
+  # L1a bounded affected package set (`scope=packages`): --quick scopes check
+  # and clippy (--no-deps) to `-p <pkg>...`, while --push runs the full
+  # workspace lint-all-features and lint-production passes.
+  # L1b whole-workspace fallback (`scope=whole`, e.g. manifests/toolchain/CI
+  # scripts changed): --quick falls back to full workspace and runs both
+  # workspace lint passes with the exact argv --push runs, byte for byte.
+  # L2 no affected Rust package (scope=none, or only gate scripts no lint
+  # executes): --quick starts no Cargo command and prints one "↷" line.
   lint_fixture="$self_test_evidence/hook-lints"
   mkdir -p "$lint_fixture/bin" || exit 1
   printf '%s\n' '#!/bin/sh' 'printf "cargo %s\n" "$*" >> "$AWAKEN_LINT_FIXTURE_LOG"' \
@@ -247,14 +248,27 @@ if [ "$mode" = "--self-test" ]; then
       scripts/ci/check-rust.sh "$1" > "$lint_fixture/$3/out" 2>&1
   }
   affected_plan=$'scope=packages\nreason=self-test change\nawaken-dispatch\nawaken-self-test-leaf'
-  if ! lint_fixture_gate --quick "$affected_plan" quick || ! lint_fixture_gate --push "$affected_plan" push; then
+  whole_plan=$'scope=whole\nreason=manifest input: Cargo.toml'
+  if ! lint_fixture_gate --quick "$affected_plan" quick \
+      || ! lint_fixture_gate --quick "$whole_plan" quick-whole \
+      || ! lint_fixture_gate --push "$affected_plan" push; then
     echo "check-rust self-test: L1 the Cargo half failed under recording Cargo (see $lint_fixture)" >&2
     exit 1
   fi
+  if [ ! -s "$lint_fixture/quick/lint-affected.arguments.txt" ] \
+      || ! grep -Fxq -- "--no-deps" "$lint_fixture/quick/lint-affected.arguments.txt" \
+      || ! grep -Fxq -- "awaken-dispatch" "$lint_fixture/quick/lint-affected.arguments.txt" \
+      || ! grep -Fxq -- "awaken-self-test-leaf" "$lint_fixture/quick/lint-affected.arguments.txt" \
+      || [ -e "$lint_fixture/quick/lint-all-features.arguments.txt" ] \
+      || ! grep -Fxq -- "--tests" "$lint_fixture/quick/check.arguments.txt" \
+      || grep -Fxq -- "--workspace" "$lint_fixture/quick/check.arguments.txt"; then
+    echo "check-rust self-test: L1a --quick with bounded packages must scope check and clippy to -p <pkg>..." >&2
+    exit 1
+  fi
   for pass in lint-all-features lint-production; do
-    if [ ! -s "$lint_fixture/quick/$pass.arguments.txt" ] \
-        || ! cmp -s "$lint_fixture/quick/$pass.arguments.txt" "$lint_fixture/push/$pass.arguments.txt"; then
-      echo "check-rust self-test: L1 --quick must run $pass with exactly --push's arguments" >&2
+    if [ ! -s "$lint_fixture/quick-whole/$pass.arguments.txt" ] \
+        || ! cmp -s "$lint_fixture/quick-whole/$pass.arguments.txt" "$lint_fixture/push/$pass.arguments.txt"; then
+      echo "check-rust self-test: L1b --quick whole fallback must run $pass with exactly --push's arguments" >&2
       exit 1
     fi
   done
@@ -263,7 +277,7 @@ if [ "$mode" = "--self-test" ]; then
   # re-lint each other's units, with every consumer, on each run. Every clippy
   # step either run recorded is checked (the plan also names awaken-dispatch).
   lint_directories=""
-  for arguments in "$lint_fixture"/quick/*.arguments.txt "$lint_fixture"/push/*.arguments.txt; do
+  for arguments in "$lint_fixture"/quick/*.arguments.txt "$lint_fixture"/quick-whole/*.arguments.txt "$lint_fixture"/push/*.arguments.txt; do
     [ "$(sed -n 2p "$arguments")" = clippy ] || continue
     lint_directory=$(sed -n '/^--target-dir$/{n;p;}' "$arguments")
     if [ "$(sed -n "s/^build\.build-dir='\(.*\)'$/\1/p" "$arguments")" != "$lint_directory" ]; then
@@ -592,11 +606,22 @@ case "$mode" in
     # here; its shared-unit peer closure kept 152 of 153 packages for every
     # single-crate change, so it decided nothing.) A gate-script-only change
     # compiles nothing.
+    scoped_pkg_args=()
+    if [ "$scope" = "packages" ] && [ -n "$scoped_packages" ]; then
+      while IFS= read -r pkg; do
+        [ -n "$pkg" ] && scoped_pkg_args+=(-p "$pkg")
+      done <<< "$scoped_packages"
+    fi
     if [ "$rust_changed" -eq 0 ]; then
       echo "↷ check (unaffected: $scope_reason)"
     else
-      step "check" "fix the compile errors shown above" \
-        cargo check --workspace --all-targets --features "$workspace_features" "${locked[@]}" --timings
+      if [ "$mode" = "--quick" ] && [ "${#scoped_pkg_args[@]}" -gt 0 ]; then
+        step "check" "fix the compile errors shown above" \
+          cargo check "${scoped_pkg_args[@]}" --tests "${locked[@]}" --timings
+      else
+        step "check" "fix the compile errors shown above" \
+          cargo check --workspace --all-targets --features "$workspace_features" "${locked[@]}" --timings
+      fi
     fi
     if [ "$mode" = "--push" ]; then
       # A dev dependency may enable the upstream Host variant while the CLI's
@@ -604,45 +629,27 @@ case "$mode" in
       scoped_step "cli-dev-feature-union" "resolve inference at its owner without consumer-side cfg assumptions" \
         "awaken-cli" cargo check -p awaken-cli --no-default-features --example credential_reference_worker "${locked[@]}"
     fi
-    # Lint cause/effect table. P1 a commit compiles but carries dead code or
-    # another `-D warnings` lint -> the check above passes, main goes red at
-    # the first full run. Both hooks run the same workspace clippy the full
-    # gate runs (same feature set, same locked graph): one block below, run by
-    # --quick and --push alike, so the commit that introduces a lint is
-    # refused, not the push several commits later (15 of 41 pre-push runs in
-    # two weeks failed this way while --quick ran no clippy). Self-test L1/L2.
-    #
-    # P3 an optional feature is declared but no gate compiles it -> a renamed
-    # trait method, a deleted port or a builder added to one tier and not its
-    # sibling rots behind the feature wall and reaches main; worse, a crate
-    # that fails to compile stops its dependents from compiling, so one such
-    # rot hides the next.
-    #
-    # P1 and P3 used to be two steps over two different graphs: clippy saw one
-    # named feature, `cargo check` saw all 108. So the lint never ran over the
-    # graph that compiled -- a warning-free `--features awaken-cli/container-k8s`
-    # said nothing about the feature-gated code the maximal graph pulls in.
-    # One step, one graph, both questions: clippy compiles everything
-    # `cargo check` compiled and lints all of it. Compile only: these tiers
-    # need a live daemon to run, which their own integration gates provide.
-    #
-    # P4 the argv stays whole whenever any Rust input changed: --all-features
-    # enables every member's features, so a `-p` subset resolves a different
-    # unified graph (and different dependency artifacts) and cannot stand in
-    # for it. The affected selection decides whether the lints run at all
-    # (S3 "none", or only gate scripts no lint executes -> "↷"); Cargo's
-    # freshness decides what they re-lint: with this checkout's target warm,
-    # only the changed owners and their transitive consumers -- the same set
-    # the selection names. --push then finds those units fresh at the same
-    # bytes and does not lint them twice.
+    # Lint fast-path (--quick) vs complete workspace surface (--push):
+    # When --quick has a bounded affected crate set (scope=packages), run
+    # `cargo clippy --no-deps -p <pkg>... --all-targets` so ordinary 1-2 crate
+    # commits stay fast without re-linting unrelated workspace members.
+    # Whenever manifests (Cargo.toml, Cargo.lock), toolchain, or CI scripts
+    # change, rust_test_plan.py emits scope=whole and --quick falls back to the
+    # full workspace lint passes. --push always runs the complete workspace
+    # lint-all-features and lint-production passes plus the formal ledger checks.
     if [ "$rust_changed" -eq 0 ]; then
       echo "↷ lint-all-features, lint-production (unaffected: $scope_reason)"
     else
-      step "lint-all-features" "review the errors above; every declared feature must compile and lint clean (auto-fixable: cargo clippy --fix --all-features --all-targets --allow-dirty)" \
-        cargo clippy --workspace --all-features --all-targets "${locked[@]}" -- -D warnings "${production_only_lints[@]}"
-      step "lint-production" "$lint_production_fix" \
-        cargo clippy --workspace "${production_selection[@]}" --lib --bins "${locked[@]}" \
-          --target-dir "$lint_production_target" --config "build.build-dir='$lint_production_target'" -- -D warnings
+      if [ "$mode" = "--quick" ] && [ "${#scoped_pkg_args[@]}" -gt 0 ]; then
+        step "lint-affected" "review the errors above; affected crates must compile and lint clean (auto-fixable: cargo clippy --fix --allow-dirty)" \
+          cargo clippy --no-deps "${scoped_pkg_args[@]}" --all-targets "${locked[@]}" -- -D warnings "${production_only_lints[@]}"
+      else
+        step "lint-all-features" "review the errors above; every declared feature must compile and lint clean (auto-fixable: cargo clippy --fix --all-features --all-targets --allow-dirty)" \
+          cargo clippy --workspace --all-features --all-targets "${locked[@]}" -- -D warnings "${production_only_lints[@]}"
+        step "lint-production" "$lint_production_fix" \
+          cargo clippy --workspace "${production_selection[@]}" --lib --bins "${locked[@]}" \
+            --target-dir "$lint_production_target" --config "build.build-dir='$lint_production_target'" -- -D warnings
+      fi
     fi
     if [ "$mode" = "--push" ]; then
       # P2 a Kani harness cannot be planned (no @obligation anchor, a bad

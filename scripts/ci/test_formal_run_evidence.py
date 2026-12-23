@@ -21,7 +21,7 @@ import formal_plan
 import formal_sources
 from formal_sources import detached_git_environment
 from _shell_fixture import nested_shell_function, run_shell_fixture
-from formal_run_evidence import FULL_SELECTION, ROOT, begin_record, finish_record, validate_record, write_record, begin_artifacts, finish_artifacts, verify_artifacts, source_snapshot, digest_bytes, committed_file_digest, proof_toolchain
+from formal_run_evidence import FULL_SELECTION, ROOT, begin_record, finish_record, merge_scoped_records, validate_record, write_record, begin_artifacts, finish_artifacts, verify_artifacts, source_snapshot, digest_bytes, committed_file_digest, proof_toolchain
 
 
 
@@ -1286,6 +1286,43 @@ class EvidenceTests(unittest.TestCase):
         runner.write_bytes(runner.read_bytes() + b"exit 23\r\n")
         with self.assertRaisesRegex(ValueError, "clean release source"):
             validate_record(passed, windows, 110)
+
+    def test_scoped_formal_evidence_requires_both_kani_and_tla_and_merges_cleanly(self):
+        # S1 partial kani or tla record alone is rejected by validate_record.
+        # S2 merging complete kani + tla records bound to the same commit produces
+        #    a canonical full-scope record that passes validate_record.
+        # S3 missing/duplicate scope, mismatched source/selection/toolchain, or
+        #    non-passed/non-strict record is rejected by merge_scoped_records.
+        kani = finish_record(begin_record(self.root, True, 100, FULL_SELECTION, scope="kani"), self.root, False, 140)
+        tla = finish_record(begin_record(self.root, True, 110, FULL_SELECTION, scope="tla"), self.root, False, 150)
+        self.assertEqual(kani["scope"], "kani")
+        self.assertEqual(tla["scope"], "tla")
+        for partial in (kani, tla):
+            with self.assertRaisesRegex(ValueError, "partial scope"):
+                validate_record(partial, self.root, 160)
+
+        merged = merge_scoped_records([kani, tla], self.root)
+        self.assertNotIn("scope", merged)
+        self.assertEqual(merged["started_at_unix"], 100)
+        self.assertEqual(merged["finished_at_unix"], 150)
+        self.assertEqual(merged["constituent_runs"], {"kani": kani["run_id"], "tla": tla["run_id"]})
+        validate_record(merged, self.root, 160)
+
+        with self.assertRaisesRegex(ValueError, "exactly 2 records"):
+            merge_scoped_records([kani], self.root)
+        with self.assertRaisesRegex(ValueError, "duplicate formal scope"):
+            merge_scoped_records([kani, kani], self.root)
+        with self.assertRaisesRegex(ValueError, "mismatch on selection"):
+            pr_tla = finish_record(
+                begin_record(self.root, True, 110, {"tier": "pr", "affected_base": None}, scope="tla"),
+                self.root, False, 150,
+            )
+            merge_scoped_records([kani, pr_tla], self.root)
+        with self.assertRaisesRegex(ValueError, "commit mismatch"):
+            merge_scoped_records([kani, tla], self.root, expected_commit="0" * 40)
+        with self.assertRaisesRegex(ValueError, "not a completed strict run"):
+            failed_tla = dict(tla, status="not-passed")
+            merge_scoped_records([kani, failed_tla], self.root)
 
 
 if __name__ == "__main__":

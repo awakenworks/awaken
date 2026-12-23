@@ -204,13 +204,23 @@ def _terminal_sent(signum) -> bool:
 
 
 def run(command: str, arguments: list[str], environment) -> int:
-    child = subprocess.Popen([command, *arguments], env=environment)
+    child: subprocess.Popen[bytes] | None = None
+    pending_signals: list[int] = []
     if os.name != "nt":
         def forward(signum, _frame):
-            if not _terminal_sent(signum) and child.poll() is None:
+            if _terminal_sent(signum):
+                return
+            if child is None:
+                pending_signals.append(signum)
+            elif child.poll() is None:
                 child.send_signal(signum)
         for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"):
             signal.signal(getattr(signal, name), forward)
+    child = subprocess.Popen([command, *arguments], env=environment)
+    while pending_signals:
+        signum = pending_signals.pop(0)
+        if child.poll() is None:
+            child.send_signal(signum)
     while True:
         try:
             return child.wait()

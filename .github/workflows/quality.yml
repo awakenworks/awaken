@@ -1,6 +1,7 @@
 # The sole branch/PR quality workflow. Full-gate composition stays in
-# check-all.sh; the portability matrix delegates its focused composition to one
-# cross-platform script and supplies the operating systems it must prove.
+# scripts/ci/check-all.sh; CI executes disjoint group stages so a transient
+# failure only retries its owning stage, then aggregates SHA-bound stage
+# receipts into one canonical `quality_gate_aggregate` gate record and artifact bundle.
 name: awaken-full-quality
 
 on:
@@ -36,6 +37,8 @@ permissions:
 env:
   AWAKEN_BUILD_OBSERVATION_KIND: project
   AWAKEN_BUILD_WORKLOAD_KIND: feedback
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 concurrency:
   group: awaken-full-quality-${{ github.workflow }}-${{ github.ref }}
@@ -43,12 +46,14 @@ concurrency:
 
 jobs:
   sdk_drift:
+    name: Preflight / SDK Drift Canary
     if: inputs.require_sdk_drift == true
     uses: ./.github/workflows/sdk-drift-canary.yml
 
   dependency_fetch:
     # A warm Cargo cache can hide an unpublished locked Git commit. This small
     # tier deliberately restores no cache and blocks expensive qualification.
+    name: Preflight / Cold Fetch (${{ matrix.runner }})
     strategy:
       fail-fast: false
       matrix:
@@ -95,14 +100,16 @@ jobs:
           if-no-files-found: error
 
   trusted_host_portability:
+    # Non-Linux portability platforms run here; Linux supervision and SDK
+    # consumer checks run once inside quality_core to avoid duplicating builds
+    # and session observations on the Linux runner.
     needs: dependency_fetch
+    name: Portability / ${{ matrix.name }}
     environment: local-runners
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: linux-x64
-            runner: [self-hosted, linux, x64]
           - name: macos-arm64
             runner: [self-hosted, macos, arm64, awaken-mac]
           - name: macos-intel
@@ -122,6 +129,20 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
+      - name: Verify runner disk headroom
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          runner_root=""
+          if [ -n "${RUNNER_WORKSPACE:-}" ]; then
+            candidate="$(dirname "$(dirname "$RUNNER_WORKSPACE")")"
+            [ -d "$candidate/_diag" ] && runner_root="$candidate"
+          fi
+          if [ -n "$runner_root" ]; then
+            python3 scripts/ci/check_runner_disk.py --path . --min-free-gb 40 --warn-free-gb 60 --reclaim-runner-root "$runner_root"
+          else
+            python3 scripts/ci/check_runner_disk.py --path . --min-free-gb 40 --warn-free-gb 60
+          fi
       - name: Begin build observations
         run: python3 scripts/ci/ci_performance.py begin --label trusted_host_portability --github
       - name: Check local Rust toolchain
@@ -142,12 +163,33 @@ jobs:
         uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
         with:
           tool: nextest
-      - name: Ensure bubblewrap is available on Linux
-        if: runner.os == 'Linux'
+      - name: Install sccache for GitHub-hosted OSS cache
+        if: runner.environment == 'github-hosted' && vars.AWAKEN_SCCACHE_OSS_BUCKET != ''
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: sccache
+      - name: Configure sccache backend (LAN -> OSS -> local)
         shell: bash
-        run: command -v bwrap >/dev/null || (sudo apt-get update && sudo apt-get install -y bubblewrap)
+        env:
+          AWAKEN_SCCACHE_OSS_BUCKET: ${{ vars.AWAKEN_SCCACHE_OSS_BUCKET }}
+          AWAKEN_SCCACHE_OSS_ENDPOINT: ${{ vars.AWAKEN_SCCACHE_OSS_ENDPOINT }}
+          AWAKEN_SCCACHE_OSS_REGION: ${{ vars.AWAKEN_SCCACHE_OSS_REGION }}
+          AWAKEN_SCCACHE_OSS_ACCESS_KEY_ID: ${{ secrets.AWAKEN_SCCACHE_OSS_ACCESS_KEY_ID }}
+          AWAKEN_SCCACHE_OSS_SECRET_ACCESS_KEY: ${{ secrets.AWAKEN_SCCACHE_OSS_SECRET_ACCESS_KEY }}
+          AWAKEN_SCCACHE_OSS_RO_ACCESS_KEY_ID: ${{ secrets.AWAKEN_SCCACHE_OSS_RO_ACCESS_KEY_ID }}
+          AWAKEN_SCCACHE_OSS_RO_SECRET_ACCESS_KEY: ${{ secrets.AWAKEN_SCCACHE_OSS_RO_SECRET_ACCESS_KEY }}
+        run: |
+          flags=(--github-env "$GITHUB_ENV")
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            flags+=(--read-only)
+          fi
+          if command -v sccache >/dev/null 2>&1; then
+            flags+=(--enable-rustc-wrapper)
+          fi
+          python3 infra/github-runners/select_sccache_backend.py "${flags[@]}"
       - name: Restore Rust dependency cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        if: runner.environment == 'github-hosted'
         id: rust_cache
         with:
           key: trusted-host-${{ runner.os }}
@@ -167,15 +209,13 @@ jobs:
         if: runner.os != 'Windows'
         run: pnpm install --frozen-lockfile
       - name: Verify TrustedHost filesystem and native Sandbox contracts
-        # Linux must run the real scoped/Session gates; other matrix platforms
-        # keep their native portability gates without requesting Linux support.
         shell: bash
-        run: scripts/ci/check-trusted-host-portability.sh ${{ runner.os == 'Linux' && '--linux-supervision' || '' }}
+        run: scripts/ci/check-trusted-host-portability.sh
       - name: Verify the independent SDK consumer on the native platform
         shell: bash
         run: python3 scripts/ci/check_sdk_consumer.py
       # Same exact candidate SHA must exercise the Session/MCP crash matrix on
-      # native Linux/macOS before merge, independently of tag publication.
+      # native macOS before merge, independently of tag publication.
       - name: Verify native Session observations and MCP recovery
         if: runner.os != 'Windows'
         shell: bash
@@ -204,20 +244,17 @@ jobs:
             !target/test-timings/build-benchmark-*/round-*-jobs-*/debug/**
           if-no-files-found: error
 
-  full_quality:
+  quality_core:
     needs: dependency_fetch
+    name: Quality / Core [linux-x64]
     environment: local-runners
     env:
       AWAKEN_STATIC_JOBS: "4"
+      AWAKEN_ADMISSION_PROFILE: qualification
       AWAKEN_BUILD_WORKLOAD_KIND: qualification
       AWAKEN_BUILD_OBSERVATION_KIND: project
-    # The strict sandbox group requires Docker, unprivileged user namespaces,
-    # /dev/fuse, k3d and kubectl. A named runner contract makes missing
-    # substrates a scheduling failure instead of a successful test skip.
-    # On the nightly schedule this is the full formal run: every event but a
-    # pull request keeps the full Kani tier, nightly harnesses included.
     runs-on: [self-hosted, linux, x64, awaken-full-gate]
-    timeout-minutes: 360
+    timeout-minutes: 180
     steps:
       - name: Check out the exact candidate revision
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -227,8 +264,57 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
+      - name: Verify runner disk headroom
+        shell: bash
+        run: |
+          runner_root=""
+          if [ -n "${RUNNER_WORKSPACE:-}" ]; then
+            candidate="$(dirname "$(dirname "$RUNNER_WORKSPACE")")"
+            [ -d "$candidate/_diag" ] && runner_root="$candidate"
+          fi
+          if [ -n "$runner_root" ]; then
+            python3 scripts/ci/check_runner_disk.py --path . --min-free-gb 40 --warn-free-gb 60 --reclaim-runner-root "$runner_root"
+          else
+            python3 scripts/ci/check_runner_disk.py --path . --min-free-gb 40 --warn-free-gb 60
+          fi
+      - name: Verify runner required tools
+        shell: bash
+        run: python3 infra/github-runners/runner_doctor.py --profile linux-native-heavy --tools-only
+      - name: Configure sccache backend (LAN -> OSS -> local)
+        shell: bash
+        env:
+          AWAKEN_SCCACHE_OSS_BUCKET: ${{ vars.AWAKEN_SCCACHE_OSS_BUCKET }}
+          AWAKEN_SCCACHE_OSS_ENDPOINT: ${{ vars.AWAKEN_SCCACHE_OSS_ENDPOINT }}
+          AWAKEN_SCCACHE_OSS_REGION: ${{ vars.AWAKEN_SCCACHE_OSS_REGION }}
+          AWAKEN_SCCACHE_OSS_ACCESS_KEY_ID: ${{ secrets.AWAKEN_SCCACHE_OSS_ACCESS_KEY_ID }}
+          AWAKEN_SCCACHE_OSS_SECRET_ACCESS_KEY: ${{ secrets.AWAKEN_SCCACHE_OSS_SECRET_ACCESS_KEY }}
+          AWAKEN_SCCACHE_OSS_RO_ACCESS_KEY_ID: ${{ secrets.AWAKEN_SCCACHE_OSS_RO_ACCESS_KEY_ID }}
+          AWAKEN_SCCACHE_OSS_RO_SECRET_ACCESS_KEY: ${{ secrets.AWAKEN_SCCACHE_OSS_RO_SECRET_ACCESS_KEY }}
+        run: |
+          flags=(--github-env "$GITHUB_ENV")
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            flags+=(--read-only)
+          fi
+          if command -v sccache >/dev/null 2>&1; then
+            flags+=(--enable-rustc-wrapper)
+          fi
+          python3 infra/github-runners/select_sccache_backend.py "${flags[@]}"
+      - name: Configure fast Linux linker (mold/lld)
+        shell: bash
+        run: |
+          if [ "$(uname -m)" = "x86_64" ] && command -v clang >/dev/null 2>&1; then
+            if command -v mold >/dev/null 2>&1; then
+              printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang\n' >> "$GITHUB_ENV"
+              printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold\n' >> "$GITHUB_ENV"
+              echo "fast-linker: clang + mold"
+            elif command -v ld.lld >/dev/null 2>&1; then
+              printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang\n' >> "$GITHUB_ENV"
+              printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld\n' >> "$GITHUB_ENV"
+              echo "fast-linker: clang + lld"
+            fi
+          fi
       - name: Begin build observations
-        run: python3 scripts/ci/ci_performance.py begin --label full_quality --github
+        run: python3 scripts/ci/ci_performance.py begin --label quality_core --github
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 11.6.0
@@ -253,14 +339,8 @@ jobs:
         with:
           toolchain: 1.96.0
           components: clippy,rustfmt
-      - name: Restore Rust dependency cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        id: rust_cache
-        with:
-          key: full-quality
-          cache-workspace-crates: false
-      - name: Observe restored Cargo footprint
-        run: python3 scripts/ci/ci_performance.py cache --hit "${{ steps.rust_cache.outputs.cache-hit || 'unknown' }}" --output target/test-timings/cache-full-quality.json
+      - name: Observe local Cargo footprint
+        run: python3 scripts/ci/ci_performance.py cache --output target/test-timings/cache-quality-core.json
       - name: Bind evidence to the exact workflow SHA
         shell: bash
         run: |
@@ -282,32 +362,18 @@ jobs:
         run: python3 scripts/ci/check_sdk_consumer.py --qualify-semver --baseline-rev bc827fddd1560d2bc3edc6624118b17bcedf31aa
       - name: Install repository test dependencies
         run: |
-          # E2E lock decision table: C1 package.json and package-lock.json agree
-          # on the exact official SDK version -> npm ci installs that reviewed
-          # tree. C2 either declaration or resolved lock entry drifts -> npm ci
-          # fails before any E2E or cluster effect. Never repair C2 with npm
-          # install in CI; update the existing lock in the source change.
           pnpm install --frozen-lockfile
           npm ci --prefix e2e --prefer-offline
-          pnpm -C web exec playwright install chromium
-      - name: Narrow a pull request's Kani run to its pr tier
-        # A pull request runs the pr tier over the packages its changes can
-        # alter; a push, a release call and the schedule keep the full tier,
-        # the only formal receipt a release accepts. No merge-base fails the
-        # step rather than silently running nothing.
-        if: github.event_name == 'pull_request'
+      - name: Verify Linux TrustedHost supervision and SDK consumer
         shell: bash
-        env:
-          BASE_REF: ${{ github.base_ref }}
         run: |
-          set -euo pipefail
-          base="$(git merge-base HEAD "origin/$BASE_REF")"
-          printf 'AWAKEN_FORMAL_TIER=pr\nAWAKEN_FORMAL_AFFECTED_BASE=%s\n' "$base" >> "$GITHUB_ENV"
-      - name: Run the one complete repository gate
+          scripts/ci/check-trusted-host-portability.sh --linux-supervision
+          python3 scripts/ci/check_sdk_consumer.py
+      - name: Run core repository gate groups
         env:
-          AWAKEN_TEST_TIMINGS_FILE: target/test-timings/check-all.tsv
+          AWAKEN_TEST_TIMINGS_FILE: target/test-timings/check-all-core.tsv
           AWAKEN_RELIABILITY_EVIDENCE_DIR: target/test-timings/reliability
-        run: scripts/ci/check-all.sh --full-gate --record
+        run: scripts/ci/check-all.sh --groups static,docs,rust,api,contracts,reliability --stage-receipt target/test-timings/stage-core.receipt.json
       - name: Compare representative ordinary Cargo builds
         if: github.event_name == 'workflow_dispatch' && inputs.build_benchmark
         shell: bash
@@ -317,6 +383,727 @@ jobs:
           awaken_append_repo_tools
           awaken_unset_ambient_api_keys
           python3 scripts/ci/benchmark_rust_build.py -p awaken-resource-worker-http --jobs 1 2 --rounds 2 --timeout 1800
+      - name: Finish build observations
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
+        run: python3 scripts/ci/ci_performance.py finish --conclusion "${{ job.status }}"
+      - name: Summarize stage build observations
+        if: always()
+        run: python3 scripts/ci/ci_performance.py report --output target/test-timings/performance-core.json
+      - name: Retain stage core evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: quality-stage-core-${{ github.sha }}-${{ github.run_id }}
+          overwrite: true
+          path: |
+            target/test-timings/
+            target/cargo-timings/
+            !target/test-timings/build-benchmark-*/round-*-jobs-*/debug/**
+          if-no-files-found: error
+
+  quality_formal_kani:
+    needs: dependency_fetch
+    name: Quality / Formal · Kani [linux-x64]
+    environment: local-runners
+    env:
+      AWAKEN_ADMISSION_PROFILE: qualification
+      AWAKEN_BUILD_WORKLOAD_KIND: qualification
+      AWAKEN_BUILD_OBSERVATION_KIND: project
+    runs-on: [self-hosted, linux, x64, awaken-full-gate, awaken-heavy]
+    timeout-minutes: 180
+    steps:
+      - name: Check out the exact candidate revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Verify runner disk headroom
+        shell: bash
+        run: |
+          runner_root=""
+          if [ -n "${RUNNER_WORKSPACE:-}" ]; then
+            candidate="$(dirname "$(dirname "$RUNNER_WORKSPACE")")"
+            [ -d "$candidate/_diag" ] && runner_root="$candidate"
+          fi
+          if [ -n "$runner_root" ]; then
+            python3 scripts/ci/check_runner_disk.py --path . --min-free-gb 40 --warn-free-gb 60 --reclaim-runner-root "$runner_root"
+          else
+            python3 scripts/ci/check_runner_disk.py --path . --min-free-gb 40 --warn-free-gb 60
+          fi
+      - name: Verify runner required tools
+        shell: bash
+        run: python3 infra/github-runners/runner_doctor.py --profile linux-native-heavy --tools-only
+      - name: Configure sccache backend (LAN -> OSS -> local)
+        shell: bash
+        env:
+          AWAKEN_SCCACHE_OSS_BUCKET: ${{ vars.AWAKEN_SCCACHE_OSS_BUCKET }}
+          AWAKEN_SCCACHE_OSS_ENDPOINT: ${{ vars.AWAKEN_SCCACHE_OSS_ENDPOINT }}
+          AWAKEN_SCCACHE_OSS_REGION: ${{ vars.AWAKEN_SCCACHE_OSS_REGION }}
+          AWAKEN_SCCACHE_OSS_ACCESS_KEY_ID: ${{ secrets.AWAKEN_SCCACHE_OSS_ACCESS_KEY_ID }}
+          AWAKEN_SCCACHE_OSS_SECRET_ACCESS_KEY: ${{ secrets.AWAKEN_SCCACHE_OSS_SECRET_ACCESS_KEY }}
+          AWAKEN_SCCACHE_OSS_RO_ACCESS_KEY_ID: ${{ secrets.AWAKEN_SCCACHE_OSS_RO_ACCESS_KEY_ID }}
+          AWAKEN_SCCACHE_OSS_RO_SECRET_ACCESS_KEY: ${{ secrets.AWAKEN_SCCACHE_OSS_RO_SECRET_ACCESS_KEY }}
+        run: |
+          flags=(--github-env "$GITHUB_ENV")
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            flags+=(--read-only)
+          fi
+          python3 infra/github-runners/select_sccache_backend.py "${flags[@]}"
+      - name: Begin build observations
+        run: python3 scripts/ci/ci_performance.py begin --label quality_formal_kani --github
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 11.6.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Check local Rust toolchain
+        id: rust_toolchain_check
+        shell: bash
+        run: |
+          if rustc +1.96.0 --version >/dev/null 2>&1; then
+            rustup default 1.96.0 >/dev/null 2>&1 || true
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        if: steps.rust_toolchain_check.outputs.installed != 'true'
+        with:
+          toolchain: 1.96.0
+      - name: Bind evidence to the exact workflow SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_revision="$(git rev-parse "$GITHUB_SHA^{commit}")"
+          test "$(git rev-parse HEAD)" = "$source_revision"
+      - name: Install repository test dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          npm ci --prefix e2e --prefer-offline
+      - name: Narrow a pull request's Kani run to its pr tier
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          base="$(git merge-base HEAD "origin/$BASE_REF")"
+          printf 'AWAKEN_FORMAL_TIER=pr\nAWAKEN_FORMAL_AFFECTED_BASE=%s\n' "$base" >> "$GITHUB_ENV"
+      - name: Run formal Kani repository gate scope
+        env:
+          AWAKEN_TEST_TIMINGS_FILE: target/test-timings/check-all-formal-kani.tsv
+          AWAKEN_FORMAL_RUN_EVIDENCE: target/test-timings/formal-run-kani.json
+        run: scripts/ci/check-all.sh --groups formal --formal-scope kani --stage-receipt target/test-timings/stage-formal-kani.receipt.json
+      - name: Finish build observations
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
+        run: python3 scripts/ci/ci_performance.py finish --conclusion "${{ job.status }}"
+      - name: Summarize stage build observations
+        if: always()
+        run: python3 scripts/ci/ci_performance.py report --output target/test-timings/performance-formal-kani.json
+      - name: Retain stage formal-kani evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: quality-stage-formal-kani-${{ github.sha }}-${{ github.run_id }}
+          overwrite: true
+          path: |
+            target/test-timings/
+            target/cargo-timings/
+            !target/test-timings/build-benchmark-*/round-*-jobs-*/debug/**
+          if-no-files-found: error
+
+  quality_formal_tla:
+    needs: dependency_fetch
+    name: Quality / Formal · TLA+ [linux-x64]
+    environment: local-runners
+    env:
+      AWAKEN_ADMISSION_PROFILE: qualification
+      AWAKEN_BUILD_WORKLOAD_KIND: qualification
+      AWAKEN_BUILD_OBSERVATION_KIND: project
+    runs-on: [self-hosted, linux, x64, awaken-full-gate, awaken-heavy]
+    timeout-minutes: 240
+    steps:
+      - name: Check out the exact candidate revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Verify runner disk headroom
+        shell: bash
+        run: |
+          runner_root=""
+          if [ -n "${RUNNER_WORKSPACE:-}" ]; then
+            candidate="$(dirname "$(dirname "$RUNNER_WORKSPACE")")"
+            [ -d "$candidate/_diag" ] && runner_root="$candidate"
+          fi
+          if [ -n "$runner_root" ]; then
+            python3 scripts/ci/check_runner_disk.py --path . --min-free-gb 40 --warn-free-gb 60 --reclaim-runner-root "$runner_root"
+          else
+            python3 scripts/ci/check_runner_disk.py --path . --min-free-gb 40 --warn-free-gb 60
+          fi
+      - name: Verify runner required tools
+        shell: bash
+        run: python3 infra/github-runners/runner_doctor.py --profile linux-native-heavy --tools-only
+      - name: Configure sccache backend (LAN -> OSS -> local)
+        shell: bash
+        env:
+          AWAKEN_SCCACHE_OSS_BUCKET: ${{ vars.AWAKEN_SCCACHE_OSS_BUCKET }}
+          AWAKEN_SCCACHE_OSS_ENDPOINT: ${{ vars.AWAKEN_SCCACHE_OSS_ENDPOINT }}
+          AWAKEN_SCCACHE_OSS_REGION: ${{ vars.AWAKEN_SCCACHE_OSS_REGION }}
+          AWAKEN_SCCACHE_OSS_ACCESS_KEY_ID: ${{ secrets.AWAKEN_SCCACHE_OSS_ACCESS_KEY_ID }}
+          AWAKEN_SCCACHE_OSS_SECRET_ACCESS_KEY: ${{ secrets.AWAKEN_SCCACHE_OSS_SECRET_ACCESS_KEY }}
+          AWAKEN_SCCACHE_OSS_RO_ACCESS_KEY_ID: ${{ secrets.AWAKEN_SCCACHE_OSS_RO_ACCESS_KEY_ID }}
+          AWAKEN_SCCACHE_OSS_RO_SECRET_ACCESS_KEY: ${{ secrets.AWAKEN_SCCACHE_OSS_RO_SECRET_ACCESS_KEY }}
+        run: |
+          flags=(--github-env "$GITHUB_ENV")
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            flags+=(--read-only)
+          fi
+          python3 infra/github-runners/select_sccache_backend.py "${flags[@]}"
+      - name: Begin build observations
+        run: python3 scripts/ci/ci_performance.py begin --label quality_formal_tla --github
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 11.6.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Check local Rust toolchain
+        id: rust_toolchain_check
+        shell: bash
+        run: |
+          if rustc +1.96.0 --version >/dev/null 2>&1; then
+            rustup default 1.96.0 >/dev/null 2>&1 || true
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        if: steps.rust_toolchain_check.outputs.installed != 'true'
+        with:
+          toolchain: 1.96.0
+      - name: Bind evidence to the exact workflow SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_revision="$(git rev-parse "$GITHUB_SHA^{commit}")"
+          test "$(git rev-parse HEAD)" = "$source_revision"
+      - name: Install repository test dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          npm ci --prefix e2e --prefer-offline
+      - name: Narrow a pull request's formal run to its pr tier
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          base="$(git merge-base HEAD "origin/$BASE_REF")"
+          printf 'AWAKEN_FORMAL_TIER=pr\nAWAKEN_FORMAL_AFFECTED_BASE=%s\n' "$base" >> "$GITHUB_ENV"
+      - name: Run formal TLA repository gate scope
+        env:
+          AWAKEN_TEST_TIMINGS_FILE: target/test-timings/check-all-formal-tla.tsv
+          AWAKEN_FORMAL_RUN_EVIDENCE: target/test-timings/formal-run-tla.json
+        run: scripts/ci/check-all.sh --groups formal --formal-scope tla --stage-receipt target/test-timings/stage-formal-tla.receipt.json
+      - name: Finish build observations
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
+        run: python3 scripts/ci/ci_performance.py finish --conclusion "${{ job.status }}"
+      - name: Summarize stage build observations
+        if: always()
+        run: python3 scripts/ci/ci_performance.py report --output target/test-timings/performance-formal-tla.json
+      - name: Retain stage formal-tla evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: quality-stage-formal-tla-${{ github.sha }}-${{ github.run_id }}
+          overwrite: true
+          path: |
+            target/test-timings/
+            target/cargo-timings/
+            !target/test-timings/build-benchmark-*/round-*-jobs-*/debug/**
+          if-no-files-found: error
+
+  quality_cluster:
+    needs: dependency_fetch
+    name: Quality / Cluster [linux-x64]
+    environment: local-runners
+    env:
+      AWAKEN_ADMISSION_PROFILE: qualification
+      AWAKEN_BUILD_WORKLOAD_KIND: qualification
+      AWAKEN_BUILD_OBSERVATION_KIND: project
+    # Multi-node k3d + 48-concurrent-pod load-latency SLA requires bare-metal heavy capacity.
+    runs-on: [self-hosted, linux, x64, awaken-full-gate, awaken-heavy]
+    timeout-minutes: 150
+    steps:
+      - name: Check out the exact candidate revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Verify runner disk headroom
+        shell: bash
+        run: |
+          runner_root=""
+          if [ -n "${RUNNER_WORKSPACE:-}" ]; then
+            candidate="$(dirname "$(dirname "$RUNNER_WORKSPACE")")"
+            [ -d "$candidate/_diag" ] && runner_root="$candidate"
+          fi
+          if [ -n "$runner_root" ]; then
+            python3 scripts/ci/check_runner_disk.py --path . --min-free-gb 40 --warn-free-gb 60 --reclaim-runner-root "$runner_root"
+          else
+            python3 scripts/ci/check_runner_disk.py --path . --min-free-gb 40 --warn-free-gb 60
+          fi
+      - name: Verify runner required tools
+        shell: bash
+        run: python3 infra/github-runners/runner_doctor.py --profile linux-native-heavy --tools-only
+      - name: Configure sccache backend (LAN -> OSS -> local)
+        shell: bash
+        env:
+          AWAKEN_SCCACHE_OSS_BUCKET: ${{ vars.AWAKEN_SCCACHE_OSS_BUCKET }}
+          AWAKEN_SCCACHE_OSS_ENDPOINT: ${{ vars.AWAKEN_SCCACHE_OSS_ENDPOINT }}
+          AWAKEN_SCCACHE_OSS_REGION: ${{ vars.AWAKEN_SCCACHE_OSS_REGION }}
+          AWAKEN_SCCACHE_OSS_ACCESS_KEY_ID: ${{ secrets.AWAKEN_SCCACHE_OSS_ACCESS_KEY_ID }}
+          AWAKEN_SCCACHE_OSS_SECRET_ACCESS_KEY: ${{ secrets.AWAKEN_SCCACHE_OSS_SECRET_ACCESS_KEY }}
+          AWAKEN_SCCACHE_OSS_RO_ACCESS_KEY_ID: ${{ secrets.AWAKEN_SCCACHE_OSS_RO_ACCESS_KEY_ID }}
+          AWAKEN_SCCACHE_OSS_RO_SECRET_ACCESS_KEY: ${{ secrets.AWAKEN_SCCACHE_OSS_RO_SECRET_ACCESS_KEY }}
+        run: |
+          flags=(--github-env "$GITHUB_ENV")
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            flags+=(--read-only)
+          fi
+          if command -v sccache >/dev/null 2>&1; then
+            flags+=(--enable-rustc-wrapper)
+          fi
+          python3 infra/github-runners/select_sccache_backend.py "${flags[@]}"
+      - name: Configure fast Linux linker (mold/lld)
+        shell: bash
+        run: |
+          if [ "$(uname -m)" = "x86_64" ] && command -v clang >/dev/null 2>&1; then
+            if command -v mold >/dev/null 2>&1; then
+              printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang\n' >> "$GITHUB_ENV"
+              printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold\n' >> "$GITHUB_ENV"
+              echo "fast-linker: clang + mold"
+            elif command -v ld.lld >/dev/null 2>&1; then
+              printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang\n' >> "$GITHUB_ENV"
+              printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld\n' >> "$GITHUB_ENV"
+              echo "fast-linker: clang + lld"
+            fi
+          fi
+      - name: Begin build observations
+        run: python3 scripts/ci/ci_performance.py begin --label quality_cluster --github
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 11.6.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Check local Rust toolchain
+        id: rust_toolchain_check
+        shell: bash
+        run: |
+          if rustc +1.96.0 --version >/dev/null 2>&1; then
+            rustup default 1.96.0 >/dev/null 2>&1 || true
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        if: steps.rust_toolchain_check.outputs.installed != 'true'
+        with:
+          toolchain: 1.96.0
+      - name: Bind evidence to the exact workflow SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_revision="$(git rev-parse "$GITHUB_SHA^{commit}")"
+          test "$(git rev-parse HEAD)" = "$source_revision"
+      - name: Install repository test dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          npm ci --prefix e2e --prefer-offline
+      - name: Run cluster repository gate groups
+        env:
+          AWAKEN_TEST_TIMINGS_FILE: target/test-timings/check-all-cluster.tsv
+        run: scripts/ci/check-all.sh --groups postgres,kubernetes,k3d --stage-receipt target/test-timings/stage-cluster.receipt.json
+      - name: Finish build observations
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
+        run: python3 scripts/ci/ci_performance.py finish --conclusion "${{ job.status }}"
+      - name: Summarize stage build observations
+        if: always()
+        run: python3 scripts/ci/ci_performance.py report --output target/test-timings/performance-cluster.json
+      - name: Retain stage cluster evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: quality-stage-cluster-${{ github.sha }}-${{ github.run_id }}
+          overwrite: true
+          path: |
+            target/test-timings/
+            target/cargo-timings/
+            !target/test-timings/build-benchmark-*/round-*-jobs-*/debug/**
+          if-no-files-found: error
+
+  quality_frontend:
+    needs: dependency_fetch
+    name: Quality / Frontend & Sandbox [linux-x64]
+    environment: local-runners
+    env:
+      AWAKEN_ADMISSION_PROFILE: qualification
+      AWAKEN_BUILD_WORKLOAD_KIND: qualification
+      AWAKEN_BUILD_OBSERVATION_KIND: project
+    runs-on: [self-hosted, linux, x64, awaken-full-gate]
+    timeout-minutes: 90
+    steps:
+      - name: Check out the exact candidate revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Verify runner disk headroom
+        shell: bash
+        run: |
+          runner_root=""
+          if [ -n "${RUNNER_WORKSPACE:-}" ]; then
+            candidate="$(dirname "$(dirname "$RUNNER_WORKSPACE")")"
+            [ -d "$candidate/_diag" ] && runner_root="$candidate"
+          fi
+          if [ -n "$runner_root" ]; then
+            python3 scripts/ci/check_runner_disk.py --path . --min-free-gb 40 --warn-free-gb 60 --reclaim-runner-root "$runner_root"
+          else
+            python3 scripts/ci/check_runner_disk.py --path . --min-free-gb 40 --warn-free-gb 60
+          fi
+      - name: Verify runner required tools
+        shell: bash
+        run: python3 infra/github-runners/runner_doctor.py --profile linux-native-heavy --tools-only
+      - name: Configure sccache backend (LAN -> OSS -> local)
+        shell: bash
+        env:
+          AWAKEN_SCCACHE_OSS_BUCKET: ${{ vars.AWAKEN_SCCACHE_OSS_BUCKET }}
+          AWAKEN_SCCACHE_OSS_ENDPOINT: ${{ vars.AWAKEN_SCCACHE_OSS_ENDPOINT }}
+          AWAKEN_SCCACHE_OSS_REGION: ${{ vars.AWAKEN_SCCACHE_OSS_REGION }}
+          AWAKEN_SCCACHE_OSS_ACCESS_KEY_ID: ${{ secrets.AWAKEN_SCCACHE_OSS_ACCESS_KEY_ID }}
+          AWAKEN_SCCACHE_OSS_SECRET_ACCESS_KEY: ${{ secrets.AWAKEN_SCCACHE_OSS_SECRET_ACCESS_KEY }}
+          AWAKEN_SCCACHE_OSS_RO_ACCESS_KEY_ID: ${{ secrets.AWAKEN_SCCACHE_OSS_RO_ACCESS_KEY_ID }}
+          AWAKEN_SCCACHE_OSS_RO_SECRET_ACCESS_KEY: ${{ secrets.AWAKEN_SCCACHE_OSS_RO_SECRET_ACCESS_KEY }}
+        run: |
+          flags=(--github-env "$GITHUB_ENV")
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            flags+=(--read-only)
+          fi
+          if command -v sccache >/dev/null 2>&1; then
+            flags+=(--enable-rustc-wrapper)
+          fi
+          python3 infra/github-runners/select_sccache_backend.py "${flags[@]}"
+      - name: Configure fast Linux linker (mold/lld)
+        shell: bash
+        run: |
+          if [ "$(uname -m)" = "x86_64" ] && command -v clang >/dev/null 2>&1; then
+            if command -v mold >/dev/null 2>&1; then
+              printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang\n' >> "$GITHUB_ENV"
+              printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold\n' >> "$GITHUB_ENV"
+              echo "fast-linker: clang + mold"
+            elif command -v ld.lld >/dev/null 2>&1; then
+              printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang\n' >> "$GITHUB_ENV"
+              printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld\n' >> "$GITHUB_ENV"
+              echo "fast-linker: clang + lld"
+            fi
+          fi
+      - name: Begin build observations
+        run: python3 scripts/ci/ci_performance.py begin --label quality_frontend --github
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 11.6.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Check local Rust toolchain
+        id: rust_toolchain_check
+        shell: bash
+        run: |
+          if rustc +1.96.0 --version >/dev/null 2>&1; then
+            rustup default 1.96.0 >/dev/null 2>&1 || true
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        if: steps.rust_toolchain_check.outputs.installed != 'true'
+        with:
+          toolchain: 1.96.0
+      - name: Bind evidence to the exact workflow SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_revision="$(git rev-parse "$GITHUB_SHA^{commit}")"
+          test "$(git rev-parse HEAD)" = "$source_revision"
+      - name: Install repository test dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          npm ci --prefix e2e --prefer-offline
+          pnpm -C web exec playwright install chromium
+      - name: Run frontend and sandbox repository gate groups
+        env:
+          AWAKEN_TEST_TIMINGS_FILE: target/test-timings/check-all-frontend.tsv
+        run: scripts/ci/check-all.sh --groups frontend,sandbox --stage-receipt target/test-timings/stage-frontend.receipt.json
+      - name: Finish build observations
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
+        run: python3 scripts/ci/ci_performance.py finish --conclusion "${{ job.status }}"
+      - name: Summarize stage build observations
+        if: always()
+        run: python3 scripts/ci/ci_performance.py report --output target/test-timings/performance-frontend.json
+      - name: Retain stage frontend evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: quality-stage-frontend-${{ github.sha }}-${{ github.run_id }}
+          overwrite: true
+          path: |
+            target/test-timings/
+            target/cargo-timings/
+            web/test-results/
+            !target/test-timings/build-benchmark-*/round-*-jobs-*/debug/**
+          if-no-files-found: error
+
+  quality_e2e:
+    needs: dependency_fetch
+    name: Quality / E2E [linux-x64]
+    environment: local-runners
+    env:
+      AWAKEN_ADMISSION_PROFILE: qualification
+      AWAKEN_BUILD_WORKLOAD_KIND: qualification
+      AWAKEN_BUILD_OBSERVATION_KIND: project
+    runs-on: [self-hosted, linux, x64, awaken-full-gate]
+    timeout-minutes: 90
+    steps:
+      - name: Check out the exact candidate revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Verify runner disk headroom
+        shell: bash
+        run: |
+          runner_root=""
+          if [ -n "${RUNNER_WORKSPACE:-}" ]; then
+            candidate="$(dirname "$(dirname "$RUNNER_WORKSPACE")")"
+            [ -d "$candidate/_diag" ] && runner_root="$candidate"
+          fi
+          if [ -n "$runner_root" ]; then
+            python3 scripts/ci/check_runner_disk.py --path . --min-free-gb 40 --warn-free-gb 60 --reclaim-runner-root "$runner_root"
+          else
+            python3 scripts/ci/check_runner_disk.py --path . --min-free-gb 40 --warn-free-gb 60
+          fi
+      - name: Verify runner required tools
+        shell: bash
+        run: python3 infra/github-runners/runner_doctor.py --profile linux-native-heavy --tools-only
+      - name: Configure sccache backend (LAN -> OSS -> local)
+        shell: bash
+        env:
+          AWAKEN_SCCACHE_OSS_BUCKET: ${{ vars.AWAKEN_SCCACHE_OSS_BUCKET }}
+          AWAKEN_SCCACHE_OSS_ENDPOINT: ${{ vars.AWAKEN_SCCACHE_OSS_ENDPOINT }}
+          AWAKEN_SCCACHE_OSS_REGION: ${{ vars.AWAKEN_SCCACHE_OSS_REGION }}
+          AWAKEN_SCCACHE_OSS_ACCESS_KEY_ID: ${{ secrets.AWAKEN_SCCACHE_OSS_ACCESS_KEY_ID }}
+          AWAKEN_SCCACHE_OSS_SECRET_ACCESS_KEY: ${{ secrets.AWAKEN_SCCACHE_OSS_SECRET_ACCESS_KEY }}
+          AWAKEN_SCCACHE_OSS_RO_ACCESS_KEY_ID: ${{ secrets.AWAKEN_SCCACHE_OSS_RO_ACCESS_KEY_ID }}
+          AWAKEN_SCCACHE_OSS_RO_SECRET_ACCESS_KEY: ${{ secrets.AWAKEN_SCCACHE_OSS_RO_SECRET_ACCESS_KEY }}
+        run: |
+          flags=(--github-env "$GITHUB_ENV")
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            flags+=(--read-only)
+          fi
+          if command -v sccache >/dev/null 2>&1; then
+            flags+=(--enable-rustc-wrapper)
+          fi
+          python3 infra/github-runners/select_sccache_backend.py "${flags[@]}"
+      - name: Configure fast Linux linker (mold/lld)
+        shell: bash
+        run: |
+          if [ "$(uname -m)" = "x86_64" ] && command -v clang >/dev/null 2>&1; then
+            if command -v mold >/dev/null 2>&1; then
+              printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang\n' >> "$GITHUB_ENV"
+              printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold\n' >> "$GITHUB_ENV"
+              echo "fast-linker: clang + mold"
+            elif command -v ld.lld >/dev/null 2>&1; then
+              printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang\n' >> "$GITHUB_ENV"
+              printf 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld\n' >> "$GITHUB_ENV"
+              echo "fast-linker: clang + lld"
+            fi
+          fi
+      - name: Begin build observations
+        run: python3 scripts/ci/ci_performance.py begin --label quality_e2e --github
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 11.6.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Check local Rust toolchain
+        id: rust_toolchain_check
+        shell: bash
+        run: |
+          if rustc +1.96.0 --version >/dev/null 2>&1; then
+            rustup default 1.96.0 >/dev/null 2>&1 || true
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        if: steps.rust_toolchain_check.outputs.installed != 'true'
+        with:
+          toolchain: 1.96.0
+      - name: Bind evidence to the exact workflow SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_revision="$(git rev-parse "$GITHUB_SHA^{commit}")"
+          test "$(git rev-parse HEAD)" = "$source_revision"
+      - name: Install repository test dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          npm ci --prefix e2e --prefer-offline
+      - name: Run deterministic E2E repository gate group
+        env:
+          AWAKEN_TEST_TIMINGS_FILE: target/test-timings/check-all-e2e.tsv
+        run: scripts/ci/check-all.sh --groups e2e --stage-receipt target/test-timings/stage-e2e.receipt.json
+      - name: Finish build observations
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
+        run: python3 scripts/ci/ci_performance.py finish --conclusion "${{ job.status }}"
+      - name: Summarize stage build observations
+        if: always()
+        run: python3 scripts/ci/ci_performance.py report --output target/test-timings/performance-e2e.json
+      - name: Retain stage e2e evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: quality-stage-e2e-${{ github.sha }}-${{ github.run_id }}
+          overwrite: true
+          path: |
+            target/test-timings/
+            target/cargo-timings/
+            !target/test-timings/build-benchmark-*/round-*-jobs-*/debug/**
+          if-no-files-found: error
+
+  quality_gate_aggregate:
+    # Aggregates all six disjoint Linux quality stages bound to the exact
+    # GITHUB_SHA into one canonical gate_record.json and quality evidence bundle.
+    needs: [quality_core, quality_formal_kani, quality_formal_tla, quality_cluster, quality_frontend, quality_e2e]
+    name: Gate / Verify & Aggregate
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the exact candidate revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - name: Begin build observations
+        run: python3 scripts/ci/ci_performance.py begin --label quality_gate_aggregate --github
+      - name: Bind evidence to the exact workflow SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_revision="$(git rev-parse "$GITHUB_SHA^{commit}")"
+          test "$(git rev-parse HEAD)" = "$source_revision"
+          mkdir -p target/test-timings target/cargo-timings web/test-results
+          printf 'revision=%s\nref=%s\nrun_id=%s\nrun_attempt=%s\n' \
+            "$source_revision" "$GITHUB_REF" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
+            > target/test-timings/source.env
+      - name: Download stage core evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: quality-stage-core-${{ github.sha }}-${{ github.run_id }}
+          path: target/stage-artifacts/core
+      - name: Download stage formal-kani evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: quality-stage-formal-kani-${{ github.sha }}-${{ github.run_id }}
+          path: target/stage-artifacts/formal-kani
+      - name: Download stage formal-tla evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: quality-stage-formal-tla-${{ github.sha }}-${{ github.run_id }}
+          path: target/stage-artifacts/formal-tla
+      - name: Download stage cluster evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: quality-stage-cluster-${{ github.sha }}-${{ github.run_id }}
+          path: target/stage-artifacts/cluster
+      - name: Download stage frontend evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: quality-stage-frontend-${{ github.sha }}-${{ github.run_id }}
+          path: target/stage-artifacts/frontend
+      - name: Download stage e2e evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: quality-stage-e2e-${{ github.sha }}-${{ github.run_id }}
+          path: target/stage-artifacts/e2e
+      - name: Normalize downloaded stage artifact roots
+        shell: bash
+        run: |
+          set -euo pipefail
+          # actions/upload-artifact strips the least common ancestor directory
+          # (repo root when web/test-results/ exists, target/ when only target/*
+          # exists, or target/test-timings/ when cargo-timings/ is absent).
+          for stage_dir in target/stage-artifacts/*; do
+            [ -d "$stage_dir" ] || continue
+            if [ -d "$stage_dir/target/test-timings" ]; then
+              cp -a "$stage_dir/target/test-timings/." target/test-timings/
+              [ -d "$stage_dir/target/cargo-timings" ] && cp -a "$stage_dir/target/cargo-timings/." target/cargo-timings/
+              [ -d "$stage_dir/web/test-results" ] && cp -a "$stage_dir/web/test-results/." web/test-results/
+            elif [ -d "$stage_dir/test-timings" ]; then
+              cp -a "$stage_dir/test-timings/." target/test-timings/
+              [ -d "$stage_dir/cargo-timings" ] && cp -a "$stage_dir/cargo-timings/." target/cargo-timings/
+            else
+              cp -a "$stage_dir/." target/test-timings/
+            fi
+          done
+          rm -rf target/stage-artifacts
+          source_revision="$(git rev-parse "$GITHUB_SHA^{commit}")"
+          printf 'revision=%s\nref=%s\nrun_id=%s\nrun_attempt=%s\n' \
+            "$source_revision" "$GITHUB_REF" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
+            > target/test-timings/source.env
+      - name: Verify disjoint quality stage receipts and record canonical gate
+        shell: bash
+        run: |
+          python3 scripts/ci/aggregate_quality_stages.py \
+            --expected-commit "$GITHUB_SHA" \
+            --receipt target/test-timings/stage-core.receipt.json \
+            --receipt target/test-timings/stage-formal-kani.receipt.json \
+            --receipt target/test-timings/stage-formal-tla.receipt.json \
+            --receipt target/test-timings/stage-cluster.receipt.json \
+            --receipt target/test-timings/stage-frontend.receipt.json \
+            --receipt target/test-timings/stage-e2e.receipt.json \
+            --merged-timings target/test-timings/check-all.tsv \
+            --formal-evidence target/test-timings/formal-run.json \
+            --formal-scope-evidence target/test-timings/formal-run-kani.json \
+            --formal-scope-evidence target/test-timings/formal-run-tla.json \
+            --record-freshness
       - name: Finish build observations
         if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         run: python3 scripts/ci/ci_performance.py finish --conclusion "${{ job.status }}"
@@ -338,7 +1125,8 @@ jobs:
 
   performance_summary:
     if: always()
-    needs: [trusted_host_portability, full_quality]
+    needs: [trusted_host_portability, quality_gate_aggregate]
+    name: Report / Workflow Performance
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     permissions:
@@ -353,6 +1141,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Download quality performance observations
+        if: needs.quality_gate_aggregate.result == 'success'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: quality-${{ github.sha }}-${{ github.run_attempt }}

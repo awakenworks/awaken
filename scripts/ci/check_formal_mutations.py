@@ -13,6 +13,8 @@ and the runtime-refinement trace renderer), fast enough for every run.
 from __future__ import annotations
 
 import argparse
+from contextlib import redirect_stderr
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -22,12 +24,17 @@ import unittest
 from unittest.mock import patch
 
 from formal_gate_mutations import must_fail, run_gate_mutations
-from formal_model_mutation_runner import check_tlc_model_mutations
+from formal_model_mutation_runner import (
+    EX_TEMPFAIL,
+    check_tlc_model_mutations,
+    is_admission_refusal,
+)
 from formal_config_mutations import check_config_cas_model_mutant
 from formal_erasure_mutations import check_erasure_checkpoint_model_mutants
 from formal_credential_mutations import (
     check_mcp_credential_model_mutants, check_credential_effect_model_mutants,
     check_acp_binding_model_mutants,
+    check_acp_boundary_model_mutants,
     check_acp_observation_model_mutants,
     check_acp_projection_model_mutants,
 )
@@ -66,7 +73,8 @@ class MutationOracleTests(unittest.TestCase):
             "resource-preparation-model-mutant", "realization-renewal-model-mutant",
             "erasure-checkpoint-model-mutants", "credential-creation-model-mutants",
             "mcp-credential-model-mutants", "credential-effect-model-mutants",
-            "acp-binding-model-mutants", "acp-observation-model-mutants",
+            "acp-binding-model-mutants", "acp-boundary-model-mutants",
+            "acp-observation-model-mutants",
             "acp-projection-model-mutants",
         )
         for flag in flags:
@@ -83,7 +91,7 @@ class MutationOracleTests(unittest.TestCase):
         # R4 a timeout escapes as failed verification, never a semantic kill.
         green = subprocess.CompletedProcess([], 0, "Model checking completed. No error has been found.")
         rejected = subprocess.CompletedProcess([], 12, "Invariant ExactRule is violated")
-        for budget, heap, timeout, workers in (({}, "-Xmx512m", 60, "1"),
+        for budget, heap, timeout, workers in (({}, "-Xmx512m", 180, "1"),
                                      ({"heap_mb": 2048, "timeout_seconds": 600, "workers": 4}, "-Xmx2048m", 600, "4")):
             with self.subTest(budget=budget), patch("subprocess.run", side_effect=[green, rejected]) as runner:
                 check_tlc_model_mutations(Path("tlc.jar"), "Fixture", "source", "config",
@@ -343,6 +351,85 @@ class MutationOracleTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "infrastructure failure"):
                     must_fail(ROOT, "checker.py", "oracle", expected="expected rule")
 
+    def test_tlc_admission_refusal_retries_and_never_counts_as_a_kill(self) -> None:
+        # Admission-retry decision table:
+        # R1 transient exit 75 or host-pressure marker (TLC never started) on
+        #    baseline or mutant -> retries with exponential backoff and passes
+        #    once TLC runs.
+        # R2 exhausted admission refusals on baseline OR mutant -> fails clearly
+        #    with EX_TEMPFAIL (75) and stderr diagnostics, never treated as a
+        #    semantic kill or survival.
+        # R3 real TLC invariant violation (even if output mentions pressure) ->
+        #    not classified as admission refusal, zero retries/sleeps.
+        # R4 subprocess timeout -> raises TimeoutExpired immediately, zero retries.
+        green = subprocess.CompletedProcess([], 0, "Model checking completed. No error has been found.")
+        killed = subprocess.CompletedProcess([], 12, "TLC2 Version 2.19\nInvariant ExactRule is violated")
+        refused_75 = subprocess.CompletedProcess([], EX_TEMPFAIL, "Cargo admission: refused (io PSI exceeded)")
+        refused_marker = subprocess.CompletedProcess([], 1, "Cargo admission: refused due to host io PSI pressure")
+
+        self.assertTrue(is_admission_refusal(EX_TEMPFAIL, ""))
+        self.assertTrue(is_admission_refusal(1, "Cargo admission: refused (io PSI)"))
+        self.assertTrue(is_admission_refusal(1, "awaken-build-admission: resource-unavailable"))
+        self.assertFalse(is_admission_refusal(0, "Cargo admission: refused"))
+        self.assertFalse(is_admission_refusal(12, "TLC2 Version 2.19\nCargo admission: refused\nInvariant ExactRule is violated"))
+        self.assertFalse(is_admission_refusal(1, "parse error"))
+
+        # R1: transient admission refusals on baseline AND mutant recover cleanly.
+        stderr = io.StringIO()
+        with patch("subprocess.run", side_effect=[refused_75, green, refused_marker, refused_75, killed]) as runner, \
+                patch("formal_model_mutation_runner.time.sleep") as sleeper, \
+                patch("formal_model_mutation_runner.random.uniform", return_value=0.0), \
+                redirect_stderr(stderr):
+            check_tlc_model_mutations(
+                Path("tlc.jar"), "Fixture", "source", "config",
+                [("mutant", "config", "ExactRule")],
+                admission_retries=3, admission_backoff_seconds=2.0,
+            )
+        self.assertEqual(runner.call_count, 5)
+        self.assertEqual([call.args[0] for call in sleeper.call_args_list], [2.0, 2.0, 4.0])
+        self.assertIn("retrying", stderr.getvalue())
+
+        # R2: exhausted refusals on baseline or mutant preserve exit 75 (never a kill).
+        for label, side_effect in (
+            ("baseline", [refused_75, refused_75, refused_75]),
+            ("mutant", [green, refused_75, refused_marker, refused_75]),
+        ):
+            stderr = io.StringIO()
+            with self.subTest(exhausted=label), \
+                    patch("subprocess.run", side_effect=side_effect) as runner, \
+                    patch("formal_model_mutation_runner.time.sleep") as sleeper, \
+                    redirect_stderr(stderr):
+                with self.assertRaises(SystemExit) as raised:
+                    check_tlc_model_mutations(
+                        Path("tlc.jar"), "Fixture", "source", "config",
+                        [("mutant", "config", "ExactRule")],
+                        admission_retries=2, admission_backoff_seconds=1.0,
+                    )
+            self.assertEqual(raised.exception.code, EX_TEMPFAIL)
+            self.assertEqual(sleeper.call_count, 2)
+            self.assertIn("blocked by transient host admission refusal", stderr.getvalue())
+
+        # R3: real TLC invariant violation kills identically with zero retries.
+        with patch("subprocess.run", side_effect=[green, killed]) as runner, \
+                patch("formal_model_mutation_runner.time.sleep") as sleeper:
+            check_tlc_model_mutations(
+                Path("tlc.jar"), "Fixture", "source", "config",
+                [("mutant", "config", "ExactRule")],
+            )
+        self.assertEqual(runner.call_count, 2)
+        sleeper.assert_not_called()
+
+        # R4: timeout escapes immediately as TimeoutExpired (never retried into a fake kill).
+        with patch("subprocess.run", side_effect=[green, subprocess.TimeoutExpired("java", 60)]) as runner, \
+                patch("formal_model_mutation_runner.time.sleep") as sleeper:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                check_tlc_model_mutations(
+                    Path("tlc.jar"), "Fixture", "source", "config",
+                    [("mutant", "config", "ExactRule")],
+                )
+        self.assertEqual(runner.call_count, 2)
+        sleeper.assert_not_called()
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(allow_abbrev=False, description=__doc__)
@@ -362,6 +449,7 @@ def main() -> None:
         "mcp-credential-model-mutants": check_mcp_credential_model_mutants,
         "credential-effect-model-mutants": check_credential_effect_model_mutants,
         "acp-binding-model-mutants": check_acp_binding_model_mutants,
+        "acp-boundary-model-mutants": check_acp_boundary_model_mutants,
         "acp-observation-model-mutants": check_acp_observation_model_mutants,
         "acp-projection-model-mutants": check_acp_projection_model_mutants,
     }
@@ -527,7 +615,7 @@ CHECK_DEADLOCK FALSE
         cases.append((baseline.replace(before, after), config, "StreamTraceRefines"))
     check_tlc_model_mutations(tlc_jar, "S3Publication", baseline, config, cases,
                              dependencies=("StoreHistory",), heap_mb=512,
-                             timeout_seconds=60, workers=1)
+                             timeout_seconds=180, workers=1)
     print("S3 finite streaming observations: 4/4 order/cursor/bytes/checkpoint mutants rejected")
 
 

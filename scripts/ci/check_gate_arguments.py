@@ -406,6 +406,25 @@ def abbreviation_behaviour_errors(root: Path, probes: dict[str, Probe]) -> list[
 def lane_call_site_errors(lanes: dict[str, str], declared: dict[str, set[str]], root: Path) -> list[str]:
     """A3: a lane may only invoke a path that exists, with flags its target declares."""
 
+    def check_segment(lane: str, segment: str, errors: list[str]) -> None:
+        for match in LANE_INVOCATION.finditer(segment):
+            target = match.group(1)
+            if not (root / target).exists():
+                errors.append(f"{lane}: invokes {target}, which does not exist")
+                continue
+            own_args, sep, rest = match.group(2).partition(" -- ")
+            if target in declared:
+                for flag in LONG_FLAG.findall(own_args):
+                    if flag in declared[target]:
+                        continue
+                    known = ", ".join(sorted(declared[target])) or "(none)"
+                    errors.append(
+                        f"{lane}: invokes {target} {flag}, which {target} does not declare; "
+                        f"it declares {known}"
+                    )
+            if sep:
+                check_segment(lane, rest, errors)
+
     errors: list[str] = []
     for lane, text in sorted(lanes.items()):
         if lane == 'lefthook.yml':
@@ -415,21 +434,7 @@ def lane_call_site_errors(lanes: dict[str, str], declared: dict[str, set[str]], 
             stripped = line.strip()
             if stripped.startswith("#"):
                 continue
-            for match in LANE_INVOCATION.finditer(stripped):
-                target = match.group(1)
-                if not (root / target).exists():
-                    errors.append(f"{lane}: invokes {target}, which does not exist")
-                    continue
-                if target not in declared:
-                    continue
-                for flag in LONG_FLAG.findall(match.group(2)):
-                    if flag in declared[target]:
-                        continue
-                    known = ", ".join(sorted(declared[target])) or "(none)"
-                    errors.append(
-                        f"{lane}: invokes {target} {flag}, which {target} does not declare; "
-                        f"it declares {known}"
-                    )
+            check_segment(lane, stripped, errors)
     return errors
 
 
@@ -694,6 +699,28 @@ def self_test() -> None:
         assert lane_call_site_errors(
             {"guide.md": "    scripts/ci/gone.sh --self-test\n"}, declared, root
         ) == ["guide.md: invokes scripts/ci/gone.sh, which does not exist"], "C15/E2"
+        # Wrapped invocations split on POSIX `--` so wrapper flags and wrapped
+        # target flags are each validated against their own owning script.
+        (directory / "wrapper.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        wrapped_declared = {
+            **declared,
+            "scripts/ci/wrapper.py": {"--domain"},
+        }
+        assert not lane_call_site_errors(
+            {"lane.sh": "python3 scripts/ci/wrapper.py --domain rust -- scripts/ci/strict.sh --self-test\n"},
+            wrapped_declared,
+            root,
+        ), "C10 wrapped valid flags"
+        assert lane_call_site_errors(
+            {"lane.sh": "python3 scripts/ci/wrapper.py --domain rust -- scripts/ci/strict.sh --selftest\n"},
+            wrapped_declared,
+            root,
+        ), "C11 wrapped invalid child flag"
+        assert lane_call_site_errors(
+            {"lane.sh": "python3 scripts/ci/wrapper.py --bogus rust -- scripts/ci/strict.sh --self-test\n"},
+            wrapped_declared,
+            root,
+        ), "C11 wrapped invalid wrapper flag"
 
         # C13/C14: the committed-binary defect. `writes_flag.sh` treats its
         # argument as an output path and then refuses; A1 alone admits it.

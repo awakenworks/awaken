@@ -67,7 +67,15 @@ def workflow_errors(text: str) -> list[str]:
     # tomllib is part of the checker runtime. Ubuntu 22.04's default Python
     # predates it; bootstrap the selected interpreter before every quality job consumes repository checkers.
     setup = "uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6"
-    for name in ("dependency_fetch", "trusted_host_portability", "full_quality", "performance_summary"):
+    stage_jobs = (
+        "quality_core",
+        "quality_formal_kani",
+        "quality_formal_tla",
+        "quality_cluster",
+        "quality_frontend",
+        "quality_e2e",
+    )
+    for name in ("dependency_fetch", "trusted_host_portability", *stage_jobs, "quality_gate_aggregate", "performance_summary"):
         native = re.search(r"(?ms)^  " + name + r":\n(.*?)(?=^  \S|\Z)", text)
         body = native.group(1) if native else ""
         bootstrap = setup + '\n        with:\n          python-version: "3.12"'
@@ -77,9 +85,14 @@ def workflow_errors(text: str) -> list[str]:
                 or re.search(r"(?m)^        (?:if|continue-on-error):", step.group(0))
                 or body.index(bootstrap) > first_python.start()):
             errors.append(f"{name} must bootstrap the pinned Python before its first checker")
-    for name in ("trusted_host_portability", "full_quality"):
-        if not re.search(r"(?m)^  " + name + r":\n    needs: dependency_fetch\n", text):
+    for name in ("trusted_host_portability", *stage_jobs):
+        if not re.search(r"(?m)^  " + name + r":\n(?:    #[^\n]*\n)*    needs: dependency_fetch\n", text):
             errors.append(f"{name} must wait for cold dependency verification")
+    if not re.search(
+        r"(?m)^  quality_gate_aggregate:\n(?:    #[^\n]*\n)*    needs: \[quality_core, quality_formal_kani, quality_formal_tla, quality_cluster, quality_frontend, quality_e2e\]\n",
+        text,
+    ):
+        errors.append("quality_gate_aggregate must wait for all six disjoint quality stages")
     return errors
 
 

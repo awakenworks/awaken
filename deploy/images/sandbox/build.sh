@@ -28,6 +28,7 @@ fi
 
 release_image_labels=()
 build_provenance_args=()
+build_cache_args=()
 
 configure_release_image_labels() {
   release_image_labels=()
@@ -57,6 +58,31 @@ configure_build_provenance() {
     return 2
   fi
   build_provenance_args=("--provenance=$value")
+}
+
+configure_build_cache() {
+  build_cache_args=()
+  local cache_from=${AWAKEN_SANDBOX_BUILD_CACHE_FROM:-}
+  local cache_to=${AWAKEN_SANDBOX_BUILD_CACHE_TO:-}
+  [[ -z $cache_from && -z $cache_to ]] && return 0
+  if [[ ${engine##*/} != docker ]]; then
+    echo "AWAKEN_SANDBOX_BUILD_CACHE_* requires Docker Buildx" >&2
+    return 2
+  fi
+  if [[ -n $cache_from ]]; then
+    if [[ $cache_from != type=* || $cache_from =~ [[:space:]] ]]; then
+      echo "AWAKEN_SANDBOX_BUILD_CACHE_FROM must be a single BuildKit type=... spec" >&2
+      return 2
+    fi
+    build_cache_args+=("--cache-from=$cache_from")
+  fi
+  if [[ -n $cache_to ]]; then
+    if [[ $cache_to != type=* || $cache_to =~ [[:space:]] ]]; then
+      echo "AWAKEN_SANDBOX_BUILD_CACHE_TO must be a single BuildKit type=... spec" >&2
+      return 2
+    fi
+    build_cache_args+=("--cache-to=$cache_to")
+  fi
 }
 
 make_public_build_input() {
@@ -151,6 +177,35 @@ if [[ ${1:-} == --self-test ]]; then
   engine=podman
   AWAKEN_SANDBOX_BUILD_PROVENANCE=false
   ! configure_build_provenance || exit 1
+  engine=docker
+  unset AWAKEN_SANDBOX_BUILD_CACHE_FROM AWAKEN_SANDBOX_BUILD_CACHE_TO
+  configure_build_cache
+  [[ ${#build_cache_args[@]} -eq 0 ]] || exit 1
+  AWAKEN_SANDBOX_BUILD_CACHE_FROM=type=local,src=/tmp/awaken-cache
+  AWAKEN_SANDBOX_BUILD_CACHE_TO=type=local,dest=/tmp/awaken-cache,mode=max
+  configure_build_cache
+  [[ ${#build_cache_args[@]} -eq 2 ]] \
+    && [[ ${build_cache_args[0]} == --cache-from=type=local,src=/tmp/awaken-cache ]] \
+    && [[ ${build_cache_args[1]} == --cache-to=type=local,dest=/tmp/awaken-cache,mode=max ]] || {
+    echo "sandbox image build cache self-test: valid BuildKit cache specs were not projected exactly" >&2
+    exit 1
+  }
+  unset AWAKEN_SANDBOX_BUILD_CACHE_FROM
+  AWAKEN_SANDBOX_BUILD_CACHE_TO=type=gha,mode=max,scope=awaken-sandbox
+  configure_build_cache
+  [[ ${#build_cache_args[@]} -eq 1 ]] \
+    && [[ ${build_cache_args[0]} == --cache-to=type=gha,mode=max,scope=awaken-sandbox ]] || exit 1
+  AWAKEN_SANDBOX_BUILD_CACHE_FROM=invalid-spec
+  ! configure_build_cache || exit 1
+  AWAKEN_SANDBOX_BUILD_CACHE_FROM="type=local,src=/tmp/with space"
+  ! configure_build_cache || exit 1
+  unset AWAKEN_SANDBOX_BUILD_CACHE_FROM
+  AWAKEN_SANDBOX_BUILD_CACHE_TO=invalid-spec
+  ! configure_build_cache || exit 1
+  engine=podman
+  AWAKEN_SANDBOX_BUILD_CACHE_TO=type=local,dest=/tmp/awaken-cache
+  ! configure_build_cache || exit 1
+  unset AWAKEN_SANDBOX_BUILD_CACHE_FROM AWAKEN_SANDBOX_BUILD_CACHE_TO
   echo "sandbox image build deadline self-test passed"
   exit 0
 fi
@@ -184,6 +239,7 @@ rust_toolchain_image=${AWAKEN_SANDBOX_RUST_TOOLCHAIN_IMAGE:-$default_rust_toolch
 }
 configure_release_image_labels
 configure_build_provenance
+configure_build_cache
 
 # A caller may supply an already accepted Sandbox image as the Rust-toolchain
 # build input when the external component mirror is unavailable. This reuses
@@ -198,7 +254,7 @@ configure_build_provenance
 build_image() {
   if [[ "${engine##*/}" == "docker" ]]; then
     run_with_deadline "$build_timeout_seconds" "$engine" build --load --platform linux/amd64 \
-      "${build_provenance_args[@]}" "$@"
+      "${build_provenance_args[@]}" "${build_cache_args[@]}" "$@"
   else
     run_with_deadline "$build_timeout_seconds" "$engine" build --platform linux/amd64 "$@"
   fi

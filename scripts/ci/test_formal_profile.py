@@ -821,7 +821,8 @@ class ProfileTests(unittest.TestCase):
                      f"python3() {{ {plan}; }}\n" + runner + z3_check + loop)
             with self.subTest(runner=label):
                 result = subprocess.run([bash_executable(), "-c", shell], cwd=root, text=True, capture_output=True,
-                                        env=dict(os.environ, PATH=f"{solver_bin}{os.pathsep}{os.environ['PATH']}"))
+                                        env=dict(os.environ, PATH=f"{solver_bin}{os.pathsep}{os.environ['PATH']}",
+                                                 AWAKEN_FORMAL_VERBOSE="1"))
                 self.assertEqual(result.returncode, status, result.stderr)
                 calls = [line for line in result.stdout.splitlines() if line.startswith("CALL ")]
                 if status:
@@ -864,6 +865,234 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(checked["required"], result["required_obligations"])
         for key in ("directly_proved_or_refined", "eligible", "gaps"):
             self.assertEqual(checked[key], result[key])
+
+
+    def test_tlc_queue_bounds_jvm_heap_workers_and_memory_concurrency(self):
+        """Decision table for TLC OOM bounds:
+        M1 ordinary model without -Xmx -> injects -Xmx1024m before -jar
+        M2 -workers model without -Xmx -> injects -Xmx4096m before -jar
+        M3 explicit -Xmx model -> preserves caller heap without duplicate -Xmx
+        M4 -workers auto -> bounded to clamp(nproc/4, 1, 8) (at least 1, at most 8)
+        M5 low MemAvailable without AWAKEN_TLC_JOBS -> concurrency drops to 1
+        """
+        root = Path(__file__).resolve().parents[2]
+        gate = (root / "scripts/ci/check_formal.sh").read_text()
+        start = gate.index("tlc_queue=()\n")
+        end = gate.index("\n}\n", gate.index("tlc_run_queue() {")) + 3
+        runner = gate[start:end]
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            calls = work / "calls"
+            meminfo = work / "meminfo"
+            meminfo.write_text("MemAvailable: 5242880 kB\n")
+            script = work / "run.sh"
+            script.write_text(
+                "set -euo pipefail\nformal_tier=full\n"
+                "formal_tmp_root=" + shlex.quote(str(work / "tmp")) + "\n"
+                'tlc_state_root="$formal_tmp_root/tlc-states"\n'
+                'nproc() { printf "%s\\n" "$FAKE_CPUS"; }\n'
+                'java() { printf "%s\\n" "$*" >> ' + shlex.quote(str(calls)) + '; }\n'
+                + runner
+                + 'tlc_model java -XX:+UseParallelGC -jar fixture.jar -config a.cfg a.tla\n'
+                'tlc_model java -XX:+UseParallelGC -jar fixture.jar -workers auto -config b.cfg b.tla\n'
+                'tlc_model java -Xmx2048m -XX:+UseParallelGC -jar fixture.jar -workers 4 -config c.cfg c.tla\n'
+                'tlc_run_queue\n'
+            )
+            for cpus, expected_workers in (("1", "1"), ("4", "1"), ("32", "8"), ("64", "8")):
+                calls.unlink(missing_ok=True)
+                env = {k: v for k, v in os.environ.items() if k != "AWAKEN_TLC_JOBS"}
+                env.update(FAKE_CPUS=cpus, AWAKEN_TLC_MEMINFO_PATH=str(meminfo))
+                result = subprocess.run([bash_executable(), str(script)], capture_output=True, text=True, env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                lines = {line.split()[-1]: line.split() for line in calls.read_text().splitlines()}
+                self.assertIn("-Xmx1024m", lines["a.tla"], "M1")
+                self.assertIn("-Xmx4096m", lines["b.tla"], "M2")
+                self.assertEqual(lines["b.tla"][lines["b.tla"].index("-workers") + 1], expected_workers, f"M4 cpus={cpus}")
+                self.assertEqual([a for a in lines["c.tla"] if a.startswith("-Xmx")], ["-Xmx2048m"], "M3")
+
+    def test_kani_batch_queue_bounds_memory_and_serializes_same_package(self):
+        """Decision table for Kani package-disjoint batch queue:
+        K1 low MemAvailable (8 GiB) -> drops default batch jobs to 1 (serial)
+        K2 high MemAvailable (24 GiB, 32 CPUs) -> runs disjoint packages in parallel
+        K3 multiple batches of the same package -> NEVER overlap (prevents Kani 0.67 GOTO race)
+        K4 output lines -> replayed in exact planned order despite out-of-order completion
+        K5 failing batch -> propagates nonzero exit code and formal_failure_* metadata
+        """
+        root = Path(__file__).resolve().parents[2]
+        gate = (root / "scripts/ci/check_formal.sh").read_text(encoding="utf-8")
+        loop = gate[gate.index('  kani_plan="$('):gate.index("  done\n", gate.index('  kani_plan="$(')) + 7]
+        planned = [
+            "pkg-a --harness h1",
+            "pkg-a --harness h2",
+            "pkg-b --harness h3",
+            "pkg-c --harness h4",
+        ]
+        plan_cmd = "printf '%s\\n' " + " ".join(shlex.quote(line) for line in planned)
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            mem_low = work / "mem_low"
+            mem_high = work / "mem_high"
+            mem_low.write_text("MemAvailable: 8388608 kB\n")
+            mem_high.write_text("MemAvailable: 25165824 kB\n")
+            overlap_dir = work / "locks"
+            overlap_dir.mkdir()
+            active_file = work / "max_parallel"
+
+            # K1: low memory drops concurrency to 1
+            script_low = (
+                "set -euo pipefail\n"
+                f"formal_artifact_dir={shlex.quote(str(work))}; missing=0\n"
+                "formal_selection=(--tier full); formal_affected=''\n"
+                "nproc() { echo 32; }\n"
+                f"python3() {{ {plan_cmd}; }}\n"
+                "run_kani() { printf 'OUT %s %s\\n' \"$1\" \"$3\"; }\n"
+                + loop
+                + 'printf "JOBS=%s\\n" "$kani_batch_jobs"\n'
+            )
+            env_base = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("AWAKEN_KANI_BATCH_JOBS", "AWAKEN_ADMISSION_PROFILE")
+            }
+            res_low = subprocess.run(
+                [bash_executable(), "-c", script_low],
+                cwd=work, text=True, capture_output=True,
+                env=dict(env_base, AWAKEN_KANI_MEMINFO_PATH=str(mem_low)),
+            )
+            self.assertEqual(res_low.returncode, 0, res_low.stderr)
+            self.assertIn("JOBS=1", res_low.stdout, "K1 low MemAvailable must drop to 1")
+
+            # K2/K3/K4: high memory runs disjoint packages concurrently, never overlaps same package, replays in order
+            script_high = (
+                "set -euo pipefail\n"
+                f"formal_artifact_dir={shlex.quote(str(work))}; missing=0\n"
+                "formal_selection=(--tier full); formal_affected=''\n"
+                "nproc() { echo 32; }\n"
+                f"python3() {{ {plan_cmd}; }}\n"
+                "run_kani() {\n"
+                "  local pkg=\"$1\" harness=\"$3\"\n"
+                f"  local lock={shlex.quote(str(overlap_dir))}/\"$pkg.lock\"\n"
+                "  if ! mkdir \"$lock\" 2>/dev/null; then\n"
+                "    echo \"OVERLAP:$pkg\" >&2\n"
+                "    return 99\n"
+                "  fi\n"
+                f"  local count=$(find {shlex.quote(str(overlap_dir))} -mindepth 1 -maxdepth 1 -type d | wc -l)\n"
+                f"  printf '%s\\n' \"$count\" >> {shlex.quote(str(active_file))}\n"
+                "  case \"$harness\" in h1) sleep 0.25;; h2) sleep 0.05;; h3) sleep 0.15;; h4) sleep 0.02;; esac\n"
+                "  printf 'OUT %s %s\\n' \"$pkg\" \"$harness\"\n"
+                "  rmdir \"$lock\"\n"
+                "}\n"
+                + loop
+                + 'printf "JOBS=%s\\n" "$kani_batch_jobs"\n'
+            )
+            res_high = subprocess.run(
+                [bash_executable(), "-c", script_high],
+                cwd=work, text=True, capture_output=True,
+                env=dict(env_base, AWAKEN_KANI_MEMINFO_PATH=str(mem_high)),
+            )
+            self.assertEqual(res_high.returncode, 0, res_high.stderr + res_high.stdout)
+            self.assertIn("JOBS=5", res_high.stdout, "K2 24 GiB + 32 CPUs -> 5 workers")
+            max_seen = max(int(x) for x in active_file.read_text().splitlines() if x.strip())
+            self.assertGreaterEqual(max_seen, 2, "K2 disjoint packages must execute concurrently")
+            outs = [line for line in res_high.stdout.splitlines() if line.startswith("OUT ")]
+            self.assertEqual(outs, ["OUT pkg-a h1", "OUT pkg-a h2", "OUT pkg-b h3", "OUT pkg-c h4"], "K4 deterministic order")
+
+            # K5: failing batch propagates exit code and failure metadata
+            script_fail = (
+                "set -euo pipefail\n"
+                f"formal_artifact_dir={shlex.quote(str(work))}; missing=0\n"
+                "formal_selection=(--tier full); formal_affected=''\n"
+                "formal_failure_kind=''; formal_failure_stage=''; formal_failure_subject=''; formal_failure_deadline_seconds=''\n"
+                "trap 'printf \"META=%s|%s|%s\\n\" \"$formal_failure_kind\" \"$formal_failure_stage\" \"$formal_failure_subject\"' EXIT\n"
+                f"python3() {{ {plan_cmd}; }}\n"
+                "run_kani() {\n"
+                "  if [ \"$1\" = pkg-b ]; then\n"
+                "    formal_failure_kind=memory-bound; formal_failure_stage=cargo-kani; formal_failure_subject=pkg-b\n"
+                "    return 17\n"
+                "  fi\n"
+                "  return 0\n"
+                "}\n"
+                + loop
+            )
+            res_fail = subprocess.run(
+                [bash_executable(), "-c", script_fail],
+                cwd=work, text=True, capture_output=True,
+                env=dict(env_base, AWAKEN_KANI_BATCH_JOBS="3"),
+            )
+            self.assertEqual(res_fail.returncode, 17, res_fail.stderr + res_fail.stdout)
+            self.assertIn("META=memory-bound|cargo-kani|pkg-b", res_fail.stdout, "K5 metadata preserved")
+
+            # K6: qualification profile respects 16 GiB admission floor and caps concurrency <= 3
+            mem_qual_low = work / "mem_qual_low"
+            mem_qual_mid = work / "mem_qual_mid"
+            mem_qual_high = work / "mem_qual_high"
+            mem_qual_low.write_text("MemAvailable: 18874368 kB\n")   # 18 GiB -> 1 lane
+            mem_qual_mid.write_text("MemAvailable: 20971520 kB\n")   # 20 GiB -> 2 lanes
+            mem_qual_high.write_text("MemAvailable: 25165824 kB\n")  # 24 GiB -> 3 lanes (capped <= 3)
+            for label, memfile, expected_jobs in (("low", mem_qual_low, "1"), ("mid", mem_qual_mid, "2"), ("high", mem_qual_high, "3")):
+                res_q = subprocess.run(
+                    [bash_executable(), "-c", script_low],
+                    cwd=work, text=True, capture_output=True,
+                    env=dict(env_base, AWAKEN_ADMISSION_PROFILE="qualification", AWAKEN_KANI_MEMINFO_PATH=str(memfile)),
+                )
+                self.assertEqual(res_q.returncode, 0, res_q.stderr)
+                self.assertIn(f"JOBS={expected_jobs}", res_q.stdout, f"K6 qualification {label}")
+
+    def test_kani_batch_quiets_verbose_chatter_on_pass_and_dumps_on_failure(self):
+        """Log-noise decision table for run_kani:
+        L1 pass + default (non-verbose) -> emits concise PASS + summary lines only
+        L2 pass + AWAKEN_FORMAL_VERBOSE=1 -> streams full verbose compiler/CBMC output
+        L3 fail + default (non-verbose) -> dumps full transcript and retains log file
+        """
+        root = Path(__file__).resolve().parents[2]
+        gate = (root / "scripts/ci/check_formal.sh").read_text(encoding="utf-8")
+        runner = gate[gate.index("  run_kani() {"):gate.index("  # Present and exactly the pinned version")]
+        noisy_output = (
+            "   Compiling awaken-fixture v0.1.0\n"
+            "[info] Reachable Items: 42000\n"
+            "Manual Harness Summary:\n"
+            "VERIFICATION RESULT: SUCCESSFUL\n"
+            "Complete - 3 successfully verified harnesses, 0 failures, 3 total.\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            base_env = {k: v for k, v in os.environ.items() if k != "AWAKEN_FORMAL_VERBOSE"}
+
+            def invoke(exit_code: int, verbose: str | None) -> subprocess.CompletedProcess[str]:
+                artifacts = work / f"art-{exit_code}-{verbose or 'default'}"
+                artifacts.mkdir()
+                shell = (
+                    "set -uo pipefail\n"
+                    f"formal_artifact_dir={shlex.quote(artifacts.as_posix())}\n"
+                    "kani_jobs=1; kani_batch_timeout_seconds=60\n"
+                    "formal_failure_kind=''; formal_failure_stage=''; formal_failure_subject=''; formal_failure_deadline_seconds=''\n"
+                    "awaken_configure_kani_driver_target() { :; }\n"
+                    f"run_with_deadline() {{ printf %s {shlex.quote(noisy_output)}; return {exit_code}; }}\n"
+                    + runner
+                    + "\nrun_kani awaken-fixture --harness h1\n"
+                )
+                env = dict(base_env)
+                if verbose is not None:
+                    env["AWAKEN_FORMAL_VERBOSE"] = verbose
+                return subprocess.run([bash_executable(), "-c", shell], cwd=work, text=True, capture_output=True, env=env)
+
+            quiet_pass = invoke(0, None)
+            self.assertEqual(quiet_pass.returncode, 0, quiet_pass.stderr)
+            self.assertIn("Kani: awaken-fixture PASS", quiet_pass.stdout)
+            self.assertIn("VERIFICATION RESULT: SUCCESSFUL", quiet_pass.stdout)
+            self.assertIn("Complete - 3 successfully verified harnesses", quiet_pass.stdout)
+            self.assertNotIn("Reachable Items", quiet_pass.stdout)
+            self.assertNotIn("Compiling awaken-fixture", quiet_pass.stdout)
+
+            verbose_pass = invoke(0, "1")
+            self.assertEqual(verbose_pass.returncode, 0, verbose_pass.stderr)
+            self.assertIn("Reachable Items: 42000", verbose_pass.stdout)
+            self.assertIn("Compiling awaken-fixture", verbose_pass.stdout)
+
+            failed = invoke(1, None)
+            self.assertEqual(failed.returncode, 1)
+            self.assertIn("Reachable Items: 42000", failed.stdout)
+            self.assertIn("Compiling awaken-fixture", failed.stdout)
 
 
 if __name__ == "__main__":

@@ -32,6 +32,8 @@ ROOT = Path(__file__).resolve().parents[2]
 # Schema 2 adds the plan selection and its digest to schema 1.
 RUN_SCHEMA_VERSION = 2
 FAILURE_KINDS = ("execution-failed", "resource-bound", "memory-bound")
+FORMAL_SCOPES = ("all", "kani", "tla")
+PARTIAL_FORMAL_SCOPES = ("kani", "tla")
 # The only selection a release accepts: every harness, nothing narrowed.
 FULL_SELECTION = {"tier": "full", "affected_base": None}
 
@@ -119,20 +121,25 @@ def selected_plan_digest(repository: Path, selection: dict) -> str:
         raise ValueError(f"formal evidence plan cannot be derived: {error}") from error
 
 
-def begin_record(repository: Path, strict: bool, now: int, selection: dict) -> dict:
+def begin_record(repository: Path, strict: bool, now: int, selection: dict, scope: str = "all") -> dict:
     if (
         set(selection) != set(FULL_SELECTION)
         or selection["tier"] not in {"full", "pr"}
         or (selection["affected_base"] is not None and selection["tier"] != "pr")
     ):
         raise ValueError("formal evidence selection is a tier, and an affected base only for a pr run")
-    return {
+    if scope not in FORMAL_SCOPES:
+        raise ValueError(f"formal evidence scope must be one of {FORMAL_SCOPES}, got {scope!r}")
+    record = {
         "schema_version": RUN_SCHEMA_VERSION, "run_id": str(uuid.uuid4()), "status": "running",
         "strict": strict, "started_at_unix": now, "selection": dict(selection),
         "source": source_snapshot(repository),
         "proof_toolchain": proof_toolchain(repository),
         "runner": runner_identity(repository),
     }
+    if scope != "all":
+        record["scope"] = scope
+    return record
 
 
 def finish_record(
@@ -203,6 +210,8 @@ def finish_record(
 def validate_record(record: dict, repository: Path, now: int | None = None) -> None:
     if record.get("schema_version") != RUN_SCHEMA_VERSION or record.get("status") != "passed" or record.get("strict") is not True:
         raise ValueError("formal evidence is not a completed strict run")
+    if record.get("scope", "all") != "all":
+        raise ValueError("formal evidence is only a partial scope run; both kani and tla scopes are required")
     if record.get("selection") != FULL_SELECTION:
         raise ValueError("formal evidence is not a full-tier run: a pr or narrowed run cannot qualify a release")
     started, finished = record.get("started_at_unix"), record.get("finished_at_unix")
@@ -220,6 +229,89 @@ def validate_record(record: dict, repository: Path, now: int | None = None) -> N
         raise ValueError("formal evidence runner mismatch")
     if record.get("plan_digest") != selected_plan_digest(repository, FULL_SELECTION):
         raise ValueError("formal evidence ran another Kani plan than the release source derives")
+
+
+def merge_scoped_records(
+    records: list[dict],
+    repository: Path | None = None,
+    *,
+    expected_commit: str | None = None,
+) -> dict:
+    """Merge disjoint kani and tla scoped formal receipts into one complete receipt.
+
+    Both scoped receipts must be completed strict runs bound to the exact same
+    source snapshot, toolchain contract, runner identity, selection, and Kani plan
+    digest. Fails closed on missing, duplicated, or mismatched scopes.
+    """
+    if len(records) != len(PARTIAL_FORMAL_SCOPES):
+        raise ValueError(
+            f"merging scoped formal evidence requires exactly {len(PARTIAL_FORMAL_SCOPES)} records (kani and tla)"
+        )
+    by_scope: dict[str, dict] = {}
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError("formal scoped evidence record must be a JSON object")
+        scope = record.get("scope")
+        if scope not in PARTIAL_FORMAL_SCOPES:
+            raise ValueError(f"formal scoped evidence requires scope in {PARTIAL_FORMAL_SCOPES}, got {scope!r}")
+        if scope in by_scope:
+            raise ValueError(f"duplicate formal scope evidence: {scope}")
+        if (
+            record.get("schema_version") != RUN_SCHEMA_VERSION
+            or record.get("status") != "passed"
+            or record.get("strict") is not True
+        ):
+            raise ValueError(f"formal {scope} evidence is not a completed strict run")
+        started, finished = record.get("started_at_unix"), record.get("finished_at_unix")
+        if type(started) is not int or type(finished) is not int or not 0 <= started <= finished:
+            raise ValueError(f"formal {scope} evidence has invalid execution times")
+        if not isinstance(record.get("run_id"), str) or not record["run_id"]:
+            raise ValueError(f"formal {scope} evidence has no invocation identity")
+        if not isinstance(record.get("plan_digest"), str) or not record["plan_digest"]:
+            raise ValueError(f"formal {scope} evidence has no plan digest")
+        by_scope[scope] = record
+
+    kani, tla = by_scope["kani"], by_scope["tla"]
+    for field in ("source", "proof_toolchain", "runner", "selection", "plan_digest"):
+        if kani.get(field) != tla.get(field):
+            raise ValueError(f"formal scoped evidence mismatch on {field} between kani and tla")
+
+    source = kani.get("source")
+    if not isinstance(source, dict):
+        raise ValueError("formal scoped evidence has invalid source snapshot")
+    if expected_commit and source.get("commit") != expected_commit:
+        raise ValueError(
+            f"formal evidence commit mismatch: expected {expected_commit}, got {source.get('commit')!r}"
+        )
+
+    if repository is not None:
+        expected_source = source_snapshot(repository)
+        if source != expected_source:
+            raise ValueError("formal scoped evidence source does not match repository snapshot")
+        if kani.get("proof_toolchain") != proof_toolchain(repository):
+            raise ValueError("formal scoped evidence toolchain contract mismatch")
+        if kani.get("runner") != runner_identity(repository):
+            raise ValueError("formal scoped evidence runner mismatch")
+        if kani.get("plan_digest") != selected_plan_digest(repository, kani["selection"]):
+            raise ValueError("formal scoped evidence plan digest mismatch")
+
+    return {
+        "schema_version": RUN_SCHEMA_VERSION,
+        "run_id": str(uuid.uuid4()),
+        "status": "passed",
+        "strict": True,
+        "started_at_unix": min(kani["started_at_unix"], tla["started_at_unix"]),
+        "finished_at_unix": max(kani["finished_at_unix"], tla["finished_at_unix"]),
+        "selection": dict(kani["selection"]),
+        "source": dict(source),
+        "proof_toolchain": dict(kani["proof_toolchain"]),
+        "runner": dict(kani["runner"]),
+        "plan_digest": kani["plan_digest"],
+        "constituent_runs": {
+            "kani": kani["run_id"],
+            "tla": tla["run_id"],
+        },
+    }
 
 
 def begin_artifacts(repository: Path, parent: Path, kind: str, directory: Path | None = None,
@@ -313,6 +405,7 @@ def main() -> None:
     parser.add_argument("--missing-tools", choices=("0", "1"), default="0")
     parser.add_argument("--tier", choices=("full", "pr"))
     parser.add_argument("--affected", metavar="BASE")
+    parser.add_argument("--scope", choices=FORMAL_SCOPES, default="all")
     args = parser.parse_args()
     if args.action == "artifacts-begin":
         print(begin_artifacts(ROOT, args.parent, args.kind, args.directory))
@@ -331,7 +424,13 @@ def main() -> None:
     if args.action == "begin":
         if args.tier is None:
             parser.error("begin requires --tier full|pr")
-        record = begin_record(ROOT, args.strict == "1", now, {"tier": args.tier, "affected_base": args.affected})
+        record = begin_record(
+            ROOT,
+            args.strict == "1",
+            now,
+            {"tier": args.tier, "affected_base": args.affected},
+            scope=args.scope,
+        )
     else:
         record = finish_record(
             json.loads(args.record.read_text(encoding="utf-8")), ROOT, args.missing_tools == "1", now,

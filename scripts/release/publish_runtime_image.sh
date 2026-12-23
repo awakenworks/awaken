@@ -55,6 +55,22 @@ verify_signature() {
     --certificate-github-workflow-trigger push "$1" >/dev/null
 }
 
+build_cache_args=()
+if [[ -n "${AWAKEN_RUNTIME_BUILD_CACHE_FROM:-}" ]]; then
+  if [[ "$AWAKEN_RUNTIME_BUILD_CACHE_FROM" != type=* || "$AWAKEN_RUNTIME_BUILD_CACHE_FROM" =~ [[:space:]] ]]; then
+    echo "AWAKEN_RUNTIME_BUILD_CACHE_FROM must be a single BuildKit type=... spec" >&2
+    exit 2
+  fi
+  build_cache_args+=("--cache-from=$AWAKEN_RUNTIME_BUILD_CACHE_FROM")
+fi
+if [[ -n "${AWAKEN_RUNTIME_BUILD_CACHE_TO:-}" ]]; then
+  if [[ "$AWAKEN_RUNTIME_BUILD_CACHE_TO" != type=* || "$AWAKEN_RUNTIME_BUILD_CACHE_TO" =~ [[:space:]] ]]; then
+    echo "AWAKEN_RUNTIME_BUILD_CACHE_TO must be a single BuildKit type=... spec" >&2
+    exit 2
+  fi
+  build_cache_args+=("--cache-to=$AWAKEN_RUNTIME_BUILD_CACHE_TO")
+fi
+
 new_image=0
 if digest=$(resolve_tag); then
   verify_signature "$repository@$digest"
@@ -63,7 +79,8 @@ else
   test "$status" = 1 || exit "$status"
   mkdir "$scratch/context"
   install -m 0755 "$source_binary" "$scratch/context/$binary"
-  docker build --platform "$platform" --file "deploy/images/$role/Dockerfile" \
+  docker build --load --platform "$platform" --file "deploy/images/$role/Dockerfile" \
+    "${build_cache_args[@]}" \
     --label "org.opencontainers.image.source=$SOURCE_REPOSITORY" \
     --label "org.opencontainers.image.revision=$revision" \
     --label "org.opencontainers.image.version=$GITHUB_REF_NAME" \

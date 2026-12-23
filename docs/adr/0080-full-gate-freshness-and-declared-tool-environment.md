@@ -120,6 +120,12 @@ on demand.
 than from a table of its own, `check_formal.sh` decides each solver through it,
 and `check-rust.sh` and `pg_tests.sh` precheck through it.
 
+Persistent self-hosted runners own their installed tools and local Cargo caches.
+Only GitHub-hosted jobs may use the Rust cache action: its post-save cleanup
+removes existing Cargo binaries and may mutate the persistent registry and
+credentials. Self-hosted jobs reuse their local caches, and the workflow
+fitness check enforces this boundary for every Rust cache invocation.
+
 ### 4. A stage checks its tools and its disk before it runs
 
 A gate stage verifies what it needs before doing anything long, so a missing tool

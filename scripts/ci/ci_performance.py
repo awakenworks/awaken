@@ -181,6 +181,12 @@ def artifact_policy_errors(workflow):
     common = {'target/test-timings/', 'target/cargo-timings/', exclusion}
     owners = {
         'Retain native build and cache observations': common,
+        'Retain stage core evidence': common,
+        'Retain stage formal-kani evidence': common,
+        'Retain stage formal-tla evidence': common,
+        'Retain stage cluster evidence': common,
+        'Retain stage frontend evidence': common | {'web/test-results/'},
+        'Retain stage e2e evidence': common,
         'Retain exact-SHA quality evidence': common | {'web/test-results/', 'scripts/ci/gate_record.json'},
     }
     errors = []
@@ -195,8 +201,18 @@ def artifact_policy_errors(workflow):
         actual = [path.strip() for path in actual]
         if set(actual) != expected or len(actual) != len(expected):
             errors.append(owner + ': retain raw evidence and exclude only benchmark debug payload')
-    for name in ('dependency_fetch', 'trusted_host_portability', 'full_quality'):
-        job = re.search(r'^  ' + name + r':\n(.*?)(?=^  [a-z_]+:|\Z)', workflow, re.MULTILINE | re.DOTALL)
+    for name in (
+        'dependency_fetch',
+        'trusted_host_portability',
+        'quality_core',
+        'quality_formal_kani',
+        'quality_formal_tla',
+        'quality_cluster',
+        'quality_frontend',
+        'quality_e2e',
+        'quality_gate_aggregate',
+    ):
+        job = re.search(r'^  ' + name + r':\n(.*?)(?=^  [a-z0-9_]+:|\Z)', workflow, re.MULTILINE | re.DOTALL)
         body = job[1] if job else ''
         begin = 'run: python3 scripts/ci/ci_performance.py begin --label ' + name + ' --github'
         finish = 'run: python3 scripts/ci/ci_performance.py finish --conclusion "${{ job.status }}"'
@@ -205,6 +221,20 @@ def artifact_policy_errors(workflow):
         terminal = re.search(r'^      - name: Finish build observations\n(.*?)(?=^      - |\Z)', body, re.MULTILINE | re.DOTALL)
         if not terminal or "if: always() && env.AWAKEN_BUILD_RUN_ID != ''" not in terminal[1]:
             errors.append(name + ': must retain failed/cancelled build observations')
+    # Failed/skipped quality never generates a successful aggregate artifact;
+    # reporting job timings must still run, while an absent artifact after a
+    # successful aggregate remains a real download failure.
+    summary = re.search(r"(?ms)^  performance_summary:\n(.*?)(?=^  \S|\Z)", workflow)
+    body = summary[1] if summary else ""
+    for label, condition in (
+        ("Download quality performance observations", "needs.quality_gate_aggregate.result == 'success'"),
+        ("Measure completed jobs including post-cache save steps", "always()"),
+        ("Retain workflow performance observations", "always()"),
+    ):
+        step = re.search(r"(?ms)^      - name: " + re.escape(label) +
+                         r"\n(.*?)(?=^      - |\Z)", body)
+        if not step or f"        if: {condition}" not in step[1].splitlines():
+            errors.append(f"{label}: must preserve outcome-aware performance reporting")
     return errors
 
 
@@ -225,13 +255,14 @@ def jobs_report(jobs, run_id, attempt, workflow_head):
     for job in jobs:
         if job['run_id'] != run_id or job['run_attempt'] != attempt or job['head_sha'] != workflow_head:
             raise ValueError('workflow jobs are from different source/run/attempt')
-        if job['name'] == 'performance_summary':
+        if job['name'] in ('performance_summary', 'Report / Workflow Performance'):
             continue  # This observer is still running, after the measured jobs.
         steps = [{'name': step['name'], 'conclusion': step['conclusion'],
-                  'seconds': seconds(step.get('started_at'), step.get('completed_at'))}
+                  'seconds': None if step['conclusion'] == 'skipped' else seconds(step.get('started_at'), step.get('completed_at'))}
                  for step in job['steps']]
         rows.append({'job': job['name'], 'status': job['status'], 'conclusion': job['conclusion'],
-                     'runner': job.get('runner_name'), 'seconds': seconds(job.get('started_at'), job.get('completed_at')),
+                     'runner': job.get('runner_name'),
+                     'seconds': None if job['conclusion'] == 'skipped' else seconds(job.get('started_at'), job.get('completed_at')),
                      'steps': steps, 'cache_steps': [step for step in steps if 'Rust dependency cache' in step['name']]})
     if not rows:
         raise ValueError('no measured workflow jobs')
@@ -938,7 +969,7 @@ def main():
                 workflow = record.get('workflow', {})
                 if (workflow.get('GITHUB_RUN_ID') == os.environ['GITHUB_RUN_ID']
                         and workflow.get('GITHUB_RUN_ATTEMPT') == os.environ['GITHUB_RUN_ATTEMPT']
-                        and workflow.get('GITHUB_JOB') == 'full_quality'):
+                        and workflow.get('GITHUB_JOB') == 'quality_gate_aggregate'):
                     candidates.append(record['run_id'])
             if len(candidates) > 1:
                 raise ValueError('multiple build runs claim this workflow job attempt')
@@ -1218,10 +1249,31 @@ class PerformanceTests(unittest.TestCase):
                 self.assertTrue(artifact_policy_errors(bad))
         # I14 every build job begins before work and always finalizes failures;
         # removing or conditionally skipping either boundary loses coverage.
-        for bad in (workflow.replace('begin --label full_quality --github', 'workflow', 1),
+        for bad in (workflow.replace('begin --label quality_gate_aggregate --github', 'workflow', 1),
                     workflow.replace('finish --conclusion "${{ job.status }}"', 'validate', 1),
                     workflow.replace("if: always() && env.AWAKEN_BUILD_RUN_ID != ''", 'if: success()', 1)):
             self.assertTrue(artifact_policy_errors(bad))
+
+    def test_performance_summary_download_requires_success_but_retains_failure_timings(self):
+        workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/quality.yml').read_text(encoding='utf-8')
+        self.assertEqual(artifact_policy_errors(workflow), [])
+        # S1 quality_gate_aggregate succeeds -> download required, missing artifact fails.
+        # S2 quality_gate_aggregate fails/skips -> no download, job timings still reported.
+        # S3 output reporting is always required regardless of aggregate verdict.
+        condition = "        if: needs.quality_gate_aggregate.result == 'success'\n"
+        for bad in (
+            workflow.replace(condition, "", 1),
+            workflow.replace(condition, "        if: always()\n", 1),
+            workflow.replace(condition, "        if: false\n", 1),
+            workflow.replace("      - name: Measure completed jobs including post-cache save steps\n"
+                             "        if: always()", "      - name: Measure completed jobs including post-cache save steps\n"
+                             "        if: success()", 1),
+            workflow.replace("      - name: Retain workflow performance observations\n"
+                             "        if: always()", "      - name: Retain workflow performance observations\n"
+                             "        if: success()", 1),
+        ):
+            self.assertTrue(any("outcome-aware performance reporting" in error
+                                for error in artifact_policy_errors(bad)))
 
     def test_exhausted_footprint_budget_reports_unavailable_size(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1258,6 +1310,9 @@ class PerformanceTests(unittest.TestCase):
         sample = job()
         sample.update(completed_at=None, conclusion=None, status='in_progress')
         self.assertIsNone(jobs_report([sample], 2, 3, 'head')[0]['seconds'])
+        skipped = job()
+        skipped.update(conclusion='skipped', started_at='2026-01-01T00:00:05Z', completed_at='2026-01-01T00:00:04Z')
+        self.assertIsNone(jobs_report([skipped], 2, 3, 'head')[0]['seconds'])
 
     def test_parallel_durations_are_not_added_into_wall_time(self):
         self.assertEqual(seconds('2026-01-01T00:00:00Z', '2026-01-01T00:00:05Z'), 5)

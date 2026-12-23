@@ -1466,6 +1466,29 @@ def self_test() -> int:
     # solver absent/undecidable/builtin retains3/3/0. No query can redefine Found.
     # These use the existing subprocess IO edge, never a fake Cargo/build tool.
     from unittest.mock import patch
+
+    # M17: each real gate calling the coverage or required Rust test adapter
+    # must declare its executable. For each gate/tool pair: present -> permit;
+    # absent -> refuse by name before compilation or test execution begins.
+    required_consumers = {
+        "cargo-llvm-cov": ("e2e",),
+        "cargo-nextest": ("rust", "formal", "reliability", "postgres",
+                          "kubernetes", "k3d", "sandbox"),
+    }
+    for name, consuming_gates in required_consumers.items():
+        for gate in consuming_gates:
+            selected = [tool for tool in tools_for(manifest, gate)
+                        if tool["name"] == name and tool["requirement"] == "required"]
+            if len(selected) != 1:
+                problems.append(f"M17 {gate} must declare required {name} once")
+                continue
+            fixture = {"tools": selected}
+            for status, expected in (("present", 0), ("absent", 1)):
+                with patch(__name__ + ".locate", return_value=Found(status)), \
+                        patch(__name__ + ".version_problem", return_value=None):
+                    if _quiet(lambda: command_require(fixture, gate)) != expected:
+                        problems.append(f"M17 {gate}/{name}/{status}: wrong admission verdict")
+
     fixture_tool = {
         "name": "fixture-version", "locate": "path", "gates": ["api"],
         "requirement": "required", "install": "original IO fixture",

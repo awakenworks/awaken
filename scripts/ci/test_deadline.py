@@ -116,12 +116,23 @@ exec(sys.argv[4])
                     cleanup_fixture_group(coordinate, process)
             self.assertIsNotNone(process.poll(), "R3 producer reaped")
             for pid in members.values():
-                stat = Path(f"/proc/{pid}/stat")
-                try:
-                    state = stat.read_text().split()[2]
-                except (FileNotFoundError, ProcessLookupError):
-                    state = None  # Reaping can retire /proc between lookup and read.
-                self.assertIn(state, (None, "Z"), "R3 no surviving fixture process")
+                self._assert_process_retired(pid, "R3 no surviving fixture process")
+
+    def _assert_process_retired(self, pid: int, message: str, *, timeout: float = 2.0) -> None:
+        """Verify a killed process has exited (/proc absent, Z zombie, or X dead)."""
+        stat = Path(f"/proc/{pid}/stat")
+        until = time.monotonic() + timeout
+        state = None
+        while True:
+            try:
+                raw = stat.read_text()
+                state = raw.rsplit(")", 1)[1].split()[0]
+            except (FileNotFoundError, ProcessLookupError, IndexError):
+                state = None  # Reaping can retire /proc between lookup and read.
+            if state in (None, "Z", "X") or time.monotonic() >= until:
+                break
+            time.sleep(0.01)
+        self.assertIn(state, (None, "Z", "X"), message)
 
     def test_fixture_cleanup_refuses_the_observer_group_before_any_signal(self):
         # F1 coordinate names the observer itself => refuse before signaling.
@@ -409,9 +420,7 @@ raise SystemExit(m.run(60,sys.argv[2:]))
                                 self.assertEqual(process.returncode, 128 + number, err)
                                 self.assertEqual(out.strip(), 'ready')
                                 for pid in members.values():
-                                    stat = Path(f'/proc/{pid}/stat')
-                                    self.assertTrue(not stat.exists() or stat.read_text().split()[2] == 'Z',
-                                                    'S1 no surviving live member')
+                                    self._assert_process_retired(pid, 'S1 no surviving live member')
                             finally:
                                 cleanup_fixture_group(coordinate, process)
 

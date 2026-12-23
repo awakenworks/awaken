@@ -307,7 +307,7 @@ def main() -> None:
     assert 'if [[ "${engine##*/}" == "docker" ]]' in sandbox_build
     assert (
         'run_with_deadline "$build_timeout_seconds" "$engine" build --load --platform linux/amd64 \\\n'
-        '      "${build_provenance_args[@]}" "$@"'
+        '      "${build_provenance_args[@]}" "${build_cache_args[@]}" "$@"'
         in sandbox_build
     )
     assert (

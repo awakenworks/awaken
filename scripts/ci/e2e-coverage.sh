@@ -166,7 +166,26 @@ case "$(uname -s)" in
     export LLVM_PROFILE_FILE="$CARGO_LLVM_COV_TARGET_DIR/awaken-%p-%12m.profraw"
     ;;
   *)
-    export RUSTFLAGS="${RUSTFLAGS:-} -C llvm-args=-runtime-counter-relocation"
+    # Exporting RUSTFLAGS overrides [target.*.rustflags] from ~/.cargo/config.toml,
+    # which would otherwise drop mold/lld and fall back to slow GNU ld when
+    # linking the ~700 MB instrumented E2E binaries. Preserve fast linking when
+    # clang and mold/lld are available on Linux x86_64.
+    extra_linker_flags=""
+    if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
+      case " ${RUSTFLAGS:-} " in
+        *"-fuse-ld="*) ;;
+        *)
+          if command -v clang >/dev/null 2>&1 && command -v mold >/dev/null 2>&1; then
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER:-clang}"
+            extra_linker_flags=" -C link-arg=-fuse-ld=mold"
+          elif command -v clang >/dev/null 2>&1 && command -v ld.lld >/dev/null 2>&1; then
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER:-clang}"
+            extra_linker_flags=" -C link-arg=-fuse-ld=lld"
+          fi
+          ;;
+      esac
+    fi
+    export RUSTFLAGS="${RUSTFLAGS:-}${extra_linker_flags} -C llvm-args=-runtime-counter-relocation"
     export LLVM_PROFILE_FILE="$CARGO_LLVM_COV_TARGET_DIR/awaken-%p-%12m%c.profraw"
     ;;
 esac
@@ -174,9 +193,16 @@ if [ "${AWAKEN_COVERAGE_RESUME:-0}" = "1" ]; then
   echo "RESUME coverage profiles and instrumented build cache"
 else
   cargo llvm-cov clean --workspace
+  # Clear any prebuilt E2E snapshot cache so deterministic_runner rebuilds
+  # matching instrumented executables inside CARGO_LLVM_COV_TARGET_DIR/debug.
+  rm -rf target/e2e-prebuilt
 fi
 
 python3 scripts/ci/check_node_dependencies.py
+# e2e/application_auth_e2e.mjs imports the built workspace TS packages directly;
+# ensure their dist/ outputs exist when the e2e group runs standalone without
+# the frontend group preceding it in the same checkout.
+pnpm --filter @awaken/server --filter @awaken/client-auth build
 pushd e2e >/dev/null
 
 run_coverage_suites() {

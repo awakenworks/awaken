@@ -17,6 +17,10 @@ source scripts/ci/_cargo_target.sh && awaken_configure_gate_temp "$PWD" || exit 
 
 groups=(static docs rust api contracts formal reliability postgres kubernetes k3d frontend e2e sandbox)
 requested_group=all
+selected_groups=()
+stage_receipt=""
+formal_scope=all
+formal_scope_seen=0
 # `--full-gate` is the scheduled entry point: every group, a log, and a summary.
 # `--record` additionally blesses scripts/ci/gate_record.json — but only after
 # the run below finds nothing failed, because a record written by a partial run
@@ -25,42 +29,90 @@ full_gate=0
 record_full_gate=0
 original_arguments=("$@")
 usage() {
-  echo "usage: scripts/ci/check-all.sh [--group <name>|--list-groups|--full-gate [--record]]" >&2
+  echo "usage: scripts/ci/check-all.sh [--group <name>|--groups <a,b,...>|--list-groups|--full-gate [--record]] [--formal-scope <all|kani|tla>] [--stage-receipt <path>]" >&2
   exit 2
 }
-case "${1:-}" in
-  "") ;;
-  --full-gate)
-    full_gate=1
-    shift
-    if [ "${1:-}" = "--record" ]; then
+is_valid_group() {
+  local candidate="$1" g
+  for g in "${groups[@]}"; do
+    [ "$candidate" = "$g" ] && return 0
+  done
+  return 1
+}
+group_selected() {
+  local candidate="$1" g
+  if [ "$requested_group" = all ]; then
+    return 0
+  fi
+  for g in "${selected_groups[@]}"; do
+    [ "$candidate" = "$g" ] && return 0
+  done
+  return 1
+}
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --full-gate)
+      full_gate=1
+      shift
+      ;;
+    --record)
+      [ "$full_gate" -eq 1 ] || usage
       record_full_gate=1
       shift
-    fi
-    [ "$#" -eq 0 ] || usage
-    ;;
-  --group)
-    requested_group="${2:-}"
-    if [ -z "$requested_group" ]; then
+      ;;
+    --group)
+      [ -n "${2:-}" ] || usage
+      [ "$requested_group" = all ] || usage
+      is_valid_group "$2" || { echo "unknown check group: $2" >&2; exit 2; }
+      requested_group="$2"
+      selected_groups=("$2")
+      shift 2
+      ;;
+    --groups)
+      [ -n "${2:-}" ] || usage
+      [ "$requested_group" = all ] || usage
+      IFS=, read -r -a raw_groups <<< "$2"
+      [ "${#raw_groups[@]}" -gt 0 ] || usage
+      declare -A seen_req=()
+      for g in "${raw_groups[@]}"; do
+        is_valid_group "$g" || { echo "unknown check group: $g" >&2; exit 2; }
+        [ -z "${seen_req[$g]:-}" ] || { echo "duplicate check group: $g" >&2; exit 2; }
+        seen_req["$g"]=1
+        selected_groups+=("$g")
+      done
+      requested_group="$2"
+      shift 2
+      ;;
+    --formal-scope)
+      if [ "$formal_scope_seen" -ne 0 ] || [ "$#" -lt 2 ] || { [ "$2" != all ] && [ "$2" != kani ] && [ "$2" != tla ]; }; then
+        usage
+      fi
+      formal_scope="$2"
+      formal_scope_seen=1
+      shift 2
+      ;;
+    --stage-receipt)
+      [ -n "${2:-}" ] || usage
+      stage_receipt="$2"
+      shift 2
+      ;;
+    --list-groups)
+      printf '%s\n' "${groups[@]}"
+      exit 0
+      ;;
+    *)
       usage
-    fi
-    valid=0
-    for group in "${groups[@]}"; do
-      [ "$requested_group" = "$group" ] && valid=1
-    done
-    if [ "$valid" -ne 1 ]; then
-      echo "unknown check group: $requested_group" >&2
-      exit 2
-    fi
-    ;;
-  --list-groups)
-    printf '%s\n' "${groups[@]}"
-    exit 0
-    ;;
-  *)
+      ;;
+  esac
+done
+if [ "$full_gate" -eq 1 ] && [ "$requested_group" != all ]; then
+  usage
+fi
+if [ "$formal_scope" != all ]; then
+  if [ "$full_gate" -eq 1 ] || [ "$requested_group" != formal ]; then
     usage
-    ;;
-esac
+  fi
+fi
 
 source scripts/ci/_build_observation.sh
 if [ "$full_gate" -eq 1 ]; then
@@ -237,7 +289,7 @@ run() {
   local group="$1" label="$2" started duration status code=0 kind=none; shift 2
   # Finish every admitted static check before a dependent group or receipt.
   [ "$group" = static ] || parallel_checks_drain
-  if [ "$requested_group" != all ] && [ "$requested_group" != "$group" ]; then
+  if ! group_selected "$group"; then
     return 0
   fi
   if ! precheck_group "$group"; then
@@ -355,6 +407,8 @@ run static "hook-glob generator self-test" python3 scripts/ci/generate_hooks.py 
 run static "hook-glob generation" python3 scripts/ci/generate_hooks.py --check
 run static "test-orchestration self-test" python3 scripts/ci/check_test_orchestration.py --self-test
 run static "test-orchestration" python3 scripts/ci/check_test_orchestration.py
+run static "quality stage aggregator self-test" python3 scripts/ci/aggregate_quality_stages.py --self-test
+run static "local fast-build env helper self-test" scripts/dev/fast-build-env.sh --self-test
 run static "affected Rust plan self-test" python3 scripts/ci/rust_test_plan.py --self-test
 run static "affected service plan self-test" python3 scripts/ci/service_test_plan.py --self-test
 run static "CI performance report self-test" python3 scripts/ci/ci_performance.py --self-test
@@ -498,7 +552,9 @@ run contracts "managed-sdk-oracle" pnpm --filter @awaken/managed-sdk-oracle chec
 # harness that restates its callee's body, and a free symbol standing in for a
 # fact production computes -- against the justified registry and the debts
 # tagged on harnesses, which may not outnumber those at the merge-base.
+if [ "$formal_scope" != kani ]; then
 run formal "proof-input-derivation" python3 scripts/ci/check_proof_input_derivation.py --require-complete --debt-ratchet
+fi
 # The Kani tier is the caller's: a pull request runs the pr tier, narrowed to
 # the packages its changes can alter (AWAKEN_FORMAL_TIER=pr with
 # AWAKEN_FORMAL_AFFECTED_BASE=<merge-base>); a push, a release and the
@@ -514,7 +570,13 @@ case "${AWAKEN_FORMAL_TIER:-full}" in
     ;;
   *) echo "AWAKEN_FORMAL_TIER must be full or pr, got ${AWAKEN_FORMAL_TIER}" >&2; exit 2 ;;
 esac
-run formal "formal" scripts/ci/check_formal.sh --require-tools "${formal_tier[@]}"
+formal_scope_args=()
+formal_check_label="formal"
+if [ "$formal_scope" != all ]; then
+  formal_scope_args=(--scope "$formal_scope")
+  formal_check_label="formal-$formal_scope"
+fi
+run formal "$formal_check_label" scripts/ci/check_formal.sh --require-tools "${formal_tier[@]}" "${formal_scope_args[@]}"
 # The service groups follow the formal tier's rule: a caller that knows its
 # merge-base narrows them to the suites its change can reach (the env var below);
 # --full-gate, a release and the scheduled run always run every suite.
@@ -532,7 +594,7 @@ run k3d "distributed-k3d" env AWAKEN_K3D_REQUIRED=1 e2e/k3d/distributed_control_
 run k3d "generic preallocated local PVCs" e2e/k3d/local_storage_e2e.sh
 run k3d "nats-wake-k3d" env AWAKEN_K3D_REQUIRED=1 e2e/k3d/nats_wake_e2e.sh 12
 run frontend "frontend" scripts/ci/check-frontend.sh --full
-if [ "$requested_group" = all ] || [ "$requested_group" = frontend ]; then
+if group_selected frontend; then
   run_frontend_browsers
 fi
 run e2e "deterministic-e2e" scripts/ci/e2e-coverage.sh
@@ -568,6 +630,30 @@ if [ "$full_gate" -eq 1 ]; then
 fi
 # Reached only when every group above passed, so this is the one place a record
 # can be written and the only run that is entitled to write one.
+if [ -n "$stage_receipt" ]; then
+  stage_groups_list=("${groups[@]}")
+  if [ "$requested_group" != all ]; then
+    stage_groups_list=("${selected_groups[@]}")
+  fi
+  mkdir -p "$(dirname "$stage_receipt")"
+  python3 - "$stage_receipt" "$gate_candidate_revision" "$timing_file" "$formal_scope" "${stage_groups_list[@]}" <<'PYRECEIPT'
+import json, pathlib, sys
+receipt_path, revision, timing_file, formal_scope, *stage_groups = sys.argv[1:]
+receipt = {
+    "schema_version": 1,
+    "revision": revision,
+    "groups": stage_groups,
+    "status": "passed",
+    "timing_file": timing_file,
+}
+if formal_scope != "all":
+    receipt["formal_scope"] = formal_scope
+pathlib.Path(receipt_path).write_text(
+    json.dumps(receipt, indent=2) + "\n",
+    encoding="utf-8",
+)
+PYRECEIPT
+fi
 if [ "$record_full_gate" -eq 1 ]; then
   python3 scripts/ci/check_gate_freshness.py --record --gates "${groups[*]}" \
     --expected-commit "$gate_candidate_revision" || exit 1
