@@ -110,11 +110,15 @@ def session_state_ownership_violations(sources: dict[str, str]) -> list[str]:
         )
 
     for relative, text in sources.items():
-        production = (
-            ""
-            if _is_test_module(relative)
-            else _crate_boundary_workspace.production_rust(text)
-        )
+        if _is_test_module(relative):
+            continue
+        in_mutation_root = relative.startswith(SESSION_MUTATION_ROOTS)
+        # Fast pre-filter: production_rust only strips comments and cfg(test),
+        # so a file outside SESSION_MUTATION_ROOTS whose raw text never mentions
+        # a retired Session state token cannot produce any violation.
+        if not in_mutation_root and not RETIRED_SESSION_STATE.search(text):
+            continue
+        production = _crate_boundary_workspace.production_rust(text)
         if RETIRED_SESSION_STATE.search(production):
             errors.append(
                 f"{relative}: retired one-dimensional Session state; use "
@@ -127,14 +131,13 @@ def session_state_ownership_violations(sources: dict[str, str]) -> list[str]:
             SESSION_EXECUTION_STATE_CONTRACT,
         ):
             continue
-        if relative.startswith(APPLICATION_ROOT) and (
-            MUTABLE_DTO_ESCAPE.search(_crate_boundary_workspace.rust_syntax(production))
-            or DIRECT_AGGREGATE_WRITE.search(_crate_boundary_workspace.rust_syntax(production))
-        ):
-            errors.append(
-                f"{relative}: writable Session DTO bypasses SessionAggregate; use a controlled command"
-            )
-        if relative.startswith(SESSION_MUTATION_ROOTS) and DIRECT_STATE_WRITE.search(production):
+        if relative.startswith(APPLICATION_ROOT):
+            syntax = _crate_boundary_workspace.rust_syntax(production)
+            if MUTABLE_DTO_ESCAPE.search(syntax) or DIRECT_AGGREGATE_WRITE.search(syntax):
+                errors.append(
+                    f"{relative}: writable Session DTO bypasses SessionAggregate; use a controlled command"
+                )
+        if in_mutation_root and DIRECT_STATE_WRITE.search(production):
             errors.append(
                 f"{relative}: direct Session state write outside the aggregate; use "
                 "PersistedSession transition methods through SessionApplication"

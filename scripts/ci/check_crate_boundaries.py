@@ -1684,23 +1684,45 @@ def main(fix: bool = False) -> int:
     selftest_composite_identity_is_stated()
     selftest_model_binding_producers_are_ratcheted()
     _crate_boundary_fix.selftest()
-    # One immutable metadata snapshot for these read-only consumers. Discovery
-    # stays fresh on the next invocation; no path/mtime or manifest cache.
+    # One immutable metadata + source snapshot for these read-only consumers.
+    # Preloading crate_sources before fork shares the parsed production corpus
+    # across all forked rule workers via copy-on-write, avoiding 5x redundant
+    # disk + regex scans. Discovery stays fresh on the next invocation.
     dependency_specs = tuple(dependency_fitness_specs())
     arch_specs = architecture_fitness_specs()
+    _architecture_ratchet.crate_sources(CRATES)
+    all_manifests = tuple(_crate_boundary_workspace.crate_manifests(CRATES))
+    all_members = frozenset(
+        _crate_boundary_workspace.package_name(_crate_boundary_workspace.load_manifest(path))
+        for path in all_manifests
+    )
+    dep_use_shards = 4 if _boundary_jobs() > 1 and len(all_manifests) >= 16 else 1
+    dep_use_rules = [
+        (_dependency_use_fitness.check_manifest_subset, (all_manifests[i::dep_use_shards], all_members))
+        for i in range(dep_use_shards)
+    ]
+    # Schedule heaviest rules first (LPT) so no straggler stalls the tail.
     rules = [
-        (_crate_boundary_workspace.check_crate_manifests_match_workspace, ()),
+        *dep_use_rules,
+        (_protocol_translation_fitness.check_all, (REPO_ROOT,)),
         (check_no_direct_transport_dependency, ()),
+        (_ownership_fence_fitness.check_all, (REPO_ROOT,)),
+        (_modularity_fitness.check_all, (CRATES,)),
+        (_single_owner_fitness.check_all, (CRATES,)),
+        (_coordinator_authority_fitness.check_all, (REPO_ROOT, CRATES)),
+        (_migration_fitness.check_all, (REPO_ROOT,)),
+        (_managed_protocol_boundary.check_session_admission_ownership, (REPO_ROOT,)),
+        (_cancel_safety_fitness.check_all, (REPO_ROOT, CRATES)),
+        (check_neutral_code_boundaries, ()),
+        (_service_data_ownership_fitness.check_all, (REPO_ROOT,)),
+        (_naming_fitness.check_all, (CRATES,)),
+        (_contract_map_fitness.check_all, (CRATES,)),
+        (_execution_ownership_fitness.check_all, (REPO_ROOT,)),
+        (_crate_boundary_workspace.check_crate_manifests_match_workspace, ()),
         (_crate_dependency_fitness.check_all, (dependency_specs,)),
         (_bounded_context_fitness.check_all, (dependency_specs,)),
         (_context_map_fitness.check_all, (dependency_specs, CRATES)),
         (_crate_separation_fitness.check_all, (CRATES,)),
-        (_dependency_use_fitness.check_all, (CRATES,)),
-        (_modularity_fitness.check_all, (CRATES,)),
-        (_single_owner_fitness.check_all, (CRATES,)),
-        (_contract_map_fitness.check_all, (CRATES,)),
-        (_naming_fitness.check_all, (CRATES,)),
-        (check_neutral_code_boundaries, ()),
         (check_builtin_tool_ownership, ()),
         (check_background_task_is_state_only, ()),
         (check_backend_configuration_is_opaque, ()),
@@ -1714,22 +1736,14 @@ def main(fix: bool = False) -> int:
         (check_model_binding_producers_are_ratcheted, ()),
         (_resource_plane_fitness.check_all, (REPO_ROOT, CRATES)),
         (_wire_closure_fitness.check_all, (REPO_ROOT, CRATES)),
-        (_cancel_safety_fitness.check_all, (REPO_ROOT, CRATES)),
         (_provider_env_fitness.check_all, (REPO_ROOT, CRATES)),
         (_realization_error_fitness.check_all, (REPO_ROOT,)),
         (_dispatch_boundary_fitness.check_all, ()),
-        (_protocol_translation_fitness.check_all, (REPO_ROOT,)),
         (_realization_permit_fitness.check_all, (REPO_ROOT,)),
-        (_ownership_fence_fitness.check_all, (REPO_ROOT,)),
         (_arch_fitness.check_all, (arch_specs,)),
-        (_coordinator_authority_fitness.check_all, (REPO_ROOT, CRATES)),
-        (_migration_fitness.check_all, (REPO_ROOT,)),
         (_session_effect_fitness.check_all, (REPO_ROOT,)),
         (_session_state_ownership_fitness.check_all, (REPO_ROOT,)),
-        (_service_data_ownership_fitness.check_all, (REPO_ROOT,)),
-        (_execution_ownership_fitness.check_all, (REPO_ROOT,)),
         (_managed_protocol_boundary.check_managed_route_inventory, (REPO_ROOT,)),
-        (_managed_protocol_boundary.check_session_admission_ownership, (REPO_ROOT,)),
         (_managed_protocol_boundary.check_projection_input_boundary, (REPO_ROOT,)),
     ]
     errors = _execute_measured_rules(rules)

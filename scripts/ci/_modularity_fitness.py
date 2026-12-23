@@ -96,6 +96,10 @@ def long_functions(files: dict[str, str]) -> dict[str, int]:
     """Per `file::function`: its length in lines, when above `MAX_FUNCTION_LINES` (the longest of a repeated name)."""
     found: dict[str, int] = {}
     for relative, text in files.items():
+        # rust_syntax preserves line breaks 1-for-1, so a file whose total
+        # newline count is <= MAX_FUNCTION_LINES cannot hold a long function.
+        if text.count("\n") <= MAX_FUNCTION_LINES:
+            continue
         # Blank string and character literals first: a `{` inside a literal
         # would otherwise leave the body unbalanced and the function unmeasured.
         source = _crate_boundary_workspace.rust_syntax(text)
@@ -208,14 +212,20 @@ def _record_or_move(subject: str, owner: str) -> str:
             f"otherwise move the code to the {owner} that owns it")
 
 
-def crate_measures(manifest_path: Path) -> dict:
-    root = manifest_path.parent / "src"
+def crate_measures(manifest_path: Path, *, preloaded_files: dict[Path, str] | None = None) -> dict:
+    root = (manifest_path.parent / "src").resolve()
     files: dict[str, str] = {}
-    for path in _crate_boundary_workspace.production_module_files([manifest_path]):
-        path = Path(path)
-        if root in path.parents:
-            relative = path.relative_to(root).as_posix()
-            files[relative] = _crate_boundary_workspace.production_rust(path.read_text(encoding="utf-8"))
+    if preloaded_files is not None:
+        for path, text in preloaded_files.items():
+            resolved = path.resolve()
+            if root in resolved.parents:
+                files[resolved.relative_to(root).as_posix()] = text
+    else:
+        for path in _crate_boundary_workspace.production_module_files([manifest_path]):
+            resolved = Path(path).resolve()
+            if root in resolved.parents:
+                relative = resolved.relative_to(root).as_posix()
+                files[relative] = _crate_boundary_workspace.production_rust(resolved.read_text(encoding="utf-8"))
     top = {_module_of(relative)[0] for relative in files if _module_of(relative)}
     manifest = _crate_boundary_workspace.load_manifest(manifest_path)
     layer = manifest.get("package", {}).get("metadata", {}).get("awaken", {}).get("layer", "")
@@ -430,8 +440,11 @@ def tightened(measures: dict[str, dict], baseline: dict, *, record: bool = False
 
 
 def workspace_measures(crates: Path) -> dict[str, dict]:
+    by_dir = {cs.directory: cs.files for cs in _architecture_ratchet.crate_sources(crates)}
     measures = {
-        _crate_boundary_workspace.package_name(_crate_boundary_workspace.load_manifest(path)): crate_measures(path)
+        _crate_boundary_workspace.package_name(_crate_boundary_workspace.load_manifest(path)): crate_measures(
+            path, preloaded_files=by_dir.get(path.parent)
+        )
         for path in _crate_boundary_workspace.crate_manifests(crates)
     }
     for measure in measures.values():

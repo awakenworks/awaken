@@ -28,7 +28,10 @@ is an error, and no mode writes one.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
+import multiprocessing
+import os
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -67,18 +70,35 @@ class CrateSource:
         return {path: _crate_boundary_workspace.rust_syntax(text) for path, text in self.files.items()}
 
 
+def _load_crate_source(manifest_path: Path) -> CrateSource:
+    manifest = _crate_boundary_workspace.load_manifest(manifest_path)
+    files = {
+        Path(path): _crate_boundary_workspace.production_rust(Path(path).read_text(encoding="utf-8"))
+        for path in sorted(_crate_boundary_workspace.production_module_files([manifest_path]))
+    }
+    return CrateSource(
+        _crate_boundary_workspace.package_name(manifest),
+        _crate_boundary_workspace._awaken_metadata(manifest),
+        manifest_path.parent,
+        files,
+    )
+
+
 @lru_cache(maxsize=4)
 def crate_sources(crates: Path) -> tuple[CrateSource, ...]:
-    found = []
-    for manifest_path in _crate_boundary_workspace.crate_manifests(crates):
-        manifest = _crate_boundary_workspace.load_manifest(manifest_path)
-        files = {
-            Path(path): _crate_boundary_workspace.production_rust(Path(path).read_text(encoding="utf-8"))
-            for path in sorted(_crate_boundary_workspace.production_module_files([manifest_path]))
-        }
-        found.append(CrateSource(_crate_boundary_workspace.package_name(manifest),
-                                 _crate_boundary_workspace._awaken_metadata(manifest), manifest_path.parent, files))
-    return tuple(found)
+    manifests = tuple(_crate_boundary_workspace.crate_manifests(crates))
+    use_pool = (
+        os.name == "posix"
+        and len(manifests) > 16
+        and os.environ.get("AWAKEN_INPUT_CLOSURE_CONFINEMENT") != "1"
+        and multiprocessing.current_process().name == "MainProcess"
+    )
+    if use_pool:
+        workers = min(8, max(2, (os.cpu_count() or 4) // 2))
+        ctx = multiprocessing.get_context("fork")
+        with concurrent.futures.ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
+            return tuple(pool.map(_load_crate_source, manifests))
+    return tuple(_load_crate_source(manifest_path) for manifest_path in manifests)
 
 
 def line_of(text: str, offset: int) -> int:

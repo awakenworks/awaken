@@ -87,9 +87,9 @@ def crate_uses(manifest_path: Path, members: frozenset[str]) -> tuple[list[Depen
     for dependency in _crate_boundary_workspace.dependency_declarations(manifest, include_build=False):
         if dependency.package in members:
             declared.setdefault(dependency.package, []).append(dependency)
-    rust = sorted(root.rglob("*.rs"))
-    in_source = [path for path in rust if path.relative_to(root).parts[0] in {"src", "build.rs"}]
-    in_tests = [path for path in rust if path.relative_to(root).parts[0] in {"tests", "benches", "examples"}]
+    metadata = manifest.get("package", {}).get("metadata", {}).get("awaken", {})
+    if not declared:
+        return [], frozenset(metadata.get("enables", ()))
     unresolved: list[str] = []
     # The module walker and the dependency search use the same projection.
     # Reuse it only within this crate and only for identical source text.
@@ -98,17 +98,26 @@ def crate_uses(manifest_path: Path, members: frozenset[str]) -> tuple[list[Depen
         [manifest_path], project=project, unresolved_includes=unresolved,
     )
     production = [project(path.read_text(encoding="utf-8")) for path in sorted(production_paths)]
-    # Preserve the whole-source test scan, and include custom Cargo roots and
-    # their external modules through the same canonical walker. A detached test
-    # mention can require a dev edge, but cannot justify a normal edge.
-    compiled_paths = _crate_boundary_workspace.production_module_files(
-        [manifest_path], project=_crate_boundary_workspace.rust_without_comments, include_test_targets=True,
-    )
-    whole = [path.read_text(encoding="utf-8")
-             for path in sorted({*in_source, *in_tests, *compiled_paths})]
     aliases = {dep.alias.replace("-", "_") for group in declared.values() for dep in group}
     production_names = _named_dependencies(production, aliases)
-    test_names = _named_dependencies(whole, aliases)
+    missing_aliases = aliases - production_names
+    if not missing_aliases:
+        # Every production source is part of the compiled/whole crate sources, so
+        # any alias already found in production is guaranteed to appear in whole.
+        test_names = production_names
+    else:
+        # Preserve the whole-source test scan, and include custom Cargo roots and
+        # their external modules through the same canonical walker. A detached test
+        # mention can require a dev edge, but cannot justify a normal edge.
+        rust = sorted(root.rglob("*.rs"))
+        in_source = [path for path in rust if path.relative_to(root).parts[0] in {"src", "build.rs"}]
+        in_tests = [path for path in rust if path.relative_to(root).parts[0] in {"tests", "benches", "examples"}]
+        compiled_paths = _crate_boundary_workspace.production_module_files(
+            [manifest_path], project=_crate_boundary_workspace.rust_without_comments, include_test_targets=True,
+        )
+        whole = [path.read_text(encoding="utf-8")
+                 for path in sorted({*in_source, *in_tests, *compiled_paths})]
+        test_names = production_names | _named_dependencies(whole, missing_aliases)
     feature_refs = {
         entry.removeprefix("dep:").split("/")[0].rstrip("?")
         for entries in manifest.get("features", {}).values()
@@ -126,18 +135,13 @@ def crate_uses(manifest_path: Path, members: frozenset[str]) -> tuple[list[Depen
         )
         for name, declarations in declared.items()
     ]
-    metadata = manifest.get("package", {}).get("metadata", {}).get("awaken", {})
     return uses, frozenset(metadata.get("enables", ()))
 
 
-def check_all(crates: Path) -> list[str]:
+def check_manifest_subset(manifests: tuple[Path, ...], members: frozenset[str]) -> list[str]:
     uses: list[DependencyUse] = []
     enables: dict[str, frozenset[str]] = {}
     errors: list[str] = []
-    manifests = _crate_boundary_workspace.crate_manifests(crates)
-    members = frozenset(
-        _crate_boundary_workspace.package_name(_crate_boundary_workspace.load_manifest(path)) for path in manifests
-    )
     for path in manifests:
         try:
             crate_use, listed = crate_uses(path, members)
@@ -148,6 +152,14 @@ def check_all(crates: Path) -> list[str]:
         if listed:
             enables[_crate_boundary_workspace.package_name(_crate_boundary_workspace.load_manifest(path))] = listed
     return errors + dependency_use_errors(uses, enables)
+
+
+def check_all(crates: Path) -> list[str]:
+    manifests = tuple(_crate_boundary_workspace.crate_manifests(crates))
+    members = frozenset(
+        _crate_boundary_workspace.package_name(_crate_boundary_workspace.load_manifest(path)) for path in manifests
+    )
+    return check_manifest_subset(manifests, members)
 
 
 def selftest() -> None:

@@ -259,21 +259,48 @@ def changed_sources(base: str) -> list[str]:
     ) - {""})
 
 
-def explain(changed: list[str], entry: str = GATE, modes: tuple[str, ...] = HOOK_MODES) -> list[str]:
-    """One line per changed path: why the gate counts it (or ignores it)."""
+EXPLAIN_IGNORED_SUMMARY_THRESHOLD = 10
+
+
+def _verbose_explain_requested(flag: bool, env: dict[str, str] | os._Environ[str] | None = None) -> bool:
+    if flag:
+        return True
+    environ = os.environ if env is None else env
+    return environ.get("AWAKEN_VERBOSE_EXPLAIN", "").strip().lower() in ("1", "true", "yes")
+
+
+def explain(
+    changed: list[str],
+    entry: str = GATE,
+    modes: tuple[str, ...] = HOOK_MODES,
+    *,
+    verbose: bool = False,
+) -> list[str]:
+    """Explain why each changed path counts, summarizing bulk ignored non-Rust paths."""
     rust = rust_inputs()
     gate, selector = gate_scripts(entry, modes), selector_scripts(entry)
-    lines = []
+    entries: list[tuple[str, bool]] = []
+    ignored_count = 0
     for path in changed:
         if path in selector:
-            why = "gate selector -> whole gate"
+            entries.append((f"explain: {path}: gate selector -> whole gate", False))
         elif path in gate:
-            why = "gate script -> the steps that run it"
+            entries.append((f"explain: {path}: gate script -> the steps that run it", False))
         elif any(generate_hooks.glob_matches(glob, path) for glob in rust):
-            why = "Rust build input -> owners and consumers (whole if unowned or a manifest)"
+            entries.append((
+                f"explain: {path}: Rust build input -> owners and consumers (whole if unowned or a manifest)",
+                False,
+            ))
         else:
-            why = "not a Rust gate input -> ignored"
-        lines.append(f"explain: {path}: {why}")
+            ignored_count += 1
+            entries.append((f"explain: {path}: not a Rust gate input -> ignored", True))
+    if verbose or ignored_count <= EXPLAIN_IGNORED_SUMMARY_THRESHOLD:
+        return [line for line, _ in entries]
+    lines = [line for line, ignored in entries if not ignored]
+    lines.append(
+        f"explain: {ignored_count} non-Rust paths ignored "
+        "(set AWAKEN_VERBOSE_EXPLAIN=1 or pass --verbose for full list)"
+    )
     return lines
 
 
@@ -901,6 +928,73 @@ else:
         with self.assertRaises(ValueError):
             affected_packages(metadata, ["crates/kernel/src/lib.rs"])
 
+    def test_explain_summarizes_bulk_ignored_paths_unless_verbose(self) -> None:
+        # Small ignored sets stay expanded; large ignored sets (>10) collapse
+        # to one summary line while preserving all Rust/gate per-file lines.
+        small_ignored = [f"docs/page-{i:02d}.md" for i in range(EXPLAIN_IGNORED_SUMMARY_THRESHOLD)]
+        small_changed = ["crates/kernel/src/lib.rs", *small_ignored]
+        small_lines = explain(small_changed)
+        self.assertEqual(len(small_lines), 1 + EXPLAIN_IGNORED_SUMMARY_THRESHOLD)
+        self.assertTrue(all("non-Rust paths ignored" not in line for line in small_lines))
+
+        many_ignored = [f"web/src/file-{i:02d}.ts" for i in range(EXPLAIN_IGNORED_SUMMARY_THRESHOLD + 5)]
+        mixed = ["crates/kernel/src/lib.rs", "scripts/ci/check_dependency_sources.py", *many_ignored]
+        summarized = explain(mixed)
+        self.assertEqual(len(summarized), 3)
+        self.assertIn("explain: crates/kernel/src/lib.rs: Rust build input", summarized[0])
+        self.assertIn("explain: scripts/ci/check_dependency_sources.py: gate script", summarized[1])
+        self.assertEqual(
+            summarized[2],
+            f"explain: {len(many_ignored)} non-Rust paths ignored "
+            "(set AWAKEN_VERBOSE_EXPLAIN=1 or pass --verbose for full list)",
+        )
+        # Ensure ci_performance.py's `^explain: (.+?): ` extractor never treats
+        # the summary line as a file path.
+        extracted = re.findall(r"^explain: (.+?): ", "\n".join(summarized), re.MULTILINE)
+        self.assertEqual(extracted, ["crates/kernel/src/lib.rs", "scripts/ci/check_dependency_sources.py"])
+
+        verbose_lines = explain(mixed, verbose=True)
+        self.assertEqual(len(verbose_lines), len(mixed))
+        self.assertEqual(
+            sum(1 for line in verbose_lines if line.endswith("not a Rust gate input -> ignored")),
+            len(many_ignored),
+        )
+
+    def test_gate_scope_explain_honors_verbose_flag_and_env(self) -> None:
+        ignored_count = EXPLAIN_IGNORED_SUMMARY_THRESHOLD + 3
+        changed = [f"docs/note-{i:02d}.md" for i in range(ignored_count)]
+        base_argv = [__file__, "--gate-scope", "--base", "HEAD", "--explain"]
+
+        def run_cli(argv: list[str], extra_env: dict[str, str] | None = None) -> tuple[int, str, str]:
+            out, err = io.StringIO(), io.StringIO()
+            env_patch = dict(os.environ)
+            env_patch.pop("AWAKEN_VERBOSE_EXPLAIN", None)
+            if extra_env:
+                env_patch.update(extra_env)
+            with mock.patch.dict(os.environ, env_patch, clear=True), \
+                    mock.patch.object(sys, "argv", argv), \
+                    mock.patch.dict(globals(), git_output=lambda *_args: b"a" * 40 + b"\n",
+                                    changed_sources=lambda _base: changed), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = main()
+            return rc, out.getvalue(), err.getvalue()
+
+        rc, out, err = run_cli(base_argv)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("scope=none", out)
+        self.assertIn(f"explain: {ignored_count} non-Rust paths ignored", err)
+        self.assertNotIn("docs/note-00.md", err)
+
+        rc, out, err = run_cli([*base_argv, "--verbose"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("explain: docs/note-00.md: not a Rust gate input -> ignored", err)
+        self.assertNotIn("non-Rust paths ignored", err)
+
+        rc, out, err = run_cli(base_argv, {"AWAKEN_VERBOSE_EXPLAIN": "1"})
+        self.assertEqual(rc, 0, err)
+        self.assertIn("explain: docs/note-00.md: not a Rust gate input -> ignored", err)
+        self.assertNotIn("non-Rust paths ignored", err)
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(allow_abbrev=False)
@@ -914,6 +1008,8 @@ def main() -> int:
     parser.add_argument("--gate-scope", action="store_true")
     parser.add_argument("--entry", default=GATE, help="gate script whose scope is planned (default check-rust.sh)")
     parser.add_argument("--explain", action="store_true", help="also print why each changed path counts (stderr)")
+    parser.add_argument("--verbose", action="store_true",
+                        help="print every ignored non-Rust path when --explain is set")
     parser.add_argument("--mode", choices=[mode.removeprefix("--") for mode in HOOK_MODES],
                         help="plan for one check-rust.sh hook mode, quick or push (default both)")
     args = parser.parse_args()
@@ -925,13 +1021,14 @@ def main() -> int:
         return 0
     if args.gate_scope:
         if not args.base or args.run or args.features or args.self_test or args.source_digest:
-            parser.error("--gate-scope takes only --base, --entry and --explain")
+            parser.error("--gate-scope takes only --base, --entry, --mode, --explain and --verbose")
         try:
             base = git_output("rev-parse", "--verify", "--end-of-options", args.base + "^{commit}").decode().strip()
             changed = changed_sources(base)
             modes = ("--" + args.mode,) if args.mode else HOOK_MODES
             if args.explain:
-                for line in explain(changed, args.entry, modes):
+                verbose_explain = _verbose_explain_requested(args.verbose)
+                for line in explain(changed, args.entry, modes, verbose=verbose_explain):
                     print(line, file=sys.stderr)
             if not any(generate_hooks.glob_matches(glob, path) for path in changed
                        for glob in (*rust_inputs(), *sorted(gate_scripts(args.entry, modes)))):
@@ -955,7 +1052,7 @@ def main() -> int:
             print(package)
         return 0
     if args.features or args.self_test or args.source_digest:
-        if args.base or args.run or sum((args.features, args.self_test, args.source_digest)) != 1:
+        if args.base or args.run or args.verbose or sum((args.features, args.self_test, args.source_digest)) != 1:
             parser.error("--features, --source-digest and --self-test are standalone modes")
         if args.source_digest:
             print(source_snapshot()[0])

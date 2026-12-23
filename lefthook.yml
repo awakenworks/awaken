@@ -200,15 +200,6 @@ commit-checks:
                   # <<< generated glob
                   tags: [read-only]
                   run: python3 scripts/ci/parallel_check.py --hook-label test-inventory --timeout 600 --read-only --shell 'python3 scripts/ci/check_test_inventory.py' --
-                # 3b'. A trait default that degrades silently, and a verification gate
-                #      that passes because its dependency was absent, are refused at commit
-                #      as well as in the full gate.
-                - name: degrading-defaults
-                  # >>> generated glob from check_degrading_defaults.py INPUT_GLOBS — do not edit
-                  glob: "{crates/**/*.rs,crates/**/Cargo.toml,scripts/ci/_architecture_ratchet.py,scripts/ci/_contract_map_fitness.py,scripts/ci/_crate_boundary_workspace.py,scripts/ci/_crate_dependency_fitness.py,scripts/ci/_naming_fitness.py,scripts/ci/_single_owner_fitness.py,scripts/ci/check_degrading_defaults.py,scripts/ci/check_fabricated_facts.py}"
-                  # <<< generated glob
-                  tags: [read-only]
-                  run: python3 scripts/ci/parallel_check.py --hook-label degrading-defaults --timeout 600 --read-only --shell 'python3 scripts/ci/check_degrading_defaults.py --self-test && python3 scripts/ci/check_degrading_defaults.py' --
                 # The existing release source validator inventories every tracked writer.
                 # Its declaration and pre-commit trigger cover that same repository corpus.
                 - name: sandbox-release-source
@@ -218,6 +209,12 @@ commit-checks:
                   # <<< generated glob
                   tags: [read-only]
                   run: python3 scripts/ci/parallel_check.py --hook-label sandbox-release-source --timeout 600 --read-only --shell 'python3 scripts/ci/check_sandbox_image_release.py' --
+                # Static contract for K3D product & sandbox images (including
+                # deploy/images/sandbox/build.sh and worker retirement budgets).
+                - name: k3d-product-image-contract
+                  tags: [read-only]
+                  glob: "{deploy/images/**,deploy/k3d/**,e2e/k3d/*_e2e.sh,e2e/acp_runtime_profiles.mjs,crates/apps/awaken-worker/src/lifecycle.rs}"
+                  run: python3 scripts/ci/parallel_check.py --hook-label k3d-product-image-contract --timeout 600 --read-only --shell 'python3 deploy/k3d/test_image_contract.py' --
                 # 3c. Build output is derived and grows without bound; a checkout is not and
                 #    must never be touched. This proves that distinction still holds before
                 #    anyone runs the reclaimer with --apply.
@@ -227,6 +224,18 @@ commit-checks:
                   # <<< generated glob
                   tags: [read-only]
                   run: python3 scripts/ci/parallel_check.py --hook-label reclaim-build-space --timeout 600 --read-only --shell 'python3 scripts/ci/reclaim_build_space.py --self-test' --
+                - name: runner-disk-guard
+                  # >>> generated glob from check_runner_disk.py INPUT_GLOBS — do not edit
+                  glob: "{scripts/ci/_atomic_record.py,scripts/ci/_stage_record.py,scripts/ci/_strict_unittest.py,scripts/ci/check_runner_disk.py,scripts/ci/test_check_runner_disk.py}"
+                  # <<< generated glob
+                  tags: [read-only]
+                  run: python3 scripts/ci/parallel_check.py --hook-label runner-disk-guard --timeout 600 --read-only --shell 'python3 scripts/ci/check_runner_disk.py --self-test' --
+                - name: push-scope
+                  # >>> generated glob from push_scope.py INPUT_GLOBS — do not edit
+                  glob: "{scripts/ci/_affected_replay.py,scripts/ci/_atomic_record.py,scripts/ci/_crate_boundary_workspace.py,scripts/ci/_crate_dependency_fitness.py,scripts/ci/_native_lefthook.py,scripts/ci/_native_shell.py,scripts/ci/_stage_record.py,scripts/ci/_strict_unittest.py,scripts/ci/_windows_job.py,scripts/ci/deadline.py,scripts/ci/formal_anchors.py,scripts/ci/formal_kani_options.py,scripts/ci/formal_plan.py,scripts/ci/formal_run_evidence.py,scripts/ci/formal_sources.py,scripts/ci/generate_hooks.py,scripts/ci/parallel_check.py,scripts/ci/push_scope.py,scripts/ci/test_push_scope.py}"
+                  # <<< generated glob
+                  tags: [read-only]
+                  run: python3 scripts/ci/parallel_check.py --hook-label push-scope --timeout 600 --read-only --shell 'python3 scripts/ci/push_scope.py --self-test' --
                 - name: ci-performance-policy
                   # >>> generated glob from ci_performance.py INPUT_GLOBS — do not edit
                   glob: "{.github/workflows/quality.yml,scripts/ci/_affected_replay.py,scripts/ci/_atomic_record.py,scripts/ci/_build_observation_fixture.py,scripts/ci/_crate_boundary_workspace.py,scripts/ci/_crate_dependency_fitness.py,scripts/ci/_native_lefthook.py,scripts/ci/_native_shell.py,scripts/ci/_native_test_launcher.py,scripts/ci/_stage_record.py,scripts/ci/_windows_job.py,scripts/ci/ci_performance.py,scripts/ci/crate_test.py,scripts/ci/deadline.py,scripts/ci/formal_anchors.py,scripts/ci/formal_kani_options.py,scripts/ci/formal_plan.py,scripts/ci/formal_run_evidence.py,scripts/ci/formal_sources.py,scripts/ci/generate_hooks.py,scripts/ci/parallel_check.py,scripts/ci/rust_test_plan.py}"
@@ -293,15 +302,6 @@ commit-checks:
                   # <<< generated glob
                   tags: [read-only]
                   run: python3 scripts/ci/parallel_check.py --hook-label dependency-gates --timeout 600 --read-only --shell 'python3 scripts/ci/check_dependency_gates.py --self-test && python3 scripts/ci/check_dependency_gates.py' --
-                # The Session acceptance ledger's gate tests drive the real workspace
-                # guards, impact planner and ledger validator with injected
-                # counter-examples; a change to what they read re-proves the refusals.
-                - name: session-acceptance-gates
-                  # >>> generated glob from test_session_acceptance.py INPUT_GLOBS — do not edit
-                  glob: "{.cargo/**,.gitattributes,Cargo.lock,Cargo.toml,crates/**/*.rs,crates/**/Cargo.toml,docs/design/session-execution-test-acceptance/**,e2e/**,examples/**,package.json,packages/managed-sdk-oracle/package.json,pnpm-lock.yaml,rust-toolchain.toml,scripts/ci/*.json,scripts/ci/*.mjs,scripts/ci/*.py,scripts/ci/*.sh}"
-                  # <<< generated glob
-                  tags: [read-only]
-                  run: python3 scripts/ci/parallel_check.py --hook-label session-acceptance-gates --timeout 600 --read-only --shell 'python3 scripts/ci/test_session_acceptance.py' --
                 # Run the live graph as well as the checker fixtures; fixtures alone
                 # cannot reject a newly introduced wait in a production test suite.
                 - name: test-orchestration
@@ -378,6 +378,30 @@ commit-checks:
                   # <<< generated glob
                   tags: [read-only]
                   run: python3 scripts/ci/parallel_check.py --hook-label gate-freshness --timeout 600 --read-only --shell 'python3 scripts/ci/check_gate_freshness.py --self-test' --
+                # 3b'. A trait default that degrades silently, and a verification gate
+                #      that passes because its dependency was absent, are refused at commit
+                #      as well as in the full gate.
+                - name: degrading-defaults
+                  # >>> generated glob from check_degrading_defaults.py INPUT_GLOBS — do not edit
+                  glob: "{crates/**/*.rs,crates/**/Cargo.toml,scripts/ci/_architecture_ratchet.py,scripts/ci/_contract_map_fitness.py,scripts/ci/_crate_boundary_workspace.py,scripts/ci/_crate_dependency_fitness.py,scripts/ci/_naming_fitness.py,scripts/ci/_single_owner_fitness.py,scripts/ci/check_degrading_defaults.py,scripts/ci/check_fabricated_facts.py}"
+                  # <<< generated glob
+                  tags: [read-only]
+                  run: python3 scripts/ci/parallel_check.py --hook-label degrading-defaults --timeout 600 --read-only --shell 'python3 scripts/ci/check_degrading_defaults.py --self-test && python3 scripts/ci/check_degrading_defaults.py' --
+          - name: read-only-lane-2-5
+            group:
+              piped: true
+              jobs:
+                # The Session acceptance ledger's gate tests drive the real workspace
+                # guards, impact planner and ledger validator with injected
+                # counter-examples; a change to what they read re-proves the refusals.
+                # Isolated in its own parallel lane so it overlaps crate-boundaries and
+                # lane-2-3/2-4 instead of extending lane-2-4's serial tail.
+                - name: session-acceptance-gates
+                  # >>> generated glob from test_session_acceptance.py INPUT_GLOBS — do not edit
+                  glob: "{.cargo/**,.gitattributes,Cargo.lock,Cargo.toml,crates/**/*.rs,crates/**/Cargo.toml,docs/design/session-execution-test-acceptance/**,e2e/**,examples/**,package.json,packages/managed-sdk-oracle/package.json,pnpm-lock.yaml,rust-toolchain.toml,scripts/ci/*.json,scripts/ci/*.mjs,scripts/ci/*.py,scripts/ci/*.sh}"
+                  # <<< generated glob
+                  tags: [read-only]
+                  run: python3 scripts/ci/parallel_check.py --hook-label session-acceptance-gates --timeout 600 --read-only --shell 'python3 scripts/ci/test_session_acceptance.py' --
 
     # 4. Rust checks are active as soon as a Cargo workspace exists.
     - name: rustfmt
@@ -674,30 +698,30 @@ push-qualification:
     # Keep push latency bounded. Full workspace tests, formal verification,
     # Postgres suites, and frontend tests/build remain explicit checks:
     #   scripts/ci/check-all.sh
-    # Both Cargo commands below scope their work to the commits since the
-    # origin/main merge-base (rust_test_plan.py gate_scope): unaffected graphs
-    # and snapshots are skipped with a "↷"/"0 of N" line, and any manifest,
-    # lockfile, gate script or unowned change keeps the whole run. They stay
-    # sequential, like pre-commit: two concurrent workspace builds exhaust a
-    # low-memory Windows host before either reports a useful diagnosis.
+    # Each domain enters through push_scope.py so irrelevant domains skip
+    # cleanly while root/workspace/CI config edits or unresolved bases always
+    # fail closed and run. Cargo commands also scope their work to the commits
+    # since the origin/main merge-base (rust_test_plan.py gate_scope), and stay
+    # sequential like pre-commit so concurrent workspace builds do not exhaust
+    # low-memory hosts.
     documentation:
-      run: python3 scripts/ci/_native_shell.py scripts/ci/check-docs.sh
+      run: python3 scripts/ci/push_scope.py --domain docs -- python3 scripts/ci/_native_shell.py scripts/ci/check-docs.sh
 
-    # --push is --quick (which already runs the workspace clippy, -D warnings)
-    # plus the CLI dev-feature union and the formal ledger checks: the ways main
-    # has gone red after a green pre-commit, refused before the push instead of
-    # at the full gate. Lints the commits already passed are fresh here.
+    # --push runs the complete workspace clippy (-D warnings) plus the CLI
+    # dev-feature union and the formal ledger checks: the ways main has gone
+    # red after a green pre-commit, refused before the push instead of at the
+    # full gate.
     rust-quick:
-      run: python3 scripts/ci/_native_shell.py scripts/ci/check-rust.sh --push
+      run: python3 scripts/ci/push_scope.py --domain rust -- python3 scripts/ci/_native_shell.py scripts/ci/check-rust.sh --push
 
     # Public snapshots are the review authority for contract/facade changes.
     # Run the existing fail-closed gate; do not duplicate its crate inventory,
     # tool pinning, or comparison policy in the hook.
     public-api:
-      run: python3 scripts/ci/_native_shell.py scripts/ci/check_public_api.sh --require-tools --affected-upstream
+      run: python3 scripts/ci/push_scope.py --domain public-api -- python3 scripts/ci/_native_shell.py scripts/ci/check_public_api.sh --require-tools --affected-upstream
 
     frontend-quick:
-      run: python3 scripts/ci/_native_shell.py scripts/ci/check-frontend.sh --quick
+      run: python3 scripts/ci/push_scope.py --domain frontend -- python3 scripts/ci/_native_shell.py scripts/ci/check-frontend.sh --quick
 
 # main stays linear and moves only from the integration worktree. That guard is
 # the standalone `reference-transaction` hook installed by

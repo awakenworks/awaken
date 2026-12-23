@@ -53,9 +53,11 @@ from __future__ import annotations
 
 import argparse
 import ast
+from concurrent.futures import ThreadPoolExecutor
 import difflib
 import functools
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -600,10 +602,15 @@ def hook_entry_errors(hooks: str) -> list[str]:
              if line.strip() and not line.lstrip().startswith("#")] if bridge else []
     qualification = re.search(r"(?ms)^push-qualification:\n(.*?)(?=^\S|\Z)", hooks)
     commands = re.findall(r"(?m)^      run: (.+)$", qualification.group(1)) if qualification else []
-    required = ["python3 scripts/ci/_native_shell.py " + command for command in (
-        "scripts/ci/check-docs.sh", "scripts/ci/check-rust.sh --push",
-        "scripts/ci/check_public_api.sh --require-tools --affected-upstream",
-        "scripts/ci/check-frontend.sh --quick")]
+    required = [
+        f"python3 scripts/ci/push_scope.py --domain {domain} -- python3 scripts/ci/_native_shell.py {command}"
+        for domain, command in (
+            ("docs", "scripts/ci/check-docs.sh"),
+            ("rust", "scripts/ci/check-rust.sh --push"),
+            ("public-api", "scripts/ci/check_public_api.sh --require-tools --affected-upstream"),
+            ("frontend", "scripts/ci/check-frontend.sh --quick"),
+        )
+    ]
     if (re.findall(r"(?m)^source_dir:\s*(\S+)\s*$", hooks) != ["scripts/ci"]
             or lines != ["scripts:", "qualify.sh:", "runner: python3 scripts/ci/_native_shell.py", "args: --qualify"]
             or len(re.findall(r"(?m)^push-qualification:$", hooks)) != 1 or commands != required):
@@ -1284,6 +1291,71 @@ def selftest() -> None:
         result = subprocess.run(script_test_argv(shlex.join([str(script), value])),
                                 cwd=ROOT, check=True, capture_output=True, text=True)
         assert result.stdout == value + "\n"
+    # Parallel run_script_tests() decision table:
+    # R1 AWAKEN_SCRIPT_TEST_JOBS > 1 runs independent commands concurrently,
+    #    preserves deterministic output order, and returns 0 when all pass.
+    # R2 AWAKEN_SCRIPT_TEST_JOBS=1 runs serially (max active == 1).
+    # R3 Any failing command returns 1, prints its exit code/output tail, and
+    #    emits the failure summary to stderr even under parallel execution.
+    import threading
+    from unittest import mock
+    items = [
+        ("python3 scripts/ci/a.py --self-test", "scripts/ci/a.py", ""),
+        ("python3 scripts/ci/b.py --self-test", "scripts/ci/b.py", ""),
+        ("python3 scripts/ci/covered.py --self-test", "scripts/ci/covered.py", "covered-job"),
+        ("python3 scripts/ci/c.py --self-test", "scripts/ci/c.py", ""),
+    ]
+    barrier = threading.Barrier(3, timeout=3.0)
+    def fake_parallel_run(argv, **_kwargs):
+        barrier.wait()
+        return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+    out, err = io.StringIO(), io.StringIO()
+    with mock.patch.dict(os.environ, {"AWAKEN_SCRIPT_TEST_JOBS": "3"}), \
+            mock.patch.dict(globals(), selected_script_tests=lambda _paths: items), \
+            mock.patch.object(subprocess, "run", side_effect=fake_parallel_run), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        assert run_script_tests(["scripts/ci/a.py"]) == 0, "R1 parallel pass"
+    lines = out.getvalue().splitlines()
+    assert lines[0].startswith("↷ python3 scripts/ci/covered.py --self-test"), lines
+    assert lines[1].startswith("✓ python3 scripts/ci/a.py --self-test"), lines
+    assert lines[2].startswith("✓ python3 scripts/ci/b.py --self-test"), lines
+    assert lines[3].startswith("✓ python3 scripts/ci/c.py --self-test"), lines
+
+    active, max_active = 0, 0
+    lock = threading.Lock()
+    def fake_serial_run(argv, **_kwargs):
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        try:
+            return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+        finally:
+            with lock:
+                active -= 1
+    out, err = io.StringIO(), io.StringIO()
+    with mock.patch.dict(os.environ, {"AWAKEN_SCRIPT_TEST_JOBS": "1"}), \
+            mock.patch.dict(globals(), selected_script_tests=lambda _paths: items), \
+            mock.patch.object(subprocess, "run", side_effect=fake_serial_run), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        assert run_script_tests(["scripts/ci/a.py"]) == 0, "R2 serial pass"
+    assert max_active == 1, f"R2 expected max_active=1, got {max_active}"
+
+    def fake_failing_run(argv, **_kwargs):
+        if any("b.py" in part for part in argv):
+            return subprocess.CompletedProcess(argv, 7, stdout="boom-out\n", stderr="boom-err\n")
+        return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+    out, err = io.StringIO(), io.StringIO()
+    with mock.patch.dict(os.environ, {"AWAKEN_SCRIPT_TEST_JOBS": "3"}), \
+            mock.patch.dict(globals(), selected_script_tests=lambda _paths: items), \
+            mock.patch.object(subprocess, "run", side_effect=fake_failing_run), \
+            contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        assert run_script_tests(["scripts/ci/a.py"]) == 1, "R3 parallel failure"
+    assert "✗ python3 scripts/ci/b.py --self-test (exit 7; tests scripts/ci/b.py)" in out.getvalue()
+    assert "boom-err" in out.getvalue()
+    assert "✓ python3 scripts/ci/a.py --self-test" in out.getvalue()
+    assert "✓ python3 scripts/ci/c.py --self-test" in out.getvalue()
+    assert "rule: a changed CI script's own tests run" in err.getvalue()
     print("generate_hooks self-test: generated globs follow their declarations")
 
 
@@ -1360,24 +1432,60 @@ def script_test_argv(command: str) -> list[str]:
     return args
 
 
+def script_test_jobs() -> int:
+    """Bounded worker count for concurrent read-only script tests."""
+    raw = (os.environ.get("AWAKEN_SCRIPT_TEST_JOBS") or "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+            if parsed >= 1:
+                return parsed
+        except ValueError:
+            pass
+    return max(1, min(6, os.cpu_count() or 1))
+
+
+def _execute_script_test(item: tuple[str, str]) -> tuple[str, str, int, str, str, float]:
+    import time
+    command, reason = item
+    started = time.monotonic()
+    result = subprocess.run(
+        script_test_argv(command),
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+    )
+    return command, reason, result.returncode, result.stdout, result.stderr, time.monotonic() - started
+
+
 def run_script_tests(paths: list[str]) -> int:
     """Run every selected test not already run by another pre-commit job."""
-    import time
-    failed = []
+    to_run: list[tuple[str, str]] = []
     for command, reason, covered in selected_script_tests(paths):
         if covered:
             print(f"↷ {command} (runs in pre-commit job {covered})", flush=True)
-            continue
-        started = time.monotonic()
-        result = subprocess.run(script_test_argv(command), cwd=ROOT, capture_output=True, text=True,
-                                stdin=subprocess.DEVNULL)
-        took = time.monotonic() - started
-        if result.returncode == 0:
+        else:
+            to_run.append((command, reason))
+
+    if not to_run:
+        return 0
+
+    max_workers = min(script_test_jobs(), len(to_run))
+    if max_workers <= 1:
+        outcomes = [_execute_script_test(item) for item in to_run]
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            outcomes = list(pool.map(_execute_script_test, to_run))
+
+    failed = []
+    for command, reason, returncode, stdout, stderr, took in outcomes:
+        if returncode == 0:
             print(f"✓ {command} ({took:.1f}s; tests {reason})", flush=True)
             continue
         failed.append(command)
-        print(f"✗ {command} (exit {result.returncode}; tests {reason})\n"
-              + "\n".join((result.stdout + result.stderr).splitlines()[-60:]))
+        print(f"✗ {command} (exit {returncode}; tests {reason})\n"
+              + "\n".join((stdout + stderr).splitlines()[-60:]), flush=True)
     if failed:
         print("\nrule: a changed CI script's own tests run on the commit that changes it\n"
               "fix: make the failing tests above pass; rerun one with the printed command", file=sys.stderr)

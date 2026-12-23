@@ -100,13 +100,15 @@ class BoundaryGateTests(unittest.TestCase):
                                     for error in errors), errors)
 
     def _contract_counts(self, edit) -> dict:
-        sources = list(_architecture_ratchet.crate_sources(_crate_boundary_workspace.CRATES))
+        sources = _architecture_ratchet.crate_sources(_crate_boundary_workspace.CRATES)
         edited = []
         for crate in sources:
-            files = dict(crate.files)
             if crate.name == "awaken-provisioning-contract":
+                files = dict(crate.files)
                 edit(crate.directory, files)
-            edited.append(_architecture_ratchet.CrateSource(crate.name, crate.metadata, crate.directory, files))
+                edited.append(_architecture_ratchet.CrateSource(crate.name, crate.metadata, crate.directory, files))
+            else:
+                edited.append(crate)
         counts, _places, _contracts = _contract_map_fitness.measure(tuple(edited), _crate_boundary_workspace.REPO_ROOT)
         return counts
 
