@@ -322,3 +322,67 @@ test('awaiting child baseline includes the same receipt primary settlement', asy
     });
   }
 });
+
+test('availablePortBlock honors bounded ranges without racing worker-pool sockets', async () => {
+  const net = await import('node:net');
+  const { availablePortBlock } = await import('./harness.mjs');
+  const range = { minPort: 20_600, maxPort: 20_900 };
+
+  await assert.rejects(availablePortBlock(20_900, range), RangeError);
+  await assert.rejects(availablePortBlock(20_600, { minPort: 20_650, maxPort: 20_900 }), RangeError);
+  await assert.rejects(availablePortBlock(20_600, { minPort: 20_900, maxPort: 20_900 }), RangeError);
+
+  const selected = await availablePortBlock(range.minPort, range);
+  assert.ok(selected >= range.minPort && selected < range.maxPort && selected % 100 === 0);
+
+  const blockers = [];
+  try {
+    for (let base = range.minPort; base < range.maxPort; base += 100) {
+      const server = net.createServer();
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(base, '127.0.0.1', resolve);
+      });
+      blockers.push(server);
+    }
+    await assert.rejects(
+      availablePortBlock(range.minPort, range),
+      /no available E2E port block in 20600\.\.20899/,
+    );
+  } finally {
+    await Promise.all(blockers.map((server) => new Promise((resolve) => server.close(resolve))));
+  }
+});
+
+test('distinctAvailablePorts reserves distinct loopback ports concurrently and releases them', async () => {
+  const net = await import('node:net');
+  const { distinctAvailablePorts } = await import('./harness.mjs');
+
+  for (const invalid of [0, -1, 1.5, Number.NaN, '3']) {
+    await assert.rejects(distinctAvailablePorts(invalid), RangeError);
+  }
+
+  const single = await distinctAvailablePorts(1);
+  assert.equal(single.length, 1);
+  assert.ok(Number.isInteger(single[0]) && single[0] > 0 && single[0] <= 65_535);
+
+  const ports = await distinctAvailablePorts(8);
+  assert.equal(ports.length, 8);
+  assert.equal(new Set(ports).size, 8, `expected 8 distinct ports, got ${JSON.stringify(ports)}`);
+
+  // Every returned port must be cleanly released so callers can bind immediately.
+  const bound = [];
+  try {
+    for (const port of ports) {
+      assert.ok(Number.isInteger(port) && port > 0 && port <= 65_535);
+      const listener = net.createServer();
+      await new Promise((resolve, reject) => {
+        listener.once('error', reject);
+        listener.listen(port, '127.0.0.1', resolve);
+      });
+      bound.push(listener);
+    }
+  } finally {
+    await Promise.all(bound.map((listener) => new Promise((resolve) => listener.close(resolve))));
+  }
+});

@@ -4471,7 +4471,10 @@ impl FaultingSessionRepository {
     async fn pause_at_create_boundary(&self, after_commit: bool) {
         let marker = self.create_crash_boundary.lock().unwrap().clone();
         if let Some((after, marker)) = marker.filter(|(after, _)| *after == after_commit) {
-            std::fs::write(marker, if after { "after" } else { "before" }).unwrap();
+            effect_counting_runtime::write_crash_marker_atomically(
+                &marker,
+                if after { b"after" } else { b"before" },
+            );
             std::future::pending::<()>().await;
         }
     }

@@ -7,11 +7,14 @@ import { fileURLToPath } from 'node:url';
 import {
   assertCanonicalPortOwnership,
   assignShard,
+  defaultDeterministicJobs,
   expandSuites,
   fileDigest,
+  formatBufferedLeafOutput,
   orderForConcurrency,
   parseJobs,
   parseShard,
+  partitionForConcurrency,
   prebuiltDirectory,
   prebuildFingerprint,
   preparedEnvironment,
@@ -296,7 +299,12 @@ test('reuses only a complete explicit prebuilt artifact set', () => {
 
 test('bounds E2E worker concurrency and schedules heavy orchestrators first', () => {
   const defaultJobs = parseJobs(undefined);
-  assert.ok(Number.isInteger(defaultJobs) && defaultJobs >= 2 && defaultJobs <= 4);
+  assert.ok(Number.isInteger(defaultJobs) && defaultJobs >= 2 && defaultJobs <= 6);
+  const gib = 1024 * 1024 * 1024;
+  assert.equal(defaultDeterministicJobs(32, 24 * gib), 6);
+  assert.equal(defaultDeterministicJobs(32, 14 * gib), 4);
+  assert.equal(defaultDeterministicJobs(32, 8 * gib), 2);
+  assert.equal(defaultDeterministicJobs(8, 32 * gib), 2);
   assert.equal(parseJobs('1'), 1);
   assert.equal(parseJobs('6'), 6);
   assert.throws(() => parseJobs('0'), /invalid --jobs/);
@@ -322,4 +330,82 @@ test('bounds E2E worker concurrency and schedules heavy orchestrators first', ()
       'node b.mjs',
     ],
   );
+});
+
+test('isolates harness lifecycle and multi-server endurance E2Es in a serial pass when parallel', () => {
+  const entries = [
+    { command: 'node harness_process_lifecycle_e2e.mjs', owner: 'test > pretest' },
+    { command: 'node a.mjs', owner: 'test' },
+    { command: 'npx tsx stage_change_coverage_e2e.ts', owner: 'test:runtime-stages' },
+    { command: 'node v1_release_candidate_coverage_e2e.mjs', owner: 'test:coverage-gaps' },
+    { command: 'node local_storage_data_ops_e2e.mjs', owner: 'test:coverage-gaps' },
+    { command: 'node b.mjs', owner: 'test' },
+  ];
+
+  const single = partitionForConcurrency(entries, 1);
+  assert.deepEqual(single.serial, []);
+  assert.deepEqual(
+    single.parallel.map((entry) => entry.command),
+    entries.map((entry) => entry.command),
+  );
+
+  const parallel = partitionForConcurrency(entries, 4);
+  assert.deepEqual(
+    parallel.serial.map((entry) => entry.command),
+    [
+      'node harness_process_lifecycle_e2e.mjs',
+      'node v1_release_candidate_coverage_e2e.mjs',
+      'node local_storage_data_ops_e2e.mjs',
+    ],
+  );
+  assert.deepEqual(
+    parallel.parallel.map((entry) => entry.command),
+    [
+      'npx tsx stage_change_coverage_e2e.ts',
+      'node a.mjs',
+      'node b.mjs',
+    ],
+  );
+});
+
+test('quiets passing buffered leaf output by default while keeping full diagnostics on failure or verbose opt-in', () => {
+  const header = '[e2e 3/20] node recovery_e2e.mjs';
+  const timing = { durationMs: 4250 };
+  const verboseLogs = 'INFO recovery line 1\nINFO recovery line 2\n';
+
+  const quietPass = formatBufferedLeafOutput(
+    header,
+    timing,
+    { status: 0, signal: null, output: verboseLogs },
+    { verbose: false },
+  );
+  assert.equal(quietPass, '[e2e 3/20] node recovery_e2e.mjs (4.3s) PASS\n');
+  assert.doesNotMatch(quietPass, /INFO recovery line/);
+
+  const verbosePass = formatBufferedLeafOutput(
+    header,
+    timing,
+    { status: 0, signal: null, output: verboseLogs },
+    { verbose: true },
+  );
+  assert.match(verbosePass, /\[e2e 3\/20\] node recovery_e2e\.mjs \(4\.3s\) PASS/);
+  assert.match(verbosePass, /INFO recovery line 1/);
+
+  const failedExit = formatBufferedLeafOutput(
+    header,
+    timing,
+    { status: 1, signal: null, output: `${verboseLogs}AssertionError: mismatch\n` },
+    { verbose: false },
+  );
+  assert.match(failedExit, /FAIL \(status=1\)/);
+  assert.match(failedExit, /AssertionError: mismatch/);
+
+  const failedSignal = formatBufferedLeafOutput(
+    header,
+    timing,
+    { status: null, signal: 'SIGKILL', output: 'OOM killed\n' },
+    { verbose: false },
+  );
+  assert.match(failedSignal, /FAIL \(status=SIGKILL\)/);
+  assert.match(failedSignal, /OOM killed/);
 });

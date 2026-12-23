@@ -1004,7 +1004,7 @@ for (const recursiveEnabled of [true, false]) {
     await selectAgentModel(page, model);
     await saveAgentDraft(page);
     await expect(page).toHaveURL(new RegExp(`/agents/${specialist}\\?parent=${primary}$`));
-    await page.getByRole("button", { name: "Publish", exact: false }).first().click();
+    await page.getByRole("button", { name: "Publish", exact: true }).click();
     const modal = page.getByRole("dialog");
     await expect(modal.getByRole("heading", { name: "Publish changes?" })).toBeVisible();
     await expect(modal.getByText("Execution plan", { exact: true })).toBeVisible();
@@ -2418,7 +2418,7 @@ test("author an agent, publish when runnable, and see the truthful outcome", asy
   // Publish opens a confirm modal previewing the config diff; confirm inside it.
   await page.getByRole("button", { name: "Publish", exact: true }).click();
   const publishPreview = page.getByRole("heading", { name: /Publish changes|发布改动/ });
-  const canPublish = await publishPreview.waitFor({ state: "visible", timeout: 2_000 })
+  const canPublish = await publishPreview.waitFor({ state: "visible", timeout: 10_000 })
     .then(() => true)
     .catch(() => false);
   if (canPublish) {

@@ -2,7 +2,7 @@
 //!
 //! `std::process::Command` and the Workdir provider intentionally do not use a
 //! command shell or PATHEXT expansion. The E2E therefore compiles this tiny
-//! dependency-free JSON-RPC peer as both `gemini.exe` and `npx.exe`.
+//! dependency-free JSON-RPC peer as `gemini.exe`, `npx.exe`, and `codex.exe`.
 
 use std::io::{self, BufRead, Write};
 
@@ -25,10 +25,23 @@ fn prefix(value: &str) -> &str {
 
 fn main() -> io::Result<()> {
     let executable = std::env::current_exe()?;
-    let codex = executable
+    let stem = executable
         .file_stem()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("npx"));
+        .unwrap_or_default();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if stem.eq_ignore_ascii_case("codex") {
+        if args.iter().any(|arg| arg == "--version") {
+            println!("codex-cli 0.179.0");
+            return Ok(());
+        }
+        if args.len() >= 2 && args[0] == "login" && args[1] == "status" {
+            eprintln!("Not logged in");
+            std::process::exit(1);
+        }
+        std::process::exit(1);
+    }
+    let codex = stem.eq_ignore_ascii_case("npx");
     let session = if codex {
         "codex-session"
     } else {

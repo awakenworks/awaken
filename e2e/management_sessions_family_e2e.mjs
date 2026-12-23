@@ -340,6 +340,15 @@ async function main() {
       assert.equal(session.type, 'session');
       pass('beta.sessions.create -> BetaManagedAgentsSession');
 
+      // Authoring updates (title/metadata/tools) require Idle or unstarted
+      // Preparing. On a Worker-placed `env_default` Session, background
+      // run-free preparation can claim the realization lease between create
+      // and later U2/U3/U6 writes, flipping the root to NotIdle and advancing
+      // its ETag. Establish the Idle precondition through one exact initial
+      // Run before the root update table.
+      await settleIdleRun(session.id, 'prepare this Session',
+        'the exact initial Run establishes idle before Session updates');
+
       // -- update + list -----------------------------------------------------
       const updated = await client.beta.sessions.update(session.id, {
         title: 'my session',
@@ -402,11 +411,7 @@ async function main() {
       // -- mid-session agent update gate ------------------------------------
       // Only tools and MCP servers are mutable. Arrays are full replacements;
       // model/system/skills are rejected instead of being silently ignored.
-      // U5/U7 and this first tools update share the same idle precondition.
-      // Create 200 and root metadata writes do not prove it: the original
-      // accepted User Event must complete before changing Agent execution.
-      await settleIdleRun(session.id, 'prepare this Session',
-        'the exact initial Run establishes idle before Agent updates');
+      // The Session is already Idle from the initial Run established above.
       const clearedTools = await client.beta.sessions.update(session.id, {
         agent: { tools: [] },
         betas: BETAS,

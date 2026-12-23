@@ -17,6 +17,24 @@ use awaken_session_execution_contract::{
     SessionRunReservation,
 };
 
+/// Publish a `CrashProcess` sync marker atomically so the parent's
+/// `marker.exists()` poll cannot send `SIGKILL` after `O_CREAT` created an
+/// empty file but before its bytes were written.
+pub(crate) fn write_crash_marker_atomically(marker: &std::path::Path, bytes: &[u8]) {
+    let file_name = marker
+        .file_name()
+        .expect("crash marker must have a file name")
+        .to_string_lossy();
+    let tmp = marker.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&tmp).expect("create temp crash marker");
+        file.write_all(bytes).expect("write temp crash marker");
+        file.sync_all().expect("sync temp crash marker");
+    }
+    std::fs::rename(&tmp, marker).expect("publish crash marker atomically");
+}
+
 /// Snapshot of every counted effect. Equality of two snapshots is the
 /// "zero additional effect" oracle.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -465,7 +483,7 @@ impl awaken_session_execution_contract::RealizationEffects for EffectCountingRun
             .push((previous, desired, bindings.clone()));
         let hang = self.hang_apply_marker.lock().unwrap().clone();
         if let Some(marker) = hang {
-            std::fs::write(marker, desired.to_string()).unwrap();
+            write_crash_marker_atomically(&marker, desired.to_string().as_bytes());
             std::future::pending::<()>().await;
         }
         if let Some(failing) = self.fail_apply_binding.lock().unwrap().clone()

@@ -468,7 +468,7 @@ async function exerciseDirectMatrix() {
         BETAS,
         DISPATCH_DATABASE,
         `${runtime}: retained unknown ACP attempt`,
-        { cancellationRequested: true, expectedAttempt: activeAttempt },
+        { cancellationRequested: true, expectedAttempt: activeAttempt, holdMs: 2_500 },
       );
       const afterActive = retained.events.slice(before.length);
       assert.ok(

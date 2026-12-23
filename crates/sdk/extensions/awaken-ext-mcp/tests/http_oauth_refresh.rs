@@ -211,9 +211,16 @@ async fn unreachable_token_endpoint_surfaces_the_challenge() {
         .await;
     });
 
+    // Bind and release an ephemeral loopback port rather than port 1: WSL2
+    // mirrored networking with Windows Firewall silently drops SYN to port 1
+    // (30s timeout) instead of returning immediate ECONNREFUSED.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+
     let refresher = Arc::new(OAuthRefresher {
         // A closed port: the grant fails, refresh returns None.
-        token_endpoint: "http://127.0.0.1:1/oauth/token".to_string(),
+        token_endpoint: format!("http://{closed_addr}/oauth/token"),
         refresh_token: "rt".to_string(),
         client_id: "c".to_string(),
         seen: Mutex::new(Vec::new()),

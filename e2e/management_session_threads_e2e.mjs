@@ -122,7 +122,23 @@ async function main() {
     // T2a C1&&!C2=>observe; T2b C1+C2=>E1+E2.
     const committedUsage = sessionEvents.find((event) => event.type === 'session.usage')?.usage;
     assert.ok(committedUsage, 'the complete Run owns a committed usage snapshot');
-    assert.deepEqual(thread.usage, committedUsage, 'primary Thread list projects exact committed usage');
+    assert.equal(
+      typeof committedUsage.active_seconds,
+      'number',
+      'session.usage carries Session-interval active_seconds',
+    );
+    assert.ok(
+      committedUsage.active_seconds >= 0,
+      'session.usage active_seconds is non-negative',
+    );
+    // `thread.usage` projects Thread-scoped committed token/tool accounting;
+    // `active_seconds` is Session-runtime-interval scoped and stays 0 on Threads
+    // even when a slow Run crosses a 1-second wall-clock boundary.
+    assert.deepEqual(
+      thread.usage,
+      { ...committedUsage, active_seconds: 0 },
+      'primary Thread list projects exact committed usage',
+    );
     const retrievedThread = await client.beta.sessions.threads.retrieve(thread.id, {
       session_id: session.id,
       betas: BETAS,

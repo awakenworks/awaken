@@ -767,51 +767,71 @@ export async function waitForRetainedUnknownExecution(
   betas,
   dispatchDatabase,
   description,
-  { cancellationRequested = false, expectedAttempt } = {},
+  { cancellationRequested = false, expectedAttempt, holdMs = 0 } = {},
 ) {
   // Shared retained-unknown oracle for Native and ACP durable attempts.
   // Causes: C1=accepted input has no applied Dispatch settlement; C2=committed
   // Indeterminate Thread boundary; C3=occupied physical slot; C4=optional
-  // explicit cancellation intent; C5=an earlier attempt was observed. Effects:
+  // explicit cancellation intent; C5=an earlier attempt was observed; C6=optional
+  // persistence window `holdMs` after first match. Effects:
   // E1=input stays accepted/unprocessed;
   // E2=terminal unknown is public but aggregate Idle is withheld; E3=the exact
   // slot remains fenced; E4=C4 remains durable; E5=C5 retains the exact owner,
-  // epoch and optional Sandbox binding. U1=C1+C2+C3, U2=U1+C4, U3=U2+C5.
-  return waitForValue(
-    async () => {
-      const [session, events] = await Promise.all([
-        client.beta.sessions.retrieve(sessionId, { betas }),
-        (async () => {
-          const listed = [];
-          for await (const event of client.beta.sessions.events.list(sessionId, { betas })) {
-            listed.push(event);
-          }
-          return listed;
-        })(),
-      ]);
-      const dispatch = readActiveDispatchAttempt(dispatchDatabase, sessionId);
-      return { session, events, dispatch };
-    },
-    ({ session, events, dispatch }) => {
-      const inputIndex = events.findIndex((event) => event.id === inputReceiptId);
-      if (inputIndex < 0 || events[inputIndex].processed_at !== null) return false;
-      const suffix = events.slice(inputIndex + 1);
-      return session.status === 'running'
-        && suffix.some((event) => event.type === 'session.error'
-          && event.error?.retry_status?.type === 'terminal'
-          && /execution result is unknown/iu.test(event.error?.message ?? ''))
-        && suffix.some((event) => event.type === 'session.thread_status_idle')
-        && !suffix.some((event) => event.type === 'session.status_idle')
-        && dispatch !== null
-        && (expectedAttempt === undefined
-          || (dispatch.active_attempt_owner === expectedAttempt.active_attempt_owner
-            && dispatch.active_attempt_epoch === expectedAttempt.active_attempt_epoch
-            && dispatch.sandbox === expectedAttempt.sandbox))
-        && (!cancellationRequested || Number(dispatch.cancel_requested) === 1);
-    },
+  // epoch and optional Sandbox binding; E6=when holdMs > 0, re-observing after
+  // holdMs confirms no late reap/worker tick settled the occupied slot.
+  // U1=C1+C2+C3, U2=U1+C4, U3=U2+C5, U4=U3+C6.
+  const observe = async () => {
+    const [session, events] = await Promise.all([
+      client.beta.sessions.retrieve(sessionId, { betas }),
+      (async () => {
+        const listed = [];
+        for await (const event of client.beta.sessions.events.list(sessionId, { betas })) {
+          listed.push(event);
+        }
+        return listed;
+      })(),
+    ]);
+    const dispatch = readActiveDispatchAttempt(dispatchDatabase, sessionId);
+    return { session, events, dispatch };
+  };
+  const matches = ({ session, events, dispatch }) => {
+    const inputIndex = events.findIndex((event) => event.id === inputReceiptId);
+    if (inputIndex < 0 || events[inputIndex].processed_at !== null) return false;
+    const suffix = events.slice(inputIndex + 1);
+    return session.status === 'running'
+      && suffix.some((event) => event.type === 'session.error'
+        && event.error?.retry_status?.type === 'terminal'
+        && /execution result is unknown/iu.test(event.error?.message ?? ''))
+      && suffix.some((event) => event.type === 'session.thread_status_idle')
+      && !suffix.some((event) => event.type === 'session.status_idle')
+      && dispatch !== null
+      && (expectedAttempt === undefined
+        || (dispatch.active_attempt_owner === expectedAttempt.active_attempt_owner
+          && dispatch.active_attempt_epoch === expectedAttempt.active_attempt_epoch
+          && dispatch.sandbox === expectedAttempt.sandbox))
+      && (!cancellationRequested || Number(dispatch.cancel_requested) === 1);
+  };
+  const observed = await waitForValue(
+    observe,
+    matches,
     description,
     { timeoutMs: 30_000, pollMs: 25 },
   );
+  if (holdMs > 0) {
+    await new Promise((resolve) => setTimeout(resolve, holdMs));
+    const held = await observe();
+    if (!matches(held)) {
+      throw new Error(
+        `${description}: retained-unknown invariant regressed after ${holdMs}ms hold: ${JSON.stringify({
+          sessionStatus: held.session?.status,
+          dispatch: held.dispatch,
+          tailEventTypes: held.events.slice(-6).map((event) => event.type),
+        })}`,
+      );
+    }
+    return held;
+  }
+  return observed;
 }
 
 // Canonical receipt-scoped observation for asynchronous Managed Event batches.
@@ -1560,11 +1580,21 @@ function waitForServer(server, port) {
 // Default scenarios use offsets within one 100-port block. Probe every member
 // using the same socket owner as explicit callers, rather than trusting PID
 // modulo uniqueness. A later bind race still fails the owned-child readiness gate.
-export async function availablePortBlock(preferred) {
-  if (!Number.isInteger(preferred) || preferred < 20_000 || preferred >= 30_000
+export async function availablePortBlock(
+  preferred,
+  { minPort = 20_000, maxPort = 30_000 } = {},
+) {
+  if (!Number.isInteger(minPort) || !Number.isInteger(maxPort)
+      || minPort < 100 || maxPort > 65_500 || minPort >= maxPort
+      || minPort % 100 !== 0 || maxPort % 100 !== 0) {
+    throw new RangeError('invalid E2E port block range');
+  }
+  if (!Number.isInteger(preferred) || preferred < minPort || preferred >= maxPort
       || preferred % 100 !== 0) throw new RangeError('invalid E2E port block');
-  for (let index = 0; index < 100; index += 1) {
-    const base = 20_000 + ((preferred - 20_000 + index * 100) % 10_000);
+  const span = maxPort - minPort;
+  const blockCount = span / 100;
+  for (let index = 0; index < blockCount; index += 1) {
+    const base = minPort + ((preferred - minPort + index * 100) % span);
     let free = true;
     for (let offset = 0; offset < 100; offset += 1) {
       if (await availablePort(base + offset) !== base + offset) {
@@ -1574,7 +1604,7 @@ export async function availablePortBlock(preferred) {
     }
     if (free) return base;
   }
-  throw new Error('no available E2E port block in 20000..29999');
+  throw new Error(`no available E2E port block in ${minPort}..${maxPort - 1}`);
 }
 
 export async function availablePort(preferred) {
@@ -1593,6 +1623,33 @@ export async function availablePort(preferred) {
   } catch (error) {
     if (error?.code !== 'EADDRINUSE') throw error;
     return tryListen(0);
+  }
+}
+
+// Reserve `count` loopback ephemeral ports concurrently before releasing all
+// probe sockets so the kernel cannot hand the same port back to consecutive
+// `availablePort(0)` calls.
+export async function distinctAvailablePorts(count) {
+  if (!Number.isInteger(count) || count < 1) {
+    throw new RangeError('distinctAvailablePorts requires a positive integer count');
+  }
+  const servers = [];
+  const ports = [];
+  try {
+    for (let index = 0; index < count; index += 1) {
+      const reservation = net.createServer();
+      await new Promise((resolve, reject) => {
+        reservation.once('error', reject);
+        reservation.listen(0, '127.0.0.1', resolve);
+      });
+      servers.push(reservation);
+      ports.push(reservation.address().port);
+    }
+    return ports;
+  } finally {
+    await Promise.all(
+      servers.map((reservation) => new Promise((resolve) => reservation.close(() => resolve()))),
+    );
   }
 }
 

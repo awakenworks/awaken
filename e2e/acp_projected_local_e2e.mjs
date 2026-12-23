@@ -115,6 +115,37 @@ lines.on('line', (line) => {
 }
 
 function installCodexAdapterFixture() {
+  fs.mkdirSync(BIN_DIR, { recursive: true });
+  if (process.platform === 'win32') {
+    const gemini = path.join(BIN_DIR, 'gemini.exe');
+    const codex = path.join(BIN_DIR, 'codex.exe');
+    if (fs.existsSync(gemini)) {
+      fs.copyFileSync(gemini, codex);
+    } else {
+      execFileSync('rustc', [
+        '--edition=2024',
+        path.join(ROOT, 'e2e', 'fixtures', 'acp_projected_windows_fixture.rs'),
+        '-o', codex,
+      ]);
+    }
+  } else {
+    const codexCli = path.join(BIN_DIR, 'codex');
+    // Self-contained host discovery fixture for `codex`: satisfies catalog
+    // version (>= 0.146.0) and login-status probes on clean runners while
+    // keeping the ACP protocol boundary on the pinned adapter fixture below.
+    fs.writeFileSync(codexCli, `#!/usr/bin/env node
+if (process.argv.includes('--version')) {
+  console.log('codex-cli 0.179.0');
+  process.exit(0);
+}
+if (process.argv[2] === 'login' && process.argv[3] === 'status') {
+  console.error('Not logged in');
+  process.exit(1);
+}
+process.exit(1);
+`);
+    fs.chmodSync(codexCli, 0o755);
+  }
   const prefix = path.join(STORAGE, 'acp-wrappers', 'codex');
   const packageName = '@agentclientprotocol/codex-acp';
   const version = '1.10.0';
@@ -426,10 +457,10 @@ async function main() {
     assert.ok(!reply.includes(os.homedir()), 'the CLI never receives the operator home');
 
     await stop(server);
-    // Pre-provision the exact pinned adapter revision so this deterministic
-    // scenario never depends on npm/network or the operator's Codex adapter.
-    // Host discovery still uses the installed Codex CLI identity, while the
-    // fixture owns only the ACP protocol boundary exercised below.
+    // Pre-provision both the PATH-local `codex` discovery fixture and the
+    // exact pinned adapter revision so this deterministic scenario never
+    // depends on npm/network or a host-installed Codex CLI, while keeping the
+    // ACP protocol boundary on the adapter fixture exercised below.
     installCodexAdapterFixture();
     server = start(binary, 'codex');
     await ready(server);

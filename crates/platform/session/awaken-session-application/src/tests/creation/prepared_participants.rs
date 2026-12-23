@@ -532,7 +532,10 @@ async fn crash_child() -> bool {
     if mode == "after" {
         child.prepare(CRASH_SESSION).await;
     }
-    std::fs::write(std::env::var(CRASH_MARKER).unwrap(), mode.as_bytes()).unwrap();
+    super::super::effect_counting_runtime::write_crash_marker_atomically(
+        std::path::Path::new(&std::env::var(CRASH_MARKER).unwrap()),
+        mode.as_bytes(),
+    );
     std::future::pending::<()>().await;
     true
 }

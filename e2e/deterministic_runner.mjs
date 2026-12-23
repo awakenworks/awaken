@@ -396,7 +396,33 @@ function argumentValue(name) {
   return process.argv[index + 1];
 }
 
-export function parseJobs(value, defaultJobs = Math.min(3, Math.max(2, Math.floor((os.availableParallelism?.() ?? 4) / 8)))) {
+function availableMemoryBytes(meminfoPath = process.env.AWAKEN_E2E_MEMINFO_PATH || '/proc/meminfo') {
+  if (process.platform === 'linux' || process.env.AWAKEN_E2E_MEMINFO_PATH) {
+    try {
+      const content = fs.readFileSync(meminfoPath, 'utf8');
+      const match = /^MemAvailable:\s+(\d+)\s+kB/mu.exec(content);
+      if (match) return Number.parseInt(match[1], 10) * 1024;
+    } catch {
+      // Fall back to os.freemem() when meminfo is unavailable.
+    }
+  }
+  return os.freemem();
+}
+
+export function defaultDeterministicJobs(
+  cpus = os.availableParallelism?.() ?? 4,
+  availBytes = availableMemoryBytes(),
+) {
+  const cpuCap = Math.min(6, Math.max(2, Math.floor(cpus / 4)));
+  const gib = 1024 * 1024 * 1024;
+  // Reserve 6 GiB host headroom and ~2 GiB per concurrent E2E worker process tree.
+  const memCap = availBytes <= 10 * gib
+    ? 2
+    : Math.max(2, Math.floor((availBytes - 6 * gib) / (2 * gib)));
+  return Math.max(2, Math.min(cpuCap, memCap));
+}
+
+export function parseJobs(value, defaultJobs = defaultDeterministicJobs()) {
   if (value === undefined || value === null || String(value).trim() === '') return defaultJobs;
   const trimmed = String(value).trim();
   if (!/^[1-9]\d*$/u.test(trimmed)) {
@@ -410,6 +436,13 @@ export function parseJobs(value, defaultJobs = Math.min(3, Math.max(2, Math.floo
 }
 
 const HEAVY_ORCHESTRATOR_PATTERN = /(?:stage_change_coverage_e2e\.ts|run_managed_sdk_anchor_behavior_owners\.mjs)/u;
+// Harness lifecycle self-tests probe process-wide default port blocks
+// (20000..29999) when E2E_PORT is unset; multi-server endurance tests
+// (`v1_release_candidate_coverage_e2e.mjs`, `local_storage_data_ops_e2e.mjs`)
+// each spin up 6-8 Rust server/worker processes with tight worker heartbeat
+// proof windows. Run them serially so they neither collide on default port
+// blocks nor starve worker heartbeats under parallel WSL2 CPU contention.
+const SERIAL_PREPASS_PATTERN = /(?:^|\s)node\s+(?:harness_process_lifecycle_e2e|v1_release_candidate_coverage_e2e|local_storage_data_ops_e2e)\.mjs(?:\s|$)/u;
 
 export function orderForConcurrency(entries, jobs) {
   if (jobs <= 1) return entries;
@@ -420,6 +453,29 @@ export function orderForConcurrency(entries, jobs) {
     else regular.push(entry);
   }
   return [...heavy, ...regular];
+}
+
+export function partitionForConcurrency(entries, jobs) {
+  if (jobs <= 1) return { serial: [], parallel: entries };
+  const serial = [];
+  const concurrent = [];
+  for (const entry of entries) {
+    if (SERIAL_PREPASS_PATTERN.test(entry.command)) serial.push(entry);
+    else concurrent.push(entry);
+  }
+  return { serial, parallel: orderForConcurrency(concurrent, jobs) };
+}
+
+export function formatBufferedLeafOutput(header, timing, result, { verbose = false } = {}) {
+  const durationSeconds = (timing.durationMs / 1000).toFixed(1);
+  const passed = result.status === 0 && result.signal == null;
+  if (passed && !verbose) {
+    return `${header} (${durationSeconds}s) PASS\n`;
+  }
+  if (passed) {
+    return `\n${header} (${durationSeconds}s) PASS\n${result.output}`;
+  }
+  return `\n${header} (${durationSeconds}s) FAIL (status=${result.status ?? result.signal})\n${result.output}`;
 }
 
 function runLeafCommand(command, env, buffered) {
@@ -499,78 +555,91 @@ export async function runMain() {
   }
 
   const jobs = parseJobs(argumentValue('--jobs') ?? process.env.AWAKEN_E2E_JOBS);
-  const scheduled = orderForConcurrency(selected, jobs);
+  const { serial, parallel } = partitionForConcurrency(selected, jobs);
+  const totalScheduled = serial.length + parallel.length;
   const buffered = jobs > 1;
-  console.log(`deterministic E2E shard ${shardLabel}: ${scheduled.length}/${commands.length} commands (jobs=${jobs})`);
+  const verbose = process.env.AWAKEN_E2E_VERBOSE === '1';
+  console.log(`deterministic E2E shard ${shardLabel}: ${totalScheduled}/${commands.length} commands (jobs=${jobs})`);
 
-  let nextIndex = 0;
   let firstError = null;
   const baseTmp = environment.TMPDIR || os.tmpdir();
-  const workerCount = Math.min(jobs, Math.max(1, scheduled.length));
+  const workerCount = Math.min(jobs, Math.max(1, parallel.length));
   // Keep worker port blocks disjoint inside 24000..29999 (below Linux's
   // 32768..60999 ephemeral range and away from harness_process_lifecycle's
   // 20000 / 23117 fixtures) so concurrent leaves and nested SDK anchors never
   // race on harness.mjs's 100-slot pid%100 fallback.
   const workerPortStride = workerCount <= 6 ? 1_000 : Math.floor(6_000 / workerCount);
+  const executeEntry = async (entry, displayIndex, workerId, workerPortBase) => {
+    const header = `[e2e ${displayIndex + 1}/${totalScheduled}] ${entry.command}`;
+    if (!buffered) console.log(`\n${header}`);
+    const started = performance.now();
+    let leafTmp = null;
+    let leafEnv = environment;
+    if (buffered) {
+      leafEnv = {
+        ...environment,
+        E2E_PORT: String(workerPortBase),
+        E2E_WORKER_PORT: String(workerPortBase + 50),
+        // Bound nested concurrency inside heavy orchestrators so total
+        // simultaneous Rust/Postgres servers stay well below CPU-starvation
+        // thresholds for timing-sensitive recovery assertions.
+        AWAKEN_STAGE_E2E_JOBS: environment.AWAKEN_STAGE_E2E_JOBS ?? '2',
+        AWAKEN_SDK_ANCHOR_JOBS: environment.AWAKEN_SDK_ANCHOR_JOBS ?? '2',
+      };
+      if (process.platform !== 'win32') {
+        leafTmp = fs.mkdtempSync(path.join(baseTmp, `awaken-e2e-w${workerId}-`));
+        leafEnv.TMPDIR = leafTmp;
+      }
+    }
+    try {
+      const result = await runLeafCommand(entry.command, leafEnv, buffered);
+      const timing = {
+        command: entry.command,
+        owner: entry.owner,
+        durationMs: Math.round(performance.now() - started),
+        status: result.status,
+        signal: result.signal,
+      };
+      report.commands.push(timing);
+      writeTimings(timingFile, report);
+      if (buffered) {
+        process.stdout.write(formatBufferedLeafOutput(header, timing, result, { verbose }));
+      }
+      if (result.status !== 0) {
+        throw new Error(`${entry.command} failed with status ${result.status ?? result.signal}`);
+      }
+    } finally {
+      if (leafTmp) {
+        fs.rmSync(leafTmp, { recursive: true, force: true });
+      }
+    }
+  };
+
+  for (let index = 0; index < serial.length; index += 1) {
+    await executeEntry(serial[index], index, 'serial', 24_000);
+  }
+
+  let nextIndex = 0;
   const runWorker = async (workerId) => {
     const workerPortBase = 24_000 + workerId * workerPortStride;
     while (firstError === null) {
       const index = nextIndex;
-      if (index >= scheduled.length) return;
+      if (index >= parallel.length) return;
       nextIndex += 1;
-      const entry = scheduled[index];
-      const header = `[e2e ${index + 1}/${scheduled.length}] ${entry.command}`;
-      if (!buffered) console.log(`\n${header}`);
-      const started = performance.now();
-      let leafTmp = null;
-      let leafEnv = environment;
-      if (buffered) {
-        leafEnv = {
-          ...environment,
-          E2E_PORT: String(workerPortBase),
-          E2E_WORKER_PORT: String(workerPortBase + 50),
-          // Bound nested concurrency inside heavy orchestrators so total
-          // simultaneous Rust/Postgres servers stay well below CPU-starvation
-          // thresholds for timing-sensitive recovery assertions.
-          AWAKEN_STAGE_E2E_JOBS: environment.AWAKEN_STAGE_E2E_JOBS ?? '2',
-          AWAKEN_SDK_ANCHOR_JOBS: environment.AWAKEN_SDK_ANCHOR_JOBS ?? '2',
-        };
-        if (process.platform !== 'win32') {
-          leafTmp = fs.mkdtempSync(path.join(baseTmp, `awaken-e2e-w${workerId}-`));
-          leafEnv.TMPDIR = leafTmp;
-        }
-      }
       try {
-        const result = await runLeafCommand(entry.command, leafEnv, buffered);
-        const timing = {
-          command: entry.command,
-          owner: entry.owner,
-          durationMs: Math.round(performance.now() - started),
-          status: result.status,
-          signal: result.signal,
-        };
-        report.commands.push(timing);
-        writeTimings(timingFile, report);
-        if (buffered) {
-          process.stdout.write(`\n${header} (${(timing.durationMs / 1000).toFixed(1)}s)\n${result.output}`);
-        }
-        if (result.status !== 0) {
-          throw new Error(`${entry.command} failed with status ${result.status ?? result.signal}`);
-        }
+        await executeEntry(parallel[index], serial.length + index, workerId, workerPortBase);
       } catch (error) {
         if (firstError === null) {
           firstError = error instanceof Error ? error : new Error(String(error));
         }
         return;
-      } finally {
-        if (leafTmp) {
-          fs.rmSync(leafTmp, { recursive: true, force: true });
-        }
       }
     }
   };
 
-  await Promise.all(Array.from({ length: workerCount }, (_unused, workerId) => runWorker(workerId)));
+  if (parallel.length > 0) {
+    await Promise.all(Array.from({ length: workerCount }, (_unused, workerId) => runWorker(workerId)));
+  }
   if (firstError) throw firstError;
   report.completedAt = new Date().toISOString();
   writeTimings(timingFile, report);

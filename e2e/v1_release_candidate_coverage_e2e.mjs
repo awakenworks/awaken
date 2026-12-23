@@ -21,10 +21,10 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import Anthropic from '@anthropic-ai/sdk';
 import { automatedAllInOneArgs } from './awaken_cli_args.mjs';
 import {
-  availablePort,
   cleanupFixtureTree,
   dbFilePath,
   deploymentEnv,
+  distinctAvailablePorts,
   ensureProductionBuilt,
   hardKillServer,
   managedWorkspaceClient,
@@ -476,13 +476,7 @@ async function sendAndWaitIdle(client, sessionId, text, label, timeoutMs = 60_00
 }
 
 async function main() {
-  const PORT_A = await availablePort();
-  const PORT_B = await availablePort();
-  const PORT_C = await availablePort();
-  const PORT_D = await availablePort();
-  const PORT_E = await availablePort();
-  const PORT_F = await availablePort();
-  const PORT_DUP = await availablePort();
+  const [PORT_A, PORT_B, PORT_C, PORT_D, PORT_E, PORT_F, PORT_DUP] = await distinctAvailablePorts(7);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'awaken-v1-rc-cov-'));
   const dataA = path.join(tmp, 'data-a');
   const dataB = path.join(tmp, 'data-b');

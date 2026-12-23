@@ -4,7 +4,7 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { cargoExecutable, WORKER_BIN_ENV, requirePrebuiltExecutable } from '../cargo_binary.mjs';
-import { availablePort, dbFilePath, hardKillServer, stopServer, runCleanupSteps, waitForValue } from '../harness.mjs';
+import { dbFilePath, distinctAvailablePorts, hardKillServer, stopServer, runCleanupSteps, waitForValue } from '../harness.mjs';
 import { withoutControlAuthority } from '../process_environment.mjs';
 import { sqliteRows } from '../sqlite.mjs';
 import { installHostResourceFixture } from './trusted_host_resources.mjs';
@@ -54,9 +54,7 @@ export async function prepareStandaloneHostWorker({ root, temp, productDirectory
   assert.ok(supervisor !== 'systemd' || providerCredentials, 'systemd requires the frozen Provider bundle');
   const workerId = `resource-${runtime}-worker`;
   const workerData = path.join(temp, 'standalone worker');
-  const internalPort = await availablePort(0);
-  const tlsPort = await availablePort(0);
-  const adminPort = await availablePort(0);
+  const [internalPort, tlsPort, adminPort] = await distinctAvailablePorts(3);
   const identity = createTlsIdentityFixture(path.join(temp, 'tls'), {
     caCommonName: 'Awaken standalone resource fixture', serverCommonName: '127.0.0.1',
     subjectAltNames: ['IP:127.0.0.1'],

@@ -643,7 +643,8 @@ fn v1_cli_subcommands_validate_score_export_and_compare_end_to_end() {
     std::fs::write(&obs_path, format!("{jsonl}\n")).unwrap();
 
     let bin = std::env::var("CARGO_BIN_EXE_awaken-eval")
-        .expect("CARGO_BIN_EXE_awaken-eval must be set during cargo test");
+        .or_else(|_| std::env::var("NEXTEST_BIN_EXE_awaken-eval"))
+        .expect("CARGO_BIN_EXE_awaken-eval or NEXTEST_BIN_EXE_awaken-eval must be set during test");
     let validate = Command::new(&bin)
         .args(["v1-suite-validate", suite_path.to_str().unwrap()])
         .output()

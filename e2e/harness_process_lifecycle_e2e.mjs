@@ -196,25 +196,44 @@ async function main() {
   for (const invalid of [19_900, 30_000, 20_001, NaN]) {
     await assert.rejects(availablePortBlock(invalid), RangeError, 'B4');
   }
+  for (const [preferred, range] of [
+    [20_500, { minPort: 20_000, maxPort: 20_500 }],
+    [20_000, { minPort: 20_050, maxPort: 20_500 }],
+    [20_000, { minPort: 21_000, maxPort: 21_000 }],
+  ]) {
+    await assert.rejects(availablePortBlock(preferred, range), RangeError, 'B4 range');
+  }
 
-  // B5 all blocks have at least one occupied socket => bounded exhaustion,
-  // never an unprobed fallback. Real listeners remain owned by this test; any
-  // preexisting EADDRINUSE already supplies that block's obstruction.
+  // B5 all blocks in the probed range have at least one occupied socket =>
+  // bounded exhaustion, never an unprobed fallback. Probe a disjoint subrange
+  // outside deterministic_runner's 24000..29999 worker pool and hold one
+  // test-owned listener per block so sibling socket teardown cannot race B5.
+  const b5Range = { minPort: 20_000, maxPort: 20_500 };
   const blockers = [];
   try {
-    for (let base = 20_000; base < 30_000; base += 100) {
-      const owner = net.createServer();
-      try {
-        await new Promise((resolve, reject) => {
-          owner.once('error', reject);
-          owner.listen(base, '127.0.0.1', resolve);
-        });
-        blockers.push(owner);
-      } catch (error) {
-        assert.equal(error.code, 'EADDRINUSE');
+    for (let base = b5Range.minPort; base < b5Range.maxPort; base += 100) {
+      let blocked = false;
+      for (let offset = 0; offset < 100; offset += 1) {
+        const owner = net.createServer();
+        try {
+          await new Promise((resolve, reject) => {
+            owner.once('error', reject);
+            owner.listen(base + offset, '127.0.0.1', resolve);
+          });
+          blockers.push(owner);
+          blocked = true;
+          break;
+        } catch (error) {
+          assert.equal(error.code, 'EADDRINUSE');
+        }
       }
+      assert.equal(blocked, true, `B5 failed to bind a blocker in block ${base}`);
     }
-    await assert.rejects(availablePortBlock(block), /no available E2E port block/, 'B5');
+    await assert.rejects(
+      availablePortBlock(b5Range.minPort, b5Range),
+      /no available E2E port block in 20000\.\.20499/,
+      'B5',
+    );
   } finally {
     await Promise.all(blockers.map(owner => new Promise(resolve => owner.close(resolve))));
   }

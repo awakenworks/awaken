@@ -64,7 +64,7 @@ try {
   const openedRes = spawnSync(
     ensureProductionBuilt(),
     ['console', '--config', path.join(dir, 'e2e-home/.awaken/config.toml'), '--path=/w/default/overview'],
-    { env: { ...inherited, PATH: `${fakeOpenBin}:${inherited.PATH ?? ''}` }, encoding: 'utf8' },
+    { env: { ...inherited, DISPLAY: inherited.DISPLAY || ':0', PATH: `${fakeOpenBin}:${inherited.PATH ?? ''}` }, encoding: 'utf8' },
   );
   assert.equal(openedRes.status, 0, `R2b open-browser console failed: ${openedRes.stderr}`);
   assert.ok(openedRes.stdout.includes('Opened Awaken'), `R2b expected Opened Awaken message: ${openedRes.stdout}`);
