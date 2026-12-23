@@ -16,6 +16,44 @@ use tokio::sync::Notify;
 #[cfg(feature = "durable")]
 use tokio_util::sync::CancellationToken;
 
+/// Maximum buffered NATS shard hints per Coordinator instance before oldest hints
+/// are dropped (hints are best-effort; durable polling retains authority).
+#[cfg(feature = "nats")]
+const NATS_WAKE_QUEUE_CAPACITY: usize = 256;
+
+/// Shared bounded shard-hint queue fed by one background NATS queue-group
+/// subscriber task so concurrent `wait_shard()` callers never hold an async
+/// mutex across network `.await` calls.
+#[cfg(feature = "nats")]
+struct NatsShardMailbox {
+    pending: awaken_sync::LeafLock<std::collections::VecDeque<Option<u8>>>,
+    notify: Notify,
+}
+
+#[cfg(feature = "nats")]
+impl NatsShardMailbox {
+    fn new() -> Self {
+        Self {
+            pending: awaken_sync::LeafLock::new(std::collections::VecDeque::new()),
+            notify: Notify::new(),
+        }
+    }
+
+    fn push(&self, shard: Option<u8>) {
+        let mut queue = self.pending.lock();
+        if queue.len() >= NATS_WAKE_QUEUE_CAPACITY {
+            let _ = queue.pop_front();
+        }
+        queue.push_back(shard);
+        drop(queue);
+        self.notify.notify_one();
+    }
+
+    fn try_pop(&self) -> Option<Option<u8>> {
+        self.pending.lock().pop_front()
+    }
+}
+
 /// NATS-backed wake signal: publishes and awaits an empty message on a subject,
 /// fanning the hint across a node fleet. Core NATS (not JetStream) — these are
 /// fire-and-forget hints, exactly the at-most-once semantics a hint allows.
@@ -23,7 +61,9 @@ use tokio_util::sync::CancellationToken;
 pub struct NatsWakeSignal {
     client: async_nats::Client,
     subject: String,
-    queue: tokio::sync::Mutex<Option<async_nats::Subscriber>>,
+    mailbox: Arc<NatsShardMailbox>,
+    reader_started: tokio::sync::OnceCell<()>,
+    shutdown: CancellationToken,
 }
 
 #[cfg(feature = "nats")]
@@ -36,8 +76,97 @@ impl NatsWakeSignal {
         Ok(Self {
             client,
             subject: subject.into(),
-            queue: tokio::sync::Mutex::new(None),
+            mailbox: Arc::new(NatsShardMailbox::new()),
+            reader_started: tokio::sync::OnceCell::new(),
+            shutdown: CancellationToken::new(),
         })
+    }
+
+    async fn ensure_shard_reader(&self) {
+        let _ = self
+            .reader_started
+            .get_or_init(|| async {
+                let client = self.client.clone();
+                let subject = self.subject.clone();
+                let queue_group = format!("{subject}.claimers");
+                let initial_sub = client
+                    .queue_subscribe(subject.clone(), queue_group.clone())
+                    .await
+                    .ok();
+                let mailbox = Arc::clone(&self.mailbox);
+                let cancelled = self.shutdown.clone();
+                tokio::spawn(async move {
+                    use futures_lite::StreamExt;
+                    let mut subscriber = initial_sub;
+                    let mut backoff_ms: u64 = 250;
+                    loop {
+                        if subscriber.is_none() {
+                            match client
+                                .queue_subscribe(subject.clone(), queue_group.clone())
+                                .await
+                            {
+                                Ok(sub) => {
+                                    subscriber = Some(sub);
+                                    backoff_ms = 250;
+                                }
+                                Err(error) => {
+                                    tracing::warn!(
+                                        subject = %subject,
+                                        backoff_ms,
+                                        error = %error,
+                                        "NATS wake queue_subscribe failed; backing off"
+                                    );
+                                    tokio::select! {
+                                        biased;
+                                        _ = cancelled.cancelled() => break,
+                                        _ = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)) => {}
+                                    }
+                                    backoff_ms = (backoff_ms.saturating_mul(2)).min(5_000);
+                                    continue;
+                                }
+                            }
+                        }
+                        let Some(sub) = subscriber.as_mut() else {
+                            continue;
+                        };
+                        tokio::select! {
+                            biased;
+                            _ = cancelled.cancelled() => break,
+                            next_msg = sub.next() => {
+                                match next_msg {
+                                    Some(message) => {
+                                        backoff_ms = 250;
+                                        mailbox.push(message.payload.first().copied());
+                                    }
+                                    None => {
+                                        tracing::warn!(
+                                            subject = %subject,
+                                            backoff_ms,
+                                            "NATS wake queue subscription ended; reconnecting"
+                                        );
+                                        subscriber = None;
+                                        mailbox.push(None);
+                                        tokio::select! {
+                                            biased;
+                                            _ = cancelled.cancelled() => break,
+                                            _ = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)) => {}
+                                        }
+                                        backoff_ms = (backoff_ms.saturating_mul(2)).min(5_000);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            })
+            .await;
+    }
+}
+
+#[cfg(feature = "nats")]
+impl Drop for NatsWakeSignal {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
     }
 }
 
@@ -59,26 +188,16 @@ impl WakeSignal for NatsWakeSignal {
     }
 
     async fn wait_shard(&self) -> Option<u8> {
-        use futures_lite::StreamExt;
-        let mut queue = self.queue.lock().await;
-        if queue.is_none() {
-            *queue = self
-                .client
-                .queue_subscribe(self.subject.clone(), format!("{}.claimers", self.subject))
-                .await
-                .ok();
+        self.ensure_shard_reader().await;
+        loop {
+            // Register interest BEFORE checking the queue so no hint pushed
+            // between `try_pop` and `.await` can be missed.
+            let notified = self.mailbox.notify.notified();
+            if let Some(shard) = self.mailbox.try_pop() {
+                return shard;
+            }
+            notified.await;
         }
-        let completed = match queue.as_mut() {
-            Some(subscriber) => subscriber.next().await,
-            None => None,
-        };
-        if let Some(message) = completed {
-            return message.payload.first().copied();
-        }
-        *queue = None;
-        drop(queue);
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        None
     }
 
     async fn wait(&self) {
@@ -92,7 +211,12 @@ impl WakeSignal for NatsWakeSignal {
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 }
             }
-            Err(_) => {
+            Err(error) => {
+                tracing::warn!(
+                    subject = %self.subject,
+                    error = %error,
+                    "NATS wake subscribe failed; backing off"
+                );
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
         }
@@ -138,26 +262,51 @@ impl PgNotifyWake {
         let cancelled = shutdown.clone();
         let listener = tokio::spawn(async move {
             let listen = async {
+                let mut backoff_ms: u64 = 500;
                 loop {
-                    if let Ok(mut listener) =
-                        sqlx::postgres::PgListener::connect_with(&listen_pool).await
-                        && listener.listen(&listen_channel).await.is_ok()
-                    {
-                        // Keep reconnects under this task's backoff and cancellation.
-                        listener.eager_reconnect(false);
-                        while let Ok(Some(message)) = listener.try_recv().await {
-                            let payload = message
-                                .payload()
-                                .parse::<u8>()
-                                .ok()
-                                .map_or(0, |v| u16::from(v) + 1);
-                            latest.store(payload, std::sync::atomic::Ordering::Relaxed);
-                            waiters.notify_waiters();
+                    match sqlx::postgres::PgListener::connect_with(&listen_pool).await {
+                        Ok(mut listener) => match listener.listen(&listen_channel).await {
+                            Ok(()) => {
+                                // Keep reconnects under this task's backoff and cancellation.
+                                listener.eager_reconnect(false);
+                                backoff_ms = 500;
+                                while let Ok(Some(message)) = listener.try_recv().await {
+                                    let payload = message
+                                        .payload()
+                                        .parse::<u8>()
+                                        .ok()
+                                        .map_or(0, |v| u16::from(v) + 1);
+                                    latest.store(payload, std::sync::atomic::Ordering::Relaxed);
+                                    waiters.notify_waiters();
+                                }
+                                tracing::warn!(
+                                    channel = %listen_channel,
+                                    backoff_ms,
+                                    "PgNotifyWake listener disconnected; reconnecting with backoff"
+                                );
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    channel = %listen_channel,
+                                    backoff_ms,
+                                    error = %error,
+                                    "PgNotifyWake LISTEN failed; backing off"
+                                );
+                            }
+                        },
+                        Err(error) => {
+                            tracing::warn!(
+                                channel = %listen_channel,
+                                backoff_ms,
+                                error = %error,
+                                "PgNotifyWake connect failed; backing off"
+                            );
                         }
                     }
-                    // Reconnect after a failed connection or LISTEN. The durable
-                    // polling path covers any hints missed during this backoff.
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    // Reconnect after a failed connection or LISTEN with bounded exponential
+                    // backoff (500ms -> 30s). The durable polling path covers missed hints.
+                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                    backoff_ms = (backoff_ms.saturating_mul(2)).min(30_000);
                 }
             };
             tokio::select! {
@@ -236,3 +385,26 @@ impl WakeSignal for PgNotifyWake {
 #[cfg(all(test, feature = "nats"))]
 #[path = "../tests/support/nats.rs"]
 mod nats_tests;
+
+#[cfg(all(test, feature = "nats"))]
+mod mailbox_tests {
+    use super::{NATS_WAKE_QUEUE_CAPACITY, NatsShardMailbox};
+
+    #[test]
+    fn nats_shard_mailbox_bounds_capacity_and_preserves_newest_hints() {
+        let mailbox = NatsShardMailbox::new();
+        for i in 0..(NATS_WAKE_QUEUE_CAPACITY + 10) {
+            mailbox.push(Some((i % 256) as u8));
+        }
+        let mut popped = Vec::new();
+        while let Some(v) = mailbox.try_pop() {
+            popped.push(v);
+        }
+        assert_eq!(popped.len(), NATS_WAKE_QUEUE_CAPACITY);
+        assert_eq!(popped[0], Some(10));
+        assert_eq!(
+            popped.last().copied(),
+            Some(Some(((NATS_WAKE_QUEUE_CAPACITY + 9) % 256) as u8))
+        );
+    }
+}
