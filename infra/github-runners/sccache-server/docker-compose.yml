@@ -1,0 +1,52 @@
+# Optional LAN-shared sccache S3-compatible object store (MinIO) for Awaken runners.
+# Copy .env.example to .env, replace placeholder values with local LAN credentials,
+# and run: docker compose up -d
+#
+# By default this binds to 127.0.0.1 only. Set SCCACHE_BIND_HOST=<heavy-host-lan-ip>
+# in .env ONLY on a trusted private LAN with host firewall rules restricted to runner IPs.
+
+services:
+  minio:
+    image: ${MINIO_IMAGE:-awaken-ci-minio:release-2024-12-18-88182336ab57}
+    container_name: awaken-sccache-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
+    ports:
+      - "${SCCACHE_BIND_HOST:-127.0.0.1}:${SCCACHE_API_PORT:-9000}:9000"
+      - "${SCCACHE_BIND_HOST:-127.0.0.1}:${SCCACHE_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - awaken_sccache_minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  minio-init:
+    image: ${MINIO_CLIENT_IMAGE:-awaken-ci-mc:release-2024-11-21-0312010a9d0a}
+    container_name: awaken-sccache-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    restart: "no"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
+      SCCACHE_BUCKET: ${SCCACHE_BUCKET:-awaken-sccache}
+      SCCACHE_EXPIRE_DAYS: ${SCCACHE_EXPIRE_DAYS:-14}
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - |
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+        mc mb --ignore-existing "local/$$SCCACHE_BUCKET"
+        mc ilm rule ls "local/$$SCCACHE_BUCKET" | grep -q "expire-sccache" || \
+          mc ilm rule add --id "expire-sccache" --expire-days "$$SCCACHE_EXPIRE_DAYS" "local/$$SCCACHE_BUCKET"
+
+volumes:
+  awaken_sccache_minio_data:
+    name: awaken_sccache_minio_data

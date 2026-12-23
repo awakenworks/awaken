@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic disk reclamation and headroom check for Awaken GitHub Actions runner ({{PROFILE}})
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

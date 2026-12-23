@@ -1,0 +1,11 @@
+[Unit]
+Description=Awaken GitHub Actions Runner Disk Guard ({{PROFILE}})
+
+[Service]
+Type=oneshot
+Environment=HOME={{RUNNER_HOME}}
+Environment=PATH={{RUNNER_PATH}}
+ExecStart={{PYTHON_BIN}} {{DOCTOR_SCRIPT}} --profile {{PROFILE}} --runner-dir {{RUNNER_DIR}} --work-folder {{WORK_FOLDER}} --reclaim
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=30m

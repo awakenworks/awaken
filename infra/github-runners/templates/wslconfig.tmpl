@@ -1,0 +1,11 @@
+# Rendered by infra/github-runners/provision-windows.ps1 from manifest.toml
+# Install target: %USERPROFILE%\.wslconfig
+# Apply changes with: wsl --shutdown
+
+[wsl2]
+networkingMode={{NETWORKING_MODE}}
+memory={{MEMORY}}
+swap={{SWAP}}
+processors={{PROCESSORS}}
+autoMemoryReclaim=gradual
+sparseVhd=true

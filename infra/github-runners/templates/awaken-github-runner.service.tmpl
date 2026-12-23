@@ -1,0 +1,20 @@
+[Unit]
+Description=GitHub Actions Runner ({{REPOSITORY}} {{RUNNER_NAME}})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={{RUNNER_DIR}}
+Environment=HOME={{RUNNER_HOME}}
+Environment=GIT_CONFIG_GLOBAL={{RUNNER_GIT_CONFIG}}
+Environment=PATH={{RUNNER_PATH}}
+EnvironmentFile=-{{RUNNER_DIR}}/.env
+ExecStart={{RUNNER_DIR}}/run.sh
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=300
+
+[Install]
+WantedBy={{WANTED_BY}}

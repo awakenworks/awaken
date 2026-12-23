@@ -1,0 +1,356 @@
+# Declarative single source of truth for Awaken self-hosted GitHub Actions runners.
+# Consumed by provision-linux.sh, provision-macos.sh, provision-windows.ps1, and runner_doctor.py.
+
+schema_version = 1
+
+[fleet]
+repository = "awakenworks/awaken"
+repository_url = "https://github.com/awakenworks/awaken"
+runner_group = "local-runners"
+min_free_gb = 30
+warn_free_gb = 50
+stale_diag_retention_days = 7
+stale_temp_retention_days = 2
+
+[templates]
+linux_runner_service = "templates/awaken-github-runner.service.tmpl"
+linux_disk_guard_service = "templates/awaken-runner-disk-guard.service.tmpl"
+linux_disk_guard_timer = "templates/awaken-runner-disk-guard.timer.tmpl"
+macos_disk_guard_plist = "templates/com.awaken.runner-disk-guard.plist.tmpl"
+windows_wslconfig = "templates/wslconfig.tmpl"
+sccache_compose = "sccache-server/docker-compose.yml"
+sccache_env_example = "sccache-server/.env.example"
+sccache_aliyun_oss_script = "sccache-server/provision-aliyun-oss.sh"
+sccache_selector = "select_sccache_backend.py"
+
+[sccache]
+fallback_order = ["lan-minio", "aliyun-oss", "local-disk"]
+lan_probe_timeout_seconds = 1.0
+oss_probe_timeout_seconds = 2.0
+default_oss_region = "cn-hongkong"
+default_oss_expire_days = 14
+default_local_cache_size = "20G"
+
+[defaults.pip_config]
+index_url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+timeout = 60
+retries = 5
+rationale = "Default TUNA mirror avoids pypi.org DNS failures on hosts running singbox_tun; override via --pip-index-url where direct PyPI is preferred."
+
+[defaults.git_config]
+http_version = "HTTP/1.1"
+http_post_buffer = 524288000
+http_low_speed_time = 120
+optional_github_proxy_key = "http.https://github.com/.proxy"
+
+# ---------------------------------------------------------------------------
+# Profile 1: Linux Native Heavy (192.168.96.16 class)
+# ---------------------------------------------------------------------------
+[profiles.linux-native-heavy]
+short_name = "native-heavy"
+host_class = "192.168.96.16"
+description = "Primary bare-metal Linux x64 heavy gate runner (Rust, formal Kani/TLA+, k3d, Postgres, E2E)."
+os = "linux"
+arch = "x64"
+labels = ["self-hosted", "linux", "x64", "awaken-full-gate", "awaken-heavy"]
+default_runner_dir = "/build/scratch/actions-runner"
+default_work_folder = "/build/scratch/actions-runner/_work"
+min_ram_gb = 32
+min_free_disk_gb = 50
+warn_free_disk_gb = 80
+required_tools = [
+  "cargo",
+  "rustup",
+  "cargo-nextest",
+  "cargo-fuzz",
+  "cargo-mutants",
+  "miri",
+  "kani",
+  "tla2tools",
+  "tlapm",
+  "docker",
+  "docker-buildx",
+  "podman",
+  "k3d",
+  "node",
+  "system-node",
+  "pnpm",
+  "python3",
+  "sccache",
+]
+optional_tools = [
+  "cargo-llvm-cov",
+  "cargo-deny",
+  "cargo-public-api",
+  "z3",
+  "java",
+  "kubectl",
+  "helm",
+  "jq",
+  "bwrap",
+  "clang",
+  "mold",
+]
+
+[profiles.linux-native-heavy.work_folder_policy]
+must_be_outside_home = true
+forbid_ancestor_cargo_config = true
+forbid_runner_json_crlf = true
+recommended_path = "/build/scratch/actions-runner/_work"
+rationale = "Keeping workFolder outside $HOME prevents Cargo from discovering $HOME/.cargo/config.toml during cold check_dependency_fetch.py runs."
+
+[profiles.linux-native-heavy.cargo_config]
+rustc_wrapper = "sccache"
+incremental = false
+jobs = 16
+build_dir = "/build/targets/cargo-intermediates/{workspace-path-hash}"
+dev_debug = "line-tables-only"
+test_debug = "line-tables-only"
+target_triple = "x86_64-unknown-linux-gnu"
+linker = "clang"
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+net_retry = 5
+http_timeout = 120
+net_git_fetch_with_cli = false
+
+[profiles.linux-native-heavy.pip_config]
+index_url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+timeout = 60
+retries = 5
+
+[profiles.linux-native-heavy.git_config]
+http_version = "HTTP/1.1"
+http_post_buffer = 524288000
+http_low_speed_time = 120
+core_longpaths = false
+optional_github_proxy_key = "http.https://github.com/.proxy"
+
+[profiles.linux-native-heavy.runner_env]
+SCCACHE_CACHE_SIZE = "80G"
+NEXTEST_TEST_THREADS = "12"
+AWAKEN_SCCACHE_ENDPOINT = ""
+
+# ---------------------------------------------------------------------------
+# Profile 2: Linux WSL2 (192.168.96.13 WSL2 class)
+# ---------------------------------------------------------------------------
+[profiles.linux-wsl2]
+short_name = "wsl2"
+host_class = "192.168.96.13-wsl2"
+description = "WSL2 Ubuntu Linux x64 runner for overflow/parallel full-gate execution."
+os = "linux"
+arch = "x64"
+labels = ["self-hosted", "linux", "x64", "awaken-full-gate", "awaken-wsl2"]
+default_runner_dir = "/srv/awaken-runner"
+default_work_folder = "/srv/awaken-runner/_work"
+min_ram_gb = 20
+min_free_disk_gb = 30
+warn_free_disk_gb = 50
+required_tools = [
+  "cargo",
+  "rustup",
+  "cargo-nextest",
+  "cargo-fuzz",
+  "cargo-mutants",
+  "miri",
+  "kani",
+  "tla2tools",
+  "tlapm",
+  "docker",
+  "docker-buildx",
+  "podman",
+  "k3d",
+  "node",
+  "system-node",
+  "pnpm",
+  "python3",
+  "sccache",
+]
+optional_tools = [
+  "cargo-llvm-cov",
+  "cargo-deny",
+  "cargo-public-api",
+  "z3",
+  "java",
+  "kubectl",
+  "helm",
+  "jq",
+  "bwrap",
+  "clang",
+  "mold",
+]
+
+[profiles.linux-wsl2.work_folder_policy]
+must_be_outside_home = true
+forbid_ancestor_cargo_config = true
+forbid_runner_json_crlf = true
+recommended_path = "/srv/awaken-runner/_work"
+rationale = "Must live outside $HOME so ancestor $HOME/.cargo/config.toml never trips scripts/ci/check_dependency_fetch.py."
+
+[profiles.linux-wsl2.cargo_config]
+rustc_wrapper = "sccache"
+incremental = false
+jobs = 6
+dev_debug = "line-tables-only"
+test_debug = "line-tables-only"
+target_triple = "x86_64-unknown-linux-gnu"
+linker = "clang"
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+net_retry = 5
+http_timeout = 120
+net_git_fetch_with_cli = true
+optional_proxy_env = "HTTPS_PROXY"
+
+[profiles.linux-wsl2.pip_config]
+index_url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+timeout = 60
+retries = 5
+
+[profiles.linux-wsl2.git_config]
+http_version = "HTTP/1.1"
+http_post_buffer = 524288000
+http_low_speed_time = 120
+core_longpaths = false
+optional_github_proxy_key = "http.https://github.com/.proxy"
+
+[profiles.linux-wsl2.runner_env]
+SCCACHE_CACHE_SIZE = "30G"
+NEXTEST_TEST_THREADS = "4"
+AWAKEN_SCCACHE_ENDPOINT = ""
+
+[profiles.linux-wsl2.wsl2_specific]
+tool_python_version = "3.12.3"
+tool_python_arch = "x64"
+tool_python_system_bin = "/usr/bin/python3"
+tool_python_rationale = "Symlink _tool/Python/3.12.3/x64/bin/python* to system /usr/bin/python3 so bwrap sandbox runs never fail with _ctypes.so: undefined symbol: _PyErr_SetLocaleString."
+wslconfig_networking_mode = "mirrored"
+wslconfig_memory = "20GB"
+wslconfig_swap = "12GB"
+wslconfig_processors = 8
+windows_proxy_task_name = "AwakenStartV2rayN"
+windows_proxy_default_port = 10808
+windows_wsl_distro = "awaken-wsl-runner"
+root_mount_propagation = "shared"
+podman_linger_required = true
+
+# ---------------------------------------------------------------------------
+# Profile 3: macOS arm64 (mac-arm64-awaken-mac class)
+# ---------------------------------------------------------------------------
+[profiles.macos-arm64]
+short_name = "macos-arm64"
+host_class = "mac-arm64-awaken-mac"
+description = "Apple Silicon macOS arm64 runner for native macOS builds, tests, and signing checks."
+os = "macos"
+arch = "arm64"
+labels = ["self-hosted", "macos", "arm64", "awaken-mac"]
+default_runner_dir = "$HOME/actions-runner"
+default_work_folder = "/tmp/awaken-runner-work"
+min_ram_gb = 16
+min_free_disk_gb = 30
+warn_free_disk_gb = 50
+required_tools = [
+  "git",
+  "cargo",
+  "rustup",
+  "cargo-nextest",
+  "node",
+  "pnpm",
+  "python3",
+]
+optional_tools = [
+  "brew",
+  "sccache",
+  "gh",
+]
+
+[profiles.macos-arm64.work_folder_policy]
+must_be_outside_home = false
+forbid_ancestor_cargo_config = true
+forbid_runner_json_crlf = true
+recommended_path = "/Users/Shared/awaken-runner/_work"
+rationale = "Prefer a directory without an ancestor .cargo/config.toml and keep LaunchAgent disk guard active to prevent SSD exhaustion."
+
+[profiles.macos-arm64.cargo_config]
+incremental = false
+dev_debug = "line-tables-only"
+test_debug = "line-tables-only"
+net_retry = 5
+http_timeout = 120
+net_git_fetch_with_cli = false
+
+[profiles.macos-arm64.pip_config]
+index_url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+timeout = 60
+retries = 5
+
+[profiles.macos-arm64.git_config]
+http_version = "HTTP/1.1"
+http_post_buffer = 524288000
+http_low_speed_time = 120
+core_longpaths = false
+optional_github_proxy_key = "http.https://github.com/.proxy"
+
+[profiles.macos-arm64.runner_env]
+SCCACHE_CACHE_SIZE = "20G"
+NEXTEST_TEST_THREADS = "4"
+AWAKEN_SCCACHE_ENDPOINT = ""
+
+# ---------------------------------------------------------------------------
+# Profile 4: Windows x64 (win-x64-awaken-win class)
+# ---------------------------------------------------------------------------
+[profiles.windows-x64]
+short_name = "windows-x64"
+host_class = "win-x64-awaken-win"
+description = "Native Windows x64 MSVC runner (also hosts WSL2 distro and optional v2rayN proxy task)."
+os = "windows"
+arch = "x64"
+labels = ["self-hosted", "windows", "x64", "awaken-win"]
+default_runner_dir = "C:\\actions-runner"
+default_work_folder = "C:\\actions-runner\\_work"
+min_ram_gb = 32
+min_free_disk_gb = 30
+warn_free_disk_gb = 50
+required_tools = [
+  "git",
+  "cargo",
+  "rustup",
+  "cargo-nextest",
+  "node",
+  "pnpm",
+  "python3",
+  "gh",
+  "sccache",
+]
+optional_tools = [
+  "cl",
+]
+
+[profiles.windows-x64.work_folder_policy]
+must_be_outside_home = true
+forbid_ancestor_cargo_config = true
+forbid_runner_json_crlf = true
+recommended_path = "C:\\actions-runner\\_work"
+rationale = "Short root path outside %USERPROFILE% avoids MAX_PATH issues and prevents ancestor .cargo/config.toml discovery."
+
+[profiles.windows-x64.cargo_config]
+incremental = false
+net_retry = 5
+http_timeout = 120
+net_git_fetch_with_cli = true
+
+[profiles.windows-x64.pip_config]
+index_url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+timeout = 60
+retries = 5
+
+[profiles.windows-x64.git_config]
+http_version = "HTTP/1.1"
+http_post_buffer = 524288000
+http_low_speed_time = 120
+core_longpaths = true
+core_autocrlf = false
+optional_github_proxy_key = "http.https://github.com/.proxy"
+
+[profiles.windows-x64.runner_env]
+SCCACHE_CACHE_SIZE = "20G"
+NEXTEST_TEST_THREADS = "4"
+AWAKEN_SCCACHE_ENDPOINT = ""

@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.awaken.runner-disk-guard</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>{{GUARD_SCRIPT}}</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>AWAKEN_RUNNER_DIR</key>
+        <string>{{RUNNER_DIR}}</string>
+        <key>AWAKEN_WORK_FOLDER</key>
+        <string>{{WORK_FOLDER}}</string>
+        <key>AWAKEN_MIN_FREE_GB</key>
+        <string>{{MIN_FREE_GB}}</string>
+        <key>AWAKEN_STALE_DIAG_DAYS</key>
+        <string>{{STALE_DIAG_DAYS}}</string>
+        <key>AWAKEN_STALE_TEMP_DAYS</key>
+        <string>{{STALE_TEMP_DAYS}}</string>
+    </dict>
+
+    <key>StartInterval</key>
+    <integer>3600</integer>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>Nice</key>
+    <integer>15</integer>
+
+    <key>StandardOutPath</key>
+    <string>{{LOG_DIR}}/awaken-runner-disk-guard.out.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>{{LOG_DIR}}/awaken-runner-disk-guard.err.log</string>
+</dict>
+</plist>
