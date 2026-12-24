@@ -205,9 +205,10 @@ fn attests_contract(policies: &[NetworkPolicy]) -> bool {
             && policy.spec.as_ref().is_some_and(|spec| {
                 has_exact_labels(spec.pod_selector.as_ref(), &open)
                     && controls(spec, "Egress")
-                    && spec.egress.as_ref().is_some_and(|rules| {
-                        rules.len() == 1 && rules[0].to.is_none() && rules[0].ports.is_none()
-                    })
+                    && spec
+                        .egress
+                        .as_deref()
+                        .is_some_and(attests_open_egress_rules)
             })
     });
     let restricted_is_not_widened = policies
@@ -239,6 +240,54 @@ fn attests_allowlist_contract(
             policy.metadata.name.as_deref() == Some(SANDBOX_ALLOWLIST_POLICY)
                 || excludes_egress(policy, &allowlist)
         })
+}
+
+fn attests_open_egress_rules(
+    rules: &[k8s_openapi::api::networking::v1::NetworkPolicyEgressRule],
+) -> bool {
+    // Legacy unrestricted open rule (`egress: [{}]`).
+    if rules.len() == 1 && rules[0].to.is_none() && rules[0].ports.is_none() {
+        return true;
+    }
+    // Hardened cloud-IMDS-safe open rule: allows DNS + public `0.0.0.0/0` with
+    // `except` excluding cloud metadata (`100.64.0.0/10`, `169.254.0.0/16`) and
+    // private cluster CIDRs.
+    let has_public_ipblock = rules.iter().any(|rule| {
+        rule.ports.is_none()
+            && rule.to.as_deref().is_some_and(|peers| {
+                peers.len() == 1
+                    && peers[0].pod_selector.is_none()
+                    && peers[0].namespace_selector.is_none()
+                    && peers[0].ip_block.as_ref().is_some_and(|block| {
+                        block.cidr == "0.0.0.0/0"
+                            && block.except.as_deref().is_some_and(|ex| {
+                                ex.iter().any(|c| c == "100.64.0.0/10")
+                                    && ex.iter().any(|c| c == "169.254.0.0/16")
+                            })
+                    })
+            })
+    });
+    let all_rules_valid = rules.iter().all(|rule| {
+        let is_public = rule.ports.is_none()
+            && rule.to.as_deref().is_some_and(|peers| {
+                peers.len() == 1
+                    && peers[0]
+                        .ip_block
+                        .as_ref()
+                        .is_some_and(|b| b.cidr == "0.0.0.0/0")
+            });
+        let is_dns = rule.ports.as_deref().is_some_and(|ports| {
+            !ports.is_empty()
+                && ports.iter().all(|p| {
+                    matches!(
+                        p.port.as_ref(),
+                        Some(k8s_openapi::apimachinery::pkg::util::intstr::IntOrString::Int(53))
+                    )
+                })
+        });
+        is_public || is_dns
+    });
+    has_public_ipblock && all_rules_valid
 }
 
 fn exact_gateway_rule(rule: &NetworkPolicyEgressRule, repository_port: Option<u16>) -> bool {
@@ -673,5 +722,77 @@ mod tests {
         policies.push(extra);
         assert!(!attests_contract(&policies), "P7");
         assert!(!attests_allowlist_contract(&policies, None), "P7 allowlist");
+    }
+
+    #[test]
+    fn hardened_open_egress_blocking_cloud_imds_attests_contract_and_rejects_partial_blocks() {
+        use k8s_openapi::api::networking::v1::IPBlock;
+
+        let mut policies = canonical();
+        policies[1].spec.as_mut().unwrap().egress = Some(vec![
+            NetworkPolicyEgressRule {
+                to: Some(vec![NetworkPolicyPeer {
+                    namespace_selector: Some(LabelSelector {
+                        match_labels: Some(BTreeMap::from([(
+                            "kubernetes.io/metadata.name".into(),
+                            "kube-system".into(),
+                        )])),
+                        ..Default::default()
+                    }),
+                    pod_selector: Some(LabelSelector {
+                        match_labels: Some(BTreeMap::from([("k8s-app".into(), "kube-dns".into())])),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }]),
+                ports: Some(vec![
+                    NetworkPolicyPort {
+                        protocol: Some("UDP".into()),
+                        port: Some(IntOrString::Int(53)),
+                        end_port: None,
+                    },
+                    NetworkPolicyPort {
+                        protocol: Some("TCP".into()),
+                        port: Some(IntOrString::Int(53)),
+                        end_port: None,
+                    },
+                ]),
+            },
+            NetworkPolicyEgressRule {
+                to: Some(vec![NetworkPolicyPeer {
+                    ip_block: Some(IPBlock {
+                        cidr: "0.0.0.0/0".into(),
+                        except: Some(vec![
+                            "10.0.0.0/8".into(),
+                            "100.64.0.0/10".into(),
+                            "169.254.0.0/16".into(),
+                        ]),
+                    }),
+                    ..Default::default()
+                }]),
+                ports: None,
+            },
+        ]);
+        // Hardened open-egress blocking Aliyun 100.64.0.0/10 + AWS/GCP 169.254.0.0/16
+        // MUST pass attestation (and namespace default-deny egress: [] preserves it!).
+        policies.push(policy(
+            "awaken-sandbox-namespace-default-deny",
+            LabelSelector::default(),
+            &["Egress"],
+            Some(Vec::new()),
+        ));
+        assert!(attests_contract(&policies));
+        assert!(attests_allowlist_contract(&policies, None));
+
+        // Dropping 100.64.0.0/10 (Aliyun IMDS) from `except` MUST be rejected.
+        policies[1].spec.as_mut().unwrap().egress.as_mut().unwrap()[1]
+            .to
+            .as_mut()
+            .unwrap()[0]
+            .ip_block
+            .as_mut()
+            .unwrap()
+            .except = Some(vec!["169.254.0.0/16".into()]);
+        assert!(!attests_contract(&policies));
     }
 }
