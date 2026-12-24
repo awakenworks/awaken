@@ -953,7 +953,7 @@ where
         receiver.clone(),
     )));
     let Some((private_listener, private_app)) = private else {
-        return axum::serve(public_listener, public_app)
+        return axum::serve(public_listener, public_app.into_make_service())
             .with_graceful_shutdown(async move {
                 shutdown.await;
                 let _ = stop.send(true);
@@ -963,11 +963,11 @@ where
     };
 
     let public = std::future::IntoFuture::into_future(
-        axum::serve(public_listener, public_app)
+        axum::serve(public_listener, public_app.into_make_service())
             .with_graceful_shutdown(wait_for_surface_shutdown(receiver.clone())),
     );
     let private = std::future::IntoFuture::into_future(
-        axum::serve(private_listener, private_app)
+        axum::serve(private_listener, private_app.into_make_service())
             .with_graceful_shutdown(wait_for_surface_shutdown(receiver)),
     );
     tokio::pin!(public);
@@ -1038,7 +1038,7 @@ pub(crate) async fn spawn_colocated_worker(
 ) -> Result<(), String> {
     let (server_shutdown, server_stop) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
-        axum::serve(listener, private_app)
+        axum::serve(listener, private_app.into_make_service())
             .with_graceful_shutdown(async move {
                 let _ = server_stop.await;
             })

@@ -36,7 +36,7 @@ impl WorkerAdminSurface {
         let binding = Arc::new(OnceLock::new());
         let router = worker_admin_router(binding.clone());
         let task = tokio::spawn(async move {
-            if let Err(error) = axum::serve(listener, router).await {
+            if let Err(error) = axum::serve(listener, router.into_make_service()).await {
                 eprintln!("awaken-worker admin server exited: {error}");
             }
         });
