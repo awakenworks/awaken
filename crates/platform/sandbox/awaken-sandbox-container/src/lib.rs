@@ -1859,7 +1859,7 @@ impl<R: ContainerRuntime + 'static> ContainerSandbox<R> {
         // on this handle, disposal is idempotent: re-running in-container
         // quiescence against an already-removed container can only observe
         // absence and must not turn a completed removal into a permanent retry
-        // failure.
+        // failure (which would loop on 404 NotFound in StrandedProbeEnvironments).
         if *self.lifecycle.remove_done.lock().await {
             let _ = self.execs.seal();
             return Ok(());

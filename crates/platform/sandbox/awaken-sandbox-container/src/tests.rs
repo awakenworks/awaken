@@ -7570,6 +7570,10 @@ async fn disposal_reaps_every_exec_edge_and_then_refuses_new_ones() {
             .any(|(id, _)| id == "cid-exec-record"),
         "R7/E4 cleanup removal still completes for remaining provider resources",
     );
+    assert!(
+        sandbox.dispose().await.is_ok(),
+        "R7 idempotent second dispose after removal must settle Ok instead of looping forever",
+    );
 
     // R6: the container refuses to reap, so nothing can promise the workspace
     // is quiet. The in-container harvest is skipped and the caller is told —
