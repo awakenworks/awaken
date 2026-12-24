@@ -47,8 +47,52 @@ use awaken_worker_transport_security::{WorkerRequestAuthorizer, WorkerUpstream};
 
 mod pending_claims;
 mod previews;
-use pending_claims::PendingClaims;
+use pending_claims::{ClaimAttemptDisposition, PendingClaims};
 use previews::{PreviewQueue, PreviewTransport};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+enum ClaimStatusDecision {
+    Success,
+    FallbackLegacy,
+    RetryAmbiguousRouteMissing,
+    RetryServerError,
+    TerminalClientError,
+}
+
+#[must_use]
+enum ReplayableOutcome {
+    Response(serde_json::Value),
+    FallbackLegacy,
+    TerminalError(DispatchError),
+    AmbiguousError(DispatchError),
+}
+
+fn classify_claim_status(
+    status: reqwest::StatusCode,
+    claim_may_fallback: Option<bool>,
+    attempt: usize,
+) -> ClaimStatusDecision {
+    if let Some(may_fallback) = claim_may_fallback {
+        if status == reqwest::StatusCode::NOT_IMPLEMENTED {
+            return ClaimStatusDecision::FallbackLegacy;
+        }
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return if may_fallback && attempt == 1 {
+                ClaimStatusDecision::FallbackLegacy
+            } else {
+                ClaimStatusDecision::RetryAmbiguousRouteMissing
+            };
+        }
+    }
+    if status.is_server_error() {
+        ClaimStatusDecision::RetryServerError
+    } else if status.is_success() {
+        ClaimStatusDecision::Success
+    } else {
+        ClaimStatusDecision::TerminalClientError
+    }
+}
 
 async fn dispatch_response_error(response: reqwest::Response) -> DispatchError {
     let status = response.status();
@@ -337,11 +381,15 @@ impl HttpDispatchQueue {
         body: &T,
         worker_id: &str,
     ) -> Result<serde_json::Value, DispatchError> {
-        self.post_replayable(path, body, worker_id, None)
-            .await?
-            .ok_or_else(|| {
-                DispatchError::Unavailable("idempotent dispatch response missing".into())
-            })
+        match self.post_replayable(path, body, worker_id, None).await {
+            ReplayableOutcome::Response(value) => Ok(value),
+            ReplayableOutcome::FallbackLegacy => Err(DispatchError::Unavailable(
+                "idempotent dispatch response missing".into(),
+            )),
+            ReplayableOutcome::TerminalError(error) | ReplayableOutcome::AmbiguousError(error) => {
+                Err(error)
+            }
+        }
     }
 
     async fn post_replayable<T: Serialize + ?Sized>(
@@ -350,14 +398,17 @@ impl HttpDispatchQueue {
         body: &T,
         worker_id: &str,
         claim_may_fallback: Option<bool>,
-    ) -> Result<Option<serde_json::Value>, DispatchError> {
+    ) -> ReplayableOutcome {
         let mut last_retryable_error = None;
         for attempt in 1..=IDEMPOTENT_TRANSPORT_ATTEMPTS {
             let request = self.client.post(format!("{}{}", self.base_url, path));
             let request = if let Some(authorizer) = &self.request_authorizer {
-                authorizer
-                    .authorize("POST", path, worker_id, request)
-                    .map_err(DispatchError::Rejected)?
+                match authorizer.authorize("POST", path, worker_id, request) {
+                    Ok(authorized) => authorized,
+                    Err(error) => {
+                        return ReplayableOutcome::TerminalError(DispatchError::Rejected(error));
+                    }
+                }
             } else {
                 request.header("x-awaken-worker-id", worker_id)
             };
@@ -372,49 +423,34 @@ impl HttpDispatchQueue {
                     break;
                 }
             };
-            if let Some(may_fallback) = claim_may_fallback
-                && matches!(
-                    response.status(),
-                    reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::NOT_IMPLEMENTED
-                )
-            {
-                if may_fallback && attempt == 1 {
-                    return Ok(None);
-                }
-                last_retryable_error =
-                    Some("a peer does not yet support replay of the outstanding claim".into());
-                if attempt < IDEMPOTENT_TRANSPORT_ATTEMPTS {
-                    tokio::time::sleep(IDEMPOTENT_TRANSPORT_RETRY_DELAY).await;
-                    continue;
-                }
-                break;
-            }
-            if response.status().is_server_error() {
-                // Reuse the one bounded response decoder. Retrying must not
-                // erase the Coordinator's precise failure evidence and leave
-                // operators with only an unhelpful status code.
-                last_retryable_error = Some(dispatch_response_error(response).await.to_string());
-                if attempt < IDEMPOTENT_TRANSPORT_ATTEMPTS {
-                    tokio::time::sleep(IDEMPOTENT_TRANSPORT_RETRY_DELAY).await;
-                    continue;
-                }
-                break;
-            }
-            if !response.status().is_success() {
-                return Err(dispatch_response_error(response).await);
-            }
-            match response.json().await {
-                Ok(value) => return Ok(Some(value)),
-                Err(error) => {
+            match classify_claim_status(response.status(), claim_may_fallback, attempt) {
+                ClaimStatusDecision::FallbackLegacy => return ReplayableOutcome::FallbackLegacy,
+                ClaimStatusDecision::RetryAmbiguousRouteMissing => {
                     last_retryable_error =
-                        Some(format!("idempotent dispatch transport decode: {error}"));
-                    if attempt < IDEMPOTENT_TRANSPORT_ATTEMPTS {
-                        tokio::time::sleep(IDEMPOTENT_TRANSPORT_RETRY_DELAY).await;
-                    }
+                        Some("a peer does not yet support replay of the outstanding claim".into());
                 }
+                ClaimStatusDecision::RetryServerError => {
+                    last_retryable_error =
+                        Some(dispatch_response_error(response).await.to_string());
+                }
+                ClaimStatusDecision::TerminalClientError => {
+                    return ReplayableOutcome::TerminalError(
+                        dispatch_response_error(response).await,
+                    );
+                }
+                ClaimStatusDecision::Success => match response.json().await {
+                    Ok(value) => return ReplayableOutcome::Response(value),
+                    Err(error) => {
+                        last_retryable_error =
+                            Some(format!("idempotent dispatch transport decode: {error}"));
+                    }
+                },
+            }
+            if attempt < IDEMPOTENT_TRANSPORT_ATTEMPTS {
+                tokio::time::sleep(IDEMPOTENT_TRANSPORT_RETRY_DELAY).await;
             }
         }
-        Err(DispatchError::Unavailable(
+        ReplayableOutcome::AmbiguousError(DispatchError::Unavailable(
             last_retryable_error.unwrap_or_else(|| {
                 "idempotent dispatch transport exhausted without a response".to_string()
             }),
@@ -442,8 +478,8 @@ impl HttpDispatchQueue {
         } else {
             None
         };
-        let mut attempt = self.pending_claims.begin(run_id).await;
-        let response = self
+        let attempt = self.pending_claims.begin(run_id).await;
+        match self
             .post_replayable(
                 "/v1/worker/dispatch/claim_for_request",
                 &ClaimWorkRequest {
@@ -457,13 +493,26 @@ impl HttpDispatchQueue {
                 self.worker_id(),
                 Some(attempt.fresh()),
             )
-            .await?;
-        let claimed = response
-            .as_ref()
-            .map(|value| self.decode_claimed(value))
-            .transpose()?;
-        attempt.complete();
-        Ok(claimed)
+            .await
+        {
+            ReplayableOutcome::Response(value) => {
+                let claimed = self.decode_claimed(&value);
+                attempt.settle(ClaimAttemptDisposition::Release);
+                Ok(Some(claimed?))
+            }
+            ReplayableOutcome::FallbackLegacy => {
+                attempt.settle(ClaimAttemptDisposition::Release);
+                Ok(None)
+            }
+            ReplayableOutcome::TerminalError(error) => {
+                attempt.settle(ClaimAttemptDisposition::Release);
+                Err(error)
+            }
+            ReplayableOutcome::AmbiguousError(error) => {
+                attempt.settle(ClaimAttemptDisposition::RetainForReplay);
+                Err(error)
+            }
+        }
     }
 
     async fn post_stream_observation(
@@ -553,15 +602,20 @@ impl awaken_dispatch_contract::AppendRunProgress for HttpDispatchQueue {
             claim: claim.clone(),
             batch,
         };
-        let response = self
+        let response = match self
             .post_replayable(PROGRESS_BATCH_PATH, &request, self.worker_id(), Some(true))
             .await
-            .map_err(|error| match error {
-                DispatchError::Conflict(_) => ProgressError::Conflict,
-                DispatchError::Unavailable(_) => ProgressError::Unavailable,
-                DispatchError::Rejected(_) => ProgressError::Invalid,
-            })?
-            .ok_or(ProgressError::Unsupported)?;
+        {
+            ReplayableOutcome::Response(value) => value,
+            ReplayableOutcome::FallbackLegacy => return Err(ProgressError::Unsupported),
+            ReplayableOutcome::TerminalError(error) | ReplayableOutcome::AmbiguousError(error) => {
+                return Err(match error {
+                    DispatchError::Conflict(_) => ProgressError::Conflict,
+                    DispatchError::Unavailable(_) => ProgressError::Unavailable,
+                    DispatchError::Rejected(_) => ProgressError::Invalid,
+                });
+            }
+        };
         let receipt: ProgressReceipt =
             serde_json::from_value(response).map_err(|_| ProgressError::Unavailable)?;
         if receipt.next_batch != expected {
@@ -1412,6 +1466,142 @@ mod codec_admission_tests {
                     .is_none(),
                 "R6 no row needs no codec evidence"
             );
+        }
+    }
+
+    #[test]
+    fn exhaustive_claim_protocol_preserves_safety_and_liveness() {
+        // Exhaustive model check over (initial_fresh x backend x 1..=3 attempt faults).
+        // Safety: on RollingUpgrade404, any prior transport/5xx ambiguity blocks
+        // legacy fallback and retains Pending.
+        // Liveness: on BackendUnsupported501, from ANY reachable state (fresh or
+        // retained Pending after arbitrary drops), a single 501 reply always
+        // settles to Release + FallbackLegacy (zero absorbing deadlock states).
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        enum WireEvent {
+            TransportDrop,
+            Server502,
+            Status200Valid,
+            Status200Truncated,
+            Status501,
+            Status404,
+            Status400,
+        }
+        const EVENTS: [WireEvent; 7] = [
+            WireEvent::TransportDrop,
+            WireEvent::Server502,
+            WireEvent::Status200Valid,
+            WireEvent::Status200Truncated,
+            WireEvent::Status501,
+            WireEvent::Status404,
+            WireEvent::Status400,
+        ];
+
+        fn run_tick(fresh: bool, seq: &[WireEvent]) -> (ClaimAttemptDisposition, bool) {
+            for (idx, event) in seq.iter().enumerate() {
+                let attempt = idx + 1;
+                match event {
+                    WireEvent::TransportDrop => {}
+                    WireEvent::Server502 => {
+                        assert_eq!(
+                            classify_claim_status(
+                                reqwest::StatusCode::BAD_GATEWAY,
+                                Some(fresh),
+                                attempt
+                            ),
+                            ClaimStatusDecision::RetryServerError
+                        );
+                    }
+                    WireEvent::Status200Valid => {
+                        assert_eq!(
+                            classify_claim_status(reqwest::StatusCode::OK, Some(fresh), attempt),
+                            ClaimStatusDecision::Success
+                        );
+                        return (ClaimAttemptDisposition::Release, false);
+                    }
+                    WireEvent::Status200Truncated => {
+                        assert_eq!(
+                            classify_claim_status(reqwest::StatusCode::OK, Some(fresh), attempt),
+                            ClaimStatusDecision::Success
+                        );
+                    }
+                    WireEvent::Status501 => {
+                        assert_eq!(
+                            classify_claim_status(
+                                reqwest::StatusCode::NOT_IMPLEMENTED,
+                                Some(fresh),
+                                attempt
+                            ),
+                            ClaimStatusDecision::FallbackLegacy
+                        );
+                        return (ClaimAttemptDisposition::Release, true);
+                    }
+                    WireEvent::Status404 => {
+                        match classify_claim_status(
+                            reqwest::StatusCode::NOT_FOUND,
+                            Some(fresh),
+                            attempt,
+                        ) {
+                            ClaimStatusDecision::FallbackLegacy => {
+                                return (ClaimAttemptDisposition::Release, true);
+                            }
+                            ClaimStatusDecision::RetryAmbiguousRouteMissing => {}
+                            other => panic!("unexpected 404 decision: {other:?}"),
+                        }
+                    }
+                    WireEvent::Status400 => {
+                        assert_eq!(
+                            classify_claim_status(
+                                reqwest::StatusCode::BAD_REQUEST,
+                                Some(fresh),
+                                attempt
+                            ),
+                            ClaimStatusDecision::TerminalClientError
+                        );
+                        return (ClaimAttemptDisposition::Release, false);
+                    }
+                }
+            }
+            (ClaimAttemptDisposition::RetainForReplay, false)
+        }
+
+        for fresh in [true, false] {
+            for e1 in EVENTS {
+                for e2 in EVENTS {
+                    for e3 in EVENTS {
+                        let seq = [e1, e2, e3];
+                        let (disposition, fallback) = run_tick(fresh, &seq);
+                        // Safety: 404 fallback is permitted ONLY when fresh and attempt 1 is 404.
+                        if fallback && seq[0] != WireEvent::Status404 {
+                            assert!(
+                                seq.contains(&WireEvent::Status501),
+                                "fallback without 501 only allowed on fresh attempt-1 404: fresh={fresh} seq={seq:?}"
+                            );
+                        }
+                        if !fresh && !seq.contains(&WireEvent::Status501) {
+                            assert!(
+                                !fallback,
+                                "stale pending claim must never fall back on 404: seq={seq:?}"
+                            );
+                        }
+                        // Liveness: from ANY resulting state (Idle or Pending), reaching a 501
+                        // backend on the next tick ALWAYS recovers in 1 step.
+                        let next_fresh = disposition == ClaimAttemptDisposition::Release;
+                        for prior_drops in 0..=2 {
+                            let mut recovery = [WireEvent::Status501; 3];
+                            for slot in recovery.iter_mut().take(prior_drops) {
+                                *slot = WireEvent::TransportDrop;
+                            }
+                            let (rec_disp, rec_fallback) = run_tick(next_fresh, &recovery);
+                            assert_eq!(
+                                (rec_disp, rec_fallback),
+                                (ClaimAttemptDisposition::Release, true),
+                                "501 backend must never deadlock: next_fresh={next_fresh} drops={prior_drops}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

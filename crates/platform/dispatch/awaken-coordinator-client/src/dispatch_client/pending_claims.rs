@@ -108,6 +108,16 @@ impl ClaimRequestId<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ClaimAttemptDisposition {
+    /// Server authoritatively settled, rejected, or reported unsupported
+    /// replayable claims; no uncertain claim receipt can exist.
+    Release,
+    /// Transport fault, 5xx, truncated response, or post-ambiguity 404 left
+    /// the receipt uncertain; retain the exact request id for replay.
+    RetainForReplay,
+}
+
 pub(super) struct Attempt<'a> {
     request: ClaimRequestId<'a>,
     fresh: bool,
@@ -126,8 +136,10 @@ impl Attempt<'_> {
         self.fresh
     }
 
-    pub(super) fn complete(&mut self) {
-        self.request.id_mut().take();
+    pub(super) fn settle(mut self, disposition: ClaimAttemptDisposition) {
+        if disposition == ClaimAttemptDisposition::Release {
+            self.request.id_mut().take();
+        }
     }
 }
 
@@ -159,17 +171,15 @@ mod tests {
             Poll::Ready(())
         })
         .await;
-        let mut other = pending.begin(Some(&RunId("other-run".into()))).await;
+        let other = pending.begin(Some(&RunId("other-run".into()))).await;
         assert_ne!(other.request_id(), first_id);
-        other.complete();
-        drop(other);
+        other.settle(ClaimAttemptDisposition::Release);
 
         drop(first);
-        let mut retry = same.await;
+        let retry = same.await;
         assert_eq!(retry.request_id(), first_id);
         assert!(!retry.fresh());
-        retry.complete();
-        drop(retry);
+        retry.settle(ClaimAttemptDisposition::Release);
         assert!(pending.targets.lock().is_empty());
     }
 
@@ -184,12 +194,12 @@ mod tests {
         drop(first);
         drop(second);
 
-        let mut first_retry = pending.begin(None).await;
-        let mut second_retry = pending.begin(None).await;
+        let first_retry = pending.begin(None).await;
+        let second_retry = pending.begin(None).await;
         assert_eq!(first_retry.request_id(), first_id);
         assert_eq!(second_retry.request_id(), second_id);
         assert!(!first_retry.fresh() && !second_retry.fresh());
-        first_retry.complete();
-        second_retry.complete();
+        first_retry.settle(ClaimAttemptDisposition::Release);
+        second_retry.settle(ClaimAttemptDisposition::Release);
     }
 }

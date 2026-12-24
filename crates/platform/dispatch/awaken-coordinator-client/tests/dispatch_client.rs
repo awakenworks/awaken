@@ -905,6 +905,205 @@ async fn ambiguous_claim_retains_its_request_and_does_not_use_legacy_endpoint() 
     server.abort();
 }
 
+/// Real-TCP drop proxy + HTTP fault-injection coverage for decision rules R2, R3, R5, R7:
+/// - R2: attempt-1 raw TCP drop -> attempt-2 501 Not Implemented falls back to `/claim`.
+/// - R3: 3 consecutive raw TCP drops leave `Pending` -> next tick 501 releases `Pending`
+///   and falls back to `/claim` (no absorbing deadlock on SQLite/unsupported backends).
+/// - R5: attempt-1 raw TCP drop -> attempt-2 404 Not Found retains `request_id` and
+///   never falls back to `/claim` (rolling-upgrade safety).
+/// - R7: terminal 400 Bad Request releases `Pending` so the next tick mints a fresh id.
+#[tokio::test]
+async fn real_tcp_drop_recovers_on_501_retains_on_404_and_releases_on_400() {
+    async fn spawn_tcp_drop_proxy(
+        upstream: std::net::SocketAddr,
+        drops: Arc<AtomicUsize>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = listener.accept().await {
+                if drops
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    drop(inbound);
+                    continue;
+                }
+                tokio::spawn(async move {
+                    if let Ok(mut outbound) = tokio::net::TcpStream::connect(upstream).await {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    }
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    // R2 + R3: Backend returns 501 Not Implemented on claim_for_request and serves legacy /claim.
+    let legacy_501 = Arc::new(AtomicUsize::new(0));
+    let app_501 = Router::new()
+        .route(
+            "/v1/worker/dispatch/claim_for_request",
+            post(|| async {
+                (
+                    StatusCode::NOT_IMPLEMENTED,
+                    Json(json!({ "error": "replayable claim unsupported" })),
+                )
+            }),
+        )
+        .route(
+            "/v1/worker/dispatch/claim",
+            post({
+                let legacy_501 = legacy_501.clone();
+                move || {
+                    legacy_501.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(Json(json!({ "claimed": null })))
+                }
+            }),
+        );
+    let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    let backend =
+        tokio::spawn(async move { axum::serve(backend_listener, app_501).await.unwrap() });
+    let drops = Arc::new(AtomicUsize::new(1));
+    let (proxy_addr, proxy) = spawn_tcp_drop_proxy(backend_addr, drops.clone()).await;
+
+    let identity = WorkerIdentity::new("tcp-501-worker", "tcp-501-incarnation", 1);
+    let queue = HttpDispatchQueue::new(format!("http://{proxy_addr}"), identity.clone());
+    let owner = identity.lease_owner();
+    let capabilities = Default::default();
+
+    // R2: single TCP drop on attempt 1 -> attempt 2 hits 501 -> falls back cleanly to /claim.
+    assert!(
+        queue
+            .claim(&owner, 60_000, &capabilities)
+            .await
+            .unwrap()
+            .is_none(),
+        "R2: transient TCP drop before 501 must fall back to /claim"
+    );
+    assert_eq!(legacy_501.load(Ordering::SeqCst), 1);
+
+    // R3: 3 consecutive TCP drops exhaust tick 1 -> retains Pending -> tick 2 hits 501 -> recovers.
+    // Use a fresh client so reqwest opens new TCP connections through the drop proxy
+    // rather than reusing R2's live keep-alive socket.
+    let queue_r3 = HttpDispatchQueue::new(format!("http://{proxy_addr}"), identity.clone());
+    drops.store(3, Ordering::SeqCst);
+    assert!(matches!(
+        queue_r3.claim(&owner, 60_000, &capabilities).await,
+        Err(awaken_dispatch_contract::DispatchError::Unavailable(_))
+    ));
+    assert_eq!(legacy_501.load(Ordering::SeqCst), 1);
+    assert!(
+        queue_r3
+            .claim(&owner, 60_000, &capabilities)
+            .await
+            .unwrap()
+            .is_none(),
+        "R3: retained Pending must clear on 501 and never deadlock"
+    );
+    assert_eq!(legacy_501.load(Ordering::SeqCst), 2);
+    proxy.abort();
+    backend.abort();
+
+    // R5: TCP drop on attempt 1 -> 404 on attempt 2 must retain request_id and refuse /claim.
+    let legacy_404 = Arc::new(AtomicUsize::new(0));
+    let seen_404 = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let app_404 = Router::new()
+        .route(
+            "/v1/worker/dispatch/claim_for_request",
+            post({
+                let seen_404 = seen_404.clone();
+                move |Json(body): Json<Value>| {
+                    if let Some(id) = body["request_id"].as_str() {
+                        seen_404.lock().unwrap().push(id.to_owned());
+                    }
+                    std::future::ready((
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "error": "old peer" })),
+                    ))
+                }
+            }),
+        )
+        .route(
+            "/v1/worker/dispatch/claim",
+            post({
+                let legacy_404 = legacy_404.clone();
+                move || {
+                    legacy_404.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(Json(json!({ "claimed": null })))
+                }
+            }),
+        );
+    let b404_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b404_addr = b404_listener.local_addr().unwrap();
+    let b404 = tokio::spawn(async move { axum::serve(b404_listener, app_404).await.unwrap() });
+    let drops_404 = Arc::new(AtomicUsize::new(1));
+    let (p404_addr, p404) = spawn_tcp_drop_proxy(b404_addr, drops_404).await;
+    let q404 = HttpDispatchQueue::new(format!("http://{p404_addr}"), identity.clone());
+    assert!(matches!(
+        q404.claim(&owner, 60_000, &capabilities).await,
+        Err(awaken_dispatch_contract::DispatchError::Unavailable(_))
+    ));
+    assert_eq!(
+        legacy_404.load(Ordering::SeqCst),
+        0,
+        "R5: TCP drop before 404 must never fall back to /claim"
+    );
+    {
+        let recorded = seen_404.lock().unwrap();
+        assert!(recorded.len() >= 2 && recorded.iter().all(|id| id == &recorded[0]));
+    }
+    p404.abort();
+    b404.abort();
+
+    // R7: Terminal 400 releases PendingClaims so the next call generates a fresh request_id.
+    let seen_400 = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let app_400 = Router::new().route(
+        "/v1/worker/dispatch/claim_for_request",
+        post({
+            let seen_400 = seen_400.clone();
+            move |Json(body): Json<Value>| {
+                let mut guard = seen_400.lock().unwrap();
+                let first = guard.is_empty();
+                if let Some(id) = body["request_id"].as_str() {
+                    guard.push(id.to_owned());
+                }
+                let reply = if first {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": "bad request" })),
+                    )
+                } else {
+                    (StatusCode::OK, Json(json!({ "claimed": null })))
+                };
+                std::future::ready(reply)
+            }
+        }),
+    );
+    let b400_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b400_addr = b400_listener.local_addr().unwrap();
+    let b400 = tokio::spawn(async move { axum::serve(b400_listener, app_400).await.unwrap() });
+    let q400 = HttpDispatchQueue::new(format!("http://{b400_addr}"), identity);
+    assert!(matches!(
+        q400.claim(&owner, 60_000, &capabilities).await,
+        Err(awaken_dispatch_contract::DispatchError::Rejected(_))
+    ));
+    assert!(
+        q400.claim(&owner, 60_000, &capabilities)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let ids = seen_400.lock().unwrap();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(
+        ids[0], ids[1],
+        "R7: terminal 400 must release pending request_id instead of trapping it"
+    );
+    b400.abort();
+}
+
 #[tokio::test]
 async fn sandbox_bind_retries_only_ambiguous_transport_outcomes() {
     let claim = RunClaim {
