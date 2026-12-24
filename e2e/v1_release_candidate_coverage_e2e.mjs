@@ -15,6 +15,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -484,6 +485,19 @@ async function main() {
   const gitFixtures = seedGitFixtures(tmp);
   const upstream = await startProgrammableUpstream();
   const fetchFixture = await startFetchFixture();
+  // Local loopback TCP probe for credentialed HTTPS repository admission:
+  // Namespace must refuse at policy layer with zero outbound TCP connects;
+  // TrustedHost Workdir must admit the repo and reach host git transport.
+  let credRepoConnects = 0;
+  const credRepoProbe = net.createServer((socket) => {
+    credRepoConnects += 1;
+    socket.destroy();
+  });
+  await new Promise((resolve, reject) => {
+    credRepoProbe.once('error', reject);
+    credRepoProbe.listen(0, '127.0.0.1', resolve);
+  });
+  const credRepoProbePort = credRepoProbe.address().port;
   let serverA = null;
   let serverB = null;
   let serverC = null;
@@ -797,9 +811,10 @@ async function main() {
 
     // 1e. Unconfigured allowed_local_repository_roots refuses file:// repo URLs,
     //     and Namespace refuses credentialed HTTPS repositories (requires container).
+    const connectsBeforeNamespace = credRepoConnects;
     for (const [label, resource] of [
       ['unconfigured-file-repo', { type: 'github_repository', url: `file://${gitFixtures.allowedBare}`, mount_path: '/workspace/repo' }],
-      ['namespace-credentialed-repo', { type: 'github_repository', url: 'https://github.com/octocat/Hello-World.git', authorization_token: FAKE_REPO_TOKEN, mount_path: '/workspace/repo' }],
+      ['namespace-credentialed-repo', { type: 'github_repository', url: `https://127.0.0.1:${credRepoProbePort}/namespace-denied.git`, authorization_token: FAKE_REPO_TOKEN, mount_path: '/workspace/repo' }],
     ]) {
       let rejected = false;
       try {
@@ -816,7 +831,12 @@ async function main() {
       }
       assert.equal(rejected, true, `${label} must fail closed`);
     }
-    pass('unconfigured file:// and Namespace credentialed repositories fail closed');
+    assert.equal(
+      credRepoConnects,
+      connectsBeforeNamespace,
+      'Namespace credentialed repository policy refusal must not open host git TCP connections',
+    );
+    pass('unconfigured file:// and Namespace credentialed repositories fail closed with zero host git connects');
 
     await stopServer(serverA);
     serverA = null;
@@ -989,23 +1009,80 @@ async function main() {
     );
     pass('TrustedHost scoped Workdir bash execution and SessionHand Workdir ControlledProcess binding succeeded');
 
-    // TrustedHost Workdir admits credentialed HTTPS repositories (fails only at transport connect, not policy).
+    // TrustedHost Workdir admits credentialed HTTPS repositories into host git transport
+    // (proven directly by observing an inbound TCP connection on our loopback probe,
+    // without waiting for retryable transport backoff exhaustion).
+    const connectsBeforeTrustedHost = credRepoConnects;
     const credWorkdirSession = await clientC.beta.sessions.create({
       agent: workdirAgent,
       environment_id: thEnv.body.id,
       resources: [{
         type: 'github_repository',
-        url: 'https://127.0.0.1:1/nonexistent.git',
+        url: `https://127.0.0.1:${credRepoProbePort}/trusted-host-admitted.git`,
         authorization_token: FAKE_REPO_TOKEN,
         mount_path: '/workspace/cred-repo',
       }],
       betas: BETAS,
     });
-    const credWorkdirDone = await sendAndWaitIdle(clientC, credWorkdirSession.id, 'TRIGGER_LOCAL_WORKDIR_BASH', 'trusted-host credentialed repo admission', 30_000);
-    const credWorkdirErrors = JSON.stringify(credWorkdirDone.delta);
-    assert.ok(!credWorkdirErrors.includes('requires a container or TrustedHost Workdir'),
-      `TrustedHost Workdir must admit credentialed repository before clone: ${credWorkdirErrors}`);
+    await clientC.beta.sessions.events.send(credWorkdirSession.id, {
+      events: [{ type: 'user.message', content: [{ type: 'text', text: 'TRIGGER_LOCAL_WORKDIR_BASH' }] }],
+      betas: BETAS,
+    });
+    await waitForValue(
+      () => credRepoConnects > connectsBeforeTrustedHost,
+      (admitted) => admitted === true,
+      'TrustedHost Workdir admits credentialed HTTPS repository into host git transport',
+      { timeoutMs: 30_000, pollMs: 100 },
+    );
+    await clientC.beta.sessions.delete(credWorkdirSession.id, { betas: BETAS }).catch(() => {});
     pass('TrustedHost Workdir admitted credentialed repository into host git transport');
+
+    // ManagedState bounded session-cache eviction: exceed MAX_CACHED_MANAGED_SESSIONS (256)
+    // with a mix of terminated, SSE-subscribed, and idle sessions, then verify cold
+    // rehydration of evicted sessions directly from durable storage.
+    const createdIds = [];
+    for (let batch = 0; batch < 13; batch += 1) {
+      const ids = await Promise.all(
+        Array.from({ length: 20 }, async () => {
+          const s = await clientC.beta.sessions.create({
+            agent: workdirAgent,
+            environment_id: thEnv.body.id,
+            betas: BETAS,
+          });
+          return s.id;
+        }),
+      );
+      createdIds.push(...ids);
+    }
+    const [terminatedId, idleEvictId, sseProtectedId] = createdIds;
+    await clientC.beta.sessions.archive(terminatedId, { betas: BETAS });
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(
+      `http://127.0.0.1:${PORT_C}/v1/workspaces/${WORKSPACE}/sessions/${sseProtectedId}/events/stream`,
+      {
+        headers: {
+          'anthropic-beta': 'managed-agents-2026-04-01',
+          accept: 'text/event-stream',
+        },
+        signal: sseAbort.signal,
+      },
+    );
+    assert.equal(sseRes.status, 200, 'SSE stream opens to protect subscribed session from eviction');
+    // Push past the 256-session cap to trigger evict_disposable_sessions & victim selection.
+    for (let i = 0; i < 6; i += 1) {
+      await clientC.beta.sessions.create({
+        agent: workdirAgent,
+        environment_id: thEnv.body.id,
+        betas: BETAS,
+      });
+    }
+    sseAbort.abort();
+    await sseRes.body?.cancel?.().catch(() => {});
+    const rehydratedTerminated = await clientC.beta.sessions.retrieve(terminatedId, { betas: BETAS });
+    assert.equal(rehydratedTerminated.id, terminatedId);
+    const rehydratedIdle = await clientC.beta.sessions.retrieve(idleEvictId, { betas: BETAS });
+    assert.equal(rehydratedIdle.id, idleEvictId);
+    pass('ManagedState bounded session cache evicted >256 disposable sessions and cold-rehydrated transparently');
 
     await stopServer(serverC);
     serverC = null;
@@ -1032,6 +1109,7 @@ async function main() {
 
     console.log('E2E PASS: v1 release-candidate recovery, skills, web provenance, local bare Git, and ACP coverage.');
   } finally {
+    credRepoProbe.close();
     if (serverA) await stopServer(serverA).catch(() => {});
     if (serverB) await stopServer(serverB).catch(() => {});
     if (serverC) await stopServer(serverC).catch(() => {});

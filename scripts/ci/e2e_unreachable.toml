@@ -767,3 +767,27 @@ ranges = ["200-211", "213-218", "220-223", "225-229"]
 reason = "EnvironmentApplication::ensure_default_environment is a synchronous-delivery library helper with no served binary caller; served processes call bootstrap_default_environment instead."
 evidence = "cargo test -p awaken-environment-application configurable_default_environment_synchronizes_to_execution_catalog_and_protects_active_default"
 
+[[waiver]]
+path = "crates/platform/committed-truth/awaken-store-sqlite/src/thread_cache.rs"
+ranges = ["68-70", "72-74", "102", "145", "156", "162-166", "168", "170", "255-266"]
+reason = "Bounded history cache inspection helpers (cached_thread_count/cached_bytes), 16MiB/64-thread cap-overflow LRU eviction, and CurrentThread Tokio runtime bridge fallback unreachable in MultiThread served binaries."
+evidence = "cargo test -p awaken-store-sqlite --test bounded_memory"
+
+[[waiver]]
+path = "crates/platform/committed-truth/awaken-store-postgres/src/thread_cache.rs"
+ranges = ["56-58", "60-62", "75-84", "95", "130", "134-136", "141", "147-151", "153", "155"]
+reason = "Bounded history cache inspection helpers, synchronous get_state compatibility view (served Postgres uses async authoritative_*), and 16MiB/64-thread cap-overflow LRU eviction unreachable under bounded E2E traffic."
+evidence = "cargo test -p awaken-store-postgres lru_evicts_by_thread_count_and_byte_budget"
+
+[[waiver]]
+path = "crates/platform/committed-truth/awaken-store-sqlite/src/lib.rs"
+ranges = ["171-173", "176", "280-282", "292", "295-296", "300", "303-305", "318", "323-324", "329", "352", "357-358", "363", "484", "522-525"]
+reason = "Open-failure pool cleanup, explicit read_pool close(), cached_history_* library inspection API, poisoned-lock/SQLite-read-error fallbacks, and direct CheckpointReader SQLite error paths unreachable from healthy served HTTP APIs."
+evidence = "cargo test -p awaken-store-sqlite --test bounded_memory"
+
+[[waiver]]
+path = "crates/platform/committed-truth/awaken-store-postgres/src/lib.rs"
+ranges = ["399-404", "407-412", "436"]
+reason = "cached_history_thread_count/cached_history_bytes library inspection API and synchronous committed_state compatibility delegator (served Postgres calls authoritative_committed_state)."
+evidence = "cargo test -p awaken-store-postgres lru_evicts_by_thread_count_and_byte_budget"
+

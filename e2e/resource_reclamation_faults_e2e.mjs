@@ -521,6 +521,9 @@ async function main() {
           AND intent_id = 'external-skill-reclaimer';`,
     );
 
+    // A pre-SIGKILL reclaimer tick can legitimately hold a 30s `claimed` lease
+    // on an intent before process death; wait past that lease TTL plus scan
+    // interval so the replacement process can legally reclaim without stealing.
     const failed = await waitFor(
       directory,
       [
@@ -538,6 +541,7 @@ async function main() {
         && intent.attempts >= 1
         && (intent.target.resource_id !== skillId
           || /expected value|key must be a string/u.test(intent.last_error)),
+      45_000,
     );
     const byResource = new Map(failed.map((intent) => [logicalResourceId(intent), intent]));
     assert.match(byResource.get(releaseFailure).last_error, /injected release failure/u);
@@ -612,6 +616,7 @@ async function main() {
         skillId,
       ],
       (intent) => intent.status === 'completed',
+      45_000,
     );
     assert.ok(completed.every((intent) => intent.receipt !== null));
     assert.equal(byResource.get(releaseFailure).attempts + 1, intentFor(directory, releaseFailure).attempts);
