@@ -440,9 +440,11 @@ const HEAVY_ORCHESTRATOR_PATTERN = /(?:stage_change_coverage_e2e\.ts|run_managed
 // (20000..29999) when E2E_PORT is unset; multi-server endurance tests
 // (`v1_release_candidate_coverage_e2e.mjs`, `local_storage_data_ops_e2e.mjs`)
 // each spin up 6-8 Rust server/worker processes with tight worker heartbeat
-// proof windows. Run them serially so they neither collide on default port
-// blocks nor starve worker heartbeats under parallel WSL2 CPU contention.
-const SERIAL_PREPASS_PATTERN = /(?:^|\s)node\s+(?:harness_process_lifecycle_e2e|v1_release_candidate_coverage_e2e|local_storage_data_ops_e2e)\.mjs(?:\s|$)/u;
+// proof windows; container-tier leaf suites share the host Docker/Podman daemon
+// with `stage_change_coverage_e2e.ts`'s `container_docker` (which asserts exact
+// daemon-wide `awaken.sandbox=1` container count and runs pre-test cleanup).
+// Run all of these serially before the parallel phase so they never collide.
+const SERIAL_PREPASS_PATTERN = /(?:(?:^|\s)node\s+(?:harness_process_lifecycle_e2e|v1_release_candidate_coverage_e2e|local_storage_data_ops_e2e)\.mjs(?:\s|$)|(?:^|\s)(?:SESSION_ENVIRONMENT_TIER|AWAKEN_E2E_CONTAINER_ENGINE)=[^\s]*(?:docker|podman)[^\s]*(?:\s|$))/u;
 
 export function orderForConcurrency(entries, jobs) {
   if (jobs <= 1) return entries;

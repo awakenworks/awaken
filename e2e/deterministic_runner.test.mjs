@@ -339,6 +339,7 @@ test('isolates harness lifecycle and multi-server endurance E2Es in a serial pas
     { command: 'npx tsx stage_change_coverage_e2e.ts', owner: 'test:runtime-stages' },
     { command: 'node v1_release_candidate_coverage_e2e.mjs', owner: 'test:coverage-gaps' },
     { command: 'node local_storage_data_ops_e2e.mjs', owner: 'test:coverage-gaps' },
+    { command: 'SESSION_ENVIRONMENT_TIER=${AWAKEN_E2E_CONTAINER_ENGINE:-docker} tsx hand_brain_remote_worker_e2e.ts', owner: 'test:runtime-stages > test:hand-brain-container' },
     { command: 'node b.mjs', owner: 'test' },
   ];
 
@@ -356,6 +357,7 @@ test('isolates harness lifecycle and multi-server endurance E2Es in a serial pas
       'node harness_process_lifecycle_e2e.mjs',
       'node v1_release_candidate_coverage_e2e.mjs',
       'node local_storage_data_ops_e2e.mjs',
+      'SESSION_ENVIRONMENT_TIER=${AWAKEN_E2E_CONTAINER_ENGINE:-docker} tsx hand_brain_remote_worker_e2e.ts',
     ],
   );
   assert.deepEqual(
