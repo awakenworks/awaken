@@ -687,6 +687,39 @@ def workflow_gate_errors(workflows: dict[str, str]) -> list[str]:
                 if "        if: runner.environment == 'github-hosted'" not in step.splitlines():
                     errors.append(f"{path}: Rust cache must run only on GitHub-hosted runners")
     errors += workflow_only_registry_errors(workflows)
+    errors += workflow_action_pin_errors(workflows)
+    return errors
+
+
+def workflow_action_pin_errors(workflows: dict[str, str]) -> list[str]:
+    """Every third-party GitHub Action must be pinned to one consistent 40-hex SHA."""
+
+    errors: list[str] = []
+    pins: dict[str, dict[str, list[str]]] = {}
+    action_use = re.compile(
+        r"^\s*(?:-\s*)?uses:\s*([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)@([^\s#]+)"
+    )
+    hex_sha = re.compile(r"^[0-9a-f]{40}$")
+    for relative, workflow in sorted(workflows.items()):
+        for lineno, line in enumerate(workflow.splitlines(), 1):
+            match = action_use.match(line)
+            if not match:
+                continue
+            action, ref = match.group(1), match.group(2)
+            if not hex_sha.match(ref):
+                errors.append(
+                    f"{relative}:{lineno}: action `{action}@{ref}` must be pinned to a 40-char commit SHA"
+                )
+                continue
+            pins.setdefault(action, {}).setdefault(ref, []).append(f"{relative}:{lineno}")
+    for action, shas in sorted(pins.items()):
+        if len(shas) > 1:
+            summary = "; ".join(
+                f"{sha} ({', '.join(locs)})" for sha, locs in sorted(shas.items())
+            )
+            errors.append(
+                f"inconsistent commit SHA pins for `{action}` across workflows: {summary}"
+            )
     return errors
 
 
@@ -1714,6 +1747,13 @@ def self_test() -> None:
     assert workflow_only_registry_errors({canary: "run: true\n"}), \
         "W13 a registered command no workflow runs is stale"
     assert not workflow_only_registry_errors(workflows), "W13 the live registry is current"
+    assert not workflow_action_pin_errors(workflows), "W15 every workflow action uses one canonical 40-hex SHA"
+    assert workflow_action_pin_errors({".github/workflows/a.yml": "      - uses: actions/checkout@v6\n"}), \
+        "W15 unpinned tag ref is rejected"
+    assert workflow_action_pin_errors({
+        ".github/workflows/a.yml": "      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093\n",
+        ".github/workflows/b.yml": "      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dfdb5c8093\n",
+    }), "W15 transposed or divergent SHA pin is rejected"
     for changed_workflows in (
         {**workflows, canary: workflows[canary].replace("  workflow_call:\n", "")},
         {**workflows, RELEASE_WORKFLOW: workflows[RELEASE_WORKFLOW].replace(

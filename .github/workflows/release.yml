@@ -811,13 +811,13 @@ jobs:
           pattern: awaken-*
           merge-multiple: true
       - name: Download the Control, Coordinator, and Worker digests
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dfdb5c8093 # v4.3.0
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           pattern: runtime-image-*
           merge-multiple: true
       - name: Download the packaged Helm chart
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dfdb5c8093 # v4.3.0
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           name: helm-chart
