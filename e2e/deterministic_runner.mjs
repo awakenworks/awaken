@@ -9,6 +9,7 @@
 //     npm run test:deterministic -- --prebuild-only
 
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -30,6 +31,54 @@ export { withoutAmbientProviderKeys } from './process_environment.mjs';
 
 const E2E_ROOT = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(E2E_ROOT, '..');
+
+function canBindPort(port) {
+  return new Promise((resolve) => {
+    const server = net.createServer();
+    server.once('error', () => resolve(false));
+    server.listen(port, '127.0.0.1', () => {
+      server.close(() => resolve(true));
+    });
+  });
+}
+
+async function isPortBlockFree(base, width = 100) {
+  for (let offset = 0; offset < width; offset += 1) {
+    if (!(await canBindPort(base + offset))) return false;
+  }
+  return true;
+}
+
+export async function allocateWorkerPortBlocks(
+  workerCount,
+  { minPort = 24_000, maxPort = 30_000, blockWidth = 100 } = {},
+) {
+  const span = maxPort - minPort;
+  const totalBlocks = Math.floor(span / blockWidth);
+  const stride = Math.max(blockWidth, Math.floor(span / Math.max(1, workerCount) / blockWidth) * blockWidth);
+  const reserved = new Set();
+  const blocks = [];
+  for (let workerId = 0; workerId < workerCount; workerId += 1) {
+    const preferred = minPort + ((workerId * stride) % span);
+    let chosen = null;
+    for (let step = 0; step < totalBlocks; step += 1) {
+      const candidate = minPort + ((preferred - minPort + step * blockWidth) % span);
+      if (reserved.has(candidate)) continue;
+      if (await isPortBlockFree(candidate, blockWidth)) {
+        chosen = candidate;
+        break;
+      }
+    }
+    if (chosen === null) {
+      throw new Error(
+        `no free ${blockWidth}-port E2E block available in ${minPort}..${maxPort - 1} for worker ${workerId}`,
+      );
+    }
+    reserved.add(chosen);
+    blocks.push(chosen);
+  }
+  return blocks;
+}
 
 export function splitCommands(script) {
   return script.split(/\s*&&\s*/).filter(Boolean);
@@ -568,9 +617,10 @@ export async function runMain() {
   const workerCount = Math.min(jobs, Math.max(1, parallel.length));
   // Keep worker port blocks disjoint inside 24000..29999 (below Linux's
   // 32768..60999 ephemeral range and away from harness_process_lifecycle's
-  // 20000 / 23117 fixtures) so concurrent leaves and nested SDK anchors never
-  // race on harness.mjs's 100-slot pid%100 fallback.
-  const workerPortStride = workerCount <= 6 ? 1_000 : Math.floor(6_000 / workerCount);
+  // 20000 / 23117 fixtures), probing every port in each 100-port block so host
+  // services listening inside the range (e.g. 28001) are never handed to a leaf.
+  const workerPortBlocks = await allocateWorkerPortBlocks(Math.max(1, workerCount));
+  const serialPortBase = workerPortBlocks[0];
   const executeEntry = async (entry, displayIndex, workerId, workerPortBase) => {
     const header = `[e2e ${displayIndex + 1}/${totalScheduled}] ${entry.command}`;
     if (!buffered) console.log(`\n${header}`);
@@ -618,12 +668,12 @@ export async function runMain() {
   };
 
   for (let index = 0; index < serial.length; index += 1) {
-    await executeEntry(serial[index], index, 'serial', 24_000);
+    await executeEntry(serial[index], index, 'serial', serialPortBase);
   }
 
   let nextIndex = 0;
   const runWorker = async (workerId) => {
-    const workerPortBase = 24_000 + workerId * workerPortStride;
+    const workerPortBase = workerPortBlocks[workerId];
     while (firstError === null) {
       const index = nextIndex;
       if (index >= parallel.length) return;
