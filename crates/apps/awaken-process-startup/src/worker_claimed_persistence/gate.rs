@@ -382,6 +382,21 @@ impl RootGate {
                     .rollback()
                     .await
                     .map_err(|rollback| SessionMutationError::admission(unavailable(rollback)))?;
+                // Inside a borrowed REPEATABLE READ transaction, commit_on emits
+                // SessionRepositoryError::NotApplied exclusively when PostgreSQL
+                // aborts `managed_session FOR UPDATE` with SQLSTATE 40001/40P01
+                // because another transaction updated that row. Translate it to
+                // Conflict here so outer ROOT_CAS_ATTEMPTS loops reload Root and
+                // retry, while non-RootGate pre-commit outages keep Q1 NotApplied.
+                if matches!(self.selected.roots, ClaimConnectionUse::Borrowed)
+                    && !matches!(
+                        self.purpose,
+                        ClaimPurpose::Resume | ClaimPurpose::ResumeBegin
+                    )
+                    && matches!(error, SessionRepositoryError::NotApplied(_))
+                {
+                    return Err(SessionMutationError::Conflict);
+                }
                 Err(error.into())
             }
         }

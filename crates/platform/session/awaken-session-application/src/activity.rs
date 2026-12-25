@@ -584,9 +584,7 @@ impl SessionActivities {
                 .await
             {
                 Ok(commit) => return Ok(commit.into_session()),
-                Err(SessionMutationError::Conflict | SessionMutationError::NotApplied(_))
-                    if attempt + 1 < ROOT_CAS_ATTEMPTS =>
-                {
+                Err(SessionMutationError::Conflict) if attempt + 1 < ROOT_CAS_ATTEMPTS => {
                     continue;
                 }
                 Err(error) => return Err(SessionActivityError::mutation(error)),
@@ -1303,9 +1301,7 @@ impl SessionActivities {
                             )
                         });
                 }
-                Err(SessionMutationError::Conflict | SessionMutationError::NotApplied(_))
-                    if attempt + 1 < ROOT_CAS_ATTEMPTS =>
-                {
+                Err(SessionMutationError::Conflict) if attempt + 1 < ROOT_CAS_ATTEMPTS => {
                     continue;
                 }
                 Err(error) => return Err(SessionActivityError::mutation(error)),
@@ -1480,19 +1476,23 @@ mod final_admission_tests {
     }
 
     #[tokio::test]
-    async fn activity_cas_retries_transient_not_applied_and_preserves_persistent_refusal() {
-        // Cause/effect table: C1 commit returns NotApplied once (PostgreSQL
-        // SQLSTATE 40001 on managed_session FOR UPDATE) then commits; C2 commit
-        // returns NotApplied on every attempt. E1 C1 reloads and admits cleanly;
-        // E2 C2 returns NotApplied -> session_run_not_admitted without hiding refusal.
-        struct NotAppliedCommit {
+    async fn activity_cas_retries_conflict_and_preserves_q1_not_applied_immediately() {
+        // Cause/effect table:
+        // C1 commit returns Conflict once (e.g. RootGate translating a
+        //    REPEATABLE READ managed_session FOR UPDATE 40001 into Conflict)
+        //    then commits -> E1 reloads Root and admits cleanly in 2 attempts.
+        // C2 commit returns NotApplied (pre-commit storage outage, Q1) ->
+        //    E2 returns SessionActivityError::NotApplied immediately on
+        //    attempt 1 (`session_run_not_admitted`) without swallowing Q1.
+        struct ScriptedCommit {
             mutations: Arc<crate::SessionMutations>,
+            first_error: SessionMutationError,
             remaining_refusals: AtomicUsize,
             attempts: AtomicUsize,
         }
 
         #[async_trait::async_trait]
-        impl crate::SessionRootCommit for NotAppliedCommit {
+        impl crate::SessionRootCommit for ScriptedCommit {
             async fn commit(
                 &self,
                 owner_scope: &str,
@@ -1507,9 +1507,7 @@ mod final_admission_tests {
                         .compare_exchange(prev, prev - 1, Ordering::SeqCst, Ordering::SeqCst)
                         .is_ok()
                 {
-                    return Err(SessionMutationError::NotApplied(
-                        "simulated SQLSTATE 40001".into(),
-                    ));
+                    return Err(self.first_error.clone());
                 }
                 self.mutations.commit(owner_scope, mutation).await
             }
@@ -1527,14 +1525,21 @@ mod final_admission_tests {
             }
         }
 
-        for (label, refusals, expect_ok) in [("transient", 1, true), ("persistent", 10, false)] {
+        for (label, first_error, expect_ok) in [
+            ("conflict-retries", SessionMutationError::Conflict, true),
+            (
+                "not-applied-q1",
+                SessionMutationError::NotApplied("pre-commit outage".into()),
+                false,
+            ),
+        ] {
             let store = Arc::new(
                 awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
                     .await
                     .unwrap(),
             );
             let session =
-                awaken_session_types::SessionId::from(format!("activity-not-applied-{label}"));
+                awaken_session_types::SessionId::from(format!("activity-cas-policy-{label}"));
             crate::tests::create(
                 store.as_ref(),
                 crate::tests::persisted(session.as_str(), false, "idle"),
@@ -1549,9 +1554,10 @@ mod final_admission_tests {
             let operation = awaken_session_execution_contract::session_run_activity_operation_id(
                 &session, &run,
             );
-            let gate = NotAppliedCommit {
+            let gate = ScriptedCommit {
                 mutations: app.activities.mutations.clone(),
-                remaining_refusals: AtomicUsize::new(refusals),
+                first_error,
+                remaining_refusals: AtomicUsize::new(1),
                 attempts: AtomicUsize::new(0),
             };
             let result = app
@@ -1567,18 +1573,18 @@ mod final_admission_tests {
                 )
                 .await;
             if expect_ok {
-                let (committed, epoch) = result.expect("E1 transient NotApplied retries cleanly");
+                let (committed, epoch) = result.expect("E1 Conflict reloads and retries cleanly");
                 assert_eq!(committed.revision.0, epoch);
                 assert_eq!(gate.attempts.load(Ordering::SeqCst), 2);
             } else {
                 let err = result.unwrap_err();
                 assert!(
                     matches!(err, SessionActivityError::NotApplied(_)),
-                    "E2 persistent NotApplied stays NotApplied: {err:?}"
+                    "E2 Q1 NotApplied must surface immediately: {err:?}"
                 );
                 let run_err = SessionActivities::activity_operation_error(&operation, err);
                 assert_eq!(run_err.code, "session_run_not_admitted");
-                assert_eq!(gate.attempts.load(Ordering::SeqCst), ROOT_CAS_ATTEMPTS);
+                assert_eq!(gate.attempts.load(Ordering::SeqCst), 1);
             }
         }
     }

@@ -1093,7 +1093,19 @@ k3d_import_images() {
     archives+=("$archive")
   done
   if (( status == 0 )); then
-    k3d image import "${archives[@]}" -c "$cluster" --mode direct >/dev/null || status=$?
+    local import_err_file="$archive_dir/import.stderr"
+    k3d image import "${archives[@]}" -c "$cluster" --mode direct >/dev/null 2>"$import_err_file" || status=$?
+    if (( status != 0 )) && grep -qE 'closed network connection|read/write on closed pipe' "$import_err_file"; then
+      # Transient multi-node Docker Unix socket stream drop during parallel
+      # direct import; retry once after a short settle pause.
+      # awaken-allow(wait): single bounded settle pause before one retry on transient Docker socket closed-pipe.
+      sleep 2
+      status=0
+      k3d image import "${archives[@]}" -c "$cluster" --mode direct >/dev/null 2>"$import_err_file" || status=$?
+    fi
+    if [[ -s "$import_err_file" ]]; then
+      cat "$import_err_file" >&2
+    fi
   fi
   local cleanup_status=0
   rm -rf -- "$archive_dir" || cleanup_status=$?

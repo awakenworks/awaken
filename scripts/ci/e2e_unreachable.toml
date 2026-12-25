@@ -1,7 +1,7 @@
 version = 1
 
 # One served-process exclusion policy for E2E and combined reports.
-ignore_filename_regex = '''(awaken-store-conformance|awaken-runtime-examples|awaken-eval|awaken-scenario-host|awaken-protocol-managed-testkit)/|awaken-dispatch/src/memory(\.rs|/)|awaken-work-store/src/inmem\.rs|awaken-config-resolver/src/reference_stores\.rs|awaken-session-contract/src/repository/reference_eval\.rs|awaken-credential-vault/src/repo/in_memory\.rs|awaken-protocol-acp/src/(error|real_acp)\.rs|awaken-protocol-managed/src/test_support\.rs|awaken-session-realization/src/test_support\.rs|awaken-credential-vault/src/test_support\.rs|awaken-file-store/src/test_support\.rs|awaken-coordinator/src/(models|coordinator_persistence)\.rs|awaken-dispatch-erasure/src/runtime_persistence\.rs|awaken-dispatch/src/(object|object_router)\.rs|awaken-file-store/src/object\.rs|awaken-container-contract/src/create_metadata\.rs|awaken-session-executor/src/unavailable_worker\.rs|awaken-work-store/src/postgres_participation\.rs|awaken-session-store/src/postgres/participation\.rs|awaken-dispatch/src/postgres_checkpoint/participation\.rs|awaken-store-postgres/src/recovery\.rs|awaken-store-postgres/src/queries/claimed_resource\.rs|awaken-coordinator/src/runtime_authority/(postgres_claimed|nats_wake|object)\.rs|awaken-process-startup/src/process_stores/postgres_participation\.rs|awaken-session-executor/src/coordination/claimed_persistence\.rs|awaken-session-run-delivery/src/session_dispatch_observer/claimed_persistence\.rs|awaken-session-application/src/activity/claimed_repository\.rs|awaken-session-application/src/construction/claimed_persistence\.rs|awaken-credential-store/src/postgres/claimed_resource\.rs|awaken-credential-store/src/sealed/claimed_read\.rs|awaken-file-store/src/(postgres/claimed_resource|independent_scope)\.rs|awaken-resource-store/src/(postgres/claimed_resource|reference_scope)\.rs|awaken-resource-application/src/execution_sources/claimed_effects\.rs|awaken-dispatch-erasure/src/runtime_authority/claimed_recovery\.rs|awaken-dispatch-http/src/worker_dispatch/session_coordination/claimed_activity\.rs|awaken-session-application-contract/src/claimed_persistence/prepared\.rs|awaken-dispatch-execution/src/worker/(local_authority|operator_input/local|reservation_recovery/local_prepared)\.rs|awaken-dispatch-contract/src/commit_epoch/local_operator\.rs|awaken-session-application-contract/src/worker_lease/local_claimed\.rs|awaken-credential-materializer/src/oauth_artifact_import\.rs|/(migration_profiles|release_profile)\.rs$'''
+ignore_filename_regex = '''(awaken-store-conformance|awaken-runtime-examples|awaken-eval|awaken-scenario-host|awaken-protocol-managed-testkit)/|awaken-dispatch/src/memory(\.rs|/)|awaken-work-store/src/inmem\.rs|awaken-config-resolver/src/reference_stores\.rs|awaken-session-contract/src/repository/reference_eval\.rs|awaken-credential-vault/src/repo/in_memory\.rs|awaken-protocol-acp/src/(error|real_acp)\.rs|awaken-protocol-managed/src/test_support\.rs|awaken-session-realization/src/test_support\.rs|awaken-credential-vault/src/test_support\.rs|awaken-file-store/src/test_support\.rs|awaken-coordinator/src/(models|coordinator_persistence)\.rs|awaken-dispatch-erasure/src/runtime_persistence\.rs|awaken-dispatch/src/(object|object_router)\.rs|awaken-file-store/src/object\.rs|awaken-container-contract/src/create_metadata\.rs|awaken-session-executor/src/unavailable_worker\.rs|awaken-work-store/src/postgres_(participation|session_leases)\.rs|awaken-session-store/src/postgres/participation\.rs|awaken-dispatch/src/postgres_checkpoint/participation\.rs|awaken-store-postgres/src/recovery\.rs|awaken-store-postgres/src/queries/claimed_resource\.rs|awaken-coordinator/src/runtime_authority/(postgres_claimed|nats_wake|object)\.rs|awaken-process-startup/src/process_stores/postgres_participation\.rs|awaken-session-executor/src/coordination/claimed_persistence\.rs|awaken-session-run-delivery/src/session_dispatch_observer/claimed_persistence\.rs|awaken-session-application/src/activity/claimed_repository\.rs|awaken-session-application/src/construction/claimed_persistence\.rs|awaken-credential-store/src/postgres/claimed_resource\.rs|awaken-credential-store/src/sealed/claimed_read\.rs|awaken-file-store/src/(postgres/claimed_resource|independent_scope)\.rs|awaken-resource-store/src/(postgres/claimed_resource|reference_scope)\.rs|awaken-resource-application/src/execution_sources/claimed_effects\.rs|awaken-dispatch-erasure/src/runtime_authority/claimed_recovery\.rs|awaken-dispatch-http/src/worker_dispatch/session_coordination/claimed_activity\.rs|awaken-session-application-contract/src/claimed_persistence/prepared\.rs|awaken-dispatch-execution/src/worker/(local_authority|operator_input/local|reservation_recovery/local_prepared)\.rs|awaken-dispatch-contract/src/commit_epoch/local_operator\.rs|awaken-session-application-contract/src/worker_lease/local_claimed\.rs|awaken-credential-materializer/src/oauth_artifact_import\.rs|/(migration_profiles|release_profile)\.rs$'''
 
 # Audited zero-hit changed executable lines only. The checker counts a selected
 # line only while its LCOV counter is zero, rejects stale entries, and caps this
@@ -34,9 +34,9 @@ evidence = "cargo test -p awaken-session-run-delivery (inline #[cfg(test)] in cr
 
 [[waiver]]
 path = "crates/apps/awaken-process-startup/src/worker_claimed_persistence.rs"
-ranges = ["273-279", "281-283", "285-291", "293-298", "300-302", "304", "306-308", "311", "473"]
-reason = "Stale or retired Work-row terminal-control waiver and environment-mismatch fencing guards unreachable under valid leases."
-evidence = "cargo test -p awaken-process-startup (crates/apps/awaken-process-startup/tests/build_script_contract.rs)"
+ranges = ["149-152", "154", "157-161", "163-168", "170", "172", "185-186", "190-193", "195", "198", "238-239", "251", "256-257", "259-260", "262", "264", "279", "346-347", "361", "363", "368", "385-387", "397", "404", "414-416", "419-421", "425", "433-436", "438", "440-445", "455-457", "501", "503-509", "511", "513", "524", "528-530", "556", "558", "573", "575-581", "583-584", "594-596", "600-602", "605", "607", "613-617", "637"]
+reason = "PostgreSQL SQLSTATE 40001 REPEATABLE READ serialization retry helpers, stale/retired Work-row terminal-control waivers, and lease-fencing guards unreachable in hermetic single-stream E2E."
+evidence = "cargo test -p awaken-process-startup --lib -- serialization_retry_tests; cargo test -p awaken-process-startup --test build_script_contract"
 
 [[waiver]]
 path = "crates/platform/execution/awaken-dispatch-execution/src/worker/operator_input.rs"
@@ -70,9 +70,9 @@ evidence = "cargo test -p awaken-session-executor (crates/platform/execution/awa
 
 [[waiver]]
 path = "crates/platform/session/awaken-session-application/src/coordination.rs"
-ranges = ["520", "538-539", "541-543", "827-837", "839-841", "843-846", "851", "872", "1551"]
-reason = "Staged-reply operation mismatch and claimed prepared-activity repository helpers unreachable from served Postgres composition."
-evidence = "cargo test -p awaken-session-application (crates/platform/session/awaken-session-application/src/tests/application_fixture.rs)"
+ranges = ["309", "311", "313-316", "320-322"]
+reason = "Concurrent StaleUsageObservation refresh-and-retry exhaustion guards during Session budget settlement unreachable under single-stream E2E."
+evidence = "cargo test -p awaken-session-application --lib -- budget_tightening"
 
 [[waiver]]
 path = "crates/sdk/contracts/awaken-runtime-contract/src/operator_input.rs"
@@ -264,8 +264,8 @@ evidence = "cargo test -p awaken-process-startup (crates/apps/awaken-process-sta
 
 [[waiver]]
 path = "crates/platform/session/awaken-session-application/src/event_batches.rs"
-ranges = ["563", "1310-1313", "1353", "1840-1842", "1958"]
-reason = "Event-batch CAS conflict exhaustion and corrupt batch-state recovery guards."
+ranges = ["1986-1988"]
+reason = "Event-batch Unavailable, NotApplied, and StaleUsageObservation error-mapping arms unreachable without injected storage faults."
 evidence = "cargo test -p awaken-session-application (crates/platform/session/awaken-session-application/src/tests/application_fixture.rs)"
 
 [[waiver]]
@@ -288,8 +288,8 @@ evidence = "cargo test -p awaken-credential-store (crates/platform/credentials/a
 
 [[waiver]]
 path = "crates/platform/dispatch/awaken-dispatch/src/postgres_checkpoint.rs"
-ranges = ["96-97", "99-102", "112", "263-265"]
-reason = "Postgres checkpoint storage-error and corrupt-row decoding guards unreachable under healthy Postgres."
+ranges = ["23-25", "27", "29", "31-34", "36", "116-131", "139-141", "181-183"]
+reason = "PostgreSQL SQLSTATE 40001 checkpoint error classification and claimed-transaction put_checked_on/delete_checked_on delegators unreachable without concurrent PG fault contention."
 evidence = "cargo test -p awaken-dispatch (crates/platform/dispatch/awaken-dispatch/tests/any_store.rs)"
 
 [[waiver]]
@@ -330,9 +330,9 @@ evidence = "cargo test -p awaken-dispatch-contract (crates/platform/dispatch/awa
 
 [[waiver]]
 path = "crates/platform/session/awaken-session-application/src/coordination/model_admission.rs"
-ranges = ["139", "170", "173", "190", "197-200", "214"]
-reason = "Model-admission claim-fencing and storage-unavailable error propagation branches."
-evidence = "cargo test -p awaken-session-application (crates/platform/session/awaken-session-application/src/tests/application_fixture.rs)"
+ranges = ["125-126", "129", "134-136"]
+reason = "Model-admission NotApplied and StaleUsageObservation concurrent refresh-and-retry branches unreachable in single-stream deterministic E2E."
+evidence = "cargo test -p awaken-session-application --lib -- budget_tightening"
 
 [[waiver]]
 path = "crates/platform/session/awaken-session-application-contract/src/claimed_persistence.rs"
@@ -390,8 +390,8 @@ evidence = "cargo test -p awaken-file-store (crates/platform/resources/awaken-fi
 
 [[waiver]]
 path = "crates/platform/session/awaken-session-application/src/resource_manifests.rs"
-ranges = ["467-468", "508", "510-512", "538", "597"]
-reason = "Corrupt resource-manifest invariant and storage-unavailable error branches."
+ranges = ["105"]
+reason = "Resource-manifest SessionMutationError::NotApplied pre-commit storage-outage mapping arm unreachable without storage fault injection."
 evidence = "cargo test -p awaken-session-application (crates/platform/session/awaken-session-application/src/tests/application_fixture.rs)"
 
 [[waiver]]
@@ -709,8 +709,8 @@ evidence = "cargo test -p awaken-worker-contract select_compatible_acp_capabilit
 
 [[waiver]]
 path = "crates/platform/deployment/awaken-deployment-application/src/scheduler.rs"
-ranges = ["96-102", "107", "123-124", "126-127", "130-132", "136", "201", "225"]
-reason = "Pending-run crash recovery after transient launcher Unavailable, non-Unavailable launcher fault returns, and MAX_CATCHUP_PER_TICK (64 overdue fires in one wall-clock tick) cannot be injected through live wall-clock HTTP API scenarios."
+ranges = ["92-94", "96-102", "107", "117-119", "121-128", "130-136", "200-201", "225"]
+reason = "Pending-run crash recovery after transient launcher Unavailable, archived-agent launch refusal during recovery, non-Unavailable launcher fault returns, and MAX_CATCHUP_PER_TICK (64 overdue fires in one wall-clock tick) cannot be injected through live wall-clock HTTP API scenarios."
 evidence = "cargo test -p awaken-deployment-application scheduler_recovers_pending_run_after_transient_unavailable_and_continues_batch"
 
 [[waiver]]
@@ -745,8 +745,8 @@ evidence = "cargo test -p awaken-acp-contract capability_profile_token_decouples
 
 [[waiver]]
 path = "crates/platform/session/awaken-session-application/src/mutation.rs"
-ranges = ["318-322", "328-331", "338-339", "352"]
-reason = "withdraw_unused_preparation NotFound-to-Superseded and CAS-exhaustion guards require concurrent Session removal or mutation between preparation admission and withdrawal."
+ranges = ["310", "313-314", "318-322", "328-331", "334-339", "345", "350", "352"]
+reason = "withdraw_unused_preparation NotFound-to-Superseded, early-return, and CAS-exhaustion guards require concurrent Session removal or mutation between preparation admission and withdrawal."
 evidence = "cargo test -p awaken-session-application"
 
 [[waiver]]
@@ -790,4 +790,46 @@ path = "crates/platform/committed-truth/awaken-store-postgres/src/lib.rs"
 ranges = ["399-404", "407-412", "436"]
 reason = "cached_history_thread_count/cached_history_bytes library inspection API and synchronous committed_state compatibility delegator (served Postgres calls authoritative_committed_state)."
 evidence = "cargo test -p awaken-store-postgres lru_evicts_by_thread_count_and_byte_budget"
+
+[[waiver]]
+path = "crates/apps/awaken-process-startup/src/worker_claimed_persistence/checkpoints.rs"
+ranges = ["15-20", "22-23", "26", "28-33", "35-36", "39", "60-61", "64", "78", "94-96", "98-104", "109", "112-117", "121", "123-124", "142", "178", "180", "183", "185", "203-205", "207", "209-210", "244-246", "251", "253", "266", "268", "273", "275", "278", "280", "302", "304", "320", "322", "354", "356"]
+reason = "Claimed PostgreSQL stream-checkpoint SQLSTATE 40001 retry wrappers, stale/expired claim fencing rejections, and storage-unavailable error paths unreachable in hermetic deterministic E2E."
+evidence = "cargo test -p awaken-process-startup --lib -- serialization_retry_tests"
+
+[[waiver]]
+path = "crates/apps/awaken-process-startup/src/worker_claimed_persistence/gate.rs"
+ranges = ["25-26", "31", "33", "53", "55-56", "58", "77-78", "86-87", "89-90", "128-129", "131-132", "139-140", "143-144", "148-149", "153-154", "161", "164-165", "170-173", "176", "179-188", "196-197", "202-205", "223", "230-231", "241-244", "247-250", "313-315", "319-323", "325", "391-395"]
+reason = "RootGate REPEATABLE READ SQLSTATE 40001 retry and NotApplied-to-Conflict translation, activity idempotency-receipt pre-check recovery, and stale-claim fencing guards unreachable without concurrent PG contention."
+evidence = "cargo test -p awaken-process-startup --lib -- serialization_retry_tests; cargo test -p awaken-session-application --lib -- activity_cas_retries"
+
+[[waiver]]
+path = "crates/apps/awaken-process-startup/src/worker_claimed_persistence/sessions.rs"
+ranges = ["103-104", "106-107", "109", "114", "121", "140-142"]
+reason = "Claimed session settlement SQLSTATE 40001 mapping, storage-unavailable propagation, and unsupplied-prefix internal invariant guard unreachable under healthy single-stream E2E."
+evidence = "cargo test -p awaken-process-startup --lib -- serialization_retry_tests"
+
+[[waiver]]
+path = "crates/platform/dispatch/awaken-dispatch/src/postgres.rs"
+ranges = ["486-487", "490-493", "512", "527-530", "535-539", "580-586", "590-595", "603-605", "629-634", "659-661"]
+reason = "PostgreSQL claim-lock SQLSTATE 40001 retry backoff, lock_session_run_reservation_checked helpers, and incomplete-lease-authority corruption guard unreachable without concurrent PG row-lock contention."
+evidence = "cargo test -p awaken-dispatch (crates/platform/dispatch/awaken-dispatch/tests/any_store.rs)"
+
+[[waiver]]
+path = "crates/platform/dispatch/awaken-coordinator-client/src/dispatch_client.rs"
+ranges = ["81-82", "84", "89", "93", "386-388", "408-409", "428", "433-434", "438", "507-509", "511-513"]
+reason = "Remote worker HTTP dispatch client 404/501 legacy fallback, 5xx retry, and 4xx terminal settlement release paths require degraded or mismatched coordinator HTTP responses."
+evidence = "cargo test -p awaken-coordinator-client (crates/platform/dispatch/awaken-coordinator-client/src/dispatch_client.rs)"
+
+[[waiver]]
+path = "crates/platform/session/awaken-session-application/src/application.rs"
+ranges = ["174-180"]
+reason = "SessionApplication::with_conditional_publication is an in-process library embedder builder method with no served CLI caller."
+evidence = "cargo test -p awaken-session-application"
+
+[[waiver]]
+path = "crates/platform/session/awaken-session-store/src/postgres.rs"
+ranges = ["105", "361", "366", "375", "405", "660-662", "709", "712-714"]
+reason = "PostgreSQL root-lock 40001 error mapping, legacy schema migration backfill read path, and operational index-rebuild corruption guards unreachable under fresh healthy E2E databases."
+evidence = "cargo test -p awaken-session-store (crates/platform/session/awaken-session-store/src/postgres.rs)"
 
