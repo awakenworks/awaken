@@ -24,12 +24,15 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use awaken_data_governance_contract::{ContentEraser, ErasureError};
 use awaken_runtime_contract::DataSubjectId;
 
 use crate::SessionHomeKey;
+
+static RECEIPT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Durable storage for a thread's portable session subtree, keyed by (thread,
 /// adapter). Dependency-inverted so a host swaps a local directory for a shared,
@@ -94,8 +97,22 @@ impl FsSessionBlobStore {
 
     fn persist_erasure_receipt(&self, subject: &str, removed: usize) -> io::Result<()> {
         let path = self.erasure_receipt_path(subject);
-        std::fs::create_dir_all(path.parent().expect("receipt path has a parent"))?;
-        std::fs::write(path, removed.to_string())
+        let parent = path.parent().expect("receipt path has a parent");
+        std::fs::create_dir_all(parent)?;
+        // Write to a sibling temporary file and atomically rename so concurrent
+        // readers never observe a truncated or partially-written fence receipt.
+        let seq = RECEIPT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(
+            ".{}.tmp.{}.{seq}",
+            Self::digest(subject),
+            std::process::id()
+        ));
+        std::fs::write(&tmp, removed.to_string())?;
+        if let Err(error) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// The directory holding the stored session tree for `key`.
@@ -115,11 +132,24 @@ impl SessionBlobStore for FsSessionBlobStore {
         dest: &Path,
         exclude: &[String],
     ) -> io::Result<bool> {
+        if let Some(subject) = key.data_subject_id.as_deref()
+            && self.erasure_receipt(subject)?.is_some()
+        {
+            return Ok(false);
+        }
         let src = self.key_dir(key);
         if !src.is_dir() {
             return Ok(false);
         }
         copy_tree(&src, dest, exclude)?;
+        if let Some(subject) = key.data_subject_id.as_deref()
+            && self.erasure_receipt(subject)?.is_some()
+        {
+            if dest.exists() {
+                let _ = std::fs::remove_dir_all(dest);
+            }
+            return Ok(false);
+        }
         Ok(true)
     }
 
@@ -161,14 +191,15 @@ impl ContentEraser for FsSessionBlobStore {
             .erasure_receipt(subject.as_str())
             .map_err(|error| ErasureError(error.to_string()))?
         {
-            if dir.exists() {
-                std::fs::remove_dir_all(&dir).map_err(|error| ErasureError(error.to_string()))?;
-            }
+            remove_dir_all_if_present(&dir).map_err(|error| ErasureError(error.to_string()))?;
             return Ok(receipt);
         }
         if !dir.exists() {
             self.persist_erasure_receipt(subject.as_str(), 0)
                 .map_err(|error| ErasureError(error.to_string()))?;
+            // Sweep any straggler written between the pre-check and fence
+            // persistence so no post-fence blob survives on disk.
+            remove_dir_all_if_present(&dir).map_err(|error| ErasureError(error.to_string()))?;
             return Ok(0);
         }
         let records = std::fs::read_dir(&dir)
@@ -188,9 +219,21 @@ impl ContentEraser for FsSessionBlobStore {
         // rejected instead of resurrecting erased subject content.
         self.persist_erasure_receipt(subject.as_str(), records)
             .map_err(|error| ErasureError(error.to_string()))?;
-        std::fs::remove_dir_all(&dir).map_err(|error| ErasureError(error.to_string()))?;
+        remove_dir_all_if_present(&dir).map_err(|error| ErasureError(error.to_string()))?;
         Ok(records)
     }
+}
+
+fn remove_dir_all_if_present(dir: &Path) -> io::Result<()> {
+    for attempt in 0..4 {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty && attempt < 3 => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 /// Recursively copy `src` into `dest` (byte-for-byte, binary-safe). The session
@@ -277,5 +320,85 @@ mod tests {
             std::fs::read(bob_dest.path().join("session")).unwrap(),
             b"bob"
         );
+    }
+
+    #[tokio::test]
+    async fn fenced_subject_is_unreadable_even_before_crash_recovery_sweep() {
+        let root = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("session"), b"secret").unwrap();
+        let store = FsSessionBlobStore::new(root.path().to_path_buf());
+        let alice = SessionHomeKey {
+            data_subject_id: Some("dsub_crash".into()),
+            thread_id: "thread-1".into(),
+            adapter: "codex".into(),
+        };
+        store.store(&alice, src.path(), &[]).await.unwrap();
+
+        // Simulate a crash right after fence persistence and before directory deletion.
+        store.persist_erasure_receipt("dsub_crash", 1).unwrap();
+        assert!(store.key_dir(&alice).is_dir());
+
+        let dest = tempfile::tempdir().unwrap();
+        assert!(
+            !store.fetch(&alice, dest.path(), &[]).await.unwrap(),
+            "fetch must refuse to read behind an erasure fence even if stale files remain"
+        );
+        assert_eq!(
+            store
+                .erase_subject(&DataSubjectId("dsub_crash".into()))
+                .await
+                .unwrap(),
+            1,
+            "retry completes directory deletion and replays original receipt"
+        );
+        assert!(
+            !store.subject_dir(Some("dsub_crash")).exists(),
+            "stale subject directory is swept on replay"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_store_and_erase_never_resurrect_fenced_blobs() {
+        let root = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        std::fs::write(src.path().join("session"), b"ephemeral").unwrap();
+        let store = FsSessionBlobStore::new(root.path().to_path_buf());
+
+        for round in 0..16 {
+            let subject_id = format!("dsub_race_{round}");
+            let key = SessionHomeKey {
+                data_subject_id: Some(subject_id.clone()),
+                thread_id: format!("thread-{round}"),
+                adapter: "codex".into(),
+            };
+            let writer_store = store.clone();
+            let writer_key = key.clone();
+            let writer_src = src.path().to_path_buf();
+            let eraser_store = store.clone();
+            let eraser_subject = DataSubjectId(subject_id.clone());
+
+            let (write_res, erase_res) = tokio::join!(
+                tokio::spawn(
+                    async move { writer_store.store(&writer_key, &writer_src, &[]).await }
+                ),
+                tokio::spawn(async move { eraser_store.erase_subject(&eraser_subject).await })
+            );
+            let _ = write_res.unwrap();
+            erase_res.unwrap().unwrap();
+
+            // After erase completes, a final idempotent replay guarantees any
+            // straggler is swept, fetch returns false, and late stores are fenced.
+            store
+                .erase_subject(&DataSubjectId(subject_id.clone()))
+                .await
+                .unwrap();
+            let dest = tempfile::tempdir().unwrap();
+            assert!(!store.fetch(&key, dest.path(), &[]).await.unwrap());
+            assert_eq!(
+                store.store(&key, src.path(), &[]).await.unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
     }
 }
