@@ -16,6 +16,7 @@ import argparse
 from contextlib import redirect_stderr
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -105,6 +106,45 @@ class MutationOracleTests(unittest.TestCase):
             with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("java", timeout)):
                 with self.assertRaises(subprocess.TimeoutExpired):
                     check_tlc_model_mutations(Path("tlc.jar"), "Fixture", "source", "config", [], **budget)
+
+    def test_phase_admission_wrapper_starts_timeout_after_admission(self) -> None:
+        # Under AWAKEN_JAVA_ADMISSION_WRAPPER=1 (and not already admitted),
+        # Python delegates timeout enforcement to the java admission adapter via
+        # AWAKEN_JAVA_POST_ADMIT_TIMEOUT_SECONDS so host admission queue wait
+        # never burns the per-case TLC timeout. Exit 124 still escapes as
+        # TimeoutExpired immediately with zero retries.
+        green = subprocess.CompletedProcess([], 0, "Model checking completed. No error has been found.")
+        timed_out = subprocess.CompletedProcess([], 124, "deadline exceeded after admission")
+        with patch.dict(os.environ, {"AWAKEN_JAVA_ADMISSION_WRAPPER": "1"}, clear=False):
+            os.environ.pop("AWAKEN_CARGO_ADMITTED", None)
+            with patch("subprocess.run", return_value=green) as runner:
+                check_tlc_model_mutations(Path("tlc.jar"), "Fixture", "source", "config", [], timeout_seconds=240)
+            self.assertEqual(runner.call_count, 1)
+            kwargs = runner.call_args.kwargs
+            self.assertIsNone(kwargs["timeout"])
+            self.assertEqual(kwargs["env"]["AWAKEN_JAVA_POST_ADMIT_TIMEOUT_SECONDS"], "240")
+
+            with patch("subprocess.run", return_value=timed_out) as runner, \
+                    patch("formal_model_mutation_runner.time.sleep") as sleeper:
+                with self.assertRaises(subprocess.TimeoutExpired) as raised:
+                    check_tlc_model_mutations(
+                        Path("tlc.jar"), "Fixture", "source", "config", [],
+                        timeout_seconds=180, admission_retries=3,
+                    )
+            self.assertEqual(raised.exception.timeout, 180)
+            self.assertEqual(runner.call_count, 1)
+            sleeper.assert_not_called()
+
+        # When admission is already held (AWAKEN_CARGO_ADMITTED=1), the wrapper
+        # execs java directly so Python retains direct subprocess timeout control.
+        with patch.dict(
+            os.environ,
+            {"AWAKEN_JAVA_ADMISSION_WRAPPER": "1", "AWAKEN_CARGO_ADMITTED": "1"},
+            clear=False,
+        ):
+            with patch("subprocess.run", return_value=green) as runner:
+                check_tlc_model_mutations(Path("tlc.jar"), "Fixture", "source", "config", [], timeout_seconds=180)
+            self.assertEqual(runner.call_args.kwargs["timeout"], 180)
 
     def test_budget_admission_keeps_both_canonical_dependencies_and_causal_rows(self) -> None:
         # B1 A/U/R/E/C use one full baseline, ten unsafe source variants and

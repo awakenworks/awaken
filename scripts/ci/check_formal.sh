@@ -301,10 +301,13 @@ if [ "${AWAKEN_ADMISSION_PHASE_MODE:-}" = 1 ]; then
     {
       printf '#!/usr/bin/env bash\nset -euo pipefail\nsource %q\n' "$PWD/scripts/ci/_deadline.sh"
       printf 'if [ "${AWAKEN_CARGO_ADMITTED:-}" = 1 ]; then exec %q "$@"; fi\n' "$original_java"
-      printf 'run_with_deadline --admit %q %q "$@"\n' "$formal_phase_budget" "$original_java"
+      printf 'java_budget="${AWAKEN_JAVA_POST_ADMIT_TIMEOUT_SECONDS:-%s}"\n' "$formal_phase_budget"
+      printf 'if ! [[ "$java_budget" =~ ^[1-9][0-9]*$ ]] || [ "$java_budget" -gt %s ]; then java_budget=%s; fi\n' "$formal_phase_budget" "$formal_phase_budget"
+      printf 'run_with_deadline --admit "$java_budget" %q "$@"\n' "$original_java"
     } > "$phase_tools/java"
     chmod 700 "$phase_tools/java"
     export PATH="$phase_tools:$PATH"
+    export AWAKEN_JAVA_ADMISSION_WRAPPER=1
   fi
 fi
 

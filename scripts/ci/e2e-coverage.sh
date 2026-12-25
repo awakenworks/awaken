@@ -209,7 +209,10 @@ run_coverage_suites() {
   # package.json is the sole executable suite authority. Coverage, the release
   # gate, and the optional combined report all invoke this same graph so adding a
   # scenario cannot silently update only one runner.
-  npm run test:deterministic
+  # Under coverage collection, require the MinIO object-store fixture images
+  # fail-closed so a missing host image cannot silently skip PostgresObject E2E
+  # and depress changed-line coverage.
+  AWAKEN_E2E_REQUIRE_MINIO=1 npm run test:deterministic
   if [ "${AWAKEN_COVERAGE_REAL:-0}" = "1" ] && [ -n "${coverage_anthropic_key}${coverage_kimi_key}" ]; then
     (
       export ANTHROPIC_API_KEY="$coverage_anthropic_key" # awaken-allow(secret):

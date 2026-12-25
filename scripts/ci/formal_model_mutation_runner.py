@@ -14,6 +14,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 EX_TEMPFAIL = 75
+EX_TIMEOUT = 124
 DEFAULT_ADMISSION_RETRIES = 4
 DEFAULT_ADMISSION_BACKOFF_SECONDS = 5.0
 MAX_ADMISSION_BACKOFF_SECONDS = 60.0
@@ -92,6 +93,19 @@ def _resolve_backoff_seconds(explicit: float | None) -> float:
     return value
 
 
+def _uses_phase_admission_wrapper() -> bool:
+    """Return True when PATH's java adapter acquires host admission via deadline.py.
+
+    In that mode, passing the case timeout through AWAKEN_JAVA_POST_ADMIT_TIMEOUT_SECONDS
+    ensures the execution timer starts only AFTER host admission is granted, so
+    waiting in the host admission queue can never exhaust the per-case TLC timeout.
+    """
+    return (
+        os.environ.get("AWAKEN_JAVA_ADMISSION_WRAPPER") == "1"
+        and os.environ.get("AWAKEN_CARGO_ADMITTED") != "1"
+    )
+
+
 def _run_tlc_with_admission_retry(
     command: list[str],
     *,
@@ -102,14 +116,28 @@ def _run_tlc_with_admission_retry(
     base_backoff_seconds: float,
 ) -> subprocess.CompletedProcess[str]:
     attempts = max_retries + 1
+    defer_timeout = _uses_phase_admission_wrapper()
+    run_kwargs: dict[str, object] = {
+        "cwd": cwd,
+        "text": True,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "check": False,
+    }
+    if defer_timeout:
+        env = dict(os.environ)
+        env["AWAKEN_JAVA_POST_ADMIT_TIMEOUT_SECONDS"] = str(timeout_seconds)
+        run_kwargs["env"] = env
+        run_kwargs["timeout"] = None
+    else:
+        run_kwargs["timeout"] = timeout_seconds
+
     for attempt in range(attempts):
         # Timeouts escape immediately as TimeoutExpired, never retried into a fake kill.
-        result = subprocess.run(
-            command,
-            cwd=cwd, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            timeout=timeout_seconds, check=False,
-        )
+        result = subprocess.run(command, **run_kwargs)
         stdout = result.stdout or ""
+        if defer_timeout and result.returncode == EX_TIMEOUT:
+            raise subprocess.TimeoutExpired(command, timeout_seconds, output=stdout)
         if not is_admission_refusal(result.returncode, stdout):
             return result
         if attempt < max_retries:

@@ -137,8 +137,48 @@ function stopContainer(name) {
   }
 }
 
+function ensureObjectStoreImage(component, tag, hasEnvOverride) {
+  if (dockerImageExists(tag)) {
+    return true;
+  }
+  if (hasEnvOverride) {
+    return false;
+  }
+  const fixtureDir = path.join(ROOT, 'scripts', 'ci', 'fixtures', 'object-store');
+  const recipe = path.join(fixtureDir, `${component}.Dockerfile`);
+  if (!fs.existsSync(recipe)) {
+    return false;
+  }
+  console.log(`-> building missing ${tag} from ${path.relative(ROOT, recipe)}`);
+  const built = spawnSync(
+    'docker',
+    ['build', '--quiet', '--network', 'host', '--tag', tag, '--file', recipe, fixtureDir],
+    { cwd: ROOT, encoding: 'utf8', timeout: 600_000 },
+  );
+  if (built.status !== 0) {
+    console.error(`failed to build ${tag} from ${recipe}: ${built.stderr || built.stdout}`);
+    return false;
+  }
+  return dockerImageExists(tag);
+}
+
 async function startMinio() {
-  if (!dockerImageExists(MINIO_IMAGE) || !dockerImageExists(MC_IMAGE)) {
+  const requireMinio = process.env.AWAKEN_E2E_REQUIRE_MINIO === '1';
+  const hasMinio = dockerImageExists(MINIO_IMAGE)
+    || (requireMinio && ensureObjectStoreImage('minio', MINIO_IMAGE, Boolean(process.env.AWAKEN_CI_OBJECT_IMAGE)));
+  const hasMc = dockerImageExists(MC_IMAGE)
+    || (requireMinio && ensureObjectStoreImage('mc', MC_IMAGE, Boolean(process.env.AWAKEN_CI_OBJECT_CLIENT_IMAGE)));
+  if (!hasMinio || !hasMc) {
+    const missing = [
+      ...(!hasMinio ? [MINIO_IMAGE] : []),
+      ...(!hasMc ? [MC_IMAGE] : []),
+    ];
+    if (requireMinio) {
+      throw new Error(
+        `Missing required MinIO E2E image(s) under AWAKEN_E2E_REQUIRE_MINIO=1: ${missing.join(', ')}. ` +
+        `Build them from scripts/ci/fixtures/object-store/{minio,mc}.Dockerfile or set AWAKEN_CI_OBJECT_IMAGE / AWAKEN_CI_OBJECT_CLIENT_IMAGE.`,
+      );
+    }
     return null;
   }
   const container = `awaken-local-storage-minio-${process.pid}-${Date.now()}`;
