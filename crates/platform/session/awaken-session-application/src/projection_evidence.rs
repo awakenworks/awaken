@@ -336,7 +336,8 @@ impl SessionProjectionReads for SessionQueries {
                     SessionProjectionRecoveryError::Unavailable(error.to_string())
                 }
                 SessionMutationError::Unavailable(message)
-                | SessionMutationError::NotApplied(message) => {
+                | SessionMutationError::NotApplied(message)
+                | SessionMutationError::StaleUsageObservation(message) => {
                     SessionProjectionRecoveryError::Unavailable(message)
                 }
                 error @ (SessionMutationError::Admission(_)

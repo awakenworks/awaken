@@ -3,13 +3,24 @@
 // @formal reason: both standalone and composed paths still consume the one Work/lease kernels.
 //! Session Work SQL on a caller-owned transaction. No pool checkout or close occurs here.
 use super::{
-    HEARTBEAT_TTL_SECONDS, LeaseFence, SessionWorkClaimant, SessionWorkLease,
-    SessionWorkReleaseAdmission, StoredLeaseAuthorityInput, StoredSessionWorkRow, WallClock,
-    WorkQueueError, claim_stored_lease_authority, db_millis, granted_epoch, lease_expiry,
-    reclaimed_lease_authority, release_stored_lease_authority, renew_stored_lease_authority,
-    session_work_release_admission, storage, stored_lease_epoch,
+    HEARTBEAT_TTL_SECONDS, LeaseFence, PostgresSessionWorkError, SessionWorkClaimant,
+    SessionWorkLease, SessionWorkReleaseAdmission, StoredLeaseAuthorityInput, StoredSessionWorkRow,
+    WallClock, WorkQueueError, claim_stored_lease_authority, db_millis, granted_epoch,
+    lease_expiry, reclaimed_lease_authority, release_stored_lease_authority,
+    renew_stored_lease_authority, session_work_release_admission, storage, stored_lease_epoch,
 };
 use awaken_time::WallClockExt as _;
+
+fn checked_sqlx_error(error: sqlx::Error) -> PostgresSessionWorkError {
+    if error
+        .as_database_error()
+        .is_some_and(|database| database.code().as_deref() == Some("40001"))
+    {
+        PostgresSessionWorkError::SerializationConflict(error.to_string())
+    } else {
+        PostgresSessionWorkError::Work(storage(error))
+    }
+}
 
 pub(super) enum Admission<'a> {
     Claim(SessionWorkClaimant),
@@ -66,15 +77,17 @@ pub(crate) async fn acquire_postgres_session_work_as(
     .await
 }
 
-pub(super) async fn renew_existing_on(
+pub(super) async fn renew_existing_checked_on(
     connection: &mut sqlx::PgConnection,
     clock: &dyn WallClock,
     env_id: &str,
     session_id: &awaken_session_types::SessionId,
     worker_owner: &str,
     exact: Option<&SessionWorkLease>,
-) -> Result<(Option<SessionWorkLease>, bool), WorkQueueError> {
-    super::backends::lock_postgres_environment(connection, env_id).await?;
+) -> Result<(Option<SessionWorkLease>, bool), PostgresSessionWorkError> {
+    super::backends::lock_postgres_environment(connection, env_id)
+        .await
+        .map_err(PostgresSessionWorkError::Work)?;
     let work_id: Option<String> = sqlx::query_scalar(
         "SELECT work_id FROM work_queue_item WHERE environment_id = $1 AND data_type = 'session' \
          AND data_id = $2 ORDER BY seq ASC LIMIT 1",
@@ -83,11 +96,11 @@ pub(super) async fn renew_existing_on(
     .bind(session_id.as_str())
     .fetch_optional(&mut *connection)
     .await
-    .map_err(storage)?;
+    .map_err(checked_sqlx_error)?;
     let Some(work_id) = work_id else {
         return Ok((None, false));
     };
-    acquire_existing_on(
+    acquire_existing_checked_on(
         connection,
         clock,
         work_id,
@@ -99,6 +112,19 @@ pub(super) async fn renew_existing_on(
     .await
 }
 
+pub(super) async fn renew_existing_on(
+    connection: &mut sqlx::PgConnection,
+    clock: &dyn WallClock,
+    env_id: &str,
+    session_id: &awaken_session_types::SessionId,
+    worker_owner: &str,
+    exact: Option<&SessionWorkLease>,
+) -> Result<(Option<SessionWorkLease>, bool), WorkQueueError> {
+    renew_existing_checked_on(connection, clock, env_id, session_id, worker_owner, exact)
+        .await
+        .map_err(PostgresSessionWorkError::into_work_error)
+}
+
 pub(super) async fn acquire_existing_on(
     connection: &mut sqlx::PgConnection,
     clock: &dyn WallClock,
@@ -108,13 +134,35 @@ pub(super) async fn acquire_existing_on(
     worker_owner: &str,
     admission: Admission<'_>,
 ) -> Result<(Option<SessionWorkLease>, bool), WorkQueueError> {
+    acquire_existing_checked_on(
+        connection,
+        clock,
+        work_id,
+        env_id,
+        session_id,
+        worker_owner,
+        admission,
+    )
+    .await
+    .map_err(PostgresSessionWorkError::into_work_error)
+}
+
+async fn acquire_existing_checked_on(
+    connection: &mut sqlx::PgConnection,
+    clock: &dyn WallClock,
+    work_id: String,
+    env_id: &str,
+    session_id: &awaken_session_types::SessionId,
+    worker_owner: &str,
+    admission: Admission<'_>,
+) -> Result<(Option<SessionWorkLease>, bool), PostgresSessionWorkError> {
     let _: Vec<String> = sqlx::query_scalar(
         "SELECT work_id FROM work_queue_item WHERE environment_id = $1 FOR UPDATE",
     )
     .bind(env_id)
     .fetch_all(&mut *connection)
     .await
-    .map_err(storage)?;
+    .map_err(checked_sqlx_error)?;
     // The one reading this grant is minted and judged on, sampled under the
     // Environment lock so no later writer can commit an earlier deadline.
     let now_ms = clock.now_ms();
@@ -124,7 +172,9 @@ pub(super) async fn acquire_existing_on(
     };
     let may_claim = claimant.is_some();
     if may_claim {
-        crate::backends::finish_stopping_postgres(connection, env_id, now_ms).await?;
+        crate::backends::finish_stopping_postgres(connection, env_id, now_ms)
+            .await
+            .map_err(PostgresSessionWorkError::Work)?;
         let cleared = reclaimed_lease_authority();
         sqlx::query(
                 "UPDATE work_queue_item SET state = 'queued', lease_owner = $1, \
@@ -139,7 +189,7 @@ pub(super) async fn acquire_existing_on(
             .bind(db_millis(now_ms))
             .execute(&mut *connection)
             .await
-            .map_err(storage)?;
+            .map_err(checked_sqlx_error)?;
     }
     let current: (String, Option<String>, i64, Option<i64>, Option<i64>) = sqlx::query_as(
             "SELECT state, lease_owner, lease_epoch, lease_expires_ms, lease_refreshed_ms FROM work_queue_item \
@@ -149,7 +199,7 @@ pub(super) async fn acquire_existing_on(
         .bind(env_id)
         .fetch_one(&mut *connection)
         .await
-        .map_err(storage)?;
+        .map_err(checked_sqlx_error)?;
     if !may_claim
         && (current.0 != "active" || current.3.is_none_or(|expiry| expiry <= db_millis(now_ms)))
     {
@@ -164,11 +214,16 @@ pub(super) async fn acquire_existing_on(
     }
     if current.0 == "active" && current.1.as_deref() != Some(worker_owner) {
         let owner = current.1.clone().ok_or_else(|| {
-            WorkQueueError::Storage("active Session Work has no lease owner".into())
+            PostgresSessionWorkError::Work(WorkQueueError::Storage(
+                "active Session Work has no lease owner".into(),
+            ))
         })?;
-        let epoch = granted_epoch(current.2)?;
-        let expires_at_unix_ms = u64::try_from(current.3.unwrap_or_default())
-            .map_err(|_| WorkQueueError::Storage("negative Session Work expiry".into()))?;
+        let epoch = granted_epoch(current.2).map_err(PostgresSessionWorkError::Work)?;
+        let expires_at_unix_ms = u64::try_from(current.3.unwrap_or_default()).map_err(|_| {
+            PostgresSessionWorkError::Work(WorkQueueError::Storage(
+                "negative Session Work expiry".into(),
+            ))
+        })?;
         return Ok((
             Some(
                 SessionWorkLease::from_persisted(
@@ -197,11 +252,12 @@ pub(super) async fn acquire_existing_on(
             LeaseFence::OwnerOnly,
             db_millis(now_ms),
             lease_expiry(now_ms, HEARTBEAT_TTL_SECONDS),
-        )?
+        )
+        .map_err(PostgresSessionWorkError::Work)?
         else {
-            return Err(WorkQueueError::Storage(
+            return Err(PostgresSessionWorkError::Work(WorkQueueError::Storage(
                 "active Session Work has incomplete lease authority".into(),
-            ));
+            )));
         };
         sqlx::query(
             "UPDATE work_queue_item SET lease_expires_ms = $1, lease_refreshed_ms = $2, \
@@ -216,8 +272,10 @@ pub(super) async fn acquire_existing_on(
         .bind(SessionWorkClaimant::clears_preparation_hold(claimant))
         .execute(&mut *connection)
         .await
-        .map_err(storage)?;
-        next_authority.granted_epoch()?
+        .map_err(checked_sqlx_error)?;
+        next_authority
+            .granted_epoch()
+            .map_err(PostgresSessionWorkError::Work)?
     } else {
         let active: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM work_queue_item WHERE environment_id = $1 AND state IN ('active', 'stopping')",
@@ -225,7 +283,7 @@ pub(super) async fn acquire_existing_on(
         .bind(env_id)
         .fetch_one(&mut *connection)
         .await
-        .map_err(storage)?;
+        .map_err(checked_sqlx_error)?;
         if active > 0 || current.0 != "queued" {
             return Ok((None, false));
         }
@@ -237,9 +295,12 @@ pub(super) async fn acquire_existing_on(
             worker_owner.to_string(),
             db_millis(now_ms),
             lease_expiry(now_ms, HEARTBEAT_TTL_SECONDS),
-        )?;
-        let granted = next_authority.granted_epoch()?;
-        let granted_db = stored_lease_epoch(granted)?;
+        )
+        .map_err(PostgresSessionWorkError::Work)?;
+        let granted = next_authority
+            .granted_epoch()
+            .map_err(PostgresSessionWorkError::Work)?;
+        let granted_db = stored_lease_epoch(granted).map_err(PostgresSessionWorkError::Work)?;
         sqlx::query(
             "UPDATE work_queue_item SET state = 'active', started_at = $1, \
                  lease_owner = $2, lease_epoch = $3, lease_expires_ms = $4, \
@@ -255,7 +316,7 @@ pub(super) async fn acquire_existing_on(
         .bind(SessionWorkClaimant::held_epoch(claimant, granted_db))
         .execute(&mut *connection)
         .await
-        .map_err(storage)?;
+        .map_err(checked_sqlx_error)?;
         granted
     };
     Ok((

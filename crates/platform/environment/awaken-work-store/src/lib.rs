@@ -50,7 +50,8 @@
 
 mod postgres_session_leases;
 pub use postgres_participation::{
-    observe_postgres_session_work_on, renew_exact_postgres_session_work_on,
+    PostgresSessionWorkError, observe_postgres_session_work_on,
+    renew_exact_postgres_session_work_checked, renew_exact_postgres_session_work_on,
     renew_postgres_session_work_on,
 };
 pub use postgres_session_leases::{

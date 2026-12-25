@@ -74,30 +74,42 @@ impl SessionCoordination {
                         )
                 })
             });
-        let threads = self
-            .thread_reads
-            .session_model_request_usage(session_id, &snapshot, resource)
-            .await?;
-        // Preserve the original observation's post-usage Root read and Clock
-        // point. A known independent repository may have advanced meanwhile;
-        // a retained same-pool repository still reads this one RR prefix.
-        let usage_root = mutations
-            .session_aggregate(session_id)
-            .await
-            .map_err(|error| RunError::unavailable(error.to_string()))?;
-        let usage = self
-            .observations
-            .project_observed_session_usage(&usage_root, threads);
-        let operation_id =
-            crate::SessionLifecycle::budget_usage_observation_id(&session, &thread_id.0, &usage)
+        let observe_usage = |read_resource: Option<Arc<dyn std::any::Any + Send + Sync>>| {
+            let snapshot = &snapshot;
+            let session = &session;
+            async move {
+                let threads = self
+                    .thread_reads
+                    .session_model_request_usage(session_id, snapshot, read_resource)
+                    .await?;
+                // Preserve the original observation's post-usage Root read and Clock
+                // point. A known independent repository may have advanced meanwhile;
+                // a retained same-pool repository still reads this one RR prefix.
+                let usage_root = mutations
+                    .session_aggregate(session_id)
+                    .await
+                    .map_err(|error| RunError::unavailable(error.to_string()))?;
+                let usage = self
+                    .observations
+                    .project_observed_session_usage(&usage_root, threads);
+                let operation_id = crate::SessionLifecycle::budget_usage_observation_id(
+                    session,
+                    &thread_id.0,
+                    &usage,
+                )
                 .map_err(RunError::from)?;
+                Ok::<_, RunError>((usage, operation_id))
+            }
+        };
+        let (mut usage, mut operation_id) = observe_usage(resource.clone()).await?;
         let admission_error = |error| match error {
             crate::SessionMutationError::Admission(error) => error.into(),
             error => {
                 RunError::unavailable(format!("Session budget admission is unavailable: {error}"))
             }
         };
-        for attempt in 0..crate::mutation::ROOT_CAS_ATTEMPTS {
+        let max_attempts = crate::mutation::ROOT_CAS_ATTEMPTS + 2;
+        for attempt in 0..max_attempts {
             let outcome = match self
                 .lifecycle
                 .reconcile_budget_usage_with_mutations(
@@ -110,9 +122,18 @@ impl SessionCoordination {
                 .await
             {
                 Ok(outcome) => outcome,
-                Err(crate::SessionMutationError::NotApplied(_))
-                    if attempt + 1 < crate::mutation::ROOT_CAS_ATTEMPTS =>
+                Err(crate::SessionMutationError::NotApplied(_)) if attempt + 1 < max_attempts => {
+                    continue;
+                }
+                Err(crate::SessionMutationError::StaleUsageObservation(_))
+                    if resource.is_none() && attempt + 1 < max_attempts =>
                 {
+                    // A concurrent sibling Thread advanced the Session's cumulative
+                    // usage cursor between our read and Root reconciliation. Re-read
+                    // committed usage and compile a fresh observation identity.
+                    let refreshed = observe_usage(None).await?;
+                    usage = refreshed.0;
+                    operation_id = refreshed.1;
                     continue;
                 }
                 Err(error) => return Err(admission_error(error)),

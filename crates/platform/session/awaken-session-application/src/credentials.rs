@@ -385,7 +385,9 @@ pub(crate) fn mutation_failure(error: SessionMutationError) -> SessionPreparatio
             )
             .into(),
         ),
-        SessionMutationError::Unavailable(message) | SessionMutationError::NotApplied(message) => {
+        SessionMutationError::Unavailable(message)
+        | SessionMutationError::NotApplied(message)
+        | SessionMutationError::StaleUsageObservation(message) => {
             SessionPreparationError::Unavailable(message)
         }
         error @ (SessionMutationError::Internal(_) | SessionMutationError::Invalid(_)) => {

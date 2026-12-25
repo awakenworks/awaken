@@ -232,7 +232,8 @@ impl From<SessionMutationError> for SessionArchiveWithRepositoryPublicationError
                 Self::Conflict
             }
             SessionMutationError::Unavailable(message)
-            | SessionMutationError::NotApplied(message) => Self::Unavailable(message),
+            | SessionMutationError::NotApplied(message)
+            | SessionMutationError::StaleUsageObservation(message) => Self::Unavailable(message),
             error @ (SessionMutationError::Internal(_) | SessionMutationError::Invalid(_)) => {
                 Self::Rejected(error.into())
             }

@@ -175,12 +175,15 @@ pub use durable::DispatchTestHarness;
 pub use memory::MemoryDispatchStore;
 #[cfg(feature = "durable")]
 pub use postgres::{
-    PostgresDispatchStore, PostgresStreamCheckpointStore, StoreError as PostgresStoreError,
-    lock_live_running_claim, lock_running_claim_for_commit,
-    lock_session_run_reservation_for_admission,
+    PostgresClaimLockError, PostgresDispatchStore, PostgresStreamCheckpointStore,
+    StoreError as PostgresStoreError, lock_live_running_claim, lock_live_running_claim_checked,
+    lock_running_claim_checked, lock_running_claim_for_commit,
+    lock_session_run_reservation_checked, lock_session_run_reservation_for_admission,
     observe_operator_input_on_connection as postgres_operator_input_on,
     physical_attempt_on_connection as postgres_physical_attempt_on,
 };
+#[cfg(feature = "durable")]
+pub use postgres_checkpoint::PostgresCheckpointWriteError;
 #[cfg(feature = "durable")]
 pub use sqlite::{SqliteDispatchStore, StoreError as SqliteStoreError};
 #[cfg(feature = "nats")]

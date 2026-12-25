@@ -303,7 +303,8 @@ impl SessionActivityError {
             SessionMutationError::IdempotencyMismatch => Self::Internal(
                 "activity mutation idempotency key unexpectedly changed payload".into(),
             ),
-            SessionMutationError::Unavailable(message) => Self::Unavailable(message),
+            SessionMutationError::Unavailable(message)
+            | SessionMutationError::StaleUsageObservation(message) => Self::Unavailable(message),
             SessionMutationError::NotApplied(message) => Self::NotApplied(message),
             SessionMutationError::Internal(message) => Self::Internal(message),
             SessionMutationError::Invalid(violation) => Self::Invalid(violation),
@@ -583,7 +584,9 @@ impl SessionActivities {
                 .await
             {
                 Ok(commit) => return Ok(commit.into_session()),
-                Err(SessionMutationError::Conflict) if attempt + 1 < ROOT_CAS_ATTEMPTS => {
+                Err(SessionMutationError::Conflict | SessionMutationError::NotApplied(_))
+                    if attempt + 1 < ROOT_CAS_ATTEMPTS =>
+                {
                     continue;
                 }
                 Err(error) => return Err(SessionActivityError::mutation(error)),
@@ -1300,7 +1303,9 @@ impl SessionActivities {
                             )
                         });
                 }
-                Err(SessionMutationError::Conflict) if attempt + 1 < ROOT_CAS_ATTEMPTS => {
+                Err(SessionMutationError::Conflict | SessionMutationError::NotApplied(_))
+                    if attempt + 1 < ROOT_CAS_ATTEMPTS =>
+                {
                     continue;
                 }
                 Err(error) => return Err(SessionActivityError::mutation(error)),
@@ -1471,6 +1476,110 @@ mod final_admission_tests {
                     .is_none(),
                 "ordinary missing Root retains original None"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn activity_cas_retries_transient_not_applied_and_preserves_persistent_refusal() {
+        // Cause/effect table: C1 commit returns NotApplied once (PostgreSQL
+        // SQLSTATE 40001 on managed_session FOR UPDATE) then commits; C2 commit
+        // returns NotApplied on every attempt. E1 C1 reloads and admits cleanly;
+        // E2 C2 returns NotApplied -> session_run_not_admitted without hiding refusal.
+        struct NotAppliedCommit {
+            mutations: Arc<crate::SessionMutations>,
+            remaining_refusals: AtomicUsize,
+            attempts: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::SessionRootCommit for NotAppliedCommit {
+            async fn commit(
+                &self,
+                owner_scope: &str,
+                mutation: awaken_session_contract::SessionMutation,
+            ) -> Result<awaken_session_contract::SessionMutationResult, SessionMutationError>
+            {
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                let prev = self.remaining_refusals.load(Ordering::SeqCst);
+                if prev > 0
+                    && self
+                        .remaining_refusals
+                        .compare_exchange(prev, prev - 1, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    return Err(SessionMutationError::NotApplied(
+                        "simulated SQLSTATE 40001".into(),
+                    ));
+                }
+                self.mutations.commit(owner_scope, mutation).await
+            }
+
+            async fn validate_claim(&self) -> Result<(), SessionMutationError> {
+                self.mutations.validate_claim().await
+            }
+
+            async fn validate(
+                &self,
+                session_id: &awaken_session_types::SessionId,
+                revision: SessionRevision,
+            ) -> Result<bool, SessionMutationError> {
+                self.mutations.validate(session_id, revision).await
+            }
+        }
+
+        for (label, refusals, expect_ok) in [("transient", 1, true), ("persistent", 10, false)] {
+            let store = Arc::new(
+                awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
+                    .await
+                    .unwrap(),
+            );
+            let session =
+                awaken_session_types::SessionId::from(format!("activity-not-applied-{label}"));
+            crate::tests::create(
+                store.as_ref(),
+                crate::tests::persisted(session.as_str(), false, "idle"),
+            )
+            .await;
+            let app = crate::tests::application_fixture::application(
+                store.clone(),
+                Arc::new(crate::tests::RecordingEnvironmentSource::default()),
+            );
+            let run = RunId(format!("run-{label}"));
+            let thread = ThreadId(session.to_string());
+            let operation = awaken_session_execution_contract::session_run_activity_operation_id(
+                &session, &run,
+            );
+            let gate = NotAppliedCommit {
+                mutations: app.activities.mutations.clone(),
+                remaining_refusals: AtomicUsize::new(refusals),
+                attempts: AtomicUsize::new(0),
+            };
+            let result = app
+                .activities
+                .begin_activity_for_operation_with_policy_using(
+                    &session,
+                    &operation,
+                    false,
+                    None,
+                    None,
+                    Some((&thread, &run)),
+                    &gate,
+                )
+                .await;
+            if expect_ok {
+                let (committed, epoch) = result.expect("E1 transient NotApplied retries cleanly");
+                assert_eq!(committed.revision.0, epoch);
+                assert_eq!(gate.attempts.load(Ordering::SeqCst), 2);
+            } else {
+                let err = result.unwrap_err();
+                assert!(
+                    matches!(err, SessionActivityError::NotApplied(_)),
+                    "E2 persistent NotApplied stays NotApplied: {err:?}"
+                );
+                let run_err = SessionActivities::activity_operation_error(&operation, err);
+                assert_eq!(run_err.code, "session_run_not_admitted");
+                assert_eq!(gate.attempts.load(Ordering::SeqCst), ROOT_CAS_ATTEMPTS);
+            }
         }
     }
 }

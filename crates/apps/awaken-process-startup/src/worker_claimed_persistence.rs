@@ -136,6 +136,68 @@ struct RootGate {
     committed: Option<CommittedReadObservation>,
 }
 
+/// Bounded retries for a fresh `REPEATABLE READ` transaction when PostgreSQL
+/// aborts an uncommitted lock or statement with `SQLSTATE 40001`.
+const PG_SERIALIZATION_RETRY_ATTEMPTS: usize = 4;
+
+enum TxAttemptError<E> {
+    SerializationConflict(String),
+    Terminal(E),
+}
+
+impl<E> TxAttemptError<E> {
+    fn map_terminal<U>(self, f: impl FnOnce(E) -> U) -> TxAttemptError<U> {
+        match self {
+            Self::SerializationConflict(detail) => TxAttemptError::SerializationConflict(detail),
+            Self::Terminal(error) => TxAttemptError::Terminal(f(error)),
+        }
+    }
+}
+
+fn is_pg_serialization_failure(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .is_some_and(|database| database.code().as_deref() == Some("40001"))
+}
+
+fn commit_tx_error<E>(
+    error: sqlx::Error,
+    map_non_serialization: impl FnOnce(sqlx::Error) -> E,
+) -> TxAttemptError<E> {
+    if is_pg_serialization_failure(&error) {
+        TxAttemptError::SerializationConflict(error.to_string())
+    } else {
+        TxAttemptError::Terminal(map_non_serialization(error))
+    }
+}
+
+async fn retry_serialization_conflict<T, E, F, Fut>(
+    exhausted: impl Fn(String) -> E,
+    mut attempt_fn: F,
+) -> Result<T, E>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, TxAttemptError<E>>>,
+{
+    for attempt in 0..PG_SERIALIZATION_RETRY_ATTEMPTS {
+        match attempt_fn().await {
+            Ok(value) => return Ok(value),
+            Err(TxAttemptError::SerializationConflict(detail)) => {
+                if attempt + 1 < PG_SERIALIZATION_RETRY_ATTEMPTS {
+                    // awaken-allow(wait): bounded backoff after PostgreSQL
+                    // SQLSTATE 40001 aborts an uncommitted REPEATABLE READ
+                    // transaction before retrying in a fresh snapshot.
+                    tokio::time::sleep(std::time::Duration::from_millis(5 << attempt)).await;
+                    continue;
+                }
+                return Err(exhausted(detail));
+            }
+            Err(TxAttemptError::Terminal(error)) => return Err(error),
+        }
+    }
+    unreachable!("PG_SERIALIZATION_RETRY_ATTEMPTS is non-zero")
+}
+
 fn unavailable(error: impl std::fmt::Display) -> RunError {
     RunError::unavailable(error.to_string())
 }
@@ -171,33 +233,57 @@ impl PostgresWorkerClaims {
         claim: &RunClaim,
         purpose: ClaimPurpose,
     ) -> Result<CommitEpochObservation, SessionAdmissionFailure> {
+        match self.observe_in_tx(connection, claim, purpose).await {
+            Ok(observation) => Ok(observation),
+            Err(TxAttemptError::SerializationConflict(detail)) => Err(unavailable(detail).into()),
+            Err(TxAttemptError::Terminal(error)) => Err(error),
+        }
+    }
+
+    async fn observe_in_tx(
+        &self,
+        connection: &mut PgConnection,
+        claim: &RunClaim,
+        purpose: ClaimPurpose,
+    ) -> Result<CommitEpochObservation, TxAttemptError<SessionAdmissionFailure>> {
         let observation = match purpose {
             ClaimPurpose::Activity(_) => {
-                awaken_dispatch::lock_session_run_reservation_for_admission(connection, claim).await
+                awaken_dispatch::lock_session_run_reservation_checked(connection, claim).await
             }
-            _ => awaken_dispatch::lock_running_claim_for_commit(connection, claim).await,
+            _ => awaken_dispatch::lock_running_claim_checked(connection, claim).await,
         }
-        .map_err(internal)?
-        .ok_or_else(|| match purpose {
-            // Begin follows successful input/Work admission. Losing that exact
-            // authority during cold preparation is not an invalid initial input.
-            ClaimPurpose::ResumeBegin => SessionAdmissionFailure::Control(
-                awaken_session_execution_contract::SessionRealizationControlFailure::StaleOwnership,
-            ),
-            ClaimPurpose::Recovery => RunError::conflict("run claim is stale").into(),
-            _ => RunError::bad_request("Session claim is stale").into(),
+        .map_err(|error| match error {
+            awaken_dispatch::PostgresClaimLockError::SerializationConflict(detail) => {
+                TxAttemptError::SerializationConflict(detail)
+            }
+            awaken_dispatch::PostgresClaimLockError::Dispatch(error) => {
+                TxAttemptError::Terminal(internal(error).into())
+            }
+        })?
+        .ok_or_else(|| {
+            TxAttemptError::Terminal(match purpose {
+                // Begin follows successful input/Work admission. Losing that exact
+                // authority during cold preparation is not an invalid initial input.
+                ClaimPurpose::ResumeBegin => SessionAdmissionFailure::Control(
+                    awaken_session_execution_contract::SessionRealizationControlFailure::StaleOwnership,
+                ),
+                ClaimPurpose::Recovery => RunError::conflict("run claim is stale").into(),
+                _ => RunError::bad_request("Session claim is stale").into(),
+            })
         })?;
         if purpose.needs_live()
             && !awaken_time::Expiry::from_epoch_ms(observation.expires_ms)
                 .is_live_at(self.clock.now())
         {
-            return Err(if matches!(purpose, ClaimPurpose::ResumeBegin) {
-                SessionAdmissionFailure::Control(
-                    awaken_session_execution_contract::SessionRealizationControlFailure::StaleOwnership,
-                )
-            } else {
-                RunError::bad_request("Session claim lease has expired").into()
-            });
+            return Err(TxAttemptError::Terminal(
+                if matches!(purpose, ClaimPurpose::ResumeBegin) {
+                    SessionAdmissionFailure::Control(
+                        awaken_session_execution_contract::SessionRealizationControlFailure::StaleOwnership,
+                    )
+                } else {
+                    RunError::bad_request("Session claim lease has expired").into()
+                },
+            ));
         }
         Ok(observation)
     }
@@ -252,16 +338,34 @@ impl PostgresWorkerClaims {
         owner: &str,
         acquisition: SessionWorkAcquisition,
     ) -> Result<(), RunError> {
+        match self
+            .work_in_tx(connection, dispatch, asserted, owner, acquisition)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(TxAttemptError::SerializationConflict(detail)) => Err(unavailable(detail)),
+            Err(TxAttemptError::Terminal(error)) => Err(error),
+        }
+    }
+
+    async fn work_in_tx(
+        &self,
+        connection: &mut PgConnection,
+        dispatch: &RunDispatch,
+        asserted: &SessionWorkAuthorityReceipt,
+        owner: &str,
+        acquisition: SessionWorkAcquisition,
+    ) -> Result<(), TxAttemptError<RunError>> {
         let session = SessionId::from(dispatch.session_thread_id().0.clone());
         if asserted.session_id() != session || asserted.worker_owner() != owner {
-            return Err(RunError::bad_request(
+            return Err(TxAttemptError::Terminal(RunError::bad_request(
                 "Session Work authority identity does not match the claim",
-            ));
+            )));
         }
         let environment = match self.root_fence(connection, &session).await {
             Ok((_, environment)) => environment,
             Err(SessionRepositoryError::NotFound) => None,
-            Err(error) => return Err(unavailable(error)),
+            Err(error) => return Err(TxAttemptError::Terminal(unavailable(error))),
         };
         let observed = if let Some((environment, terminal)) = environment {
             let Some(lease) = asserted.lease_for_renewal() else {
@@ -278,7 +382,9 @@ impl PostgresWorkerClaims {
                         false,
                     )
                 {
-                    return Err(RunError::bad_request("Session Work authority is stale"));
+                    return Err(TxAttemptError::Terminal(RunError::bad_request(
+                        "Session Work authority is stale",
+                    )));
                 }
                 let work = match self.work {
                     ClaimConnectionUse::Borrowed => {
@@ -288,14 +394,14 @@ impl PostgresWorkerClaims {
                             &session,
                         )
                         .await
-                        .map_err(unavailable)?
+                        .map_err(|error| TxAttemptError::Terminal(unavailable(error)))?
                     }
                     ClaimConnectionUse::Independent => self
                         .views
                         .leases
                         .observe_session_work(&environment, &session)
                         .await
-                        .map_err(unavailable)?,
+                        .map_err(|error| TxAttemptError::Terminal(unavailable(error)))?,
                 };
                 if awaken_session_application_contract::terminal_control_waives_session_work(
                     acquisition,
@@ -305,24 +411,38 @@ impl PostgresWorkerClaims {
                 ) {
                     return Ok(());
                 }
-                return Err(RunError::bad_request("Session Work authority is stale"));
+                return Err(TxAttemptError::Terminal(RunError::bad_request(
+                    "Session Work authority is stale",
+                )));
             };
             if lease.environment_id() != environment {
-                return Err(RunError::bad_request("Session Work authority is stale"));
+                return Err(TxAttemptError::Terminal(RunError::bad_request(
+                    "Session Work authority is stale",
+                )));
             }
             let transfer = match self.work {
                 ClaimConnectionUse::Borrowed => {
-                    awaken_work_store::renew_exact_postgres_session_work_on(
+                    awaken_work_store::renew_exact_postgres_session_work_checked(
                         connection,
                         self.clock.as_ref(),
                         &lease,
                     )
                     .await
-                    .map_err(unavailable)?
+                    .map_err(|error| match error {
+                        awaken_work_store::PostgresSessionWorkError::SerializationConflict(
+                            detail,
+                        ) => TxAttemptError::SerializationConflict(detail),
+                        awaken_work_store::PostgresSessionWorkError::Work(error) => {
+                            TxAttemptError::Terminal(unavailable(error))
+                        }
+                    })?
                 }
-                ClaimConnectionUse::Independent => {
-                    self.views.leases.renew_exact_session(&lease).await?
-                }
+                ClaimConnectionUse::Independent => self
+                    .views
+                    .leases
+                    .renew_exact_session(&lease)
+                    .await
+                    .map_err(TxAttemptError::Terminal)?,
             };
             transfer
                 .map(SessionWorkGrant::from_transfer)
@@ -332,7 +452,9 @@ impl PostgresWorkerClaims {
             SessionWorkOwnership::NotRequired
         };
         if !asserted.matches_observation(&observed) {
-            return Err(RunError::bad_request("Session Work authority is stale"));
+            return Err(TxAttemptError::Terminal(RunError::bad_request(
+                "Session Work authority is stale",
+            )));
         }
         Ok(())
     }
@@ -376,83 +498,123 @@ impl PostgresWorkerClaims {
         run: &RunId,
         mode: awaken_session_execution_contract::SessionRunActivityAdmissionMode,
     ) -> Result<(), RunError> {
-        let mut transaction = self.transaction(gate.purpose).await?;
-        let current = self
-            .observe(&mut transaction, &gate.claim, gate.purpose)
-            .await?;
-        if !current.request.same_original_dispatch(&gate.original) {
-            return Err(RunError::bad_request(
-                "prepared reservation changed during preparation",
-            ));
-        }
-        awaken_dispatch_http::require_worker_run_activity(
-            &current,
-            &gate.claim,
-            session,
-            agent,
-            run,
-            mode,
-            awaken_time::WallClockExt::now_ms(self.clock.as_ref()),
-        )?;
-        transaction.rollback().await.map_err(internal)
+        retry_serialization_conflict(unavailable, || async {
+            let mut transaction = self
+                .transaction(gate.purpose)
+                .await
+                .map_err(TxAttemptError::Terminal)?;
+            let current = self
+                .observe_in_tx(&mut transaction, &gate.claim, gate.purpose)
+                .await
+                .map_err(|error| error.map_terminal(RunError::from))?;
+            if !current.request.same_original_dispatch(&gate.original) {
+                return Err(TxAttemptError::Terminal(RunError::bad_request(
+                    "prepared reservation changed during preparation",
+                )));
+            }
+            awaken_dispatch_http::require_worker_run_activity(
+                &current,
+                &gate.claim,
+                session,
+                agent,
+                run,
+                mode,
+                awaken_time::WallClockExt::now_ms(self.clock.as_ref()),
+            )
+            .map_err(TxAttemptError::Terminal)?;
+            transaction
+                .rollback()
+                .await
+                .map_err(|error| TxAttemptError::Terminal(internal(error)))
+        })
+        .await
     }
 
     async fn freeze_committed_read(&self, gate: &mut RootGate) -> Result<(), RunError> {
-        let mut transaction = self.transaction(gate.purpose).await?;
-        gate.check(&mut transaction).await?;
-        match self
-            .recovery_on(&mut transaction, &gate.original, None)
-            .await?
-        {
-            LoadedRunRecovery::Full {
-                prefix: Some(prefix),
-                ..
-            } => {
-                gate.committed = Some(CommittedReadObservation {
+        let observation = retry_serialization_conflict(unavailable, || async {
+            let mut transaction = self
+                .transaction(gate.purpose)
+                .await
+                .map_err(TxAttemptError::Terminal)?;
+            gate.check_in_tx(&mut transaction)
+                .await
+                .map_err(|error| error.map_terminal(RunError::from))?;
+            let committed = match self
+                .recovery_on(&mut transaction, &gate.original, None)
+                .await
+                .map_err(TxAttemptError::Terminal)?
+            {
+                LoadedRunRecovery::Full {
+                    prefix: Some(prefix),
+                    ..
+                } => CommittedReadObservation {
                     thread: gate.original.thread_id().clone(),
                     run: gate.original.run_id().clone(),
                     prefix,
-                });
-            }
-            _ => {
-                return Err(RunError::internal(
-                    "committed admission read did not issue its original prefix",
-                ));
-            }
-        }
-        transaction.rollback().await.map_err(internal)
+                },
+                _ => {
+                    return Err(TxAttemptError::Terminal(RunError::internal(
+                        "committed admission read did not issue its original prefix",
+                    )));
+                }
+            };
+            transaction
+                .rollback()
+                .await
+                .map_err(|error| TxAttemptError::Terminal(internal(error)))?;
+            Ok(committed)
+        })
+        .await?;
+        gate.committed = Some(observation);
+        Ok(())
     }
 
     async fn freeze_prepared_activity(&self, gate: &mut RootGate) -> Result<u64, RunError> {
-        let mut transaction = self.transaction(gate.purpose).await?;
-        gate.check(&mut transaction).await?;
-        let cursor = match self
-            .recovery_on(&mut transaction, &gate.original, None)
-            .await?
-        {
-            LoadedRunRecovery::Full {
-                prefix: Some(prefix),
-                snapshot,
-            } => {
-                let cursor = awaken_dispatch_contract::prepared_session_run_admission_cursor(
-                    &gate.original,
-                    &snapshot,
-                )
-                .map_err(RunError::internal)?;
-                gate.committed = Some(CommittedReadObservation {
-                    thread: gate.original.thread_id().clone(),
-                    run: gate.original.run_id().clone(),
-                    prefix,
-                });
-                cursor
-            }
-            _ => {
-                return Err(RunError::internal(
-                    "prepared admission read did not issue its original prefix",
-                ));
-            }
-        };
-        transaction.rollback().await.map_err(internal)?;
+        let (observation, cursor) = retry_serialization_conflict(unavailable, || async {
+            let mut transaction = self
+                .transaction(gate.purpose)
+                .await
+                .map_err(TxAttemptError::Terminal)?;
+            gate.check_in_tx(&mut transaction)
+                .await
+                .map_err(|error| error.map_terminal(RunError::from))?;
+            let (committed, cursor) = match self
+                .recovery_on(&mut transaction, &gate.original, None)
+                .await
+                .map_err(TxAttemptError::Terminal)?
+            {
+                LoadedRunRecovery::Full {
+                    prefix: Some(prefix),
+                    snapshot,
+                } => {
+                    let cursor = awaken_dispatch_contract::prepared_session_run_admission_cursor(
+                        &gate.original,
+                        &snapshot,
+                    )
+                    .map_err(|error| TxAttemptError::Terminal(RunError::internal(error)))?;
+                    (
+                        CommittedReadObservation {
+                            thread: gate.original.thread_id().clone(),
+                            run: gate.original.run_id().clone(),
+                            prefix,
+                        },
+                        cursor,
+                    )
+                }
+                _ => {
+                    return Err(TxAttemptError::Terminal(RunError::internal(
+                        "prepared admission read did not issue its original prefix",
+                    )));
+                }
+            };
+            transaction
+                .rollback()
+                .await
+                .map_err(|error| TxAttemptError::Terminal(internal(error)))?;
+            Ok((committed, cursor))
+        })
+        .await?;
+        gate.committed = Some(observation);
         Ok(cursor)
     }
 
@@ -462,20 +624,33 @@ impl PostgresWorkerClaims {
         purpose: ClaimPurpose,
         work: WorkAdmission,
     ) -> Result<RootGate, RunError> {
-        let mut transaction = self.transaction(purpose).await?;
-        let observation = self.observe(&mut transaction, claim, purpose).await?;
-        if let WorkAdmission::Asserted(receipt) = &work {
-            self.work(
-                &mut transaction,
-                &observation.request,
-                receipt,
-                &claim.owner,
-                Self::work_observation_cause(purpose, &observation),
-            )
-            .await?;
-        }
-        let original = observation.request;
-        transaction.commit().await.map_err(unavailable)?;
+        let original = retry_serialization_conflict(unavailable, || async {
+            let mut transaction = self
+                .transaction(purpose)
+                .await
+                .map_err(TxAttemptError::Terminal)?;
+            let observation = self
+                .observe_in_tx(&mut transaction, claim, purpose)
+                .await
+                .map_err(|error| error.map_terminal(RunError::from))?;
+            if let WorkAdmission::Asserted(receipt) = &work {
+                self.work_in_tx(
+                    &mut transaction,
+                    &observation.request,
+                    receipt,
+                    &claim.owner,
+                    Self::work_observation_cause(purpose, &observation),
+                )
+                .await?;
+            }
+            let original = observation.request;
+            transaction
+                .commit()
+                .await
+                .map_err(|error| commit_tx_error(error, unavailable))?;
+            Ok(original)
+        })
+        .await?;
         Ok(RootGate {
             selected: Arc::new(self.clone()),
             claim: claim.clone(),
@@ -484,5 +659,65 @@ impl PostgresWorkerClaims {
             work,
             committed: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod serialization_retry_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn repeatable_read_retry_bounds_serialization_conflicts_and_never_retries_fences() {
+        // Cause/effect table: C1 transient SQLSTATE 40001 on first 2 attempts
+        // then Ok; C2 persistent 40001 across all attempts; C3 stale-claim
+        // Terminal error on attempt 1. E1 C1 succeeds in 3 attempts; E2 C2
+        // stops at PG_SERIALIZATION_RETRY_ATTEMPTS and returns Unavailable;
+        // E3 C3 stops at 1 attempt and preserves BadRequest without retrying.
+        let transient_calls = AtomicUsize::new(0);
+        let value = retry_serialization_conflict(unavailable, || async {
+            if transient_calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                Err(TxAttemptError::SerializationConflict(
+                    "could not serialize access due to concurrent update".into(),
+                ))
+            } else {
+                Ok("guarded")
+            }
+        })
+        .await
+        .expect("E1 transient 40001 retries cleanly");
+        assert_eq!(value, "guarded");
+        assert_eq!(transient_calls.load(Ordering::SeqCst), 3);
+
+        let exhausted_calls = AtomicUsize::new(0);
+        let exhausted = retry_serialization_conflict(unavailable, || async {
+            exhausted_calls.fetch_add(1, Ordering::SeqCst);
+            Err::<(), _>(TxAttemptError::SerializationConflict("40001".into()))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            exhausted.kind,
+            awaken_runtime_contract::runs::RunErrorKind::Unavailable
+        );
+        assert_eq!(
+            exhausted_calls.load(Ordering::SeqCst),
+            PG_SERIALIZATION_RETRY_ATTEMPTS
+        );
+
+        let fenced_calls = AtomicUsize::new(0);
+        let fenced = retry_serialization_conflict(unavailable, || async {
+            fenced_calls.fetch_add(1, Ordering::SeqCst);
+            Err::<(), _>(TxAttemptError::Terminal(RunError::bad_request(
+                "Session claim is stale",
+            )))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            fenced.kind,
+            awaken_runtime_contract::runs::RunErrorKind::BadRequest
+        );
+        assert_eq!(fenced_calls.load(Ordering::SeqCst), 1);
     }
 }

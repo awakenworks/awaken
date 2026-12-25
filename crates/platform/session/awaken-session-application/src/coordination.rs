@@ -287,23 +287,39 @@ impl SessionCoordination {
         if session.is_terminal() {
             return Ok(session);
         }
-        let usage = self
-            .observations
-            .session_usage_for_model_request(session.session_id.as_str(), &source_thread_id.0)
-            .await?;
-        let operation_id = crate::SessionLifecycle::budget_usage_observation_id(
-            &session,
-            &source_thread_id.0,
-            &usage,
-        )
-        .map_err(RunError::from)?;
-        self.lifecycle
-            .reconcile_managed_budget_usage(&session.session_id, &operation_id, usage)
-            .await
-            .map(|outcome| outcome.session)
-            .map_err(|error| {
-                RunError::unavailable(format!("Session budget settlement is unavailable: {error}"))
-            })
+        let max_attempts = crate::mutation::ROOT_CAS_ATTEMPTS + 2;
+        for attempt in 0..max_attempts {
+            let usage = self
+                .observations
+                .session_usage_for_model_request(session.session_id.as_str(), &source_thread_id.0)
+                .await?;
+            let operation_id = crate::SessionLifecycle::budget_usage_observation_id(
+                &session,
+                &source_thread_id.0,
+                &usage,
+            )
+            .map_err(RunError::from)?;
+            match self
+                .lifecycle
+                .reconcile_managed_budget_usage(&session.session_id, &operation_id, usage)
+                .await
+            {
+                Ok(outcome) => return Ok(outcome.session),
+                Err(crate::SessionMutationError::StaleUsageObservation(_))
+                    if attempt + 1 < max_attempts =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    return Err(RunError::unavailable(format!(
+                        "Session budget settlement is unavailable: {error}"
+                    )));
+                }
+            }
+        }
+        Err(RunError::unavailable(
+            "Session budget settlement is unavailable: usage observation remained stale",
+        ))
     }
 
     async fn committed_agent_boundary(

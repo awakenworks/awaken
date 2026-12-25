@@ -110,7 +110,8 @@ impl From<awaken_session_application::SessionMutationError> for StateError {
             SessionMutationError::Conflict => Self::Conflict,
             SessionMutationError::IdempotencyMismatch => Self::IdempotencyMismatch,
             SessionMutationError::Unavailable(message)
-            | SessionMutationError::NotApplied(message) => {
+            | SessionMutationError::NotApplied(message)
+            | SessionMutationError::StaleUsageObservation(message) => {
                 Self::Run(RunError::unavailable(message))
             }
             error @ (SessionMutationError::Admission(_)

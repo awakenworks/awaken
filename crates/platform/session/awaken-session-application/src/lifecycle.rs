@@ -406,7 +406,7 @@ impl SessionLifecycle {
                 .max(usage.active_seconds);
             usage_cursor.active_seconds = active_seconds;
             if !usage_cursor.is_at_least(&session.usage_cursor) {
-                return Err(SessionMutationError::Internal(
+                return Err(SessionMutationError::StaleUsageObservation(
                     "cumulative usage cannot move backwards".into(),
                 ));
             }
@@ -473,7 +473,8 @@ impl SessionLifecycle {
                         reached_now,
                     });
                 }
-                Err(SessionMutationError::Conflict) if attempt + 1 < ROOT_CAS_ATTEMPTS => {}
+                Err(SessionMutationError::Conflict | SessionMutationError::NotApplied(_))
+                    if attempt + 1 < ROOT_CAS_ATTEMPTS => {}
                 Err(error) => return Err(error),
             }
         }
@@ -601,7 +602,8 @@ impl SessionLifecycle {
                     }
                     return Ok(());
                 }
-                Err(SessionMutationError::Conflict) if attempt + 1 < ROOT_CAS_ATTEMPTS => {}
+                Err(SessionMutationError::Conflict | SessionMutationError::NotApplied(_))
+                    if attempt + 1 < ROOT_CAS_ATTEMPTS => {}
                 Err(error) => return Err(SessionActivityError::mutation(error)),
             }
         }
@@ -993,7 +995,8 @@ impl SessionLifecycle {
                 .await
             {
                 Ok(commit) => return Ok(commit.into_session()),
-                Err(SessionMutationError::Conflict) if attempt + 1 < ROOT_CAS_ATTEMPTS => {}
+                Err(SessionMutationError::Conflict | SessionMutationError::NotApplied(_))
+                    if attempt + 1 < ROOT_CAS_ATTEMPTS => {}
                 Err(error) => return Err(SessionActivityError::mutation(error)),
             }
         }

@@ -391,3 +391,134 @@ async fn model_admission_rechecks_budget_after_a_refused_write_and_revision_move
     );
     assert!(current.budget.reach_transitions().is_empty());
 }
+
+#[tokio::test]
+async fn model_admission_refreshes_stale_usage_observation_after_concurrent_sibling_commit() {
+    use crate::SessionRootCommit;
+    use awaken_session_contract::{SessionMutation, SessionMutationResult};
+    use awaken_session_types::SessionRevision;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Cause/effect table: C1 thread A observes cumulative usage U1 before Root
+    // CAS; C2 a concurrent sibling thread commits U2 > U1 to the committed
+    // thread store and advances managed_session.usage_cursor to U2 before A's
+    // CAS lands. E1 A receives StaleUsageObservation on the stale U1 cursor,
+    // refreshes its usage observation to U2, and admits cleanly when U2 is
+    // within budget; E2 when U2 crosses the budget cap, A still refreshes
+    // without failing with a backward-usage error and returns allowed=false;
+    // E3 a direct unseen backward reconcile still fails closed (I2).
+    struct SiblingAdvancesUsageCommit<'a> {
+        app: &'a SessionApplication,
+        runtime: &'a RecordingBoundaryBudgetRuntime,
+        repo: &'a awaken_session_store::SqliteManagedSessionRepository,
+        session_id: SessionId,
+        sibling_tokens: u64,
+        sibling_op_id: &'static str,
+        writes: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionRootCommit for SiblingAdvancesUsageCommit<'_> {
+        async fn validate_claim(&self) -> Result<(), SessionMutationError> {
+            self.app.mutations().validate_claim().await
+        }
+
+        async fn commit(
+            &self,
+            owner_scope: &str,
+            mutation: SessionMutation,
+        ) -> Result<SessionMutationResult, SessionMutationError> {
+            if self.writes.fetch_add(1, Ordering::SeqCst) == 0 {
+                // Simulate concurrent sibling thread committing higher usage
+                // and reconciling Root before our stale CAS attempt executes.
+                self.runtime.set_root_usage(usage(self.sibling_tokens));
+                self.app
+                    .lifecycle()
+                    .reconcile_managed_budget_usage(
+                        &self.session_id,
+                        self.sibling_op_id,
+                        usage(self.sibling_tokens),
+                    )
+                    .await
+                    .expect("sibling budget settlement commits");
+            }
+            self.app.mutations().commit(owner_scope, mutation).await
+        }
+
+        async fn validate(
+            &self,
+            session_id: &SessionId,
+            revision: SessionRevision,
+        ) -> Result<bool, SessionMutationError> {
+            Ok(self.repo.get(session_id).await.unwrap().revision == revision)
+        }
+    }
+
+    // E1: sibling advances usage within cap (10k -> 20k, cap is 50k tokens).
+    let within_id = "budget-sibling-stale-within-cap";
+    let (repo, runtime, app) = fixture(&[(within_id, "idle")]).await;
+    runtime.set_root_usage(usage(FIRST_STEP_TOKENS));
+    let within_sid = SessionId::from(within_id);
+    let commit = SiblingAdvancesUsageCommit {
+        app: &app,
+        runtime: runtime.as_ref(),
+        repo: repo.as_ref(),
+        session_id: within_sid.clone(),
+        sibling_tokens: FIRST_STEP_TOKENS + 10_000,
+        sibling_op_id: "sibling-turn-within-cap",
+        writes: AtomicUsize::new(0),
+    };
+    let allowed = app
+        .coordination
+        .admit_session_model_request_with_commit(
+            &within_sid,
+            &ThreadId(within_id.into()),
+            &RunId(format!("{within_id}-run")),
+            &commit,
+        )
+        .await
+        .expect("E1 stale usage observation refreshes and succeeds");
+    assert!(allowed, "E1 refreshed usage remains within budget");
+    let current = repo.get(&within_sid).await.unwrap();
+    assert_eq!(
+        current.usage_cursor.by_model["model"].input_tokens,
+        FIRST_STEP_TOKENS + 10_000
+    );
+
+    // E3: direct unknown backward reconcile still fails closed with typed error.
+    let direct_err = app
+        .lifecycle()
+        .reconcile_managed_budget_usage(&within_sid, "direct-unseen-rewind", usage(5_000))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(direct_err, SessionMutationError::StaleUsageObservation(_)),
+        "E3 direct backward reconcile remains refused with typed error: {direct_err:?}"
+    );
+
+    // E2: sibling advances usage past cap (25k -> 110k, cap is 100k tokens).
+    let over_id = "budget-sibling-stale-over-cap";
+    let (repo2, runtime2, app2) = fixture(&[(over_id, "idle")]).await;
+    runtime2.set_root_usage(usage(FIRST_STEP_TOKENS));
+    let over_sid = SessionId::from(over_id);
+    let commit2 = SiblingAdvancesUsageCommit {
+        app: &app2,
+        runtime: runtime2.as_ref(),
+        repo: repo2.as_ref(),
+        session_id: over_sid.clone(),
+        sibling_tokens: 110_000,
+        sibling_op_id: "sibling-turn-over-cap",
+        writes: AtomicUsize::new(0),
+    };
+    let allowed2 = app2
+        .coordination
+        .admit_session_model_request_with_commit(
+            &over_sid,
+            &ThreadId(over_id.into()),
+            &RunId(format!("{over_id}-run")),
+            &commit2,
+        )
+        .await
+        .expect("E2 stale usage observation refreshes cleanly even when cap reached");
+    assert!(!allowed2, "E2 refreshed usage reflects exhausted budget");
+}

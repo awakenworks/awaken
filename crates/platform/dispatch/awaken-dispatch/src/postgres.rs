@@ -472,7 +472,7 @@ impl PostgresDispatchStore {
                     .borrow_same_source(&self.pool)
                     .await
                     .map_err(|error| DispatchError::unavailable(error.to_string()))?;
-                lock_claim_row(&mut connection, claim, required_status).await
+                lock_claim_row_checked(&mut connection, claim, required_status).await
             };
             let observation = match request {
                 Ok(Some(observation)) => observation,
@@ -483,14 +483,14 @@ impl PostgresDispatchStore {
                         .map_err(|error| DispatchError::unavailable(error.to_string()))?;
                     return Ok(None);
                 }
-                Err(DispatchError::Unavailable(_)) if attempt < 3 => {
+                Err(PostgresClaimLockError::SerializationConflict(_)) if attempt < 3 => {
                     drop(owner);
                     // awaken-allow(wait): the four-attempt ceiling bounds a
-                    // fresh claim-row lock after transient database refusal.
+                    // fresh claim-row lock after PostgreSQL SQLSTATE 40001.
                     tokio::time::sleep(std::time::Duration::from_millis(5 << attempt)).await;
                     continue;
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into_dispatch()),
             };
             return Ok(Some(migration_profiles::with_claimed_operator_reads(
                 CommitEpochGuard::new_releasing_with_resource(
@@ -513,6 +513,40 @@ impl PostgresDispatchStore {
     }
 }
 
+/// Typed claim-lock failure on a caller-owned PostgreSQL transaction.
+/// `SerializationConflict` proves PostgreSQL aborted the `REPEATABLE READ`
+/// row lock (`SQLSTATE 40001`) before any mutation in the caller's transaction
+/// committed, so a fresh transaction may retry the exact claim fence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostgresClaimLockError {
+    SerializationConflict(String),
+    Dispatch(DispatchError),
+}
+
+impl PostgresClaimLockError {
+    pub fn into_dispatch(self) -> DispatchError {
+        match self {
+            Self::SerializationConflict(detail) => DispatchError::Unavailable(detail),
+            Self::Dispatch(error) => error,
+        }
+    }
+}
+
+pub(crate) fn is_pg_serialization_failure(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .is_some_and(|database| database.code().as_deref() == Some("40001"))
+}
+
+/// Acquire the ordinary running-claim fence on a caller-owned transaction
+/// connection, preserving typed `SQLSTATE 40001` serialization conflicts.
+pub async fn lock_running_claim_checked(
+    connection: &mut sqlx::PgConnection,
+    claim: &RunClaim,
+) -> Result<Option<awaken_dispatch_contract::CommitEpochObservation>, PostgresClaimLockError> {
+    lock_claim_row_checked(connection, claim, "running").await
+}
+
 /// Acquire the ordinary running-claim fence on a caller-owned transaction
 /// connection. The caller retains that transaction through its guarded work.
 /// Exact physical details are additional parking evidence; they do not add a
@@ -521,7 +555,24 @@ pub async fn lock_running_claim_for_commit(
     connection: &mut sqlx::PgConnection,
     claim: &RunClaim,
 ) -> Result<Option<awaken_dispatch_contract::CommitEpochObservation>, DispatchError> {
-    lock_claim_row(connection, claim, "running").await
+    lock_running_claim_checked(connection, claim)
+        .await
+        .map_err(PostgresClaimLockError::into_dispatch)
+}
+
+/// Lock current authority for operations that require a live Run lease,
+/// preserving typed `SQLSTATE 40001` serialization conflicts.
+pub async fn lock_live_running_claim_checked(
+    connection: &mut sqlx::PgConnection,
+    claim: &RunClaim,
+) -> Result<Option<awaken_dispatch_contract::CommitEpochObservation>, PostgresClaimLockError> {
+    let Some(observation) = lock_running_claim_checked(connection, claim).await? else {
+        return Ok(None);
+    };
+    let now_ms = crate::postgres_helpers::postgres_now_ms(&mut *connection)
+        .await
+        .map_err(PostgresClaimLockError::Dispatch)?;
+    Ok((observation.expires_ms > now_ms).then_some(observation))
 }
 
 /// Lock current authority for operations that require a live Run lease.
@@ -529,11 +580,18 @@ pub async fn lock_live_running_claim(
     connection: &mut sqlx::PgConnection,
     claim: &RunClaim,
 ) -> Result<Option<awaken_dispatch_contract::CommitEpochObservation>, DispatchError> {
-    let Some(observation) = lock_running_claim_for_commit(connection, claim).await? else {
-        return Ok(None);
-    };
-    let now_ms = crate::postgres_helpers::postgres_now_ms(&mut *connection).await?;
-    Ok((observation.expires_ms > now_ms).then_some(observation))
+    lock_live_running_claim_checked(connection, claim)
+        .await
+        .map_err(PostgresClaimLockError::into_dispatch)
+}
+
+/// The same original claim-row kernel for the existing prepared Run lane,
+/// preserving typed `SQLSTATE 40001` serialization conflicts.
+pub async fn lock_session_run_reservation_checked(
+    connection: &mut sqlx::PgConnection,
+    claim: &RunClaim,
+) -> Result<Option<awaken_dispatch_contract::CommitEpochObservation>, PostgresClaimLockError> {
+    lock_claim_row_checked(connection, claim, "reservation_running").await
 }
 
 /// The same original claim-row kernel for the existing prepared Run lane.
@@ -542,7 +600,9 @@ pub async fn lock_session_run_reservation_for_admission(
     connection: &mut sqlx::PgConnection,
     claim: &RunClaim,
 ) -> Result<Option<awaken_dispatch_contract::CommitEpochObservation>, DispatchError> {
-    lock_claim_row(connection, claim, "reservation_running").await
+    lock_session_run_reservation_checked(connection, claim)
+        .await
+        .map_err(PostgresClaimLockError::into_dispatch)
 }
 
 include!("postgres/release_claim.rs");
@@ -558,14 +618,20 @@ fn store_error(err: sqlx::Error) -> DispatchError {
 /// Capture the existing claim fence on a caller-owned transaction connection.
 /// The caller must keep that transaction alive through its guarded operation;
 /// these data facts alone never authorize work after the row lock releases.
-async fn lock_claim_row(
+async fn lock_claim_row_checked(
     connection: &mut sqlx::PgConnection,
     claim: &RunClaim,
     required_status: &'static str,
-) -> Result<Option<awaken_dispatch_contract::CommitEpochObservation>, DispatchError> {
+) -> Result<Option<awaken_dispatch_contract::CommitEpochObservation>, PostgresClaimLockError> {
     let row: Option<crate::dispatch::GuardedClaimStorageRow<Json<RunDispatch>>> = sqlx::query_as(
         "SELECT lease_epoch, lease_owner, lease_until, request, cancel_requested, active_attempt_owner, active_attempt_epoch, active_attempt_binding, active_attempt_closing FROM runtime_dispatch WHERE run_id=$1 AND status=$2 FOR UPDATE"
-    ).bind(&claim.run_id.0).bind(required_status).fetch_optional(&mut *connection).await.map_err(store_error)?;
+    ).bind(&claim.run_id.0).bind(required_status).fetch_optional(&mut *connection).await.map_err(|err| {
+        if is_pg_serialization_failure(&err) {
+            PostgresClaimLockError::SerializationConflict(err.to_string())
+        } else {
+            PostgresClaimLockError::Dispatch(store_error(err))
+        }
+    })?;
     let Some((
         epoch,
         owner,
@@ -580,7 +646,7 @@ async fn lock_claim_row(
     else {
         return Ok(None);
     };
-    let epoch = crate::stored_claim_epoch(epoch)?;
+    let epoch = crate::stored_claim_epoch(epoch).map_err(PostgresClaimLockError::Dispatch)?;
     match classify_commit_epoch_admission(
         true,
         owner.is_some(),
@@ -590,9 +656,9 @@ async fn lock_claim_row(
     ) {
         CommitEpochAdmission::Fenced => return Ok(None),
         CommitEpochAdmission::Corrupt => {
-            return Err(DispatchError::Rejected(
+            return Err(PostgresClaimLockError::Dispatch(DispatchError::Rejected(
                 "current dispatch claim has incomplete lease authority".into(),
-            ));
+            )));
         }
         CommitEpochAdmission::Guarded => {}
     }
@@ -628,7 +694,8 @@ async fn lock_claim_row(
         expires_ms: durable_u64(
             "dispatch lease expiry",
             expiry.expect("guard admission requires expiry"),
-        )?,
+        )
+        .map_err(PostgresClaimLockError::Dispatch)?,
         cancellation_requested: cancelled != 0,
         physical_slot,
         physical_attempt,

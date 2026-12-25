@@ -268,13 +268,32 @@ pub async fn renew_postgres_session_work_on(
     .map(|(lease, _)| lease)
 }
 
-/// Renew the asserted generation inside the caller's transaction.
-pub async fn renew_exact_postgres_session_work_on(
+/// Typed renewal failure on a caller-owned PostgreSQL transaction.
+/// `SerializationConflict` proves PostgreSQL aborted the `REPEATABLE READ`
+/// row lock or update (`SQLSTATE 40001`) before any mutation committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostgresSessionWorkError {
+    SerializationConflict(String),
+    Work(WorkQueueError),
+}
+
+impl PostgresSessionWorkError {
+    pub fn into_work_error(self) -> WorkQueueError {
+        match self {
+            Self::SerializationConflict(detail) => WorkQueueError::Storage(detail.into()),
+            Self::Work(error) => error,
+        }
+    }
+}
+
+/// Renew the asserted generation inside the caller's transaction, preserving
+/// typed `SQLSTATE 40001` serialization conflicts.
+pub async fn renew_exact_postgres_session_work_checked(
     connection: &mut sqlx::PgConnection,
     clock: &dyn awaken_time::WallClock,
     lease: &SessionWorkLease,
-) -> Result<Option<SessionWorkLease>, WorkQueueError> {
-    crate::postgres_session_leases::renew_existing_on(
+) -> Result<Option<SessionWorkLease>, PostgresSessionWorkError> {
+    crate::postgres_session_leases::renew_existing_checked_on(
         connection,
         clock,
         lease.environment_id(),
@@ -284,4 +303,15 @@ pub async fn renew_exact_postgres_session_work_on(
     )
     .await
     .map(|(lease, _)| lease)
+}
+
+/// Renew the asserted generation inside the caller's transaction.
+pub async fn renew_exact_postgres_session_work_on(
+    connection: &mut sqlx::PgConnection,
+    clock: &dyn awaken_time::WallClock,
+    lease: &SessionWorkLease,
+) -> Result<Option<SessionWorkLease>, WorkQueueError> {
+    renew_exact_postgres_session_work_checked(connection, clock, lease)
+        .await
+        .map_err(PostgresSessionWorkError::into_work_error)
 }

@@ -130,10 +130,31 @@ BY Z3T(30) DEF MarkIndeterminate, Bump, StateValue, Safety, TypeOK, TicketCohere
 LEMMA FinalizeBatchSafety ==
     KernelAssumptions /\ Safety(state) /\ FinalizeBatch(state, state') =>
       Safety(state')
-BY Z3T(30) DEF FinalizeBatch, Bump, StateValue, Safety, TypeOK, TicketCoherence,
-   BatchCoherence, AttemptCoherence, DelegationCoherence, EndedIsSealed,
-   RunStates, TicketKinds, CallStates, TerminalCallStates, BatchStates,
-   LinkStates, KernelAssumptions
+<1> SUFFICES ASSUME KernelAssumptions, Safety(state), FinalizeBatch(state, state')
+             PROVE  Safety(state')
+  OBVIOUS
+<1>1. TypeOK(state')
+  BY Z3T(30) DEF FinalizeBatch, Bump, StateValue, Safety, TypeOK,
+     RunStates, TicketKinds, CallStates, TerminalCallStates, BatchStates,
+     LinkStates, KernelAssumptions
+<1>2. TicketCoherence(state')
+  BY Z3T(30) DEF FinalizeBatch, Bump, StateValue, Safety, TypeOK,
+     TicketCoherence, RunStates, TicketKinds, CallStates, KernelAssumptions
+<1>3. BatchCoherence(state')
+  BY Z3T(30) DEF FinalizeBatch, Bump, StateValue, Safety, TypeOK,
+     BatchCoherence, CallStates, TerminalCallStates, BatchStates, KernelAssumptions
+<1>4. AttemptCoherence(state')
+  BY Z3T(30) DEF FinalizeBatch, Bump, StateValue, Safety, TypeOK,
+     AttemptCoherence, CallStates, KernelAssumptions
+<1>5. DelegationCoherence(state')
+  BY Z3T(30) DEF FinalizeBatch, Bump, StateValue, Safety, TypeOK,
+     DelegationCoherence, RunStates, CallStates, LinkStates, KernelAssumptions
+<1>6. EndedIsSealed(state')
+  BY Z3T(30) DEF FinalizeBatch, Bump, StateValue, Safety, TypeOK,
+     EndedIsSealed, RunStates, TicketKinds, CallStates, TerminalCallStates,
+     BatchStates, LinkStates, KernelAssumptions
+<1> QED
+  BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6 DEF Safety
 
 LEMMA EndRunSafety ==
     KernelAssumptions /\ Safety(state) /\ EndRun(state, state') => Safety(state')

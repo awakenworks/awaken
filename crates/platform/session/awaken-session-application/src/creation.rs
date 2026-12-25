@@ -604,7 +604,8 @@ impl SessionCreationError {
             SessionMutationError::Conflict => Self::Conflict,
             SessionMutationError::IdempotencyMismatch => Self::IdempotencyMismatch,
             SessionMutationError::Unavailable(message)
-            | SessionMutationError::NotApplied(message) => Self::Unavailable(message),
+            | SessionMutationError::NotApplied(message)
+            | SessionMutationError::StaleUsageObservation(message) => Self::Unavailable(message),
             SessionMutationError::Internal(message) => Self::Internal(message),
             SessionMutationError::Invalid(violation) => Self::Invalid(violation),
         }

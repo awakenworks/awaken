@@ -3,7 +3,7 @@
 //! Three claim-scoped Session verbs and exact terminal settlement observation.
 use super::{
     ClaimPurpose, PostgresWorkerClaims, RootGate, RunClaim, RunId, SessionId, ThreadId,
-    WorkAdmission, unavailable,
+    TxAttemptError, WorkAdmission, retry_serialization_conflict, unavailable,
 };
 use awaken_dispatch_http::{WorkerSessionClaims, WorkerSessionResumeCommand};
 use awaken_runtime_contract::runs::RunError;
@@ -91,34 +91,58 @@ impl WorkerSessionClaims for PostgresWorkerClaims {
         claim: &RunClaim,
     ) -> Result<Option<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>, RunError>
     {
-        let mut transaction = self.transaction(ClaimPurpose::Recovery).await?;
-        let Some(current) = awaken_dispatch::lock_running_claim_for_commit(&mut transaction, claim)
-            .await
-            .map_err(super::internal)?
-        else {
-            transaction.rollback().await.map_err(super::unavailable)?;
-            return Ok(None);
-        };
-        if !current.physical_slot.permits_settlement() {
-            transaction.rollback().await.map_err(super::unavailable)?;
-            return Ok(None);
-        }
-        // Settlement closes exact Ended work; it grants no execution and must
-        // not acquire or renew a Work lease that has already been retired.
-        let loaded = self
-            .recovery_on(&mut transaction, &current.request, None)
-            .await?;
-        #[cfg(test)]
-        if let Some(cut) = &self.cut {
-            cut.after_settlement_read(&mut transaction).await;
-        }
-        transaction.rollback().await.map_err(super::unavailable)?;
-        match loaded {
-            super::LoadedRunRecovery::Full { snapshot, .. } => Ok(Some(*snapshot)),
-            super::LoadedRunRecovery::Reuse { .. } => Err(RunError::internal(
-                "settlement cannot reuse an unsupplied prefix",
-            )),
-        }
+        retry_serialization_conflict(unavailable, || async {
+            let mut transaction = self
+                .transaction(ClaimPurpose::Recovery)
+                .await
+                .map_err(TxAttemptError::Terminal)?;
+            let Some(current) =
+                awaken_dispatch::lock_running_claim_checked(&mut transaction, claim)
+                    .await
+                    .map_err(|error| match error {
+                        awaken_dispatch::PostgresClaimLockError::SerializationConflict(detail) => {
+                            TxAttemptError::SerializationConflict(detail)
+                        }
+                        awaken_dispatch::PostgresClaimLockError::Dispatch(error) => {
+                            TxAttemptError::Terminal(super::internal(error))
+                        }
+                    })?
+            else {
+                transaction
+                    .rollback()
+                    .await
+                    .map_err(|error| TxAttemptError::Terminal(super::unavailable(error)))?;
+                return Ok(None);
+            };
+            if !current.physical_slot.permits_settlement() {
+                transaction
+                    .rollback()
+                    .await
+                    .map_err(|error| TxAttemptError::Terminal(super::unavailable(error)))?;
+                return Ok(None);
+            }
+            // Settlement closes exact Ended work; it grants no execution and must
+            // not acquire or renew a Work lease that has already been retired.
+            let loaded = self
+                .recovery_on(&mut transaction, &current.request, None)
+                .await
+                .map_err(TxAttemptError::Terminal)?;
+            #[cfg(test)]
+            if let Some(cut) = &self.cut {
+                cut.after_settlement_read(&mut transaction).await;
+            }
+            transaction
+                .rollback()
+                .await
+                .map_err(|error| TxAttemptError::Terminal(super::unavailable(error)))?;
+            match loaded {
+                super::LoadedRunRecovery::Full { snapshot, .. } => Ok(Some(*snapshot)),
+                super::LoadedRunRecovery::Reuse { .. } => Err(TxAttemptError::Terminal(
+                    RunError::internal("settlement cannot reuse an unsupplied prefix"),
+                )),
+            }
+        })
+        .await
     }
 
     async fn resume(

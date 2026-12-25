@@ -10,7 +10,31 @@ use sqlx::Row;
 use sqlx::postgres::PgPool;
 use sqlx::types::Json;
 
-use crate::postgres::{StoreError, migrate, verify_schema};
+use crate::postgres::{StoreError, is_pg_serialization_failure, migrate, verify_schema};
+
+/// Typed checkpoint write failure on a caller-owned PostgreSQL transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostgresCheckpointWriteError {
+    SerializationConflict(String),
+    Checkpoint(StreamCheckpointError),
+}
+
+impl PostgresCheckpointWriteError {
+    pub(crate) fn from_sqlx(error: sqlx::Error) -> Self {
+        if is_pg_serialization_failure(&error) {
+            Self::SerializationConflict(error.to_string())
+        } else {
+            Self::Checkpoint(StreamCheckpointError::Storage(error.to_string()))
+        }
+    }
+
+    pub fn into_checkpoint(self) -> StreamCheckpointError {
+        match self {
+            Self::SerializationConflict(detail) => StreamCheckpointError::Storage(detail),
+            Self::Checkpoint(error) => error,
+        }
+    }
+}
 
 /// PostgreSQL storage for an interrupted inference stream.
 ///
@@ -87,13 +111,34 @@ impl PostgresStreamCheckpointStore {
         }
     }
 
+    /// Write the exact checkpoint in the caller's existing transaction,
+    /// preserving typed `SQLSTATE 40001` serialization conflicts.
+    pub async fn put_checked_on(
+        connection: &mut sqlx::PgConnection,
+        checkpoint: StreamCheckpoint,
+    ) -> Result<(), PostgresCheckpointWriteError> {
+        let run_id = checkpoint.run_id.clone();
+        sqlx::query(
+            "INSERT INTO runtime_stream_checkpoint (run_id, checkpoint) VALUES ($1, $2) \
+             ON CONFLICT (run_id) DO UPDATE SET checkpoint = EXCLUDED.checkpoint",
+        )
+        .bind(run_id)
+        .bind(Json(checkpoint))
+        .execute(&mut *connection)
+        .await
+        .map(|_| ())
+        .map_err(PostgresCheckpointWriteError::from_sqlx)
+    }
+
     /// Write the exact checkpoint in the caller's existing transaction. Only
     /// that caller decides whether the write commits or rolls back.
     pub async fn put_on(
         connection: &mut sqlx::PgConnection,
         checkpoint: StreamCheckpoint,
     ) -> Result<(), StreamCheckpointError> {
-        Self::put_count_on(connection, checkpoint).await.map(|_| ())
+        Self::put_checked_on(connection, checkpoint)
+            .await
+            .map_err(PostgresCheckpointWriteError::into_checkpoint)
     }
 
     async fn put_count_on(
@@ -113,13 +158,29 @@ impl PostgresStreamCheckpointStore {
         .map_err(|error| StreamCheckpointError::Storage(error.to_string()))
     }
 
+    /// Delete a checkpoint in the caller's existing transaction, preserving
+    /// typed `SQLSTATE 40001` serialization conflicts.
+    pub async fn delete_checked_on(
+        connection: &mut sqlx::PgConnection,
+        run_id: &str,
+    ) -> Result<(), PostgresCheckpointWriteError> {
+        sqlx::query("DELETE FROM runtime_stream_checkpoint WHERE run_id = $1")
+            .bind(run_id)
+            .execute(&mut *connection)
+            .await
+            .map(|_| ())
+            .map_err(PostgresCheckpointWriteError::from_sqlx)
+    }
+
     /// Delete a checkpoint in the caller's existing transaction; absence is the
     /// original idempotent success. No connection or transaction is created.
     pub async fn delete_on(
         connection: &mut sqlx::PgConnection,
         run_id: &str,
     ) -> Result<(), StreamCheckpointError> {
-        Self::delete_count_on(connection, run_id).await.map(|_| ())
+        Self::delete_checked_on(connection, run_id)
+            .await
+            .map_err(PostgresCheckpointWriteError::into_checkpoint)
     }
 
     async fn delete_count_on(

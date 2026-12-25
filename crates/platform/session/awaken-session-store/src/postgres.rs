@@ -102,7 +102,7 @@ pub async fn postgres_session_fence_on(
         .bind(session_id.as_str())
         .fetch_optional(&mut *connection)
         .await
-        .map_err(storage)?
+        .map_err(mutation::root_lock_error)?
         .ok_or(SessionRepositoryError::NotFound)?;
     }
     let (revision, components): Row = sqlx::query_as(document)

@@ -83,6 +83,12 @@ pub enum SessionMutationError {
     /// and the same command may be retried.
     #[error("Session mutation was not applied: {0}")]
     NotApplied(String),
+    /// A cumulative usage observation lagged behind a newer committed Session
+    /// usage cursor. Direct callers still see an error without fabricating a
+    /// prior receipt, while observation-owning callers may re-read committed
+    /// usage and retry.
+    #[error("Session usage observation is stale: {0}")]
+    StaleUsageObservation(String),
     /// Invalid durable state or a violated application invariant. Repeating the
     /// same command cannot repair this failure; adapters must preserve 500.
     #[error("Session mutation failed because durable state is invalid: {0}")]
@@ -130,7 +136,8 @@ impl From<SessionMutationError> for awaken_runtime_contract::runs::RunError {
                 Self::bad_request("Session idempotency key was reused with another payload")
             }
             SessionMutationError::Unavailable(message)
-            | SessionMutationError::NotApplied(message) => Self::unavailable(message),
+            | SessionMutationError::NotApplied(message)
+            | SessionMutationError::StaleUsageObservation(message) => Self::unavailable(message),
             SessionMutationError::Internal(message) => {
                 Self::classified("session_application_invalid", message)
             }
@@ -162,7 +169,8 @@ impl From<SessionMutationError> for crate::SessionRealizationControlFailure {
             SessionMutationError::NotFound => Self::NotFound,
             SessionMutationError::Conflict => Self::Conflict,
             SessionMutationError::Unavailable(detail)
-            | SessionMutationError::NotApplied(detail) => Self::Unavailable(detail),
+            | SessionMutationError::NotApplied(detail)
+            | SessionMutationError::StaleUsageObservation(detail) => Self::Unavailable(detail),
             SessionMutationError::Internal(detail) => Self::Internal(detail),
             // The serialized control failure crosses the Worker boundary as its
             // closed class plus text; this is the one place the typed cause is

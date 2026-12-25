@@ -34,7 +34,7 @@ impl From<SessionMutation> for PostgresObservedSessionMutation {
     }
 }
 
-fn root_lock_error(error: sqlx::Error) -> SessionRepositoryError {
+pub(super) fn root_lock_error(error: sqlx::Error) -> SessionRepositoryError {
     if error
         .as_database_error()
         .is_some_and(|database| database.code().as_deref() == Some("40001"))

@@ -1983,9 +1983,9 @@ fn mutation_run_error(error: SessionMutationError) -> RunError {
             SessionMutationError::Internal("Session Event mutation identity changed payload".into())
                 .into()
         }
-        SessionMutationError::Unavailable(message) | SessionMutationError::NotApplied(message) => {
-            RunError::unavailable(message)
-        }
+        SessionMutationError::Unavailable(message)
+        | SessionMutationError::NotApplied(message)
+        | SessionMutationError::StaleUsageObservation(message) => RunError::unavailable(message),
         error @ (SessionMutationError::Internal(_) | SessionMutationError::Invalid(_)) => {
             error.into()
         }
