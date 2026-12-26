@@ -35,7 +35,7 @@ import {
   workspaceQuery,
   ws,
 } from "../lib/api/client";
-import type { AgentConfig, CredentialSource, PublishResult, ValidationIssue, ValidationResult } from "../lib/api/types";
+import type { AgentConfig, AgentConfigItem, CredentialSource, PublishResult, ValidationIssue, ValidationResult } from "../lib/api/types";
 import { reconcileMemoryBinding, shouldEnableMemoryExtraction } from "../lib/agent-memory-binding";
 import { useApp } from "../lib/app-state";
 import { useCapabilities } from "../lib/useCapabilities";
@@ -156,15 +156,13 @@ export default function AgentEditorSurface() {
       : undefined;
 
   const saveConfig = async (): Promise<number | undefined> => {
-    const context = editorContext;
-    const agentId = targetId();
-    const result = await api.put<{ id: string; generation?: number }>(
-      agentPath,
-      body(),
-    );
+    const context = editorContext, agentId = targetId(), draft = body();
+    const result = await api.put<{ id: string; generation?: number }>(agentPath, draft);
+    const saved: AgentConfigItem = { ...draft, id: agentId, ...(result.generation !== undefined ? { generation: result.generation } : {}) };
     if (result.generation !== undefined && sameEditor(context)) {
       setCfg((current) => current.id.trim() === agentId ? { ...current, generation: result.generation } : current);
     }
+    if (isNew && sameEditor(context)) qc.setQueryData<AgentConfigItem>(agentConfigQuery(wsId, agentId).queryKey, (current) => current ?? saved);
     if (sameEditor(context)) setPermissionPreset(null);
     return result.generation;
   };

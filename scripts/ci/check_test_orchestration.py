@@ -642,11 +642,12 @@ def workflow_gate_errors(workflows: dict[str, str]) -> list[str]:
         r"^      - name: Download the exact quality invocation evidence\n(?:(?!^      - ).|\n)*",
         release, re.MULTILINE,
     )
-    # Upload's declared paths share checkout root; the named download must
-    # retain it so the one package proof consumer resolves its original path.
-    if (not evidence_download or not re.search(r"^          path: \.$", evidence_download.group(0), re.MULTILINE)
-        or "AWAKEN_FORMAL_RUN_EVIDENCE: target/test-timings/formal-run.json" not in release):
-        errors.append("quality evidence download must preserve checkout root and canonical proof-run path")
+    # Unpack the quality bundle inside gitignored target/quality-evidence so
+    # scripts/ci/gate_record.json never dirties the clean release checkout
+    # validated by formal_run_evidence.validate_record().
+    if (not evidence_download or not re.search(r"^          path: target/quality-evidence$", evidence_download.group(0), re.MULTILINE)
+        or "AWAKEN_FORMAL_RUN_EVIDENCE: target/quality-evidence/target/test-timings/formal-run.json" not in release):
+        errors.append("quality evidence download must unpack under gitignored target/quality-evidence and point proof-run at it")
     if "check-all.sh" in release or "check-rust.sh --full" in release:
         errors.append("release workflow duplicates the canonical quality workflow")
     if release.count("npm ci --prefix e2e") != 1 or "pnpm -C e2e install" in release:
@@ -1858,8 +1859,9 @@ def self_test() -> None:
         changed = dict(workflows); changed[QUALITY_WORKFLOW] = broken
         assert workflow_gate_errors(changed), "E2 missing executed full-gate record"
     for broken in (
-        release.replace("          path: .\n", "          path: target/test-timings\n", 1),
-        release.replace("AWAKEN_FORMAL_RUN_EVIDENCE: target/test-timings/formal-run.json", "AWAKEN_FORMAL_RUN_EVIDENCE: nested/formal-run.json", 1),
+        release.replace("          path: target/quality-evidence\n", "          path: .\n", 1),
+        release.replace("          path: target/quality-evidence\n", "          path: target/test-timings\n", 1),
+        release.replace("AWAKEN_FORMAL_RUN_EVIDENCE: target/quality-evidence/target/test-timings/formal-run.json", "AWAKEN_FORMAL_RUN_EVIDENCE: target/test-timings/formal-run.json", 1),
     ):
         changed = dict(workflows); changed[RELEASE_WORKFLOW] = broken
         assert workflow_gate_errors(changed), "E2 artifact consumer path mismatch"

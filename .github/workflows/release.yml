@@ -135,10 +135,10 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: quality-${{ github.sha }}-${{ github.run_attempt }}
-          # Quality uploads multiple directories relative to the checkout root.
-          # Preserve that root so the canonical proof-run consumer below sees
-          # target/test-timings/formal-run.json without an extra nested prefix.
-          path: .
+          # Unpack inside gitignored target/ so scripts/ci/gate_record.json from
+          # the quality bundle never dirties the clean release checkout required
+          # by formal_run_evidence.validate_record().
+          path: target/quality-evidence
       # Native execution, before packaging, shares the PR/formal suite owner.
       - name: Test native non-Windows Session observations and MCP recovery
         if: runner.os != 'Windows'
@@ -156,7 +156,7 @@ jobs:
       - name: Build the canonical archive
         shell: bash
         env:
-          AWAKEN_FORMAL_RUN_EVIDENCE: target/test-timings/formal-run.json
+          AWAKEN_FORMAL_RUN_EVIDENCE: target/quality-evidence/target/test-timings/formal-run.json
         run: python3 scripts/release/package.py --target "${{ matrix.target }}"
       - name: Parse the Windows installer with the release shell
         if: runner.os == 'Windows'
@@ -234,7 +234,19 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
 
+      - name: Check local pinned Cosign
+        id: cosign_check
+        shell: bash
+        run: |
+          if [ -x "$HOME/.cosign/cosign" ] && "$HOME/.cosign/cosign" version 2>/dev/null | grep -Eq '^GitVersion:[[:space:]]+v3\.0\.6$'; then
+            echo "$HOME/.cosign" >> "$GITHUB_PATH"
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Install the pinned Cosign release
+        if: steps.cosign_check.outputs.installed != 'true'
         uses: sigstore/cosign-installer@ba7bc0a3fef59531c69a25acd34668d6d3fe6f22 # v4.1.0
         with:
           cosign-release: v3.0.6
@@ -510,7 +522,19 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
+      - name: Check local pinned Cosign
+        id: cosign_check
+        shell: bash
+        run: |
+          if [ -x "$HOME/.cosign/cosign" ] && "$HOME/.cosign/cosign" version 2>/dev/null | grep -Eq '^GitVersion:[[:space:]]+v3\.0\.6$'; then
+            echo "$HOME/.cosign" >> "$GITHUB_PATH"
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Install the pinned Cosign release
+        if: steps.cosign_check.outputs.installed != 'true'
         uses: sigstore/cosign-installer@ba7bc0a3fef59531c69a25acd34668d6d3fe6f22 # v4.1.0
         with:
           cosign-release: v3.0.6
@@ -691,7 +715,18 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
+      - name: Check local pinned Cosign
+        id: cosign_check
+        shell: bash
+        run: |
+          if [ -x "$HOME/.cosign/cosign" ] && "$HOME/.cosign/cosign" version 2>/dev/null | grep -Eq '^GitVersion:[[:space:]]+v3\.0\.6$'; then
+            echo "$HOME/.cosign" >> "$GITHUB_PATH"
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: sigstore/cosign-installer@ba7bc0a3fef59531c69a25acd34668d6d3fe6f22 # v4.1.0
+        if: steps.cosign_check.outputs.installed != 'true'
         with:
           cosign-release: v3.0.6
       - name: Verify and publish the runtime role image
