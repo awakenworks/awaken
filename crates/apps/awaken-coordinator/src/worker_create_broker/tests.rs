@@ -801,3 +801,44 @@ async fn private_seal_route_keeps_identity_liveness_and_transport_fences() {
         );
     }
 }
+
+#[tokio::test]
+async fn mutated_create_replay_returns_terminal_409_instead_of_retryable_503() {
+    let fixture::BrokerFixture {
+        broker,
+        directory,
+        clock,
+        identity,
+        create,
+        release,
+        ..
+    } = fixture::broker_fixture(|_| {}).await;
+    release.notify_one();
+
+    // First admitted Create succeeds and records immutable request bytes in the ledger.
+    let dir_first: Arc<dyn awaken_dispatch::WorkerDirectory> = directory.clone();
+    let clk_first: Arc<dyn awaken_time::WallClock> = clock.clone();
+    let _first = broker
+        .create(dir_first, clk_first, identity.clone(), create.clone())
+        .await
+        .expect("initial create succeeds");
+
+    // Replaying the same ticket name with mutated request bytes is a deterministic
+    // terminal conflict; returning 409 (Conflict) instead of 503 prevents a client retry storm.
+    let mut mutated = create;
+    mutated.object["metadata"]["labels"] = json!({"mutated-nonce": "second-attempt"});
+    let err = match broker.create(directory, clock, identity, mutated).await {
+        Ok(_) => panic!("mutated replay must be rejected"),
+        Err(err) => err,
+    };
+    assert_eq!(
+        err.kind,
+        awaken_session_execution_contract::ApplicationErrorKind::Conflict,
+        "mutated replay must return non-retryable Conflict (409), got {err:?}"
+    );
+    assert!(
+        err.message.contains("immutable request bytes"),
+        "unexpected conflict message: {}",
+        err.message
+    );
+}

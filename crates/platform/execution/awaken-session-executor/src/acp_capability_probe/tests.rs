@@ -920,3 +920,63 @@ async fn failed_probe_with_proved_disposal_advances_generation_and_respects_boun
         "post-exhaustion call must not create any provider sandbox"
     );
 }
+
+#[tokio::test]
+async fn failed_create_unattached_without_strand_advances_generation_to_avoid_burned_ticket_loop() {
+    struct OkHandshake;
+
+    #[async_trait]
+    impl AcpCapabilityHandshake for OkHandshake {
+        async fn negotiate(
+            &self,
+            _channel: &mut dyn awaken_agent_channel::AgentChannel,
+            _config: &AcpCapabilityProbeConfig,
+        ) -> Result<NegotiatedAcpCapabilities, String> {
+            Ok(NegotiatedAcpCapabilities {
+                protocol_version: "1".into(),
+                load_session: true,
+                prompt_image: false,
+                prompt_audio: false,
+                prompt_embedded_context: false,
+                mcp_http: true,
+                mcp_sse: false,
+                session_list: false,
+                modes: Vec::new(),
+                config_options: Vec::new(),
+            })
+        }
+    }
+
+    let base = tempfile::tempdir().expect("tempdir");
+    let negotiator = probe_negotiator(
+        base.path(),
+        "create-fail-burned-ticket",
+        Arc::new(OkHandshake),
+    )
+    .await;
+    let argv = probe_argv();
+    let base_scope =
+        SessionAcpCapabilityNegotiator::probe_scope("create-fail-burned-ticket", &argv, None);
+
+    // Pre-occupy gen-0 directory so create_unattached fails without a recorded strand
+    // (mirroring a burned one-shot broker Create ticket after mid-Create Coordinator kill).
+    std::fs::create_dir_all(base.path().join(&base_scope)).expect("pre-occupy gen-0");
+    let err = AcpCapabilityNegotiator::negotiate(&negotiator, &argv, probe_cwd(), None)
+        .await
+        .expect_err("gen-0 create fails because scope is occupied");
+    assert!(
+        err.contains("create ACP capability probe environment"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        negotiator.probe.stranded.current_generation(&base_scope),
+        1,
+        "failed create_unattached without strand must advance generation to avoid burned-ticket loop"
+    );
+
+    // Subsequent negotiate recovers cleanly on fresh gen-1 scope.
+    let caps = AcpCapabilityNegotiator::negotiate(&negotiator, &argv, probe_cwd(), None)
+        .await
+        .expect("gen-1 succeeds cleanly");
+    assert_eq!(caps.protocol_version, "1");
+}

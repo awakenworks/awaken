@@ -380,7 +380,17 @@ impl AcpProbe {
                 // probe's strand occupying it. Say so: "the root is not absent"
                 // sends an operator hunting, the scope plus the reason sends
                 // them straight at the one environment to reconcile.
-                let strand = if self.stranded.contains(&scope) {
+                let is_stranded = self.stranded.contains(&scope);
+                if !is_stranded {
+                    // When no retained strand exists at `scope`, a failed Create
+                    // (e.g. mid-Create broker kill / MayHaveCommitted / immutable
+                    // replay conflict) may have already burned this one-shot
+                    // Create Ledger ticket. Advance generation so the next
+                    // refresh uses a fresh ticket (bounded by MAX_PROBE_RETRY_GENERATIONS)
+                    // rather than colliding on the burned ticket forever.
+                    let _ = self.stranded.advance_generation(base_scope, generation);
+                }
+                let strand = if is_stranded {
                     format!(
                         "; an earlier probe at scope `{scope}` was interrupted and its \
                          environment was never disposed"

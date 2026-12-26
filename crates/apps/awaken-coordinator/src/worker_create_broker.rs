@@ -472,13 +472,22 @@ impl K8sCreateBroker {
             .admit_request(ledger_binding, &validated.ticket)
             .await
             .map_err(|error| {
+                let detail = error.to_string();
                 tracing::warn!(
                     worker_id = %identity.worker_id,
                     ticket_name = %validated.ticket.name,
-                    ledger_error = %error,
+                    ledger_error = %detail,
                     "k8s create broker ledger admission failed"
                 );
-                ApplicationError::unavailable("Worker Create ledger admission unavailable")
+                if detail.contains("changed immutable request bytes") {
+                    ApplicationError::conflict(
+                        "Worker Create replay changed immutable request bytes",
+                    )
+                } else if detail.contains("capacity is exhausted") {
+                    ApplicationError::conflict("Worker Create ledger capacity is exhausted")
+                } else {
+                    ApplicationError::unavailable("Worker Create ledger admission unavailable")
+                }
             })?;
         match admission {
             TicketAdmission::Forward => {
