@@ -34,8 +34,12 @@ jobs:
       contents: read
       actions: read
     uses: ./.github/workflows/quality.yml
+    # Frozen release tags prove their pinned official SDK runtime compatibility
+    # inside quality.yml (`pinned-managed-sdk`). External upstream registry drift
+    # is monitored independently by the nightly/manual `sdk-drift-canary.yml`
+    # workflow so newly published npm/PyPI releases do not block a frozen tag.
     with:
-      require_sdk_drift: true
+      require_sdk_drift: false
 
   binary_packages:
     needs: quality

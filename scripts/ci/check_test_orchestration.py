@@ -634,10 +634,10 @@ def workflow_gate_errors(workflows: dict[str, str]) -> list[str]:
         or "  workflow_call:\n    inputs:\n      require_sdk_drift:\n"
         "        type: boolean\n        default: false\n" not in quality
         or not release_quality
-        or "    with:\n      require_sdk_drift: true\n" not in release_quality.group(0)
+        or "    with:\n      require_sdk_drift: false\n" not in release_quality.group(0)
         or not {"  schedule:", "  workflow_call:"}.issubset(drift.splitlines())
     ):
-        errors.append("quality must reuse one strict SDK drift workflow on protected release opt-in")
+        errors.append("quality must reuse one optional SDK drift workflow while release tags stay non-blocking")
     evidence_download = re.search(
         r"^      - name: Download the exact quality invocation evidence\n(?:(?!^      - ).|\n)*",
         release, re.MULTILINE,
@@ -1757,7 +1757,7 @@ def self_test() -> None:
     for changed_workflows in (
         {**workflows, canary: workflows[canary].replace("  workflow_call:\n", "")},
         {**workflows, RELEASE_WORKFLOW: workflows[RELEASE_WORKFLOW].replace(
-            "      require_sdk_drift: true", "      require_sdk_drift: false", 1
+            "      require_sdk_drift: false", "      require_sdk_drift: true", 1
         )},
         {**workflows, QUALITY_WORKFLOW: workflows[QUALITY_WORKFLOW].replace(
             "if: inputs.require_sdk_drift == true", "if: always()", 1
@@ -1768,7 +1768,7 @@ def self_test() -> None:
         )},
     ):
         assert any("SDK drift" in error for error in workflow_gate_errors(changed_workflows)), \
-            "W13 only the release opts in to the reused SDK drift check"
+            "W13 SDK drift stays opt-in and non-blocking for frozen release tags"
     # W12 lock-owner table: C4 root pnpm importers exclude E2E => the reviewed
     # npm lock is its sole dependency source. A duplicate importer is rejected
     # even if release happens to install via npm today.
