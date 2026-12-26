@@ -885,7 +885,9 @@ async fn failed_probe_with_proved_disposal_advances_generation_and_respects_boun
     assert!(!base.path().join(&gen1).exists());
     assert!(gen1.len() < 63);
 
-    // Exhausting MAX_PROBE_RETRY_GENERATIONS fails closed instead of unbounded ticket churn.
+    // Exhausting MAX_PROBE_RETRY_GENERATIONS persists the exhausted sentinel so
+    // subsequent probes fail locally with ZERO provider create_unattached calls
+    // instead of hammering the broker with retired gen-N tickets.
     let overflow = negotiator
         .probe
         .stranded
@@ -896,5 +898,25 @@ async fn failed_probe_with_proved_disposal_advances_generation_and_respects_boun
             .to_string()
             .contains("exceeded maximum bounded retry generations"),
         "{overflow}"
+    );
+    assert!(
+        negotiator.probe.stranded.current_generation(&base_scope) > MAX_PROBE_RETRY_GENERATIONS,
+        "exhausted sentinel must persist after advance_generation overflow"
+    );
+    let post_exhaust_err =
+        AcpCapabilityNegotiator::negotiate(&negotiator, &argv, probe_cwd(), None)
+            .await
+            .unwrap_err();
+    assert!(
+        post_exhaust_err.contains("exceeded maximum bounded retry generations"),
+        "post-exhaustion negotiate must fail fast locally before create_unattached: {post_exhaust_err}"
+    );
+    let gen_max = SessionAcpCapabilityNegotiator::probe_scope_for_generation(
+        &base_scope,
+        MAX_PROBE_RETRY_GENERATIONS,
+    );
+    assert!(
+        !base.path().join(&gen_max).exists(),
+        "post-exhaustion call must not create any provider sandbox"
     );
 }

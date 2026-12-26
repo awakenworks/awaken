@@ -100,7 +100,16 @@ impl StrandedProbeEnvironments {
         disposed_generation: u32,
     ) -> Result<u32, pc::SandboxError> {
         let next = disposed_generation.saturating_add(1);
-        if next > MAX_PROBE_RETRY_GENERATIONS {
+        let stored = if let Ok(mut map) = self.generations.lock() {
+            let entry = map.entry(base_scope.to_owned()).or_insert(0);
+            if *entry < next {
+                *entry = next.min(MAX_PROBE_RETRY_GENERATIONS.saturating_add(1));
+            }
+            *entry
+        } else {
+            next
+        };
+        if stored > MAX_PROBE_RETRY_GENERATIONS {
             return Err(pc::SandboxError::backend(
                 "create ACP capability probe environment",
                 format!(
@@ -108,14 +117,7 @@ impl StrandedProbeEnvironments {
                 ),
             ));
         }
-        if let Ok(mut map) = self.generations.lock() {
-            let entry = map.entry(base_scope.to_owned()).or_insert(0);
-            if *entry < next {
-                *entry = next;
-            }
-            return Ok(*entry);
-        }
-        Ok(next)
+        Ok(stored)
     }
 
     fn record(&self, scope: String) {
@@ -343,6 +345,14 @@ impl AcpProbe {
         >,
     ) -> Result<NegotiatedAcpCapabilities, pc::SandboxError> {
         let mut generation = self.stranded.current_generation(base_scope);
+        if generation > MAX_PROBE_RETRY_GENERATIONS {
+            return Err(pc::SandboxError::backend(
+                "create ACP capability probe environment",
+                format!(
+                    "probe `{base_scope}` exceeded maximum bounded retry generations ({MAX_PROBE_RETRY_GENERATIONS})"
+                ),
+            ));
+        }
         let mut scope =
             SessionAcpCapabilityNegotiator::probe_scope_for_generation(base_scope, generation);
         if let Ok(mut current) = active_scope.lock() {

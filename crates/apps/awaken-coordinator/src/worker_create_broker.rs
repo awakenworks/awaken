@@ -471,7 +471,13 @@ impl K8sCreateBroker {
             .ledger
             .admit_request(ledger_binding, &validated.ticket)
             .await
-            .map_err(|_| {
+            .map_err(|error| {
+                tracing::warn!(
+                    worker_id = %identity.worker_id,
+                    ticket_name = %validated.ticket.name,
+                    ledger_error = %error,
+                    "k8s create broker ledger admission failed"
+                );
                 ApplicationError::unavailable("Worker Create ledger admission unavailable")
             })?;
         match admission {
