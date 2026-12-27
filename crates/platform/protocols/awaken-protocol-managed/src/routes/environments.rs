@@ -30,7 +30,7 @@ use crate::types::environment::{
     EnvironmentConfigParams, EnvironmentConfigUpdateParams, EnvironmentCreateParams,
     EnvironmentUpdateParams, PackagesUpdateParams,
 };
-use crate::types::{ErrorResponse, PageCursor, PageQuery, paginate};
+use crate::types::{ErrorResponse, PageCursor, PageQuery};
 use awaken_environment_application::{EnvironmentApplication, EnvironmentApplicationError};
 use awaken_environment_contract::{
     EnvItem, EnvUpdate, EnvironmentConfigMutation, EnvironmentFieldUpdate,
@@ -341,18 +341,28 @@ async fn list_envs(
     State(state): State<Arc<EnvironmentApplication>>,
     ManagedQuery(query): ManagedQuery<EnvironmentListParams>,
 ) -> Result<Json<PageCursor<Environment>>, WireError> {
-    let definitions = if query.include_archived.unwrap_or(false) {
-        state.list_all().await
-    } else {
-        state.list_active().await
-    }
-    .map_err(map_environment_application_error)?;
-    let data: Vec<Environment> = definitions
+    let page_query = awaken_environment_contract::EnvironmentPageQuery {
+        include_archived: query.include_archived.unwrap_or(false),
+        after_id: query.page.page,
+        limit: query
+            .page
+            .limit
+            .unwrap_or(awaken_environment_contract::DEFAULT_ENVIRONMENT_PAGE_LIMIT),
+    };
+    let page = state
+        .list_page(&page_query)
+        .await
+        .map_err(map_environment_application_error)?;
+    let data: Vec<Environment> = page
+        .items
         .iter()
         .map(crate::env_registry::project_env)
         .collect::<Result<_, _>>()
         .map_err(map_environment_projection_error)?;
-    Ok(Json(paginate(data, &query.page, |e| e.id.as_str())))
+    Ok(Json(PageCursor {
+        data,
+        next_page: page.next_page,
+    }))
 }
 
 async fn update_env(

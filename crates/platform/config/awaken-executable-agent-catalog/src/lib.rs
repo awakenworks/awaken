@@ -7,7 +7,8 @@
 //! `StoredPublication` remains authoritative and exact historical registrations
 //! remain addressable after current availability changes.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLockReadGuard, RwLockWriteGuard};
 
 use async_trait::async_trait;
@@ -16,8 +17,9 @@ use awaken_executable_agent_contract::{
     ExecutableAgentProfileSource, ExecutableAgentRegistrar, ExecutableAgentRegistration,
     ExecutableAgentRegistrationError, ExecutableAgentRegistrationOutcome,
     ExecutableAgentRegistrationSource, ExecutableAgentSessionProfile, ExecutableAgentWithdrawal,
-    ExecutableAgentWithdrawalOutcome, PublishedModelReference, PublishedModelReferenceProjector,
-    project_current_model_publications,
+    ExecutableAgentWithdrawalOutcome, PREVIEW_AGENT_PREFIX, PublishedModelReference,
+    PublishedModelReferenceProjector, project_current_model_publications,
+    registration_model_references,
 };
 use awaken_resource_contract::{
     InputResourceId, ResourceKind, ResourcePurgeError, ResourceReference, ResourceReferenceIndex,
@@ -142,11 +144,119 @@ fn decode_snapshot_json(
     })
 }
 
+/// Default upper bound on cached historical snapshots retained in RAM when a
+/// durable backing store (e.g. PostgreSQL) is attached for on-demand cold reads.
+pub(crate) const DEFAULT_HISTORY_CACHE_CAPACITY: usize = 256;
+
+/// On-demand cold-history reader attached by durable registrars so Coordinator
+/// replicas keep only active (`current`) registrations plus a bounded LRU cache
+/// of historical payloads in RAM instead of retaining unbounded history.
+#[async_trait]
+pub(crate) trait HistoricalCatalogBacking: Send + Sync {
+    async fn load_registration(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        source_revision: u64,
+    ) -> Result<Option<ExecutableAgentRegistration>, ExecutableAgentRegistrationError>;
+}
+
+/// Lightweight per-revision metadata retained for every known revision (~100 B)
+/// so conflict checks, legacy timestamp amendments, and `/v1/models` earliest
+/// publication projection stay O(1)/in-memory without retaining heavy JSON blobs.
+#[derive(Clone)]
+struct RevisionMeta {
+    fingerprint: String,
+    published_at_unix_ms: Option<u64>,
+    publication_sequence: Option<u64>,
+    publication_order_verified: bool,
+    is_unpublished_preview: bool,
+    /// Model references projected under `CanonicalPublishedModelReferenceProjector`,
+    /// or the deferred error when a registration uses a non-Managed model selector
+    /// (which must remain registerable and fail only on `/v1/models` projection).
+    model_references: Result<Arc<[String]>, ExecutableAgentRegistrationError>,
+}
+
+impl RevisionMeta {
+    fn from_registration(registration: &ExecutableAgentRegistration) -> Self {
+        let is_unpublished_preview = registration.agent_id.starts_with(PREVIEW_AGENT_PREFIX)
+            && registration.published_at_unix_ms.is_none()
+            && registration.publication_sequence.is_none();
+        let model_references = if is_unpublished_preview {
+            Ok(Arc::from([]))
+        } else {
+            registration_model_references(registration, &CanonicalPublishedModelReferenceProjector)
+                .map(Arc::from)
+        };
+        Self {
+            fingerprint: registration.snapshot.fingerprint.0.clone(),
+            published_at_unix_ms: registration.published_at_unix_ms,
+            publication_sequence: registration.publication_sequence,
+            publication_order_verified: registration.publication_order_verified,
+            is_unpublished_preview,
+            model_references,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ModelHistoryAccumulator {
+    rows: BTreeMap<u64, (u64, bool)>,
+    incomplete: bool,
+}
+
+impl ModelHistoryAccumulator {
+    fn observe(&mut self, meta: &RevisionMeta) {
+        let (Some(sequence), Some(time)) = (meta.publication_sequence, meta.published_at_unix_ms)
+        else {
+            self.incomplete = true;
+            return;
+        };
+        if sequence == 0 {
+            self.incomplete = true;
+            return;
+        }
+        match self.rows.entry(sequence) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert((time, meta.publication_order_verified));
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let (prior_time, verified) = entry.get_mut();
+                if *prior_time != time {
+                    self.incomplete = true;
+                }
+                *verified &= meta.publication_order_verified;
+            }
+        }
+    }
+
+    fn first_time(&self) -> Option<u64> {
+        if self.incomplete {
+            return None;
+        }
+        let (&first_sequence, &(time, first_verified)) = self.rows.first_key_value()?;
+        let old = self
+            .rows
+            .iter()
+            .filter(|(_, (_, verified))| !*verified)
+            .map(|(sequence, _)| *sequence)
+            .collect::<Vec<_>>();
+        if old.len() > 1 || (old.len() == 1 && (old[0] != first_sequence || first_verified)) {
+            return None;
+        }
+        Some(time)
+    }
+}
+
 #[derive(Default)]
 struct CatalogState {
     current: BTreeMap<AgentKey, CurrentEntry>,
     revisions: BTreeMap<RevisionKey, Arc<CompactRegistration>>,
     fingerprints: BTreeMap<FingerprintKey, Arc<str>>,
+    revision_meta: BTreeMap<RevisionKey, RevisionMeta>,
+    fingerprint_revisions: BTreeMap<FingerprintKey, RevisionKey>,
+    history_cache_order: VecDeque<RevisionKey>,
+    history_cache_limit: Option<usize>,
     /// Replay provenance for legacy registrations amended by a later command.
     time_amendments: BTreeSet<RevisionKey>,
 }
@@ -160,7 +270,45 @@ impl CatalogState {
             current: self.current.clone(),
             revisions: self.revisions.clone(),
             fingerprints: self.fingerprints.clone(),
+            revision_meta: self.revision_meta.clone(),
+            fingerprint_revisions: self.fingerprint_revisions.clone(),
+            history_cache_order: self.history_cache_order.clone(),
+            history_cache_limit: self.history_cache_limit,
             time_amendments: self.time_amendments.clone(),
+        }
+    }
+
+    fn cache_compact_revision(
+        &mut self,
+        revision_key: RevisionKey,
+        fingerprint_key: FingerprintKey,
+        compact: Arc<CompactRegistration>,
+        snapshot_json: Arc<str>,
+    ) {
+        self.revisions.insert(revision_key.clone(), compact);
+        self.fingerprints.insert(fingerprint_key, snapshot_json);
+        if let Some(limit) = self.history_cache_limit {
+            self.history_cache_order.push_back(revision_key);
+            while self.revisions.len() > limit {
+                let Some(evicted_key) = self.history_cache_order.pop_front() else {
+                    break;
+                };
+                if let Some(evicted) = self.revisions.remove(&evicted_key) {
+                    let evicted_fp_key =
+                        (evicted.workspace_id.clone(), evicted.fingerprint.clone());
+                    let still_referenced = self.revisions.values().any(|entry| {
+                        entry.workspace_id == evicted_fp_key.0
+                            && entry.fingerprint == evicted_fp_key.1
+                    });
+                    if !still_referenced {
+                        self.fingerprints.remove(&evicted_fp_key);
+                    }
+                }
+            }
+            if self.history_cache_order.len() > limit.saturating_mul(2).max(16) {
+                self.history_cache_order
+                    .retain(|key| self.revisions.contains_key(key));
+            }
         }
     }
 
@@ -199,9 +347,25 @@ impl CatalogState {
                 .fingerprints
                 .get(&fingerprint_key)
                 .cloned()
+                .map(|value| (fingerprint_key.clone(), value))
+                .into_iter()
+                .collect(),
+            revision_meta: self
+                .revision_meta
+                .get(&revision_key)
+                .cloned()
+                .map(|value| (revision_key.clone(), value))
+                .into_iter()
+                .collect(),
+            fingerprint_revisions: self
+                .fingerprint_revisions
+                .get(&fingerprint_key)
+                .cloned()
                 .map(|value| (fingerprint_key, value))
                 .into_iter()
                 .collect(),
+            history_cache_order: VecDeque::new(),
+            history_cache_limit: None,
             time_amendments: self
                 .time_amendments
                 .contains(&revision_key)
@@ -333,6 +497,8 @@ fn installed_lifecycle_revision_never_rolls_back() {
 pub struct ExecutableAgentCatalog {
     state: InvariantRwLock<CatalogState>,
     model_reference_projector: OnceLock<Arc<dyn PublishedModelReferenceProjector>>,
+    custom_projector_installed: AtomicBool,
+    historical_backing: OnceLock<Arc<dyn HistoricalCatalogBacking>>,
 }
 
 impl ExecutableAgentCatalog {
@@ -341,17 +507,35 @@ impl ExecutableAgentCatalog {
         Self::default()
     }
 
+    /// Attach a durable backing store for on-demand historical reads and enable
+    /// bounded historical cache eviction so Coordinator RAM stays O(active + LRU).
+    pub(crate) fn enable_backed_history_cache(
+        &self,
+        backing: Arc<dyn HistoricalCatalogBacking>,
+        capacity: usize,
+    ) -> Result<(), ExecutableAgentRegistrationError> {
+        let _ = self.historical_backing.set(backing);
+        self.write_state()?.history_cache_limit = Some(capacity.max(1));
+        Ok(())
+    }
+
     /// Install the composition's pure source projector before its first model
     /// read. A duplicate or late installation cannot change discovery policy.
     pub fn install_model_reference_projector(
         &self,
         projector: Arc<dyn PublishedModelReferenceProjector>,
     ) -> Result<(), ExecutableAgentRegistrationError> {
-        self.model_reference_projector.set(projector).map_err(|_| {
-            ExecutableAgentRegistrationError::Invalid(
-                "model reference projector is already installed or in use".into(),
-            )
-        })
+        self.model_reference_projector
+            .set(projector)
+            .map(|()| {
+                self.custom_projector_installed
+                    .store(true, Ordering::Release);
+            })
+            .map_err(|_| {
+                ExecutableAgentRegistrationError::Invalid(
+                    "model reference projector is already installed or in use".into(),
+                )
+            })
     }
 
     /// Fail-closed: a poisoned catalog admits no current registration.
@@ -409,12 +593,29 @@ impl ExecutableAgentCatalog {
         workspace_id: &str,
         fingerprint: &str,
     ) -> Result<Option<ExecutableAgentSnapshot>, ExecutableAgentRegistrationError> {
-        let encoded = self
-            .read_state()?
+        let state = self.read_state()?;
+        if let Some(encoded) = state
             .fingerprints
             .get(&(workspace_id.to_owned(), fingerprint.to_owned()))
-            .cloned();
-        encoded.as_deref().map(decode_snapshot_json).transpose()
+            .cloned()
+        {
+            drop(state);
+            return decode_snapshot_json(&encoded).map(Some);
+        }
+        // Hot current entries remain addressable by fingerprint even if the
+        // bounded historical cache evicted older revisions.
+        let from_current = state
+            .current
+            .iter()
+            .filter(|((ws, _), _)| ws == workspace_id)
+            .find_map(|(_, entry)| {
+                entry
+                    .registration
+                    .as_deref()
+                    .filter(|reg| reg.snapshot.fingerprint.0 == fingerprint)
+                    .map(|reg| reg.snapshot.clone())
+            });
+        Ok(from_current)
     }
 
     fn try_current(
@@ -457,6 +658,68 @@ impl ExecutableAgentCatalog {
             .as_deref()
             .map(CompactRegistration::decode)
             .transpose()
+    }
+
+    /// Async revision lookup: serves `current` and bounded LRU hits in RAM, and
+    /// transparently fetches evicted historical revisions on demand from the
+    /// attached durable backing store (applying any recorded time amendments).
+    pub(crate) async fn try_at_revision_async(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        source_revision: u64,
+    ) -> Result<Option<ExecutableAgentRegistration>, ExecutableAgentRegistrationError> {
+        if let Some(hit) = self.try_at_revision(workspace_id, agent_id, source_revision)? {
+            return Ok(Some(hit));
+        }
+        let key = (
+            workspace_id.to_owned(),
+            agent_id.to_owned(),
+            source_revision,
+        );
+        let meta = self.read_state()?.revision_meta.get(&key).cloned();
+        let Some(meta) = meta else {
+            return Ok(None);
+        };
+        let Some(backing) = self.historical_backing.get() else {
+            return Ok(None);
+        };
+        let Some(mut loaded) = backing
+            .load_registration(workspace_id, agent_id, source_revision)
+            .await?
+        else {
+            return Ok(None);
+        };
+        // Re-apply any legacy publication-time amendment recorded in metadata.
+        if loaded.published_at_unix_ms.is_none()
+            && loaded.publication_sequence.is_none()
+            && let (Some(ts), Some(seq)) = (meta.published_at_unix_ms, meta.publication_sequence)
+        {
+            loaded.published_at_unix_ms = Some(ts);
+            loaded.publication_sequence = Some(seq);
+            loaded.publication_order_verified = meta.publication_order_verified;
+        }
+        // Warm bounded historical cache so repeated reads of this revision stay hot.
+        if let Ok(snapshot_json) = encode_snapshot_json(&loaded.snapshot) {
+            let shared_snapshot_json: Arc<str> = snapshot_json.into();
+            if let Ok(compact) =
+                CompactRegistration::from_registration(&loaded, Arc::clone(&shared_snapshot_json))
+            {
+                let fp_key = (
+                    workspace_id.to_owned(),
+                    loaded.snapshot.fingerprint.0.clone(),
+                );
+                if let Ok(mut state) = self.write_state() {
+                    state.cache_compact_revision(
+                        key,
+                        fp_key,
+                        Arc::new(compact),
+                        shared_snapshot_json,
+                    );
+                }
+            }
+        }
+        Ok(Some(loaded))
     }
 
     fn register_locked(
@@ -507,7 +770,55 @@ impl ExecutableAgentCatalog {
                 registration.source_revision,
                 existing.snapshot.fingerprint.0
             )));
+        } else if let Some(existing_meta) = state.revision_meta.get(&revision_key).cloned() {
+            // Historical payload was evicted from the bounded cache; verify
+            // immutability and legacy time enrichment against retained metadata.
+            if existing_meta.fingerprint != registration.snapshot.fingerprint.0 {
+                return Err(ExecutableAgentRegistrationError::Conflict(format!(
+                    "Workspace `{}` Agent `{}` revision {} already has fingerprint `{}`",
+                    registration.workspace_id,
+                    registration.agent_id,
+                    registration.source_revision,
+                    existing_meta.fingerprint
+                )));
+            }
+            if existing_meta.published_at_unix_ms == registration.published_at_unix_ms
+                && existing_meta.publication_sequence == registration.publication_sequence
+                && existing_meta.publication_order_verified
+                    == registration.publication_order_verified
+            {
+                return Ok(ExecutableAgentRegistrationOutcome::AlreadyRegistered);
+            }
+            if existing_meta.published_at_unix_ms.is_none()
+                && existing_meta.publication_sequence.is_none()
+                && let (Some(sequence), Some(time)) = (
+                    registration.publication_sequence,
+                    registration.published_at_unix_ms,
+                )
+            {
+                Self::record_publication_time_locked(
+                    state,
+                    PublicationTimeEvidence {
+                        workspace_id: registration.workspace_id,
+                        agent_id: registration.agent_id,
+                        source_revision: registration.source_revision,
+                        fingerprint: registration.snapshot.fingerprint.0,
+                        publication_sequence: sequence,
+                        published_at_unix_ms: time,
+                        publication_order_verified: registration.publication_order_verified,
+                    },
+                )?;
+                return Ok(ExecutableAgentRegistrationOutcome::AlreadyRegistered);
+            }
+            return Err(ExecutableAgentRegistrationError::Conflict(format!(
+                "Workspace `{}` Agent `{}` revision {} already has fingerprint `{}`",
+                registration.workspace_id,
+                registration.agent_id,
+                registration.source_revision,
+                existing_meta.fingerprint
+            )));
         }
+        let meta = RevisionMeta::from_registration(&registration);
         let fingerprint_key = (
             registration.workspace_id.clone(),
             registration.snapshot.fingerprint.0.clone(),
@@ -525,17 +836,18 @@ impl ExecutableAgentCatalog {
                 }
                 Arc::clone(existing_json)
             } else {
-                let shared: Arc<str> = incoming_snapshot_json.into();
-                state
-                    .fingerprints
-                    .insert(fingerprint_key, Arc::clone(&shared));
-                shared
+                incoming_snapshot_json.into()
             };
         let compact = Arc::new(CompactRegistration::from_registration(
             &registration,
-            shared_snapshot_json,
+            Arc::clone(&shared_snapshot_json),
         )?);
-        state.revisions.insert(revision_key, compact);
+        state.revision_meta.insert(revision_key.clone(), meta);
+        state
+            .fingerprint_revisions
+            .entry(fingerprint_key.clone())
+            .or_insert_with(|| revision_key.clone());
+        state.cache_compact_revision(revision_key, fingerprint_key, compact, shared_snapshot_json);
 
         let key = (
             registration.workspace_id.clone(),
@@ -574,30 +886,46 @@ impl ExecutableAgentCatalog {
             evidence.agent_id.clone(),
             evidence.source_revision,
         );
-        let existing = state.revisions.get(&key).ok_or_else(|| {
+        let existing_meta = state.revision_meta.get(&key).ok_or_else(|| {
             ExecutableAgentRegistrationError::Conflict(
                 "publication time names an absent registration".into(),
             )
         })?;
         if evidence.publication_sequence == 0
-            || existing.fingerprint != evidence.fingerprint
-            || existing
+            || existing_meta.fingerprint != evidence.fingerprint
+            || existing_meta
                 .published_at_unix_ms
                 .is_some_and(|known| known != evidence.published_at_unix_ms)
-            || existing
+            || existing_meta
                 .publication_sequence
                 .is_some_and(|known| known != evidence.publication_sequence)
-            || (existing.publication_order_verified && !evidence.publication_order_verified)
+            || (existing_meta.publication_order_verified && !evidence.publication_order_verified)
         {
             return Err(ExecutableAgentRegistrationError::Conflict(
                 "publication time conflicts with the exact registration".into(),
             ));
         }
-        let mut updated = (**existing).clone();
-        updated.published_at_unix_ms = Some(evidence.published_at_unix_ms);
-        updated.publication_sequence = Some(evidence.publication_sequence);
-        updated.publication_order_verified = evidence.publication_order_verified;
-        state.revisions.insert(key.clone(), Arc::new(updated));
+        let was_unpublished_preview = existing_meta.is_unpublished_preview;
+        let mut updated_meta = existing_meta.clone();
+        updated_meta.published_at_unix_ms = Some(evidence.published_at_unix_ms);
+        updated_meta.publication_sequence = Some(evidence.publication_sequence);
+        updated_meta.publication_order_verified = evidence.publication_order_verified;
+        updated_meta.is_unpublished_preview = false;
+        if let Some(existing) = state.revisions.get(&key).cloned() {
+            let mut updated = (*existing).clone();
+            updated.published_at_unix_ms = Some(evidence.published_at_unix_ms);
+            updated.publication_sequence = Some(evidence.publication_sequence);
+            updated.publication_order_verified = evidence.publication_order_verified;
+            if was_unpublished_preview && let Ok(decoded) = updated.decode() {
+                updated_meta.model_references = registration_model_references(
+                    &decoded,
+                    &CanonicalPublishedModelReferenceProjector,
+                )
+                .map(Arc::from);
+            }
+            state.revisions.insert(key.clone(), Arc::new(updated));
+        }
+        state.revision_meta.insert(key.clone(), updated_meta);
         state.time_amendments.insert(key);
         if let Some(current) = state
             .current
@@ -697,7 +1025,8 @@ impl ExecutableAgentRegistrationSource for ExecutableAgentCatalog {
         agent_id: &str,
         source_revision: u64,
     ) -> Result<Option<ExecutableAgentRegistration>, ExecutableAgentRegistrationError> {
-        self.try_at_revision(workspace_id, agent_id, source_revision)
+        self.try_at_revision_async(workspace_id, agent_id, source_revision)
+            .await
     }
 }
 
@@ -729,6 +1058,55 @@ impl ExecutableAgentInventorySource for ExecutableAgentCatalog {
         let projector = self
             .model_reference_projector
             .get_or_init(|| Arc::new(CanonicalPublishedModelReferenceProjector));
+        if !self.custom_projector_installed.load(Ordering::Acquire) {
+            // Fast path: compute earliest publication times directly from the
+            // lightweight per-revision metadata without decoding any historical
+            // snapshots or querying PostgreSQL.
+            let mut history_by_model: BTreeMap<String, ModelHistoryAccumulator> = BTreeMap::new();
+            for ((workspace, _, _), meta) in &state.revision_meta {
+                if workspace != workspace_id || meta.is_unpublished_preview {
+                    continue;
+                }
+                let refs = match &meta.model_references {
+                    Ok(refs) => refs,
+                    Err(error) => return Err(error.clone()),
+                };
+                for model in refs.iter() {
+                    history_by_model
+                        .entry(model.clone())
+                        .or_default()
+                        .observe(meta);
+                }
+            }
+            let mut reachable = BTreeSet::new();
+            for ((workspace, _), entry) in &state.current {
+                if workspace != workspace_id {
+                    continue;
+                }
+                let Some(registration) = entry.registration.as_deref() else {
+                    continue;
+                };
+                if registration.agent_id.starts_with(PREVIEW_AGENT_PREFIX)
+                    && registration.published_at_unix_ms.is_none()
+                    && registration.publication_sequence.is_none()
+                {
+                    continue;
+                }
+                reachable.extend(registration_model_references(
+                    registration,
+                    projector.as_ref(),
+                )?);
+            }
+            return Ok(reachable
+                .into_iter()
+                .map(|model_reference| PublishedModelReference {
+                    first_published_at_unix_ms: history_by_model
+                        .get(&model_reference)
+                        .and_then(ModelHistoryAccumulator::first_time),
+                    model_reference,
+                })
+                .collect());
+        }
         let decoded_revisions = state
             .revisions
             .iter()

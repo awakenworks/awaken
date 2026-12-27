@@ -458,6 +458,101 @@ impl ManagedAgentRepository for ConfigPlaneManagedAgentRepository {
             .await
     }
 
+    async fn list_page(
+        &self,
+        workspace_id: &str,
+        params: &AgentListParams,
+    ) -> Result<awaken_protocol_managed::types::PageCursor<Agent>, ManagedAgentError> {
+        use awaken_agent_contract::page::normalize_history_page_request;
+        use awaken_protocol_managed::types::PageCursor;
+
+        if workspace_id == RESERVED_ADMIN_SCOPE {
+            return Ok(PageCursor::single(Vec::new()));
+        }
+        let page_query = params.page_query();
+        let (cursor, limit) =
+            normalize_history_page_request(page_query.page.as_deref(), page_query.limit);
+        let scope = Self::scope(workspace_id);
+        let configs = self
+            .plane
+            .list(&scope)
+            .await
+            .map_err(ManagedAgentError::Storage)?;
+        let publications = self.publications_for_read(workspace_id).await?;
+
+        let matches_filters = |agent: &Agent| -> bool {
+            if !params.include_archived && agent.archived_at.is_some() {
+                return false;
+            }
+            if params
+                .created_at_gte
+                .as_deref()
+                .is_some_and(|lower| agent.created_at.as_str() < lower)
+                || params
+                    .created_at_lte
+                    .as_deref()
+                    .is_some_and(|upper| agent.created_at.as_str() > upper)
+            {
+                return false;
+            }
+            true
+        };
+
+        let start = if let Some(after_id) = cursor {
+            let Some(pos) = configs.iter().position(|config| config.id == after_id) else {
+                return Ok(PageCursor::single(Vec::new()));
+            };
+            // Verify the cursor row itself is visible under the active filters
+            // without projecting any earlier rows.
+            let Some(versioned) = self
+                .versioned_for_read(workspace_id, &configs[pos].id, &publications)
+                .await?
+            else {
+                return Ok(PageCursor::single(Vec::new()));
+            };
+            let cursor_agent = self.project_current(&publications, versioned).await?;
+            if !matches_filters(&cursor_agent) {
+                return Ok(PageCursor::single(Vec::new()));
+            }
+            pos + 1
+        } else {
+            0
+        };
+
+        // Project only the target page (+1 sentinel for `next_page`) instead of
+        // issuing N+1 publication lookups across the entire workspace.
+        let mut page_items = Vec::with_capacity(limit.saturating_add(1));
+        for config in configs.iter().skip(start) {
+            let Some(versioned) = self
+                .versioned_for_read(workspace_id, &config.id, &publications)
+                .await?
+            else {
+                continue;
+            };
+            let agent = self.project_current(&publications, versioned).await?;
+            if !matches_filters(&agent) {
+                continue;
+            }
+            page_items.push(agent);
+            if page_items.len() > limit {
+                break;
+            }
+        }
+        let has_more = page_items.len() > limit;
+        if has_more {
+            page_items.truncate(limit);
+        }
+        let next_page = if has_more {
+            page_items.last().map(|agent| agent.id.clone())
+        } else {
+            None
+        };
+        Ok(PageCursor {
+            data: page_items,
+            next_page,
+        })
+    }
+
     async fn execution_evidence(
         &self,
         workspace_id: &str,
@@ -765,6 +860,137 @@ impl ManagedAgentRepository for ConfigPlaneManagedAgentRepository {
         id: &str,
     ) -> Result<Vec<Agent>, ManagedAgentError> {
         self.versions_for_read(workspace_id, id, None, None).await
+    }
+
+    async fn versions_page(
+        &self,
+        workspace_id: &str,
+        id: &str,
+        query: &awaken_protocol_managed::types::PageQuery,
+    ) -> Result<awaken_protocol_managed::types::PageCursor<Agent>, ManagedAgentError> {
+        use awaken_agent_contract::page::normalize_history_page_request;
+        use awaken_protocol_managed::types::PageCursor;
+
+        if workspace_id == RESERVED_ADMIN_SCOPE {
+            return Err(ManagedAgentError::NotFound);
+        }
+        let mut revisions = self
+            .plane
+            .list_revisions(&Self::scope(workspace_id), id)
+            .await
+            .map_err(ManagedAgentError::Storage)?;
+        if revisions.is_empty() && self.reserved_visible_in(workspace_id) {
+            revisions = self
+                .plane
+                .list_revisions(&ScopeId::from(RESERVED_ADMIN_SCOPE), id)
+                .await
+                .map_err(ManagedAgentError::Storage)?;
+        }
+        if revisions.is_empty() {
+            return Err(ManagedAgentError::NotFound);
+        }
+        let publications = self.publications_for_read(workspace_id).await?;
+        let latest_revision = revisions.iter().map(|revision| revision.revision).max();
+
+        // Determine if any visible version exists (to preserve NotFound when all
+        // revisions are unpublished drafts), while stopping projection at `limit + 1`.
+        let (cursor, limit) = normalize_history_page_request(query.page.as_deref(), query.limit);
+        let cursor_rev: Option<u64> = match cursor {
+            None => None,
+            Some(raw) => match raw.parse::<u64>() {
+                Ok(rev) => Some(rev),
+                Err(_) => {
+                    // Non-numeric cursor: still verify at least one visible revision exists.
+                    let mut any_visible = false;
+                    for revision in &revisions {
+                        let published = revision.config.lifecycle() == AgentLifecycle::Published
+                            && publications.get(id, revision.revision).await?.is_some();
+                        if revision_is_visible(
+                            revision.config.lifecycle(),
+                            published,
+                            Some(revision.revision) == latest_revision,
+                        ) {
+                            any_visible = true;
+                            break;
+                        }
+                    }
+                    if !any_visible {
+                        return Err(ManagedAgentError::NotFound);
+                    }
+                    return Ok(PageCursor::single(Vec::new()));
+                }
+            },
+        };
+
+        let start = if let Some(after_rev) = cursor_rev {
+            let Some(pos) = revisions
+                .iter()
+                .position(|revision| revision.revision == after_rev)
+            else {
+                let mut any_visible = false;
+                for revision in &revisions {
+                    let published = revision.config.lifecycle() == AgentLifecycle::Published
+                        && publications.get(id, revision.revision).await?.is_some();
+                    if revision_is_visible(
+                        revision.config.lifecycle(),
+                        published,
+                        Some(revision.revision) == latest_revision,
+                    ) {
+                        any_visible = true;
+                        break;
+                    }
+                }
+                if !any_visible {
+                    return Err(ManagedAgentError::NotFound);
+                }
+                return Ok(PageCursor::single(Vec::new()));
+            };
+            let cursor_entry = &revisions[pos];
+            let cursor_published = cursor_entry.config.lifecycle() == AgentLifecycle::Published
+                && publications.get(id, cursor_entry.revision).await?.is_some();
+            if !revision_is_visible(
+                cursor_entry.config.lifecycle(),
+                cursor_published,
+                Some(cursor_entry.revision) == latest_revision,
+            ) {
+                return Ok(PageCursor::single(Vec::new()));
+            }
+            pos + 1
+        } else {
+            0
+        };
+
+        let mut page_items = Vec::with_capacity(limit.saturating_add(1));
+        for revision in revisions.into_iter().skip(start) {
+            let published = revision.config.lifecycle() == AgentLifecycle::Published
+                && publications.get(id, revision.revision).await?.is_some();
+            if revision_is_visible(
+                revision.config.lifecycle(),
+                published,
+                Some(revision.revision) == latest_revision,
+            ) {
+                page_items.push(self.project_current(&publications, revision).await?);
+                if page_items.len() > limit {
+                    break;
+                }
+            }
+        }
+        if start == 0 && page_items.is_empty() {
+            return Err(ManagedAgentError::NotFound);
+        }
+        let has_more = page_items.len() > limit;
+        if has_more {
+            page_items.truncate(limit);
+        }
+        let next_page = if has_more {
+            page_items.last().map(|agent| agent.version.to_string())
+        } else {
+            None
+        };
+        Ok(PageCursor {
+            data: page_items,
+            next_page,
+        })
     }
 }
 

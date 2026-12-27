@@ -30,7 +30,10 @@ use awaken_executable_environment_contract::{
 use sqlx::postgres::PgPool;
 
 use crate::schema::{NS, executable_environment_catalog_bundle};
-use crate::{ExecutableEnvironmentCatalog, LocalExecutableEnvironmentRegistrar};
+use crate::{
+    DEFAULT_HISTORY_CACHE_CAPACITY, ExecutableEnvironmentCatalog, HistoricalEnvironmentBacking,
+    LocalExecutableEnvironmentRegistrar,
+};
 
 const REGISTRATION_KIND: &str = "registration";
 const HISTORICAL_REGISTRATION_KIND: &str = "history_registration";
@@ -127,7 +130,10 @@ fn storage(error: impl std::fmt::Display) -> ExecutableEnvironmentRegistrationEr
 
 #[async_trait]
 trait CatalogCommandLog:
-    ProjectionLog<CatalogCommand, Error = ExecutableEnvironmentRegistrationError> + Send + Sync
+    ProjectionLog<CatalogCommand, Error = ExecutableEnvironmentRegistrationError>
+    + HistoricalEnvironmentBacking
+    + Send
+    + Sync
 {
     async fn append(
         &self,
@@ -270,6 +276,43 @@ impl ProjectionLog<CatalogCommand> for PostgresCatalogCommandLog {
     }
 }
 
+#[async_trait]
+impl HistoricalEnvironmentBacking for PostgresCatalogCommandLog {
+    async fn load_registration(
+        &self,
+        environment_id: &str,
+        revision: awaken_environment_contract::EnvironmentRevision,
+    ) -> Result<Option<ExecutableEnvironmentRegistration>, ExecutableEnvironmentRegistrationError>
+    {
+        let rev = i64::try_from(revision.0)
+            .map_err(|_| storage("executable Environment revision exceeds i64 storage"))?;
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT command_kind, command_json \
+             FROM executable_environment_command \
+             WHERE environment_id = $1 AND lifecycle_revision = $2 \
+               AND command_kind IN ($3, $4) \
+             ORDER BY command_sequence DESC \
+             LIMIT 1",
+        )
+        .bind(environment_id)
+        .bind(rev)
+        .bind(REGISTRATION_KIND)
+        .bind(HISTORICAL_REGISTRATION_KIND)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage)?;
+        let Some((kind, encoded)) = row else {
+            return Ok(None);
+        };
+        match CatalogCommand::decode(environment_id, rev, &kind, &encoded)? {
+            CatalogCommand::Registration(reg) | CatalogCommand::HistoricalRegistration(reg) => {
+                Ok(Some(*reg))
+            }
+            _ => Err(storage("unexpected command kind for environment lookup")),
+        }
+    }
+}
+
 struct DurableRegistrar {
     catalog: Arc<ExecutableEnvironmentCatalog>,
     local: LocalExecutableEnvironmentRegistrar,
@@ -282,6 +325,16 @@ impl DurableRegistrar {
         catalog: Arc<ExecutableEnvironmentCatalog>,
         log: Arc<dyn CatalogCommandLog>,
     ) -> Result<Self, ExecutableEnvironmentRegistrationError> {
+        Self::hydrate_with_cache_capacity(catalog, log, DEFAULT_HISTORY_CACHE_CAPACITY).await
+    }
+
+    async fn hydrate_with_cache_capacity(
+        catalog: Arc<ExecutableEnvironmentCatalog>,
+        log: Arc<dyn CatalogCommandLog>,
+        history_cache_capacity: usize,
+    ) -> Result<Self, ExecutableEnvironmentRegistrationError> {
+        let backing: Arc<dyn HistoricalEnvironmentBacking> = log.clone();
+        catalog.enable_backed_history_cache(backing, history_cache_capacity)?;
         let (target, commands) = load_full(log.as_ref()).await.map_err(projection_load)?;
         let local = LocalExecutableEnvironmentRegistrar::new(catalog.clone());
         replay_commands(&local, commands).await?;
@@ -350,6 +403,15 @@ impl DurableRegistrar {
             }
             ProjectionBatch::FullReplay { target, commands } => {
                 let refreshed = Arc::new(ExecutableEnvironmentCatalog::new());
+                let capacity = self
+                    .catalog
+                    .state
+                    .read()
+                    .map_err(|_| storage("executable Environment catalog lock poisoned"))?
+                    .history_cache_limit
+                    .unwrap_or(DEFAULT_HISTORY_CACHE_CAPACITY);
+                let backing: Arc<dyn HistoricalEnvironmentBacking> = self.log.clone();
+                refreshed.enable_backed_history_cache(backing, capacity)?;
                 replay_commands(
                     &LocalExecutableEnvironmentRegistrar::new(refreshed.clone()),
                     commands,
@@ -604,8 +666,31 @@ mod tests {
         commit_after_next_high_water: StdMutex<Option<CatalogCommand>>,
         gate_next_high_water: AtomicBool,
         high_water_calls: AtomicUsize,
+        backing_load_calls: AtomicUsize,
         high_water_entered: Notify,
         release_high_water: Notify,
+    }
+
+    #[async_trait]
+    impl HistoricalEnvironmentBacking for MemoryCommandLog {
+        async fn load_registration(
+            &self,
+            environment_id: &str,
+            revision: EnvironmentRevision,
+        ) -> Result<Option<ExecutableEnvironmentRegistration>, ExecutableEnvironmentRegistrationError>
+        {
+            self.backing_load_calls.fetch_add(1, Ordering::SeqCst);
+            let commands = self.commands.lock().unwrap();
+            for entry in commands.iter().rev() {
+                if let Some(reg) = entry.command.registration_facts()
+                    && reg.definition.id == environment_id
+                    && reg.definition.revision == revision
+                {
+                    return Ok(Some(reg.clone()));
+                }
+            }
+            Ok(None)
+        }
     }
 
     #[async_trait]
@@ -770,6 +855,69 @@ mod tests {
         catalog: Arc<ExecutableEnvironmentCatalog>,
     ) -> DurableRegistrar {
         DurableRegistrar::hydrate(catalog, log).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn backed_environment_catalog_bounds_cache_and_reloads_evicted_revisions_on_demand() {
+        use awaken_executable_environment_contract::ExecutableEnvironmentRegistrationSource;
+
+        let log = Arc::new(MemoryCommandLog::default());
+        let catalog = Arc::new(ExecutableEnvironmentCatalog::new());
+        let reg = DurableRegistrar::hydrate_with_cache_capacity(catalog.clone(), log.clone(), 3)
+            .await
+            .unwrap();
+
+        for rev in 1..=8u64 {
+            reg.register(registration_at(rev, &format!("Env {rev}")))
+                .await
+                .unwrap();
+        }
+        {
+            let state = catalog.read_state().unwrap();
+            assert!(state.revisions.len() <= 3);
+            assert_eq!(state.revision_fingerprints.len(), 8);
+        }
+
+        log.backing_load_calls.store(0, Ordering::SeqCst);
+        // Unknown revision hits 0 backing queries.
+        assert!(
+            catalog
+                .registration_at_revision("env-a", EnvironmentRevision(999))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(log.backing_load_calls.load(Ordering::SeqCst), 0);
+
+        // Current revision hits RAM with 0 backing queries.
+        assert_eq!(
+            catalog
+                .registration_at_revision("env-a", EnvironmentRevision(8))
+                .await
+                .unwrap()
+                .unwrap()
+                .definition
+                .name,
+            "Env 8"
+        );
+        assert_eq!(log.backing_load_calls.load(Ordering::SeqCst), 0);
+
+        // Evicted revision 1 reloads on demand from backing store and warms cache.
+        let reloaded = catalog
+            .registration_at_revision("env-a", EnvironmentRevision(1))
+            .await
+            .unwrap()
+            .expect("evicted env rev 1");
+        assert_eq!(reloaded.definition.name, "Env 1");
+        assert_eq!(log.backing_load_calls.load(Ordering::SeqCst), 1);
+
+        let warmed = catalog
+            .registration_at_revision("env-a", EnvironmentRevision(1))
+            .await
+            .unwrap()
+            .expect("warmed env rev 1");
+        assert_eq!(warmed.definition.name, "Env 1");
+        assert_eq!(log.backing_load_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

@@ -448,6 +448,81 @@ impl EnvironmentDefinitionQueries for SqliteEnvRegistry {
         .await
     }
 
+    async fn list_page(
+        &self,
+        query: &awaken_environment_contract::EnvironmentPageQuery,
+    ) -> Result<awaken_environment_contract::EnvironmentPage, EnvironmentStoreError> {
+        let limit = query
+            .limit
+            .clamp(1, awaken_environment_contract::MAX_ENVIRONMENT_PAGE_LIMIT);
+        let fetch_limit = i64::try_from(limit.saturating_add(1)).map_err(environment_store)?;
+        let cursor = query
+            .after_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let rows = if let Some(after_id) = cursor {
+            let cursor_sql = if query.include_archived {
+                "SELECT seq FROM env_registry_env WHERE env_id = ?1"
+            } else {
+                "SELECT seq FROM env_registry_env WHERE env_id = ?1 AND archived_at IS NULL"
+            };
+            let cursor_seq: Option<i64> = sqlx::query_scalar(cursor_sql)
+                .bind(after_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(environment_store)?;
+            let Some(cursor_seq) = cursor_seq else {
+                return Ok(awaken_environment_contract::EnvironmentPage {
+                    items: Vec::new(),
+                    next_page: None,
+                });
+            };
+            let page_sql = if query.include_archived {
+                format!(
+                    "SELECT {COLS} FROM env_registry_env WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2"
+                )
+            } else {
+                format!(
+                    "SELECT {COLS} FROM env_registry_env WHERE archived_at IS NULL AND seq > ?1 ORDER BY seq ASC LIMIT ?2"
+                )
+            };
+            sqlx::query(sqlx::AssertSqlSafe(page_sql))
+                .bind(cursor_seq)
+                .bind(fetch_limit)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(environment_store)?
+        } else {
+            let page_sql = if query.include_archived {
+                format!("SELECT {COLS} FROM env_registry_env ORDER BY seq ASC LIMIT ?1")
+            } else {
+                format!(
+                    "SELECT {COLS} FROM env_registry_env WHERE archived_at IS NULL ORDER BY seq ASC LIMIT ?1"
+                )
+            };
+            sqlx::query(sqlx::AssertSqlSafe(page_sql))
+                .bind(fetch_limit)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(environment_store)?
+        };
+        let mut items: Vec<EnvItem> = rows
+            .iter()
+            .map(|row| sqlite_row(row).map_err(environment_store)?.try_into_item())
+            .collect::<Result<_, _>>()?;
+        let has_more = items.len() > limit;
+        if has_more {
+            items.truncate(limit);
+        }
+        let next_page = if has_more {
+            items.last().map(|item| item.id.clone())
+        } else {
+            None
+        };
+        Ok(awaken_environment_contract::EnvironmentPage { items, next_page })
+    }
+
     async fn get(&self, id: &str) -> Result<Option<EnvItem>, EnvironmentStoreError> {
         let mut tx = self.pool.begin().await.map_err(environment_store)?;
         Self::read(&mut tx, id).await
@@ -1949,5 +2024,104 @@ mod tests {
                 .expect("drop only this run's schema");
         }
         admin.close().await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_list_page_keyset_paginates_active_archived_and_unknown_cursors() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("env.sqlite");
+        let store = SqliteEnvRegistry::open(db_path.to_str().unwrap(), awaken_time::system_clock())
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for idx in 1..=5 {
+            let outcome = store
+                .create_once(CreateEnvironmentCommand {
+                    command_id: format!("cmd-page-{idx}"),
+                    name: format!("env-{idx}"),
+                    description: None,
+                    metadata: Default::default(),
+                    scope: None,
+                    config: config(),
+                    sandbox_policy: None,
+                })
+                .await
+                .unwrap();
+            ids.push(outcome.item().id.clone());
+        }
+        // Archive the 3rd environment to exercise active vs include_archived filtering.
+        store.archive(&ids[2]).await.unwrap();
+
+        // Active keyset pages (limit = 2): [0, 1] -> next=ids[1], then [3, 4] -> next=None.
+        let p1 = store
+            .list_page(&awaken_environment_contract::EnvironmentPageQuery {
+                include_archived: false,
+                after_id: None,
+                limit: 2,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            p1.items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            vec![ids[0].as_str(), ids[1].as_str()]
+        );
+        assert_eq!(p1.next_page.as_deref(), Some(ids[1].as_str()));
+
+        let p2 = store
+            .list_page(&awaken_environment_contract::EnvironmentPageQuery {
+                include_archived: false,
+                after_id: p1.next_page.clone(),
+                limit: 2,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            p2.items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            vec![ids[3].as_str(), ids[4].as_str()]
+        );
+        assert_eq!(p2.next_page, None);
+
+        // Archived cursor under include_archived=false yields an empty terminal page.
+        let archived_cursor = store
+            .list_page(&awaken_environment_contract::EnvironmentPageQuery {
+                include_archived: false,
+                after_id: Some(ids[2].clone()),
+                limit: 2,
+            })
+            .await
+            .unwrap();
+        assert!(archived_cursor.items.is_empty());
+        assert_eq!(archived_cursor.next_page, None);
+
+        // Same cursor under include_archived=true resumes right after ids[2].
+        let with_archived = store
+            .list_page(&awaken_environment_contract::EnvironmentPageQuery {
+                include_archived: true,
+                after_id: Some(ids[2].clone()),
+                limit: 2,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            with_archived
+                .items
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![ids[3].as_str(), ids[4].as_str()]
+        );
+        assert_eq!(with_archived.next_page, None);
+
+        // Unknown cursor yields an empty terminal page.
+        let unknown = store
+            .list_page(&awaken_environment_contract::EnvironmentPageQuery {
+                include_archived: true,
+                after_id: Some("env_does_not_exist".into()),
+                limit: 2,
+            })
+            .await
+            .unwrap();
+        assert!(unknown.items.is_empty());
+        assert_eq!(unknown.next_page, None);
     }
 }

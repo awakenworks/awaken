@@ -118,6 +118,78 @@ impl EnvironmentDefinitionQueries for PostgresEnvRegistry {
         .collect()
     }
 
+    async fn list_page(
+        &self,
+        query: &awaken_environment_contract::EnvironmentPageQuery,
+    ) -> Result<awaken_environment_contract::EnvironmentPage, EnvironmentStoreError> {
+        let limit = query
+            .limit
+            .clamp(1, awaken_environment_contract::MAX_ENVIRONMENT_PAGE_LIMIT);
+        let fetch_limit = i64::try_from(limit.saturating_add(1)).map_err(environment_store)?;
+        let cursor = query
+            .after_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let rows = if let Some(after_id) = cursor {
+            let cursor_sql = if query.include_archived {
+                "SELECT seq FROM env_registry_env WHERE env_id = $1"
+            } else {
+                "SELECT seq FROM env_registry_env WHERE env_id = $1 AND archived_at IS NULL"
+            };
+            let cursor_seq: Option<i64> = sqlx::query_scalar(cursor_sql)
+                .bind(after_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(environment_store)?;
+            let Some(cursor_seq) = cursor_seq else {
+                return Ok(awaken_environment_contract::EnvironmentPage {
+                    items: Vec::new(),
+                    next_page: None,
+                });
+            };
+            let page_sql = if query.include_archived {
+                format!(
+                    "SELECT {COLS} FROM env_registry_env WHERE seq > $1 ORDER BY seq ASC LIMIT $2"
+                )
+            } else {
+                format!(
+                    "SELECT {COLS} FROM env_registry_env WHERE archived_at IS NULL AND seq > $1 ORDER BY seq ASC LIMIT $2"
+                )
+            };
+            sqlx::query(sqlx::AssertSqlSafe(page_sql))
+                .bind(cursor_seq)
+                .bind(fetch_limit)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(environment_store)?
+        } else {
+            let page_sql = if query.include_archived {
+                format!("SELECT {COLS} FROM env_registry_env ORDER BY seq ASC LIMIT $1")
+            } else {
+                format!(
+                    "SELECT {COLS} FROM env_registry_env WHERE archived_at IS NULL ORDER BY seq ASC LIMIT $1"
+                )
+            };
+            sqlx::query(sqlx::AssertSqlSafe(page_sql))
+                .bind(fetch_limit)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(environment_store)?
+        };
+        let mut items: Vec<EnvItem> = rows.iter().map(pg_row).collect::<Result<_, _>>()?;
+        let has_more = items.len() > limit;
+        if has_more {
+            items.truncate(limit);
+        }
+        let next_page = if has_more {
+            items.last().map(|item| item.id.clone())
+        } else {
+            None
+        };
+        Ok(awaken_environment_contract::EnvironmentPage { items, next_page })
+    }
+
     async fn get(&self, id: &str) -> Result<Option<EnvItem>, EnvironmentStoreError> {
         self.read(id).await
     }

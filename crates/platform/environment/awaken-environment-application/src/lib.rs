@@ -175,6 +175,14 @@ impl EnvironmentApplication {
         Ok(self.queries.list_all().await?)
     }
 
+    /// Keyset-paginated Environment listing pushed down to the definition store.
+    pub async fn list_page(
+        &self,
+        query: &awaken_environment_contract::EnvironmentPageQuery,
+    ) -> Result<awaken_environment_contract::EnvironmentPage, EnvironmentApplicationError> {
+        Ok(self.queries.list_page(query).await?)
+    }
+
     /// Read the currently configured default Environment identity.
     pub async fn default_environment_id(&self) -> Result<String, EnvironmentApplicationError> {
         Ok(self

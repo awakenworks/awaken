@@ -30,7 +30,10 @@ use awaken_executable_agent_contract::{
 use sqlx::postgres::PgPool;
 
 use crate::schema::{NS, executable_agent_catalog_bundle};
-use crate::{ExecutableAgentCatalog, LocalExecutableAgentRegistrar, PublicationTimeEvidence};
+use crate::{
+    DEFAULT_HISTORY_CACHE_CAPACITY, ExecutableAgentCatalog, HistoricalCatalogBacking,
+    LocalExecutableAgentRegistrar, PublicationTimeEvidence,
+};
 
 const REGISTRATION_KIND: &str = "registration";
 const WITHDRAWAL_KIND: &str = "withdrawal";
@@ -121,7 +124,10 @@ fn corrupt(kind: &str, error: impl std::fmt::Display) -> ExecutableAgentRegistra
 
 #[async_trait]
 trait CatalogCommandLog:
-    ProjectionLog<CatalogCommand, Error = ExecutableAgentRegistrationError> + Send + Sync
+    ProjectionLog<CatalogCommand, Error = ExecutableAgentRegistrationError>
+    + HistoricalCatalogBacking
+    + Send
+    + Sync
 {
     async fn append(
         &self,
@@ -250,6 +256,45 @@ impl ProjectionLog<CatalogCommand> for PostgresCatalogCommandLog {
     }
 }
 
+#[async_trait]
+impl HistoricalCatalogBacking for PostgresCatalogCommandLog {
+    async fn load_registration(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+        source_revision: u64,
+    ) -> Result<Option<ExecutableAgentRegistration>, ExecutableAgentRegistrationError> {
+        let revision = i64::try_from(source_revision)
+            .map_err(|_| storage("executable Agent lifecycle revision exceeds i64 storage"))?;
+        let encoded: Option<String> = sqlx::query_scalar(
+            "SELECT command_json \
+             FROM executable_agent_command \
+             WHERE workspace_id = $1 AND agent_id = $2 \
+               AND lifecycle_revision = $3 AND command_kind = $4",
+        )
+        .bind(workspace_id)
+        .bind(agent_id)
+        .bind(revision)
+        .bind(REGISTRATION_KIND)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage)?;
+        let Some(encoded) = encoded else {
+            return Ok(None);
+        };
+        match CatalogCommand::decode(
+            workspace_id,
+            agent_id,
+            revision,
+            REGISTRATION_KIND,
+            &encoded,
+        )? {
+            CatalogCommand::Registration(registration) => Ok(Some(*registration)),
+            _ => Err(storage("unexpected command kind for registration lookup")),
+        }
+    }
+}
+
 struct DurableRegistrar {
     catalog: Arc<ExecutableAgentCatalog>,
     local: LocalExecutableAgentRegistrar,
@@ -262,6 +307,16 @@ impl DurableRegistrar {
         catalog: Arc<ExecutableAgentCatalog>,
         log: Arc<dyn CatalogCommandLog>,
     ) -> Result<Self, ExecutableAgentRegistrationError> {
+        Self::hydrate_with_cache_capacity(catalog, log, DEFAULT_HISTORY_CACHE_CAPACITY).await
+    }
+
+    async fn hydrate_with_cache_capacity(
+        catalog: Arc<ExecutableAgentCatalog>,
+        log: Arc<dyn CatalogCommandLog>,
+        history_cache_capacity: usize,
+    ) -> Result<Self, ExecutableAgentRegistrationError> {
+        let backing: Arc<dyn HistoricalCatalogBacking> = log.clone();
+        catalog.enable_backed_history_cache(backing, history_cache_capacity)?;
         let (target, commands) = load_full(log.as_ref()).await.map_err(projection_load)?;
         let local = LocalExecutableAgentRegistrar::new(catalog.clone());
         replay_commands(&local, commands).await?;
@@ -279,11 +334,14 @@ impl DurableRegistrar {
     ) -> Result<ExecutableAgentRegistrationOutcome, ExecutableAgentRegistrationError> {
         let _guard = self.refresh.lock().await;
         let expected = self.catalog.preview_registration(registration.clone())?;
-        let prior = self.catalog.try_at_revision(
-            &registration.workspace_id,
-            &registration.agent_id,
-            registration.source_revision,
-        )?;
+        let prior = self
+            .catalog
+            .try_at_revision_async(
+                &registration.workspace_id,
+                &registration.agent_id,
+                registration.source_revision,
+            )
+            .await?;
         let evidence = match (
             registration.publication_sequence,
             registration.published_at_unix_ms,
@@ -346,6 +404,15 @@ impl DurableRegistrar {
             }
             ProjectionBatch::FullReplay { target, commands } => {
                 let refreshed = Arc::new(ExecutableAgentCatalog::new());
+                let capacity = self
+                    .catalog
+                    .state
+                    .read()
+                    .map_err(|_| storage("executable Agent catalog lock poisoned"))?
+                    .history_cache_limit
+                    .unwrap_or(DEFAULT_HISTORY_CACHE_CAPACITY);
+                let backing: Arc<dyn HistoricalCatalogBacking> = self.log.clone();
+                refreshed.enable_backed_history_cache(backing, capacity)?;
                 replay_commands(
                     &LocalExecutableAgentRegistrar::new(refreshed.clone()),
                     commands,
@@ -663,8 +730,32 @@ mod tests {
         commit_after_next_high_water: StdMutex<Option<CatalogCommand>>,
         gate_next_high_water: AtomicBool,
         high_water_calls: AtomicUsize,
+        backing_load_calls: AtomicUsize,
         high_water_entered: Notify,
         release_high_water: Notify,
+    }
+
+    #[async_trait]
+    impl HistoricalCatalogBacking for MemoryCommandLog {
+        async fn load_registration(
+            &self,
+            workspace_id: &str,
+            agent_id: &str,
+            source_revision: u64,
+        ) -> Result<Option<ExecutableAgentRegistration>, ExecutableAgentRegistrationError> {
+            self.backing_load_calls.fetch_add(1, Ordering::SeqCst);
+            let commands = self.commands.lock().unwrap();
+            for entry in commands.iter() {
+                if let CatalogCommand::Registration(reg) = &entry.command
+                    && reg.workspace_id == workspace_id
+                    && reg.agent_id == agent_id
+                    && reg.source_revision == source_revision
+                {
+                    return Ok(Some((**reg).clone()));
+                }
+            }
+            Ok(None)
+        }
     }
 
     #[async_trait]
@@ -751,6 +842,102 @@ mod tests {
         catalog: Arc<ExecutableAgentCatalog>,
     ) -> DurableRegistrar {
         DurableRegistrar::hydrate(catalog, log).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn backed_catalog_bounds_historical_cache_and_reloads_evicted_revisions_on_demand() {
+        use awaken_executable_agent_contract::ExecutableAgentRegistrationSource;
+
+        let log = Arc::new(MemoryCommandLog::default());
+        let catalog = Arc::new(ExecutableAgentCatalog::new());
+        let reg = DurableRegistrar::hydrate_with_cache_capacity(catalog.clone(), log.clone(), 4)
+            .await
+            .unwrap();
+
+        // Register 12 historical revisions with legacy time enrichment on revision 1.
+        let mut r1 = test_registration(1, "fp-1");
+        r1.published_at_unix_ms = None;
+        r1.publication_sequence = None;
+        r1.publication_order_verified = false;
+        reg.register(r1).await.unwrap();
+        let mut r1_enriched = test_registration(1, "fp-1");
+        r1_enriched.published_at_unix_ms = Some(1_700_000_000_001);
+        r1_enriched.publication_sequence = Some(1);
+        r1_enriched.publication_order_verified = true;
+        reg.register(r1_enriched.clone()).await.unwrap();
+
+        for rev in 2..=12u64 {
+            let mut item = test_registration(rev, &format!("fp-{rev}"));
+            item.published_at_unix_ms = Some(1_700_000_000_000 + rev);
+            item.publication_sequence = Some(rev);
+            item.publication_order_verified = true;
+            reg.register(item).await.unwrap();
+        }
+
+        // Bounded cache never exceeds capacity 4 while metadata tracks all 12 revisions.
+        {
+            let state = catalog.read_state().unwrap();
+            assert!(
+                state.revisions.len() <= 4,
+                "bounded historical cache must evict old blobs (got {})",
+                state.revisions.len()
+            );
+            assert_eq!(state.revision_meta.len(), 12);
+        }
+
+        log.backing_load_calls.store(0, Ordering::SeqCst);
+
+        // Nonexistent revision returns None with ZERO backing DB queries.
+        assert_eq!(
+            catalog
+                .registration_at_revision("workspace-a", "agent-a", 999)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(log.backing_load_calls.load(Ordering::SeqCst), 0);
+
+        // Current revision hits RAM with ZERO backing DB queries.
+        assert_eq!(
+            catalog
+                .registration_at_revision("workspace-a", "agent-a", 12)
+                .await
+                .unwrap()
+                .unwrap()
+                .source_revision,
+            12
+        );
+        assert_eq!(log.backing_load_calls.load(Ordering::SeqCst), 0);
+
+        // Evicted revision 1 transparently reloads on-demand with its time amendment intact!
+        let reloaded = catalog
+            .registration_at_revision("workspace-a", "agent-a", 1)
+            .await
+            .unwrap()
+            .expect("evicted rev 1 must reload on demand");
+        assert_eq!(reloaded, r1_enriched);
+        assert_eq!(log.backing_load_calls.load(Ordering::SeqCst), 1);
+
+        // Second read of revision 1 hits the warmed cache with ZERO additional DB queries.
+        let cached = catalog
+            .registration_at_revision("workspace-a", "agent-a", 1)
+            .await
+            .unwrap()
+            .expect("warmed rev 1");
+        assert_eq!(cached, r1_enriched);
+        assert_eq!(log.backing_load_calls.load(Ordering::SeqCst), 1);
+
+        // Earliest model publication uses lightweight metadata with ZERO DB queries.
+        let models = catalog
+            .current_model_publications("workspace-a")
+            .await
+            .unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(
+            models[0].first_published_at_unix_ms,
+            Some(1_700_000_000_001)
+        );
+        assert_eq!(log.backing_load_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

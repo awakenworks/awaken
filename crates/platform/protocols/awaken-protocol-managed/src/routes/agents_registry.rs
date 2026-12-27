@@ -17,7 +17,7 @@ use crate::types::agent::{
     Agent, AgentCreateParams, AgentListParams, AgentRetrieveParams, AgentUpdateParams,
     ExecutionIdentityParams,
 };
-use crate::types::{ErrorResponse, PageCursor, PageQuery, paginate, paginate_by};
+use crate::types::{ErrorResponse, PageCursor, PageQuery};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
@@ -104,6 +104,13 @@ pub trait ManagedAgentRepository: Send + Sync {
         workspace_id: &str,
         params: &AgentListParams,
     ) -> Result<Vec<Agent>, ManagedAgentError>;
+    /// Cursor-paginated Agent listing pushed down to the repository so large
+    /// workspaces project only the requested page instead of all Agents.
+    async fn list_page(
+        &self,
+        workspace_id: &str,
+        params: &AgentListParams,
+    ) -> Result<PageCursor<Agent>, ManagedAgentError>;
     async fn update(
         &self,
         workspace_id: &str,
@@ -126,6 +133,14 @@ pub trait ManagedAgentRepository: Send + Sync {
     }
     async fn versions(&self, workspace_id: &str, id: &str)
     -> Result<Vec<Agent>, ManagedAgentError>;
+    /// Cursor-paginated Agent version listing pushed down to the repository so
+    /// Agents with hundreds of revisions project only the requested page.
+    async fn versions_page(
+        &self,
+        workspace_id: &str,
+        id: &str,
+        query: &PageQuery,
+    ) -> Result<PageCursor<Agent>, ManagedAgentError>;
 }
 
 /// Lifecycle command edge invoked after the authoritative Agent repository has
@@ -325,15 +340,9 @@ async fn list_agents(
 ) -> Result<Json<ApiWire<PageCursor<Agent>>>, WireError> {
     state
         .repository
-        .list(&scope, &params)
+        .list_page(&scope, &params)
         .await
-        .map(|agents| {
-            Json(
-                api_version.wrap(paginate(agents, &params.page_query(), |agent| {
-                    agent.id.as_str()
-                })),
-            )
-        })
+        .map(|page| Json(api_version.wrap(page)))
         .map_err(wire_error)
 }
 
@@ -398,13 +407,9 @@ async fn list_versions(
 ) -> Result<Json<ApiWire<PageCursor<Agent>>>, WireError> {
     state
         .repository
-        .versions(&scope, &id)
+        .versions_page(&scope, &id, &page)
         .await
-        .map(|versions| {
-            Json(api_version.wrap(paginate_by(versions, &page, |agent| {
-                agent.version.to_string()
-            })))
-        })
+        .map(|versions| Json(api_version.wrap(versions)))
         .map_err(wire_error)
 }
 
@@ -421,7 +426,7 @@ mod tests {
     use tower::ServiceExt as _;
 
     use super::*;
-    use crate::types::ModelInferenceGeo;
+    use crate::types::{ModelInferenceGeo, paginate, paginate_by};
 
     struct FakeRepository {
         agent: Mutex<Option<Agent>>,
@@ -491,6 +496,17 @@ mod tests {
             Ok(self.agent.lock().unwrap().clone().into_iter().collect())
         }
 
+        async fn list_page(
+            &self,
+            workspace_id: &str,
+            params: &AgentListParams,
+        ) -> Result<PageCursor<Agent>, ManagedAgentError> {
+            let agents = self.list(workspace_id, params).await?;
+            Ok(paginate(agents, &params.page_query(), |agent| {
+                agent.id.as_str()
+            }))
+        }
+
         async fn update(
             &self,
             _: &str,
@@ -521,6 +537,18 @@ mod tests {
 
         async fn versions(&self, _: &str, _: &str) -> Result<Vec<Agent>, ManagedAgentError> {
             Ok(self.agent.lock().unwrap().clone().into_iter().collect())
+        }
+
+        async fn versions_page(
+            &self,
+            workspace_id: &str,
+            id: &str,
+            query: &PageQuery,
+        ) -> Result<PageCursor<Agent>, ManagedAgentError> {
+            let versions = self.versions(workspace_id, id).await?;
+            Ok(paginate_by(versions, query, |agent| {
+                agent.version.to_string()
+            }))
         }
     }
 

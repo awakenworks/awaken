@@ -834,6 +834,36 @@ impl EnvironmentPackages {
     }
 }
 
+/// Default page size for Environment cursor pagination (matches Managed Agents `PageQuery`).
+pub const DEFAULT_ENVIRONMENT_PAGE_LIMIT: usize = 50;
+/// Maximum page size for Environment cursor pagination.
+pub const MAX_ENVIRONMENT_PAGE_LIMIT: usize = 500;
+
+/// Storage-layer keyset pagination query for Environment definitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvironmentPageQuery {
+    pub include_archived: bool,
+    pub after_id: Option<String>,
+    pub limit: usize,
+}
+
+impl Default for EnvironmentPageQuery {
+    fn default() -> Self {
+        Self {
+            include_archived: false,
+            after_id: None,
+            limit: DEFAULT_ENVIRONMENT_PAGE_LIMIT,
+        }
+    }
+}
+
+/// One keyset page of Environment definitions returned by the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvironmentPage {
+    pub items: Vec<EnvItem>,
+    pub next_page: Option<String>,
+}
+
 /// Read current definitions and their immutable authored revisions.
 #[async_trait]
 pub trait EnvironmentDefinitionQueries: Send + Sync {
@@ -843,6 +873,46 @@ pub trait EnvironmentDefinitionQueries: Send + Sync {
     /// Every current Environment projection, including archived definitions.
     /// This is a query surface only; executable delivery consumes the outbox.
     async fn list_all(&self) -> Result<Vec<EnvItem>, EnvironmentStoreError>;
+
+    /// Cursor-paginated Environment listing pushed down to the storage backend.
+    /// Backends that do not override this fall back to slicing `list_all`/`list_active`.
+    async fn list_page(
+        &self,
+        query: &EnvironmentPageQuery,
+    ) -> Result<EnvironmentPage, EnvironmentStoreError> {
+        let all = if query.include_archived {
+            self.list_all().await?
+        } else {
+            self.list_active().await?
+        };
+        let limit = query.limit.clamp(1, MAX_ENVIRONMENT_PAGE_LIMIT);
+        let cursor = query
+            .after_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let start = match cursor {
+            None => 0,
+            Some(after) => match all.iter().position(|item| item.id == after) {
+                Some(pos) => pos + 1,
+                None => {
+                    return Ok(EnvironmentPage {
+                        items: Vec::new(),
+                        next_page: None,
+                    });
+                }
+            },
+        };
+        let slice = all.get(start..).unwrap_or(&[]);
+        let has_more = slice.len() > limit;
+        let items: Vec<EnvItem> = slice.iter().take(limit).cloned().collect();
+        let next_page = if has_more {
+            items.last().map(|item| item.id.clone())
+        } else {
+            None
+        };
+        Ok(EnvironmentPage { items, next_page })
+    }
 
     /// The environment under `id` (archived or not).
     async fn get(&self, id: &str) -> Result<Option<EnvItem>, EnvironmentStoreError>;

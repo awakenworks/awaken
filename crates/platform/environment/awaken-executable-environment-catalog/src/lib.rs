@@ -1,8 +1,8 @@
 // @formal entrypoint environment.registration_intent_is_atomic_recoverable_and_idempotent
 //! Coordinator-owned projection of Control's executable Environment revisions.
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, RwLockReadGuard};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, OnceLock, RwLockReadGuard};
 
 use async_trait::async_trait;
 use awaken_environment_contract::{
@@ -30,6 +30,19 @@ pub use http::{
 pub use postgres::PostgresExecutableEnvironmentRegistrar;
 pub use schema::executable_environment_catalog_bundle;
 
+/// Default upper bound on cached historical environment snapshots kept in RAM
+/// when a durable backing store is attached for on-demand cold lookups.
+pub(crate) const DEFAULT_HISTORY_CACHE_CAPACITY: usize = 128;
+
+#[async_trait]
+pub(crate) trait HistoricalEnvironmentBacking: Send + Sync {
+    async fn load_registration(
+        &self,
+        environment_id: &str,
+        revision: EnvironmentRevision,
+    ) -> Result<Option<ExecutableEnvironmentRegistration>, ExecutableEnvironmentRegistrationError>;
+}
+
 #[derive(Clone)]
 struct CurrentEntry {
     lifecycle_revision: EnvironmentRevision,
@@ -40,18 +53,60 @@ struct CurrentEntry {
 struct CatalogState {
     current: BTreeMap<String, CurrentEntry>,
     revisions: BTreeMap<(String, EnvironmentRevision), Arc<ExecutableEnvironmentRegistration>>,
+    revision_fingerprints: BTreeMap<(String, EnvironmentRevision), String>,
+    history_cache_order: VecDeque<(String, EnvironmentRevision)>,
+    history_cache_limit: Option<usize>,
     default_environment: Option<DefaultEnvironmentSelection>,
+}
+
+impl CatalogState {
+    fn cache_revision(
+        &mut self,
+        key: (String, EnvironmentRevision),
+        shared: Arc<ExecutableEnvironmentRegistration>,
+    ) {
+        self.revisions.insert(key.clone(), shared);
+        if let Some(limit) = self.history_cache_limit {
+            self.history_cache_order.push_back(key);
+            while self.revisions.len() > limit {
+                let Some(evicted) = self.history_cache_order.pop_front() else {
+                    break;
+                };
+                self.revisions.remove(&evicted);
+            }
+            if self.history_cache_order.len() > limit.saturating_mul(2).max(16) {
+                self.history_cache_order
+                    .retain(|entry| self.revisions.contains_key(entry));
+            }
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct ExecutableEnvironmentCatalog {
     state: InvariantRwLock<CatalogState>,
+    historical_backing: OnceLock<Arc<dyn HistoricalEnvironmentBacking>>,
 }
 
 impl ExecutableEnvironmentCatalog {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn enable_backed_history_cache(
+        &self,
+        backing: Arc<dyn HistoricalEnvironmentBacking>,
+        capacity: usize,
+    ) -> Result<(), ExecutableEnvironmentRegistrationError> {
+        let _ = self.historical_backing.set(backing);
+        self.state
+            .write()
+            .map_err(|_| {
+                ExecutableEnvironmentRegistrationError::Storage("catalog lock poisoned".into())
+            })?
+            .history_cache_limit = Some(capacity.max(1));
+        Ok(())
     }
 
     /// Install one deployment-supplied immutable registration through the same
@@ -143,11 +198,42 @@ impl ExecutableEnvironmentCatalog {
         revision: EnvironmentRevision,
     ) -> Result<Option<ExecutableEnvironmentRegistration>, ExecutableEnvironmentRegistrationError>
     {
-        Ok(self
-            .read_state()?
+        let state = self.read_state()?;
+        if let Some(entry) = state.current.get(environment_id)
+            && let Some(current) = entry.registration.as_deref()
+            && current.definition.revision == revision
+        {
+            return Ok(Some(current.clone()));
+        }
+        Ok(state
             .revisions
             .get(&(environment_id.to_string(), revision))
             .map(|entry| (**entry).clone()))
+    }
+
+    async fn try_at_revision_async(
+        &self,
+        environment_id: &str,
+        revision: EnvironmentRevision,
+    ) -> Result<Option<ExecutableEnvironmentRegistration>, ExecutableEnvironmentRegistrationError>
+    {
+        if let Some(hit) = self.try_at_revision(environment_id, revision)? {
+            return Ok(Some(hit));
+        }
+        let key = (environment_id.to_string(), revision);
+        if !self.read_state()?.revision_fingerprints.contains_key(&key) {
+            return Ok(None);
+        }
+        let Some(backing) = self.historical_backing.get() else {
+            return Ok(None);
+        };
+        let Some(loaded) = backing.load_registration(environment_id, revision).await? else {
+            return Ok(None);
+        };
+        if let Ok(mut state) = self.state.write() {
+            state.cache_revision(key, Arc::new(loaded.clone()));
+        }
+        Ok(Some(loaded))
     }
 
     /// Retain one immutable fact without granting current admission.
@@ -170,8 +256,20 @@ impl ExecutableEnvironmentCatalog {
             }
             return Ok(Arc::clone(existing));
         }
+        if let Some(existing_fp) = state.revision_fingerprints.get(&key) {
+            if existing_fp != &registration.fingerprint {
+                return Err(ExecutableEnvironmentRegistrationError::Conflict(format!(
+                    "Environment `{}` revision {} already has fingerprint `{}`",
+                    key.0, key.1.0, existing_fp,
+                )));
+            }
+            return Ok(Arc::new(registration.clone()));
+        }
         let shared = Arc::new(registration.clone());
-        state.revisions.insert(key, Arc::clone(&shared));
+        state
+            .revision_fingerprints
+            .insert(key.clone(), shared.fingerprint.clone());
+        state.cache_revision(key, Arc::clone(&shared));
         Ok(shared)
     }
 
@@ -357,7 +455,7 @@ impl ExecutableEnvironmentRegistrationSource for ExecutableEnvironmentCatalog {
         revision: EnvironmentRevision,
     ) -> Result<Option<ExecutableEnvironmentRegistration>, ExecutableEnvironmentRegistrationError>
     {
-        self.try_at_revision(environment_id, revision)
+        self.try_at_revision_async(environment_id, revision).await
     }
 
     async fn default_environment_id(
