@@ -112,7 +112,7 @@ run=(docker run --rm --network none --read-only --cap-drop ALL)
 "${run[@]}" "$image" --help >/dev/null
 if [[ "$role" = coordinator ]]; then
   "${run[@]}" "$image" database migrate --help >/dev/null
-else
+elif [[ "$role" = worker ]]; then
   "${run[@]}" --entrypoint python3 "$image" --version >/dev/null
 fi
 

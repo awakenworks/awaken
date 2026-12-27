@@ -450,6 +450,8 @@ elif args[:2] == ["image", "inspect"]:
                "version": os.environ["GITHUB_REF_NAME"]}[key] if fault != key else "wrong")
 elif args[0] == "run":
     assert ref in args
+    if "python3" in args:
+        assert role == "worker", f"only worker image installs python3, got role={role}"
     if "sha256sum" in args:
         print(hashlib.sha256(b"wrong" if fault == "payload" else b"binary").hexdigest(), args[-1])
 elif args[0] == "pull":
@@ -457,7 +459,7 @@ elif args[0] == "pull":
 else:
     assert args[0] == "build", args
 '''
-        cases = (("coordinator", "new"), ("worker", "new"), ("worker", "reuse"),
+        cases = (("control", "new"), ("coordinator", "new"), ("worker", "new"), ("worker", "reuse"),
                  ("worker", "denied"), ("worker", "revision"), ("worker", "payload"),
                  ("worker", "signature"), ("worker", "unprotected"), ("worker", "missing-blob"))
         for role, fault in cases:
@@ -511,7 +513,11 @@ else:
                 else:
                     self.assertIsNotNone(promotion, calls)
                     self.assertLess(verified, promotion)
-                smoke = ["database", "migrate", "--help"] if role == "coordinator" else ["--version"]
+                smoke = {
+                    "coordinator": ["database", "migrate", "--help"],
+                    "worker": ["--version"],
+                    "control": ["--help"],
+                }[role]
                 self.assertTrue(any(call[:2] == ["docker", "run"] and call[-len(smoke):] == smoke for call in calls))
 
     def test_actual_management_workflow_checks_the_promoted_digest(self) -> None:

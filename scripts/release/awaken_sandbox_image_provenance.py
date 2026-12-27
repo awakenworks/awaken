@@ -533,16 +533,19 @@ def _validate_signature_absence(error_raw: bytes, expected_image: str) -> None:
     if lines[0] != f"Error: {expected}\n":
         raise ContractError("signature query: unexpected absence error")
     timed = lines[1].removesuffix("\n")
+    expected_logged = f"error during command execution: {expected}"
+    if timed == expected_logged:
+        return
     timestamp, separator, message = timed.partition(" ")
     if not separator:
         raise ContractError("signature query: missing timestamp")
-    # The Go logger emits date and time as two tokens. Split them together before
-    # matching the pinned v3.0.6 error body.
+    # Older cosign Go loggers emit date and time as two tokens before the
+    # error body; cosign v3.0.6 omits the timestamp prefix.
     time_token, separator, message = message.partition(" ")
     if (
         not separator
         or COSIGN_ABSENCE_TIME_RE.fullmatch(f"{timestamp} {time_token}") is None
-        or message != f"error during command execution: {expected}"
+        or message != expected_logged
     ):
         raise ContractError("signature query: unexpected logged absence error")
 
@@ -753,6 +756,11 @@ def self_test() -> list[str]:
         f"2026/08/28 18:30:00 error during command execution: "
         f"{image}: no signatures associated\n"
     ).encode("utf-8")
+    absence_error_v306 = (
+        f"Error: {image}: no signatures associated\n"
+        f"error during command execution: "
+        f"{image}: no signatures associated\n"
+    ).encode("utf-8")
 
     # Cause/effect graph:
     # verified DSSE + exact subject + exact Open predicate -> canonical bytes/digest
@@ -831,6 +839,14 @@ def self_test() -> list[str]:
         signatures=b"",
         verified=b"",
         error=absence_error,
+    )
+    expect_signature_state(
+        "exact pinned-v3.0.6 untimestamped absence",
+        "absent",
+        exit_code=1,
+        signatures=b"",
+        verified=b"",
+        error=absence_error_v306,
     )
     expect_signature_state(
         "one exact bundle signature",

@@ -599,7 +599,8 @@ def workflow_gate_errors(workflows: dict[str, str]) -> list[str]:
     for marker in (
         "        if: always()",
         "        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
-        "          name: quality-${{ github.sha }}-${{ github.run_attempt }}",
+        "          name: quality-${{ github.sha }}-${{ github.run_id }}",
+        "          overwrite: true",
         "            target/test-timings/",
         "            web/test-results/",
         "            scripts/ci/gate_record.json",
@@ -1874,7 +1875,7 @@ def self_test() -> None:
         changed = dict(workflows)
         changed[QUALITY_WORKFLOW] = prefix + "  quality_gate_aggregate:\n" + before_evidence + evidence_name + evidence.replace("if: always()", condition)
         assert workflow_gate_errors(changed), f"W10b {condition}"
-    for marker in (evidence_name, "target/test-timings/", "web/test-results/", "${{ github.sha }}", "${{ github.run_attempt }}", "if-no-files-found: error", "actions/upload-artifact@"):
+    for marker in (evidence_name, "target/test-timings/", "web/test-results/", "${{ github.sha }}", "${{ github.run_id }}", "overwrite: true", "if-no-files-found: error", "actions/upload-artifact@"):
         changed = dict(workflows)
         changed[QUALITY_WORKFLOW] = prefix + "  quality_gate_aggregate:\n" + before_evidence + (evidence_name + evidence).replace(marker, "removed")
         assert workflow_gate_errors(changed), f"W10b missing {marker}"
