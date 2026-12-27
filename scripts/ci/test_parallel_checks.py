@@ -340,6 +340,11 @@ raise SystemExit(int(os.environ['FIXTURE_BUILD_STATUS']))
                 coverage = scripts / "e2e-coverage.sh"
                 coverage.write_text('#!/bin/sh\n[ "$AWAKEN_E2E_AWAKEN_BIN" = "$FIXTURE_AMBIENT_BIN" ]\n')
                 coverage.chmod(0o755)
+                release_dir = root / "scripts" / "release"
+                release_dir.mkdir(parents=True, exist_ok=True)
+                release_dry_run = release_dir / "verify_release_images_local.sh"
+                release_dry_run.write_text("#!/bin/sh\nexit 0\n")
+                release_dry_run.chmod(0o755)
                 npm = binary / "npm"
                 npm.write_text("#!/bin/sh\nexit 0\n")
                 npm.chmod(0o755)

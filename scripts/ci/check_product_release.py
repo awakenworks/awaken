@@ -122,6 +122,14 @@ def validate(
         ):
             if marker not in runtime:
                 failures.append(f"runtime image release missing {marker!r}")
+        publisher_text = (REPOSITORY / "scripts/release/publish_runtime_image.sh").read_text(encoding="utf-8")
+        if re.search(r"if\s+\[\[\s*\"\$role\"\s*=\s*coordinator\s*\]\];\s*then[\s\S]*?\nelse\n[^\n]*python3", publisher_text):
+            failures.append("publish_runtime_image.sh must gate python3 smoke strictly to worker role, not an open else branch")
+        for role_match in re.finditer(r"^\s*-\s*role:\s*([a-z0-9-]+)\s*$", runtime, re.MULTILINE):
+            role_name = role_match.group(1)
+            role_dockerfile = REPOSITORY / "deploy/images" / role_name / "Dockerfile"
+            if not role_dockerfile.is_file():
+                failures.append(f"runtime image matrix role {role_name!r} missing Dockerfile {role_dockerfile}")
         release = job_block(workflow, "github_release")
         for marker in ("pattern: runtime-image-*", "name: helm-chart",
                        "test -s dist/control-image.json",

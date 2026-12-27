@@ -65,6 +65,7 @@ DETERMINISTIC_RUNNER = (
 )
 PINNED_SDK_SCRIPT = "test:sdk-pinned-runtime"
 PINNED_SDK_GATE = f'run e2e "pinned-managed-sdk" npm --prefix e2e run {PINNED_SDK_SCRIPT}'
+RELEASE_IMAGES_DRY_RUN_GATE = 'run e2e "release-images-dry-run" scripts/release/verify_release_images_local.sh'
 BROWSER_NATIVE_ARTIFACTS_GATE = 'run frontend "browser-native-artifacts" prepare_browser_backend "$browser_bundle"'
 PINNED_SDK_STEPS = [
     "node conformance/sdk_latest_runtime_canary.mjs --pinned",
@@ -397,6 +398,8 @@ def release_gate_errors(check_all: str, public_api: str, check_rust: str) -> lis
         errors.append("check-all duplicates deterministic E2E already owned by its coverage runner")
     if check_all.splitlines().count(PINNED_SDK_GATE) != 1:
         errors.append("check-all must run pinned Managed SDK runtime once in the E2E group")
+    if check_all.splitlines().count(RELEASE_IMAGES_DRY_RUN_GATE) != 1:
+        errors.append("check-all must run release-images-dry-run once in the E2E group")
     if check_all.count(BROWSER_NATIVE_ARTIFACTS_GATE) != 1:
         errors.append("check-all must prepare one native backend bundle before its browser runs")
     if any(command in check_all for command in WORKFLOW_ONLY_COMMANDS):
@@ -653,6 +656,8 @@ def workflow_gate_errors(workflows: dict[str, str]) -> list[str]:
         errors.append("quality evidence download must unpack under gitignored target/quality-evidence and point proof-run at it")
     if "check-all.sh" in release or "check-rust.sh --full" in release:
         errors.append("release workflow duplicates the canonical quality workflow")
+    if "quality-${{ github.sha }}-${{ github.run_attempt }}" in quality or "quality-${{ github.sha }}-${{ github.run_attempt }}" in release:
+        errors.append("cross-job quality artifacts must bind to github.run_id (not github.run_attempt) so rerun --failed never 404s")
     if release.count("npm ci --prefix e2e") != 1 or "pnpm -C e2e install" in release:
         errors.append("release workflow must use the canonical E2E npm lock exactly once")
 
@@ -1605,6 +1610,8 @@ def self_test() -> None:
         'run e2e "deterministic-e2e"', 'run static "deterministic-e2e"'
     ).replace(
         PINNED_SDK_GATE, PINNED_SDK_GATE.replace("run e2e", "run static", 1)
+    ).replace(
+        RELEASE_IMAGES_DRY_RUN_GATE, RELEASE_IMAGES_DRY_RUN_GATE.replace("run e2e", "run static", 1)
     )
     assert release_gate_errors(
         without_e2e_group,

@@ -604,6 +604,7 @@ if group_selected frontend; then
 fi
 run e2e "deterministic-e2e" scripts/ci/e2e-coverage.sh
 run e2e "pinned-managed-sdk" npm --prefix e2e run test:sdk-pinned-runtime
+run e2e "release-images-dry-run" scripts/release/verify_release_images_local.sh
 run sandbox "sandbox-capabilities" scripts/e2e/sandbox_capability_suite.sh --require-substrates
 
 parallel_checks_drain
