@@ -284,7 +284,7 @@ def validate(
         if marker not in entrypoint:
             failures.append(f"Management entrypoint missing {marker!r}")
     for marker in (
-        "ghcr.io/awakenworks/awaken:${AWAKEN_VERSION:-v1.0.0}",
+        "ghcr.io/awakenworks/awaken:${AWAKEN_VERSION:-v1.0.1}",
         "awaken-data:/var/lib/awaken",
     ):
         if marker not in compose:

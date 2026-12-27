@@ -22,7 +22,7 @@ url = { workspace = true, optional = true }
 same-file = { version = "1.0.6", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-awaken-fs-win32 = { path = "../awaken-fs-win32", version = "1.0.0", optional = true }
+awaken-fs-win32 = { path = "../awaken-fs-win32", version = "1.0.1", optional = true }
 cap-primitives = { version = "4", optional = true }
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 

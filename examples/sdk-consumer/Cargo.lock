@@ -75,7 +75,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "awaken-agent-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "blake3",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-ext-builtin-tools"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -119,7 +119,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-fs-durability"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "awaken-fs-win32",
  "cap-primitives",
@@ -131,14 +131,14 @@ dependencies = [
 
 [[package]]
 name = "awaken-fs-win32"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "awaken-lease-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "awaken-time",
  "serde",
@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-process-win32"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "awaken-sync",
  "process-wrap",
@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-provider-genai"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-runtime"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-runtime-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -238,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-store-fs"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -253,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-store-inmem"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -263,18 +263,18 @@ dependencies = [
 
 [[package]]
 name = "awaken-sync"
-version = "1.0.0"
+version = "1.0.1"
 
 [[package]]
 name = "awaken-time"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "awaken-tool-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-web-policy-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "serde",
  "serde_json",

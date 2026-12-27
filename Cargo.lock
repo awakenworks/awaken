@@ -281,7 +281,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "awaken-acp-application"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "awaken-acp-contract",
  "awaken-agent-contract",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-acp-catalog"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-acp-contract",
@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-acp-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-channel",
@@ -321,7 +321,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-admin-assistant"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-config",
@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-admin-config-api"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-config",
@@ -371,14 +371,14 @@ dependencies = [
 
 [[package]]
 name = "awaken-agent-channel"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "awaken-agent-config"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -397,7 +397,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-agent-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "blake3",
@@ -425,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-authority-clock"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "awaken-lease-contract",
  "awaken-time",
@@ -434,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-authz-enforce"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -455,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-captured-content-store"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-data-governance-contract",
@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-cli"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-acp-application",
@@ -529,7 +529,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-config-resolver"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-config",
@@ -551,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-config-service"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-config",
@@ -578,7 +578,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-config-store"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-config",
@@ -603,7 +603,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-connection-plan"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-channel",
@@ -617,7 +617,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-container-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -631,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-control"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-acp-catalog",
@@ -716,14 +716,14 @@ dependencies = [
 
 [[package]]
 name = "awaken-control-process"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "awaken-process-startup",
 ]
 
 [[package]]
 name = "awaken-conversation"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -746,7 +746,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-coordinator"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-acp-catalog",
@@ -861,7 +861,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-coordinator-client"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -898,14 +898,14 @@ dependencies = [
 
 [[package]]
 name = "awaken-coordinator-process"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "awaken-process-startup",
 ]
 
 [[package]]
 name = "awaken-credential-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -921,7 +921,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-credential-envelope"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -937,7 +937,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-credential-materializer"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-acp-contract",
@@ -964,7 +964,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-credential-store"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -988,7 +988,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-credential-vault"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1012,7 +1012,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-data-governance-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-runtime-contract",
@@ -1024,7 +1024,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-data-subject-application"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-data-governance-contract",
@@ -1043,7 +1043,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-data-subject-store"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-data-subject-application",
@@ -1061,7 +1061,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-deployment-application"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-deployment-contract",
@@ -1081,7 +1081,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-deployment-config"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "awaken-acp-contract",
  "awaken-container-contract",
@@ -1096,7 +1096,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-deployment-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1110,7 +1110,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-dispatch"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -1158,7 +1158,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-dispatch-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1184,7 +1184,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-dispatch-erasure"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1204,7 +1204,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-dispatch-execution"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1242,7 +1242,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-dispatch-http"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1304,7 +1304,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-dispatch-testkit"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1331,7 +1331,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-dream-application"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-runtime-contract",
@@ -1349,7 +1349,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-durable-projection"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "tokio",
@@ -1357,7 +1357,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-env-store"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-environment-contract",
@@ -1378,7 +1378,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-environment-application"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1414,14 +1414,14 @@ dependencies = [
 
 [[package]]
 name = "awaken-environment-command-headers"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "http",
 ]
 
 [[package]]
 name = "awaken-environment-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "serde",
@@ -1431,7 +1431,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-environment-image-build"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-env-store",
@@ -1459,7 +1459,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-environment-package-image-builder"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-container-contract",
@@ -1471,7 +1471,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-eval"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-admin-assistant",
@@ -1502,7 +1502,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-executable-agent-catalog"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1527,7 +1527,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-executable-agent-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1543,7 +1543,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-executable-environment-catalog"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-durable-projection",
@@ -1565,7 +1565,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-executable-environment-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1584,7 +1584,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-execution-composition"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-acp-catalog",
@@ -1629,7 +1629,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-ext-background-task"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1650,7 +1650,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-ext-builtin-tools"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1679,7 +1679,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-ext-compact"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1691,7 +1691,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-ext-goal"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1705,7 +1705,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-ext-mcp"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1725,7 +1725,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-ext-memory"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1744,7 +1744,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-ext-permission"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1758,7 +1758,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-ext-skills"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1774,7 +1774,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-ext-state-machine"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1796,7 +1796,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-file-store"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-fs-durability",
@@ -1817,7 +1817,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-fs-durability"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "awaken-fs-win32",
  "cap-primitives",
@@ -1831,14 +1831,14 @@ dependencies = [
 
 [[package]]
 name = "awaken-fs-win32"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "awaken-git-smart-http"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-fs-durability",
@@ -1965,7 +1965,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-inference-endpoint"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1984,7 +1984,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-installation-workspace"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "awaken-fs-durability",
  "tempfile",
@@ -1992,7 +1992,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-lease-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "awaken-time",
  "serde",
@@ -2001,14 +2001,14 @@ dependencies = [
 
 [[package]]
 name = "awaken-lease-testkit"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "awaken-time",
 ]
 
 [[package]]
 name = "awaken-local-process"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-authority-clock",
@@ -2028,7 +2028,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-managed-session-events"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "awaken-agent-contract",
  "awaken-runtime-contract",
@@ -2044,7 +2044,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-mcp-catalog-store"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -2058,7 +2058,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-mcp-server-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-mcp-wire",
@@ -2072,7 +2072,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-mcp-server-testkit"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-mcp-server-core",
@@ -2085,7 +2085,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-mcp-wire"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-time",
@@ -2099,7 +2099,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-memory-store"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-lease-testkit",
@@ -2120,7 +2120,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-model-catalog"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-sync",
@@ -2133,7 +2133,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-model-catalog-store"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-model-catalog",
@@ -2150,7 +2150,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-object-storage"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "object_store",
@@ -2160,7 +2160,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-observability"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "awaken-runtime-contract",
  "awaken-sync",
@@ -2182,7 +2182,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-outbound-http"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2199,7 +2199,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-package-image"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-container-contract",
@@ -2227,7 +2227,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-plugin-composition"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "awaken-executable-agent-contract",
  "awaken-ext-background-task",
@@ -2243,7 +2243,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-process-startup"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-acp-catalog",
@@ -2391,7 +2391,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-process-win32"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "awaken-sync",
  "process-wrap",
@@ -2402,7 +2402,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-protocol-a2a"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -2424,7 +2424,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-protocol-acp"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "agent-client-protocol",
  "async-trait",
@@ -2442,7 +2442,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-protocol-ag-ui"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -2459,7 +2459,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-protocol-ai-sdk"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -2476,7 +2476,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-protocol-awaken"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "awaken-agent-contract",
  "awaken-env-store",
@@ -2500,7 +2500,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-protocol-managed"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2582,7 +2582,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-protocol-managed-testkit"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -2620,7 +2620,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-protocol-mcp"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -2643,7 +2643,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-provider-genai"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -2687,7 +2687,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-reliability-testkit"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "awaken-sql-storage",
  "awaken-sync",
@@ -2699,7 +2699,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-resource-application"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -2723,7 +2723,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-resource-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2737,7 +2737,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-resource-persistence"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "awaken-file-store",
  "awaken-lease-testkit",
@@ -2759,7 +2759,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-resource-reclaimer"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-reliability-testkit",
@@ -2770,7 +2770,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-resource-store"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-reliability-testkit",
@@ -2789,7 +2789,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-resource-worker-http"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -2829,7 +2829,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-run-executor-a2a"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -2845,7 +2845,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-run-executor-acp"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-acp-catalog",
@@ -2878,7 +2878,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-runtime"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -2907,7 +2907,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-runtime-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -2928,7 +2928,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-runtime-examples"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2957,7 +2957,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-sandbox"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -2993,7 +2993,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-sandbox-container"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-channel",
@@ -3031,7 +3031,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-sandbox-control"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "serde",
@@ -3042,7 +3042,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-sandbox-control-transport"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-lease-contract",
@@ -3057,7 +3057,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-sandbox-kubernetes"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-channel",
@@ -3097,7 +3097,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-sandbox-local"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-channel",
@@ -3136,7 +3136,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-sandbox-memoryd"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-file-store",
@@ -3169,7 +3169,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-sandbox-policy-store"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-provisioning-contract",
@@ -3186,7 +3186,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-scenario-host"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-acp-catalog",
@@ -3310,7 +3310,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-sdk-server"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -3330,14 +3330,14 @@ dependencies = [
 
 [[package]]
 name = "awaken-service-auth-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "awaken-service-lifecycle"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "awaken-process-win32",
  "awaken-sync",
@@ -3348,7 +3348,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-session-application"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -3392,7 +3392,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-session-application-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -3409,7 +3409,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-session-configuration-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -3434,7 +3434,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-session-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -3457,7 +3457,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-session-dream-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-runtime-contract",
@@ -3469,7 +3469,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-session-environment"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-channel",
@@ -3499,7 +3499,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-session-environment-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-acp-contract",
@@ -3517,7 +3517,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-session-execution-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -3543,7 +3543,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-session-executor"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-acp-catalog",
@@ -3634,7 +3634,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-session-executor-testkit"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "awaken-deployment-config",
  "awaken-dispatch",
@@ -3655,7 +3655,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-session-mcp"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-acp-catalog",
@@ -3693,7 +3693,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-session-realization"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-channel",
@@ -3732,7 +3732,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-session-realization-driver"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -3757,7 +3757,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-session-run-delivery"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-nats",
  "async-trait",
@@ -3804,7 +3804,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-session-store"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -3840,7 +3840,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-session-types"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3849,7 +3849,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-skill-store"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-fs-durability",
@@ -3869,7 +3869,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-sql-storage"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "proptest",
  "sqlx",
@@ -3880,7 +3880,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-sqlite-pool"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "awaken-sync",
  "futures-core",
@@ -3896,7 +3896,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-store-conformance"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "awaken-agent-contract",
  "awaken-credential-contract",
@@ -3920,7 +3920,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-store-fs"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -3938,7 +3938,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-store-inmem"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -3951,7 +3951,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-store-postgres"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -3971,7 +3971,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-store-s3"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -4012,7 +4012,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-store-schema"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "awaken-reliability-testkit",
  "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
@@ -4023,7 +4023,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-store-sqlite"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -4044,11 +4044,11 @@ dependencies = [
 
 [[package]]
 name = "awaken-sync"
-version = "1.0.0"
+version = "1.0.1"
 
 [[package]]
 name = "awaken-tenancy"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -4058,7 +4058,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-time"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "proptest",
  "tokio",
@@ -4066,7 +4066,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-tool-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -4081,7 +4081,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-tool-pattern"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "glob-match",
  "regex",
@@ -4092,7 +4092,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-tool-relay"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-channel",
@@ -4124,7 +4124,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-web-policy-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -4134,7 +4134,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-webhook"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-outbound-http",
@@ -4153,7 +4153,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-work-store"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-environment-contract",
@@ -4181,7 +4181,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-worker"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-acp-catalog",
@@ -4244,7 +4244,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-worker-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-acp-contract",
@@ -4263,7 +4263,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-worker-fleet-kubernetes"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-container-contract",
@@ -4285,7 +4285,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-worker-registry"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -4308,7 +4308,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-worker-transport-security"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",

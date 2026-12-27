@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-agent-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "blake3",
@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-lease-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "awaken-time",
  "serde",
@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-mcp-wire"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-time",
@@ -76,14 +76,14 @@ dependencies = [
 
 [[package]]
 name = "awaken-time"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "awaken-tool-contract"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",

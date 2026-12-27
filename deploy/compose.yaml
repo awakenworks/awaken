@@ -1,6 +1,6 @@
 services:
   awaken:
-    image: ghcr.io/awakenworks/awaken:${AWAKEN_VERSION:-v1.0.0}
+    image: ghcr.io/awakenworks/awaken:${AWAKEN_VERSION:-v1.0.1}
     ports:
       - "8080:8080"
     volumes:
