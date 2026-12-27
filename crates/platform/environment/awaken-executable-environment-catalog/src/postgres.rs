@@ -210,6 +210,8 @@ impl CatalogCommandLog for PostgresCatalogCommandLog {
     }
 }
 
+const LOAD_RANGE_BATCH_LIMIT: i64 = 64;
+
 #[async_trait]
 impl ProjectionLog<CatalogCommand> for PostgresCatalogCommandLog {
     type Error = ExecutableEnvironmentRegistrationError;
@@ -229,30 +231,42 @@ impl ProjectionLog<CatalogCommand> for PostgresCatalogCommandLog {
         after: u64,
         through: u64,
     ) -> Result<Vec<Sequenced<CatalogCommand>>, ExecutableEnvironmentRegistrationError> {
-        let after = i64::try_from(after)
+        let mut cursor = i64::try_from(after)
             .map_err(|_| storage("executable Environment command sequence exceeds i64 storage"))?;
         let through = i64::try_from(through)
             .map_err(|_| storage("executable Environment high-water mark exceeds i64 storage"))?;
-        let rows: Vec<(i64, String, i64, String, String)> = sqlx::query_as(
-            "SELECT command_sequence, environment_id, lifecycle_revision, command_kind, command_json \
-             FROM executable_environment_command \
-             WHERE command_sequence > $1 AND command_sequence <= $2 \
-             ORDER BY command_sequence",
-        )
-        .bind(after)
-        .bind(through)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(storage)?;
-        rows.into_iter()
-            .map(|(sequence, id, revision, kind, encoded)| {
-                Ok(Sequenced {
+        let mut decoded = Vec::new();
+        while cursor < through {
+            let rows: Vec<(i64, String, i64, String, String)> = sqlx::query_as(
+                "SELECT command_sequence, environment_id, lifecycle_revision, command_kind, command_json \
+                 FROM executable_environment_command \
+                 WHERE command_sequence > $1 AND command_sequence <= $2 \
+                 ORDER BY command_sequence \
+                 LIMIT $3",
+            )
+            .bind(cursor)
+            .bind(through)
+            .bind(LOAD_RANGE_BATCH_LIMIT)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(storage)?;
+            if rows.is_empty() {
+                break;
+            }
+            let batch_len = rows.len();
+            for (sequence, id, revision, kind, encoded) in rows {
+                cursor = sequence;
+                decoded.push(Sequenced {
                     sequence: u64::try_from(sequence)
                         .map_err(|_| storage("negative executable Environment command sequence"))?,
                     command: CatalogCommand::decode(&id, revision, &kind, &encoded)?,
-                })
-            })
-            .collect()
+                });
+            }
+            if i64::try_from(batch_len).unwrap_or(i64::MAX) < LOAD_RANGE_BATCH_LIMIT {
+                break;
+            }
+        }
+        Ok(decoded)
     }
 }
 
@@ -449,11 +463,12 @@ fn install_catalog(
     target: &Arc<ExecutableEnvironmentCatalog>,
     refreshed: &Arc<ExecutableEnvironmentCatalog>,
 ) -> Result<(), ExecutableEnvironmentRegistrationError> {
-    let state = refreshed
+    let mut refreshed_state = refreshed
         .state
-        .read()
-        .map_err(|_| storage("refreshed executable Environment catalog lock poisoned"))?
-        .clone();
+        .write()
+        .map_err(|_| storage("refreshed executable Environment catalog lock poisoned"))?;
+    let state = std::mem::take(&mut *refreshed_state);
+    drop(refreshed_state);
     *target
         .state
         .write()

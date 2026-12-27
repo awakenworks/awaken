@@ -207,30 +207,46 @@ impl ProjectionLog<CatalogCommand> for PostgresCatalogCommandLog {
         after: u64,
         through: u64,
     ) -> Result<Vec<Sequenced<CatalogCommand>>, ExecutableAgentRegistrationError> {
-        let after = i64::try_from(after)
+        const LOAD_RANGE_BATCH_LIMIT: i64 = 64;
+        let mut cursor = i64::try_from(after)
             .map_err(|_| storage("executable Agent command sequence exceeds i64 storage"))?;
         let through = i64::try_from(through)
             .map_err(|_| storage("executable Agent high-water mark exceeds i64 storage"))?;
-        let rows: Vec<(i64, String, String, i64, String, String)> = sqlx::query_as(
-            "SELECT command_sequence, workspace_id, agent_id, lifecycle_revision, command_kind, command_json \
-             FROM executable_agent_command \
-             WHERE command_sequence > $1 AND command_sequence <= $2 \
-             ORDER BY command_sequence",
-        )
-        .bind(after)
-        .bind(through)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(storage)?;
-        rows.into_iter()
-            .map(|(sequence, workspace, agent, revision, kind, encoded)| {
-                Ok(Sequenced {
+        let mut out = Vec::new();
+        while cursor < through {
+            // Fetch bounded 64-row pages so sqlx's persistent per-connection
+            // `PgStream` `BytesMut` read buffer never balloons to tens of MiB
+            // when rehydrating thousands of historical Agent publications.
+            let rows: Vec<(i64, String, String, i64, String, String)> = sqlx::query_as(
+                "SELECT command_sequence, workspace_id, agent_id, lifecycle_revision, command_kind, command_json \
+                 FROM executable_agent_command \
+                 WHERE command_sequence > $1 AND command_sequence <= $2 \
+                 ORDER BY command_sequence \
+                 LIMIT $3",
+            )
+            .bind(cursor)
+            .bind(through)
+            .bind(LOAD_RANGE_BATCH_LIMIT)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(storage)?;
+            if rows.is_empty() {
+                break;
+            }
+            let batch_len = rows.len();
+            for (sequence, workspace, agent, revision, kind, encoded) in rows {
+                cursor = sequence;
+                out.push(Sequenced {
                     sequence: u64::try_from(sequence)
                         .map_err(|_| storage("negative executable Agent command sequence"))?,
                     command: CatalogCommand::decode(&workspace, &agent, revision, &kind, &encoded)?,
-                })
-            })
-            .collect()
+                });
+            }
+            if i64::try_from(batch_len).unwrap_or(i64::MAX) < LOAD_RANGE_BATCH_LIMIT {
+                break;
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -419,11 +435,12 @@ fn install_catalog(
     target: &Arc<ExecutableAgentCatalog>,
     refreshed: &Arc<ExecutableAgentCatalog>,
 ) -> Result<(), ExecutableAgentRegistrationError> {
-    let state = refreshed
-        .state
-        .read()
-        .map_err(|_| storage("refreshed executable Agent catalog lock poisoned"))?
-        .clone_for_projection_transaction();
+    let state = std::mem::take(
+        &mut *refreshed
+            .state
+            .write()
+            .map_err(|_| storage("refreshed executable Agent catalog lock poisoned"))?,
+    );
     *target
         .state
         .write()

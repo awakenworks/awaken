@@ -54,14 +54,99 @@ type FingerprintKey = (String, String);
 #[derive(Clone)]
 struct CurrentEntry {
     lifecycle_revision: u64,
-    registration: Option<ExecutableAgentRegistration>,
+    registration: Option<Arc<ExecutableAgentRegistration>>,
+}
+
+/// Compact historical registration kept in `CatalogState::revisions`.
+///
+/// Storing immutable historical snapshots and profiles as compact JSON
+/// (`Arc<str>`, shared across revisions with the same fingerprint) eliminates
+/// both the ~5x Rust DOM (`IndexMap`/`Vec`/`String`) heap expansion and the
+/// 3x deep-clone amplification during startup hydration and projection refresh.
+#[derive(Clone)]
+struct CompactRegistration {
+    workspace_id: String,
+    agent_id: String,
+    source_revision: u64,
+    published_at_unix_ms: Option<u64>,
+    publication_sequence: Option<u64>,
+    publication_order_verified: bool,
+    fingerprint: String,
+    snapshot_json: Arc<str>,
+    session_profile_json: Arc<str>,
+}
+
+impl CompactRegistration {
+    fn from_registration(
+        registration: &ExecutableAgentRegistration,
+        snapshot_json: Arc<str>,
+    ) -> Result<Self, ExecutableAgentRegistrationError> {
+        let session_profile_json: Arc<str> = serde_json::to_string(&registration.session_profile)
+            .map_err(|error| {
+                ExecutableAgentRegistrationError::Storage(format!(
+                    "encode executable Agent session profile: {error}"
+                ))
+            })?
+            .into();
+        Ok(Self {
+            workspace_id: registration.workspace_id.clone(),
+            agent_id: registration.agent_id.clone(),
+            source_revision: registration.source_revision,
+            published_at_unix_ms: registration.published_at_unix_ms,
+            publication_sequence: registration.publication_sequence,
+            publication_order_verified: registration.publication_order_verified,
+            fingerprint: registration.snapshot.fingerprint.0.clone(),
+            snapshot_json,
+            session_profile_json,
+        })
+    }
+
+    fn decode(&self) -> Result<ExecutableAgentRegistration, ExecutableAgentRegistrationError> {
+        let snapshot: ExecutableAgentSnapshot = decode_snapshot_json(&self.snapshot_json)?;
+        let session_profile: ExecutableAgentSessionProfile =
+            serde_json::from_str(&self.session_profile_json).map_err(|error| {
+                ExecutableAgentRegistrationError::Storage(format!(
+                    "decode executable Agent session profile: {error}"
+                ))
+            })?;
+        Ok(ExecutableAgentRegistration {
+            workspace_id: self.workspace_id.clone(),
+            agent_id: self.agent_id.clone(),
+            source_revision: self.source_revision,
+            published_at_unix_ms: self.published_at_unix_ms,
+            publication_sequence: self.publication_sequence,
+            publication_order_verified: self.publication_order_verified,
+            snapshot,
+            session_profile,
+        })
+    }
+}
+
+fn encode_snapshot_json(
+    snapshot: &ExecutableAgentSnapshot,
+) -> Result<String, ExecutableAgentRegistrationError> {
+    serde_json::to_string(snapshot).map_err(|error| {
+        ExecutableAgentRegistrationError::Storage(format!(
+            "encode executable Agent snapshot: {error}"
+        ))
+    })
+}
+
+fn decode_snapshot_json(
+    encoded: &str,
+) -> Result<ExecutableAgentSnapshot, ExecutableAgentRegistrationError> {
+    serde_json::from_str(encoded).map_err(|error| {
+        ExecutableAgentRegistrationError::Storage(format!(
+            "decode executable Agent snapshot: {error}"
+        ))
+    })
 }
 
 #[derive(Default)]
 struct CatalogState {
     current: BTreeMap<AgentKey, CurrentEntry>,
-    revisions: BTreeMap<RevisionKey, ExecutableAgentRegistration>,
-    fingerprints: BTreeMap<FingerprintKey, ExecutableAgentSnapshot>,
+    revisions: BTreeMap<RevisionKey, Arc<CompactRegistration>>,
+    fingerprints: BTreeMap<FingerprintKey, Arc<str>>,
     /// Replay provenance for legacy registrations amended by a later command.
     time_amendments: BTreeSet<RevisionKey>,
 }
@@ -324,11 +409,12 @@ impl ExecutableAgentCatalog {
         workspace_id: &str,
         fingerprint: &str,
     ) -> Result<Option<ExecutableAgentSnapshot>, ExecutableAgentRegistrationError> {
-        Ok(self
+        let encoded = self
             .read_state()?
             .fingerprints
             .get(&(workspace_id.to_owned(), fingerprint.to_owned()))
-            .cloned())
+            .cloned();
+        encoded.as_deref().map(decode_snapshot_json).transpose()
     }
 
     fn try_current(
@@ -340,7 +426,7 @@ impl ExecutableAgentCatalog {
             .read_state()?
             .current
             .get(&(workspace_id.to_owned(), agent_id.to_owned()))
-            .and_then(|entry| entry.registration.clone()))
+            .and_then(|entry| entry.registration.as_deref().cloned()))
     }
 
     fn try_at_revision(
@@ -349,15 +435,28 @@ impl ExecutableAgentCatalog {
         agent_id: &str,
         source_revision: u64,
     ) -> Result<Option<ExecutableAgentRegistration>, ExecutableAgentRegistrationError> {
-        Ok(self
-            .read_state()?
+        let state = self.read_state()?;
+        if let Some(entry) = state
+            .current
+            .get(&(workspace_id.to_owned(), agent_id.to_owned()))
+            && let Some(current) = entry.registration.as_deref()
+            && current.source_revision == source_revision
+        {
+            return Ok(Some(current.clone()));
+        }
+        let compact = state
             .revisions
             .get(&(
                 workspace_id.to_owned(),
                 agent_id.to_owned(),
                 source_revision,
             ))
-            .cloned())
+            .cloned();
+        drop(state);
+        compact
+            .as_deref()
+            .map(CompactRegistration::decode)
+            .transpose()
     }
 
     fn register_locked(
@@ -370,8 +469,9 @@ impl ExecutableAgentCatalog {
             registration.agent_id.clone(),
             registration.source_revision,
         );
-        if let Some(existing) = state.revisions.get(&revision_key) {
-            if existing == &registration {
+        if let Some(existing_compact) = state.revisions.get(&revision_key) {
+            let existing = existing_compact.decode()?;
+            if existing == registration {
                 return Ok(ExecutableAgentRegistrationOutcome::AlreadyRegistered);
             }
             let mut enriched = existing.clone();
@@ -412,18 +512,30 @@ impl ExecutableAgentCatalog {
             registration.workspace_id.clone(),
             registration.snapshot.fingerprint.0.clone(),
         );
-        if let Some(existing) = state.fingerprints.get(&fingerprint_key)
-            && existing != &registration.snapshot
-        {
-            return Err(ExecutableAgentRegistrationError::Conflict(format!(
-                "Workspace `{}` fingerprint `{}` names different snapshots",
-                registration.workspace_id, registration.snapshot.fingerprint.0
-            )));
-        }
-        state
-            .fingerprints
-            .insert(fingerprint_key, registration.snapshot.clone());
-        state.revisions.insert(revision_key, registration.clone());
+        let incoming_snapshot_json = encode_snapshot_json(&registration.snapshot)?;
+        let shared_snapshot_json =
+            if let Some(existing_json) = state.fingerprints.get(&fingerprint_key) {
+                if existing_json.as_ref() != incoming_snapshot_json.as_str()
+                    && decode_snapshot_json(existing_json)? != registration.snapshot
+                {
+                    return Err(ExecutableAgentRegistrationError::Conflict(format!(
+                        "Workspace `{}` fingerprint `{}` names different snapshots",
+                        registration.workspace_id, registration.snapshot.fingerprint.0
+                    )));
+                }
+                Arc::clone(existing_json)
+            } else {
+                let shared: Arc<str> = incoming_snapshot_json.into();
+                state
+                    .fingerprints
+                    .insert(fingerprint_key, Arc::clone(&shared));
+                shared
+            };
+        let compact = Arc::new(CompactRegistration::from_registration(
+            &registration,
+            shared_snapshot_json,
+        )?);
+        state.revisions.insert(revision_key, compact);
 
         let key = (
             registration.workspace_id.clone(),
@@ -439,7 +551,7 @@ impl ExecutableAgentCatalog {
                     key,
                     CurrentEntry {
                         lifecycle_revision: registration.source_revision,
-                        registration: Some(registration),
+                        registration: Some(Arc::new(registration)),
                     },
                 );
                 Ok(ExecutableAgentRegistrationOutcome::RegisteredCurrent)
@@ -462,28 +574,30 @@ impl ExecutableAgentCatalog {
             evidence.agent_id.clone(),
             evidence.source_revision,
         );
-        let registration = state.revisions.get_mut(&key).ok_or_else(|| {
+        let existing = state.revisions.get(&key).ok_or_else(|| {
             ExecutableAgentRegistrationError::Conflict(
                 "publication time names an absent registration".into(),
             )
         })?;
         if evidence.publication_sequence == 0
-            || registration.snapshot.fingerprint.0 != evidence.fingerprint
-            || registration
+            || existing.fingerprint != evidence.fingerprint
+            || existing
                 .published_at_unix_ms
                 .is_some_and(|known| known != evidence.published_at_unix_ms)
-            || registration
+            || existing
                 .publication_sequence
                 .is_some_and(|known| known != evidence.publication_sequence)
-            || (registration.publication_order_verified && !evidence.publication_order_verified)
+            || (existing.publication_order_verified && !evidence.publication_order_verified)
         {
             return Err(ExecutableAgentRegistrationError::Conflict(
                 "publication time conflicts with the exact registration".into(),
             ));
         }
-        registration.published_at_unix_ms = Some(evidence.published_at_unix_ms);
-        registration.publication_sequence = Some(evidence.publication_sequence);
-        registration.publication_order_verified = evidence.publication_order_verified;
+        let mut updated = (**existing).clone();
+        updated.published_at_unix_ms = Some(evidence.published_at_unix_ms);
+        updated.publication_sequence = Some(evidence.publication_sequence);
+        updated.publication_order_verified = evidence.publication_order_verified;
+        state.revisions.insert(key.clone(), Arc::new(updated));
         state.time_amendments.insert(key);
         if let Some(current) = state
             .current
@@ -491,6 +605,7 @@ impl ExecutableAgentCatalog {
             && let Some(registered) = current.registration.as_mut()
             && registered.source_revision == evidence.source_revision
         {
+            let registered = Arc::make_mut(registered);
             registered.published_at_unix_ms = Some(evidence.published_at_unix_ms);
             registered.publication_sequence = Some(evidence.publication_sequence);
             registered.publication_order_verified = evidence.publication_order_verified;
@@ -598,7 +713,7 @@ impl ExecutableAgentInventorySource for ExecutableAgentCatalog {
             .iter()
             .filter_map(|((workspace, _), entry)| {
                 (workspace == workspace_id)
-                    .then(|| entry.registration.clone())
+                    .then(|| entry.registration.as_deref().cloned())
                     .flatten()
             })
             .collect::<Vec<_>>();
@@ -614,18 +729,19 @@ impl ExecutableAgentInventorySource for ExecutableAgentCatalog {
         let projector = self
             .model_reference_projector
             .get_or_init(|| Arc::new(CanonicalPublishedModelReferenceProjector));
+        let decoded_revisions = state
+            .revisions
+            .iter()
+            .filter(|((workspace, _, _), _)| workspace == workspace_id)
+            .map(|(_, registration)| registration.decode())
+            .collect::<Result<Vec<_>, _>>()?;
         project_current_model_publications(
             state.current.iter().filter_map(|((workspace, _), entry)| {
                 (workspace == workspace_id)
-                    .then_some(entry.registration.as_ref())
+                    .then_some(entry.registration.as_deref())
                     .flatten()
             }),
-            state
-                .revisions
-                .iter()
-                .filter_map(|((workspace, _, _), registration)| {
-                    (workspace == workspace_id).then_some(registration)
-                }),
+            decoded_revisions.iter(),
             projector.as_ref(),
         )
     }
@@ -690,7 +806,7 @@ impl ReferenceIndexedExecutableAgentRegistrar {
                     ResourceReferenceKind::AgentBinding,
                     &agent_holder(&workspace_id, &agent_id),
                     registration
-                        .as_ref()
+                        .as_deref()
                         .map_or_else(Vec::new, agent_reference_records),
                 )
                 .await
@@ -1555,5 +1671,78 @@ mod tests {
             4,
             "W5"
         );
+    }
+
+    #[tokio::test]
+    async fn compact_catalog_shares_fingerprints_and_projection_clones_without_deep_copy() {
+        let catalog = Arc::new(ExecutableAgentCatalog::new());
+        let registrar = LocalExecutableAgentRegistrar::new(catalog.clone());
+
+        // Register two revisions and verify each revision shares its single Arc<str>
+        // snapshot JSON allocation with the fingerprint index (eliminating duplicate DOM copies).
+        let r1 = registration(1, "fp-1");
+        let r2 = registration(2, "fp-2");
+        registrar.register(r1.clone()).await.unwrap();
+        registrar.register(r2.clone()).await.unwrap();
+
+        let state = catalog.read_state().unwrap();
+        let fp1_arc = state
+            .fingerprints
+            .get(&("workspace-a".to_owned(), "fp-1".to_owned()))
+            .expect("fingerprint 1 entry");
+        let fp2_arc = state
+            .fingerprints
+            .get(&("workspace-a".to_owned(), "fp-2".to_owned()))
+            .expect("fingerprint 2 entry");
+        let rev1 = state
+            .revisions
+            .get(&("workspace-a".to_owned(), "agent-a".to_owned(), 1))
+            .expect("rev 1");
+        let rev2 = state
+            .revisions
+            .get(&("workspace-a".to_owned(), "agent-a".to_owned(), 2))
+            .expect("rev 2");
+        assert!(
+            Arc::ptr_eq(fp1_arc, &rev1.snapshot_json) && Arc::ptr_eq(fp2_arc, &rev2.snapshot_json),
+            "revisions and fingerprint index must share one Arc<str> snapshot JSON allocation"
+        );
+
+        let cloned = state.clone_for_projection_transaction();
+        let cloned_rev1 = cloned
+            .revisions
+            .get(&("workspace-a".to_owned(), "agent-a".to_owned(), 1))
+            .expect("cloned rev 1");
+        assert!(
+            Arc::ptr_eq(rev1, cloned_rev1),
+            "projection transaction clone must share Arc<CompactRegistration> without deep copy"
+        );
+        let cur_arc = state
+            .current
+            .get(&("workspace-a".to_owned(), "agent-a".to_owned()))
+            .and_then(|e| e.registration.as_ref())
+            .expect("current arc");
+        let cloned_cur_arc = cloned
+            .current
+            .get(&("workspace-a".to_owned(), "agent-a".to_owned()))
+            .and_then(|e| e.registration.as_ref())
+            .expect("cloned current arc");
+        assert!(
+            Arc::ptr_eq(cur_arc, cloned_cur_arc),
+            "projection transaction clone must share Arc<ExecutableAgentRegistration> for current"
+        );
+        drop(state);
+
+        // Lossless round-trip across hot current, historical decode, and exact fingerprint lookup.
+        assert_eq!(catalog.current("workspace-a", "agent-a"), Some(r2.clone()));
+        assert_eq!(
+            catalog.at_revision("workspace-a", "agent-a", 2),
+            Some(r2.clone())
+        );
+        assert_eq!(
+            catalog.at_revision("workspace-a", "agent-a", 1),
+            Some(r1.clone())
+        );
+        assert_eq!(catalog.exact("workspace-a", "fp-1"), Some(r1.snapshot));
+        assert_eq!(catalog.exact("workspace-a", "fp-2"), Some(r2.snapshot));
     }
 }

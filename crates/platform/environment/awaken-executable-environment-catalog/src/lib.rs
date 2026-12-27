@@ -33,13 +33,13 @@ pub use schema::executable_environment_catalog_bundle;
 #[derive(Clone)]
 struct CurrentEntry {
     lifecycle_revision: EnvironmentRevision,
-    registration: Option<ExecutableEnvironmentRegistration>,
+    registration: Option<Arc<ExecutableEnvironmentRegistration>>,
 }
 
 #[derive(Clone, Default)]
 struct CatalogState {
     current: BTreeMap<String, CurrentEntry>,
-    revisions: BTreeMap<(String, EnvironmentRevision), ExecutableEnvironmentRegistration>,
+    revisions: BTreeMap<(String, EnvironmentRevision), Arc<ExecutableEnvironmentRegistration>>,
     default_environment: Option<DefaultEnvironmentSelection>,
 }
 
@@ -122,7 +122,7 @@ impl ExecutableEnvironmentCatalog {
             .read_state()?
             .current
             .get(environment_id)
-            .and_then(|entry| entry.registration.clone()))
+            .and_then(|entry| entry.registration.as_deref().cloned()))
     }
 
     fn try_current_all(
@@ -133,7 +133,7 @@ impl ExecutableEnvironmentCatalog {
             .read_state()?
             .current
             .values()
-            .filter_map(|entry| entry.registration.clone())
+            .filter_map(|entry| entry.registration.as_deref().cloned())
             .collect())
     }
 
@@ -147,30 +147,32 @@ impl ExecutableEnvironmentCatalog {
             .read_state()?
             .revisions
             .get(&(environment_id.to_string(), revision))
-            .cloned())
+            .map(|entry| (**entry).clone()))
     }
 
     /// Retain one immutable fact without granting current admission.
     fn retain_registration_locked(
         state: &mut CatalogState,
         registration: &ExecutableEnvironmentRegistration,
-    ) -> Result<bool, ExecutableEnvironmentRegistrationError> {
+    ) -> Result<Arc<ExecutableEnvironmentRegistration>, ExecutableEnvironmentRegistrationError>
+    {
         registration.validate()?;
         let key = (
             registration.definition.id.clone(),
             registration.definition.revision,
         );
         if let Some(existing) = state.revisions.get(&key) {
-            if existing != registration {
+            if existing.as_ref() != registration {
                 return Err(ExecutableEnvironmentRegistrationError::Conflict(format!(
                     "Environment `{}` revision {} already has fingerprint `{}`",
                     key.0, key.1.0, existing.fingerprint,
                 )));
             }
-            return Ok(false);
+            return Ok(Arc::clone(existing));
         }
-        state.revisions.insert(key, registration.clone());
-        Ok(true)
+        let shared = Arc::new(registration.clone());
+        state.revisions.insert(key, Arc::clone(&shared));
+        Ok(shared)
     }
 
     fn register_locked(
@@ -178,9 +180,9 @@ impl ExecutableEnvironmentCatalog {
         registration: ExecutableEnvironmentRegistration,
     ) -> Result<ExecutableEnvironmentRegistrationOutcome, ExecutableEnvironmentRegistrationError>
     {
-        Self::retain_registration_locked(state, &registration)?;
-        let id = registration.definition.id.clone();
-        let revision = registration.definition.revision;
+        let shared = Self::retain_registration_locked(state, &registration)?;
+        let id = shared.definition.id.clone();
+        let revision = shared.definition.revision;
         let advances = state
             .current
             .get(&id)
@@ -190,13 +192,13 @@ impl ExecutableEnvironmentCatalog {
                 id,
                 CurrentEntry {
                     lifecycle_revision: revision,
-                    registration: Some(registration),
+                    registration: Some(shared),
                 },
             );
             Ok(ExecutableEnvironmentRegistrationOutcome::RegisteredCurrent)
         } else if state.current.get(&id).is_some_and(|current| {
             current.lifecycle_revision == revision
-                && current.registration.as_ref() == Some(&registration)
+                && current.registration.as_deref() == Some(shared.as_ref())
         }) {
             Ok(ExecutableEnvironmentRegistrationOutcome::AlreadyRegistered)
         } else {
@@ -814,5 +816,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(catalog.default_environment_id(), "env_c", "D3 advance");
+    }
+
+    #[tokio::test]
+    async fn current_revisions_and_catalog_clones_share_arc_registrations() {
+        let catalog = Arc::new(ExecutableEnvironmentCatalog::new());
+        let registrar = LocalExecutableEnvironmentRegistrar::new(catalog.clone());
+        let r1 = registration(1, "env-one");
+        registrar.register(r1.clone()).await.unwrap();
+
+        let state = catalog.read_state().unwrap();
+        let cur = state
+            .current
+            .get("env-a")
+            .and_then(|e| e.registration.as_ref())
+            .expect("current");
+        let rev = state
+            .revisions
+            .get(&("env-a".to_owned(), EnvironmentRevision(1)))
+            .expect("rev 1");
+        assert!(
+            Arc::ptr_eq(cur, rev),
+            "current and revisions must share one Arc<ExecutableEnvironmentRegistration>"
+        );
+        let cloned = state.clone();
+        let cloned_rev = cloned
+            .revisions
+            .get(&("env-a".to_owned(), EnvironmentRevision(1)))
+            .expect("cloned rev 1");
+        assert!(
+            Arc::ptr_eq(rev, cloned_rev),
+            "CatalogState::clone must share Arc without deep copy"
+        );
     }
 }
