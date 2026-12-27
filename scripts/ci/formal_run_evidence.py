@@ -32,8 +32,12 @@ ROOT = Path(__file__).resolve().parents[2]
 # Schema 2 adds the plan selection and its digest to schema 1.
 RUN_SCHEMA_VERSION = 2
 FAILURE_KINDS = ("execution-failed", "resource-bound", "memory-bound")
-FORMAL_SCOPES = ("all", "kani", "tla")
-PARTIAL_FORMAL_SCOPES = ("kani", "tla")
+FORMAL_SCOPES = ("all", "kani", "tla", "tla-1", "tla-2")
+PARTIAL_FORMAL_SCOPES = ("kani", "tla", "tla-1", "tla-2")
+VALID_FORMAL_SCOPE_PARTITIONS = (
+    frozenset({"kani", "tla"}),
+    frozenset({"kani", "tla-1", "tla-2"}),
+)
 # The only selection a release accepts: every harness, nothing narrowed.
 FULL_SELECTION = {"tier": "full", "affected_base": None}
 
@@ -237,16 +241,16 @@ def merge_scoped_records(
     *,
     expected_commit: str | None = None,
 ) -> dict:
-    """Merge disjoint kani and tla scoped formal receipts into one complete receipt.
+    """Merge disjoint scoped formal receipts into one complete receipt.
 
-    Both scoped receipts must be completed strict runs bound to the exact same
-    source snapshot, toolchain contract, runner identity, selection, and Kani plan
-    digest. Fails closed on missing, duplicated, or mismatched scopes.
+    Accepts either a 2-way ``{kani, tla}`` or 3-way ``{kani, tla-1, tla-2}``
+    complete partition. Every scoped receipt must be a completed strict run
+    bound to the exact same source snapshot, toolchain contract, runner
+    identity, selection, and Kani plan digest. Fails closed on missing,
+    duplicated, mixed, or mismatched scopes.
     """
-    if len(records) != len(PARTIAL_FORMAL_SCOPES):
-        raise ValueError(
-            f"merging scoped formal evidence requires exactly {len(PARTIAL_FORMAL_SCOPES)} records (kani and tla)"
-        )
+    if not records:
+        raise ValueError("merging scoped formal evidence requires a complete formal scope partition")
     by_scope: dict[str, dict] = {}
     for record in records:
         if not isinstance(record, dict):
@@ -271,10 +275,25 @@ def merge_scoped_records(
             raise ValueError(f"formal {scope} evidence has no plan digest")
         by_scope[scope] = record
 
-    kani, tla = by_scope["kani"], by_scope["tla"]
-    for field in ("source", "proof_toolchain", "runner", "selection", "plan_digest"):
-        if kani.get(field) != tla.get(field):
-            raise ValueError(f"formal scoped evidence mismatch on {field} between kani and tla")
+    scope_set = frozenset(by_scope)
+    if scope_set not in VALID_FORMAL_SCOPE_PARTITIONS:
+        expected_desc = " or ".join(
+            "{" + ", ".join(sorted(partition)) + "}"
+            for partition in VALID_FORMAL_SCOPE_PARTITIONS
+        )
+        raise ValueError(
+            f"merging scoped formal evidence requires a complete partition ({expected_desc}), "
+            f"got {{{', '.join(sorted(scope_set))}}}"
+        )
+
+    kani = by_scope["kani"]
+    for other_scope in sorted(scope for scope in by_scope if scope != "kani"):
+        other = by_scope[other_scope]
+        for field in ("source", "proof_toolchain", "runner", "selection", "plan_digest"):
+            if kani.get(field) != other.get(field):
+                raise ValueError(
+                    f"formal scoped evidence mismatch on {field} between kani and {other_scope}"
+                )
 
     source = kani.get("source")
     if not isinstance(source, dict):
@@ -300,16 +319,16 @@ def merge_scoped_records(
         "run_id": str(uuid.uuid4()),
         "status": "passed",
         "strict": True,
-        "started_at_unix": min(kani["started_at_unix"], tla["started_at_unix"]),
-        "finished_at_unix": max(kani["finished_at_unix"], tla["finished_at_unix"]),
+        "started_at_unix": min(rec["started_at_unix"] for rec in by_scope.values()),
+        "finished_at_unix": max(rec["finished_at_unix"] for rec in by_scope.values()),
         "selection": dict(kani["selection"]),
         "source": dict(source),
         "proof_toolchain": dict(kani["proof_toolchain"]),
         "runner": dict(kani["runner"]),
         "plan_digest": kani["plan_digest"],
         "constituent_runs": {
-            "kani": kani["run_id"],
-            "tla": tla["run_id"],
+            scope: by_scope[scope]["run_id"]
+            for scope in sorted(by_scope)
         },
     }
 

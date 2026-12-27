@@ -29,7 +29,7 @@ full_gate=0
 record_full_gate=0
 original_arguments=("$@")
 usage() {
-  echo "usage: scripts/ci/check-all.sh [--group <name>|--groups <a,b,...>|--list-groups|--full-gate [--record]] [--formal-scope <all|kani|tla>] [--stage-receipt <path>]" >&2
+  echo "usage: scripts/ci/check-all.sh [--group <name>|--groups <a,b,...>|--list-groups|--full-gate [--record]] [--formal-scope <all|kani|tla|tla-1|tla-2>] [--stage-receipt <path>]" >&2
   exit 2
 }
 is_valid_group() {
@@ -84,9 +84,13 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     --formal-scope)
-      if [ "$formal_scope_seen" -ne 0 ] || [ "$#" -lt 2 ] || { [ "$2" != all ] && [ "$2" != kani ] && [ "$2" != tla ]; }; then
+      if [ "$formal_scope_seen" -ne 0 ] || [ "$#" -lt 2 ]; then
         usage
       fi
+      case "$2" in
+        all|kani|tla|tla-1|tla-2) ;;
+        *) usage ;;
+      esac
       formal_scope="$2"
       formal_scope_seen=1
       shift 2
@@ -408,6 +412,7 @@ run static "hook-glob generation" python3 scripts/ci/generate_hooks.py --check
 run static "test-orchestration self-test" python3 scripts/ci/check_test_orchestration.py --self-test
 run static "test-orchestration" python3 scripts/ci/check_test_orchestration.py
 run static "quality stage aggregator self-test" python3 scripts/ci/aggregate_quality_stages.py --self-test
+run static "TLA+ shard planner self-test" python3 scripts/ci/tla_shards.py --self-test
 run static "local fast-build env helper self-test" scripts/dev/fast-build-env.sh --self-test
 run static "affected Rust plan self-test" python3 scripts/ci/rust_test_plan.py --self-test
 run static "affected service plan self-test" python3 scripts/ci/service_test_plan.py --self-test
@@ -552,7 +557,7 @@ run contracts "managed-sdk-oracle" pnpm --filter @awaken/managed-sdk-oracle chec
 # harness that restates its callee's body, and a free symbol standing in for a
 # fact production computes -- against the justified registry and the debts
 # tagged on harnesses, which may not outnumber those at the merge-base.
-if [ "$formal_scope" != kani ]; then
+if [ "$formal_scope" != kani ] && [ "$formal_scope" != tla-2 ]; then
 run formal "proof-input-derivation" python3 scripts/ci/check_proof_input_derivation.py --require-complete --debt-ratchet
 fi
 # The Kani tier is the caller's: a pull request runs the pr tier, narrowed to

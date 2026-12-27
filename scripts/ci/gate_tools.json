@@ -45,6 +45,11 @@
       "reason": "CBMC writes whole-program GOTO binaries per harness. A short write truncates one, and the backend aborts with SIGABRT instead of reporting os error 28."
     },
     {
+      "stage": "formal-tla",
+      "gigabytes": 10,
+      "reason": "TLC state-space scratch files and TLA+ mutation artifacts, without CBMC whole-program GOTO binaries."
+    },
+    {
       "stage": "rust-full",
       "gigabytes": 30,
       "reason": "A full workspace build plus every test binary and the nextest archive."

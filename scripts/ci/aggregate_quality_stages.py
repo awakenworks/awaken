@@ -22,7 +22,8 @@ from pathlib import Path
 import formal_run_evidence
 
 ROOT = Path(__file__).resolve().parents[2]
-REQUIRED_FORMAL_SCOPES = frozenset(formal_run_evidence.PARTIAL_FORMAL_SCOPES)
+ALLOWED_FORMAL_SCOPES = frozenset(formal_run_evidence.PARTIAL_FORMAL_SCOPES)
+VALID_FORMAL_SCOPE_PARTITIONS = formal_run_evidence.VALID_FORMAL_SCOPE_PARTITIONS
 
 
 def canonical_groups(root: Path = ROOT) -> list[str]:
@@ -83,7 +84,7 @@ def validate_and_merge(
             raise ValueError(f"stage receipt has no groups: {receipt_path}")
         formal_scope = receipt.get("formal_scope")
         if formal_scope is not None:
-            if not isinstance(formal_scope, str) or formal_scope not in REQUIRED_FORMAL_SCOPES:
+            if not isinstance(formal_scope, str) or formal_scope not in ALLOWED_FORMAL_SCOPES:
                 raise ValueError(f"invalid formal_scope {formal_scope!r} in {receipt_path}")
             if stage_groups != ["formal"]:
                 raise ValueError(
@@ -142,8 +143,19 @@ def validate_and_merge(
             merged_rows.append({name: row.get(name, "") for name in fieldnames})
 
     if seen_formal_scopes:
-        missing_scopes = sorted(REQUIRED_FORMAL_SCOPES - set(seen_formal_scopes))
-        if missing_scopes:
+        seen_scope_set = frozenset(seen_formal_scopes)
+        if seen_scope_set not in VALID_FORMAL_SCOPE_PARTITIONS:
+            if "tla" in seen_scope_set and ({"tla-1", "tla-2"} & seen_scope_set):
+                raise ValueError(
+                    f"conflicting formal scopes: cannot mix unsharded 'tla' with sharded TLA+ scopes "
+                    f"({', '.join(sorted(seen_scope_set))})"
+                )
+            target_partition = (
+                frozenset({"kani", "tla-1", "tla-2"})
+                if ({"tla-1", "tla-2"} & seen_scope_set)
+                else frozenset({"kani", "tla"})
+            )
+            missing_scopes = sorted(target_partition - seen_scope_set)
             raise ValueError(f"incomplete formal scopes: missing {', '.join(missing_scopes)}")
         seen_groups["formal"] = seen_formal_scopes["kani"]
 
@@ -390,6 +402,50 @@ def self_test() -> None:
             raise AssertionError("S10 should fail when split formal omits --formal-scope-evidence")
         except ValueError as err:
             assert "--formal-scope-evidence" in str(err)
+
+        # S11: sharded 3-way split formal (kani + tla-1 + tla-2) passes and merges cleanly
+        r_tla1 = write_stage("formal-tla-1", ["formal"], formal_scope="tla-1", check_suffix="tla-1")
+        r_tla2 = write_stage("formal-tla-2", ["formal"], formal_scope="tla-2", check_suffix="tla-2")
+        ev_tla1 = write_scoped_formal("tla-1")
+        ev_tla2 = write_scoped_formal("tla-2")
+        merged_formal_3 = timings / "formal-run-merged-3.json"
+        summary = validate_and_merge(
+            [r1, r_kani, r_tla1, r_tla2, r3],
+            commit,
+            expected_groups,
+            merged,
+            merged_formal_3,
+            formal_scope_evidence_paths=[ev_kani, ev_tla1, ev_tla2],
+            root=root,
+            verify_formal_repository=False,
+        )
+        assert summary["checks"] == 6, summary
+        merged_doc_3 = json.loads(merged_formal_3.read_text(encoding="utf-8"))
+        assert merged_doc_3["status"] == "passed"
+        assert merged_doc_3["constituent_runs"] == {
+            "kani": "run-kani",
+            "tla-1": "run-tla-1",
+            "tla-2": "run-tla-2",
+        }
+
+        # S12: incomplete sharded formal (missing tla-2) or mixed tla + tla-1 fails
+        try:
+            validate_and_merge(
+                [r1, r_kani, r_tla1, r3], commit, expected_groups, merged, merged_formal_3,
+                formal_scope_evidence_paths=[ev_kani, ev_tla1], root=root, verify_formal_repository=False,
+            )
+            raise AssertionError("S12a should fail on missing tla-2")
+        except ValueError as err:
+            assert "incomplete formal scopes: missing tla-2" in str(err)
+
+        try:
+            validate_and_merge(
+                [r1, r_kani, r_tla, r_tla1, r3], commit, expected_groups, merged, merged_formal_3,
+                formal_scope_evidence_paths=[ev_kani, ev_tla, ev_tla1], root=root, verify_formal_repository=False,
+            )
+            raise AssertionError("S12b should fail on mixed tla and tla-1")
+        except ValueError as err:
+            assert "conflicting formal scopes" in str(err)
 
     print("aggregate_quality_stages self-test passed")
 

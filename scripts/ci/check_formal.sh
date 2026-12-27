@@ -31,13 +31,15 @@ awaken_append_repo_tools
 # the packages a change since <base> can alter (formal_plan.py). `full` (the
 # nightly run, and the only receipt a release accepts) runs every harness and
 # is never narrowed; a release must ask for it by name.
-formal_usage="usage: scripts/ci/check_formal.sh [--require-tools] [--tier pr|full] [--affected <base>] [--scope all|kani|tla]"
+formal_usage="usage: scripts/ci/check_formal.sh [--require-tools] [--tier pr|full] [--affected <base>] [--scope all|kani|tla|tla-1|tla-2]"
 require_tools=0
 formal_tier=pr
 formal_tier_seen=0
 formal_affected=""
 formal_scope=all
 formal_scope_seen=0
+tla_shard_index=1
+tla_shard_total=1
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --require-tools)
@@ -63,10 +65,28 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     --scope)
-      if [ "$formal_scope_seen" -ne 0 ] || [ "$#" -lt 2 ] || { [ "$2" != all ] && [ "$2" != kani ] && [ "$2" != tla ]; }; then
+      if [ "$formal_scope_seen" -ne 0 ] || [ "$#" -lt 2 ]; then
         echo "$formal_usage" >&2
         exit 2
       fi
+      case "$2" in
+        all|kani|tla)
+          tla_shard_index=1
+          tla_shard_total=1
+          ;;
+        tla-1)
+          tla_shard_index=1
+          tla_shard_total=2
+          ;;
+        tla-2)
+          tla_shard_index=2
+          tla_shard_total=2
+          ;;
+        *)
+          echo "$formal_usage" >&2
+          exit 2
+          ;;
+      esac
       formal_scope="$2"
       formal_scope_seen=1
       shift 2
@@ -199,7 +219,11 @@ fi
 # must stay the first physical step inside the receipt/EXIT lifecycle, so a
 # preflight failure retires a stale Passed like any other gate failure.
 python3 scripts/ci/gate_tools.py require --gate formal
-python3 scripts/ci/gate_tools.py disk --stage formal
+formal_disk_stage="formal"
+case "$formal_scope" in
+  tla|tla-1|tla-2) formal_disk_stage="formal-tla" ;;
+esac
+python3 scripts/ci/gate_tools.py disk --stage "$formal_disk_stage"
 
 # Resolve the existing TLC owner before expensive work. The real observation
 # mutation check below depends on this tool, not on Kani/TLAPS completion.
@@ -241,6 +265,7 @@ python3 scripts/ci/check_formal_coverage.py --require-complete \
   --require-guardrail G42 \
   --require-guardrail G43
 python3 scripts/ci/formal_budget.py --self-test
+python3 scripts/ci/tla_shards.py --self-test
 python3 scripts/ci/formal_ledger.py --self-test
 python3 scripts/ci/formal_plan.py --self-test
 python3 scripts/ci/formal_vacuity.py --self-test
@@ -283,7 +308,7 @@ if [ "${AWAKEN_ADMISSION_PHASE_MODE:-}" = 1 ]; then
   fi
 fi
 
-if [ "$formal_scope" != kani ]; then
+if [ "$formal_scope" != kani ] && [ "$formal_scope" != tla-2 ]; then
 # Every Rust witness below uses the existing required executor: the SAME
 # authored Cargo argv is listed and run, an empty whole-call selection fails,
 # and all named outcomes must pass without a skipped/ignored selected case.
@@ -523,7 +548,7 @@ AWAKEN_SESSION_EVIDENCE_DIR="$formal_artifact_dir/session-observations" \
   run_admitted_phase "$formal_phase_budget" scripts/ci/check-reliability.sh --session-observations
 fi
 
-if [ "$formal_scope" = tla ]; then
+if [ "$formal_scope" = tla ] || [ "$formal_scope" = tla-1 ] || [ "$formal_scope" = tla-2 ]; then
   :
 elif command -v cargo-kani >/dev/null 2>&1; then
   kani_verify_result=0
@@ -883,7 +908,7 @@ tlapm_bin="${TLAPM_BIN:-}"
 if [ -z "$tlapm_bin" ] && command -v tlapm >/dev/null 2>&1; then
   tlapm_bin="$(command -v tlapm)"
 fi
-if [ "$formal_scope" = kani ]; then
+if [ "$formal_scope" = kani ] || [ "$formal_scope" = tla-2 ]; then
   :
 elif [ -n "$tlapm_bin" ] && [ -x "$tlapm_bin" ]; then
   actual_tlapm_version="$("$tlapm_bin" --version)"
@@ -1070,6 +1095,20 @@ tlc_run_queue() {
   local -a heavy=() order=() running=() alive=() verdict=() passed=()
   local -A reused=()
   [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || { echo "AWAKEN_TLC_JOBS must be a positive integer, got $jobs" >&2; exit 2; }
+  if [ "${tla_shard_total:-1}" -gt 1 ]; then
+    local -a shard_indices=() filtered_queue=()
+    local total_models="${#tlc_queue[@]}"
+    mapfile -t shard_indices < <(
+      printf '%s\n' "${tlc_queue[@]}" | python3 scripts/ci/tla_shards.py select \
+        --shard "${tla_shard_index:-1}" --total "${tla_shard_total:-1}" \
+        --weights formal/tla/tlc_weights.json
+    )
+    for index in "${shard_indices[@]}"; do
+      filtered_queue+=("${tlc_queue[$index]}")
+    done
+    echo "TLC shard ${tla_shard_index:-1}/${tla_shard_total:-1}: selected ${#filtered_queue[@]}/$total_models models"
+    tlc_queue=("${filtered_queue[@]}")
+  fi
   mkdir -p "$directory"
   if [ "$formal_tier" = pr ] && [ "${AWAKEN_TLC_VERDICTS:-1}" != 0 ]; then
     mapfile -t verdict < <(printf '%s\n' "${tlc_queue[@]}" | python3 scripts/ci/tlc_verdicts.py plan \
@@ -1090,8 +1129,10 @@ tlc_run_queue() {
     elif [[ "${tlc_queue[$index]}" == "run_with_deadline "* ]]; then
       (
         set +e
+        model_started=$SECONDS
         eval "${tlc_queue[$index]}" > "$directory/$index.log" 2>&1
         printf '%s\n' "$?" > "$directory/$index.status"
+        printf '%s\n' "$((SECONDS - model_started))" > "$directory/$index.secs"
       )
     elif [[ "${tlc_queue[$index]}" == *" -workers "* ]]; then
       heavy+=("$index")
@@ -1108,8 +1149,10 @@ tlc_run_queue() {
     (
       set +e
       for index in "${heavy[@]}"; do
+        model_started=$SECONDS
         eval "${tlc_queue[$index]}" > "$directory/$index.log" 2>&1
         printf '%s\n' "$?" > "$directory/$index.status"
+        printf '%s\n' "$((SECONDS - model_started))" > "$directory/$index.secs"
       done
     ) &
     jobs=$((jobs - 1))
@@ -1123,15 +1166,26 @@ tlc_run_queue() {
     done
     (
       set +e
+      model_started=$SECONDS
       eval "${tlc_queue[$index]}" > "$directory/$index.log" 2>&1
       printf '%s\n' "$?" > "$directory/$index.status"
+      printf '%s\n' "$((SECONDS - model_started))" > "$directory/$index.secs"
     ) &
     running+=("$!")
   done
   wait
+  local timing_report="target/test-timings/formal-tlc-timings-${formal_scope:-all}.json"
+  local timing_tsv="$directory/timings.tsv"
+  : > "$timing_tsv"
   for index in "${!tlc_queue[@]}"; do
     cat "$directory/$index.log"
     status="$(cat "$directory/$index.status" 2>/dev/null || echo 1)"
+    if [ -r "$directory/$index.secs" ]; then
+      local model_cfg model_secs
+      model_cfg="$(printf '%s' "${tlc_queue[$index]}" | grep -oE 'formal/tla/[A-Za-z0-9_.-]+\.cfg' | head -1 || true)"
+      model_secs="$(cat "$directory/$index.secs" 2>/dev/null || echo 0)"
+      [ -z "$model_cfg" ] || printf '%s\t%s\t%s\n' "$model_cfg" "$model_secs" "$status" >> "$timing_tsv"
+    fi
     if [ "$status" != 0 ] && [ "$first" = 0 ]; then
       first="$status"; failed="${tlc_queue[$index]}"
     elif [ "$status" = 0 ] && [ -z "${reused[$index]:-}" ] && [ -n "${verdict[$index]:-}" ]; then
@@ -1139,6 +1193,14 @@ tlc_run_queue() {
       [ "$key" = - ] || passed+=("$key $config")
     fi
   done
+  if [ -s "$timing_tsv" ]; then
+    python3 scripts/ci/tla_shards.py write-timings \
+      --tsv "$timing_tsv" \
+      --output "$timing_report" \
+      --scope "${formal_scope:-all}" \
+      --shard "${tla_shard_index:-1}" \
+      --total "${tla_shard_total:-1}" || true
+  fi
   if [ "${#verdict[@]}" -gt 0 ]; then
     echo "TLC: ${#tlc_queue[@]} models, ${#reused[@]} reused from recorded passes, $((${#tlc_queue[@]} - ${#reused[@]})) checked"
     [ "${#passed[@]}" -eq 0 ] || printf '%s\n' "${passed[@]}" | python3 scripts/ci/tlc_verdicts.py record || true
@@ -1347,8 +1409,10 @@ elif [ "$tlc_available" -eq 1 ]; then
   tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/eval-evidence" \
     -config formal/tla/EvalEvidence.cfg formal/tla/EvalEvidence.tla
-  run_required_rust_tests -p awaken-eval --lib \
-    outcome_judge::tests::eval_evidence_decision_table_cross_checks_frozen_complete_model --locked -- --exact
+  if [ "$formal_scope" != tla-2 ]; then
+    run_required_rust_tests -p awaken-eval --lib \
+      outcome_judge::tests::eval_evidence_decision_table_cross_checks_frozen_complete_model --locked -- --exact
+  fi
   tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \
     -metadir "$tlc_state_root/webhook-outbox" \
     -config formal/tla/WebhookOutbox.cfg formal/tla/WebhookOutbox.tla
@@ -1665,6 +1729,7 @@ elif [ "$tlc_available" -eq 1 ]; then
     [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || { echo "AWAKEN_TLC_JOBS must be a positive integer, got $jobs" >&2; exit 2; }
     printf '%s\n' "$jobs"
   }
+  if [ "$formal_scope" != tla-2 ]; then
   tlc_aux_jobs="$(tlc_auxiliary_jobs)"
   if [ "$formal_tier" = full ]; then
     tlc_mutation_queue=()
@@ -1794,6 +1859,7 @@ elif [ "$tlc_available" -eq 1 ]; then
     formal_failure_subject="$trace_failed"
     echo "TLC trace refinement failed (exit $trace_first): $trace_failed" >&2
     exit "$trace_first"
+  fi
   fi
 else
   echo "skipped TLC: set TLA2TOOLS_JAR and install Java 11+"

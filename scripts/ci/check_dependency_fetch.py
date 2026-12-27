@@ -70,7 +70,8 @@ def workflow_errors(text: str) -> list[str]:
     stage_jobs = (
         "quality_core",
         "quality_formal_kani",
-        "quality_formal_tla",
+        "quality_formal_tla_1",
+        "quality_formal_tla_2",
         "quality_cluster",
         "quality_frontend",
         "quality_e2e",
@@ -89,10 +90,10 @@ def workflow_errors(text: str) -> list[str]:
         if not re.search(r"(?m)^  " + name + r":\n(?:    #[^\n]*\n)*    needs: dependency_fetch\n", text):
             errors.append(f"{name} must wait for cold dependency verification")
     if not re.search(
-        r"(?m)^  quality_gate_aggregate:\n(?:    #[^\n]*\n)*    needs: \[quality_core, quality_formal_kani, quality_formal_tla, quality_cluster, quality_frontend, quality_e2e\]\n",
+        r"(?m)^  quality_gate_aggregate:\n(?:    #[^\n]*\n)*    needs: \[quality_core, quality_formal_kani, quality_formal_tla_1, quality_formal_tla_2, quality_cluster, quality_frontend, quality_e2e\]\n",
         text,
     ):
-        errors.append("quality_gate_aggregate must wait for all six disjoint quality stages")
+        errors.append("quality_gate_aggregate must wait for all seven disjoint quality stages")
     return errors
 
 

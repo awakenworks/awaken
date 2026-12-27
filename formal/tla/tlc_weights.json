@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "description": "Measured TLC model wall-clock weights (seconds) for LPT bin-packing across TLA+ CI shards. Refresh from CI formal-tlc-timings-*.json via `python3 scripts/ci/tla_shards.py update-weights`.",
+  "shard_1_fixed_overhead_seconds": 1100,
+  "default_heavy_seconds": 180,
+  "default_light_seconds": 10,
+  "models": {
+    "formal/tla/SessionRunProtocol.cfg": 1459,
+    "formal/tla/ManagedCredentialRollout.cfg": 640,
+    "formal/tla/SessionRealizationMutex.cfg": 300,
+    "formal/tla/RuntimeImplementation.cfg": 141,
+    "formal/tla/SessionExecutionReplacement.cfg": 129,
+    "formal/tla/SessionDeletion.cfg": 122,
+    "formal/tla/SessionRunStopEvidence.cfg": 111,
+    "formal/tla/ManagedProjectionPublish.cfg": 79,
+    "formal/tla/StoreHistory.cfg": 75,
+    "formal/tla/SessionExecutionBinding.cfg": 61,
+    "formal/tla/S3Publication.cfg": 47,
+    "formal/tla/SessionHistoryStorage.cfg": 36,
+    "formal/tla/K8sProcessObservation.cfg": 32,
+    "formal/tla/RemoteWorkerProtocol.cfg": 24,
+    "formal/tla/SessionRunBudgetAdmission.cfg": 15
+  }
+}

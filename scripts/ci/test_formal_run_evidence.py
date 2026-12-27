@@ -1287,17 +1287,21 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "clean release source"):
             validate_record(passed, windows, 110)
 
-    def test_scoped_formal_evidence_requires_both_kani_and_tla_and_merges_cleanly(self):
-        # S1 partial kani or tla record alone is rejected by validate_record.
-        # S2 merging complete kani + tla records bound to the same commit produces
-        #    a canonical full-scope record that passes validate_record.
-        # S3 missing/duplicate scope, mismatched source/selection/toolchain, or
+    def test_scoped_formal_evidence_requires_complete_partition_and_merges_cleanly(self):
+        # S1 partial kani, tla, tla-1, or tla-2 record alone is rejected by validate_record.
+        # S2 merging complete {kani, tla} OR {kani, tla-1, tla-2} bound to the same commit
+        #    produces a canonical full-scope record that passes validate_record.
+        # S3 missing/duplicate/mixed scope, mismatched source/selection/toolchain, or
         #    non-passed/non-strict record is rejected by merge_scoped_records.
         kani = finish_record(begin_record(self.root, True, 100, FULL_SELECTION, scope="kani"), self.root, False, 140)
         tla = finish_record(begin_record(self.root, True, 110, FULL_SELECTION, scope="tla"), self.root, False, 150)
+        tla1 = finish_record(begin_record(self.root, True, 105, FULL_SELECTION, scope="tla-1"), self.root, False, 145)
+        tla2 = finish_record(begin_record(self.root, True, 115, FULL_SELECTION, scope="tla-2"), self.root, False, 155)
         self.assertEqual(kani["scope"], "kani")
         self.assertEqual(tla["scope"], "tla")
-        for partial in (kani, tla):
+        self.assertEqual(tla1["scope"], "tla-1")
+        self.assertEqual(tla2["scope"], "tla-2")
+        for partial in (kani, tla, tla1, tla2):
             with self.assertRaisesRegex(ValueError, "partial scope"):
                 validate_record(partial, self.root, 160)
 
@@ -1308,8 +1312,22 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(merged["constituent_runs"], {"kani": kani["run_id"], "tla": tla["run_id"]})
         validate_record(merged, self.root, 160)
 
-        with self.assertRaisesRegex(ValueError, "exactly 2 records"):
+        merged_sharded = merge_scoped_records([kani, tla1, tla2], self.root)
+        self.assertNotIn("scope", merged_sharded)
+        self.assertEqual(merged_sharded["started_at_unix"], 100)
+        self.assertEqual(merged_sharded["finished_at_unix"], 155)
+        self.assertEqual(
+            merged_sharded["constituent_runs"],
+            {"kani": kani["run_id"], "tla-1": tla1["run_id"], "tla-2": tla2["run_id"]},
+        )
+        validate_record(merged_sharded, self.root, 160)
+
+        with self.assertRaisesRegex(ValueError, "complete partition"):
             merge_scoped_records([kani], self.root)
+        with self.assertRaisesRegex(ValueError, "complete partition"):
+            merge_scoped_records([kani, tla1], self.root)
+        with self.assertRaisesRegex(ValueError, "complete partition"):
+            merge_scoped_records([kani, tla, tla1], self.root)
         with self.assertRaisesRegex(ValueError, "duplicate formal scope"):
             merge_scoped_records([kani, kani], self.root)
         with self.assertRaisesRegex(ValueError, "mismatch on selection"):
@@ -1318,6 +1336,12 @@ class EvidenceTests(unittest.TestCase):
                 self.root, False, 150,
             )
             merge_scoped_records([kani, pr_tla], self.root)
+        with self.assertRaisesRegex(ValueError, "mismatch on selection"):
+            pr_tla2 = finish_record(
+                begin_record(self.root, True, 115, {"tier": "pr", "affected_base": None}, scope="tla-2"),
+                self.root, False, 155,
+            )
+            merge_scoped_records([kani, tla1, pr_tla2], self.root)
         with self.assertRaisesRegex(ValueError, "commit mismatch"):
             merge_scoped_records([kani, tla], self.root, expected_commit="0" * 40)
         with self.assertRaisesRegex(ValueError, "not a completed strict run"):

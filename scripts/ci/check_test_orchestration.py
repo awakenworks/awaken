@@ -455,7 +455,8 @@ def workflow_gate_errors(workflows: dict[str, str]) -> list[str]:
     stage_defs = (
         ("quality_core", "static,docs,rust,api,contracts,reliability", None, "target/test-timings/stage-core.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate]"),
         ("quality_formal_kani", "formal", "kani", "target/test-timings/stage-formal-kani.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate, awaken-heavy]"),
-        ("quality_formal_tla", "formal", "tla", "target/test-timings/stage-formal-tla.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate, awaken-heavy]"),
+        ("quality_formal_tla_1", "formal", "tla-1", "target/test-timings/stage-formal-tla-1.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate]"),
+        ("quality_formal_tla_2", "formal", "tla-2", "target/test-timings/stage-formal-tla-2.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate]"),
         ("quality_cluster", "postgres,kubernetes,k3d", None, "target/test-timings/stage-cluster.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate, awaken-heavy]"),
         ("quality_frontend", "frontend,sandbox", None, "target/test-timings/stage-frontend.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate]"),
         ("quality_e2e", "e2e", None, "target/test-timings/stage-e2e.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate]"),
@@ -534,10 +535,10 @@ def workflow_gate_errors(workflows: dict[str, str]) -> list[str]:
                 errors.append(f"{stage_name} must bind scoped formal evidence: {expected_evidence}")
         else:
             covered_groups.extend(expected_groups_csv.split(","))
-    if sorted(covered_formal_scopes) == ["kani", "tla"]:
+    if sorted(covered_formal_scopes) == ["kani", "tla-1", "tla-2"]:
         covered_groups.append("formal")
     else:
-        errors.append("quality workflow must cover both kani and tla formal scopes once")
+        errors.append("quality workflow must cover kani, tla-1, and tla-2 formal scopes once")
     expected_canonical = [
         "static", "docs", "rust", "api", "contracts", "formal",
         "reliability", "postgres", "kubernetes", "k3d", "frontend", "e2e", "sandbox",
@@ -558,7 +559,8 @@ def workflow_gate_errors(workflows: dict[str, str]) -> list[str]:
             "--merged-timings target/test-timings/check-all.tsv",
             "--formal-evidence target/test-timings/formal-run.json",
             "--formal-scope-evidence target/test-timings/formal-run-kani.json",
-            "--formal-scope-evidence target/test-timings/formal-run-tla.json",
+            "--formal-scope-evidence target/test-timings/formal-run-tla-1.json",
+            "--formal-scope-evidence target/test-timings/formal-run-tla-2.json",
             "--record-freshness",
         ):
             if marker not in full_body:
@@ -1839,7 +1841,8 @@ def self_test() -> None:
         quality.replace("awaken-heavy", "awaken-wsl2", 1),
         quality.replace("run: scripts/ci/check-all.sh --groups formal --formal-scope kani", "run: scripts/ci/check-all.sh --groups formal --formal-scope kani || true", 1),
         quality.replace("  quality_formal_kani:", "  quality_formal_kani:\n    if: false", 1),
-        quality.replace("  quality_formal_tla:", "  quality_formal_tla:\n    if: false", 1),
+        quality.replace("  quality_formal_tla_1:", "  quality_formal_tla_1:\n    if: false", 1),
+        quality.replace("  quality_formal_tla_2:", "  quality_formal_tla_2:\n    if: false", 1),
         quality.replace("  quality_gate_aggregate:", "  quality_gate_aggregate:\n    if: false", 1),
     )
     for rule, mutated in enumerate(workflow_mutations, 2):
@@ -1853,9 +1856,11 @@ def self_test() -> None:
         quality.replace("            --record-freshness\n", "", 1),
         quality.replace("            scripts/ci/gate_record.json\n", "", 1),
         quality.replace("            --receipt target/test-timings/stage-formal-kani.receipt.json \\\n", "", 1),
-        quality.replace("            --receipt target/test-timings/stage-formal-tla.receipt.json \\\n", "", 1),
+        quality.replace("            --receipt target/test-timings/stage-formal-tla-1.receipt.json \\\n", "", 1),
+        quality.replace("            --receipt target/test-timings/stage-formal-tla-2.receipt.json \\\n", "", 1),
         quality.replace("            --formal-scope-evidence target/test-timings/formal-run-kani.json \\\n", "", 1),
-        quality.replace("            --formal-scope-evidence target/test-timings/formal-run-tla.json \\\n", "", 1),
+        quality.replace("            --formal-scope-evidence target/test-timings/formal-run-tla-1.json \\\n", "", 1),
+        quality.replace("            --formal-scope-evidence target/test-timings/formal-run-tla-2.json \\\n", "", 1),
     ):
         changed = dict(workflows); changed[QUALITY_WORKFLOW] = broken
         assert workflow_gate_errors(changed), "E2 missing executed full-gate record"
