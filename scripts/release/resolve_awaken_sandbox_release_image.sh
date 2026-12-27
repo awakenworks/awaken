@@ -44,8 +44,10 @@ if docker buildx imagetools inspect "$release_tag" \
   exit 0
 fi
 
-if [[ ! -s "$manifest" ]] && grep -Eqi \
-    'manifest unknown|name unknown|no such manifest' "$error"; then
+if [[ ! -s "$manifest" ]] \
+    && { grep -Eqi 'manifest unknown|name unknown|no such manifest' "$error" \
+         || grep -Fqx "ERROR: $release_tag: not found" "$error"; } \
+    && ! grep -Eqi 'unauthorized|denied|forbidden|authentication|insufficient.scope|(^|[^0-9])(401|403)([^0-9]|$)' "$error"; then
   echo absent
   exit 0
 fi

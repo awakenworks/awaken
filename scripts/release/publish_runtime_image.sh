@@ -79,13 +79,23 @@ else
   test "$status" = 1 || exit "$status"
   mkdir "$scratch/context"
   install -m 0755 "$source_binary" "$scratch/context/$binary"
-  docker build --load --platform "$platform" --file "deploy/images/$role/Dockerfile" \
+  docker build --load --platform "$platform" --provenance=false --sbom=false --file "deploy/images/$role/Dockerfile" \
     "${build_cache_args[@]}" \
     --label "org.opencontainers.image.source=$SOURCE_REPOSITORY" \
     --label "org.opencontainers.image.revision=$revision" \
     --label "org.opencontainers.image.version=$GITHUB_REF_NAME" \
     --tag "$staging" "$scratch/context"
-  docker push "$staging" | tee "$scratch/push.log"
+  push_ok=0
+  for push_attempt in 1 2 3; do
+    if docker push "$staging" | tee "$scratch/push.log"; then
+      push_ok=1
+      break
+    fi
+    if [[ "$push_attempt" -lt 3 ]]; then
+      sleep $((push_attempt * 5))
+    fi
+  done
+  test "$push_ok" -eq 1
   digest=$(sed -n 's/^.*digest: \(sha256:[0-9a-f]\{64\}\).*$/\1/p' "$scratch/push.log" | tail -n 1)
   [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
   new_image=1

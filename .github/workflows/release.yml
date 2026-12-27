@@ -383,6 +383,7 @@ jobs:
             fi
             export AWAKEN_SANDBOX_BUILD_CACHE_TO="type=local,dest=$SANDBOX_CACHE_NEXT,mode=max"
           fi
+          AWAKEN_SANDBOX_BUILD_PROVENANCE=false \
           AWAKEN_SANDBOX_IMAGE_SOURCE="$SOURCE_REPOSITORY" \
           AWAKEN_SANDBOX_IMAGE_REVISION="$SOURCE_REVISION" \
           AWAKEN_SANDBOX_IMAGE_VERSION="$GITHUB_REF_NAME" \
@@ -391,7 +392,17 @@ jobs:
             rm -rf "$SANDBOX_CACHE_DIR"
             mv "$SANDBOX_CACHE_NEXT" "$SANDBOX_CACHE_DIR"
           fi
-          docker push "$STAGING_TAG"
+          push_ok=0
+          for push_attempt in 1 2 3; do
+            if docker push "$STAGING_TAG"; then
+              push_ok=1
+              break
+            fi
+            if [[ "$push_attempt" -lt 3 ]]; then
+              sleep $((push_attempt * 5))
+            fi
+          done
+          test "$push_ok" -eq 1
           staging="$(scripts/release/resolve_awaken_sandbox_release_image.sh \
             "$STAGING_TAG" \
             "$SOURCE_REVISION" \
@@ -573,6 +584,8 @@ jobs:
               exit 1
             fi
             docker build \
+              --provenance=false \
+              --sbom=false \
               --build-arg BIN=.awaken-management.bin \
               --build-arg SOURCE_REPOSITORY="$SOURCE_REPOSITORY" \
               --build-arg SOURCE_REVISION="$SOURCE_REVISION" \
@@ -580,7 +593,17 @@ jobs:
               --tag "$STAGING_TAG" \
               --file deploy/images/management/Dockerfile \
               deploy/images/management
-            push_output="$(docker push "$STAGING_TAG")"
+            push_ok=0
+            for push_attempt in 1 2 3; do
+              if push_output="$(docker push "$STAGING_TAG")"; then
+                push_ok=1
+                break
+              fi
+              if [[ "$push_attempt" -lt 3 ]]; then
+                sleep $((push_attempt * 5))
+              fi
+            done
+            test "$push_ok" -eq 1
             printf '%s\n' "$push_output"
             digest="$(printf '%s\n' "$push_output" | sed -n 's/^.*digest: \(sha256:[0-9a-f]\{64\}\).*$/\1/p' | tail -n 1)"
             publish=1

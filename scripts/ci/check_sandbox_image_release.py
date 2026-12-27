@@ -566,6 +566,8 @@ if [[ "$reference" != *@* ]]; then
     manifest_unknown) echo 'manifest unknown' >&2; exit 1 ;;
     name_unknown) echo 'name unknown' >&2; exit 1 ;;
     no_such_manifest) echo 'no such manifest' >&2; exit 1 ;;
+    buildx_tag_not_found) echo "ERROR: $reference: not found" >&2; exit 1 ;;
+    buildx_tag_not_found_auth) printf 'ERROR: %s: not found\nunauthorized\n' "$reference" >&2; exit 1 ;;
     auth) echo 'unauthorized: access denied' >&2; exit 1 ;;
     generic_not_found) echo 'config blob not found: not found' >&2; exit 1 ;;
     malformed) echo '{{'; exit 0 ;;
@@ -585,6 +587,8 @@ printf '{{"org.awaken.environment-packages":"3","org.awaken.managed-agents-base-
         ("manifest_unknown", "absent", 0),
         ("name_unknown", "absent", 0),
         ("no_such_manifest", "absent", 0),
+        ("buildx_tag_not_found", "absent", 0),
+        ("buildx_tag_not_found_auth", None, 1),
         ("auth", None, 1),
         ("generic_not_found", None, 1),
         ("malformed", None, 1),
