@@ -89,6 +89,10 @@ impl WorkerCreateLedgerState {
         }
     }
 
+    pub(super) fn is_worker_sealed(&self) -> bool {
+        self.worker_sealed
+    }
+
     fn worker_group_is_sealed(&self, group: &str) -> bool {
         self.worker_sealed && self.groups.get(group) == Some(&GroupAdmission::Sealed)
     }

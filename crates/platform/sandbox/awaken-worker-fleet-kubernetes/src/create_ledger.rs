@@ -400,6 +400,138 @@ impl K8sWorkerCreateLedger {
         Err(backend("Kubernetes Create ledger CAS did not converge"))
     }
 
+    /// Garbage-collect one exact Worker Create ledger ConfigMap after it has
+    /// been sealed and its Worker incarnation has ended. Refuses to delete any
+    /// unsealed ledger or mismatched UID/RV so active Create tickets can never
+    /// lose durability.
+    pub async fn delete_sealed_ledger(
+        &self,
+        binding: K8sLedgerBinding<'_>,
+    ) -> Result<bool, RuntimeError> {
+        let api: Api<ConfigMap> = Api::namespaced(self.client.clone(), &self.control_namespace);
+        let (object, state) = match self.load_exact(binding).await {
+            Ok(loaded) => loaded,
+            Err(error) if error.to_string().contains("NotFound") => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if !state.is_worker_sealed() {
+            return Err(backend(
+                "refusing to delete an unsealed Kubernetes Create ledger ConfigMap",
+            ));
+        }
+        let rv = object
+            .metadata
+            .resource_version
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| backend("Kubernetes Create ledger has no resourceVersion for GC"))?;
+        let params = kube::api::DeleteParams {
+            preconditions: Some(kube::api::Preconditions {
+                uid: Some(binding.ledger_uid.to_string()),
+                resource_version: Some(rv.to_string()),
+            }),
+            ..Default::default()
+        };
+        match api.delete(binding.ledger_name, &params).await {
+            Ok(_) => Ok(true),
+            Err(kube::Error::Api(ref status)) if status.code == 404 => Ok(false),
+            Err(error) => Err(backend(error)),
+        }
+    }
+
+    /// Garbage-collect sealed Worker Create ledger ConfigMaps whose Worker Pod
+    /// UID is no longer live and whose retention grace window (`min_age`) has
+    /// elapsed. Preserves the deny-fence invariant by never deleting unsealed
+    /// ledgers, ledgers belonging to live Pods, or recently sealed ledgers.
+    pub async fn gc_sealed_ledgers(
+        &self,
+        live_worker_uids: &std::collections::HashSet<String>,
+        now_unix_secs: i64,
+        min_age: std::time::Duration,
+        max_deletions: usize,
+    ) -> Result<usize, RuntimeError> {
+        if max_deletions == 0 {
+            return Ok(0);
+        }
+        let api: Api<ConfigMap> = Api::namespaced(self.client.clone(), &self.control_namespace);
+        let list = api
+            .list(&kube::api::ListParams::default())
+            .await
+            .map_err(backend)?;
+        let now_secs = now_unix_secs;
+        let mut deleted = 0usize;
+        for cm in list.items {
+            if deleted >= max_deletions {
+                break;
+            }
+            let Some(name) = cm.metadata.name.as_deref() else {
+                continue;
+            };
+            if !name.starts_with("awaken-create-") {
+                continue;
+            }
+            let Some(uid) = cm.metadata.uid.as_deref() else {
+                continue;
+            };
+            let Some(ann) = cm.metadata.annotations.as_ref() else {
+                continue;
+            };
+            if ann.get(PROVIDER).map(String::as_str) != Some(self.provider_id.as_str())
+                || ann.get(CONFIGURATION).map(String::as_str)
+                    != Some(self.configuration_fingerprint.as_str())
+            {
+                continue;
+            }
+            let (Some(w_ns), Some(w_name), Some(w_uid)) = (
+                ann.get(WORKER_NAMESPACE).map(String::as_str),
+                ann.get(WORKER_NAME).map(String::as_str),
+                ann.get(WORKER_UID).map(String::as_str),
+            ) else {
+                continue;
+            };
+            let w_inc = ann
+                .get(WORKER_INCARNATION)
+                .map(String::as_str)
+                .unwrap_or(w_uid);
+            let Some(raw_state) = cm.data.as_ref().and_then(|d| d.get("ledger")) else {
+                continue;
+            };
+            let Ok(state) = serde_json::from_str::<WorkerCreateLedgerState>(raw_state) else {
+                continue;
+            };
+            let age = cm
+                .metadata
+                .creation_timestamp
+                .as_ref()
+                .map(|ts| {
+                    let created = ts.0.as_second();
+                    std::time::Duration::from_secs(now_secs.saturating_sub(created).max(0) as u64)
+                })
+                .unwrap_or(std::time::Duration::ZERO);
+            if !sealed_ledger_eligible_for_gc(
+                state.is_worker_sealed(),
+                live_worker_uids.contains(w_uid),
+                age,
+                min_age,
+            ) {
+                continue;
+            }
+            let binding = K8sLedgerBinding {
+                worker_namespace: w_ns,
+                worker_name: w_name,
+                worker_uid: w_uid,
+                worker_incarnation: w_inc,
+                ledger_name: name,
+                ledger_uid: uid,
+                configuration_fingerprint: &self.configuration_fingerprint,
+            };
+            if self.delete_sealed_ledger(binding).await? {
+                deleted += 1;
+            }
+        }
+        Ok(deleted)
+    }
+
     async fn mutate<R>(
         &self,
         binding: K8sLedgerBinding<'_>,
@@ -556,6 +688,16 @@ impl K8sWorkerCreateLedger {
         })
         .await
     }
+}
+
+/// Pure eligibility predicate for age-gated GC of sealed Create-ledger ConfigMaps.
+pub(crate) fn sealed_ledger_eligible_for_gc(
+    worker_sealed: bool,
+    worker_still_live: bool,
+    age: std::time::Duration,
+    min_age: std::time::Duration,
+) -> bool {
+    worker_sealed && !worker_still_live && age >= min_age
 }
 
 #[cfg(test)]
@@ -1461,6 +1603,43 @@ mod tests {
             ledger.read_process_binding(binding).await.unwrap(),
             Some(process),
             "E3 original persists"
+        );
+    }
+
+    #[test]
+    fn sealed_ledger_gc_decision_table() {
+        // Cause/Effect & Boundary table for retired Create-ledger ConfigMap GC:
+        // | Rule | sealed | worker_live | age >= min_age | Effect |
+        // | R1 | false | false | true | keep (never delete active/unsealed ledger) |
+        // | R2 | true | true | true | keep (Worker Pod still exists) |
+        // | R3 | true | false | false (age < min_age) | keep (deny-fence grace window) |
+        // | R4 | true | false | true (age == min_age) | eligible for GC |
+        // | R5 | true | false | true (age > min_age) | eligible for GC |
+        let min_age = std::time::Duration::from_secs(86_400);
+        assert!(
+            !sealed_ledger_eligible_for_gc(false, false, min_age * 2, min_age),
+            "R1"
+        );
+        assert!(
+            !sealed_ledger_eligible_for_gc(true, true, min_age * 2, min_age),
+            "R2"
+        );
+        assert!(
+            !sealed_ledger_eligible_for_gc(
+                true,
+                false,
+                std::time::Duration::from_secs(86_399),
+                min_age
+            ),
+            "R3"
+        );
+        assert!(
+            sealed_ledger_eligible_for_gc(true, false, min_age, min_age),
+            "R4"
+        );
+        assert!(
+            sealed_ledger_eligible_for_gc(true, false, min_age * 7, min_age),
+            "R5"
         );
     }
 }
