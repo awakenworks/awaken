@@ -2413,3 +2413,64 @@ async fn cold_staging_renews_for_ten_ttls_with_mixed_control_latency() {
             .is_none()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_renewal_does_not_starve_peer_becoming_due_mid_sweep() {
+    // Regression: when `stalled` enters `due` at remaining <= renew_interval
+    // and blocks for its entire request budget, a healthy `peer` that was just
+    // above renew_interval at sweep start must still be picked up and renewed
+    // mid-sweep rather than starving behind `stalled`.
+    let mut f = StagingFixture::new().await;
+    let ttl = 1000;
+    let timing = awaken_lease_contract::authority::AuthorityLeaseTiming::from_ttl_ms(ttl);
+    let now = awaken_session_realization::test_support::wall_clock_now_ms();
+    // `stalled` is immediately due (300ms <= renew_interval 333ms) and hangs
+    // for its entire request budget.
+    f.lease.expires_at_unix_ms = now + 300;
+    f.control
+        .renewals
+        .lock()
+        .unwrap()
+        .insert("stalled".into(), f.lease.clone());
+    f.control
+        .renewal_delay_ms
+        .lock()
+        .unwrap()
+        .insert("stalled".into(), ttl * 10);
+    let stalled_task = f.start_for("stalled").await;
+
+    // `peer` starts just above renew_interval (380ms > 333ms) so it is skipped
+    // at sweep entry, then crosses into `due` ~47ms later while `stalled` is
+    // still blocking its slot.
+    let peer_now = awaken_session_realization::test_support::wall_clock_now_ms();
+    f.lease.expires_at_unix_ms = peer_now + 380;
+    f.control
+        .renewals
+        .lock()
+        .unwrap()
+        .insert("peer".into(), f.lease.clone());
+    f.control
+        .renewal_delay_ms
+        .lock()
+        .unwrap()
+        .insert("peer".into(), 10);
+    let peer_task = f.start_for("peer").await;
+
+    let renewed = f
+        .host
+        .run_assembly
+        .renew_due_session_realizations(timing)
+        .await
+        .expect("single sweep succeeds while revoking stalled session");
+    assert_eq!(renewed, 1, "peer became due mid-sweep and was renewed");
+    assert!(
+        !peer_task.is_finished(),
+        "healthy peer survives a stalled sibling sweep"
+    );
+    assert!(
+        stalled_task.await.unwrap().is_err(),
+        "stalled session loses authority when its budget expires"
+    );
+    f.source.release.notify_waiters();
+    peer_task.await.unwrap().expect("healthy peer completes");
+}

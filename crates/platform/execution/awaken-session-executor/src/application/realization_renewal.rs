@@ -9,10 +9,13 @@ use awaken_session_realization_driver::DeadlineSessionRealizationControl;
 #[cfg(any(target_os = "linux", test))]
 use awaken_session_realization_driver::MAX_CONCURRENT_SESSION_REALIZATION_REQUESTS;
 #[cfg(target_os = "linux")]
-use futures_util::stream::{self, StreamExt};
+use futures_util::stream;
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::SessionExecutionError;
+use crate::session_resource::SessionRealizationLease;
 
 /// Independent Session lease renewals are fast root CAS operations. Bound them
 /// per Worker so cloud replica count scales total capacity without removing
@@ -236,23 +239,29 @@ impl crate::RunAssembly {
         owner: Option<(&str, &str)>,
         timing: AuthorityLeaseTiming,
     ) -> Result<usize, SessionExecutionError> {
-        let now = awaken_authority_clock::authority_proof_started()
-            .map_err(|error| SessionExecutionError::internal(error.to_string()))?;
-        let mut due = self
-            .installed_sessions
-            .realization_leases()?
-            .into_iter()
-            .filter(|(_, proof)| {
-                owner.is_none_or(|(owner, incarnation)| {
-                    proof.lease.owner == owner && proof.lease.runtime_incarnation == incarnation
-                })
-            })
-            .map(|(session, proof)| {
-                let remaining = proof.remaining_at(now).unwrap_or_default();
-                (session, proof.lease, remaining)
-            })
-            .filter(|(_, _, remaining)| *remaining <= timing.renew_interval())
-            .collect::<Vec<_>>();
+        let sweep =
+            || -> Result<Vec<(String, SessionRealizationLease, std::time::Duration)>, SessionExecutionError> {
+                let now = awaken_authority_clock::authority_proof_started()
+                    .map_err(|error| SessionExecutionError::internal(error.to_string()))?;
+                let interval = timing.renew_interval();
+                Ok(self
+                    .installed_sessions
+                    .realization_leases()?
+                    .into_iter()
+                    .filter(|(_, proof)| {
+                        owner.is_none_or(|(owner, incarnation)| {
+                            proof.lease.owner == owner
+                                && proof.lease.runtime_incarnation == incarnation
+                        })
+                    })
+                    .map(|(session, proof)| {
+                        let remaining = proof.remaining_at(now).unwrap_or_default();
+                        (session, proof.lease, remaining)
+                    })
+                    .filter(|(_, _, remaining)| *remaining <= interval)
+                    .collect())
+            };
+        let due = sweep()?;
         if due.is_empty() {
             return Ok(0);
         }
@@ -260,58 +269,41 @@ impl crate::RunAssembly {
             SessionExecutionError::internal("due Session projection has no Control renewal client")
         })?;
         let control = DeadlineSessionRealizationControl::new(control, timing.request_timeout());
-        // This cadence owns only due lease writes. The independent lifecycle
-        // lane owns cold claim-next recovery and complete effect execution.
-        let order = |left: &(
-            String,
-            crate::session_resource::SessionRealizationLease,
-            std::time::Duration,
-        ),
-                     right: &(
-            String,
-            crate::session_resource::SessionRealizationLease,
-            std::time::Duration,
-        )| { left.2.cmp(&right.2).then_with(|| left.0.cmp(&right.0)) };
-        due.sort_by(order);
-        let outcomes = futures_util::future::join_all(due.into_iter().map(
-            |(session_id, lease, remaining)| {
-                let control = &control;
-                // A slow reply inside the remaining proof still renews. An
-                // exhausted proof supplies a zero deadline: the shared Control
-                // scheduler admits no request, then exact-owner cleanup runs.
-                let request_budget = timing.renewal_request_budget(remaining).unwrap_or_default();
-                // The exact asserted expiry is a Control-clock coordinate.
-                // Extend that coordinate, never add a Worker wall-clock value.
-                let requested_expiry_unix_ms = lease.expires_at_unix_ms.saturating_add(
-                    u64::try_from(timing.renew_interval().as_millis()).unwrap_or(u64::MAX),
-                );
-                async move {
-                    self.reconcile_one_session_realization(
-                        control,
-                        session_id,
-                        lease,
-                        requested_expiry_unix_ms,
-                        request_budget,
-                    )
-                    .await
+        let step_ms = u64::try_from(timing.renew_interval().as_millis()).unwrap_or(u64::MAX);
+        let (mut attempted, mut pending) = (HashSet::new(), FuturesUnordered::new());
+        let enqueue = |mut due: Vec<(String, SessionRealizationLease, std::time::Duration)>,
+                       seen: &mut HashSet<String>,
+                       jobs: &mut FuturesUnordered<_>| {
+            due.sort_by(|l, r| l.2.cmp(&r.2).then_with(|| l.0.cmp(&r.0)));
+            for (id, lease, rem) in due {
+                if !seen.insert(id.clone()) {
+                    continue;
                 }
-            },
-        ))
-        .await;
-        let mut renewed = 0;
-        let mut first_error = None;
-        for outcome in outcomes {
-            match outcome {
-                Ok(true) => renewed += 1,
-                Ok(false) => {}
-                Err(error) => {
-                    first_error.get_or_insert(error);
+                let budget = timing.renewal_request_budget(rem).unwrap_or_default();
+                let expiry = lease.expires_at_unix_ms.saturating_add(step_ms);
+                jobs.push(
+                    self.reconcile_one_session_realization(&control, id, lease, expiry, budget),
+                );
+            }
+        };
+        enqueue(due, &mut attempted, &mut pending);
+        let mut resweep = tokio::time::interval(timing.retry_delay());
+        resweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        resweep.reset();
+        let (mut renewed, mut first_error) = (0, None);
+        while !pending.is_empty() {
+            tokio::select! {
+                biased;
+                Some(outcome) = pending.next() => match outcome {
+                    Ok(true) => renewed += 1,
+                    Ok(false) => {}
+                    Err(error) => { first_error.get_or_insert(error); }
+                },
+                _ = resweep.tick() => {
+                    enqueue(sweep()?, &mut attempted, &mut pending);
                 }
             }
         }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(renewed),
-        }
+        first_error.map_or(Ok(renewed), Err)
     }
 }

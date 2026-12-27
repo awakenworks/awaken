@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import { toFile } from '@anthropic-ai/sdk';
 import { allowManagedToolBoundaries, waitForValue } from '../harness.mjs';
 import { sqliteScalar } from '../sqlite.mjs';
+
+const execFileAsync = promisify(execFile);
 
 export async function installHostResourceFixture(root, temp, data, runtime) {
   const { ACP_RUNTIME_IMAGE_CONTRACT } = await import('../acp_runtime_profiles.mjs');
@@ -21,7 +24,7 @@ export async function installHostResourceFixture(root, temp, data, runtime) {
   fs.mkdirSync(path.join(prefix, 'node_modules', '.bin'), { recursive: true });
   const suffix = process.platform === 'win32' ? '.exe' : '';
   const executable = path.join(bin, runtime + suffix);
-  execFileSync('rustc', [
+  await execFileAsync('rustc', [
     '--edition=2024', path.join(root, 'e2e/fixtures/acp_host_fixture_launcher.rs'), '-o', executable,
   ], { env: { ...process.env,
     AWAKEN_FIXTURE_NODE: process.execPath,
@@ -118,18 +121,22 @@ export async function verifyAgentResources({ client, request, temp, runtime, res
   const seed = path.join(temp, 'seed repo');
   const remote = path.join(temp, 'remote.git');
   fs.mkdirSync(path.join(seed, 'src'), { recursive: true });
-  const git = (args, cwd = seed) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
-  git(['init', '-q', '-b', 'main']);
-  git(['config', 'user.name', 'Resource Fixture']);
-  git(['config', 'user.email', 'fixture@example.invalid']);
+  // Keep Git subprocesses asynchronous: standalone Worker E2E runs an
+  // in-process Node TLS proxy in this same event loop, so synchronous
+  // execFileSync would starve Worker heartbeats under host contention.
+  const git = async (args, cwd = seed) =>
+    (await execFileAsync('git', args, { cwd, encoding: 'utf8' })).stdout.trim();
+  await git(['init', '-q', '-b', 'main']);
+  await git(['config', 'user.name', 'Resource Fixture']);
+  await git(['config', 'user.email', 'fixture@example.invalid']);
   const repoBytes = `REPOSITORY_${randomUUID()}`;
   const memoryBytes = `MEMORY_${randomUUID()}`;
   fs.writeFileSync(path.join(seed, 'README.md'), repoBytes);
   fs.writeFileSync(path.join(seed, 'src', '.keep'), '');
-  git(['add', '.']);
-  git(['commit', '-qm', 'seed']);
-  git(['clone', '-q', '--bare', seed, remote]);
-  const remoteHead = git(['rev-parse', 'HEAD'], remote);
+  await git(['add', '.']);
+  await git(['commit', '-qm', 'seed']);
+  await git(['clone', '-q', '--bare', seed, remote]);
+  const remoteHead = await git(['rev-parse', 'HEAD'], remote);
   const memory = await client.post('/v1/memory_stores', {
     headers: memoryHeaders, body: { name: 'shared host memory' },
   });
@@ -233,11 +240,23 @@ export async function verifyAgentResources({ client, request, temp, runtime, res
     assert.ok(diff.includes(`+++ b/result-${name}.txt`) && diff.includes(`+${marker}`),
       'R1 exact Repository edit appears in the downloaded Git diff');
     const verification = fs.mkdtempSync(path.join(temp, `patch-${name}-`));
-    git(['clone', '-q', remote, verification]);
-    const applyPatch = (args) => execFileSync('git',
-      ['-c', 'core.autocrlf=false', 'apply', ...args], { cwd: verification, input: diff });
-    applyPatch(['--check', '-']);
-    applyPatch(['-']);
+    await git(['clone', '-q', remote, verification]);
+    const applyPatch = (args) => new Promise((resolve, reject) => {
+      const proc = spawn('git', ['-c', 'core.autocrlf=false', 'apply', ...args], {
+        cwd: verification,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      let stderr = '';
+      proc.stderr.on('data', (chunk) => { stderr += chunk; });
+      proc.on('error', reject);
+      proc.on('close', (code, signal) => {
+        if (code === 0) resolve();
+        else reject(new Error(`git apply ${args.join(' ')} failed (code=${code}, signal=${signal}): ${stderr}`));
+      });
+      proc.stdin.end(diff);
+    });
+    await applyPatch(['--check', '-']);
+    await applyPatch(['-']);
     assert.equal(fs.readFileSync(path.join(verification, `result-${name}.txt`), 'utf8'), expected,
       'R4 independently applying the patch reproduces all resource bytes and exact HEAD');
   };
@@ -360,8 +379,8 @@ export async function verifyAgentResources({ client, request, temp, runtime, res
   await waitForValue(async () => retired(), Boolean,
     'R7 both verified cleanups committed their canonical delete tombstones', { timeoutMs: 60_000 });
   for (const output of outputs) assert.ok(!fs.existsSync(output), 'R7 exact physical output projection removed');
-  assert.equal(git(['rev-parse', 'HEAD'], remote), remoteHead, 'R2 no implicit Git publication');
-  assert.equal(git(['ls-tree', '-r', '--name-only', 'HEAD'], remote), 'README.md\nsrc/.keep');
+  assert.equal(await git(['rev-parse', 'HEAD'], remote), remoteHead, 'R2 no implicit Git publication');
+  assert.equal(await git(['ls-tree', '-r', '--name-only', 'HEAD'], remote), 'README.md\nsrc/.keep');
   await restart();
   await waitForValue(content, complete, 'R3 actual Worker restart retains both writes', { timeoutMs: 20_000 });
   await assertSharedTruth();
