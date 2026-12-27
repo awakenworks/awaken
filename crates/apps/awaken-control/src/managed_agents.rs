@@ -102,6 +102,20 @@ impl ConfigPlaneManagedAgentRepository {
         .await
     }
 
+    async fn publications_for_agent_read(
+        &self,
+        workspace_id: &str,
+        agent_id: &str,
+    ) -> Result<ManagedAgentPublications, ManagedAgentError> {
+        ManagedAgentPublications::read_for_agent(
+            &self.plane,
+            workspace_id,
+            agent_id,
+            self.reserved_visible_in(workspace_id),
+        )
+        .await
+    }
+
     async fn versioned_for_read(
         &self,
         workspace_id: &str,
@@ -245,7 +259,7 @@ impl ConfigPlaneManagedAgentRepository {
         let publications = if let Some(publications) = retained_publications {
             publications
         } else {
-            owned_publications = self.publications_for_read(workspace_id).await?;
+            owned_publications = self.publications_for_agent_read(workspace_id, id).await?;
             &owned_publications
         };
         let latest_revision = revisions.iter().map(|revision| revision.revision).max();
@@ -437,7 +451,7 @@ impl ManagedAgentRepository for ConfigPlaneManagedAgentRepository {
         if workspace_id == RESERVED_ADMIN_SCOPE {
             return Err(ManagedAgentError::NotFound);
         }
-        let publications = self.publications_for_read(workspace_id).await?;
+        let publications = self.publications_for_agent_read(workspace_id, id).await?;
         let revision = self
             .versioned_for_read(workspace_id, id, &publications)
             .await?
@@ -565,7 +579,11 @@ impl ManagedAgentRepository for ConfigPlaneManagedAgentRepository {
         if workspace_id == RESERVED_ADMIN_SCOPE {
             return Ok(Vec::new());
         }
-        let publications = self.publications_for_read(workspace_id).await?;
+        let publications = if let Some((id, _)) = publication {
+            self.publications_for_agent_read(workspace_id, id).await?
+        } else {
+            self.publications_for_read(workspace_id).await?
+        };
         let agents = if let Some((id, version)) = publication {
             match self
                 .versions_for_read(workspace_id, id, Some(version), Some(&publications))
@@ -737,7 +755,7 @@ impl ManagedAgentRepository for ConfigPlaneManagedAgentRepository {
         {
             ConfigWrite::Applied { revision } => {
                 self.publish_strict(&scope, id).await?;
-                let publications = self.publications_for_read(workspace_id).await?;
+                let publications = self.publications_for_agent_read(workspace_id, id).await?;
                 let current = self
                     .versioned_for_read(workspace_id, id, &publications)
                     .await?
@@ -889,7 +907,7 @@ impl ManagedAgentRepository for ConfigPlaneManagedAgentRepository {
         if revisions.is_empty() {
             return Err(ManagedAgentError::NotFound);
         }
-        let publications = self.publications_for_read(workspace_id).await?;
+        let publications = self.publications_for_agent_read(workspace_id, id).await?;
         let latest_revision = revisions.iter().map(|revision| revision.revision).max();
 
         // Determine if any visible version exists (to preserve NotFound when all

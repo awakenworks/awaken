@@ -771,6 +771,29 @@ impl ScopedConfigRegistry for SqliteConfigStore {
             })
             .collect()
     }
+
+    async fn list_published_for_agent_scoped(
+        &self,
+        scope: &ScopeId,
+        agent_id: &str,
+    ) -> Result<Vec<StoredPublication>, ConfigStoreError> {
+        let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT record, rowid, CAST(strftime('%s', created_at) AS INTEGER) * 1000 \
+             FROM config_publication \
+             WHERE scope_id = ?1 AND agent_id = ?2 AND state = 'published' ORDER BY rowid ASC",
+        )
+        .bind(&scope.0)
+        .bind(agent_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(reject)?;
+        rows.into_iter()
+            .map(|(record, sequence, published_at)| {
+                let publication = decode_publication(&record, scope).map_err(reject)?;
+                attach_publication_row(publication, sequence, published_at, true)
+            })
+            .collect()
+    }
 }
 
 /// The scope-free [`ConfigRegistry`] over SQLite operates in the seeded

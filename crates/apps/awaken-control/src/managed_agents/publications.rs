@@ -14,6 +14,7 @@ type PublicationIndex = BTreeMap<(String, u64), StoredPublication>;
 pub(super) struct ManagedAgentPublications {
     plane: ConfigPlane,
     workspace: String,
+    agent_filter: Option<String>,
     own: PublicationIndex,
     reserved_visible: bool,
     reserved: tokio::sync::OnceCell<PublicationIndex>,
@@ -32,6 +33,30 @@ impl ManagedAgentPublications {
         Ok(Self {
             plane: plane.clone(),
             workspace: workspace.into(),
+            agent_filter: None,
+            own: Self::index(rows, workspace),
+            reserved_visible: reserved_visible && workspace != RESERVED_ADMIN_SCOPE,
+            reserved: tokio::sync::OnceCell::new(),
+        })
+    }
+
+    /// Read durable publications scoped to one exact Agent so single-Agent
+    /// `GET /v1/agents/{id}`, `/versions`, and updates never load every other
+    /// Agent's publication history in the Workspace.
+    pub(super) async fn read_for_agent(
+        plane: &ConfigPlane,
+        workspace: &str,
+        agent_id: &str,
+        reserved_visible: bool,
+    ) -> Result<Self, ManagedAgentError> {
+        let rows = plane
+            .publications_for_agent(&ScopeId::from(workspace), agent_id)
+            .await
+            .map_err(ManagedAgentError::Storage)?;
+        Ok(Self {
+            plane: plane.clone(),
+            workspace: workspace.into(),
+            agent_filter: Some(agent_id.to_owned()),
             own: Self::index(rows, workspace),
             reserved_visible: reserved_visible && workspace != RESERVED_ADMIN_SCOPE,
             reserved: tokio::sync::OnceCell::new(),
@@ -71,11 +96,17 @@ impl ManagedAgentPublications {
         let reserved = self
             .reserved
             .get_or_try_init(|| async {
-                let rows = self
-                    .plane
-                    .publications(&ScopeId::from(RESERVED_ADMIN_SCOPE))
-                    .await
-                    .map_err(ManagedAgentError::Storage)?;
+                let rows = if let Some(filter) = self.agent_filter.as_deref() {
+                    self.plane
+                        .publications_for_agent(&ScopeId::from(RESERVED_ADMIN_SCOPE), filter)
+                        .await
+                        .map_err(ManagedAgentError::Storage)?
+                } else {
+                    self.plane
+                        .publications(&ScopeId::from(RESERVED_ADMIN_SCOPE))
+                        .await
+                        .map_err(ManagedAgentError::Storage)?
+                };
                 Ok::<_, ManagedAgentError>(Self::index(rows, &self.workspace))
             })
             .await?;

@@ -730,6 +730,15 @@ pub trait ScopedConfigRegistry: Send + Sync {
         &self,
         scope: &ScopeId,
     ) -> Result<Vec<StoredPublication>, ConfigStoreError>;
+
+    /// Every **published** publication owned by `scope` for one exact `agent_id`,
+    /// oldest first (ascending by insertion order). Single-Agent Control reads
+    /// use this instead of scanning every Agent's publications in the Workspace.
+    async fn list_published_for_agent_scoped(
+        &self,
+        scope: &ScopeId,
+        agent_id: &str,
+    ) -> Result<Vec<StoredPublication>, ConfigStoreError>;
 }
 
 #[cfg(kani)]

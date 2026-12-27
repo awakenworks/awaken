@@ -468,24 +468,57 @@ impl DeploymentRepository for PostgresManagedSessionRepository {
     }
 
     async fn deployment_runs(&self) -> Result<Vec<DeploymentRunView>, DeploymentRepositoryError> {
-        sqlx::query(
-            "SELECT run_id, deployment_id, workspace_id, data \
-             FROM managed_deployment_run ORDER BY run_id",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(storage)?
-        .into_iter()
-        .map(|row| {
-            StoredDeploymentRunRow {
-                run_id: row.try_get(0).map_err(storage)?,
-                deployment_id: row.try_get(1).map_err(storage)?,
-                workspace_id: row.try_get(2).map_err(storage)?,
-                data: row.try_get(3).map_err(storage)?,
+        const PAGE_LIMIT: i64 = 64;
+        let mut out = Vec::new();
+        let mut after_run_id = String::new();
+        loop {
+            let rows = if after_run_id.is_empty() {
+                sqlx::query(
+                    "SELECT run_id, deployment_id, workspace_id, data \
+                     FROM managed_deployment_run \
+                     ORDER BY run_id \
+                     LIMIT $1",
+                )
+                .bind(PAGE_LIMIT)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(storage)?
+            } else {
+                sqlx::query(
+                    "SELECT run_id, deployment_id, workspace_id, data \
+                     FROM managed_deployment_run \
+                     WHERE run_id > $1 \
+                     ORDER BY run_id \
+                     LIMIT $2",
+                )
+                .bind(&after_run_id)
+                .bind(PAGE_LIMIT)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(storage)?
+            };
+            let batch_len = rows.len();
+            if batch_len == 0 {
+                break;
             }
-            .decode()
-        })
-        .collect()
+            for row in rows {
+                let run_id: String = row.try_get(0).map_err(storage)?;
+                after_run_id.clone_from(&run_id);
+                out.push(
+                    StoredDeploymentRunRow {
+                        run_id,
+                        deployment_id: row.try_get(1).map_err(storage)?,
+                        workspace_id: row.try_get(2).map_err(storage)?,
+                        data: row.try_get(3).map_err(storage)?,
+                    }
+                    .decode()?,
+                );
+            }
+            if i64::try_from(batch_len).unwrap_or(i64::MAX) < PAGE_LIMIT {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     async fn write_deployment(

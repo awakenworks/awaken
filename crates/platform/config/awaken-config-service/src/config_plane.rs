@@ -342,9 +342,13 @@ impl ConfigPlane {
         revision: u64,
     ) -> Result<bool, String> {
         Ok(self
-            .published_revisions(scope)
+            .publications_for_agent(scope, agent_id)
             .await?
-            .contains(&(agent_id.to_owned(), revision)))
+            .into_iter()
+            .any(|publication| {
+                publication.state == awaken_agent_config::PublicationState::Published
+                    && publication.source_revision == revision
+            }))
     }
 
     /// Read the existing durable publication collection once for one owner.
@@ -353,6 +357,19 @@ impl ConfigPlane {
     pub async fn publications(&self, scope: &ScopeId) -> Result<Vec<StoredPublication>, String> {
         self.store
             .list_published_scoped(scope)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Read durable publications scoped to one exact Agent without scanning
+    /// every other Agent's publication history in the Workspace.
+    pub async fn publications_for_agent(
+        &self,
+        scope: &ScopeId,
+        agent_id: &str,
+    ) -> Result<Vec<StoredPublication>, String> {
+        self.store
+            .list_published_for_agent_scoped(scope, agent_id)
             .await
             .map_err(|error| error.to_string())
     }
@@ -381,12 +398,14 @@ impl ConfigPlane {
         scope: &ScopeId,
         agent_id: &str,
     ) -> Result<Option<StoredPublication>, String> {
-        self.publications(scope).await.map(|publications| {
-            publications
-                .into_iter()
-                .filter(|publication| publication.agent_id == agent_id)
-                .max_by_key(|publication| publication.source_revision)
-        })
+        self.publications_for_agent(scope, agent_id)
+            .await
+            .map(|publications| {
+                publications
+                    .into_iter()
+                    .filter(|publication| publication.agent_id == agent_id)
+                    .max_by_key(|publication| publication.source_revision)
+            })
     }
 
     /// Exact durable publication produced from one authoring revision.
@@ -415,7 +434,7 @@ impl ConfigPlane {
         agent_id: &str,
         source_revision: u64,
     ) -> Result<Option<StoredPublication>, String> {
-        self.publications(configuration_scope)
+        self.publications_for_agent(configuration_scope, agent_id)
             .await
             .map(|publications| {
                 publications.into_iter().find(|publication| {

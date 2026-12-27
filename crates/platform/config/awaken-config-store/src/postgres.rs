@@ -862,31 +862,99 @@ impl ScopedConfigRegistry for PostgresConfigStore {
         &self,
         scope: &ScopeId,
     ) -> Result<Vec<StoredPublication>, ConfigStoreError> {
+        const PAGE_LIMIT: i64 = 64;
         // Postgres is a durable store, so it must reload published publications for
         // warm-install (the default trait impl returns empty and is only right for
         // the in-memory store). The monotonic `seq` identity column (migration
         // V0005) is the Postgres analogue of SQLite's `rowid`: wall-clock
-        // rollback must not reorder publication recovery.
-        let rows = sqlx::query("SELECT record, seq, order_verified, (EXTRACT(EPOCH FROM created_at) * 1000)::BIGINT AS published_at_unix_ms \
-             FROM config_publication \
-             WHERE scope_id = $1 AND state = 'published' ORDER BY seq ASC")
-        .bind(&scope.0)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(reject)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let Json(value): Json<serde_json::Value> = row.try_get("record").map_err(reject)?;
-            let sequence: i64 = row.try_get("seq").map_err(reject)?;
-            let order_verified: bool = row.try_get("order_verified").map_err(reject)?;
-            let published_at: i64 = row.try_get("published_at_unix_ms").map_err(reject)?;
-            let publication = decode_publication_value(value, scope).map_err(reject)?;
-            out.push(attach_publication_row(
-                publication,
-                sequence,
-                published_at,
-                order_verified,
-            )?);
+        // rollback must not reorder publication recovery. Paginate in bounded
+        // 64-row pages so sqlx's persistent per-connection `PgStream` read
+        // buffer never balloons on large publication histories.
+        let mut out = Vec::new();
+        let mut after_seq: i64 = 0;
+        loop {
+            let rows = sqlx::query(
+                "SELECT record, seq, order_verified, (EXTRACT(EPOCH FROM created_at) * 1000)::BIGINT AS published_at_unix_ms \
+                 FROM config_publication \
+                 WHERE scope_id = $1 AND state = 'published' AND seq > $2 \
+                 ORDER BY seq ASC \
+                 LIMIT $3",
+            )
+            .bind(&scope.0)
+            .bind(after_seq)
+            .bind(PAGE_LIMIT)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(reject)?;
+            let batch_len = rows.len();
+            if batch_len == 0 {
+                break;
+            }
+            for row in rows {
+                let Json(value): Json<serde_json::Value> = row.try_get("record").map_err(reject)?;
+                let sequence: i64 = row.try_get("seq").map_err(reject)?;
+                let order_verified: bool = row.try_get("order_verified").map_err(reject)?;
+                let published_at: i64 = row.try_get("published_at_unix_ms").map_err(reject)?;
+                after_seq = sequence;
+                let publication = decode_publication_value(value, scope).map_err(reject)?;
+                out.push(attach_publication_row(
+                    publication,
+                    sequence,
+                    published_at,
+                    order_verified,
+                )?);
+            }
+            if i64::try_from(batch_len).unwrap_or(i64::MAX) < PAGE_LIMIT {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    async fn list_published_for_agent_scoped(
+        &self,
+        scope: &ScopeId,
+        agent_id: &str,
+    ) -> Result<Vec<StoredPublication>, ConfigStoreError> {
+        const PAGE_LIMIT: i64 = 64;
+        let mut out = Vec::new();
+        let mut after_seq: i64 = 0;
+        loop {
+            let rows = sqlx::query(
+                "SELECT record, seq, order_verified, (EXTRACT(EPOCH FROM created_at) * 1000)::BIGINT AS published_at_unix_ms \
+                 FROM config_publication \
+                 WHERE scope_id = $1 AND agent_id = $2 AND state = 'published' AND seq > $3 \
+                 ORDER BY seq ASC \
+                 LIMIT $4",
+            )
+            .bind(&scope.0)
+            .bind(agent_id)
+            .bind(after_seq)
+            .bind(PAGE_LIMIT)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(reject)?;
+            let batch_len = rows.len();
+            if batch_len == 0 {
+                break;
+            }
+            for row in rows {
+                let Json(value): Json<serde_json::Value> = row.try_get("record").map_err(reject)?;
+                let sequence: i64 = row.try_get("seq").map_err(reject)?;
+                let order_verified: bool = row.try_get("order_verified").map_err(reject)?;
+                let published_at: i64 = row.try_get("published_at_unix_ms").map_err(reject)?;
+                after_seq = sequence;
+                let publication = decode_publication_value(value, scope).map_err(reject)?;
+                out.push(attach_publication_row(
+                    publication,
+                    sequence,
+                    published_at,
+                    order_verified,
+                )?);
+            }
+            if i64::try_from(batch_len).unwrap_or(i64::MAX) < PAGE_LIMIT {
+                break;
+            }
         }
         Ok(out)
     }

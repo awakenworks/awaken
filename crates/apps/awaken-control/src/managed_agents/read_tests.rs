@@ -94,6 +94,24 @@ impl ScopedConfigRegistry for PublicationReadProbe {
         }
         self.inner.list_published_scoped(scope).await
     }
+    async fn list_published_for_agent_scoped(
+        &self,
+        scope: &ScopeId,
+        agent_id: &str,
+    ) -> Result<Vec<StoredPublication>, ConfigStoreError> {
+        *self
+            .reads
+            .lock()
+            .unwrap()
+            .entry(scope.0.clone())
+            .or_default() += 1;
+        if self.fail_publications.load(Ordering::SeqCst) {
+            return Err(ConfigStoreError("publication read unavailable".into()));
+        }
+        self.inner
+            .list_published_for_agent_scoped(scope, agent_id)
+            .await
+    }
 }
 
 #[test]

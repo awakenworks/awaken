@@ -600,6 +600,13 @@ impl ScopedConfigRegistry for FailingScopedRegistry {
     ) -> Result<Vec<StoredPublication>, ConfigStoreError> {
         Err(ConfigStoreError("boom".into()))
     }
+    async fn list_published_for_agent_scoped(
+        &self,
+        _s: &ScopeId,
+        _agent_id: &str,
+    ) -> Result<Vec<StoredPublication>, ConfigStoreError> {
+        Err(ConfigStoreError("boom".into()))
+    }
 }
 
 fn test_service_and_catalog() -> (ConfigService, Arc<ExecutableAgentCatalog>) {
