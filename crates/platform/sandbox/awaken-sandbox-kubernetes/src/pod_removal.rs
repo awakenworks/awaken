@@ -330,19 +330,30 @@ pub(super) async fn remove_bound(
     if let Some(projected) = projected {
         participants::finish_projected(runtime, projected, container_id, true, &admit).await?;
     }
-    lifecycle::begin_exact_pod_delete(
-        runtime,
-        pod,
-        &incarnation.identity,
-        resource_version,
-        if projected.is_some() {
-            None
-        } else {
-            attempt_id
-        },
-        &admit,
-    )
-    .await?;
+    if let Some(pending) = pending_pod_cleanup.as_ref() {
+        begin_guarded_terminal_pod_delete(
+            runtime,
+            pending,
+            projected.is_some(),
+            attempt_id,
+            &admit,
+        )
+        .await?;
+    } else {
+        lifecycle::begin_exact_pod_delete(
+            runtime,
+            pod,
+            &incarnation.identity,
+            resource_version,
+            if projected.is_some() {
+                None
+            } else {
+                attempt_id
+            },
+            &admit,
+        )
+        .await?;
+    }
     continuation::release_bound_guards(
         &pods,
         container_id,
@@ -360,4 +371,81 @@ pub(super) async fn remove_bound(
             .await?;
     }
     participants::finish_cleanup(runtime, projected, container_id, &admit).await
+}
+
+/// Issue exact terminal Pod DELETE while holding the durable cleanup gate
+/// (`CONTINUATION_CLEANUP_FINALIZER` / `ORIGINAL_GUARD_FINALIZER`). Kubelet
+/// status updates between `begin_bound_disposal` and `DELETE` can bump
+/// `resourceVersion` on the same Pod UID, causing Kubernetes apiserver to
+/// return `409 Conflict`. Re-read the Pod, re-verify exact UID, authority, and
+/// held cleanup gate, and retry up to `POD_CLEANUP_GATE_CAS_ATTEMPTS`.
+pub(super) async fn begin_guarded_terminal_pod_delete(
+    runtime: &K8sRuntime,
+    pending: &continuation::PendingPodCleanup,
+    projected_present: bool,
+    attempt_id: Option<&str>,
+    admit: &(dyn Fn() -> Result<(), RuntimeError> + Sync),
+) -> Result<(), RuntimeError> {
+    let mut current = pending.pod.clone();
+    let delete_attempt_id = if projected_present { None } else { attempt_id };
+    for attempt in 0..continuation::POD_CLEANUP_GATE_CAS_ATTEMPTS {
+        let resource_version = current
+            .metadata
+            .resource_version
+            .as_deref()
+            .ok_or_else(|| backend("Kubernetes Sandbox Pod has no resourceVersion"))?;
+        match lifecycle::begin_exact_pod_delete(
+            runtime,
+            &current,
+            &pending.uid,
+            resource_version,
+            delete_attempt_id,
+            admit,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(RuntimeError::Conflict(_))
+                if attempt + 1 < continuation::POD_CLEANUP_GATE_CAS_ATTEMPTS =>
+            {
+                admit()?;
+                let observed = match runtime.pods().get(&pending.name).await {
+                    Ok(pod) => pod,
+                    Err(error) if api_not_found(&error) => return Ok(()),
+                    Err(error) => return Err(backend(error)),
+                };
+                admit()?;
+                if observed.metadata.uid.as_deref() != Some(pending.uid.as_str()) {
+                    return Err(backend(
+                        "Kubernetes Sandbox Pod incarnation changed before terminal deletion",
+                    ));
+                }
+                if observed.metadata.resource_version.is_none() {
+                    return Err(backend("Kubernetes Sandbox Pod has no resourceVersion"));
+                }
+                let observed_authorization =
+                    continuation::observed_pod_cleanup_authorization(&observed)?;
+                if observed_authorization
+                    .as_ref()
+                    .is_none_or(|value| value.retainer() != pending.authorization.retainer())
+                    || continuation::pod_cleanup_authorization_admission(
+                        observed_authorization.as_ref(),
+                        &pending.authorization,
+                    )? != continuation::PodCleanupAuthorizationAdmission::Resume
+                {
+                    return Err(backend(
+                        "Kubernetes continuation cleanup gate changed before terminal deletion",
+                    ));
+                }
+                if observed.metadata.deletion_timestamp.is_some() {
+                    return Ok(());
+                }
+                current = observed;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(RuntimeError::Conflict(
+        "Kubernetes Sandbox Pod terminal DELETE CAS retries exhausted".into(),
+    ))
 }

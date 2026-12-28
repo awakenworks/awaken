@@ -101,29 +101,33 @@ pub(super) async fn append_pending_transaction(
             return Ok(false);
         }
     }
-    let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
+    // Atomic upsert avoids the TOCTOU window where a concurrent ack/delete
+    // removes the pending row between `ON CONFLICT DO NOTHING` and a second
+    // `SELECT` during idempotency validation.
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO {prefix}_pending \
          (message_id, run_id, thread_id, payload, available_at) \
-         VALUES ($1, $2, $3, $4, $5) ON CONFLICT (message_id) DO NOTHING"
+         VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT (message_id) DO UPDATE SET message_id = {prefix}_pending.message_id \
+         RETURNING (xmax = 0) AS inserted, message_id, run_id, thread_id, payload, available_at"
     )))
     .bind(&input.message_id)
     .bind(&input.run_id.0)
     .bind(&input.thread_id.0)
     .bind(Json(&input.payload))
     .bind(input.available_at_ms.map(crate::clock::db_millis))
-    .execute(&mut **tx)
+    .fetch_one(&mut **tx)
     .await
     .map_err(store_error)?;
-    if inserted.rows_affected() > 0 {
+    let inserted: bool = row.try_get("inserted").map_err(store_error)?;
+    if inserted {
         return Ok(true);
     }
-    match load_pending_input(&mut **tx, prefix, &input.message_id).await? {
-        Some(existing) if existing == *input => Ok(false),
-        Some(_) => Err(idempotency_conflict(&input.message_id, "pending-input")),
-        None => Err(DispatchError::Rejected(format!(
-            "pending-input `{}` vanished during idempotency validation",
-            input.message_id
-        ))),
+    let existing = decode_pending_row(&row)?;
+    if existing == *input {
+        Ok(false)
+    } else {
+        Err(idempotency_conflict(&input.message_id, "pending-input"))
     }
 }
 

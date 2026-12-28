@@ -163,7 +163,7 @@ async fn claimed_request(
 ) -> Result<Option<RunDispatch>, ApplicationError> {
     let Some(guard) = service
         .dispatch
-        .lock_commit_epoch(claim)
+        .acquire_commit_authority(claim)
         .await
         .map_err(|error| ApplicationError::unavailable(error.to_string()))?
     else {

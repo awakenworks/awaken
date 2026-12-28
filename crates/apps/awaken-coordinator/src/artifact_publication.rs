@@ -65,7 +65,7 @@ impl ClaimFencedArtifactPublisher {
         workspace_id: &str,
         session_id: &str,
         idempotency_scope: Option<&str>,
-    ) -> Result<Option<awaken_dispatch::CommitEpochGuard>, ArtifactPublicationError> {
+    ) -> Result<Option<awaken_dispatch_contract::ClaimAuthority>, ArtifactPublicationError> {
         let guard = match fence {
             Some(ResourceOperationFence::SessionMaterialization(_))
             | Some(ResourceOperationFence::RepositoryPublication { .. }) => {
@@ -83,7 +83,7 @@ impl ClaimFencedArtifactPublisher {
                 }
                 let guard = self
                     .dispatch
-                    .lock_commit_epoch(claim)
+                    .acquire_commit_authority(claim)
                     .await
                     .map_err(|error| ArtifactPublicationError::new(error.to_string()))?
                     .filter(|guard| guard.is_live_at(self.clock.now_ms()))
@@ -228,7 +228,7 @@ impl ClaimFencedArtifactPublisher {
 }
 
 async fn complete_guarded_artifact<T>(
-    guard: Option<awaken_dispatch::CommitEpochGuard>,
+    guard: Option<awaken_dispatch_contract::ClaimAuthority>,
     result: Result<T, ArtifactPublicationError>,
 ) -> Result<T, ArtifactPublicationError> {
     match guard {

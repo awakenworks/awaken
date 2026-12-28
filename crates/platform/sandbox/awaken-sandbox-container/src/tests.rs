@@ -7794,3 +7794,52 @@ async fn disposal_distinguishes_absent_container_from_unquiet_quiescence_failure
         .await
         .expect("A4/C6 retry after completed removal is idempotent");
 }
+
+#[tokio::test]
+async fn fenced_prepare_disposal_does_not_deadlock_on_unquiescable_pod_without_writable_secrets() {
+    use pc::Sandbox as _;
+
+    // Cause-effect regression for live ACK failed/deleting Sandbox Pod cleanup:
+    //   F1: effect-fenced terminal cleanup, no writable secrets, container cannot be
+    //       quiesced (e.g., Pod already Failed/deleting) -> prepare_disposal_for_effect
+    //       returns Ok(fence) so dispose_for_effect can remove the Pod and PVC instead
+    //       of livelocking forever.
+    //   F2: effect-fenced terminal cleanup WITH a writable durable secret and unquiescable
+    //       container -> write_back_secrets still fails closed before removal.
+    let runtime = Arc::new(FakeRuntime::default());
+    let provider = ContainerProvider::for_test(runtime.clone(), "fixture");
+    let mut s = spec("fenced-unquiescable");
+    s.mounts.clear();
+    s.env.clear();
+    let sandbox = provider.create_container(&s).await.unwrap();
+    pc::Sandbox::spawn(&sandbox, pc::Command::new(["sh", "-c", "true"]))
+        .await
+        .expect("F1 process exec starts");
+    runtime.st.lock().unwrap().fail_spawn = true;
+
+    let fence =
+        pc::SandboxEffectFence::new("terminal-cleanup", "owner", "boot", 1, u64::MAX - 1).unwrap();
+    let authority = pc::test_support::EffectAuthority::new(&fence);
+    let prepared = sandbox
+        .prepare_disposal_for_effect(&fence, &authority)
+        .await
+        .expect("F1 fenced prepare must not deadlock when no in-container harvest remains");
+    assert_eq!(prepared, fence);
+
+    let authorization = crate::test_support::disposal_authorization(&prepared);
+    let disposal_authority = pc::test_support::EffectAuthority::new(authorization.effect_fence());
+    sandbox
+        .dispose_for_effect(&authorization, &disposal_authority)
+        .await
+        .expect("F1 dispose_for_effect proceeds and removes the unquiescable container");
+    assert!(
+        runtime
+            .st
+            .lock()
+            .unwrap()
+            .removals
+            .iter()
+            .any(|(id, _)| id == "cid-fenced-unquiescable"),
+        "F1 physical container was removed"
+    );
+}

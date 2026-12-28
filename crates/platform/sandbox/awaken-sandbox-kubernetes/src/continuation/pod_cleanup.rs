@@ -20,6 +20,7 @@ use kube::api::PostParams;
 pub(crate) const CLAIM_UID_ANNOTATION: &str = "awaken.dev/continuation-claim-uid";
 pub(crate) use awaken_worker_fleet_kubernetes::CONTINUATION_CLEANUP_FINALIZER;
 const CONTINUATION_CLEANUP_GATE_ANNOTATION: &str = "awaken.dev/continuation-cleanup-gate";
+pub(crate) const POD_CLEANUP_GATE_CAS_ATTEMPTS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PodCleanupAuthorizationAdmission {
@@ -55,7 +56,7 @@ impl PodCleanupAuthorization {
         }
     }
 
-    fn retainer(&self) -> &'static str {
+    pub(crate) fn retainer(&self) -> &'static str {
         match self {
             Self::OriginalCreate(_) => awaken_container_contract::ORIGINAL_GUARD_FINALIZER,
             _ => CONTINUATION_CLEANUP_FINALIZER,
@@ -242,9 +243,9 @@ pub(crate) const fn pod_cleanup_gate_admission(
 #[derive(Clone, Debug)]
 pub(crate) struct PendingPodCleanup {
     pub(crate) pod: Pod,
-    name: String,
-    uid: String,
-    authorization: PodCleanupAuthorization,
+    pub(crate) name: String,
+    pub(crate) uid: String,
+    pub(crate) authorization: PodCleanupAuthorization,
 }
 
 impl PendingPodCleanup {

@@ -132,11 +132,16 @@ impl<R: ContainerRuntime + 'static> ContainerSandbox<R> {
         // claim. Managed terminal/continuation cleanup carries an effect
         // fence and must use Host terminal-v2 reconciliation plus the explicit
         // acknowledgement port instead of replaying this stale claim.
-        let skipped_memory_harvest = if effect_fence.is_none() {
-            self.harvest_memory_snapshots(&seal).await?
-        } else {
-            false
-        };
+        if effect_fence.is_some() {
+            // Fenced terminal disposal never runs RunV1 in-container memory harvest,
+            // and `write_back_secrets` above has already failed closed if any
+            // writable durable credential required quiescence. Returning
+            // `SkippedInContainerReads` here when no in-container read was skipped
+            // would abort `prepare_disposal_for_effect` before `dispose_for_effect`
+            // can remove a failed/deleting Pod and its retained PVC.
+            return Ok(DisposalHarvest::Complete);
+        }
+        let skipped_memory_harvest = self.harvest_memory_snapshots(&seal).await?;
         Ok(match seal.unquiet() {
             None => DisposalHarvest::Complete,
             // An already-absent container has no live processes left to

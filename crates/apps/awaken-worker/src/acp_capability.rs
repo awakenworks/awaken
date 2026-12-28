@@ -64,6 +64,11 @@ pub(crate) struct ConfiguredAcpCapabilityObservationSource {
     clock: Arc<dyn awaken_time::WallClock>,
 }
 
+/// Maximum simultaneous ACP capability probe sandboxes spawned per Worker so a
+/// Worker startup or retry wave cannot saturate cluster Pod/CPU capacity while
+/// still allowing independent probe targets to overlap.
+const MAX_CONCURRENT_ACP_PROBES: usize = 2;
+
 impl ConfiguredAcpCapabilityObservationSource {
     pub(crate) fn new(
         mut targets: Vec<ConfiguredAcpCapabilityTarget>,
@@ -99,11 +104,17 @@ impl ConfiguredAcpCapabilityObservationSource {
             return Ok(cached);
         }
         let mut probes = tokio::task::JoinSet::new();
+        let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ACP_PROBES));
         for (index, entry) in self.targets.iter().cloned().enumerate() {
             let negotiator = self.negotiator.clone();
             let cwd = self.cwd.clone();
             let clock = self.clock.clone();
+            let permits = Arc::clone(&permits);
             probes.spawn(async move {
+                let _permit = permits
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| "ACP capability probe concurrency limiter closed".to_string())?;
                 let observation = entry
                     .verified
                     .get_or_try_init(|| async {
@@ -570,5 +581,62 @@ mod tests {
             "already verified peer must not recreate its probe environment"
         );
         assert_eq!(probe.flaky_creates.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn bounded_probe_concurrency_caps_simultaneous_sandboxes_at_two() {
+        // Cause-effect regression: launching 6 configured ACP probe targets
+        // must never spawn more than MAX_CONCURRENT_ACP_PROBES (2) sandboxes
+        // concurrently, while still overlapping 2 probes and returning all 6
+        // observations sorted by cli_id.
+        struct ConcurrencyRecordingProbe {
+            in_flight: AtomicUsize,
+            max_in_flight: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl AcpCapabilityNegotiator for ConcurrencyRecordingProbe {
+            async fn negotiate_command(
+                &self,
+                _argv: &awaken_acp_contract::AcpCommand,
+                _cwd: &Path,
+                _auth_method_id: Option<&str>,
+            ) -> Result<NegotiatedAcpCapabilities, String> {
+                let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+                for _ in 0..4 {
+                    tokio::task::yield_now().await;
+                }
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok(negotiated_capabilities())
+            }
+        }
+
+        let probe = Arc::new(ConcurrencyRecordingProbe {
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+        });
+        let targets = ["f", "e", "d", "c", "b", "a"]
+            .into_iter()
+            .map(|id| configured_target(id, id))
+            .collect();
+        let source = ConfiguredAcpCapabilityObservationSource::new(
+            targets,
+            probe.clone(),
+            PathBuf::from("/workspace"),
+            awaken_time::system_clock(),
+        );
+
+        let observations = source.capability_observations().await.unwrap();
+        assert_eq!(observations.len(), 6);
+        assert!(
+            probe.max_in_flight.load(Ordering::SeqCst) <= MAX_CONCURRENT_ACP_PROBES,
+            "concurrent ACP probes must stay bounded at <= {MAX_CONCURRENT_ACP_PROBES}"
+        );
+        assert_eq!(
+            probe.max_in_flight.load(Ordering::SeqCst),
+            MAX_CONCURRENT_ACP_PROBES,
+            "independent probes still overlap up to the concurrency bound"
+        );
     }
 }

@@ -528,6 +528,13 @@ impl ClaimAuthority {
             Self::Conditional(g) => &g.observation.request,
         }
     }
+    pub fn matches_execution_scope(&self, workspace_id: &str, session_id: &str) -> bool {
+        self.request()
+            .execution_scope
+            .as_ref()
+            .is_some_and(|scope| scope.0.0 == workspace_id)
+            && self.request().thread_id().0 == session_id
+    }
     pub fn is_live_at(&self, now_ms: u64) -> bool {
         match self {
             Self::Locked(g) => g.is_live_at(now_ms),

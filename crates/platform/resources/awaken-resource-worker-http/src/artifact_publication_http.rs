@@ -626,7 +626,7 @@ async fn authorize_artifact_effect(
     workspace_id: &str,
     session_id: &str,
     idempotency_scope: Option<&str>,
-) -> Result<Option<awaken_dispatch_contract::CommitEpochGuard>, StatusCode> {
+) -> Result<Option<awaken_dispatch_contract::ClaimAuthority>, StatusCode> {
     let mut run_guard = None;
     match fence {
         ResourceOperationFence::SessionMaterialization(_)
@@ -649,7 +649,7 @@ async fn authorize_artifact_effect(
             ) {
                 return Err(status);
             }
-            let guard = match service.dispatch.lock_commit_epoch(claim).await {
+            let guard = match service.dispatch.acquire_commit_authority(claim).await {
                 Ok(Some(guard)) if guard.is_live_at(clock_ms(service.clock.as_ref())) => guard,
                 Ok(_) => return Err(StatusCode::CONFLICT),
                 Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
@@ -853,7 +853,7 @@ async fn capture_artifacts(
 }
 
 async fn complete_artifact_response(
-    guard: Option<awaken_dispatch_contract::CommitEpochGuard>,
+    guard: Option<awaken_dispatch_contract::ClaimAuthority>,
     result: Result<Response, ResourcePurgeError>,
 ) -> Response {
     let result = match guard {

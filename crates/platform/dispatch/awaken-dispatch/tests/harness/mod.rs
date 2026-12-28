@@ -1658,6 +1658,29 @@ pub async fn assert_cross_thread_outbox<S: awaken_dispatch::ControlDispatch>(sto
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].input.message_id, "x1");
     assert_eq!(store.relay().await.unwrap(), 0, "the outbox was drained");
+
+    // Concurrent idempotent `stage()` retries racing against `relay()` must
+    // never fail with a vanished-row error on any backend.
+    for round in 0..32 {
+        let race_input = PendingInput {
+            message_id: format!("x-race-{round}"),
+            run_id: RunId("run-2".to_string()),
+            thread_id: target.clone(),
+            payload: awaken_dispatch_contract::PendingInputPayload::delivery(
+                format!("c-race-{round}"),
+                ResumeResult::Input(format!("hi-{round}")),
+                Vec::new(),
+            ),
+            available_at_ms: None,
+        };
+        assert!(store.stage(race_input.clone()).await.unwrap());
+        let (retry, relayed) = tokio::join!(store.stage(race_input.clone()), store.relay());
+        retry.expect("concurrent idempotent stage retry must not fail when relay deletes outbox");
+        relayed.expect("concurrent relay must succeed");
+        store.relay().await.unwrap();
+    }
+    let final_records = store.list(&target).await.unwrap();
+    assert_eq!(final_records.len(), 33);
 }
 
 /// Cause/effect decision table CE-SM4..SM7 for every dispatch backend.

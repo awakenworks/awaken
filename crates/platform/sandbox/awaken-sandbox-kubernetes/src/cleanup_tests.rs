@@ -1287,6 +1287,7 @@ struct ApiState {
     projected_lists: usize,
     projected_deleted: Arc<Semaphore>,
     release_conflict: bool,
+    delete_conflicts: usize,
     read_failure: Option<u16>,
 }
 
@@ -1412,6 +1413,23 @@ impl ApiState {
                 (200, json!(replacement))
             }
             ("DELETE", "pods" | "persistentvolumeclaims") => {
+                if resource == "pods" && self.delete_conflicts > 0 {
+                    self.delete_conflicts -= 1;
+                    if let Some(pod) = self.pod.as_mut() {
+                        let version: u64 = pod
+                            .metadata
+                            .resource_version
+                            .as_deref()
+                            .unwrap_or("1")
+                            .parse()
+                            .unwrap_or(1);
+                        pod.metadata.resource_version = Some((version + 1).to_string());
+                    }
+                    return (
+                        409,
+                        json!({"kind":"Status", "apiVersion":"v1", "status":"Failure", "reason":"Conflict", "message":"Operation cannot be fulfilled on pods: Precondition failed: ResourceVersion in precondition", "code":409}),
+                    );
+                }
                 let metadata = if resource == "pods" {
                     &mut self.pod.as_mut().unwrap().metadata
                 } else {
@@ -1737,6 +1755,7 @@ async fn fixture_with_cut(
         projected_lists: 0,
         projected_deleted: Arc::new(Semaphore::new(0)),
         release_conflict: conflict,
+        delete_conflicts: 0,
         read_failure: None,
     }));
     let reached = Arc::new(Notify::new());

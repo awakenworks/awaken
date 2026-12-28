@@ -96,6 +96,151 @@ async fn original_guard_handoff_refuses_unproved_source_or_restore_authority() {
 }
 
 #[tokio::test]
+async fn terminal_pod_delete_retries_kubelet_status_churn_409_and_keeps_fail_closed_invariants() {
+    // Cause-effect table for guarded terminal Pod DELETE (after cleanup gate acquisition):
+    //   D1: 1..=3 consecutive RV 409 Conflicts on DELETE pods (kubelet status churn while
+    //       holding CONTINUATION_CLEANUP_FINALIZER) -> fresh GET + re-verify UID & gate -> converges.
+    //   D2: 4 consecutive RV 409 Conflicts -> bounded Err(Conflict), never loops.
+    //   D3: 409 followed by Pod UID replacement -> fails closed immediately, replacement Pod untouched.
+    //   D4: 409 followed by lost/tampered cleanup gate -> fails closed immediately.
+    for conflicts in [1usize, 2, 3] {
+        let (runtime, state, _, _, server) = fixture(0, false).await;
+        let authorization = awaken_sandbox_container::test_support::disposal_authorization(
+            &pc::SandboxEffectFence::new("cleanup", "owner", "boot", 1, u64::MAX - 1).unwrap(),
+        );
+        let authority = EffectAuthority::new(authorization.effect_fence());
+        let admit = || {
+            pc::with_current_sandbox_effect(authorization.effect_fence(), &authority, |_| Ok(()))
+                .map_err(backend)
+        };
+        let requested = continuation::PodCleanupAuthorization::Aggregate(authorization.clone());
+        let observed = state.lock().unwrap().pod.clone().unwrap();
+        let pending = continuation::acquire_pod_cleanup_gate_with_authorization(
+            &runtime.pods(),
+            &observed,
+            "pod-uid",
+            &requested,
+            &admit,
+        )
+        .await
+        .unwrap();
+        state.lock().unwrap().delete_conflicts = conflicts;
+
+        pod_removal::begin_guarded_terminal_pod_delete(&runtime, &pending, false, None, &admit)
+            .await
+            .unwrap_or_else(|err| panic!("D1 ({conflicts} delete conflicts) must converge: {err}"));
+
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .writes
+                .iter()
+                .filter(|w| w.as_str() == "DELETE pods")
+                .count(),
+            1,
+            "D1 ({conflicts} conflicts) commits exact Pod DELETE once"
+        );
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    // D2: 4 consecutive 409s exhaust the bounded attempts cleanly.
+    {
+        let (runtime, state, _, _, server) = fixture(0, false).await;
+        let authorization = awaken_sandbox_container::test_support::disposal_authorization(
+            &pc::SandboxEffectFence::new("cleanup", "owner", "boot", 1, u64::MAX - 1).unwrap(),
+        );
+        let authority = EffectAuthority::new(authorization.effect_fence());
+        let admit = || {
+            pc::with_current_sandbox_effect(authorization.effect_fence(), &authority, |_| Ok(()))
+                .map_err(backend)
+        };
+        let requested = continuation::PodCleanupAuthorization::Aggregate(authorization.clone());
+        let observed = state.lock().unwrap().pod.clone().unwrap();
+        let pending = continuation::acquire_pod_cleanup_gate_with_authorization(
+            &runtime.pods(),
+            &observed,
+            "pod-uid",
+            &requested,
+            &admit,
+        )
+        .await
+        .unwrap();
+        state.lock().unwrap().delete_conflicts = 4;
+
+        let err =
+            pod_removal::begin_guarded_terminal_pod_delete(&runtime, &pending, false, None, &admit)
+                .await
+                .expect_err("D2 must fail boundedly after exhausting retries");
+        assert!(
+            matches!(&err, RuntimeError::Conflict(_))
+                || err.to_string().contains("409")
+                || err.to_string().contains("Conflict"),
+            "D2 error={err}"
+        );
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    // D3 & D4: stale RV triggers 409; fresh GET exposes replaced UID or missing gate -> fail closed.
+    for row in ["stale-uid", "lost-gate"] {
+        let (runtime, state, _, _, server) = fixture(0, false).await;
+        let authorization = awaken_sandbox_container::test_support::disposal_authorization(
+            &pc::SandboxEffectFence::new("cleanup", "owner", "boot", 1, u64::MAX - 1).unwrap(),
+        );
+        let authority = EffectAuthority::new(authorization.effect_fence());
+        let admit = || {
+            pc::with_current_sandbox_effect(authorization.effect_fence(), &authority, |_| Ok(()))
+                .map_err(backend)
+        };
+        let requested = continuation::PodCleanupAuthorization::Aggregate(authorization.clone());
+        let observed = state.lock().unwrap().pod.clone().unwrap();
+        let pending = continuation::acquire_pod_cleanup_gate_with_authorization(
+            &runtime.pods(),
+            &observed,
+            "pod-uid",
+            &requested,
+            &admit,
+        )
+        .await
+        .unwrap();
+        {
+            let mut snapshot = state.lock().unwrap();
+            let pod = snapshot.pod.as_mut().unwrap();
+            pod.metadata.resource_version = Some("99".into());
+            match row {
+                "stale-uid" => {
+                    pod.metadata.uid = Some("replacement-pod-uid".into());
+                }
+                "lost-gate" => {
+                    if let Some(annotations) = pod.metadata.annotations.as_mut() {
+                        annotations.remove("awaken.dev/continuation-cleanup-gate");
+                    }
+                    pod.metadata.finalizers = None;
+                }
+                _ => unreachable!(),
+            }
+        }
+        let err =
+            pod_removal::begin_guarded_terminal_pod_delete(&runtime, &pending, false, None, &admit)
+                .await
+                .expect_err("D3/D4 must fail closed on fresh GET");
+        assert!(
+            !state
+                .lock()
+                .unwrap()
+                .writes
+                .iter()
+                .any(|w| w.as_str() == "DELETE pods"),
+            "{row} must never commit DELETE on tampered/replaced Pod; err={err}"
+        );
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+}
+
+#[tokio::test]
 async fn original_guard_response_loss_replays_the_same_original_participants() {
     // Causes: C1 exact failed/deleting original + guard + PVC + full UID set;
     // C2 current separately prepared disposal authority; C3 response is lost

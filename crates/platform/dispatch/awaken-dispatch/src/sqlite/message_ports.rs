@@ -318,28 +318,33 @@ impl Outbox for SqliteDispatchStore {
         input.validate()?;
         let payload = json(&input)?;
         let (_authority, mut conn) = self.with_conn().await?;
+        // Hold a write transaction across INSERT + conflict SELECT so a
+        // concurrent `relay()` cannot delete the outbox row mid-check.
+        let mut tx = immediate(&mut conn).await?;
         let changed = sqlx::query(
             "INSERT INTO runtime_outbox (message_id, payload) VALUES (?1,?2) \
              ON CONFLICT(message_id) DO NOTHING",
         )
         .bind(&input.message_id)
         .bind(payload)
-        .execute(&mut *conn)
+        .execute(&mut *tx)
         .await
         .map_err(store_error)?
         .rows_affected();
         if changed > 0 {
+            tx.commit().await.map_err(store_error)?;
             return Ok(true);
         }
         let existing = sqlx::query_scalar::<_, String>(
             "SELECT payload FROM runtime_outbox WHERE message_id = ?1",
         )
         .bind(&input.message_id)
-        .fetch_optional(&mut *conn)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(store_error)?
         .map(|stored| serde_json::from_str::<PendingInput>(&stored).map_err(json_err))
         .transpose()?;
+        tx.commit().await.map_err(store_error)?;
         match existing {
             Some(existing) if existing == input => Ok(false),
             Some(_) => Err(idempotency_conflict(&input.message_id, "outbox")),

@@ -236,36 +236,35 @@ impl Outbox for PostgresDispatchStore {
         let input = normalize_pending_millis(input);
         input.validate()?;
         let p = NS;
-        let result = sqlx::query(sqlx::AssertSqlSafe(format!(
+        // Single-statement upsert eliminates the TOCTOU window where a
+        // concurrent `relay()` deletes the outbox row between `ON CONFLICT DO
+        // NOTHING` and a follow-up `SELECT`. On conflict with a row concurrently
+        // deleted by `relay()`, PostgreSQL retries the `INSERT` cleanly; on
+        // conflict with a live row, it returns the existing payload atomically
+        // without mutating it.
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {p}_outbox (message_id, payload) VALUES ($1, $2) \
-             ON CONFLICT (message_id) DO NOTHING"
+             ON CONFLICT (message_id) DO UPDATE SET payload = {p}_outbox.payload \
+             RETURNING (xmax = 0) AS inserted, payload"
         )))
         .bind(&input.message_id)
         .bind(Json(&input))
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await
         .map_err(store_error)?;
-        if result.rows_affected() > 0 {
+        let inserted: bool = row.try_get("inserted").map_err(store_error)?;
+        if inserted {
             return Ok(true);
         }
-        let existing = sqlx::query("SELECT payload FROM runtime_outbox WHERE message_id = $1")
-            .bind(&input.message_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(store_error)?
-            .map(|row| {
-                row.try_get::<Json<PendingInput>, _>("payload")
-                    .map(|value| value.0)
-            })
-            .transpose()
-            .map_err(store_error)?;
-        match existing {
-            Some(existing) if existing == input => Ok(false),
-            Some(_) => Err(idempotency_conflict(&input.message_id, "outbox")),
-            None => Err(DispatchError::Rejected(format!(
-                "outbox `{}` vanished during idempotency validation",
-                input.message_id
-            ))),
+        let existing = normalize_pending_millis(
+            row.try_get::<Json<PendingInput>, _>("payload")
+                .map_err(store_error)?
+                .0,
+        );
+        if existing == input {
+            Ok(false)
+        } else {
+            Err(idempotency_conflict(&input.message_id, "outbox"))
         }
     }
 
