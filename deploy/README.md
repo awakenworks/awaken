@@ -50,10 +50,10 @@ workstation-native `awaken-worker` binary (`cargo build --release --locked -p aw
 Verify an archive's checksum and proof manifest before installing:
 
 ```sh
-sha256sum -c awaken-v1.0.0-x86_64-unknown-linux-gnu.tar.gz.sha256
+sha256sum -c awaken-v1.0.1-x86_64-unknown-linux-gnu.tar.gz.sha256
 python3 scripts/release/verification_manifest.py validate \
-  --artifact awaken-v1.0.0-x86_64-unknown-linux-gnu.tar.gz \
-  --manifest awaken-v1.0.0-x86_64-unknown-linux-gnu.tar.gz.verification.json \
+  --artifact awaken-v1.0.1-x86_64-unknown-linux-gnu.tar.gz \
+  --manifest awaken-v1.0.1-x86_64-unknown-linux-gnu.tar.gz.verification.json \
   --expected-profile standard --require-proof-execution
 ```
 
@@ -76,11 +76,11 @@ overlapping `awaken worker` compatibility command.
 ## Docker Compose quickstart
 
 The Compose quickstart ([deploy/compose.yaml](compose.yaml)) runs the signed
-Management image (`ghcr.io/awakenworks/awaken:${AWAKEN_VERSION:-v1.0.0}`) with a
+Management image (`ghcr.io/awakenworks/awaken:${AWAKEN_VERSION:-v1.0.1}`) with a
 named persistent volume (`awaken-data:/var/lib/awaken`):
 
 ```sh
-AWAKEN_VERSION=v1.0.0 docker compose -f deploy/compose.yaml up -d
+AWAKEN_VERSION=v1.0.1 docker compose -f deploy/compose.yaml up -d
 docker compose -f deploy/compose.yaml logs awaken
 curl -fsS http://127.0.0.1:8080/v1/capabilities
 ```

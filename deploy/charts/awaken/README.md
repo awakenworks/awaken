@@ -15,7 +15,7 @@ two deployment topologies using the signed GHCR release images:
 
 ```sh
 helm install awaken oci://ghcr.io/awakenworks/charts/awaken \
-  --version 1.0.0 \
+  --version 1.0.1 \
   --namespace awaken --create-namespace
 ```
 
@@ -36,18 +36,18 @@ helm install awaken deploy/charts/awaken \
 
 ```sh
 kubectl run awaken-init-control --rm -it --restart=Never -n awaken \
-  --image=ghcr.io/awakenworks/awaken-control:v1.0.0 -- \
+  --image=ghcr.io/awakenworks/awaken-control:v1.0.1 -- \
   database migrate --config /etc/awaken/control.toml \
   --initialize-installation --initialization-reference initial-k8s-install
 ```
 
-(Repeat for `awaken-coordinator:v1.0.0` with `/etc/awaken/coordinator.toml`.)
+(Repeat for `awaken-coordinator:v1.0.1` with `/etc/awaken/coordinator.toml`.)
 
 3. **Install or upgrade the split release**:
 
 ```sh
 helm upgrade --install awaken oci://ghcr.io/awakenworks/charts/awaken \
-  --version 1.0.0 \
+  --version 1.0.1 \
   --namespace awaken --create-namespace \
   --set topology=split \
   --set control.existingConfigSecret=awaken-control-config \
