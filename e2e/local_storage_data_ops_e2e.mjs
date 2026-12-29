@@ -102,7 +102,7 @@ async function startPostgres() {
     '-e', 'POSTGRES_PASSWORD=test',
     '-e', 'POSTGRES_DB=awaken_url',
     '-p', '127.0.0.1::5432',
-    '--health-cmd=psql -U postgres -d awaken_url -c "SELECT 1" >/dev/null',
+    '--health-cmd=psql -h 127.0.0.1 -U postgres -d awaken_url -c "SELECT 1" >/dev/null',
     '--health-interval=1s', '--health-timeout=2s', '--health-retries=30',
     'postgres:16-alpine',
   );
@@ -113,7 +113,7 @@ async function startPostgres() {
     { timeoutMs: 60_000, pollMs: 250 },
   );
   for (const db of ['awaken_cfg', 'awaken_sm', 'awaken_adv', 'awaken_obj']) {
-    docker('exec', container, 'psql', '-U', 'postgres', '-d', 'awaken_url', '-c', `CREATE DATABASE ${db}`);
+    docker('exec', container, 'psql', '-h', '127.0.0.1', '-U', 'postgres', '-d', 'awaken_url', '-c', `CREATE DATABASE ${db}`);
   }
   const mapping = docker('port', container, '5432/tcp').split('\n')[0];
   const hostPort = mapping.slice(mapping.lastIndexOf(':') + 1);

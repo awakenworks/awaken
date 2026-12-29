@@ -78,15 +78,17 @@ export function projectAcpRuntimeContract(contract) {
 }
 
 function loadAcpRuntimeContract() {
-  let raw;
-  try {
-    raw = execFileSync(
-      process.env.CARGO || 'cargo',
-      ['run', '--quiet', '-p', 'awaken-acp-catalog', '--example', 'image_runtime_contract'],
-      { cwd: repositoryRoot, encoding: 'utf8', env: checkoutLocalCargoEnvironment(repositoryRoot) },
-    );
-  } catch (cause) {
-    throw new Error('ACP runtime contract generator failed', { cause });
+  let raw = process.env.AWAKEN_ACP_RUNTIME_IMAGE_CONTRACT_JSON;
+  if (!raw || raw.trim() === '') {
+    try {
+      raw = execFileSync(
+        process.env.CARGO || 'cargo',
+        ['run', '--quiet', '-p', 'awaken-acp-catalog', '--example', 'image_runtime_contract'],
+        { cwd: repositoryRoot, encoding: 'utf8', env: checkoutLocalCargoEnvironment(repositoryRoot) },
+      );
+    } catch (cause) {
+      throw new Error('ACP runtime contract generator failed', { cause });
+    }
   }
   try {
     return JSON.parse(raw);

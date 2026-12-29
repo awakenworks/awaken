@@ -6,6 +6,8 @@
 
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
 import { createInterface } from 'node:readline';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,11 +18,13 @@ type Message = { jsonrpc?: string; id?: Json; method?: string; params?: any; res
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-function buildDemo(): string {
+function buildDemo(snapshotDir: string): string {
+  const exe = process.platform === 'win32' ? 'awaken-mcp-stdio-demo.exe' : 'awaken-mcp-stdio-demo';
   return cargoExecutable({
     cwd: ROOT,
     packageName: 'awaken-protocol-mcp',
     targetName: 'awaken-mcp-stdio-demo',
+    snapshotDestination: path.join(snapshotDir, exe),
   });
 }
 
@@ -88,7 +92,8 @@ class Peer {
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function main(): Promise<void> {
-  const peer = new Peer(buildDemo());
+  const snapshotDir = fs.mkdtempSync(path.join(os.tmpdir(), 'awaken-mcp-stdio-'));
+  const peer = new Peer(buildDemo(snapshotDir));
   try {
     const initialized = await peer.request('initialize', {
       protocolVersion: '2025-11-25',
@@ -174,6 +179,7 @@ async function main(): Promise<void> {
     );
   } finally {
     await peer.close();
+    fs.rmSync(snapshotDir, { recursive: true, force: true });
   }
 }
 

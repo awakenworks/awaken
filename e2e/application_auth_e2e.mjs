@@ -25,6 +25,7 @@ import {
   startUpstream,
   stopServer,
   waitForPort,
+  waitForValue,
 } from './harness.mjs';
 
 const PORT = Number(process.env.E2E_PORT ?? 38642);
@@ -841,12 +842,26 @@ async function main() {
     await cpChat.sendMessage({ text: 'materialize sandbox for explicit suspend' });
     assert.ok(assistantText(cpChat).length > 0, 'checkpoint session completed turn 1');
 
-    const suspendCp = await request(
-      base,
-      'POST',
-      `/v1/awaken/sessions/${cpSessionId}/sandbox/suspend`,
-      undefined,
-      serviceToken,
+    // AI SDK stream `finish` may arrive milliseconds before server-side Run
+    // settlement commits `Idle` and closes `active_activities`; retry only that
+    // transient 409 conflict until settlement lands.
+    const suspendCp = await waitForValue(
+      async () => {
+        const res = await request(
+          base,
+          'POST',
+          `/v1/awaken/sessions/${cpSessionId}/sandbox/suspend`,
+          undefined,
+          serviceToken,
+        );
+        if (res.status === 409 && res.text.includes('active Run or open activity')) {
+          return null;
+        }
+        return res;
+      },
+      Boolean,
+      'explicit suspend after turn 1 Run settlement',
+      { timeoutMs: 15_000, pollMs: 50 },
     );
     assert.equal(suspendCp.status, 200, `explicit suspend succeeds: ${suspendCp.text}`);
     assert.ok(

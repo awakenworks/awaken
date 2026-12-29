@@ -51,12 +51,6 @@ reason = "Unshared recovery projection, remote-reattachment lost-task, and local
 evidence = "cargo test -p awaken-dispatch-execution (inline #[cfg(test)] in crates/platform/execution/awaken-dispatch-execution/src/worker.rs)"
 
 [[waiver]]
-path = "crates/platform/dispatch/awaken-dispatch-contract/src/commit_epoch.rs"
-ranges = ["177-179", "196-198", "208-211", "219-221", "289-290", "570", "579", "1230-1231", "1240-1242", "1245-1247", "1254-1256"]
-reason = "Commit-epoch monotonicity, stale-epoch fencing, and corrupt-receipt decode error branches unreachable from valid coordinators."
-evidence = "cargo test -p awaken-dispatch-contract (crates/platform/dispatch/awaken-dispatch-contract/tests/persisted_wire_golden.rs)"
-
-[[waiver]]
 path = "crates/platform/execution/awaken-session-run-delivery/src/hub/preview_backlog.rs"
 ranges = ["58-63", "84", "87", "95", "111", "123", "126-129", "140-149", "182", "186"]
 reason = "Preview ring-buffer cap-overflow eviction and lagged-subscriber recovery paths unreachable under bounded E2E traffic."
@@ -104,12 +98,6 @@ path = "crates/platform/session/awaken-session-application/src/event_batches/ope
 ranges = ["54", "61", "94-96", "104-106", "110-112", "147-148", "169", "172", "184", "235-236", "266", "280", "373", "376"]
 reason = "Outbox/CAS conflict, corrupt frozen-contract, and lost-accepted-member defensive guards unreachable without storage faults."
 evidence = "cargo test -p awaken-session-application (crates/platform/session/awaken-session-application/src/tests/application_fixture.rs)"
-
-[[waiver]]
-path = "crates/platform/resources/awaken-resource-worker-http/src/artifact_publication_http.rs"
-ranges = ["215-225", "823", "827", "831", "841", "844-846", "863-865", "867"]
-reason = "Nested-resource refusal in prepare_artifact_effects and indeterminate/503 HTTP transport fault-recovery branches."
-evidence = "cargo test -p awaken-resource-worker-http (crates/platform/resources/awaken-resource-worker-http/tests/artifact_publication_transport.rs)"
 
 [[waiver]]
 path = "crates/apps/awaken-coordinator/src/runtime_authority.rs"

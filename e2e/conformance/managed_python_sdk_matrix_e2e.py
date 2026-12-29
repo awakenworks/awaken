@@ -281,8 +281,17 @@ def exercise_beta_ga_change_point(base_url: str, operation_ids: set[str]) -> Non
         file = None
         skill = None
         try:
-            file = client.beta.files.upload(file=("matrix.txt", b"matrix", "text/plain"))
             slug = anthropic.__version__.replace(".", "-")
+            # Scope the uploaded bytes per wheel version so concurrent matrix
+            # workers against the shared server never collide on the same
+            # content-addressed File hash while another worker reclaims it.
+            file = client.beta.files.upload(
+                file=(
+                    f"matrix-{slug}.txt",
+                    f"matrix-{anthropic.__version__}".encode(),
+                    "text/plain",
+                )
+            )
             skill_body = (
                 f"---\nname: python-matrix-{slug}\n"
                 f"description: Python {anthropic.__version__} projection\n---\nFixture."

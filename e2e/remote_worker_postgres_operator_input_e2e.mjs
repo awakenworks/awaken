@@ -30,6 +30,7 @@ import {
   waitForValue,
 } from './harness.mjs';
 import { withoutControlAuthority } from './process_environment.mjs';
+import { workdirWorkerManifestFixture } from './fixtures/worker_manifest_fixture.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PG_PORT = Number(process.env.E2E_PORT ?? 38296);
@@ -492,6 +493,114 @@ async function main() {
         reason: 'no-workers dispatch check complete',
       });
       assert.ok(nwCancel.status >= 200 && nwCancel.status < 300, `R0 cancel failed: ${nwCancel.text}`);
+
+      // R0b: Deterministically verify PostgreSQL pending-input idempotency
+      // (insert, exact duplicate replay, and conflicting payload rejection)
+      // through the live worker dispatch HTTP boundary before spawning pgWorker.
+      const idempWorkerId = `pg-idemp-probe-${process.pid}`;
+      const workerHeaders = { 'x-awaken-worker-id': idempWorkerId };
+      const probeReg = await api(
+        pgCoord.baseUrl,
+        'POST',
+        '/v1/worker/register',
+        {
+          registration: {
+            worker_id: idempWorkerId,
+            incarnation_id: `${idempWorkerId}-${Date.now()}`,
+            manifest: workdirWorkerManifestFixture({
+              buildDigest: 'remote-pg-op-idemp-probe',
+              capabilities: ['host-executor/v1', 'native-runtime'],
+            }),
+          },
+        },
+        workerHeaders,
+      );
+      assert.equal(probeReg.status, 200, `R0b probe register failed: ${probeReg.text}`);
+      const probeIdentity = probeReg.json?.worker?.snapshot?.identity;
+      assert.ok(probeIdentity, 'R0b probe registration returns identity');
+      try {
+        const probeHb = await api(
+          pgCoord.baseUrl,
+          'POST',
+          '/v1/worker/heartbeat',
+          { identity: probeIdentity, heartbeat: { sequence: 1, ready: true, in_flight: 0 } },
+          workerHeaders,
+        );
+        assert.equal(probeHb.status, 200, `R0b probe heartbeat failed: ${probeHb.text}`);
+        const deliveryMsgId = `pg-idemp-delivery-${Date.now()}`;
+        const deliveryInput = {
+          message_id: deliveryMsgId,
+          run_id: nwRunId,
+          thread_id: nwSessionId,
+          available_at_ms: null,
+          payload: {
+            kind: 'delivery',
+            correlation_id: 'pg-idemp-corr-1',
+            result: { Input: 'idempotent-first-payload' },
+            context_messages: [],
+          },
+        };
+        const firstDeliver = await api(
+          pgCoord.baseUrl,
+          'POST',
+          '/v1/worker/dispatch/deliver_and_claim',
+          { identity: probeIdentity, input: deliveryInput },
+          workerHeaders,
+        );
+        assert.equal(firstDeliver.status, 200, `R0b first delivery failed: ${firstDeliver.text}`);
+        assert.equal(firstDeliver.json?.claimed, null, 'R0b cancelled run is not claimed');
+
+        const duplicateDeliver = await api(
+          pgCoord.baseUrl,
+          'POST',
+          '/v1/worker/dispatch/deliver_and_claim',
+          { identity: probeIdentity, input: deliveryInput },
+          workerHeaders,
+        );
+        assert.equal(
+          duplicateDeliver.status,
+          200,
+          `R0b exact duplicate delivery must succeed idempotently: ${duplicateDeliver.text}`,
+        );
+        assert.equal(duplicateDeliver.json?.claimed, null);
+
+        const conflictDeliver = await api(
+          pgCoord.baseUrl,
+          'POST',
+          '/v1/worker/dispatch/deliver_and_claim',
+          {
+            identity: probeIdentity,
+            input: {
+              ...deliveryInput,
+              payload: {
+                ...deliveryInput.payload,
+                result: { Input: 'conflicting-second-payload' },
+              },
+            },
+          },
+          workerHeaders,
+        );
+        assert.ok(
+          conflictDeliver.status >= 400,
+          `R0b conflicting payload with reused message_id must fail: ${conflictDeliver.status} ${conflictDeliver.text}`,
+        );
+        pass('R0b PostgreSQL pending-input idempotent replay and conflict rejection verified over HTTP');
+      } finally {
+        await api(
+          pgCoord.baseUrl,
+          'POST',
+          '/v1/worker/quiesced',
+          { identity: probeIdentity },
+          workerHeaders,
+        );
+        await api(
+          pgCoord.baseUrl,
+          'POST',
+          '/v1/worker/deregister',
+          { identity: probeIdentity },
+          workerHeaders,
+        );
+      }
 
       pgWorker = spawnServer(
         'probe',

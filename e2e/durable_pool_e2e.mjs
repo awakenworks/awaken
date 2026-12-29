@@ -36,9 +36,32 @@ async function messages() {
   return (await res.json()).messages ?? [];
 }
 
+async function dispatches() {
+  const res = await fetch(`${BASE}/v1/durable/threads/${THREAD}/dispatches`);
+  if (res.status !== 200) throw new Error(`dispatches ${res.status}: ${await res.text()}`);
+  return (await res.json()).dispatches ?? [];
+}
+
+// Wait for the pool to settle the dispatch row to Done before stopping the first
+// process; otherwise SIGTERM can land in the window between committing the
+// Assistant message and acknowledging the 30s dispatch lease, blocking the
+// post-restart run on the same thread until lease expiry.
+async function waitForDispatchDone(runId, timeoutMs = 20_000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const rows = await dispatches();
+    const row = rows.find((entry) => entry.run_id === runId);
+    if (!row || String(row.status).toLowerCase() === 'done') return row ?? null;
+    if (Date.now() > deadline) {
+      throw new Error(`timed out waiting for dispatch ${runId} to settle Done; saw ${JSON.stringify(rows)}`);
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
+
 // Poll committed truth until the pool has driven the run and an assistant reply is
 // committed — the caller observes durable completion by polling, not by driving.
-async function waitForAssistant(minCount, timeoutMs = 20_000) {
+async function waitForAssistant(minCount, timeoutMs = 45_000) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const msgs = await messages();
@@ -60,6 +83,7 @@ async function main() {
     pass(`background run queued (${runId}) — no foreground request will drive it`);
 
     const { assistants } = await waitForAssistant(1);
+    await waitForDispatchDone(runId);
     pass(`the pool drove the durable run to completion over the shared queue (reply: ${JSON.stringify(assistants[0].text)})`);
   } finally {
     await stopServer(server);

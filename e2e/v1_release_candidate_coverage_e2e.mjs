@@ -22,6 +22,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import Anthropic from '@anthropic-ai/sdk';
 import { automatedAllInOneArgs } from './awaken_cli_args.mjs';
 import {
+  availablePort,
   cleanupFixtureTree,
   dbFilePath,
   deploymentEnv,
@@ -477,7 +478,7 @@ async function sendAndWaitIdle(client, sessionId, text, label, timeoutMs = 60_00
 }
 
 async function main() {
-  const [PORT_A, PORT_B, PORT_C, PORT_D, PORT_E, PORT_F, PORT_DUP] = await distinctAvailablePorts(7);
+  const [PORT_A, PORT_DUP] = await distinctAvailablePorts(2);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'awaken-v1-rc-cov-'));
   const dataA = path.join(tmp, 'data-a');
   const dataB = path.join(tmp, 'data-b');
@@ -845,6 +846,7 @@ async function main() {
     // Part 2: Whitelisted local bare Git repositories + pushurl fence +
     //         fail-closed validation on Local / TrustedHost Workdir
     // =========================================================================
+    const PORT_B = await availablePort();
     serverB = spawnProduction(dataB, PORT_B, {
       workspace: WORKSPACE,
       controlSealKey: SEAL_KEY,
@@ -957,6 +959,7 @@ async function main() {
     // Part 3: TrustedHost Workdir scoped Hand execution + credentialed repo
     //         admission (SessionHand Workdir ControlledProcess binding)
     // =========================================================================
+    const PORT_C = await availablePort();
     serverC = spawnProduction(dataC, PORT_C, {
       workspace: WORKSPACE,
       controlSealKey: SEAL_KEY,
@@ -1094,9 +1097,6 @@ async function main() {
     await runV1RcAcpAndProbeCoverage({
       tmp,
       envBase: envA,
-      portNamespace: PORT_D,
-      portWorkdir: PORT_E,
-      portDocker: PORT_F,
       workspace: WORKSPACE,
       sealKey: SEAL_KEY,
       upstreamUrl: upstream.url,

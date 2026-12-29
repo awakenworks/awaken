@@ -525,8 +525,8 @@ jobs:
       AWAKEN_ADMISSION_PROFILE: qualification
       AWAKEN_BUILD_WORKLOAD_KIND: qualification
       AWAKEN_BUILD_OBSERVATION_KIND: project
-    runs-on: [self-hosted, linux, x64, awaken-full-gate]
-    timeout-minutes: 150
+    runs-on: [self-hosted, linux, x64, awaken-full-gate, awaken-heavy]
+    timeout-minutes: 240
     steps:
       - name: Check out the exact candidate revision
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -641,8 +641,8 @@ jobs:
       AWAKEN_ADMISSION_PROFILE: qualification
       AWAKEN_BUILD_WORKLOAD_KIND: qualification
       AWAKEN_BUILD_OBSERVATION_KIND: project
-    runs-on: [self-hosted, linux, x64, awaken-full-gate]
-    timeout-minutes: 150
+    runs-on: [self-hosted, linux, x64, awaken-full-gate, awaken-heavy]
+    timeout-minutes: 240
     steps:
       - name: Check out the exact candidate revision
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -1017,7 +1017,7 @@ jobs:
       AWAKEN_BUILD_WORKLOAD_KIND: qualification
       AWAKEN_BUILD_OBSERVATION_KIND: project
     runs-on: [self-hosted, linux, x64, awaken-full-gate]
-    timeout-minutes: 90
+    timeout-minutes: 180
     steps:
       - name: Check out the exact candidate revision
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

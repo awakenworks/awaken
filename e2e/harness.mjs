@@ -1266,6 +1266,7 @@ export async function allowManagedToolBoundaries({
     return idle?.stop_reason?.type === 'requires_action'
       && idle.stop_reason.event_ids.some((id) => !approved.has(id));
   };
+  const retrySeqlock = (error) => retryableReadStatus(error) !== null;
   let observation = await waitForSessionEventReceipt(
     client,
     sessionId,
@@ -1273,7 +1274,7 @@ export async function allowManagedToolBoundaries({
     betas,
     nextBoundary,
     `${description} task reaches its first committed boundary`,
-    { timeoutMs },
+    { timeoutMs, retryReadError: retrySeqlock },
   );
   for (let boundary = 0; boundary < maxBoundaries; boundary += 1) {
     if (hasEndTurn(observation.delta)) return observation.events;
@@ -1311,7 +1312,7 @@ export async function allowManagedToolBoundaries({
         (event) => event.id === id && event.processed_at,
       )) && nextBoundary({ events, delta }),
       `${description} approval batch reaches its next committed boundary`,
-      { timeoutMs },
+      { timeoutMs, retryReadError: retrySeqlock },
     );
   }
   throw new Error(

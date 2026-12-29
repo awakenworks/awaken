@@ -19,8 +19,6 @@ import { startFakeAnthropic } from '../../e2e/fixtures/fake_anthropic_fixture.mj
 
 const root = resolve(import.meta.dirname, '../..');
 const data = await mkdtemp(resolve(root, 'target/application-example-'));
-const port = await availablePort(39170);
-const baseURL = `http://127.0.0.1:${port}`;
 const live = process.env.AWAKEN_EXAMPLE_LIVE === '1';
 if (live && !process.env.DEEPSEEK_API_KEY) throw new Error('Live acceptance requires DEEPSEEK_API_KEY');
 const environment = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.endsWith('_API_KEY')));
@@ -31,7 +29,7 @@ const sourceBefore = fingerprint();
 execFileSync(process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm', ['build'], {
   cwd: import.meta.dirname, env: environment, stdio: 'inherit',
 });
-let server, application, browser, upstream;
+let server, application, browser, upstream, baseURL;
 const scope = { betas: ['managed-agents-2026-04-01'] };
 const evidence = { mode: live ? 'real-provider' : 'deterministic-provider-wire', checks: [] };
 
@@ -175,13 +173,17 @@ async function verifyStopUI(browser) {
 }
 
 try {
+  // Allocate the listen port immediately before spawn (after `pnpm build`) so
+  // sibling parallel E2E workers cannot claim it during the Vite build window.
+  const port = await availablePort();
+  baseURL = `http://127.0.0.1:${port}`;
   server = spawnProduction(data, port, { fields: { sandbox_tier: 'local' } }, environment);
   await waitForPort(port, 120_000, server);
   const nativeExecutableBefore = createHash('sha256').update(readFileSync(server.spawnfile)).digest('hex');
   // P0 run the README's configuration and existing first-install command on
   // empty owned storage, using the platform's default tier rather than the
   // portable Local tier chosen by the provider tests below.
-  const coldPort = await availablePort(39171);
+  const coldPort = await availablePort();
   const coldConfig = resolve(data, 'guide.toml');
   const supplied = readFileSync(new URL('./awaken.toml', import.meta.url), 'utf8');
   await writeFile(coldConfig, supplied.replace('"./target/application-data"', JSON.stringify(resolve(data, 'guide-data')))

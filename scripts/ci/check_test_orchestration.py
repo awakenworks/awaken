@@ -458,8 +458,8 @@ def workflow_gate_errors(workflows: dict[str, str]) -> list[str]:
     stage_defs = (
         ("quality_core", "static,docs,rust,api,contracts,reliability", None, "target/test-timings/stage-core.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate]"),
         ("quality_formal_kani", "formal", "kani", "target/test-timings/stage-formal-kani.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate, awaken-heavy]"),
-        ("quality_formal_tla_1", "formal", "tla-1", "target/test-timings/stage-formal-tla-1.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate]"),
-        ("quality_formal_tla_2", "formal", "tla-2", "target/test-timings/stage-formal-tla-2.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate]"),
+        ("quality_formal_tla_1", "formal", "tla-1", "target/test-timings/stage-formal-tla-1.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate, awaken-heavy]"),
+        ("quality_formal_tla_2", "formal", "tla-2", "target/test-timings/stage-formal-tla-2.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate, awaken-heavy]"),
         ("quality_cluster", "postgres,kubernetes,k3d", None, "target/test-timings/stage-cluster.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate, awaken-heavy]"),
         ("quality_frontend", "frontend,sandbox", None, "target/test-timings/stage-frontend.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate]"),
         ("quality_e2e", "e2e", None, "target/test-timings/stage-e2e.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate]"),

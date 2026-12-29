@@ -16,7 +16,7 @@
     "managed": "node managed.mjs",
     "start": "node server.mjs",
     "build": "tsc --noEmit && vite build",
-    "test": "node --test managed.test.mjs server.test.mjs docs.test.mjs",
+    "test": "node --test managed.test.mjs server.test.mjs docs.test.mjs && python3 -m unittest test_managed.py",
     "test:service": "node production.test.mjs",
     "typecheck": "tsc --noEmit"
   },

@@ -1,5 +1,9 @@
 # One Rust execution graph, shared by the full gate, affected tests and coverage.
-workspace_features = ["awaken-cli/container-k8s", "awaken-sandbox/hand"]
+workspace_features = [
+  "awaken-cli/container-k8s",
+  "awaken-sandbox/hand",
+  "awaken-runtime-examples/coding-agent-tui",
+]
 
 # A binary some tests launch from beside their own executable. No crate under
 # test depends on it, so Cargo cannot derive it: `launcher` is the crate whose

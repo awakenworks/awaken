@@ -185,8 +185,6 @@ async function defaultWorkspaceAuthor(port, dataDir, upstreamUrl) {
 async function runAgyAndOpencodeNamespaceAndWorkdir({
   tmp,
   envBase,
-  portNamespace,
-  portWorkdir,
   workspace,
   sealKey,
   upstreamUrl,
@@ -205,6 +203,7 @@ async function runAgyAndOpencodeNamespaceAndWorkdir({
   let serverWd = null;
   try {
     // Fenced Namespace server with agy + opencode
+    const portNamespace = await availablePort();
     const dataNs = path.join(tmp, 'data-acp-ns');
     serverNs = spawnProduction(dataNs, portNamespace, {
       workspace,
@@ -267,6 +266,7 @@ async function runAgyAndOpencodeNamespaceAndWorkdir({
     serverNs = null;
 
     // Local Workdir server with agy (exercises SessionAgentLauncher::Workdir execution_domain)
+    const portWorkdir = await availablePort();
     const dataWd = path.join(tmp, 'data-acp-wd');
     serverWd = spawnProduction(dataWd, portWorkdir, {
       workspace,
@@ -369,7 +369,6 @@ async function runAgyAndOpencodeNamespaceAndWorkdir({
 async function runDockerWorkerAcpProbeCacheAndRetry({
   tmp,
   envBase,
-  portDocker,
   workspace,
   sealKey,
   upstreamUrl,
@@ -417,6 +416,7 @@ done
     features: ['container-docker'],
     snapshotDestination: path.join(tmp, 'bin', 'awaken-docker'),
   });
+  const portDocker = await availablePort();
   const dataDir = path.join(tmp, 'data-docker-probe');
   fs.mkdirSync(dataDir, { recursive: true });
   const configPath = path.join(tmp, 'docker-probe.toml');

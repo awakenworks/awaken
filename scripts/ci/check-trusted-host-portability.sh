@@ -207,6 +207,12 @@ cargo test -p awaken-resource-worker-http --lib
 cargo test -p awaken-resource-worker-http --test memory_transport
 cargo test -p awaken-protocol-managed --test memory_store_api_http
 
+# Precompute the Rust-owned ACP image contract once for all Node E2E children so
+# Windows does not repeatedly relink `image_runtime_contract.exe` back-to-back
+# against Defender/NTFS handle release (LNK1104).
+AWAKEN_ACP_RUNTIME_IMAGE_CONTRACT_JSON="$(cargo run --quiet -p awaken-acp-catalog --example image_runtime_contract)"
+export AWAKEN_ACP_RUNTIME_IMAGE_CONTRACT_JSON
+
 # Composition rules: each installed fixture is a real native executable, and
 # each runtime must perform File/Memory/Repository I/O through the production
 # API -> Worker -> cwd -> prompt path. No "runtime missing" success skip.

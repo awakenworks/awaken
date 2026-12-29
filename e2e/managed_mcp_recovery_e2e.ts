@@ -92,7 +92,25 @@ async function main(): Promise<void> {
       environment_id: 'env_default',
       betas: BETAS,
     });
-    const replaced = await update(client, session.id, [serverB], 'persisted-swap-b');
+    // Background initial realization may transition `session` from unstarted
+    // `Preparing` through `Activating` before committing `Idle`. Retry only
+    // that transient `idle session` rejection (which occurs before root CAS /
+    // idempotency receipt commit), matching the C0 wait used in the crash matrix.
+    const replaced = await waitForValue(
+      async () => {
+        try {
+          return await update(client, session.id, [serverB], 'persisted-swap-b');
+        } catch (error: any) {
+          if (error?.status === 400 && String(error?.message ?? '').includes('idle session')) {
+            return null;
+          }
+          throw error;
+        }
+      },
+      Boolean,
+      'R1 initial MCP session update once idle',
+      { timeoutMs: 30_000 },
+    );
     const replaceEtag = responseEtag(replaced.response);
     await sendManagedMessage(client, session.id, 'add 2 5', BETAS);
     assert.equal(fixtureB.calls.filter((call: any) => call.method === 'tools/call').length, 1);
@@ -230,7 +248,7 @@ async function main(): Promise<void> {
       // `bind-environment` adoption commits).
       await waitForValue(
         async () => {
-          if (!oldFixtures.every((fixture) => fixture.calls.some((call: any) => call.method === 'initialize'))) {
+          if (!oldFixtures.every((fixture: any) => fixture.calls.some((call: any) => call.method === 'initialize'))) {
             return false;
           }
           try {
