@@ -1331,3 +1331,49 @@ async fn large_file_ranged_read_glob_truncation_and_grep_long_line_cap() {
     assert!(grep_out.contains("[line truncated]"));
     assert!(grep_out.contains("TARGET_TOKEN_CLEAN"));
 }
+
+#[tokio::test]
+async fn unranged_large_multiline_read_windows_output_with_view_range_hint() {
+    let dir = tempfile::tempdir().unwrap();
+    // 1. Small file (<=600 lines and <=48 KiB) returns verbatim with no truncation notice.
+    let small = "alpha\nbeta\ngamma\n";
+    std::fs::write(dir.path().join("small.txt"), small).unwrap();
+    let reader = tool_at("read", dir.path());
+    let small_out = reader
+        .invoke(call("read", serde_json::json!({"file_path": "small.txt"})))
+        .await
+        .unwrap()
+        .text();
+    assert_eq!(small_out, small);
+
+    // 2. Large multi-line file (>600 lines, <=256 KiB): unranged read caps to a leading
+    // window with a `view_range` continuation hint, while ranged read fetches the tail verbatim.
+    let mut medium = String::new();
+    for i in 1..=900 {
+        medium.push_str(&format!("row-{i:04}: {}\n", "y".repeat(60)));
+    }
+    assert!(medium.len() < awaken_ext_builtin_tools::ReadTool::DEFAULT_MAX_FILE_BYTES as usize);
+    std::fs::write(dir.path().join("medium.py"), &medium).unwrap();
+
+    let head_out = reader
+        .invoke(call("read", serde_json::json!({"file_path": "medium.py"})))
+        .await
+        .unwrap()
+        .text();
+    assert!(head_out.contains("row-0001:"));
+    assert!(!head_out.contains("row-0900:"));
+    assert!(head_out.contains("[output truncated: showing lines 1.."));
+    assert!(head_out.contains("view_range: ["));
+
+    let tail_out = reader
+        .invoke(call(
+            "read",
+            serde_json::json!({"file_path": "medium.py", "view_range": [895, 900]}),
+        ))
+        .await
+        .unwrap()
+        .text();
+    assert!(tail_out.contains("row-0895:"));
+    assert!(tail_out.contains("row-0900:"));
+    assert!(!tail_out.contains("[output truncated:"));
+}

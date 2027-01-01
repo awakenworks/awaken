@@ -9,7 +9,6 @@ use std::any::Any;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use awaken_agent_channel::AgentChannel;
 use awaken_provisioning_contract as pc;
 use awaken_tool_contract::tool::{RawTool, ToolExecutor};
 use awaken_tool_contract::tool_batch::ToolExecutionDomain;
@@ -240,68 +239,20 @@ pub trait AgentToolEnvironment: Send + Sync {
             .agent_filesystem_view(working_directory, client)
             .prompt_paths)
     }
-}
 
-/// Where an ACP Agent process is launched. Consumers: the ACP channel source,
-/// Session MCP attachment.
-#[async_trait]
-pub trait AgentProcessEnvironment: Send + Sync {
-    /// Whether the environment is a container.
-    fn is_container(&self) -> bool;
-
-    /// The deployment-selected in-sandbox helper shared with the Session
-    /// Hand, when the environment has one.
-    fn channel_helper(&self) -> Option<String>;
-
-    /// Whether a child runs as the trusted host user and can consume that
-    /// user's PATH/HOME-owned CLI identity.
-    fn supports_host_identity(&self) -> bool;
-
-    /// The config home path the Agent process sees.
-    fn config_home(&self) -> String;
-
-    /// The jail-relative path the config home is materialized at.
-    fn config_home_logical(&self) -> String;
-
-    /// The workspace path the Agent process sees.
-    fn workspace_cwd(&self) -> String;
-
-    /// The Agent's filesystem view as an ACP process, derived from the one
-    /// validated working directory: sandbox-absolute paths below the
-    /// workspace. A tier whose process sees host paths states its own view.
-    fn filesystem_view(&self, working_directory: Option<&str>) -> AgentFilesystemView {
-        let workspace = self.workspace_cwd();
-        let (protocol_cwd, command_cwd) = working_directory.map_or_else(
-            || (workspace.clone(), workspace),
-            |relative| {
-                let logical = format!(
-                    "{}/{}",
-                    pc::WorkspaceLayout::ROOT.trim_end_matches('/'),
-                    relative
-                );
-                (logical.clone(), logical)
-            },
-        );
-        AgentFilesystemView {
-            protocol_cwd,
-            command_cwd,
-            prompt_paths: AgentPathView::sandbox_absolute(),
-        }
+    /// Model-visible workspace and outputs anchors for this realized
+    /// environment. Default returns `None` for minimal test doubles.
+    fn agent_workspace_context(
+        &self,
+        _working_directory: Option<&str>,
+        _has_acp: bool,
+        _has_native: bool,
+    ) -> Result<Option<crate::AgentWorkspaceContext>, &'static str> {
+        Ok(None)
     }
-
-    /// Write `contents` at a logical path inside the environment.
-    async fn materialize_inline(
-        &self,
-        logical: &str,
-        contents: &[u8],
-    ) -> Result<(), pc::SandboxError>;
-
-    /// Launch the Agent process and open its channel.
-    async fn spawn_agent(
-        &self,
-        command: pc::Command,
-    ) -> Result<(Box<dyn pc::ProcessHandle>, Box<dyn AgentChannel>), pc::SandboxError>;
 }
+
+pub use crate::agent_process::AgentProcessEnvironment;
 
 /// Linux TrustedHost scoped execution: the process tree runs under a
 /// renewable Session execution authority. Consumers: execution-authority

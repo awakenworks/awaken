@@ -16,6 +16,22 @@ use awaken_agent_contract::classify_run_lifecycle_event;
 use awaken_runtime_contract::ExecutableAgentSnapshot;
 use serde::{Deserialize, Serialize};
 
+/// Lifecycle state of one coordinated child Agent Thread within a Session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionChildThreadStatus {
+    Active,
+    Archived,
+}
+
+/// Summary of one coordinated child Agent Thread owned by a Session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionChildThreadSummary {
+    pub thread_id: ThreadId,
+    pub agent_id: String,
+    pub status: SessionChildThreadStatus,
+}
+
 /// One exact member of the roster frozen by the coordinator Session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionAgentRosterEntry {
@@ -1436,6 +1452,18 @@ pub trait SessionAgentCoordination: Send + Sync {
     ) -> Result<(), crate::RunError>;
 
     async fn interrupt_session_thread(
+        &self,
+        session_id: &crate::SessionId,
+        child_thread_id: &ThreadId,
+    ) -> Result<(), crate::RunError>;
+
+    async fn list_session_child_threads(
+        &self,
+        session_id: &crate::SessionId,
+        include_archived: bool,
+    ) -> Result<Vec<SessionChildThreadSummary>, crate::RunError>;
+
+    async fn archive_session_thread(
         &self,
         session_id: &crate::SessionId,
         child_thread_id: &ThreadId,

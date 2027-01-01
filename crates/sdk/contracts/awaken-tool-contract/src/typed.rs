@@ -43,6 +43,10 @@ impl<T: Tool> RawTool for Erased<T> {
         )
     }
 
+    fn accepts_arguments(&self, arguments: &serde_json::Value) -> bool {
+        parse_tool_args::<T::Args>(arguments.clone()).is_ok()
+    }
+
     async fn invoke(&self, call: ToolCall) -> Result<ToolOutput, ToolError> {
         let args = parse_tool_args::<T::Args>(call.arguments)?;
         let output = self.tool.call(args).await?;

@@ -140,6 +140,9 @@ async fn run_service_with_adapters(
             no_browser: args.no_browser.then_some(true),
             identity_mode: args.identity_mode,
             cloud_models: args.cloud_models,
+            sandbox_tier: args.sandbox,
+            sandbox_workdir: args.workdir,
+            container_image: args.container_image,
             ..Default::default()
         },
         process_clock.clone(),

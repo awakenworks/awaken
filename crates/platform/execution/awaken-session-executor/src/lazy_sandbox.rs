@@ -137,6 +137,28 @@ impl ToolExecutor for DeferredSandboxExecutor {
             })
     }
 
+    fn accepts_arguments(&self, tool_id: &str, arguments: &serde_json::Value) -> bool {
+        if awaken_ext_builtin_tools::hand_tool_accepts_arguments(tool_id, arguments) {
+            return true;
+        }
+        self.realization_executor
+            .upgrade()
+            .and_then(|realization| {
+                realization
+                    .sessions()
+                    .read_realization(&self.thread, |r| r.environment().owner.resident())
+                    .ok()
+                    .flatten()
+                    .flatten()
+            })
+            .is_some_and(|environment| {
+                environment
+                    .agent_tools()
+                    .tool_executor()
+                    .accepts_arguments(tool_id, arguments)
+            })
+    }
+
     async fn invoke(&self, call: &ToolCall) -> Result<ToolOutput, ToolError> {
         if call.tool_id == "read" {
             let args: awaken_ext_builtin_tools::ReadArgs =

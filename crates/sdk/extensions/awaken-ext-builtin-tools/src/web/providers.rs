@@ -17,7 +17,7 @@ impl Tool for ProviderServerWebFetchTool {
     type Args = WebFetchArgs;
     type Output = String;
     const ID: &'static str = WEB_FETCH_TOOL_ID;
-    const DESCRIPTION: &'static str = "Fetch a URL through the selected model provider";
+    const DESCRIPTION: &'static str = "Fetch and extract readable content from one specific `http://` or `https://` URL through the selected model provider. Requires a concrete URL (never pass a search query—call `web_search` first to discover URLs, and never guess or fabricate URLs). Subject to configured domain and `url_sources` policies.";
 
     async fn call(&self, _args: WebFetchArgs) -> Result<String, ToolError> {
         Err(ToolError::DefinitiveFailure(

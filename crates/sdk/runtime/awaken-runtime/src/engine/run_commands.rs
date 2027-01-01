@@ -60,7 +60,8 @@ impl RunExecutor for Runtime {
         context: RuntimeRunContext,
     ) -> Result<RunState> {
         crate::configuration::validate_configuration(self)?;
-        let context = activation.narrow_context(context);
+        let context =
+            activation.narrow_context(crate::runtime::apply_runtime_defaults(self, context));
         // Execution is the single ingress for fresh activations, including durable
         // dispatch. Retain the exact immutable snapshot before the run can await so
         // an in-process resume resolves the same value by id.
@@ -91,7 +92,7 @@ impl RunAttemptExecutor for Runtime {
             self,
             activation,
             command,
-            context,
+            crate::runtime::apply_runtime_defaults(self, context),
             ResumeContinuation::NativeLoop,
         ))
         .await
@@ -111,7 +112,7 @@ pub async fn resume_activated_tool_batch(
         runtime,
         activation,
         command,
-        context,
+        crate::runtime::apply_runtime_defaults(runtime, context),
         ResumeContinuation::ToolBatch,
     )
     .await
@@ -584,6 +585,7 @@ pub(crate) async fn resume_with_continuation(
     activation: Option<&RunActivation>,
 ) -> Result<RunState> {
     crate::configuration::validate_configuration(runtime)?;
+    let context = crate::runtime::apply_runtime_defaults(runtime, context);
     let (ticket, context, resume_commit) =
         admit_resume(runtime, &command, reader, context, continuation, activation)?;
 

@@ -109,6 +109,29 @@ pub async fn local_acp_diagnostics_with_options(
     Ok(AcpDiagnosticReport { output, ready })
 }
 
+fn format_remediation(
+    cli: &awaken_acp_catalog::AcpCli,
+    observation: &AcpHostObservation,
+) -> Option<String> {
+    if observation.reason_code.as_deref() == Some("acp_version_unsupported") {
+        let min = cli.discovery.minimum_version;
+        let min_str = format!("{}.{}.{}", min.major, min.minor, min.patch);
+        let detected = observation.version.as_deref().unwrap_or("unknown");
+        return Some(match cli.discovery.npm_package {
+            Some(pkg) => format!(
+                "Detected {} ({detected}), but Awaken requires >= {min_str}. Upgrade via `npm i -g {pkg}@latest` and rerun `awaken doctor acp`.",
+                cli.display_name
+            ),
+            None => format!(
+                "Detected {} ({detected}), but Awaken requires >= {min_str}. Upgrade {} to >= {min_str} and rerun `awaken doctor acp`.",
+                cli.display_name, cli.display_name
+            ),
+        });
+    }
+    cli.remediation(observation.reason_code.as_deref())
+        .map(str::to_owned)
+}
+
 fn diagnostic_rows(observations: &[AcpHostObservation]) -> Vec<serde_json::Value> {
     let catalog_descriptors = awaken_acp_catalog::acp_backend_descriptors();
     observations
@@ -139,7 +162,7 @@ fn diagnostic_rows(observations: &[AcpHostObservation]) -> Vec<serde_json::Value
                 "version":observation.version,
                 "login_state":observation.credential_state.map(credential_state_name),
                 "reason_code":observation.reason_code,
-                "remediation":cli.remediation(observation.reason_code.as_deref()),
+                "remediation":format_remediation(cli, observation),
                 "descriptor":descriptor,
                 "mcp_wire_tool_name_style":awaken_acp_catalog::mcp_wire_tool_name_style_for_backend(
                     &format!("acp:{}", observation.cli_id)
@@ -189,4 +212,104 @@ fn render_rows(rows: &[serde_json::Value], json: bool) -> String {
     }
     output.push_str("\nInference has not been checked.\n");
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use awaken_acp_contract::AcpDetectionState;
+    use awaken_credential_contract::CredentialObservationState;
+
+    fn obs(
+        cli_id: &str,
+        version: Option<&str>,
+        reason: Option<&str>,
+        cred: Option<CredentialObservationState>,
+    ) -> AcpHostObservation {
+        AcpHostObservation {
+            cli_id: cli_id.into(),
+            display_name: acp_cli(cli_id).unwrap().display_name.into(),
+            detection: if reason == Some("acp_version_unsupported") {
+                AcpDetectionState::ProbeFailed
+            } else {
+                AcpDetectionState::Detected
+            },
+            version: version.map(str::to_owned),
+            credential_state: cred,
+            reason_code: reason.map(str::to_owned),
+            capability_state: None,
+            capability_fingerprint: None,
+            capability_reason_code: None,
+        }
+    }
+
+    #[test]
+    fn acp_version_unsupported_remediation_names_detected_minimum_and_upgrade_path() {
+        // Decision table for operator remediation formatting:
+        // R1: version_unsupported + npm CLI -> names detected, min, and `npm i -g <pkg>@latest`
+        // R2: version_unsupported + non-npm CLI -> names detected and min without npm command
+        // R3: version_unsupported + missing version -> renders `unknown` cleanly
+        // R4: login_required (`agy`) -> delegates to catalog remediation naming `agy login`
+        // R5: login_available -> None
+        let oc = acp_cli("opencode").unwrap();
+        let r1 = format_remediation(
+            oc,
+            &obs(
+                "opencode",
+                Some("1.17.9"),
+                Some("acp_version_unsupported"),
+                None,
+            ),
+        )
+        .expect("R1");
+        assert!(r1.contains("1.17.9"), "R1 detected: {r1}");
+        assert!(r1.contains("1.18.12"), "R1 min: {r1}");
+        assert!(r1.contains("npm i -g opencode-ai@latest"), "R1 npm: {r1}");
+
+        let hermes = acp_cli("hermes").unwrap();
+        let r2 = format_remediation(
+            hermes,
+            &obs(
+                "hermes",
+                Some("Hermes Agent v0.9.0"),
+                Some("acp_version_unsupported"),
+                None,
+            ),
+        )
+        .expect("R2");
+        assert!(r2.contains("v0.9.0"), "R2 detected: {r2}");
+        assert!(r2.contains("0.19.0"), "R2 min: {r2}");
+        assert!(!r2.contains("npm i -g"), "R2 non-npm: {r2}");
+
+        let r3 = format_remediation(
+            oc,
+            &obs("opencode", None, Some("acp_version_unsupported"), None),
+        )
+        .expect("R3");
+        assert!(r3.contains("unknown"), "R3 missing version: {r3}");
+
+        let agy = acp_cli("agy").unwrap();
+        let r4 = format_remediation(
+            agy,
+            &obs(
+                "agy",
+                Some("1.6.7"),
+                Some("acp_login_required"),
+                Some(CredentialObservationState::LoginRequired),
+            ),
+        )
+        .expect("R4");
+        assert!(r4.contains("agy login"), "R4 agy login hint: {r4}");
+
+        let r5 = format_remediation(
+            agy,
+            &obs(
+                "agy",
+                Some("1.6.7"),
+                Some("acp_login_available"),
+                Some(CredentialObservationState::Available),
+            ),
+        );
+        assert!(r5.is_none(), "R5 available needs no remediation");
+    }
 }

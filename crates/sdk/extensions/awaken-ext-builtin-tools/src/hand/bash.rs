@@ -58,7 +58,7 @@ impl Tool for BashTool {
     type Args = BashArgs;
     type Output = String;
     const ID: &'static str = "bash";
-    const DESCRIPTION: &'static str = "Run shell commands for computations, programs, builds and other operations that require command execution. When dedicated file tools are available, use them to read, write, edit or search text instead of shell cat/head/tail, redirection or ad hoc scripts. Shell execution remains subject to its own permissions; do not use it to bypass a denied file operation.";
+    const DESCRIPTION: &'static str = "Run shell commands for builds, tests, git operations and computations that require command execution. The shell keeps working directory and environment variables across calls unless `restart: true` is passed.\nRULES:\n- NEVER use `bash` for `find`, `ls`, `cat`, `head`, `tail`, `grep`, `rg`, or `curl`/`wget` when dedicated tools (`glob`, `read`, `write`, `edit`, `grep`, `web_fetch`) are available—always call the dedicated tool even if the user names a shell command.\n- NEVER run `sleep` or polling loops to wait for asynchronous peer agents or background tasks—decline polling and end your turn to receive their report automatically.\n- Shell execution remains subject to its own permissions; do not use it to bypass a denied file operation.";
 
     fn concurrency(&self, _args: &BashArgs) -> ToolConcurrency {
         ToolConcurrency::Serial

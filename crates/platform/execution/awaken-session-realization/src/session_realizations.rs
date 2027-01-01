@@ -516,6 +516,29 @@ impl SessionRealizations {
         .unwrap_or_else(|| Ok(Vec::new()))
     }
 
+    /// Read the model-visible workspace and outputs anchor facts for this
+    /// Session's resident Environment, if one has been realized. Pure tool
+    /// sessions without a sandbox return `Ok(None)`.
+    pub fn workspace_context(
+        &self,
+        session: &str,
+        working_directory: Option<&str>,
+        has_acp: bool,
+        has_native: bool,
+    ) -> Result<Option<awaken_session_environment_contract::AgentWorkspaceContext>, RealizationError>
+    {
+        self.modify_session(session, |installed| {
+            let Some(environment) = installed.realization.environment().owner.resident() else {
+                return Ok(None);
+            };
+            environment
+                .agent_tools()
+                .agent_workspace_context(working_directory, has_acp, has_native)
+                .map_err(|error| RealizationError::invalid_request(error.to_owned()))
+        })?
+        .unwrap_or(Ok(None))
+    }
+
     /// Hold one installed Session's Environment `lifecycle` lock.
     pub async fn lock_lifecycle(&self, session: &str) -> Result<LifecycleGuard, RealizationError> {
         let lifecycle = self.update_session(session, |installed| {

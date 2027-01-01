@@ -105,8 +105,19 @@ impl SandboxEnvironment {
                 // /workspace. Use that same cwd for all prompt paths; only
                 // selected mount prefixes have absolute aliases in these tools.
                 if client == super::AgentFilesystemClient::NativeTools && hand.is_none() {
+                    if let Some(external) = sandbox.external_workspace() {
+                        return super::AgentFilesystemView {
+                            protocol_cwd: external.to_string_lossy().into_owned(),
+                            command_cwd: pc::WorkspaceLayout::ROOT.into(),
+                            prompt_paths:
+                                awaken_session_environment_contract::AgentPathView::workdir_relative(
+                                    pc::WorkspaceLayout::ROOT,
+                                ),
+                        };
+                    }
+                    let protocol_cwd = sandbox.workspace_path().to_string_lossy().into_owned();
                     return super::AgentFilesystemView {
-                        protocol_cwd: sandbox.workspace_path().to_string_lossy().into_owned(),
+                        protocol_cwd,
                         command_cwd: "/".into(),
                         prompt_paths:
                             awaken_session_environment_contract::AgentPathView::workdir_relative(
@@ -131,9 +142,7 @@ impl SandboxEnvironment {
                         )
                     },
                 );
-                let mut protocol_cwd = sandbox
-                    .workspace_path()
-                    .join(pc::WorkspaceLayout::ROOT.trim_start_matches('/'));
+                let mut protocol_cwd = sandbox.effective_workspace_dir();
                 if let Some(relative) = working_directory {
                     // ACP validates a portable `/`-delimited relative path at
                     // admission. Push its components separately so the one
@@ -172,6 +181,47 @@ impl SandboxEnvironment {
         }
     }
 
+    pub(crate) fn agent_workspace_context(
+        &self,
+        working_directory: Option<&str>,
+        has_acp: bool,
+        has_native: bool,
+    ) -> Result<Option<awaken_session_environment_contract::AgentWorkspaceContext>, &'static str>
+    {
+        if matches!(self, Self::Workdir { .. }) && has_acp && has_native {
+            return Err(
+                "TrustedHost fallback candidates cannot mix ACP and Native filesystem clients",
+            );
+        }
+        let client = if has_acp {
+            super::AgentFilesystemClient::AcpProcess
+        } else {
+            super::AgentFilesystemClient::NativeTools
+        };
+        let view = self.agent_filesystem_view(working_directory, client);
+        match self {
+            Self::Namespace { .. } | Self::Container { .. } => Ok(Some(
+                awaken_session_environment_contract::AgentWorkspaceContext::SandboxAbsolute {
+                    workspace_cwd: view.command_cwd,
+                    outputs_dir: pc::WorkspaceLayout::OUTPUTS_ROOT.into(),
+                },
+            )),
+            Self::Workdir { sandbox, .. } => {
+                if sandbox.external_workspace().is_some() {
+                    Ok(Some(
+                        awaken_session_environment_contract::AgentWorkspaceContext::AuthorizedLocalWorkdir {
+                            workspace_cwd: view.protocol_cwd,
+                        },
+                    ))
+                } else {
+                    Ok(Some(
+                        awaken_session_environment_contract::AgentWorkspaceContext::IsolatedWorkdirRelative,
+                    ))
+                }
+            }
+        }
+    }
+
     #[must_use]
     pub fn workdir(sandbox: LocalSandbox) -> Self {
         Self::Workdir {
@@ -185,10 +235,10 @@ impl SandboxEnvironment {
         config: Option<&super::provider::WorkdirHandConfig>,
     ) -> Self {
         if let (Self::Workdir { sandbox, hand }, Some(config)) = (&mut self, config) {
-            *hand = Some(Arc::new(SessionHandExecutor::workdir(
+            *hand = Some(Arc::new(SessionHandExecutor::workdir_companion(
                 sandbox.clone(),
                 config.factory.clone(),
-                &config.binary,
+                config.companion.clone(),
                 config.idle_after,
             )));
         }
@@ -202,19 +252,39 @@ impl SandboxEnvironment {
         hand_bin: impl Into<String>,
         hand_idle_after: std::time::Duration,
     ) -> Self {
-        Self::namespace_shared(Arc::new(sandbox), hand_factory, hand_bin, hand_idle_after)
+        Self::namespace_companion(
+            sandbox,
+            hand_factory,
+            awaken_sandbox_local::SandboxCompanion::standalone(hand_bin.into()),
+            hand_idle_after,
+        )
     }
 
-    pub(super) fn namespace_shared(
-        sandbox: Arc<NamespaceSandbox>,
+    #[must_use]
+    pub fn namespace_companion(
+        sandbox: NamespaceSandbox,
         hand_factory: Arc<dyn HandExecutorFactory>,
-        hand_bin: impl Into<String>,
+        hand_companion: awaken_sandbox_local::SandboxCompanion,
         hand_idle_after: std::time::Duration,
     ) -> Self {
-        let hand = Arc::new(SessionHandExecutor::namespace(
+        Self::namespace_shared_companion(
+            Arc::new(sandbox),
+            hand_factory,
+            hand_companion,
+            hand_idle_after,
+        )
+    }
+
+    pub(super) fn namespace_shared_companion(
+        sandbox: Arc<NamespaceSandbox>,
+        hand_factory: Arc<dyn HandExecutorFactory>,
+        hand_companion: awaken_sandbox_local::SandboxCompanion,
+        hand_idle_after: std::time::Duration,
+    ) -> Self {
+        let hand = Arc::new(SessionHandExecutor::namespace_companion(
             sandbox.clone(),
             hand_factory,
-            hand_bin,
+            hand_companion,
             hand_idle_after,
         ));
         Self::Namespace { sandbox, hand }

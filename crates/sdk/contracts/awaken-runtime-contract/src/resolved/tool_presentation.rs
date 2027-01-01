@@ -62,11 +62,13 @@ fn automatic_discovery_prompt(discoverable: &[ToolDescriptor]) -> String {
          with `select:name`. Returned tools become callable on the next step."
     );
     if discoverable.len() <= LARGE_DISCOVERABLE_CATALOG_THRESHOLD {
-        let names = discoverable
+        let mut names = discoverable
             .iter()
             .map(|descriptor| descriptor.id.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        names.dedup();
+        let names = names.join(", ");
         return format!("{prefix} On-demand tool names: {names}.");
     }
 

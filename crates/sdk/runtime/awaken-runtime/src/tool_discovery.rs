@@ -23,6 +23,8 @@ const BM25_B: f64 = 0.75;
 const ID_FIELD_WEIGHT: f64 = 4.0;
 const DESCRIPTION_FIELD_WEIGHT: f64 = 2.0;
 const SCHEMA_FIELD_WEIGHT: f64 = 1.0;
+const PLURAL_MATCH_DISCOUNT: f64 = 0.9;
+const STEM_MATCH_DISCOUNT: f64 = 0.65;
 const PREFIX_MATCH_DISCOUNT: f64 = 0.5;
 const MIN_PREFIX_MATCH_LEN: usize = 3;
 const EXACT_ID_BOOST: f64 = 20.0;
@@ -351,44 +353,118 @@ fn collect_schema_tokens(value: &serde_json::Value, out: &mut Vec<String>) {
     }
 }
 
+/// Lightweight deterministic ASCII plural normalization (`bookings` -> `booking`, `queries` -> `query`).
+fn normalize_plural(token: &str) -> String {
+    if !token.is_ascii() {
+        return token.to_owned();
+    }
+    if token.len() > 5 && token.ends_with("ies") {
+        return format!("{}y", &token[..token.len() - 3]);
+    }
+    if token.len() > 4 && token.ends_with("es") {
+        return token[..token.len() - 2].to_owned();
+    }
+    if token.len() > 3 && token.ends_with('s') && !token.ends_with("ss") {
+        return token[..token.len() - 1].to_owned();
+    }
+    token.to_owned()
+}
+
+/// Lightweight deterministic ASCII inflection stemmer for tool-discovery recall
+/// (e.g. `bookings` -> `book`, `calculating` -> `calculat`, `queries` -> `query`).
+fn light_stem(token: &str) -> String {
+    let singular = normalize_plural(token);
+    if !singular.is_ascii() {
+        return singular;
+    }
+    for (suffix, replacement) in [("ing", ""), ("ied", "y"), ("er", ""), ("ed", "")] {
+        if singular.len() > suffix.len() + 2 && singular.ends_with(suffix) {
+            let root = &singular[..singular.len() - suffix.len()];
+            return format!("{root}{replacement}");
+        }
+    }
+    singular
+}
+
+struct FieldIndex {
+    exact_tf: BTreeMap<String, usize>,
+    plural_tf: BTreeMap<String, usize>,
+    stem_tf: BTreeMap<String, usize>,
+    len: usize,
+}
+
+impl FieldIndex {
+    fn build(tokens: Vec<String>) -> Self {
+        let len = tokens.len();
+        let mut exact_tf = BTreeMap::new();
+        let mut plural_tf = BTreeMap::new();
+        let mut stem_tf = BTreeMap::new();
+        for token in tokens {
+            let plural = normalize_plural(&token);
+            let stem = light_stem(&token);
+            *exact_tf.entry(token).or_insert(0) += 1;
+            *plural_tf.entry(plural).or_insert(0) += 1;
+            *stem_tf.entry(stem).or_insert(0) += 1;
+        }
+        Self {
+            exact_tf,
+            plural_tf,
+            stem_tf,
+            len,
+        }
+    }
+
+    fn term_weight(&self, term: &str, singular: &str, stem: &str) -> f64 {
+        let exact = self.exact_tf.get(term).copied().unwrap_or(0) as f64;
+        if exact > 0.0 {
+            let prefix_hits = if term.len() >= MIN_PREFIX_MATCH_LEN {
+                self.exact_tf
+                    .range::<str, _>((Bound::Included(term), Bound::Unbounded))
+                    .take_while(|(key, _)| key.starts_with(term))
+                    .filter(|(key, _)| key.as_str() != term)
+                    .map(|(_, count)| *count)
+                    .sum::<usize>() as f64
+            } else {
+                0.0
+            };
+            return exact + PREFIX_MATCH_DISCOUNT * prefix_hits;
+        }
+        let plural = self.plural_tf.get(singular).copied().unwrap_or(0) as f64;
+        if plural > 0.0 {
+            return PLURAL_MATCH_DISCOUNT * plural;
+        }
+        let stemmed = self.stem_tf.get(stem).copied().unwrap_or(0) as f64;
+        if stemmed > 0.0 {
+            return STEM_MATCH_DISCOUNT * stemmed;
+        }
+        if term.len() < MIN_PREFIX_MATCH_LEN {
+            return 0.0;
+        }
+        let prefix_hits = self
+            .exact_tf
+            .range::<str, _>((Bound::Included(term), Bound::Unbounded))
+            .take_while(|(key, _)| key.starts_with(term))
+            .map(|(_, count)| *count)
+            .sum::<usize>() as f64;
+        PREFIX_MATCH_DISCOUNT * prefix_hits
+    }
+}
+
 struct IndexedCandidate {
     descriptor: ToolDescriptor,
     id_lower: String,
-    id_tf: BTreeMap<String, usize>,
-    desc_tf: BTreeMap<String, usize>,
-    schema_tf: BTreeMap<String, usize>,
+    id_index: FieldIndex,
+    desc_index: FieldIndex,
+    schema_index: FieldIndex,
     doc_len: f64,
 }
 
 impl IndexedCandidate {
-    fn weighted_tf(&self, term: &str) -> f64 {
-        field_term_weight(&self.id_tf, term) * ID_FIELD_WEIGHT
-            + field_term_weight(&self.desc_tf, term) * DESCRIPTION_FIELD_WEIGHT
-            + field_term_weight(&self.schema_tf, term) * SCHEMA_FIELD_WEIGHT
+    fn weighted_tf(&self, term: &str, singular: &str, stem: &str) -> f64 {
+        self.id_index.term_weight(term, singular, stem) * ID_FIELD_WEIGHT
+            + self.desc_index.term_weight(term, singular, stem) * DESCRIPTION_FIELD_WEIGHT
+            + self.schema_index.term_weight(term, singular, stem) * SCHEMA_FIELD_WEIGHT
     }
-}
-
-fn build_tf(tokens: Vec<String>) -> (BTreeMap<String, usize>, usize) {
-    let len = tokens.len();
-    let mut tf = BTreeMap::new();
-    for token in tokens {
-        *tf.entry(token).or_insert(0) += 1;
-    }
-    (tf, len)
-}
-
-fn field_term_weight(tf: &BTreeMap<String, usize>, term: &str) -> f64 {
-    let exact = tf.get(term).copied().unwrap_or(0) as f64;
-    if term.len() < MIN_PREFIX_MATCH_LEN {
-        return exact;
-    }
-    let prefix_hits = tf
-        .range::<str, _>((Bound::Included(term), Bound::Unbounded))
-        .take_while(|(key, _)| key.starts_with(term))
-        .filter(|(key, _)| key.as_str() != term)
-        .map(|(_, count)| *count)
-        .sum::<usize>() as f64;
-    exact + PREFIX_MATCH_DISCOUNT * prefix_hits
 }
 
 fn rank_bm25(
@@ -403,20 +479,20 @@ fn rank_bm25(
         .into_iter()
         .map(|descriptor| {
             let id_lower = descriptor.id.to_lowercase();
-            let (id_tf, id_len) = build_tf(tokenize_identifier(&descriptor.id));
-            let (desc_tf, desc_len) = build_tf(tokenize_text(&descriptor.description));
+            let id_index = FieldIndex::build(tokenize_identifier(&descriptor.id));
+            let desc_index = FieldIndex::build(tokenize_text(&descriptor.description));
             let mut schema_tokens = Vec::new();
             collect_schema_tokens(&descriptor.parameters, &mut schema_tokens);
-            let (schema_tf, schema_len) = build_tf(schema_tokens);
-            let doc_len = (id_len as f64) * ID_FIELD_WEIGHT
-                + (desc_len as f64) * DESCRIPTION_FIELD_WEIGHT
-                + (schema_len as f64) * SCHEMA_FIELD_WEIGHT;
+            let schema_index = FieldIndex::build(schema_tokens);
+            let doc_len = (id_index.len as f64) * ID_FIELD_WEIGHT
+                + (desc_index.len as f64) * DESCRIPTION_FIELD_WEIGHT
+                + (schema_index.len as f64) * SCHEMA_FIELD_WEIGHT;
             IndexedCandidate {
                 descriptor,
                 id_lower,
-                id_tf,
-                desc_tf,
-                schema_tf,
+                id_index,
+                desc_index,
+                schema_index,
                 doc_len,
             }
         })
@@ -425,19 +501,21 @@ fn rank_bm25(
     let n = indexed.len() as f64;
     let avgdl = (indexed.iter().map(|doc| doc.doc_len).sum::<f64>() / n).max(1.0);
 
-    let term_idfs: Vec<(&str, f64)> = terms
+    let term_idfs: Vec<(&str, String, String, f64)> = terms
         .iter()
         .map(|term| {
+            let singular = normalize_plural(term);
+            let stem = light_stem(term);
             let df = indexed
                 .iter()
-                .filter(|doc| doc.weighted_tf(term) > 0.0)
+                .filter(|doc| doc.weighted_tf(term, &singular, &stem) > 0.0)
                 .count() as f64;
             let idf = if df > 0.0 {
                 (1.0 + ((n - df + 0.5) / (df + 0.5))).ln()
             } else {
                 0.0
             };
-            (term.as_str(), idf)
+            (term.as_str(), singular, stem, idf)
         })
         .collect();
 
@@ -447,13 +525,13 @@ fn rank_bm25(
             let exact_id = doc.id_lower == raw_lower || terms.contains(&doc.id_lower);
             let mut score = if exact_id { EXACT_ID_BOOST } else { 0.0 };
             let length_norm = 1.0 - BM25_B + BM25_B * (doc.doc_len / avgdl);
-            for &(term, idf) in &term_idfs {
-                if idf <= 0.0 {
+            for (term, singular, stem, idf) in &term_idfs {
+                if *idf <= 0.0 {
                     continue;
                 }
-                let tf = doc.weighted_tf(term);
+                let tf = doc.weighted_tf(term, singular, stem);
                 if tf > 0.0 {
-                    score += idf * (tf * (BM25_K1 + 1.0)) / (tf + BM25_K1 * length_norm);
+                    score += *idf * (tf * (BM25_K1 + 1.0)) / (tf + BM25_K1 * length_norm);
                 }
             }
             (score > 0.0).then_some((score, doc.descriptor))
@@ -1210,5 +1288,54 @@ mod tests {
             expected,
             "C4=>E4"
         );
+    }
+
+    #[test]
+    fn hybrid_bm25_recovers_stemmed_and_abbreviated_queries_while_preferring_exact() {
+        let tools = [
+            descriptor("calculate_mortgage", "calculate monthly mortgage payment"),
+            descriptor("create_booking", "reserve hotel booking for traveler"),
+            descriptor("book_exact", "exact book record lookup"),
+        ];
+        let pres = ToolPresentation::from_overrides(tools.iter().map(|tool| {
+            (
+                tool.id.clone(),
+                ToolPresentationOverride {
+                    exposure: Some(ToolExposure::OnDemand),
+                    ..Default::default()
+                },
+            )
+        }));
+
+        let calc = search_discoverable(
+            &pres,
+            &tools,
+            &Default::default(),
+            &ToolSearchQuery::parse("calc").unwrap(),
+            None,
+        );
+        assert_eq!(calc.len(), 1);
+        assert_eq!(calc[0].canonical_id, "calculate_mortgage");
+
+        let bookings = search_discoverable(
+            &pres,
+            &tools,
+            &Default::default(),
+            &ToolSearchQuery::parse("bookings").unwrap(),
+            None,
+        );
+        assert_eq!(
+            bookings.first().map(|t| t.canonical_id.as_str()),
+            Some("create_booking")
+        );
+
+        let exact_book = search_discoverable(
+            &pres,
+            &tools,
+            &Default::default(),
+            &ToolSearchQuery::parse("book").unwrap(),
+            None,
+        );
+        assert_eq!(exact_book[0].canonical_id, "book_exact");
     }
 }

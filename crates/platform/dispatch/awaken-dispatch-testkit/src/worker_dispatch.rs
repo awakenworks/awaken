@@ -554,6 +554,22 @@ impl session::SessionAgentCoordination for UnconfiguredCollaborators {
         Err(run_refused())
     }
 
+    async fn list_session_child_threads(
+        &self,
+        _session_id: &SessionId,
+        _include_archived: bool,
+    ) -> Result<Vec<session::SessionChildThreadSummary>, RunError> {
+        Err(run_refused())
+    }
+
+    async fn archive_session_thread(
+        &self,
+        _session_id: &SessionId,
+        _child_thread_id: &ThreadId,
+    ) -> Result<(), RunError> {
+        Err(run_refused())
+    }
+
     async fn reply_session_thread_tool(
         &self,
         _command: model::SessionThreadToolReplyCommand,

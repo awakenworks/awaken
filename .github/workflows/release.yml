@@ -47,7 +47,7 @@ jobs:
       require_sdk_drift: false
 
   binary_packages:
-    needs: quality
+    needs: [quality, sandbox_image]
     name: Release / Binary Package (${{ matrix.target }})
     environment: local-runners
     strategy:
@@ -184,6 +184,8 @@ jobs:
         shell: bash
         env:
           AWAKEN_FORMAL_RUN_EVIDENCE: target/quality-evidence/target/test-timings/formal-run.json
+          AWAKEN_RELEASE_SANDBOX_IMAGE: ${{ needs.sandbox_image.outputs.image }}
+          AWAKEN_REQUIRE_RELEASE_SANDBOX_IMAGE: "1"
         run: python3 scripts/release/package.py --target "${{ matrix.target }}"
       - name: Parse the Windows installer with the release shell
         if: runner.os == 'Windows'

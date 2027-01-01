@@ -117,6 +117,21 @@ pub struct ScopedProcess {
     identity: ProcessExecutionIdentity,
 }
 
+/// Build the bubblewrap bootstrap argument vector for `scoped-exec`.
+/// Pure helper so standalone and multi-call `__sandbox` prefix arguments are
+/// unit-testable without spawning a Linux PID namespace.
+#[must_use]
+pub fn scoped_bootstrap_args(helper: &crate::SandboxCompanion) -> Vec<String> {
+    let mut args: Vec<String> = crate::BUBBLEWRAP_PROCESS_BOUNDARY
+        .iter()
+        .copied()
+        .map(str::to_owned)
+        .collect();
+    args.extend(["--dev-bind", "/", "/", "--proc", "/proc", "--"].map(str::to_owned));
+    args.extend(helper.role_argv("scoped-exec", []));
+    args
+}
+
 impl ScopedProcess {
     /// Caller holds the realization lock. The callback durably binds identity
     /// BEFORE GO and commits GO under the SAME synchronous guard as revocation.
@@ -128,10 +143,27 @@ impl ScopedProcess {
         command: ScopedCommand<'_>,
         deadline: ExecutionDeadline,
         timeout: Duration,
+        authorize: impl FnMut(&ProcessExecutionIdentity, ScopedLaunchGrant<'_>) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let companion = crate::SandboxCompanion::standalone(helper);
+        Self::spawn_authorized_companion(
+            launcher, &companion, command, deadline, timeout, authorize,
+        )
+        .await
+    }
+
+    /// Same as [`Self::spawn_authorized`], preserving fixed leading arguments
+    /// (such as `["__sandbox"]` for multi-call `awaken` self-reexec).
+    pub async fn spawn_authorized_companion(
+        launcher: &Path,
+        helper: &crate::SandboxCompanion,
+        command: ScopedCommand<'_>,
+        deadline: ExecutionDeadline,
+        timeout: Duration,
         mut authorize: impl FnMut(&ProcessExecutionIdentity, ScopedLaunchGrant<'_>) -> io::Result<()>,
     ) -> io::Result<Self> {
         if !launcher.is_absolute()
-            || !helper.is_absolute()
+            || !helper.program().is_absolute()
             || timeout.is_zero()
             || timeout > MAX_WAIT
         {
@@ -145,10 +177,7 @@ impl ScopedProcess {
             let (io, handles) = process_io::ProcessIo::new(command.stdio)?;
             let mut bootstrap = tokio::process::Command::new(launcher);
             bootstrap
-                .args(crate::BUBBLEWRAP_PROCESS_BOUNDARY)
-                .args(["--dev-bind", "/", "/", "--proc", "/proc", "--"])
-                .arg(helper)
-                .arg("scoped-exec")
+                .args(scoped_bootstrap_args(helper))
                 .env_clear()
                 .current_dir("/")
                 .stdin(inherited)
@@ -454,5 +483,22 @@ mod deadline_tests {
         .unwrap_err();
         assert_eq!(calls, 1, "D12");
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn scoped_bootstrap_args_preserve_standalone_and_embedded_prefixes() {
+        let standalone = crate::SandboxCompanion::standalone("/opt/awaken/awaken-sandbox");
+        let standalone_args = scoped_bootstrap_args(&standalone);
+        assert_eq!(
+            &standalone_args[standalone_args.len() - 3..],
+            &["--", "/opt/awaken/awaken-sandbox", "scoped-exec"]
+        );
+
+        let embedded = crate::SandboxCompanion::self_reexec("/usr/local/bin/awaken");
+        let embedded_args = scoped_bootstrap_args(&embedded);
+        assert_eq!(
+            &embedded_args[embedded_args.len() - 4..],
+            &["--", "/usr/local/bin/awaken", "__sandbox", "scoped-exec"]
+        );
     }
 }

@@ -257,6 +257,11 @@ pub struct Runtime {
     max_continuation_retries: usize,
     /// Per-model circuit breaker shared by every run on this runtime.
     circuit_breaker: crate::circuit_breaker::CircuitBreaker,
+    /// Default oversized tool-output spiller applied whenever a run's
+    /// [`RuntimeRunContext`] does not supply a per-run/session override.
+    /// Defaults to [`crate::tools::InlineTruncatingSpiller::default`] so no
+    /// assembly path can accidentally drift into unbounded tool output.
+    default_tool_output_spiller: Option<Arc<dyn awaken_tool_contract::tool::ToolOutputSpiller>>,
     /// Structure-only metrics sink for the model/tool chokepoints (#2). Absent
     /// means the no-op recorder; a host injects an OpenTelemetry-backed one.
     metrics: Option<Arc<dyn awaken_runtime_contract::metrics::MetricsRecorder>>,
@@ -283,6 +288,9 @@ impl Default for Runtime {
             retry_policy: Default::default(),
             max_continuation_retries: 2,
             circuit_breaker: Default::default(),
+            default_tool_output_spiller: Some(Arc::new(
+                crate::tools::InlineTruncatingSpiller::default(),
+            )),
             metrics: None,
         }
     }
@@ -387,6 +395,26 @@ impl Runtime {
         config: crate::circuit_breaker::CircuitBreakerConfig,
     ) -> Self {
         self.circuit_breaker = crate::circuit_breaker::CircuitBreaker::new(config);
+        self
+    }
+
+    /// Set the default [`awaken_tool_contract::tool::ToolOutputSpiller`] applied
+    /// to every run whose [`RuntimeRunContext`] does not supply a per-run
+    /// override.
+    #[must_use]
+    pub fn with_tool_output_spiller(
+        mut self,
+        spiller: Arc<dyn awaken_tool_contract::tool::ToolOutputSpiller>,
+    ) -> Self {
+        self.default_tool_output_spiller = Some(spiller);
+        self
+    }
+
+    /// Disable the runtime's default oversized tool-output spiller so raw tool
+    /// outputs pass through unless a run's [`RuntimeRunContext`] sets one.
+    #[must_use]
+    pub fn without_tool_output_spiller(mut self) -> Self {
+        self.default_tool_output_spiller = None;
         self
     }
 
@@ -634,9 +662,10 @@ impl Runtime {
         &self,
         run_id: &RunId,
         thread_id: &ThreadId,
-        mut context: RuntimeRunContext,
+        context: RuntimeRunContext,
         live_input: LiveInput,
     ) -> ActiveAttemptScope<'_> {
+        let mut context = apply_runtime_defaults(self, context);
         context.live_inbox = match live_input {
             LiveInput::None => None,
             LiveInput::SafeBoundary => Some(LiveInbox::new()),
@@ -667,13 +696,6 @@ impl Runtime {
             .and_then(|attempt| attempt.cancellation.clone())
     }
 
-    async fn ownership_is_current(snapshot: &ActiveAttemptSnapshot) -> bool {
-        match &snapshot.ownership {
-            Some(ownership) => ownership.verify_current().await.is_ok(),
-            None => true,
-        }
-    }
-
     async fn active_attempt_for_thread(
         &self,
         thread_id: &ThreadId,
@@ -694,7 +716,7 @@ impl Runtime {
 
         let mut current = Vec::new();
         for candidate in candidates {
-            if Self::ownership_is_current(&candidate).await
+            if ownership_is_current(&candidate).await
                 && self
                     .active_attempt_controls
                     .lock()
@@ -747,7 +769,7 @@ impl Runtime {
             .lock()
             .snapshot(run_id)
             .ok_or(ControlError::NotActive)?;
-        if !Self::ownership_is_current(&snapshot).await {
+        if !ownership_is_current(&snapshot).await {
             return Err(ControlError::NotActive);
         }
         let controls = self.active_attempt_controls.lock();
@@ -756,34 +778,7 @@ impl Runtime {
             .get(&snapshot.run_id)
             .filter(|entry| entry.generation == snapshot.generation)
             .ok_or(ControlError::NotActive)?;
-        Self::deliver_registered(entry, command)
-    }
-
-    fn deliver_registered(
-        attempt: &ActiveAttemptControl,
-        command: LiveCommand,
-    ) -> Result<(), ControlError> {
-        match command {
-            // Live Cancel is the Run's cancellation authority (a direct caller,
-            // or the nudge after a durable cancellation was persisted).
-            LiveCommand::Cancel { .. } => attempt
-                .cancellation
-                .as_ref()
-                .ok_or(ControlError::NotActive)
-                .map(|cancellation| cancellation.cancel(CancellationCause::Requested)),
-            LiveCommand::Pause { .. } => attempt
-                .pause
-                .as_ref()
-                .ok_or(ControlError::NotActive)
-                .map(PauseSignal::request),
-            LiveCommand::Wake { .. } if attempt.can_receive_wake() => {
-                if let Some(inbox) = &attempt.live_inbox {
-                    inbox.wake();
-                }
-                Ok(())
-            }
-            LiveCommand::Wake { .. } => Err(ControlError::NotActive),
-        }
+        deliver_registered(entry, command)
     }
 
     /// Register an executable snapshot for by-id resolution. Returns the id so
@@ -850,7 +845,13 @@ impl Runtime {
         awaken_agent_contract::agent::run::RunState,
         awaken_runtime_contract::execution::Error,
     > {
-        crate::engine::run_commands::resume_tool_batch(self, command, reader, context).await
+        crate::engine::run_commands::resume_tool_batch(
+            self,
+            command,
+            reader,
+            apply_runtime_defaults(self, context),
+        )
+        .await
     }
 
     /// Recover committed tool progress for a Running activation without invoking
@@ -866,7 +867,12 @@ impl Runtime {
         awaken_agent_contract::agent::run::RunState,
         awaken_runtime_contract::execution::Error,
     > {
-        crate::engine::run_commands::recover_tool_batch(self, activation, context).await
+        crate::engine::run_commands::recover_tool_batch(
+            self,
+            activation,
+            apply_runtime_defaults(self, context),
+        )
+        .await
     }
 
     /// Commit the authoritative terminal `Cancelled` fact and clear any awaiting
@@ -972,6 +978,52 @@ impl Runtime {
     }
 }
 
+pub(crate) fn apply_runtime_defaults(
+    runtime: &Runtime,
+    mut context: RuntimeRunContext,
+) -> RuntimeRunContext {
+    if context.tool_output_spiller.is_none()
+        && let Some(spiller) = &runtime.default_tool_output_spiller
+    {
+        context.tool_output_spiller = Some(Arc::clone(spiller));
+    }
+    context
+}
+
+async fn ownership_is_current(snapshot: &ActiveAttemptSnapshot) -> bool {
+    match &snapshot.ownership {
+        Some(ownership) => ownership.verify_current().await.is_ok(),
+        None => true,
+    }
+}
+
+fn deliver_registered(
+    attempt: &ActiveAttemptControl,
+    command: LiveCommand,
+) -> Result<(), ControlError> {
+    match command {
+        // Live Cancel is the Run's cancellation authority (a direct caller,
+        // or the nudge after a durable cancellation was persisted).
+        LiveCommand::Cancel { .. } => attempt
+            .cancellation
+            .as_ref()
+            .ok_or(ControlError::NotActive)
+            .map(|cancellation| cancellation.cancel(CancellationCause::Requested)),
+        LiveCommand::Pause { .. } => attempt
+            .pause
+            .as_ref()
+            .ok_or(ControlError::NotActive)
+            .map(PauseSignal::request),
+        LiveCommand::Wake { .. } if attempt.can_receive_wake() => {
+            if let Some(inbox) = &attempt.live_inbox {
+                inbox.wake();
+            }
+            Ok(())
+        }
+        LiveCommand::Wake { .. } => Err(ControlError::NotActive),
+    }
+}
+
 pub(crate) async fn drive_direct_attempt<F>(
     runtime: &Runtime,
     run_id: &RunId,
@@ -1005,7 +1057,7 @@ impl LiveRunControl for Runtime {
         };
         let controls = self.active_attempt_controls.lock();
         let attempt = controls.by_run.get(run_id).ok_or(ControlError::NotActive)?;
-        Self::deliver_registered(attempt, command)
+        deliver_registered(attempt, command)
     }
 }
 

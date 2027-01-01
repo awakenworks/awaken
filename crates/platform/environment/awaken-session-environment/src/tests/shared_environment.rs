@@ -497,7 +497,305 @@ async fn trusted_host_filesystem_view_maps_workspace_relative_cwd_once() {
             .is_err(),
         "T4 mixed Workdir path consumers"
     );
+    assert_eq!(
+        environment
+            .agent_tools()
+            .agent_workspace_context(None, false, true)
+            .expect("W1 isolated workdir"),
+        Some(awaken_session_environment_contract::AgentWorkspaceContext::IsolatedWorkdirRelative),
+        "W1 isolated Workdir never discloses provider host root"
+    );
+    assert!(
+        environment
+            .agent_tools()
+            .agent_workspace_context(None, true, true)
+            .is_err(),
+        "W4 mixed Workdir clients rejected"
+    );
     environment.lifecycle().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn external_workdir_exposes_authorized_local_cwd_and_aligns_native_prompt_paths() {
+    // Cause/effect decision table for explicit `--workdir`:
+    // W2: NativeTools on `--workdir` -> command_cwd="/workspace", prompt_paths=WorkdirRelative("/workspace"),
+    //     workspace_context=AuthorizedLocalWorkdir(<canonical_user_dir>) (never sandbox_base).
+    // W3: AcpProcess with working_directory="sub" -> AuthorizedLocalWorkdir(<canonical_user_dir>/sub).
+    let sandbox_base = tempfile::tempdir().unwrap();
+    let user_parent = tempfile::tempdir().unwrap();
+    let user_dir = user_parent.path().join("project");
+    std::fs::create_dir(&user_dir).unwrap();
+    let canonical_user = std::fs::canonicalize(&user_dir).unwrap();
+
+    let mut ext_spec = spec();
+    ext_spec.scope = "ext-workdir-ctx".into();
+    let local = awaken_sandbox_local::LocalProvider::new(sandbox_base.path())
+        .with_external_workspace(&user_dir)
+        .create_sandbox(&ext_spec)
+        .await
+        .unwrap();
+    let environment = SandboxEnvironment::workdir(local).into_session_environment();
+
+    let native_view = environment
+        .agent_tools()
+        .agent_filesystem_view(None, AgentFilesystemClient::NativeTools);
+    assert_eq!(
+        native_view.command_cwd, "/workspace",
+        "W2 --workdir NativeTools anchors at /workspace"
+    );
+    assert_eq!(
+        native_view.prompt_paths,
+        awaken_session_environment_contract::AgentPathView::workdir_relative("/workspace"),
+        "W2 /workspace/file.txt renders as file.txt"
+    );
+    assert_eq!(
+        native_view.prompt_paths.render("/workspace/src/lib.rs"),
+        std::path::Path::new("src").join("lib.rs").to_string_lossy(),
+        "W2 relative rendering matches external user_dir"
+    );
+
+    let ws_native = environment
+        .agent_tools()
+        .agent_workspace_context(None, false, true)
+        .expect("W2")
+        .expect("W2 Some");
+    assert_eq!(
+        ws_native,
+        awaken_session_environment_contract::AgentWorkspaceContext::AuthorizedLocalWorkdir {
+            workspace_cwd: canonical_user.to_string_lossy().into_owned(),
+        },
+        "W2 exposes authorized local path"
+    );
+    assert!(
+        !ws_native
+            .render_lines()
+            .contains(&sandbox_base.path().to_string_lossy().to_string()),
+        "W2 must never leak sandbox_base"
+    );
+
+    let ws_acp_sub = environment
+        .agent_tools()
+        .agent_workspace_context(Some("sub"), true, false)
+        .expect("W3")
+        .expect("W3 Some");
+    assert_eq!(
+        ws_acp_sub,
+        awaken_session_environment_contract::AgentWorkspaceContext::AuthorizedLocalWorkdir {
+            workspace_cwd: canonical_user.join("sub").to_string_lossy().into_owned(),
+        },
+        "W3 ACP subpath appends cleanly"
+    );
+
+    environment.lifecycle().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn differential_cloud_vs_local_sandbox_tiers_enforce_isomorphic_file_ops_and_controlled_cwd()
+{
+    // Cloud vs Local Differential Test Matrix (同构 + 受控差分):
+    // Runs the EXACT same logical file contract (`/workspace/app.txt` write -> edit -> read,
+    // `/mnt/session/outputs/deliverable.txt` write -> artifact harvest, `../escape` rejection)
+    // and inspects `agent_workspace_context` across all realized local & namespace tiers:
+    //   Tier A: Local isolated Workdir (`--sandbox none`, no `--workdir`)
+    //   Tier B: Local explicit `--workdir <user_dir>` (`--sandbox none --workdir`)
+    //   Tier C: Linux Namespace (`bwrap`) when available on host (same `SandboxAbsolute` view as Cloud Container)
+    //
+    // Isomorphic invariants (must hold identically across ALL tiers):
+    //   I1: logical `/workspace/app.txt` write -> edit -> read round-trips `"v2"`
+    //   I2: logical `/mnt/session/outputs/deliverable.txt` lands in artifacts()
+    //   I3: relative escape `../outside.txt` fails closed
+    //   I4: provider-private `sandbox_base` NEVER appears in rendered workspace context
+    //
+    // Controlled differential assertions:
+    //   D1: Tier A (isolated Workdir) -> `IsolatedWorkdirRelative` (`$AWAKEN_PROJECT_DIR`)
+    //   D2: Tier B (`--workdir`) -> `AuthorizedLocalWorkdir(<user_dir>)` + user file survives dispose
+    //   D3: Tier C (Namespace / Cloud-equivalent) -> `SandboxAbsolute(/workspace, /mnt/session/outputs)`
+    use awaken_session_environment_contract::AgentWorkspaceContext;
+    use awaken_tool_contract::tool::ToolCall;
+
+    let sandbox_base = tempfile::tempdir().unwrap();
+    let user_parent = tempfile::tempdir().unwrap();
+    let user_dir = user_parent.path().join("local-app");
+    std::fs::create_dir(&user_dir).unwrap();
+    let canonical_user = std::fs::canonicalize(&user_dir).unwrap();
+
+    let mut isolated_spec = spec();
+    isolated_spec.scope = "diff-isolated".into();
+    let isolated_local = awaken_sandbox_local::LocalProvider::new(sandbox_base.path())
+        .create_sandbox(&isolated_spec)
+        .await
+        .unwrap();
+    let isolated_env = SandboxEnvironment::workdir(isolated_local).into_session_environment();
+
+    let mut external_spec = spec();
+    external_spec.scope = "diff-external".into();
+    let external_local = awaken_sandbox_local::LocalProvider::new(sandbox_base.path())
+        .with_external_workspace(&user_dir)
+        .create_sandbox(&external_spec)
+        .await
+        .unwrap();
+    let external_env = SandboxEnvironment::workdir(external_local).into_session_environment();
+
+    for (label, env, expected_ctx) in [
+        (
+            "Tier-A-isolated-workdir",
+            &isolated_env,
+            AgentWorkspaceContext::IsolatedWorkdirRelative,
+        ),
+        (
+            "Tier-B-explicit-workdir",
+            &external_env,
+            AgentWorkspaceContext::AuthorizedLocalWorkdir {
+                workspace_cwd: canonical_user.to_string_lossy().into_owned(),
+            },
+        ),
+    ] {
+        // Controlled differential check (D1/D2) + zero sandbox_base leak (I4).
+        let ctx = env
+            .agent_tools()
+            .agent_workspace_context(None, false, true)
+            .expect(label)
+            .expect(label);
+        assert_eq!(ctx, expected_ctx, "{label} workspace context");
+        assert!(
+            !ctx.render_lines()
+                .contains(&sandbox_base.path().to_string_lossy().to_string()),
+            "{label} I4 must never leak sandbox_base"
+        );
+
+        // Isomorphic tool contract (I1/I2/I3).
+        let tools = env.agent_tools().rooted_tools();
+        let find = |id: &str| tools.iter().find(|t| t.id() == id).expect(label);
+
+        find("write")
+            .invoke(ToolCall {
+                call_id: format!("{label}-w1"),
+                tool_id: "write".into(),
+                arguments: serde_json::json!({"file_path": "/workspace/app.txt", "content": "v1"}),
+            })
+            .await
+            .expect(label);
+        find("edit")
+            .invoke(ToolCall {
+                call_id: format!("{label}-e1"),
+                tool_id: "edit".into(),
+                arguments: serde_json::json!({
+                    "file_path": "/workspace/app.txt",
+                    "old_string": "v1",
+                    "new_string": "v2"
+                }),
+            })
+            .await
+            .expect(label);
+        let read = find("read")
+            .invoke(ToolCall {
+                call_id: format!("{label}-r1"),
+                tool_id: "read".into(),
+                arguments: serde_json::json!({"file_path": "/workspace/app.txt"}),
+            })
+            .await
+            .expect(label);
+        assert!(read.text().contains("v2"), "{label} I1 round-trip");
+
+        find("write")
+            .invoke(ToolCall {
+                call_id: format!("{label}-out"),
+                tool_id: "write".into(),
+                arguments: serde_json::json!({
+                    "file_path": "/mnt/session/outputs/deliverable.txt",
+                    "content": "ship-it"
+                }),
+            })
+            .await
+            .expect(label);
+        let harvested = env.harvest().capture_artifacts().await.expect(label);
+        assert!(
+            harvested
+                .iter()
+                .any(|a| a.metadata.path.ends_with("/deliverable.txt") && a.bytes == b"ship-it"),
+            "{label} I2 artifact harvest: {:?}",
+            harvested
+                .iter()
+                .map(|a| &a.metadata.path)
+                .collect::<Vec<_>>()
+        );
+
+        assert!(
+            find("write")
+                .invoke(ToolCall {
+                    call_id: format!("{label}-esc"),
+                    tool_id: "write".into(),
+                    arguments: serde_json::json!({
+                        "file_path": "../outside.txt",
+                        "content": "blocked"
+                    }),
+                })
+                .await
+                .is_err(),
+            "{label} I3 escape blocked"
+        );
+    }
+
+    // Tier D2 specific: external `--workdir` file landed directly in user_dir & survives dispose.
+    assert_eq!(
+        std::fs::read_to_string(canonical_user.join("app.txt")).unwrap(),
+        "v2",
+        "D2 external workdir direct write"
+    );
+    assert!(
+        !canonical_user.join("mnt").exists(),
+        "D2 no /mnt leak into repo"
+    );
+    assert!(
+        !canonical_user.join("workspace").exists(),
+        "D2 no phantom workspace subdir"
+    );
+    isolated_env.lifecycle().dispose().await.unwrap();
+    external_env.lifecycle().dispose().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(canonical_user.join("app.txt")).unwrap(),
+        "v2",
+        "D2 user file preserved after dispose"
+    );
+
+    // Tier C (Namespace / Cloud-equivalent): verify `SandboxAbsolute` context when bwrap is available.
+    let ns_selected = SandboxEnvironmentProvider::Namespace {
+        provider: NamespaceProvider::new(sandbox_base.path()),
+        hand_factory: Arc::new(FakeHandExecutorFactory),
+        hand_companion: awaken_sandbox_local::SandboxCompanion::standalone("/bin/sh"),
+        hand_idle_after: std::time::Duration::ZERO,
+    };
+    if ns_selected.probe_ready().await.is_ok() {
+        let mut ns_spec = spec();
+        ns_spec.scope = "diff-namespace".into();
+        ns_spec.isolation = IsolationClass::Namespace;
+        let ns_env = ns_selected
+            .into_provider_roles()
+            .realizer()
+            .create_unattached(&ns_spec)
+            .await
+            .unwrap();
+        let ns_ctx = ns_env
+            .agent_tools()
+            .agent_workspace_context(None, false, true)
+            .expect("D3")
+            .expect("D3 Some");
+        assert_eq!(
+            ns_ctx,
+            AgentWorkspaceContext::SandboxAbsolute {
+                workspace_cwd: "/workspace".into(),
+                outputs_dir: "/mnt/session/outputs".into(),
+            },
+            "D3 Namespace shares exact Cloud Container SandboxAbsolute contract"
+        );
+        assert!(
+            !ns_ctx
+                .render_lines()
+                .contains(&sandbox_base.path().to_string_lossy().to_string()),
+            "D3 I4 never leaks sandbox_base"
+        );
+        ns_env.lifecycle().dispose().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -533,7 +831,7 @@ async fn namespace_native_process_and_agent_channel_share_one_live_environment()
     let selected = SandboxEnvironmentProvider::Namespace {
         provider: NamespaceProvider::new(base.path()),
         hand_factory: Arc::new(FakeHandExecutorFactory),
-        hand_bin: "/bin/sh".into(),
+        hand_companion: awaken_sandbox_local::SandboxCompanion::standalone("/bin/sh"),
         hand_idle_after: std::time::Duration::ZERO,
     };
     let namespace_workspace_required =

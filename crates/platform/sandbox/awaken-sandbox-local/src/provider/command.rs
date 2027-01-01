@@ -64,18 +64,33 @@ impl LocalSandbox {
         } else {
             &command.cwd
         };
-        let host_cwd = self
-            .root
-            .resolve(cwd_logical)
-            .map_err(pc::SandboxError::from)?;
-        awaken_fs_durability::create_relative_directory_all(
-            self.root.root(),
-            root_identity,
-            host_cwd.strip_prefix(self.root.root()).map_err(|_| {
-                pc::SandboxError::invalid("command cwd escaped its exact sandbox root")
-            })?,
-        )
-        .map_err(|error| pc::SandboxError::backend("build_command", error))?;
+        let host_cwd = if let Some(external) = &self.external_workspace
+            && (cwd_logical == "/" || pc::WorkspaceLayout::contains(cwd_logical))
+        {
+            let relative = pc::WorkspaceLayout::relative(cwd_logical).unwrap_or("");
+            let resolved = IsolatedRoot::new(external.clone())
+                .resolve(relative)
+                .map_err(pc::SandboxError::from)?;
+            if !resolved.exists() {
+                std::fs::create_dir_all(&resolved)
+                    .map_err(|error| pc::SandboxError::backend("build_command", error))?;
+            }
+            resolved
+        } else {
+            let resolved = self
+                .root
+                .resolve(cwd_logical)
+                .map_err(pc::SandboxError::from)?;
+            awaken_fs_durability::create_relative_directory_all(
+                self.root.root(),
+                root_identity,
+                resolved.strip_prefix(self.root.root()).map_err(|_| {
+                    pc::SandboxError::invalid("command cwd escaped its exact sandbox root")
+                })?,
+            )
+            .map_err(|error| pc::SandboxError::backend("build_command", error))?;
+            resolved
+        };
         let host_outputs = self.host_outputs()?;
         awaken_fs_durability::create_relative_directory_all(
             self.root.root(),

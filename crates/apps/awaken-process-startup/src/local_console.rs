@@ -27,6 +27,9 @@ pub async fn open(
             port: args.service.port,
             identity_mode: args.service.identity_mode,
             cloud_models: args.service.cloud_models,
+            sandbox_tier: args.service.sandbox,
+            sandbox_workdir: args.service.workdir,
+            container_image: args.service.container_image,
             ..Default::default()
         },
         clock,

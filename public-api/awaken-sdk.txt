@@ -10,6 +10,7 @@ pub use awaken_sdk::Error
 pub use awaken_sdk::ExecutableAgentSnapshot
 pub use awaken_sdk::ModelBinding
 pub use awaken_sdk::PermissionGate
+pub use awaken_sdk::Plugin
 pub use awaken_sdk::PromptCacheControl
 pub use awaken_sdk::ResponseFormat
 pub use awaken_sdk::ResumeResult
@@ -30,3 +31,28 @@ pub use awaken_sdk::scope_run_budget
 pub use awaken_sdk::system_clock
 pub use awaken_sdk::tools
 pub use awaken_sdk::validate_configuration
+pub struct awaken_sdk::AssembledRuntime
+impl awaken_sdk::AssembledRuntime
+pub fn awaken_sdk::AssembledRuntime::into_parts(self) -> (awaken_runtime::runtime::Runtime, awaken_runtime_contract::runtime_context::RuntimeRunContext)
+pub fn awaken_sdk::AssembledRuntime::run_context(&self) -> awaken_runtime_contract::runtime_context::RuntimeRunContext
+pub fn awaken_sdk::AssembledRuntime::runtime(&self) -> &awaken_runtime::runtime::Runtime
+pub struct awaken_sdk::RuntimeBuilder
+impl awaken_sdk::RuntimeBuilder
+pub fn awaken_sdk::RuntimeBuilder::build(self) -> awaken_sdk::AssembledRuntime
+pub fn awaken_sdk::RuntimeBuilder::new(alloc::sync::Arc<dyn awaken_runtime_contract::llm::LlmExecutor>, alloc::sync::Arc<dyn awaken_time::clock::WallClock>) -> Self
+pub fn awaken_sdk::RuntimeBuilder::with_circuit_breaker(self, awaken_runtime::circuit_breaker::CircuitBreakerConfig) -> Self
+pub fn awaken_sdk::RuntimeBuilder::with_gate(self, alloc::sync::Arc<awaken_runtime::permission::PermissionGate>) -> Self
+pub fn awaken_sdk::RuntimeBuilder::with_inline_truncation_spiller(self, awaken_runtime::tools::spill::ToolOutputSpillPolicy) -> Self
+pub fn awaken_sdk::RuntimeBuilder::with_max_continuation_retries(self, usize) -> Self
+pub fn awaken_sdk::RuntimeBuilder::with_permission_policy(self, alloc::sync::Arc<dyn awaken_runtime_contract::permission::ToolPermissionPolicy>) -> Self
+pub fn awaken_sdk::RuntimeBuilder::with_plugin(self, alloc::sync::Arc<dyn awaken_runtime_contract::plugin::contributions::Plugin>) -> Self
+pub fn awaken_sdk::RuntimeBuilder::with_retry_policy(self, awaken_runtime_contract::resilience::RetryPolicy) -> Self
+pub fn awaken_sdk::RuntimeBuilder::with_session_plugin(self, alloc::sync::Arc<dyn awaken_runtime_contract::plugin::contributions::Plugin>) -> Self
+pub fn awaken_sdk::RuntimeBuilder::with_tool(self, alloc::sync::Arc<dyn awaken_tool_contract::tool::RawTool>) -> Self
+pub fn awaken_sdk::RuntimeBuilder::with_tool_executor(self, alloc::sync::Arc<dyn awaken_tool_contract::tool::ToolExecutor>) -> Self
+pub fn awaken_sdk::RuntimeBuilder::with_tool_output_spiller(self, alloc::sync::Arc<dyn awaken_tool_contract::tool::ToolOutputSpiller>) -> Self
+pub fn awaken_sdk::RuntimeBuilder::with_tools(self, impl core::iter::traits::collect::IntoIterator<Item = alloc::sync::Arc<dyn awaken_tool_contract::tool::RawTool>>) -> Self
+pub fn awaken_sdk::RuntimeBuilder::with_workdir_spiller(self, impl core::convert::Into<std::path::PathBuf>) -> Self
+pub fn awaken_sdk::RuntimeBuilder::with_workdir_spiller_with_policy(self, impl core::convert::Into<std::path::PathBuf>, awaken_runtime::tools::spill::ToolOutputSpillPolicy) -> Self
+pub fn awaken_sdk::RuntimeBuilder::without_gate(self) -> Self
+pub fn awaken_sdk::RuntimeBuilder::without_tool_output_spiller(self) -> Self

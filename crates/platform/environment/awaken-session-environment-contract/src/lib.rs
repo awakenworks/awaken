@@ -69,6 +69,7 @@ use std::sync::Arc;
 
 mod acp;
 mod adoption_layout;
+mod agent_process;
 mod agent_view;
 mod files;
 mod hand;
@@ -80,7 +81,9 @@ mod realized;
 
 pub use acp::{AcpSessionExecution, AcpSessionExecutorFactory};
 pub use adoption_layout::EnvironmentAdoptionLayout;
-pub use agent_view::{AgentFilesystemClient, AgentFilesystemView, AgentPathView};
+pub use agent_view::{
+    AgentFilesystemClient, AgentFilesystemView, AgentPathView, AgentWorkspaceContext,
+};
 pub use files::{CapturedArtifact, DiscoveredSkillFile};
 pub use hand::{
     ContainerHandResidency, HandExecutorBinding, HandExecutorFactory, HandRecoveryObservation,

@@ -194,16 +194,19 @@ async fn published_agent_receives_managed_filesystem_skill_discovery() {
             !system.contains("Say READY"),
             "S1/E1 body remains on demand"
         );
+        let last_msgs: Vec<_> = requests
+            .last()
+            .expect("post-read model request")
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::Tool)
+            .map(|message| block_text(&message.content))
+            .collect();
         assert!(
-            requests
-                .last()
-                .expect("post-read model request")
-                .messages
+            last_msgs
                 .iter()
-                .filter(|message| message.role == Role::Tool)
-                .map(|message| block_text(&message.content))
                 .any(|content| content.contains("Say READY")),
-            "S1/E1 the advertised path is readable through the real Session executor"
+            "S1/E1 the advertised path is readable through the real Session executor: {last_msgs:?}"
         );
     }
     assert!(

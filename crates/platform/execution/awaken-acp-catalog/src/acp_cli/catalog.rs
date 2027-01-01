@@ -583,6 +583,16 @@ const AGY: AcpCli = AcpCli {
                     reason_code: "acp_login_required",
                 },
                 AcpLoginRule {
+                    predicate: AcpProbePredicate::CombinedOutputContains("not signed in"),
+                    state: CredentialObservationState::LoginRequired,
+                    reason_code: "acp_login_required",
+                },
+                AcpLoginRule {
+                    predicate: AcpProbePredicate::CombinedOutputContains("please sign in"),
+                    state: CredentialObservationState::LoginRequired,
+                    reason_code: "acp_login_required",
+                },
+                AcpLoginRule {
                     predicate: AcpProbePredicate::CombinedOutputContains("login required"),
                     state: CredentialObservationState::LoginRequired,
                     reason_code: "acp_login_required",
@@ -598,7 +608,7 @@ const AGY: AcpCli = AcpCli {
                     reason_code: "acp_login_available",
                 },
             ],
-            remediation: "Run `agy acp --login` or `agy` and complete the Antigravity login flow.",
+            remediation: "Run `agy` (without arguments) or `agy login` and complete the Antigravity sign-in flow.",
         },
         install_remediation: "Install the Antigravity CLI (`agy`) on PATH, then rerun discovery.",
     },

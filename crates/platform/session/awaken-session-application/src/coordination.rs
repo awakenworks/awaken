@@ -1537,6 +1537,56 @@ impl SessionAgentCoordination for SessionCoordination {
             .await
     }
 
+    async fn list_session_child_threads(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+        include_archived: bool,
+    ) -> Result<Vec<awaken_session_execution_contract::SessionChildThreadSummary>, RunError> {
+        let links = self
+            .coordination_reads
+            .coordinated_threads(session_id, None)
+            .await?;
+        let mut threads = Vec::new();
+        for link in links {
+            let Some(agent_id) = link.target.agent_id() else {
+                continue;
+            };
+            let disposition = self
+                .thread_reads
+                .session_thread_disposition(session_id, &link.thread_id.0)
+                .await?;
+            let status = if disposition == awaken_agent_contract::ThreadDisposition::Archived {
+                awaken_session_execution_contract::SessionChildThreadStatus::Archived
+            } else {
+                awaken_session_execution_contract::SessionChildThreadStatus::Active
+            };
+            if include_archived
+                || status != awaken_session_execution_contract::SessionChildThreadStatus::Archived
+            {
+                threads.push(
+                    awaken_session_execution_contract::SessionChildThreadSummary {
+                        thread_id: link.thread_id,
+                        agent_id: agent_id.to_owned(),
+                        status,
+                    },
+                );
+            }
+        }
+        Ok(threads)
+    }
+
+    async fn archive_session_thread(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+        child_thread_id: &ThreadId,
+    ) -> Result<(), RunError> {
+        self.validate_coordinated_thread(session_id, child_thread_id)
+            .await?;
+        self.coordination
+            .archive_session_thread(session_id, &child_thread_id.0)
+            .await
+    }
+
     async fn reply_session_thread_tool(
         &self,
         command: SessionThreadToolReplyCommand,

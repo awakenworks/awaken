@@ -145,6 +145,42 @@ pub(super) fn projected_runtime_roots_for_command(
     roots
 }
 
+/// When `argv[0]` is an absolute executable outside system roots and outside
+/// every projected runtime directory (for example `~/awaken`, `~/bin/awaken`,
+/// or `/tmp/awaken`), expose ONLY that single executable file read-only so
+/// multi-call `awaken __sandbox` self-reexec works regardless of install path
+/// without exposing sibling files in `$HOME` or `/tmp`.
+pub(super) fn single_file_executable_mount(
+    argv: &[String],
+    runtime_roots: &[String],
+) -> Option<PathBuf> {
+    use std::path::Component;
+    let executable = PathBuf::from(argv.first()?);
+    if !executable.is_absolute()
+        || executable
+            .components()
+            .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
+    {
+        return None;
+    }
+    if [
+        "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/proc", "/sys", "/dev", "/run",
+        "/var/run",
+    ]
+    .iter()
+    .any(|prefix| executable.starts_with(prefix))
+    {
+        return None;
+    }
+    if runtime_roots
+        .iter()
+        .any(|root| executable.starts_with(std::path::Path::new(root)))
+    {
+        return None;
+    }
+    Some(executable)
+}
+
 /// One physical-root admission for both OS adapters. Linux additionally checks
 /// the retained descriptor's actual kernel pathname; macOS emits grants for
 /// the canonical target so a substituted alias does not grant its new target.
@@ -276,6 +312,10 @@ pub(super) fn sandbox_exec_argv_with_runtime_roots(
         profile.push_str("(allow file-read* ");
         profile.push_str(&seatbelt_path_filters(&path));
         profile.push(')');
+    }
+    if let Some(executable) = single_file_executable_mount(input.argv, runtime_roots) {
+        let quoted = seatbelt_string(&executable.to_string_lossy());
+        profile.push_str(&format!("(allow file-read* (literal {quoted}))"));
     }
     for path in writable {
         profile.push_str("(allow file-write* ");

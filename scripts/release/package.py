@@ -144,7 +144,61 @@ def write_checksum(archive: Path) -> Path:
     return checksum
 
 
+def validate_release_sandbox_image(image: str) -> str:
+    """Enforce that a release default container image is a remote cloud @sha256 digest."""
+    value = image.strip()
+    if not value or any(ch.isspace() for ch in value):
+        raise ValueError("release sandbox image must be non-empty without whitespace")
+    if "@sha256:" not in value:
+        raise ValueError(f"release sandbox image {value!r} must be pinned with @sha256:<64-hex>")
+    name_part, digest_hex = value.split("@sha256:", 1)
+    if len(digest_hex) != 64 or not all(ch in "0123456789abcdef" for ch in digest_hex):
+        raise ValueError(f"release sandbox image {value!r} must carry a 64-char lowercase sha256 digest")
+    if "/" not in name_part:
+        raise ValueError(f"release sandbox image {value!r} must include a remote registry host")
+    registry, repo = name_part.split("/", 1)
+    if not repo or ":" in repo:
+        raise ValueError(f"release sandbox image {value!r} must not carry a mutable tag")
+    host = registry.split(":", 1)[0].lower()
+    if (
+        not host
+        or "." not in host
+        or host in {"localhost", "127.0.0.1", "0.0.0.0"}
+        or host.endswith((".localhost", ".local", ".invalid"))
+        or host.startswith("[")
+    ):
+        raise ValueError(f"release sandbox image host {registry!r} must be a remote cloud registry")
+    return value
+
+
+def verify_packaged_single_binary(binary: Path, expected_release_image: str | None) -> None:
+    """Verify the packaged `awaken` binary is self-contained and pins the release cloud image."""
+    subprocess.run([str(binary), "__sandbox", "hand", "--check"], check=True)
+    if expected_release_image is not None:
+        expected = validate_release_sandbox_image(expected_release_image)
+        clean_env = dict(os.environ)
+        clean_env.pop("AWAKEN_CONTAINER_IMAGE", None)
+        raw = subprocess.check_output(
+            [str(binary), "config", "--json", "--sandbox", "docker"],
+            text=True,
+            env=clean_env,
+        )
+        cfg = json.loads(raw)
+        if cfg.get("container_image") != expected:
+            raise ValueError(
+                f"packaged binary container_image={cfg.get('container_image')!r} != expected {expected!r}"
+            )
+        if (cfg.get("origins") or {}).get("container_image") != "release default":
+            raise ValueError(
+                f"packaged binary container_image origin={(cfg.get('origins') or {}).get('container_image')!r} != 'release default'"
+            )
+
+
 def build_release(target: str, repository: Path = REPOSITORY) -> tuple[Path, Path]:
+    env = dict(os.environ)
+    release_image = env.get("AWAKEN_RELEASE_SANDBOX_IMAGE", "").strip()
+    if release_image:
+        validate_release_sandbox_image(release_image)
     subprocess.run(
         [
             "cargo",
@@ -165,6 +219,7 @@ def build_release(target: str, repository: Path = REPOSITORY) -> tuple[Path, Pat
             target,
         ],
         cwd=repository,
+        env=env,
         check=True,
     )
     suffix = ".exe" if is_windows_target(target) else ""
@@ -188,6 +243,23 @@ class ReleaseContractTests(unittest.TestCase):
         for rule in invalid:
             with self.subTest(rule=rule), self.assertRaises(ValueError):
                 validate_identity(*rule)
+
+    def test_release_sandbox_image_validation_rejects_local_and_mutable_refs(self) -> None:
+        digest = "a" * 64
+        valid = f"ghcr.io/awakenworks/awaken-sandbox@sha256:{digest}"
+        self.assertEqual(validate_release_sandbox_image(valid), valid)
+        for bad in (
+            "",
+            "awaken-sandbox:session-e2e",
+            "ghcr.io/awakenworks/awaken-sandbox:latest",
+            f"ghcr.io/awakenworks/awaken-sandbox:v1.0.0@sha256:{digest}",
+            f"localhost:5000/awaken-sandbox@sha256:{digest}",
+            f"k3d-awaken-registry.localhost:5000/system/awaken-sandbox@sha256:{digest}",
+            f"127.0.0.1:5000/awaken-sandbox@sha256:{digest}",
+            "ghcr.io/awakenworks/awaken-sandbox@sha256:short",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                validate_release_sandbox_image(bad)
 
     # Cause/effect graph: C1 target is Windows vs Unix, C2 both the product and
     # Namespace companion payloads exist. E1 selects ZIP+.exe names for Windows;
@@ -483,6 +555,8 @@ def main(argv: list[str] | None = None) -> int:
     tag = os.environ.get("GITHUB_REF_NAME") if os.environ.get("GITHUB_REF_TYPE") == "tag" else None
     validate_identity(version, tag, reported_version)
     subprocess.run([str(companion), "hand", "--check"], check=True)
+    expected_release_image = os.environ.get("AWAKEN_RELEASE_SANDBOX_IMAGE", "").strip() or None
+    verify_packaged_single_binary(binary, expected_release_image)
     archive = create_archive(
         REPOSITORY, binary, companion, target, version, args.output_dir, source_epoch()
     )

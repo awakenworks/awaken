@@ -733,6 +733,25 @@ impl awaken_session_execution_contract::SessionAgentCoordination
         reject_environment_test_coordination()
     }
 
+    async fn list_session_child_threads(
+        &self,
+        _session_id: &SessionId,
+        _include_archived: bool,
+    ) -> Result<
+        Vec<awaken_session_execution_contract::SessionChildThreadSummary>,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        reject_environment_test_coordination()
+    }
+
+    async fn archive_session_thread(
+        &self,
+        _session_id: &SessionId,
+        _child_thread_id: &awaken_agent_contract::agent::thread::Id,
+    ) -> Result<(), awaken_runtime_contract::runs::RunError> {
+        reject_environment_test_coordination()
+    }
+
     async fn reply_session_thread_tool(
         &self,
         _command: awaken_session_contract::SessionThreadToolReplyCommand,

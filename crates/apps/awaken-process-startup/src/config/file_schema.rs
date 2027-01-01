@@ -117,6 +117,7 @@ pub(super) struct FileConfig {
     pub(super) control_seal_key: Option<String>,
     pub(super) control_seal_key_file: Option<PathBuf>,
     pub(super) sandbox_tier: Option<String>,
+    pub(super) sandbox_workdir: Option<PathBuf>,
     pub(super) default_environment_id: Option<String>,
     pub(super) sandbox_dir: Option<PathBuf>,
     pub(super) sandbox_checkpoint_s3: Option<awaken_deployment_config::SandboxCheckpointS3Config>,

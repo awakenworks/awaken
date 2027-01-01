@@ -27,6 +27,7 @@ pub use awaken_runtime_contract::agent_bindings::{
 };
 pub use awaken_runtime_contract::diagnostic::RuntimeErrorKind;
 pub use awaken_runtime_contract::execution::Error;
+pub use awaken_runtime_contract::plugin::Plugin;
 /// The retry pacing a host composes into [`Runtime::with_retry_policy`]; the
 /// decision that reads it lives with the classification in the runtime contract.
 pub use awaken_runtime_contract::resilience::RetryPolicy;

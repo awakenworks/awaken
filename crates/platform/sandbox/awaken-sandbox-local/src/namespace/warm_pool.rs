@@ -204,10 +204,11 @@ pub(crate) const fn warm_slot_checkout_decision(
     }
 }
 
-/// A pre-warmed `bwrap + awaken-sandbox hand --stdio` process bound to an empty
-/// isolated workspace/outputs pair, ready for zero-fork handoff to one Session.
+/// A pre-warmed `bwrap + awaken-sandbox hand --stdio` (or
+/// `bwrap + awaken __sandbox hand --stdio`) process bound to an empty isolated
+/// workspace/outputs pair, ready for zero-fork handoff to one Session.
 pub(crate) struct PrewarmedNamespaceHand {
-    pub(crate) hand_bin: String,
+    pub(crate) hand_companion: crate::SandboxCompanion,
     process: Option<LocalProcess>,
     #[cfg(target_os = "linux")]
     pub(crate) identity: awaken_local_process::ProcessExecutionIdentity,
@@ -215,13 +216,19 @@ pub(crate) struct PrewarmedNamespaceHand {
 }
 
 impl PrewarmedNamespaceHand {
+    fn expected_hand_argv(companion: &crate::SandboxCompanion) -> Vec<String> {
+        companion.role_argv(
+            "hand",
+            [
+                "--stdio".to_owned(),
+                "--mount-root".to_owned(),
+                "/mnt".to_owned(),
+            ],
+        )
+    }
+
     pub(crate) fn matches_hand_command(&self, command: &pc::MaterializedCommand) -> bool {
-        command.argv.len() == 5
-            && command.argv[0] == self.hand_bin
-            && command.argv[1] == "hand"
-            && command.argv[2] == "--stdio"
-            && command.argv[3] == "--mount-root"
-            && command.argv[4] == "/mnt"
+        command.argv == Self::expected_hand_argv(&self.hand_companion)
             && command.cwd == pc::WorkspaceLayout::ROOT
             && command.stdio == pc::Stdio::Piped
     }
@@ -389,7 +396,7 @@ impl WarmShapeBucket {
 
 struct WarmNamespacePoolInner {
     base: PathBuf,
-    hand_bin: String,
+    hand_companion: crate::SandboxCompanion,
     inherit_agent_stderr: bool,
     incarnation: String,
     config: WarmNamespacePoolConfig,
@@ -464,13 +471,7 @@ impl WarmNamespacePoolInner {
                 return Err(pc::SandboxError::backend("warm_pool_mkdir_outputs", error));
             }
 
-            let command_argv = vec![
-                self.hand_bin.clone(),
-                "hand".to_owned(),
-                "--stdio".to_owned(),
-                "--mount-root".to_owned(),
-                "/mnt".to_owned(),
-            ];
+            let command_argv = PrewarmedNamespaceHand::expected_hand_argv(&self.hand_companion);
             let path_env: Vec<(String, String)> = template
                 .base_env
                 .iter()
@@ -596,7 +597,7 @@ impl WarmNamespacePoolInner {
                 outputs_dir,
                 created_at: self.time_source.current_instant(),
                 hand: Some(PrewarmedNamespaceHand {
-                    hand_bin: self.hand_bin.clone(),
+                    hand_companion: self.hand_companion.clone(),
                     process: Some(process),
                     identity,
                     channel: Some(channel),
@@ -815,9 +816,26 @@ impl WarmNamespacePool {
         inherit_agent_stderr: bool,
         config: WarmNamespacePoolConfig,
     ) -> Self {
+        Self::with_companion(
+            base,
+            crate::SandboxCompanion::standalone(hand_bin.into()),
+            inherit_agent_stderr,
+            config,
+        )
+    }
+
+    /// Construct a new warm Bubblewrap pool using a typed [`crate::SandboxCompanion`]
+    /// (standalone `awaken-sandbox` or embedded `awaken __sandbox`).
+    #[must_use]
+    pub fn with_companion(
+        base: impl Into<PathBuf>,
+        hand_companion: crate::SandboxCompanion,
+        inherit_agent_stderr: bool,
+        config: WarmNamespacePoolConfig,
+    ) -> Self {
         Self::new_with_time_source(
             base,
-            hand_bin,
+            hand_companion,
             inherit_agent_stderr,
             config,
             Arc::new(MonoInstantSource),
@@ -838,7 +856,7 @@ impl WarmNamespacePool {
     ) -> Self {
         Self::new_with_time_source(
             base,
-            hand_bin,
+            crate::SandboxCompanion::standalone(hand_bin.into()),
             inherit_agent_stderr,
             config,
             time_source,
@@ -848,7 +866,7 @@ impl WarmNamespacePool {
 
     fn new_with_time_source(
         base: impl Into<PathBuf>,
-        hand_bin: impl Into<String>,
+        hand_companion: crate::SandboxCompanion,
         inherit_agent_stderr: bool,
         config: WarmNamespacePoolConfig,
         time_source: Arc<dyn MonotonicTimeSource>,
@@ -858,7 +876,7 @@ impl WarmNamespacePool {
         let incarnation = format!("p{}-i{instance_id}", std::process::id());
         let inner = Arc::new(WarmNamespacePoolInner {
             base: base.into(),
-            hand_bin: hand_bin.into(),
+            hand_companion,
             inherit_agent_stderr,
             incarnation,
             config,

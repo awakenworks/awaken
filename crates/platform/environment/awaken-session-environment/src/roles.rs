@@ -281,4 +281,14 @@ impl AgentToolEnvironment for SandboxEnvironment {
     fn supports_host_identity(&self) -> bool {
         matches!(self, Self::Workdir { .. })
     }
+
+    fn agent_workspace_context(
+        &self,
+        working_directory: Option<&str>,
+        has_acp: bool,
+        has_native: bool,
+    ) -> Result<Option<awaken_session_environment_contract::AgentWorkspaceContext>, &'static str>
+    {
+        SandboxEnvironment::agent_workspace_context(self, working_directory, has_acp, has_native)
+    }
 }

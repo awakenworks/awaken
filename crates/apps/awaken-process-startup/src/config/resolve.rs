@@ -197,7 +197,102 @@ impl ResolvedDeployment {
             file.control_internal_url.clone(),
             file.control_service_token_file.clone(),
         )?;
-        let runtime_settings = runtime_settings::resolve(&file, &data_dir)?;
+        let mut runtime_settings = runtime_settings::resolve_with_overrides(
+            &file,
+            &data_dir,
+            overrides.sandbox_tier,
+            overrides.sandbox_workdir.clone(),
+        )?;
+        let sandbox_tier_origin = if let Some(origin) = overrides.sandbox_tier_origin.as_deref() {
+            origin
+        } else if overrides.sandbox_tier.is_some() {
+            "command line"
+        } else if file.sandbox_tier.is_some() {
+            "config.toml"
+        } else {
+            "default"
+        };
+        origins.insert("sandbox_tier".to_owned(), sandbox_tier_origin.to_owned());
+        let sandbox_workdir_origin =
+            if let Some(origin) = overrides.sandbox_workdir_origin.as_deref() {
+                origin
+            } else if overrides.sandbox_workdir.is_some() {
+                "command line"
+            } else if file.sandbox_workdir.is_some() {
+                "config.toml"
+            } else {
+                "default"
+            };
+        origins.insert(
+            "sandbox_workdir".to_owned(),
+            sandbox_workdir_origin.to_owned(),
+        );
+        let release_default_image = awaken_deployment_config::release_default_container_image();
+        let container_image_origin =
+            if let Some(origin) = overrides.container_image_origin.as_deref() {
+                origin
+            } else if overrides.container_image.is_some() {
+                "command line"
+            } else if file.container_image.is_some() {
+                "config.toml"
+            } else if release_default_image.is_some() {
+                "release default"
+            } else {
+                "default"
+            };
+        origins.insert(
+            "container_image".to_owned(),
+            container_image_origin.to_owned(),
+        );
+        let container_image = overrides
+            .container_image
+            .or_else(|| file.container_image.clone())
+            .or_else(|| release_default_image.map(str::to_owned));
+        if let Some(image) = container_image.as_deref()
+            && image.trim().is_empty()
+        {
+            return Err("container_image (--container-image) must not be empty".to_owned());
+        }
+        if mode == OperatingMode::Server
+            && run_local_pool
+            && runtime_settings.sandbox_tier == awaken_deployment_config::SandboxTier::Local
+        {
+            return Err(
+                "unsandboxed local execution (--no-sandbox / sandbox_tier=local) is not permitted in server/hosted mode"
+                    .to_owned(),
+            );
+        }
+        if let Some(raw_workdir) = runtime_settings.sandbox.workdir.take() {
+            if mode == OperatingMode::Server {
+                return Err(
+                    "sandbox_workdir (--workdir) is only supported in local mode, not server/hosted mode"
+                        .to_owned(),
+                );
+            }
+            if runtime_settings.sandbox_tier.is_container() {
+                return Err(format!(
+                    "sandbox_workdir (--workdir) cannot be used with sandbox_tier={}; \
+                     container tiers use an isolated container filesystem (use namespace or local/--no-sandbox)",
+                    runtime_settings.sandbox_tier.as_str()
+                ));
+            }
+            if raw_workdir.as_os_str().is_empty() {
+                return Err("sandbox_workdir (--workdir) must not be empty".to_owned());
+            }
+            let canonical_workdir = std::fs::canonicalize(&raw_workdir).map_err(|error| {
+                format!(
+                    "sandbox_workdir (--workdir) {} does not exist or is not accessible: {error}",
+                    raw_workdir.display()
+                )
+            })?;
+            if !canonical_workdir.is_dir() {
+                return Err(format!(
+                    "sandbox_workdir (--workdir) {} is not a directory",
+                    canonical_workdir.display()
+                ));
+            }
+            runtime_settings.sandbox.workdir = Some(canonical_workdir);
+        }
         // Registered Workers have execution slots and receive claims from the
         // Coordinator. Both local and registered pools can receive durable hints.
         let owns_dispatch_wake =
@@ -387,7 +482,7 @@ impl ResolvedDeployment {
             content_capture: runtime_settings.content_capture,
             acp_session_blob_root: file.acp_session_blob_root.clone(),
             acp: runtime_settings.acp,
-            container_image: file.container_image.clone(),
+            container_image,
             disable_local_pool: !run_local_pool,
         };
         runtime.validate_local_execution()?;

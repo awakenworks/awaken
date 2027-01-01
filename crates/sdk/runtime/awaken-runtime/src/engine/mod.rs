@@ -96,6 +96,7 @@ mod progress;
 mod resume;
 pub(crate) mod run_commands;
 mod run_loop;
+mod tool_arg_validation;
 pub(crate) mod tool_execution;
 pub(crate) use convert::*;
 pub(crate) use delegation::reconcile_delegation_cancellations;

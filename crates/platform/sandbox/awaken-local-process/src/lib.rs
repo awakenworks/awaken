@@ -58,6 +58,9 @@ pub fn bubblewrap_seccomp_args() -> Vec<String> {
 
 pub mod podman;
 
+mod companion;
+pub use companion::{EMBEDDED_SANDBOX_ARG, SandboxCompanion};
+
 mod execution_identity;
 #[cfg(windows)]
 mod windows_job;

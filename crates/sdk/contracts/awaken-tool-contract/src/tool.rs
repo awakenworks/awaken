@@ -934,6 +934,13 @@ pub trait RawTool: Send + Sync {
     fn concurrency(&self, _arguments: &serde_json::Value) -> ToolConcurrency {
         ToolConcurrency::Parallel
     }
+    /// Returns `true` when this typed tool's concrete deserializer accepts
+    /// `arguments` (for example via `#[serde(alias = ...)]` fields omitted from
+    /// generated JSON Schema). Untyped/remote tools default to `false` so
+    /// pre-dispatch JSON Schema validation remains authoritative.
+    fn accepts_arguments(&self, _arguments: &serde_json::Value) -> bool {
+        false
+    }
     async fn invoke(&self, call: ToolCall) -> Result<ToolOutput, ToolError>;
 
     /// The durable-task capability of this exact implementation, if it has one.
@@ -1240,6 +1247,14 @@ pub trait ToolExecutor: Send + Sync {
         ToolConcurrency::Parallel
     }
 
+    /// Returns `true` when the concrete routed tool deserializer accepts
+    /// `arguments` (for example via `#[serde(alias = ...)]` fields omitted from
+    /// generated JSON Schema). Defaults to `false` so pre-dispatch JSON Schema
+    /// validation remains authoritative for untyped/remote executors.
+    fn accepts_arguments(&self, _tool_id: &str, _arguments: &serde_json::Value) -> bool {
+        false
+    }
+
     async fn invoke(&self, call: &ToolCall) -> Result<ToolOutput, ToolError>;
 
     /// The durable-task capability of this executor, if it routes one.
@@ -1391,6 +1406,11 @@ impl ToolExecutor for RawToolRegistry {
     fn concurrency(&self, tool_id: &str, arguments: &serde_json::Value) -> ToolConcurrency {
         self.get(tool_id)
             .map_or_else(ToolConcurrency::default, |tool| tool.concurrency(arguments))
+    }
+
+    fn accepts_arguments(&self, tool_id: &str, arguments: &serde_json::Value) -> bool {
+        self.get(tool_id)
+            .is_some_and(|tool| tool.accepts_arguments(arguments))
     }
 
     async fn invoke(&self, call: &ToolCall) -> Result<ToolOutput, ToolError> {

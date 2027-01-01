@@ -18,7 +18,8 @@ api_snapshot = true
 default = []
 providers = ["dep:awaken-provider-genai"]
 coding-tools = ["dep:awaken-ext-builtin-tools", "dep:awaken-ext-permission"]
-full = ["providers", "coding-tools"]
+compact = ["dep:awaken-ext-compact"]
+full = ["providers", "coding-tools", "compact"]
 test-support = ["dep:awaken-store-inmem"]
 
 [dependencies]
@@ -27,11 +28,14 @@ awaken-store-inmem = { workspace = true, optional = true }
 awaken-time.workspace = true
 awaken-provider-genai = { workspace = true, optional = true }
 awaken-ext-builtin-tools = { workspace = true, optional = true }
+awaken-ext-compact = { workspace = true, optional = true }
 awaken-ext-permission = { workspace = true, optional = true }
 
 [dev-dependencies]
 async-trait.workspace = true
 awaken-store-inmem.workspace = true
+schemars = "1"
+serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["rt", "macros"] }

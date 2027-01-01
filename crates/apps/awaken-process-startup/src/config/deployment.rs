@@ -94,6 +94,12 @@ pub struct ConfigOverrides {
     pub worker_server: Option<String>,
     pub identity_mode: Option<awaken_control::ManagementIdentityMode>,
     pub cloud_models: Option<CloudModelMode>,
+    pub sandbox_tier: Option<awaken_deployment_config::SandboxTier>,
+    pub sandbox_tier_origin: Option<String>,
+    pub sandbox_workdir: Option<PathBuf>,
+    pub sandbox_workdir_origin: Option<String>,
+    pub container_image: Option<String>,
+    pub container_image_origin: Option<String>,
 }
 
 /// Whether this process may project and execute Awaken Cloud subscription models.

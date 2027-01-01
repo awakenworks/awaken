@@ -62,6 +62,7 @@ awaken-tool-relay.workspace = true
 # and invalidation bus, and the executor they are installed into.
 awaken-execution-composition.workspace = true
 awaken-local-process.workspace = true
+awaken-sandbox = { workspace = true, features = ["hand"] }
 awaken-sandbox-local.workspace = true
 awaken-sandbox-memoryd.workspace = true
 awaken-resource-contract.workspace = true
@@ -75,6 +76,11 @@ tempfile = "3"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "process", "signal", "sync"] }
 
 [features]
+# Local multi-tier support out of the box: Namespace/Workdir (via embedded
+# `awaken __sandbox` self-reexec or sibling `awaken-sandbox`) plus Docker,
+# Podman, and Kubernetes container backends (using container-scoped
+# `container_hand_bin` inside `AWAKEN_CONTAINER_IMAGE`).
+default = ["container-docker", "container-podman", "container-k8s"]
 # Volatile startup helpers used by integration/scenario harnesses.
 test-support = [
     "awaken-process-startup/test-support",

@@ -76,25 +76,28 @@ impl AttachedTools {
         let helper = sandbox
             .channel_helper()
             .ok_or_else(|| OpenError("Environment has no attached channel helper".into()))?;
+        let prefix = sandbox.channel_helper_prefix_args();
         let socket = format!("/tmp/awaken-mcp-{}.sock", uuid::Uuid::new_v4().simple());
+        let mut listen_argv = Vec::with_capacity(prefix.len() + 4);
+        listen_argv.push(helper.clone());
+        listen_argv.extend(prefix.iter().cloned());
+        listen_argv.extend(["channel-listen".into(), "--unix".into(), socket.clone()]);
         let (process, mut channel) = sandbox
             .spawn_agent(pc::Command {
-                argv: vec![
-                    helper.clone(),
-                    "channel-listen".into(),
-                    "--unix".into(),
-                    socket.clone(),
-                ],
+                argv: listen_argv,
                 cwd: String::new(),
                 env: Vec::new(),
                 stdio: pc::Stdio::Piped,
             })
             .await
             .map_err(|error| OpenError(format!("attached MCP channel launch: {error}")))?;
+        let mut connect_args = Vec::with_capacity(prefix.len() + 3);
+        connect_args.extend(prefix);
+        connect_args.extend(["channel-connect".into(), "--unix".into(), socket]);
         let server = awaken_acp_contract::SessionMcpServer {
             name: "awaken_session".into(),
             command: Some(helper.clone()),
-            args: vec!["channel-connect".into(), "--unix".into(), socket],
+            args: connect_args,
             url: None,
             auth: None,
         };

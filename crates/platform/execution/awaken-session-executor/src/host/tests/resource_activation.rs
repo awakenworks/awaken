@@ -410,9 +410,7 @@ async fn assert_semantic_memory_session(published: bool) {
             .iter()
             .filter(|message| message.role == Role::Assistant)
             .map(|message| block_text(&message.content))
-            .any(|text| {
-                text.contains("runtime-semantic-tool:unknown tool: `web_fetch` is not registered")
-            }),
+            .any(|text| text.contains("runtime-semantic-tool:unknown tool: `web_fetch`")),
         "M7/E5 tool policy cannot manufacture WebFetch: {:?}",
         runtime_fetch.new_messages
     );

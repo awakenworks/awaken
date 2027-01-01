@@ -24,7 +24,7 @@ mod file_schema;
 mod file_support;
 mod local_product;
 mod report;
-pub use report::DoctorReport;
+pub use report::{DoctorReport, SandboxDoctorCheck};
 mod resolve;
 mod role;
 mod runtime_settings;

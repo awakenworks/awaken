@@ -19,23 +19,37 @@ use pc::CurrentExecutionAuthority;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalExecutionDeployment {
     launcher: PathBuf,
-    helper: PathBuf,
+    helper: crate::SandboxCompanion,
 }
 
 impl LocalExecutionDeployment {
     /// Resolve once from operator PATH, not Agent environment. Retain the exact
     /// executable used by the probe; later launches do not repeat PATH lookup.
+    pub fn discover(helper: PathBuf) -> Result<Self, pc::SandboxError> {
+        Self::discover_companion(crate::SandboxCompanion::standalone(helper))
+    }
+
+    /// Resolve `bwrap` once from operator PATH paired with a typed companion
+    /// (standalone `awaken-sandbox` or embedded `awaken __sandbox`).
     #[expect(
         clippy::disallowed_methods,
         reason = "the local Sandbox provider passes the host PATH and passthrough variables to the processes it launches"
     )]
-    pub fn discover(helper: PathBuf) -> Result<Self, pc::SandboxError> {
+    pub fn discover_companion(helper: crate::SandboxCompanion) -> Result<Self, pc::SandboxError> {
         let paths = std::env::var_os("PATH").unwrap_or_default();
-        Self::from_operator_path(helper, &paths)
+        Self::from_operator_path_companion(helper, &paths)
     }
 
+    #[cfg(test)]
     fn from_operator_path(
         helper: PathBuf,
+        paths: &std::ffi::OsStr,
+    ) -> Result<Self, pc::SandboxError> {
+        Self::from_operator_path_companion(crate::SandboxCompanion::standalone(helper), paths)
+    }
+
+    fn from_operator_path_companion(
+        helper: crate::SandboxCompanion,
         paths: &std::ffi::OsStr,
     ) -> Result<Self, pc::SandboxError> {
         let launcher = awaken_local_process::resolve_operator_executable("bwrap", paths)
@@ -44,7 +58,7 @@ impl LocalExecutionDeployment {
                     "TrustedHost scoped execution requires bwrap on an absolute operator PATH",
                 )
             })?;
-        Self::new(launcher, helper)
+        Self::with_companion(launcher, helper)
     }
 
     /// Exercise the actual private handoff and exact-tree wait, not merely
@@ -52,7 +66,7 @@ impl LocalExecutionDeployment {
     /// or durable resource ownership is created by this disposable probe.
     pub async fn probe_ready(&self) -> Result<(), pc::SandboxError> {
         let command = pc::MaterializedCommand::new(["/usr/bin/true"]);
-        let process = ScopedProcess::spawn_authorized(
+        let process = ScopedProcess::spawn_authorized_companion(
             &self.launcher,
             &self.helper,
             ScopedCommand {
@@ -87,7 +101,14 @@ impl LocalExecutionDeployment {
     }
 
     pub fn new(launcher: PathBuf, helper: PathBuf) -> Result<Self, pc::SandboxError> {
-        if !launcher.is_absolute() || !helper.is_absolute() {
+        Self::with_companion(launcher, crate::SandboxCompanion::standalone(helper))
+    }
+
+    pub fn with_companion(
+        launcher: PathBuf,
+        helper: crate::SandboxCompanion,
+    ) -> Result<Self, pc::SandboxError> {
+        if !launcher.is_absolute() || !helper.program().is_absolute() {
             return Err(pc::SandboxError::invalid(
                 "execution deployment binaries must be absolute",
             ));
@@ -104,7 +125,7 @@ struct LiveExecution {
 
 pub(super) struct ScopedExecution {
     launcher: PathBuf,
-    helper: PathBuf,
+    helper: crate::SandboxCompanion,
     authority: std::sync::OnceLock<Arc<dyn CurrentExecutionAuthority>>,
     live: awaken_sync::InvariantLock<LiveExecution>,
 }
@@ -148,10 +169,8 @@ impl LocalSandbox {
             &self.allowed_local_repository_roots,
         )
         .encode()?;
-        let mut command = pc::MaterializedCommand::new([
-            execution.helper.to_string_lossy().into_owned(),
-            "repository-effect".into(),
-        ]);
+        let mut command =
+            pc::MaterializedCommand::new(execution.helper.role_argv("repository-effect", []));
         command.cwd = self.root.root().to_string_lossy().into_owned();
         command.stdio = pc::Stdio::Piped;
         // This is Worker-side transport, not Agent execution. Preserve the
@@ -468,7 +487,7 @@ impl ScopedExecution {
             pc::SandboxError::fence_rejected("current authority omitted execution deadline")
         })?;
         let prepared = prepare.await?;
-        ScopedProcess::spawn_authorized(
+        ScopedProcess::spawn_authorized_companion(
             &self.launcher,
             &self.helper,
             ScopedCommand {

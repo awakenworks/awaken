@@ -102,8 +102,10 @@ fn builtin_catalog_is_the_exact_non_overlapping_command_surface() {
         "R4 generic Bash must not decide when Skill instructions are loaded"
     );
     assert!(
-        bash.description.contains("dedicated file tools")
-            && bash.description.contains("instead of shell cat/head/tail"),
+        bash.description.contains("dedicated tools")
+            && bash.description.contains("cat")
+            && bash.description.contains("head")
+            && bash.description.contains("tail"),
         "R4 dedicated readers still own file I/O"
     );
     assert!(

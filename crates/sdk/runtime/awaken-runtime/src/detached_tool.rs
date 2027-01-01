@@ -92,6 +92,7 @@ impl PreparedToolExecutor {
         snapshot: &ExecutableAgentSnapshot,
         context: RuntimeRunContext,
     ) -> Result<Self, DetachedToolError> {
+        let context = crate::runtime::apply_runtime_defaults(runtime.as_ref(), context);
         let resolved = runtime
             .resolve(snapshot)
             .map_err(|error| DetachedToolError::Resolve(error.to_string()))?;

@@ -109,6 +109,25 @@ impl SandboxTier {
     pub fn is_container(self) -> bool {
         matches!(self, Self::Docker | Self::Podman | Self::K8s)
     }
+
+    /// Whether this tier provides OS or container isolation (`false` only for
+    /// explicitly unsandboxed `Local` / `--no-sandbox` execution).
+    #[must_use]
+    pub const fn is_isolated(self) -> bool {
+        !matches!(self, Self::Local)
+    }
+
+    /// Canonical wire/display name of the configured sandbox tier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Namespace => "namespace",
+            Self::Docker => "docker",
+            Self::Podman => "podman",
+            Self::K8s => "k8s",
+        }
+    }
 }
 
 impl std::str::FromStr for SandboxTier {
@@ -116,14 +135,77 @@ impl std::str::FromStr for SandboxTier {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
-            "local" | "none" => Ok(Self::Local),
+            "local" | "none" | "off" | "disabled" => Ok(Self::Local),
             "namespace" => Ok(Self::Namespace),
             "docker" => Ok(Self::Docker),
             "podman" => Ok(Self::Podman),
             "k8s" | "kubernetes" => Ok(Self::K8s),
-            other => Err(format!("invalid sandbox_tier={other:?}")),
+            other => Err(format!(
+                "invalid sandbox_tier={other:?}; expected namespace, docker, podman, k8s, local, none, off, or disabled"
+            )),
         }
     }
+}
+
+/// Validate that a release-pinned default sandbox container image points to an
+/// immutable digest on a remote cloud OCI registry (never a local/unqualified
+/// image name, localhost registry, or mutable tag).
+pub fn validate_release_sandbox_image(image: &str) -> Result<(), String> {
+    let image = image.trim();
+    if image.is_empty() || image.chars().any(char::is_whitespace) {
+        return Err("release sandbox image must be non-empty and contain no whitespace".into());
+    }
+    let Some((name_part, digest_hex)) = image.split_once("@sha256:") else {
+        return Err("release sandbox image must be pinned with @sha256:<64-hex>".into());
+    };
+    if digest_hex.len() != 64
+        || !digest_hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(
+            "release sandbox image @sha256 digest must be 64 lowercase hexadecimal characters"
+                .into(),
+        );
+    }
+    let Some((registry, repo)) = name_part.split_once('/') else {
+        return Err("release sandbox image must include an explicit remote registry host".into());
+    };
+    if repo.is_empty() || repo.contains(':') {
+        return Err(
+            "release sandbox image repository path must be non-empty without a mutable tag".into(),
+        );
+    }
+    let host = registry
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || !host.contains('.')
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".invalid")
+        || host == "127.0.0.1"
+        || host == "0.0.0.0"
+        || host.starts_with('[')
+    {
+        return Err(format!(
+            "release sandbox image registry {registry:?} must be a remote cloud registry"
+        ));
+    }
+    Ok(())
+}
+
+/// Optional compile-time cloud sandbox image injected by official release builds
+/// (`AWAKEN_RELEASE_SANDBOX_IMAGE`). Returns `None` in ordinary development builds
+/// so developers explicitly choose local or remote test images.
+#[must_use]
+pub fn release_default_container_image() -> Option<&'static str> {
+    option_env!("AWAKEN_RELEASE_SANDBOX_IMAGE")
+        .map(str::trim)
+        .filter(|image| !image.is_empty() && validate_release_sandbox_image(image).is_ok())
 }
 
 /// Typed operator policy for sandbox realization.
@@ -221,6 +303,10 @@ pub struct SandboxSettings {
     /// admitted via `file:///...` on the local Workdir / TrustedHost tier.
     /// Empty by default (fail-closed).
     pub allowed_local_repository_roots: Vec<PathBuf>,
+    /// Optional user-selected host working directory (`--workdir` / `AWAKEN_WORKDIR`
+    /// / `sandbox_workdir`) mounted or opened directly as the Session workspace on
+    /// local host tiers (`namespace` and `local`). Never deleted on Session disposal.
+    pub workdir: Option<PathBuf>,
 }
 
 impl SandboxSettings {
@@ -274,6 +360,7 @@ impl Default for SandboxSettings {
             package_local_cache_ttl_secs: 7 * 24 * 60 * 60,
             inherit_agent_stderr: false,
             allowed_local_repository_roots: Vec::new(),
+            workdir: None,
         }
     }
 }
@@ -691,6 +778,21 @@ impl DeploymentConfig {
                 "TrustedHost scoped execution requires Linux and an enabled TrustedHost backend"
                     .into(),
             );
+        }
+        if let Some(workdir) = &self.sandbox.workdir {
+            if self.sandbox_tier.is_container() {
+                return Err(format!(
+                    "sandbox_workdir (--workdir) cannot be used with sandbox_tier={}; \
+                     container tiers use an isolated container filesystem (use namespace or local/--no-sandbox)",
+                    self.sandbox_tier.as_str()
+                ));
+            }
+            if workdir.as_os_str().is_empty() || !workdir.is_absolute() {
+                return Err(format!(
+                    "sandbox_workdir (--workdir) must be an absolute existing directory, got {:?}",
+                    workdir.display()
+                ));
+            }
         }
         Ok(())
     }
@@ -1354,9 +1456,38 @@ mod tests {
         }
         assert_eq!(
             "vm".parse::<SandboxTier>(),
-            Err("invalid sandbox_tier=\"vm\"".into()),
+            Err(
+                "invalid sandbox_tier=\"vm\"; expected namespace, docker, podman, k8s, local, none, off, or disabled"
+                    .into()
+            ),
             "T5/E3"
         );
+    }
+
+    #[test]
+    fn release_sandbox_image_validator_enforces_remote_cloud_digest_contract() {
+        let digest = "a".repeat(64);
+        let valid = format!("ghcr.io/awakenworks/awaken-sandbox@sha256:{digest}");
+        assert_eq!(validate_release_sandbox_image(&valid), Ok(()));
+        for bad in [
+            "",
+            "awaken-sandbox:session-e2e",
+            "ghcr.io/awakenworks/awaken-sandbox:latest",
+            "ghcr.io/awakenworks/awaken-sandbox:v1.0.0",
+            &format!("ghcr.io/awakenworks/awaken-sandbox:v1.0.0@sha256:{digest}"),
+            &format!("localhost/awaken-sandbox@sha256:{digest}"),
+            &format!("localhost:5000/awaken-sandbox@sha256:{digest}"),
+            &format!("k3d-awaken-registry.localhost:5000/system/awaken-sandbox@sha256:{digest}"),
+            &format!("127.0.0.1:5000/awaken-sandbox@sha256:{digest}"),
+            &format!("registry.local/awaken-sandbox@sha256:{digest}"),
+            &format!("registry.invalid/awaken-sandbox@sha256:{digest}"),
+            "ghcr.io/awakenworks/awaken-sandbox@sha256:deadbeef",
+        ] {
+            assert!(
+                validate_release_sandbox_image(bad).is_err(),
+                "expected release validator to reject {bad:?}"
+            );
+        }
     }
 
     /// Sandbox-network evidence graph:
@@ -1582,5 +1713,46 @@ mod tests {
                 matches!(tier, SandboxTier::Local | SandboxTier::Namespace)
             );
         }
+    }
+
+    #[test]
+    fn sandbox_tier_parses_disable_aliases_and_rejects_workdir_on_container_tiers() {
+        for alias in ["local", "none", "off", "disabled"] {
+            let parsed: SandboxTier = alias.parse().expect(alias);
+            assert_eq!(parsed, SandboxTier::Local);
+            assert!(!parsed.is_isolated());
+        }
+        for (raw, expected) in [
+            ("namespace", SandboxTier::Namespace),
+            ("docker", SandboxTier::Docker),
+            ("podman", SandboxTier::Podman),
+            ("k8s", SandboxTier::K8s),
+            ("kubernetes", SandboxTier::K8s),
+        ] {
+            let parsed: SandboxTier = raw.parse().expect(raw);
+            assert_eq!(parsed, expected);
+            assert!(parsed.is_isolated());
+        }
+        assert!("bogus".parse::<SandboxTier>().is_err());
+
+        for tier in [SandboxTier::Local, SandboxTier::Namespace] {
+            let mut cfg = DeploymentConfig::ephemeral();
+            cfg.sandbox_tier = tier;
+            cfg.sandbox.workdir = Some(std::env::temp_dir());
+            assert!(cfg.validate_local_execution().is_ok(), "{tier:?}");
+        }
+        for tier in [SandboxTier::Docker, SandboxTier::Podman, SandboxTier::K8s] {
+            let mut cfg = DeploymentConfig::ephemeral();
+            cfg.sandbox_tier = tier;
+            cfg.sandbox.workdir = Some(std::env::temp_dir());
+            let err = cfg
+                .validate_local_execution()
+                .expect_err("container tier must refuse host --workdir");
+            assert!(err.contains(tier.as_str()), "{err}");
+        }
+        let mut relative = DeploymentConfig::ephemeral();
+        relative.sandbox_tier = SandboxTier::Local;
+        relative.sandbox.workdir = Some(PathBuf::from("relative/path"));
+        assert!(relative.validate_local_execution().is_err());
     }
 }

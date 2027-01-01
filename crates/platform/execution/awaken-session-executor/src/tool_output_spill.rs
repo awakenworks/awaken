@@ -18,20 +18,28 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use awaken_agent_contract::agent::run::Id as RunId;
+use awaken_runtime::tools::ToolOutputSpillPolicy;
 use awaken_tool_contract::tool::{ToolError, ToolOutputSpiller};
-use sha2::{Digest, Sha256};
 
 use crate::session_environment::SessionEnvironment;
 
-pub(crate) const MAX_INLINE_TOOL_OUTPUT_CHARS: usize = 100_000;
+#[cfg(test)]
+pub(crate) const MAX_INLINE_TOOL_OUTPUT_CHARS: usize =
+    awaken_runtime::tools::DEFAULT_MAX_INLINE_TOOL_OUTPUT_CHARS;
 
 pub(crate) struct SandboxToolOutputSpiller {
     environment: Arc<SessionEnvironment>,
+    policy: ToolOutputSpillPolicy,
 }
 
 impl SandboxToolOutputSpiller {
     pub(crate) fn new(environment: Arc<SessionEnvironment>) -> Self {
-        Self { environment }
+        Self {
+            environment,
+            policy: ToolOutputSpillPolicy::default().with_state_subdir(
+                awaken_provisioning_contract::WorkspaceLayout::AWAKEN_STATE_SUBDIR,
+            ),
+        }
     }
 }
 
@@ -43,7 +51,7 @@ impl ToolOutputSpiller for SandboxToolOutputSpiller {
         _call_id: &str,
         content: &str,
     ) -> Result<awaken_tool_contract::tool_batch::ToolExecutionDomain, ToolError> {
-        if !needs_materialization(content) {
+        if !self.policy.needs_spill(content) {
             return Ok(awaken_tool_contract::tool_batch::ToolExecutionDomain::worker());
         }
         self.environment
@@ -58,11 +66,11 @@ impl ToolOutputSpiller for SandboxToolOutputSpiller {
         call_id: &str,
         content: String,
     ) -> Result<String, ToolError> {
-        if !needs_materialization(&content) {
+        if !self.policy.needs_spill(&content) {
             return Ok(content);
         }
 
-        let logical_path = stable_output_path(run_id, call_id);
+        let logical_path = self.policy.stable_relative_path(run_id, call_id);
         self.environment
             .projection()
             .write_workspace_file(&logical_path, content.as_bytes())
@@ -77,66 +85,15 @@ impl ToolOutputSpiller for SandboxToolOutputSpiller {
         // path is therefore readable unchanged by Workdir's rooted tools and by
         // Namespace/Container `/workspace`; exposing a host absolute path would
         // both leak placement and be re-jailed incorrectly by Native path tools.
-        Ok(truncated_preview(&content, &logical_path))
+        Ok(self.policy.format_spilled_preview(&content, &logical_path))
     }
 }
 
-fn needs_materialization(content: &str) -> bool {
-    content.chars().count() > MAX_INLINE_TOOL_OUTPUT_CHARS
-}
-
+#[cfg(test)]
 fn stable_output_path(run_id: &RunId, call_id: &str) -> String {
-    // A digest yields one bounded filename without trusting provider-authored call
-    // ids as path components. The separator keeps `(ab,c)` distinct from `(a,bc)`.
-    let mut digest = Sha256::new();
-    digest.update(run_id.0.as_bytes());
-    digest.update([0]);
-    digest.update(call_id.as_bytes());
-    let mut name = String::with_capacity(64);
-    for byte in digest.finalize() {
-        use std::fmt::Write as _;
-        write!(name, "{byte:02x}").expect("writing digest into String");
-    }
-    format!(
-        "{}/tool-results/{name}.txt",
-        awaken_provisioning_contract::WorkspaceLayout::AWAKEN_STATE_SUBDIR
-    )
-}
-
-fn truncated_preview(content: &str, visible_path: &str) -> String {
-    let total_chars = content.chars().count();
-    let total_lines = content.bytes().filter(|&b| b == b'\n').count() + 1;
-    let notice = format!(
-        "\n\n[Tool output truncated ({total_chars} chars, {total_lines} lines): the complete output was written to {visible_path}. Use `read` with `view_range` or `grep` on that file to inspect omitted sections.]"
-    );
-    let kept = MAX_INLINE_TOOL_OUTPUT_CHARS.saturating_sub(notice.chars().count());
-    let head_budget = kept / 3;
-    let mut marker = String::new();
-    let mut tail_budget = kept.saturating_sub(head_budget);
-    // Reserve space for a mid-truncation marker when we have room to show both
-    // head and tail (so build errors / test failures at the tail stay visible).
-    if head_budget >= 64 && tail_budget >= 128 {
-        let omitted_est = total_chars.saturating_sub(kept);
-        let candidate = format!("\n\n... [{omitted_est} chars omitted] ...\n\n");
-        let candidate_chars = candidate.chars().count();
-        if tail_budget > candidate_chars + 64 {
-            marker = candidate;
-            tail_budget -= candidate_chars;
-        }
-    }
-    let mut preview = String::with_capacity(MAX_INLINE_TOOL_OUTPUT_CHARS);
-    if marker.is_empty() {
-        preview.extend(content.chars().take(kept));
-    } else {
-        let chars: Vec<char> = content.chars().collect();
-        let head_end = head_budget.min(chars.len());
-        let tail_start = chars.len().saturating_sub(tail_budget).max(head_end);
-        preview.extend(&chars[..head_end]);
-        preview.push_str(&marker);
-        preview.extend(&chars[tail_start..]);
-    }
-    preview.push_str(&notice);
-    preview
+    ToolOutputSpillPolicy::default()
+        .with_state_subdir(awaken_provisioning_contract::WorkspaceLayout::AWAKEN_STATE_SUBDIR)
+        .stable_relative_path(run_id, call_id)
 }
 
 #[cfg(test)]
@@ -276,5 +233,49 @@ mod tests {
             "S4"
         );
         assert!(retried_preview.contains(&logical), "S4");
+    }
+
+    #[tokio::test]
+    async fn sandbox_and_sdk_workdir_spillers_produce_byte_identical_outputs() {
+        let sandbox_base = tempfile::tempdir().unwrap();
+        let sdk_base = tempfile::tempdir().unwrap();
+        let local = LocalProvider::new(sandbox_base.path())
+            .create_sandbox(&spec())
+            .await
+            .unwrap();
+        let environment = Arc::new(SandboxEnvironment::workdir(local).into_session_environment());
+        let sandbox_workspace = environment.agent_process().workspace_cwd();
+        let sandbox_spiller = SandboxToolOutputSpiller::new(environment);
+        let sdk_spiller = awaken_runtime::tools::WorkdirToolOutputSpiller::new(sdk_base.path());
+
+        let run_id = RunId("run/conformance".into());
+        let call_id = "../../call-parity-1";
+        let logical = stable_output_path(&run_id, call_id);
+
+        for sample in [
+            "short output".to_owned(),
+            "界".repeat(MAX_INLINE_TOOL_OUTPUT_CHARS),
+            format!(
+                "HEAD_PARITY_{}_TAIL_PARITY界",
+                "m".repeat(MAX_INLINE_TOOL_OUTPUT_CHARS + 2_500)
+            ),
+        ] {
+            let cloud_out = sandbox_spiller
+                .spill(&run_id, call_id, sample.clone())
+                .await
+                .unwrap();
+            let sdk_out = sdk_spiller.spill(&run_id, call_id, sample).await.unwrap();
+            assert_eq!(
+                cloud_out, sdk_out,
+                "cloud SandboxToolOutputSpiller and SDK WorkdirToolOutputSpiller must produce byte-identical model-visible output"
+            );
+        }
+
+        let cloud_bytes = std::fs::read(Path::new(&sandbox_workspace).join(&logical)).unwrap();
+        let sdk_bytes = std::fs::read(sdk_base.path().join(&logical)).unwrap();
+        assert_eq!(
+            cloud_bytes, sdk_bytes,
+            "materialized spill files must match byte-for-byte at the exact same relative path"
+        );
     }
 }

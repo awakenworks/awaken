@@ -1,7 +1,15 @@
 //! Application-defined typed tools, independent of the builtin extensions.
 
-pub use awaken_tool_contract::tool::{RawTool, Tool, ToolConcurrency, ToolError, ToolOutput};
+mod spill;
+
+pub use awaken_tool_contract::tool::{
+    RawTool, Tool, ToolConcurrency, ToolError, ToolExecutor, ToolOutput, ToolOutputSpiller,
+};
 pub use awaken_tool_contract::typed::{Erased, erase, erase_for};
+pub use spill::{
+    DEFAULT_MAX_INLINE_TOOL_OUTPUT_CHARS, DEFAULT_SPILL_STATE_SUBDIR, InlineTruncatingSpiller,
+    ToolOutputSpillPolicy, WorkdirToolOutputSpiller,
+};
 
 use crate::{ConfigurationError, Runtime};
 use awaken_runtime_contract::resolved::{ToolDescriptor, ToolSchemaError};

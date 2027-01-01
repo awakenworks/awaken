@@ -197,6 +197,61 @@ neither native delegation nor another coordination surface. `send_message`
 commits its request through source Thread state and freezes its input in the
 deterministic target Run; it does not install a second mailbox or pending store.
 
+### Opt-In Child-Thread Lifecycle Control (`list_threads`, `interrupt_agent`, `archive_thread`)
+
+Child-thread lifecycle tools stay decoupled from Session storage and dispatch
+claims behind the thin `SessionThreadControl` capability boundary, while
+`HostSessionThreadControl` adapts them onto the same `CoordinationEndpoint` and
+`SessionAgentCoordination` authority as `list_agents`/`send_message`:
+
+1. `awaken.session.thread_control` is projected **only** when the frozen Agent
+   snapshot explicitly declares one of `list_threads`, `interrupt_agent`, or
+   `archive_thread`; default Managed coordinators retain the exact fixed pair
+   `list_agents` / `send_message`.
+2. Every invocation validates runtime-owned `current_tool_operation_context()`
+   coordinates (`source_thread_id == primary session` and exact `RunClaim`),
+   failing closed before touching the Session application.
+3. Quota invariants (24 unarchived child Agent threads plus the primary thread =
+   25 total, with Advisor threads exempt) remain owned solely by
+   `SessionCoordination`, never duplicated in tool code.
+4. `child_context` strips both `awaken.session.coordination` and
+   `awaken.session.thread_control`, enforcing depth-1 delegation mechanically.
+
+## Deferred Tool Discovery (`tool_search`)
+
+When a publication marks tools `ToolExposure::OnDemand`, the runtime projects
+`tool_search` and interprets queries inside `awaken-runtime` without enlarging
+the SDK contract surface:
+
+1. `select:name_a,name_b` performs exact, deduplicated selection by model-visible
+   alias or canonical id.
+2. `regex:<pattern>` executes a bounded (`<= 200` chars), linear-time ReDoS-free
+   matcher supporting `^`, `$`, `.*`, `.`, and `|` over tool id and description.
+3. Natural-language keyword queries rank unrevealed candidates using BM25
+   (inverse document frequency + length normalization + field weights favoring
+   exact/token name matches over description and schema), with deterministic id
+   tie-breaking.
+4. `ToolDiscoveryState` is monotonically additive within `Scope::Run` and
+   persists through `runtime.tool_discovery.v1` keyed by canonical id and
+   descriptor `content_hash()`. Mid-run tool unloading is intentionally omitted
+   because mutating `tools[]` mid-run invalidates the provider Prompt Cache
+   prefix across `tools[] -> system -> messages[]`; revealed toolsets reset
+   cleanly at Run boundaries (or alongside context compaction).
+
+## Session Memory Canonical Path Contract
+
+Session-bound semantic memory tools (`list_memories`, `read_memory`,
+`write_memory`, `delete_memory`) enforce canonical absolute paths through
+`MemoryPath` and `MemoryPrefix` value objects before invoking any frozen
+`SessionMemoryBinding`:
+
+1. Paths and prefixes must be non-empty, start with `/`, and contain no NUL
+   bytes, empty segments (`//`), or traversal segments (`.` / `..`).
+2. File paths (`read_memory`, `write_memory`, `delete_memory`) additionally
+   reject bare `/` and trailing `/` directory paths.
+3. Updates and deletes preserve repository compare-and-swap via
+   `expected_generation` returned by `read_memory`.
+
 ## First Vertical Slice
 
 1. Register one hand tool descriptor and its in-process implementation.

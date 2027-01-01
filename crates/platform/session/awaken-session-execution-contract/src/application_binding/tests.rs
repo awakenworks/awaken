@@ -96,6 +96,16 @@ impl SessionAgentCoordination for Port {
     async fn interrupt_session_thread(&self, _: &SessionId, _: &ThreadId) -> Result<(), RunError> {
         panic!("unused coordination interrupt role was invoked")
     }
+    async fn list_session_child_threads(
+        &self,
+        _: &SessionId,
+        _: bool,
+    ) -> Result<Vec<crate::SessionChildThreadSummary>, RunError> {
+        panic!("unused coordination child-thread list role was invoked")
+    }
+    async fn archive_session_thread(&self, _: &SessionId, _: &ThreadId) -> Result<(), RunError> {
+        panic!("unused coordination archive role was invoked")
+    }
     async fn reply_session_thread_tool(
         &self,
         _: SessionThreadToolReplyCommand,

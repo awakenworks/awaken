@@ -390,6 +390,79 @@ pub async fn build_container_environment_for_realization(
     })
 }
 
+/// Probe live container daemon / cluster reachability for `awaken doctor`.
+/// Bounded to 5 seconds so an unresponsive or stopped daemon fails closed fast
+/// instead of hanging diagnostics or deferring errors to the first Session.
+pub async fn probe_container_tier_readiness(
+    tier: SandboxTier,
+    settings: &awaken_deployment_config::SandboxSettings,
+) -> Result<(), String> {
+    let timeout = std::time::Duration::from_secs(5);
+    match tier {
+        #[cfg(feature = "docker")]
+        SandboxTier::Docker => {
+            use awaken_sandbox_container::ContainerRuntime as _;
+            let runtime = awaken_sandbox_container::docker::DockerRuntime::connect_local(8080)
+                .map_err(|error| format!("docker daemon client failed: {error}"))?;
+            tokio::time::timeout(timeout, runtime.probe_ready())
+                .await
+                .map_err(|_| "docker daemon ping timed out after 5s".to_owned())?
+                .map_err(|error| format!("docker daemon unreachable: {error}"))
+        }
+        #[cfg(not(feature = "docker"))]
+        SandboxTier::Docker => {
+            Err("docker tier requires building with feature container-docker".to_owned())
+        }
+        #[cfg(feature = "podman")]
+        SandboxTier::Podman => {
+            use awaken_sandbox_container::ContainerRuntime as _;
+            let runtime = awaken_sandbox_container::podman::PodmanRuntime::with_bin(
+                8080,
+                settings.podman_bin.clone(),
+            );
+            tokio::time::timeout(timeout, runtime.probe_ready())
+                .await
+                .map_err(|_| "podman readiness probe timed out after 5s".to_owned())?
+                .map_err(|error| format!("podman runtime unreachable: {error}"))
+        }
+        #[cfg(not(feature = "podman"))]
+        SandboxTier::Podman => {
+            let _ = settings;
+            Err("podman tier requires building with feature container-podman".to_owned())
+        }
+        #[cfg(feature = "k8s")]
+        SandboxTier::K8s => {
+            use awaken_sandbox_container::ContainerRuntime as _;
+            let inert = "127.0.0.1:1".parse().expect("literal socket address");
+            let ns = awaken_sandbox_container::ContainerRealizationNamespace::from_stable_parts([
+                "awaken-doctor",
+            ])
+            .map_err(|error| format!("k8s doctor namespace: {error}"))?;
+            let runtime = awaken_sandbox_kubernetes::K8sRuntime::connect_for_realization_with_repository_gateway_trust(
+                settings.k8s_namespace.clone(),
+                ns,
+                inert,
+                None,
+            )
+            .await
+            .map_err(|error| format!("kubernetes client failed: {error}"))?;
+            tokio::time::timeout(timeout, runtime.probe_ready())
+                .await
+                .map_err(|_| "kubernetes cluster probe timed out after 5s".to_owned())?
+                .map_err(|error| format!("kubernetes cluster unreachable: {error}"))
+        }
+        #[cfg(not(feature = "k8s"))]
+        SandboxTier::K8s => {
+            let _ = settings;
+            Err("k8s tier requires building with feature container-k8s".to_owned())
+        }
+        SandboxTier::Local | SandboxTier::Namespace => {
+            let _ = (settings, timeout);
+            Err("local/namespace tiers do not use a container daemon".to_owned())
+        }
+    }
+}
+
 #[cfg(not(any(feature = "docker", feature = "podman", feature = "k8s")))]
 pub async fn build_container_environment_for_realization(
     _realization_namespace: awaken_sandbox_container::ContainerRealizationNamespace,
@@ -706,3 +779,32 @@ mod windows_capacity_tests {
 
 #[cfg(test)]
 mod tier_refusal_tests;
+
+#[cfg(test)]
+mod container_doctor_probe_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn probe_container_tier_readiness_fails_closed_for_non_container_and_missing_binary() {
+        // Decision table for live container daemon reachability probe:
+        // R1: Local / Namespace tier -> Err (not a container daemon)
+        // R2: Podman tier with nonexistent binary -> Err naming unreachable (never false-ready)
+        let settings = awaken_deployment_config::SandboxSettings::default();
+        for tier in [SandboxTier::Local, SandboxTier::Namespace] {
+            let err = probe_container_tier_readiness(tier, &settings)
+                .await
+                .expect_err("R1 non-container tier");
+            assert!(err.contains("do not use a container daemon"), "{err}");
+        }
+
+        #[cfg(feature = "podman")]
+        {
+            let mut missing_podman = settings;
+            missing_podman.podman_bin = "/definitely/missing/awaken-podman-probe-bin".into();
+            let err = probe_container_tier_readiness(SandboxTier::Podman, &missing_podman)
+                .await
+                .expect_err("R2 missing podman binary must fail closed");
+            assert!(err.contains("podman runtime unreachable"), "{err}");
+        }
+    }
+}

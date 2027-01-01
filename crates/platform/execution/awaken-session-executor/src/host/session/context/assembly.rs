@@ -66,10 +66,16 @@ pub(super) async fn assemble(
         .then(|| coordination_endpoint.clone())
         .flatten()
         .map(|endpoint| crate::coordination::coordination_plugin(endpoint, thread, None));
+    let thread_control_plugin = (managed_coordination
+        && crate::coordination::snapshot_declares_thread_control(installed.as_ref()))
+    .then(|| coordination_endpoint.clone())
+    .flatten()
+    .map(|endpoint| crate::coordination::thread_control_plugin(endpoint, thread, None));
     // ACP exports derive from the same Session plugin; do not reinstall a
     // second static coordination executor alongside attempt-bound capabilities.
     let coordination_tools: Vec<_> = coordination_plugin
         .iter()
+        .chain(thread_control_plugin.iter())
         .flat_map(|plugin| {
             plugin
                 .resolve()
@@ -105,6 +111,7 @@ pub(super) async fn assemble(
         generated_skill_bindings,
     } = extensions::skills(host, thread, &mut resources, runtime).await?;
     session_content_plugins.extend(coordination_plugin);
+    session_content_plugins.extend(thread_control_plugin);
     let is_acp = resources.plan.execution_backend.is_acp();
     let (mut runtime, semantic_memory_tools) = extensions::memory_tools(
         host,
@@ -461,6 +468,8 @@ pub(super) async fn assemble(
         Some(environment) => run_context.with_tool_output_spiller(Arc::new(
             crate::tool_output_spill::SandboxToolOutputSpiller::new(environment.clone()),
         )),
+        // Without a filesystem sandbox, Runtime's kernel default
+        // `InlineTruncatingSpiller` applies the exact same 100k spill policy.
         None => run_context,
     };
     let claimed_terminal_reads = awaken_dispatch_execution::ClaimedTerminalReads::default();

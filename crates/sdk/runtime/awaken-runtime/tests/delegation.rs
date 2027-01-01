@@ -1024,6 +1024,7 @@ async fn large_tool_results_and_parallel_children_share_one_bounded_execution_wa
         supports_parallel: true,
     });
     let runtime = configured_runtime(executor)
+        .without_tool_output_spiller()
         .with_llm(Arc::new(MixedCallsThenText {
             calls: AtomicUsize::new(0),
             delegations: 4,

@@ -317,6 +317,79 @@ fn large_discoverable_catalog_summarizes_by_namespace_prefix() {
 }
 
 #[test]
+fn automatic_discovery_prompt_stays_byte_identical_across_partial_reveals() {
+    // Cause/effect decision table for Prompt-Cache stability:
+    // C1: 2 OnDemand tools (`zebra`, `alpha`) passed in arbitrary input order.
+    // R1: 0/2 revealed -> `tool_search` present, prompt lists sorted names (`alpha, zebra`).
+    // R2: 1/2 revealed (`alpha` revealed, `zebra` still deferred) -> `alpha` schema visible,
+    //     `tool_search` present, and `prompt` is BYTE-IDENTICAL to R1 (zero cache busting).
+    // R3: 2/2 revealed -> both schemas visible, `tool_search` and `prompt` stay byte-identical
+    //     (append-stable KV prompt-cache prefix never busts across reveals).
+    // R4: Reversed descriptor slice order -> R1 prompt stays byte-identical.
+    use super::TOOL_SEARCH_ID;
+    let p = ToolPresentation::from_overrides([
+        (
+            "zebra".to_string(),
+            ToolPresentationOverride {
+                exposure: Some(ToolExposure::OnDemand),
+                ..Default::default()
+            },
+        ),
+        (
+            "alpha".to_string(),
+            ToolPresentationOverride {
+                exposure: Some(ToolExposure::OnDemand),
+                ..Default::default()
+            },
+        ),
+    ]);
+    let tools = [td("zebra"), td("alpha"), td("eager")];
+    let reversed = [td("eager"), td("alpha"), td("zebra")];
+
+    let r1 = p.model_projection(&tools, |_, _| false);
+    let r4 = p.model_projection(&reversed, |_, _| false);
+    assert_eq!(r1.prompt, r4.prompt, "R4 order-independent prompt bytes");
+    let prompt_r1 = r1.prompt.as_deref().expect("R1 prompt present");
+    assert!(
+        prompt_r1.contains("On-demand tool names: alpha, zebra."),
+        "R1 sorted names: {prompt_r1}"
+    );
+
+    let alpha_fp = td("alpha").content_hash();
+    let zebra_fp = td("zebra").content_hash();
+    let r2 = p.model_projection(&tools, |canonical, fp| {
+        canonical == "alpha" && fp == alpha_fp
+    });
+    assert!(r2.tools.iter().any(|d| d.id == "alpha"), "R2 alpha visible");
+    assert!(
+        r2.tools.iter().any(|d| d.id == TOOL_SEARCH_ID),
+        "R2 tool_search stays while zebra deferred"
+    );
+    assert_eq!(
+        r2.prompt.as_deref(),
+        Some(prompt_r1),
+        "R2 system prefix must remain byte-identical across partial reveals"
+    );
+
+    let r3 = p.model_projection(&tools, |canonical, fp| {
+        (canonical == "alpha" && fp == alpha_fp) || (canonical == "zebra" && fp == zebra_fp)
+    });
+    assert!(
+        r3.tools.iter().any(|d| d.id == "alpha") && r3.tools.iter().any(|d| d.id == "zebra"),
+        "R3 both revealed tools visible"
+    );
+    assert!(
+        r3.tools.iter().any(|d| d.id == TOOL_SEARCH_ID),
+        "R3 append-stable projection keeps tool_search to avoid KV cache busting"
+    );
+    assert_eq!(
+        r3.prompt.as_deref(),
+        Some(prompt_r1),
+        "R3 system prompt stays byte-identical even after all deferred tools reveal"
+    );
+}
+
+#[test]
 fn detached_only_tools_remain_executable_but_have_no_model_projection() {
     // Cause/effect decision table: R1 Regular+Eager -> visible; R2 Regular+
     // OnDemand -> discoverable/searchable; R3 DetachedOnly under either
@@ -880,6 +953,96 @@ fn model_tool_schema_normalization_decision_table() {
     assert!(
         normalize_model_tool_schema(serde_json::json!({"type":"string"})).is_err(),
         "R6"
+    );
+}
+
+#[test]
+fn model_tool_schema_simplifies_optional_nullables_and_homogeneous_tuples() {
+    // Cause/effect decision table:
+    // C1 property nullable union `["T", "null"]` vs non-null multi-union `["string", "integer"]`
+    // C2 property required vs optional
+    // C3 array `items` homogeneous tuple `[S, S]` vs heterogeneous tuple `[S1, S2]`
+    // Rules:
+    // R1: optional `["integer", "null"]` -> scalar `"integer"` (bounds preserved)
+    // R2: optional `["array", "null"]` + homogeneous tuple `[int, int]` -> `"array"` + scalar `items` + minItems/maxItems
+    // R3: required `["string", "null"]` -> preserves `["string", "null"]`
+    // R4: heterogeneous tuple `[string, integer]` -> preserves tuple array
+    // R5: optional non-null multi-union `["string", "integer"]` -> preserved
+    let normalized = normalize_model_tool_schema(serde_json::json!({
+        "type": "object",
+        "properties": {
+            "timeout_ms": {
+                "type": ["integer", "null"],
+                "minimum": 0,
+                "maximum": 600000
+            },
+            "view_range": {
+                "type": ["array", "null"],
+                "items": [
+                    { "type": "integer", "format": "int64" },
+                    { "type": "integer", "format": "int64" }
+                ],
+                "minItems": 2,
+                "maxItems": 2
+            },
+            "required_note": {
+                "type": ["string", "null"]
+            },
+            "pair": {
+                "type": "array",
+                "items": [
+                    { "type": "string" },
+                    { "type": "integer" }
+                ]
+            },
+            "flexible": {
+                "type": ["string", "integer"]
+            }
+        },
+        "required": ["required_note"]
+    }))
+    .expect("valid schema");
+
+    assert_eq!(
+        normalized["properties"]["timeout_ms"]["type"], "integer",
+        "R1"
+    );
+    assert_eq!(
+        normalized["properties"]["timeout_ms"]["maximum"], 600000,
+        "R1 bounds"
+    );
+
+    assert_eq!(
+        normalized["properties"]["view_range"]["type"], "array",
+        "R2"
+    );
+    assert_eq!(
+        normalized["properties"]["view_range"]["items"],
+        serde_json::json!({"type": "integer", "format": "int64"}),
+        "R2 homogeneous tuple collapsed"
+    );
+    assert_eq!(
+        normalized["properties"]["view_range"]["minItems"], 2,
+        "R2 minItems"
+    );
+    assert_eq!(
+        normalized["properties"]["view_range"]["maxItems"], 2,
+        "R2 maxItems"
+    );
+
+    assert_eq!(
+        normalized["properties"]["required_note"]["type"],
+        serde_json::json!(["string", "null"]),
+        "R3 required nullable preserved"
+    );
+    assert!(
+        normalized["properties"]["pair"]["items"].is_array(),
+        "R4 heterogeneous tuple preserved"
+    );
+    assert_eq!(
+        normalized["properties"]["flexible"]["type"],
+        serde_json::json!(["string", "integer"]),
+        "R5 non-null union preserved"
     );
 }
 

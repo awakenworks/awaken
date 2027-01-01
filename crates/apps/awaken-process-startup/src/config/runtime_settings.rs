@@ -37,13 +37,27 @@ fn default_sandbox_tier(target_os: &str) -> SandboxTier {
     }
 }
 
+#[cfg(test)]
 pub(super) fn resolve(file: &FileConfig, data_dir: &Path) -> Result<RuntimeSettings, String> {
-    let sandbox_tier = file
-        .sandbox_tier
-        .as_deref()
-        .map(str::parse::<SandboxTier>)
-        .transpose()?
-        .unwrap_or_else(|| default_sandbox_tier(std::env::consts::OS));
+    resolve_with_overrides(file, data_dir, None, None)
+}
+
+pub(super) fn resolve_with_overrides(
+    file: &FileConfig,
+    data_dir: &Path,
+    sandbox_tier_override: Option<SandboxTier>,
+    sandbox_workdir_override: Option<std::path::PathBuf>,
+) -> Result<RuntimeSettings, String> {
+    let sandbox_tier = match sandbox_tier_override {
+        Some(tier) => tier,
+        None => file
+            .sandbox_tier
+            .as_deref()
+            .map(str::parse::<SandboxTier>)
+            .transpose()?
+            .unwrap_or_else(|| default_sandbox_tier(std::env::consts::OS)),
+    };
+    let sandbox_workdir = sandbox_workdir_override.or_else(|| file.sandbox_workdir.clone());
     let acp_ids = file.acp_clis.clone().unwrap_or_default();
     let acp = (!acp_ids.is_empty())
         .then(|| AcpWorkerProfile::new(acp_ids, awaken_acp_catalog::acp_adapter_policy()))
@@ -148,6 +162,7 @@ pub(super) fn resolve(file: &FileConfig, data_dir: &Path) -> Result<RuntimeSetti
         package_local_cache_ttl_secs: sandbox_defaults.package_local_cache_ttl_secs,
         inherit_agent_stderr: false,
         allowed_local_repository_roots: file.local_repo_roots(),
+        workdir: sandbox_workdir,
     };
     SandboxPackageSettingsInput {
         k8s_image_pull_secrets: file.k8s_image_pull_secrets.clone().unwrap_or_default(),

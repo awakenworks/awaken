@@ -506,7 +506,7 @@ pub fn awaken_agent_contract::agent::state::Store::len(&self) -> usize
 pub fn awaken_agent_contract::agent::state::Store::new() -> Self
 pub fn awaken_agent_contract::agent::state::Store::project(&self, impl core::ops::function::Fn(&awaken_agent_contract::agent::state::Key) -> bool) -> Self
 pub fn awaken_agent_contract::agent::state::Store::rebuild(&[awaken_agent_contract::agent::state::Command]) -> Self
-pub fn awaken_agent_contract::agent::state::Store::scan_prefix(&self, awaken_agent_contract::agent::state::Scope, &str) -> impl core::iter::traits::iterator::Iterator<Item = (&awaken_agent_contract::agent::state::Key, &serde_json::value::Value)>
+pub fn awaken_agent_contract::agent::state::Store::scan_prefix<'a>(&'a self, awaken_agent_contract::agent::state::Scope, &'a str) -> impl core::iter::traits::iterator::Iterator<Item = (&'a awaken_agent_contract::agent::state::Key, &'a serde_json::value::Value)>
 pub trait awaken_agent_contract::agent::state::FoldStateKey: awaken_agent_contract::agent::state::StateKey
 pub type awaken_agent_contract::agent::state::FoldStateKey::Update
 pub fn awaken_agent_contract::agent::state::FoldStateKey::apply(&mut Self::Value, Self::Update)

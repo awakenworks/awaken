@@ -182,9 +182,11 @@ pub struct awaken_ext_builtin_tools::CodingToolset
 impl awaken_ext_builtin_tools::CodingToolset
 pub fn awaken_ext_builtin_tools::CodingToolset::descriptors(&self) -> alloc::vec::Vec<awaken_runtime_contract::resolved::ToolDescriptor>
 pub fn awaken_ext_builtin_tools::CodingToolset::in_workdir(impl core::convert::Into<std::path::PathBuf>) -> Self
+pub fn awaken_ext_builtin_tools::CodingToolset::subset(&self, &[&str]) -> Self
 pub fn awaken_ext_builtin_tools::CodingToolset::tool_executor(&self) -> alloc::sync::Arc<awaken_tool_contract::tool::RawToolRegistry>
 pub fn awaken_ext_builtin_tools::CodingToolset::tools(&self) -> &[alloc::sync::Arc<dyn awaken_tool_contract::tool::RawTool>]
 pub fn awaken_ext_builtin_tools::CodingToolset::with_context(awaken_ext_builtin_tools::HandToolContext) -> Self
+pub fn awaken_ext_builtin_tools::CodingToolset::workdir(&self) -> &std::path::Path
 pub struct awaken_ext_builtin_tools::DefaultWebContentScreener
 impl awaken_ext_builtin_tools::WebContentScreener for awaken_ext_builtin_tools::DefaultWebContentScreener
 pub fn awaken_ext_builtin_tools::DefaultWebContentScreener::screen<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 awaken_ext_builtin_tools::WebContentScreeningInput<'life2>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_ext_builtin_tools::ContentScreeningDecision, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
@@ -249,6 +251,7 @@ pub fn awaken_ext_builtin_tools::HandToolContext::with_bash_launch_preparation(s
 pub fn awaken_ext_builtin_tools::HandToolContext::with_bash_launcher(self, impl core::convert::Into<std::path::PathBuf>, impl core::iter::traits::collect::IntoIterator<Item = alloc::string::String>) -> Self
 pub fn awaken_ext_builtin_tools::HandToolContext::with_bash_launcher_failure(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn awaken_ext_builtin_tools::HandToolContext::with_path_projection(self, impl core::convert::Into<std::path::PathBuf>, impl core::convert::Into<std::path::PathBuf>) -> Self
+pub fn awaken_ext_builtin_tools::HandToolContext::workdir(&self) -> &std::path::Path
 impl core::default::Default for awaken_ext_builtin_tools::HandToolContext
 pub fn awaken_ext_builtin_tools::HandToolContext::default() -> Self
 impl core::fmt::Debug for awaken_ext_builtin_tools::HandToolContext
@@ -543,6 +546,7 @@ pub fn awaken_ext_builtin_tools::coordination_tools(alloc::sync::Arc<dyn awaken_
 pub fn awaken_ext_builtin_tools::decide_auto_fetch(&awaken_ext_builtin_tools::AutoWebFetchOptions, core::option::Option<&awaken_ext_builtin_tools::ActiveModelRoute>, core::option::Option<&awaken_web_policy_contract::configuration::EffectiveWebFetchConfiguration>, awaken_ext_builtin_tools::WebContentSafetyMode, bool) -> awaken_ext_builtin_tools::WebRoutingDecision
 pub fn awaken_ext_builtin_tools::decide_auto_search(&awaken_ext_builtin_tools::AutoWebSearchOptions, core::option::Option<&awaken_ext_builtin_tools::ActiveModelRoute>, core::option::Option<&awaken_web_policy_contract::configuration::EffectiveWebSearchConfiguration>) -> awaken_ext_builtin_tools::WebRoutingDecision
 pub fn awaken_ext_builtin_tools::extract_web_content(&str, core::option::Option<&str>, &[u8], awaken_ext_builtin_tools::WebFetchExtractMode) -> awaken_ext_builtin_tools::ExtractedWebContent
+pub fn awaken_ext_builtin_tools::hand_tool_accepts_arguments(&str, &serde_json::value::Value) -> bool
 pub async fn awaken_ext_builtin_tools::invoke_auxiliary_agent(&dyn awaken_tool_contract::tool::RawTool, impl core::convert::Into<alloc::string::String>, awaken_ext_builtin_tools::AuxiliaryAgentInput, core::option::Option<&tokio_util::sync::cancellation_token::CancellationToken>) -> core::result::Result<awaken_tool_contract::tool::ToolOutput, awaken_tool_contract::tool::ToolError>
 pub fn awaken_ext_builtin_tools::managed_web_route_ref<'a>(&str, &'a serde_json::value::Value) -> core::option::Option<&'a str>
 pub fn awaken_ext_builtin_tools::native_web_capabilities(&str, &str) -> core::option::Option<awaken_ext_builtin_tools::NativeWebCapabilities>

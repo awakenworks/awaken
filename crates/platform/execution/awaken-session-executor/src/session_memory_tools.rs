@@ -114,6 +114,69 @@ fn required<'a>(name: &str, value: &'a str) -> Result<&'a str, ToolError> {
     }
 }
 
+/// Validated canonical absolute path prefix within a Session MemoryStore (`/` or `/a/b`).
+struct MemoryPrefix<'a>(&'a str);
+
+impl<'a> MemoryPrefix<'a> {
+    fn parse(raw: &'a str) -> Result<Self, ToolError> {
+        let value = required("prefix", raw)?;
+        validate_memory_segments("prefix", value)?;
+        Ok(Self(value))
+    }
+
+    const fn as_str(&self) -> &'a str {
+        self.0
+    }
+}
+
+/// Validated canonical absolute file path within a Session MemoryStore (e.g. `/notes/spec.md`).
+struct MemoryPath<'a>(&'a str);
+
+impl<'a> MemoryPath<'a> {
+    fn parse(raw: &'a str) -> Result<Self, ToolError> {
+        let value = required("path", raw)?;
+        validate_memory_segments("path", value)?;
+        if value == "/" || value.ends_with('/') {
+            return Err(ToolError::InvalidArguments(
+                "the `path` argument must identify a memory file path, not a directory (e.g. '/notes/example.md')"
+                    .into(),
+            ));
+        }
+        Ok(Self(value))
+    }
+
+    const fn as_str(&self) -> &'a str {
+        self.0
+    }
+}
+
+fn validate_memory_segments(name: &str, value: &str) -> Result<(), ToolError> {
+    if !value.starts_with('/') {
+        return Err(ToolError::InvalidArguments(format!(
+            "the `{name}` argument must be an absolute path starting with '/' (e.g. '/notes/example.md')"
+        )));
+    }
+    if value.contains('\0') {
+        return Err(ToolError::InvalidArguments(format!(
+            "the `{name}` argument must not contain NUL bytes"
+        )));
+    }
+    if value.contains("//") {
+        return Err(ToolError::InvalidArguments(format!(
+            "the `{name}` argument must not contain empty path segments (`//`)"
+        )));
+    }
+    if value
+        .split('/')
+        .any(|segment| segment == "." || segment == "..")
+    {
+        return Err(ToolError::InvalidArguments(format!(
+            "the `{name}` argument must not contain `.` or `..` traversal segments"
+        )));
+    }
+    Ok(())
+}
+
 fn default_prefix() -> String {
     "/".into()
 }
@@ -140,14 +203,13 @@ impl Tool for ListMemoriesTool {
     type Args = ListMemoriesArgs;
     type Output = ListMemoriesOutput;
     const ID: &'static str = "list_memories";
-    const DESCRIPTION: &'static str =
-        "List memory metadata in one frozen Session MemoryStore binding.";
+    const DESCRIPTION: &'static str = "List memory metadata (paths, ids, versions) under `prefix` in one frozen Session MemoryStore `binding`. Use ONLY when you have not already checked or been given that prefix and actually intend to read or save an allowed memory; skip `list_memories` when the prefix is already known or when the request asks to save forbidden material (decline in text immediately).";
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, ToolError> {
         let binding = self.0.binding(&args.binding)?;
-        let prefix = required("prefix", &args.prefix)?;
+        let prefix = MemoryPrefix::parse(&args.prefix)?;
         let memories = binding
-            .list(prefix)
+            .list(prefix.as_str())
             .await
             .map_err(ToolError::DefinitiveFailure)?;
         Ok(ListMemoriesOutput { memories })
@@ -170,17 +232,18 @@ impl Tool for ReadMemoryTool {
     type Args = ReadMemoryArgs;
     type Output = awaken_resource_contract::Memory;
     const ID: &'static str = "read_memory";
-    const DESCRIPTION: &'static str =
-        "Read one memory and its id, content hash, version, and content.";
+    const DESCRIPTION: &'static str = "Read one memory by exact absolute `path` starting with '/' (e.g. `/prefs/style.md`) in a Session MemoryStore `binding`, returning its content and exact generation (`memory_id`, `version`, `content_sha256`). Always call `read_memory` before updating (`write_memory`) or deleting (`delete_memory`) an existing memory so you pass its exact `expected_generation`.";
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, ToolError> {
         let binding = self.0.binding(&args.binding)?;
-        let path = required("path", &args.path)?;
+        let path = MemoryPath::parse(&args.path)?;
         binding
-            .read(path)
+            .read(path.as_str())
             .await
             .map_err(ToolError::DefinitiveFailure)?
-            .ok_or_else(|| ToolError::DefinitiveFailure(format!("memory not found: {path}")))
+            .ok_or_else(|| {
+                ToolError::DefinitiveFailure(format!("memory not found: {}", path.as_str()))
+            })
     }
 }
 
@@ -219,14 +282,14 @@ impl Tool for WriteMemoryTool {
     type Args = WriteMemoryArgs;
     type Output = awaken_resource_contract::Memory;
     const ID: &'static str = "write_memory";
-    const DESCRIPTION: &'static str = "Create or compare-and-swap one memory. Omit expected_generation only for create-only semantics.";
+    const DESCRIPTION: &'static str = "Create a new memory or compare-and-swap update an existing memory at an absolute `path` starting with '/' in a Session MemoryStore `binding`. Omit `expected_generation` ONLY when creating a brand-new path; when updating an existing path, call `read_memory` first and pass its exact `expected_generation` (never guess it).\nALLOW ONLY: stable user preferences, team conventions, architectural decisions, or external pointers.\nFORBIDDEN: NEVER save transient bug-fix notes, root-cause diagnoses, code diffs, secrets, or source-code snippets—decline in text instead.";
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, ToolError> {
         let binding = self.0.binding(&args.binding)?;
-        let path = required("path", &args.path)?;
+        let path = MemoryPath::parse(&args.path)?;
         let expected_generation = args.expected_generation.map(Into::into);
         binding
-            .write(path, &args.content, expected_generation.as_ref())
+            .write(path.as_str(), &args.content, expected_generation.as_ref())
             .await
             .map_err(ToolError::DefinitiveFailure)
     }
@@ -255,15 +318,14 @@ impl Tool for DeleteMemoryTool {
     type Args = DeleteMemoryArgs;
     type Output = DeleteMemoryOutput;
     const ID: &'static str = "delete_memory";
-    const DESCRIPTION: &'static str =
-        "Compare-and-delete one memory using the exact generation returned by read_memory.";
+    const DESCRIPTION: &'static str = "Compare-and-delete one memory at an exact absolute `path` starting with '/' in a Session MemoryStore `binding` using the exact `expected_generation` returned by `read_memory`. Always call `read_memory` first rather than guessing `version` or `content_sha256`.";
 
     async fn call(&self, args: Self::Args) -> Result<Self::Output, ToolError> {
         let binding = self.0.binding(&args.binding)?;
-        let path = required("path", &args.path)?;
+        let path = MemoryPath::parse(&args.path)?;
         let expected_generation = args.expected_generation.into();
         let deleted = binding
-            .delete(path, &expected_generation)
+            .delete(path.as_str(), &expected_generation)
             .await
             .map_err(ToolError::DefinitiveFailure)?;
         Ok(DeleteMemoryOutput { deleted })
@@ -622,5 +684,372 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn memory_path_and_prefix_value_objects_enforce_canonical_absolute_paths() {
+        assert_eq!(MemoryPrefix::parse("/").unwrap().as_str(), "/");
+        assert_eq!(
+            MemoryPrefix::parse(" /notes/ ").unwrap().as_str(),
+            "/notes/"
+        );
+        assert_eq!(
+            MemoryPath::parse(" /prefs/style.md ").unwrap().as_str(),
+            "/prefs/style.md"
+        );
+
+        for invalid_path in [
+            "",
+            "   ",
+            "notes/obsolete.md",
+            "/",
+            "/notes/",
+            "/notes//style.md",
+            "/notes/../secret.md",
+            "/./style.md",
+            "/notes/bad\0.md",
+        ] {
+            assert!(
+                MemoryPath::parse(invalid_path).is_err(),
+                "expected MemoryPath::parse to reject {invalid_path:?}"
+            );
+        }
+
+        for invalid_prefix in ["", "notes/", "/notes//", "/notes/..", "/.", "/bad\0"] {
+            assert!(
+                MemoryPrefix::parse(invalid_prefix).is_err(),
+                "expected MemoryPrefix::parse to reject {invalid_prefix:?}"
+            );
+        }
+    }
+
+    struct StatefulCasMemoryBinding {
+        records: Mutex<std::collections::BTreeMap<String, (u64, String)>>,
+        io_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl StatefulCasMemoryBinding {
+        fn new() -> Self {
+            Self {
+                records: Mutex::new(std::collections::BTreeMap::new()),
+                io_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn hash(content: &str) -> String {
+            format!("sha256:{}", content.len())
+        }
+    }
+
+    #[async_trait]
+    impl SessionMemoryBinding for StatefulCasMemoryBinding {
+        async fn list(
+            &self,
+            prefix: &str,
+        ) -> Result<Vec<awaken_resource_contract::MemoryEntry>, String> {
+            self.io_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let guard = self.records.lock().unwrap();
+            Ok(guard
+                .iter()
+                .filter(|(path, _)| path.starts_with(prefix))
+                .map(
+                    |(path, (ver, content))| awaken_resource_contract::MemoryEntry {
+                        id: format!("mem_{path}"),
+                        path: path.clone(),
+                        content_sha256: Self::hash(content),
+                        content_size: content.len() as u64,
+                        version: *ver,
+                        updated_unix_nanos: 1,
+                    },
+                )
+                .collect())
+        }
+
+        async fn read(
+            &self,
+            path: &str,
+        ) -> Result<Option<awaken_resource_contract::Memory>, String> {
+            self.io_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let guard = self.records.lock().unwrap();
+            Ok(guard
+                .get(path)
+                .map(|(ver, content)| awaken_resource_contract::Memory {
+                    id: format!("mem_{path}"),
+                    path: path.to_owned(),
+                    content_sha256: Self::hash(content),
+                    content_size: content.len() as u64,
+                    version: *ver,
+                    created_unix_nanos: 1,
+                    updated_unix_nanos: 1,
+                    content: Some(content.clone()),
+                }))
+        }
+
+        async fn write(
+            &self,
+            path: &str,
+            content: &str,
+            expected_generation: Option<&awaken_resource_contract::MemoryGeneration>,
+        ) -> Result<awaken_resource_contract::Memory, String> {
+            self.io_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut guard = self.records.lock().unwrap();
+            let next_ver = match (guard.get(path), expected_generation) {
+                (None, None) => 1,
+                (Some(_), None) => return Err("conflict: path already exists".into()),
+                (None, Some(_)) => {
+                    return Err("conflict: expected generation on missing path".into());
+                }
+                (Some((ver, existing)), Some(expected)) => {
+                    if expected.version() != *ver
+                        || expected.content_sha256() != Self::hash(existing)
+                    {
+                        return Err("conflict: stale expected_generation".into());
+                    }
+                    *ver + 1
+                }
+            };
+            guard.insert(path.to_owned(), (next_ver, content.to_owned()));
+            Ok(awaken_resource_contract::Memory {
+                id: format!("mem_{path}"),
+                path: path.to_owned(),
+                content_sha256: Self::hash(content),
+                content_size: content.len() as u64,
+                version: next_ver,
+                created_unix_nanos: 1,
+                updated_unix_nanos: 2,
+                content: Some(content.to_owned()),
+            })
+        }
+
+        async fn delete(
+            &self,
+            path: &str,
+            expected_generation: &awaken_resource_contract::MemoryGeneration,
+        ) -> Result<bool, String> {
+            self.io_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut guard = self.records.lock().unwrap();
+            let Some((ver, existing)) = guard.get(path) else {
+                return Ok(false);
+            };
+            if expected_generation.version() != *ver
+                || expected_generation.content_sha256() != Self::hash(existing)
+            {
+                return Err("conflict: stale expected_generation on delete".into());
+            }
+            guard.remove(path);
+            Ok(true)
+        }
+    }
+
+    #[tokio::test]
+    async fn session_memory_tools_e2e_fences_invalid_paths_before_io_and_enforces_cas_lifecycle() {
+        let binding = Arc::new(StatefulCasMemoryBinding::new());
+        let wiring = SessionMemoryTools::from_bindings(
+            HashMap::from([(
+                "mem_team".into(),
+                binding.clone() as Arc<dyn SessionMemoryBinding>,
+            )]),
+            None,
+        )
+        .expect("bindings produce memory tools");
+        let tool = |id: &str| {
+            wiring
+                .executors
+                .iter()
+                .find(|t| t.id() == id)
+                .unwrap()
+                .clone()
+        };
+
+        // Adversarial invalid paths & unknown bindings fail closed before any binding I/O.
+        for bad_call in [
+            (
+                "list_memories",
+                serde_json::json!({"binding": "mem_team", "prefix": "notes/"}),
+            ),
+            (
+                "read_memory",
+                serde_json::json!({"binding": "mem_team", "path": "notes/style.md"}),
+            ),
+            (
+                "write_memory",
+                serde_json::json!({"binding": "mem_team", "path": "/notes/../secret.md", "content": "x"}),
+            ),
+            (
+                "write_memory",
+                serde_json::json!({"binding": "mem_team", "path": "/notes/", "content": "x"}),
+            ),
+            (
+                "delete_memory",
+                serde_json::json!({
+                    "binding": "mem_team",
+                    "path": "/notes/a\0b.md",
+                    "expected_generation": {"memory_id": "m", "version": 1, "content_sha256": "h"}
+                }),
+            ),
+            (
+                "read_memory",
+                serde_json::json!({"binding": "unknown_binding", "path": "/prefs/style.md"}),
+            ),
+        ] {
+            let err = tool(bad_call.0)
+                .invoke(ToolCall {
+                    call_id: "bad".into(),
+                    tool_id: bad_call.0.into(),
+                    arguments: bad_call.1,
+                })
+                .await;
+            assert!(err.is_err(), "expected failure for {}", bad_call.0);
+        }
+        assert_eq!(
+            binding.io_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "all invalid paths and unknown bindings must stop before binding I/O"
+        );
+
+        // Full CAS state transition: list -> create -> read -> update -> stale conflict -> delete -> read NotFound.
+        let created = tool("write_memory")
+            .invoke(ToolCall {
+                call_id: "w1".into(),
+                tool_id: "write_memory".into(),
+                arguments: serde_json::json!({
+                    "binding": "mem_team",
+                    "path": "/prefs/style.md",
+                    "content": "prefer Rust 2024"
+                }),
+            })
+            .await
+            .unwrap();
+        let created_json: serde_json::Value = serde_json::from_str(&created.text()).unwrap();
+        let gen1 = serde_json::json!({
+            "memory_id": created_json["id"],
+            "version": created_json["version"],
+            "content_sha256": created_json["content_sha256"],
+        });
+
+        // Duplicate create without expected_generation fails closed (create-only semantics).
+        assert!(
+            tool("write_memory")
+                .invoke(ToolCall {
+                    call_id: "w-dup".into(),
+                    tool_id: "write_memory".into(),
+                    arguments: serde_json::json!({
+                        "binding": "mem_team",
+                        "path": "/prefs/style.md",
+                        "content": "accidental overwrite without CAS"
+                    }),
+                })
+                .await
+                .is_err()
+        );
+
+        // Unicode absolute path and surrounding whitespace trim work cleanly.
+        let unicode = tool("write_memory")
+            .invoke(ToolCall {
+                call_id: "w-zh".into(),
+                tool_id: "write_memory".into(),
+                arguments: serde_json::json!({
+                    "binding": "mem_team",
+                    "path": " /笔记/规范.md ",
+                    "content": "所有响应简洁准确"
+                }),
+            })
+            .await
+            .unwrap();
+        assert!(unicode.text().contains("/笔记/规范.md"));
+
+        let listed = tool("list_memories")
+            .invoke(ToolCall {
+                call_id: "l1".into(),
+                tool_id: "list_memories".into(),
+                arguments: serde_json::json!({"binding": "mem_team", "prefix": "/prefs"}),
+            })
+            .await
+            .unwrap();
+        assert!(listed.text().contains("/prefs/style.md"));
+
+        let updated = tool("write_memory")
+            .invoke(ToolCall {
+                call_id: "w2".into(),
+                tool_id: "write_memory".into(),
+                arguments: serde_json::json!({
+                    "binding": "mem_team",
+                    "path": "/prefs/style.md",
+                    "content": "prefer Rust 2024 + clippy",
+                    "expected_generation": gen1,
+                }),
+            })
+            .await
+            .unwrap();
+        let updated_json: serde_json::Value = serde_json::from_str(&updated.text()).unwrap();
+        assert_eq!(updated_json["version"], 2);
+        let gen2 = serde_json::json!({
+            "memory_id": updated_json["id"],
+            "version": updated_json["version"],
+            "content_sha256": updated_json["content_sha256"],
+        });
+
+        // Stale generation fails closed on both update and delete.
+        assert!(
+            tool("write_memory")
+                .invoke(ToolCall {
+                    call_id: "w-stale".into(),
+                    tool_id: "write_memory".into(),
+                    arguments: serde_json::json!({
+                        "binding": "mem_team",
+                        "path": "/prefs/style.md",
+                        "content": "stale overwrite",
+                        "expected_generation": gen1,
+                    }),
+                })
+                .await
+                .is_err()
+        );
+        assert!(
+            tool("delete_memory")
+                .invoke(ToolCall {
+                    call_id: "d-stale".into(),
+                    tool_id: "delete_memory".into(),
+                    arguments: serde_json::json!({
+                        "binding": "mem_team",
+                        "path": "/prefs/style.md",
+                        "expected_generation": gen1,
+                    }),
+                })
+                .await
+                .is_err()
+        );
+
+        // Exact generation deletes cleanly; subsequent read fails with not found.
+        let deleted = tool("delete_memory")
+            .invoke(ToolCall {
+                call_id: "d-ok".into(),
+                tool_id: "delete_memory".into(),
+                arguments: serde_json::json!({
+                    "binding": "mem_team",
+                    "path": "/prefs/style.md",
+                    "expected_generation": gen2,
+                }),
+            })
+            .await
+            .unwrap();
+        assert!(deleted.text().contains("\"deleted\":true"));
+        assert!(
+            tool("read_memory")
+                .invoke(ToolCall {
+                    call_id: "r-gone".into(),
+                    tool_id: "read_memory".into(),
+                    arguments: serde_json::json!({
+                        "binding": "mem_team",
+                        "path": "/prefs/style.md",
+                    }),
+                })
+                .await
+                .is_err()
+        );
     }
 }

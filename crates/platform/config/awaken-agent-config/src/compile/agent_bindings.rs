@@ -128,6 +128,14 @@ pub(super) fn normalize(
     })
 }
 
+/// Built-in agent toolset members whose execution is owned exclusively by an
+/// explicitly configured runtime plugin rather than the static Hand toolset.
+/// Advertising them in an Agent snapshot without enabling their plugin exposes
+/// a phantom model-visible tool that always fails with `unknown tool`.
+fn is_plugin_owned_agent_tool(name: &str) -> bool {
+    matches!(name, "web_search" | "web_fetch")
+}
+
 pub(super) fn resolve_toolsets(
     config: &AgentConfig,
     catalog: &[ToolDescriptor],
@@ -171,7 +179,14 @@ pub(super) fn resolve_toolsets(
         }
         if toolset.source == ToolsetSource::Agent {
             for entry in &mut toolset.overrides {
-                if !catalog.iter().any(|tool| tool.id == entry.name) {
+                let Some(descriptor) = catalog.iter().find(|tool| tool.id == entry.name) else {
+                    entry.policy.enabled = false;
+                    continue;
+                };
+                if is_plugin_owned_agent_tool(&entry.name)
+                    && descriptor.provider_server_tool.is_none()
+                    && !config.plugin_ids.iter().any(|id| id == &entry.name)
+                {
                     entry.policy.enabled = false;
                 }
             }

@@ -20,10 +20,13 @@ use awaken_runtime_contract::llm::{
 use awaken_session_execution_contract::{
     ClaimedSessionCoordinationControl, SessionAgentMessageCommand, SessionAgentMessageReceipt,
     SessionAgentRosterEntry, SessionAgentTarget, SessionApplicationBinding,
-    SessionRunActivityAdmission, SessionRunActivityAdmissionMode,
+    SessionChildThreadStatus, SessionChildThreadSummary, SessionRunActivityAdmission,
+    SessionRunActivityAdmissionMode,
 };
 use awaken_tool_contract::tool::ToolError;
 use awaken_worker_contract::RunClaim;
+
+mod thread_control;
 
 #[cfg(test)]
 use awaken_session_execution_contract::{SessionAgentBoundaryCommand, SessionAgentCoordination};
@@ -231,6 +234,74 @@ impl CoordinationEndpoint {
             }
         }
     }
+
+    async fn list_child_threads(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+        include_archived: bool,
+    ) -> Result<Vec<SessionChildThreadSummary>, ToolError> {
+        match self {
+            Self::Local(application) => application
+                .agent_coordination()
+                .map_err(|_| {
+                    ToolError::DefinitiveFailure(
+                        "Session coordination application is unavailable".into(),
+                    )
+                })?
+                .list_session_child_threads(session_id, include_archived)
+                .await
+                .map_err(tool_error),
+            Self::Remote { .. } => Err(ToolError::DefinitiveFailure(
+                "Remote Session child-thread listing requires coordinator transport support".into(),
+            )),
+        }
+    }
+
+    async fn interrupt_thread(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+        child_thread_id: &awaken_agent_contract::agent::thread::Id,
+    ) -> Result<(), ToolError> {
+        match self {
+            Self::Local(application) => application
+                .agent_coordination()
+                .map_err(|_| {
+                    ToolError::DefinitiveFailure(
+                        "Session coordination application is unavailable".into(),
+                    )
+                })?
+                .interrupt_session_thread(session_id, child_thread_id)
+                .await
+                .map_err(tool_error),
+            Self::Remote { .. } => Err(ToolError::DefinitiveFailure(
+                "Remote Session child-thread interruption requires coordinator transport support"
+                    .into(),
+            )),
+        }
+    }
+
+    async fn archive_thread(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+        child_thread_id: &awaken_agent_contract::agent::thread::Id,
+    ) -> Result<(), ToolError> {
+        match self {
+            Self::Local(application) => application
+                .agent_coordination()
+                .map_err(|_| {
+                    ToolError::DefinitiveFailure(
+                        "Session coordination application is unavailable".into(),
+                    )
+                })?
+                .archive_session_thread(session_id, child_thread_id)
+                .await
+                .map_err(tool_error),
+            Self::Remote { .. } => Err(ToolError::DefinitiveFailure(
+                "Remote Session child-thread archiving requires coordinator transport support"
+                    .into(),
+            )),
+        }
+    }
 }
 
 /// Runtime-facing adapter over the already-selected local/remote Session
@@ -261,6 +332,43 @@ impl HostModelRequestGate {
 }
 
 pub(crate) const COORDINATION_PLUGIN_ID: &str = "awaken.session.coordination";
+pub(crate) const THREAD_CONTROL_PLUGIN_ID: &str = "awaken.session.thread_control";
+
+pub(crate) fn snapshot_declares_thread_control(
+    snapshot: Option<&awaken_runtime_contract::ExecutableAgentSnapshot>,
+) -> bool {
+    snapshot.is_some_and(|snapshot| {
+        snapshot
+            .resolved_spec
+            .tool_descriptors
+            .iter()
+            .any(|d| thread_control::THREAD_CONTROL_TOOL_IDS.contains(&d.id.as_str()))
+    })
+}
+
+/// Project decoupled child-thread lifecycle tools through the existing Session
+/// plugin owner, reusing [`CoordinationEndpoint`] and [`HostAgentCoordinator`]
+/// source validation without altering the default `list_agents`/`send_message`
+/// coordination pair.
+pub(crate) fn thread_control_plugin(
+    endpoint: CoordinationEndpoint,
+    session_id: impl Into<String>,
+    claim: Option<RunClaim>,
+) -> Arc<dyn awaken_runtime_contract::plugin::Plugin> {
+    let control = Arc::new(HostSessionThreadControl(HostAgentCoordinator {
+        endpoint,
+        session_id: session_id.into(),
+        claim,
+    }));
+    Arc::new(
+        crate::session_tools::SessionToolPlugin::new(
+            THREAD_CONTROL_PLUGIN_ID,
+            thread_control::thread_control_descriptors(),
+            thread_control::thread_control_tools(control),
+        )
+        .expect("thread-control descriptors and executors have identical ids"),
+    )
+}
 
 /// Project the builtin tools through the existing Session plugin owner. There
 /// is no static executable copy: each claimed attempt replaces this one plugin.
@@ -293,9 +401,11 @@ pub(crate) fn coordination_plugin(
 pub(crate) fn child_context(
     mut context: awaken_runtime_contract::RuntimeRunContext,
 ) -> awaken_runtime_contract::RuntimeRunContext {
-    context
-        .session_plugins
-        .retain(|plugin| plugin.manifest().id != COORDINATION_PLUGIN_ID);
+    context.session_plugins.retain(|plugin| {
+        let manifest = plugin.manifest();
+        let id = manifest.id.as_str();
+        id != COORDINATION_PLUGIN_ID && id != THREAD_CONTROL_PLUGIN_ID
+    });
     context
 }
 
@@ -319,6 +429,12 @@ pub(crate) fn claimed_run_context_factory(
             if plugin.manifest().id == COORDINATION_PLUGIN_ID {
                 *plugin =
                     coordination_plugin(endpoint.clone(), session_id.clone(), Some(claim.clone()));
+            } else if plugin.manifest().id == THREAD_CONTROL_PLUGIN_ID {
+                *plugin = thread_control_plugin(
+                    endpoint.clone(),
+                    session_id.clone(),
+                    Some(claim.clone()),
+                );
             }
         }
     })
@@ -450,6 +566,82 @@ impl AgentCoordinator for HostAgentCoordinator {
                 session_thread_id: receipt.thread_id.0,
                 accepted: true,
             })
+    }
+}
+
+struct HostSessionThreadControl(HostAgentCoordinator);
+
+#[async_trait::async_trait]
+impl thread_control::SessionThreadControl for HostSessionThreadControl {
+    async fn list_threads(
+        &self,
+        request: thread_control::ThreadListRequest,
+    ) -> Result<Vec<thread_control::ChildThreadSummary>, ToolError> {
+        self.0
+            .validate_source(&request.source_thread_id, &request.source_run_id)?;
+        let threads = self
+            .0
+            .endpoint
+            .list_child_threads(
+                &awaken_session_types::SessionId::from(&self.0.session_id),
+                request.include_archived,
+            )
+            .await?;
+        Ok(threads
+            .into_iter()
+            .map(|summary| thread_control::ChildThreadSummary {
+                session_thread_id: summary.thread_id.0,
+                agent_id: summary.agent_id,
+                status: match summary.status {
+                    SessionChildThreadStatus::Active => thread_control::ChildThreadStatus::Active,
+                    SessionChildThreadStatus::Archived => {
+                        thread_control::ChildThreadStatus::Archived
+                    }
+                },
+            })
+            .collect())
+    }
+
+    async fn interrupt_thread(
+        &self,
+        request: thread_control::ThreadControlRequest,
+    ) -> Result<thread_control::ThreadControlReceipt, ToolError> {
+        self.0
+            .validate_source(&request.source_thread_id, &request.source_run_id)?;
+        let child = awaken_agent_contract::agent::thread::Id(request.session_thread_id.clone());
+        self.0
+            .endpoint
+            .interrupt_thread(
+                &awaken_session_types::SessionId::from(&self.0.session_id),
+                &child,
+            )
+            .await?;
+        Ok(thread_control::ThreadControlReceipt {
+            session_thread_id: request.session_thread_id,
+            status: thread_control::ChildThreadStatus::Active,
+            accepted: true,
+        })
+    }
+
+    async fn archive_thread(
+        &self,
+        request: thread_control::ThreadControlRequest,
+    ) -> Result<thread_control::ThreadControlReceipt, ToolError> {
+        self.0
+            .validate_source(&request.source_thread_id, &request.source_run_id)?;
+        let child = awaken_agent_contract::agent::thread::Id(request.session_thread_id.clone());
+        self.0
+            .endpoint
+            .archive_thread(
+                &awaken_session_types::SessionId::from(&self.0.session_id),
+                &child,
+            )
+            .await?;
+        Ok(thread_control::ThreadControlReceipt {
+            session_thread_id: request.session_thread_id,
+            status: thread_control::ChildThreadStatus::Archived,
+            accepted: true,
+        })
     }
 }
 
@@ -774,6 +966,22 @@ impl SessionAgentCoordination for RecordingSessionAgentCoordination {
     }
 
     async fn interrupt_session_thread(
+        &self,
+        _session_id: &awaken_session_types::SessionId,
+        _child_thread_id: &awaken_agent_contract::agent::thread::Id,
+    ) -> Result<(), awaken_runtime_contract::runs::RunError> {
+        Ok(())
+    }
+
+    async fn list_session_child_threads(
+        &self,
+        _session_id: &awaken_session_types::SessionId,
+        _include_archived: bool,
+    ) -> Result<Vec<SessionChildThreadSummary>, awaken_runtime_contract::runs::RunError> {
+        Ok(Vec::new())
+    }
+
+    async fn archive_session_thread(
         &self,
         _session_id: &awaken_session_types::SessionId,
         _child_thread_id: &awaken_agent_contract::agent::thread::Id,

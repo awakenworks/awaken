@@ -82,8 +82,9 @@ impl SessionContextAttemptExecutor {
         mut activation: RunActivation,
         context: &mut awaken_runtime_contract::RuntimeRunContext,
     ) -> awaken_runtime_contract::execution::Result<RunActivation> {
+        let filesystem = consistent_agent_filesystem_context(&activation.snapshot)?;
         if self.scope == SessionContextScope::DelegatedChild {
-            self.project_environment(installed_sessions, context)?;
+            self.project_environment(installed_sessions, &filesystem, context)?;
             return Ok(activation);
         }
         if let Some(result) = installed_sessions
@@ -106,8 +107,7 @@ impl SessionContextAttemptExecutor {
                 ))
             })?;
         }
-        let filesystem = consistent_agent_filesystem_context(&activation.snapshot)?;
-        self.project_environment(installed_sessions, context)?;
+        self.project_environment(installed_sessions, &filesystem, context)?;
         let prompts = installed_sessions
             .realizations()
             .prompts(
@@ -157,10 +157,12 @@ impl SessionContextAttemptExecutor {
     }
 
     /// The one request-only environment message for this attempt, rendered
-    /// from the Session's frozen seed (legacy UTC when it has none).
+    /// from the Session's frozen seed (legacy UTC when it has none) plus the
+    /// realized sandbox's tiered workspace/outputs anchors when present.
     fn project_environment(
         &self,
         installed_sessions: &Arc<crate::installed_session::InstalledSessions>,
+        filesystem: &super::agent_filesystem_context::AgentPromptFilesystemContext,
         context: &mut awaken_runtime_contract::RuntimeRunContext,
     ) -> awaken_runtime_contract::execution::Result<()> {
         let seed = installed_sessions
@@ -178,15 +180,29 @@ impl SessionContextAttemptExecutor {
             .unwrap_or_else(|| {
                 awaken_session_configuration_contract::SessionContextSeed::from_prompts(&[])
             });
+        let workspace_context = installed_sessions
+            .realizations()
+            .workspace_context(
+                &self.session_id,
+                filesystem.working_directory.as_deref(),
+                filesystem.has_acp,
+                filesystem.has_native,
+            )
+            .map_err(|error| {
+                awaken_runtime_contract::execution::Error::Resolution(error.to_string())
+            })?;
         {
             let seed = seed.map_err(|error| {
                 awaken_runtime_contract::execution::Error::Resolution(error.to_string())
             })?;
             context.request_timezone = Some(seed.timezone().to_owned());
+            let workspace_lines = workspace_context
+                .as_ref()
+                .map(awaken_session_environment_contract::AgentWorkspaceContext::render_lines);
             let prefix = format!("session-environment:{}:", self.session_id);
             let id = MessageId(format!(
                 "{prefix}{}",
-                awaken_agent_contract::stable_fingerprint(&seed)
+                awaken_agent_contract::stable_fingerprint(&(&seed, &workspace_lines))
             ));
             context
                 .request_context
@@ -196,11 +212,15 @@ impl SessionContextAttemptExecutor {
                 .iter()
                 .any(|message| message.id == id)
             {
-                let prompt = seed
-                    .render_at(self.clock.now().as_epoch_ms())
-                    .map_err(|error| {
-                        awaken_runtime_contract::execution::Error::Resolution(error.to_string())
-                    })?;
+                let mut prompt =
+                    seed.render_at(self.clock.now().as_epoch_ms())
+                        .map_err(|error| {
+                            awaken_runtime_contract::execution::Error::Resolution(error.to_string())
+                        })?;
+                if let Some(lines) = workspace_lines {
+                    prompt.push('\n');
+                    prompt.push_str(&lines);
+                }
                 context
                     .request_context
                     .push(Message::text(id, Role::System, prompt));
@@ -1120,5 +1140,164 @@ timezone=Asia/Singapore
         loader.load_context(&native, &mut native_context).await;
         assert!(native_context.request_context.is_empty(), "A2");
         assert!(native_context.provider_server_tools.is_empty(), "A2");
+    }
+
+    #[tokio::test]
+    async fn attempt_environment_context_projects_tiered_workspace_cwd_and_replaces_on_realization()
+    {
+        // Cause/effect decision table for P1-3:
+        // E1: No resident sandbox -> Awaken environment context omits `workspace_cwd=` (zero noise).
+        // E2: Resident isolated Workdir (no `--workdir`) -> atomically replaces the single
+        //     session-environment message with `workspace_cwd=$AWAKEN_PROJECT_DIR` and never leaks sandbox_base.
+        // E3: Resident external Workdir (`--workdir <user_dir>`) -> injects `workspace_cwd=<user_dir>`
+        //     and `outputs_dir=$AWAKEN_OUTPUTS_DIR`, never leaking sandbox_base.
+        // E4: Re-projecting the same resident environment is idempotent (`len() == 1`).
+        use awaken_provisioning_contract::{
+            IsolationClass, NetworkPolicy, SandboxSpec, WorkspaceLayout,
+        };
+        use awaken_sandbox_local::LocalProvider;
+        use awaken_session_environment::SandboxEnvironment;
+        use awaken_session_realization::environment_owner::{
+            BoundSessionEnvironment, BoundSessionEnvironmentIdentity,
+            LegacyDirectEnvironmentProvenance, LegacyEnvironmentEffect, SessionEnvironmentOwner,
+        };
+
+        let make_spec = |scope: &str| SandboxSpec {
+            process_tree_supervision: false,
+            scope: scope.into(),
+            isolation: IsolationClass::Workdir,
+            mounts: Vec::new(),
+            env: Vec::new(),
+            packages: Default::default(),
+            network: NetworkPolicy::Unrestricted,
+            outputs_path: WorkspaceLayout::OUTPUTS_ROOT.into(),
+            requests: Default::default(),
+            limits: Default::default(),
+            filesystem_continuity: Default::default(),
+            lease_ttl_secs: None,
+            control_services: Default::default(),
+            environment: None,
+            command: Vec::new(),
+            deny_tool_egress: false,
+        };
+
+        let installed_sessions = Arc::new(crate::installed_session::InstalledSessions::default());
+        let executor = SessionContextAttemptExecutor::new(
+            Arc::new(UnusedExecutor),
+            &installed_sessions,
+            "session-ws",
+            awaken_time::system_clock(),
+        );
+
+        // E1: no sandbox realized yet -> no workspace_cwd line.
+        let mut context = awaken_runtime_contract::RuntimeRunContext::default();
+        executor
+            .project(&installed_sessions, activation("genai"), &mut context)
+            .expect("E1");
+        assert_eq!(context.request_context.len(), 1, "E1");
+        assert!(
+            !context.request_context[0]
+                .text_content()
+                .contains("workspace_cwd="),
+            "E1 pure tool session omits workspace_cwd"
+        );
+
+        // E2: realize isolated Workdir sandbox -> replaces single environment message without host-root leak.
+        let sandbox_base = tempfile::tempdir().unwrap();
+        let isolated = LocalProvider::new(sandbox_base.path())
+            .create_sandbox(&make_spec("ws-isolated"))
+            .await
+            .unwrap();
+        let isolated_env =
+            Arc::new(SandboxEnvironment::workdir(isolated).into_session_environment());
+        installed_sessions.install_realization("session-ws", |r| {
+            r.environment_mut().owner =
+                SessionEnvironmentOwner::Resident(BoundSessionEnvironment {
+                    identity: BoundSessionEnvironmentIdentity::LegacyDirect(
+                        LegacyDirectEnvironmentProvenance::DurableBinding {
+                            binding: "ws-isolated".into(),
+                            effect: LegacyEnvironmentEffect::Absent,
+                        },
+                    ),
+                    binding: "local".into(),
+                    environment: isolated_env.clone(),
+                });
+        });
+
+        executor
+            .project(&installed_sessions, activation("genai"), &mut context)
+            .expect("E2");
+        assert_eq!(
+            context.request_context.len(),
+            1,
+            "E2 replaces cold environment message in place"
+        );
+        let isolated_text = context.request_context[0].text_content();
+        assert!(
+            isolated_text.contains("workspace_cwd=$AWAKEN_PROJECT_DIR"),
+            "E2 isolated anchor: {isolated_text}"
+        );
+        assert!(
+            isolated_text.contains("outputs_dir=$AWAKEN_OUTPUTS_DIR"),
+            "E2 outputs anchor: {isolated_text}"
+        );
+        assert!(
+            !isolated_text.contains(&sandbox_base.path().to_string_lossy().to_string()),
+            "E2 must never leak operator-private sandbox_base: {isolated_text}"
+        );
+
+        // E4: re-projecting is idempotent.
+        let before_id = context.request_context[0].id.clone();
+        executor
+            .project(&installed_sessions, activation("genai"), &mut context)
+            .expect("E4");
+        assert_eq!(context.request_context.len(), 1, "E4");
+        assert_eq!(context.request_context[0].id, before_id, "E4 stable id");
+
+        // E3: explicit `--workdir <user_dir>` exposes user_dir directly while still hiding sandbox_base.
+        let user_parent = tempfile::tempdir().unwrap();
+        let user_dir = user_parent.path().join("my-local-project");
+        std::fs::create_dir(&user_dir).unwrap();
+        let canonical_user = std::fs::canonicalize(&user_dir).unwrap();
+        let ext_sandbox = LocalProvider::new(sandbox_base.path())
+            .with_external_workspace(&user_dir)
+            .create_sandbox(&make_spec("ws-external"))
+            .await
+            .unwrap();
+        let ext_env = Arc::new(SandboxEnvironment::workdir(ext_sandbox).into_session_environment());
+        installed_sessions.install_realization("session-ws", |r| {
+            r.environment_mut().owner =
+                SessionEnvironmentOwner::Resident(BoundSessionEnvironment {
+                    identity: BoundSessionEnvironmentIdentity::LegacyDirect(
+                        LegacyDirectEnvironmentProvenance::DurableBinding {
+                            binding: "ws-external".into(),
+                            effect: LegacyEnvironmentEffect::Absent,
+                        },
+                    ),
+                    binding: "local".into(),
+                    environment: ext_env.clone(),
+                });
+        });
+
+        executor
+            .project(&installed_sessions, activation("genai"), &mut context)
+            .expect("E3");
+        assert_eq!(context.request_context.len(), 1, "E3");
+        let ext_text = context.request_context[0].text_content();
+        assert!(
+            ext_text.contains(&format!("workspace_cwd={}", canonical_user.display())),
+            "E3 authorized local path: {ext_text}"
+        );
+        assert!(
+            ext_text.contains("outputs_dir=$AWAKEN_OUTPUTS_DIR"),
+            "E3 outputs anchor: {ext_text}"
+        );
+        assert!(
+            !ext_text.contains(&sandbox_base.path().to_string_lossy().to_string()),
+            "E3 must never leak sandbox_base: {ext_text}"
+        );
+
+        isolated_env.lifecycle().dispose().await.unwrap();
+        ext_env.lifecycle().dispose().await.unwrap();
     }
 }

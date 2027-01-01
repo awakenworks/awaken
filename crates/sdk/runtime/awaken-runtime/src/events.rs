@@ -4,7 +4,9 @@
 //! embedded SDK callers do not need to depend on `awaken-agent-contract`
 //! directly for standard streaming and history replay.
 
+pub use awaken_agent_contract::agent::content::ContentBlock;
 pub use awaken_agent_contract::agent::message::{Message, Role};
+pub use awaken_agent_contract::agent::run::Id as RunId;
 pub use awaken_agent_contract::agent::thread::Id as ThreadId;
 pub use awaken_agent_contract::event::{AgentEvent, Delta, Fact, fold_messages, terminal};
 pub use awaken_agent_contract::stream::event::Event as StreamEvent;

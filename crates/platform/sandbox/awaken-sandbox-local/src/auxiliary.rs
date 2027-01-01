@@ -34,22 +34,24 @@ impl AuxiliarySandboxProvider for LocalProvider {
     }
 }
 
+/// Process-wide provider counter so distinct `LocalAuxiliarySandboxes`
+/// instances sharing the same `base` (for example `in_process_temp_dir()`)
+/// never collide on `<pid>-<purpose>-0-0` and delete each other's live root on
+/// drop.
+static NEXT_PROVIDER_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 /// One Workdir provider per auxiliary purpose, each at a fresh process-unique
 /// root `<base>/<pid>-<purpose>-<n>`. Consumer: process compositions, which
 /// hand it to the Runtime Host for its auxiliary Agent Runs.
 pub struct LocalAuxiliarySandboxes {
     base: PathBuf,
-    sequence: AtomicU64,
 }
 
 impl LocalAuxiliarySandboxes {
     /// Auxiliary sandbox roots under `base`.
     #[must_use]
     pub fn new(base: impl Into<PathBuf>) -> Self {
-        Self {
-            base: base.into(),
-            sequence: AtomicU64::new(0),
-        }
+        Self { base: base.into() }
     }
 
     /// The roots the Runtime Host has always used for auxiliary Runs:
@@ -114,7 +116,7 @@ impl AuxiliarySandboxProvider for ScopedAuxiliaryProvider {
 
 impl AuxiliarySandboxFactory for LocalAuxiliarySandboxes {
     fn provider(&self, purpose: &str) -> Arc<dyn AuxiliarySandboxProvider> {
-        let provider_sequence = self.sequence.fetch_add(1, Ordering::SeqCst);
+        let provider_sequence = NEXT_PROVIDER_SEQUENCE.fetch_add(1, Ordering::SeqCst);
         Arc::new(ScopedAuxiliaryProvider {
             base: self.base.clone(),
             purpose: purpose.to_owned(),
@@ -224,5 +226,38 @@ mod tests {
         assert!(!second.rooted_tools().is_empty(), "S2 second stays usable");
         drop(second);
         assert_eq!(live_entries(), 0, "S3 zero leaked auxiliary roots");
+    }
+
+    #[tokio::test]
+    async fn separate_factories_sharing_one_base_never_collide_or_delete_each_others_roots() {
+        let base = tempfile::tempdir().unwrap();
+        let factory_a = LocalAuxiliarySandboxes::new(base.path());
+        let factory_b = LocalAuxiliarySandboxes::new(base.path());
+        let provider_a = factory_a.provider("compact");
+        let provider_b = factory_b.provider("compact");
+        let spec = aux_spec();
+
+        let first = provider_a.create_rooted_sandbox(&spec).await.unwrap();
+        let second = provider_b.create_rooted_sandbox(&spec).await.unwrap();
+        let live_entries = || {
+            std::fs::read_dir(base.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .count()
+        };
+        assert_eq!(
+            live_entries(),
+            2,
+            "separate factories on one base must mint process-unique roots"
+        );
+        drop(first);
+        assert_eq!(
+            live_entries(),
+            1,
+            "dropping factory_a sandbox must preserve factory_b sandbox"
+        );
+        assert!(!second.rooted_tools().is_empty());
+        drop(second);
+        assert_eq!(live_entries(), 0);
     }
 }

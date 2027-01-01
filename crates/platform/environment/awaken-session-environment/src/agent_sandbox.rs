@@ -21,6 +21,15 @@ impl AgentProcessEnvironment for SandboxEnvironment {
             Self::Workdir { .. } => None,
         }
     }
+
+    fn channel_helper_prefix_args(&self) -> Vec<String> {
+        match self {
+            Self::Container { hand, .. } | Self::Namespace { hand, .. } => {
+                hand.prefix_args().to_vec()
+            }
+            Self::Workdir { .. } => Vec::new(),
+        }
+    }
     fn is_container(&self) -> bool {
         matches!(self, Self::Container { .. })
     }
@@ -57,9 +66,11 @@ impl AgentProcessEnvironment for SandboxEnvironment {
 
     fn workspace_cwd(&self) -> String {
         match self {
-            Self::Workdir { sandbox, .. } => {
-                sandbox.workspace_path().to_string_lossy().into_owned()
-            }
+            Self::Workdir { sandbox, .. } => sandbox
+                .external_workspace()
+                .unwrap_or_else(|| sandbox.workspace_path())
+                .to_string_lossy()
+                .into_owned(),
             Self::Namespace { .. } | Self::Container { .. } => {
                 pc::WorkspaceLayout::ROOT.to_string()
             }

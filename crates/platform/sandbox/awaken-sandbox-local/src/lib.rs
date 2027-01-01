@@ -1136,7 +1136,97 @@ pub mod repository_effect;
 // store; the composition root adapts the content-addressed store to the port.
 pub use abandoned_realization::AbandonedRealizations;
 pub use auxiliary::LocalAuxiliarySandboxes;
-pub use awaken_local_process::LocalProcess;
+pub use awaken_local_process::{EMBEDDED_SANDBOX_ARG, LocalProcess, SandboxCompanion};
+
+/// Canonicalize `path` by resolving its deepest existing ancestor and re-appending
+/// any not-yet-created trailing components. This keeps symlinked parents (macOS
+/// `/var` -> `/private/var`) and Windows verbatim prefixes (`\\?\C:\...`) uniform
+/// even before `sandbox_root` has been created on disk.
+fn canonicalize_with_existing_ancestor(path: &Path) -> PathBuf {
+    if let Ok(exact) = std::fs::canonicalize(path) {
+        return exact;
+    }
+    let mut tail = Vec::new();
+    let mut cursor = path;
+    while let Some(parent) = cursor.parent() {
+        if let Some(name) = cursor.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut resolved) = std::fs::canonicalize(parent) {
+            for component in tail.into_iter().rev() {
+                resolved.push(component);
+            }
+            return resolved;
+        }
+        cursor = parent;
+    }
+    path.to_path_buf()
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let norm = |p: &Path| {
+            p.to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .trim_end_matches(['\\', '/'])
+                .replace('/', "\\")
+                .to_ascii_lowercase()
+        };
+        let na = norm(a);
+        let nb = norm(b);
+        na == nb
+            || na
+                .strip_prefix(&nb)
+                .is_some_and(|rest| rest.starts_with('\\'))
+            || nb
+                .strip_prefix(&na)
+                .is_some_and(|rest| rest.starts_with('\\'))
+    }
+    #[cfg(not(windows))]
+    {
+        a.starts_with(b) || b.starts_with(a)
+    }
+}
+
+/// Verify that a user-supplied external working directory (`--workdir`) is an
+/// existing canonical directory completely disjoint from Awaken's owned
+/// sandbox root so Session disposal (`remove_root`) can NEVER delete user files.
+pub(crate) fn validate_external_workspace_disjoint(
+    sandbox_root: &Path,
+    external: &Path,
+) -> Result<PathBuf, awaken_provisioning_contract::SandboxError> {
+    if !external.is_absolute() {
+        return Err(awaken_provisioning_contract::SandboxError::invalid(
+            "external working directory must be an absolute path",
+        ));
+    }
+    let canonical_external = std::fs::canonicalize(external).map_err(|error| {
+        awaken_provisioning_contract::SandboxError::invalid(format!(
+            "external working directory {} is not accessible: {error}",
+            external.display()
+        ))
+    })?;
+    if !canonical_external.is_dir() {
+        return Err(awaken_provisioning_contract::SandboxError::invalid(
+            format!(
+                "external working directory {} is not a directory",
+                canonical_external.display()
+            ),
+        ));
+    }
+    let canonical_root = canonicalize_with_existing_ancestor(sandbox_root);
+    if paths_overlap(&canonical_external, &canonical_root) {
+        return Err(awaken_provisioning_contract::SandboxError::invalid(
+            format!(
+                "external working directory {} must not overlap sandbox state root {}",
+                canonical_external.display(),
+                canonical_root.display()
+            ),
+        ));
+    }
+    Ok(canonical_external)
+}
 pub use blob_cache::{BlobLru, WorkspaceBlobCache};
 pub(crate) use git_transport::{
     git_bytes, provision_repo_at, provision_repo_at_with_roots, push_repo_to_at, run_git,
@@ -1210,6 +1300,12 @@ impl IsolatedRoot {
 pub trait HandTool: Send + Sync {
     /// The tool id, matching the model-visible descriptor.
     fn id(&self) -> &str;
+    /// Whether the underlying typed tool deserializer accepts `arguments`
+    /// (for example via `#[serde(alias = ...)]` fields such as `path` for
+    /// `file_path`).
+    fn accepts_arguments(&self, _arguments: &serde_json::Value) -> bool {
+        false
+    }
     /// Execute the call, returning content or a tool-level error — never state.
     async fn run(&self, call: ToolCall) -> Result<HandOutput, ToolError>;
 }
@@ -1259,6 +1355,10 @@ impl HandTool for StateFreeHand {
         self.0.id()
     }
 
+    fn accepts_arguments(&self, arguments: &serde_json::Value) -> bool {
+        self.0.accepts_arguments(arguments)
+    }
+
     async fn run(&self, call: ToolCall) -> Result<HandOutput, ToolError> {
         let out = self.0.invoke(call).await?;
         Ok(HandOutput {
@@ -1283,6 +1383,10 @@ impl RawTool for HandToolAsRaw {
         ToolExecutionTarget::Sandbox
     }
 
+    fn accepts_arguments(&self, arguments: &serde_json::Value) -> bool {
+        self.0.accepts_arguments(arguments)
+    }
+
     async fn invoke(&self, call: ToolCall) -> Result<ToolOutput, ToolError> {
         let call_id = call.call_id.clone();
         let out = self.0.run(call).await?;
@@ -1299,26 +1403,83 @@ fn hand_tool_as_raw(tool: Arc<dyn HandTool>) -> Arc<dyn RawTool> {
     Arc::new(HandToolAsRaw(tool))
 }
 
+/// Physical host roots backing one rooted-Hand toolset.
+///
+/// Separates the default working directory from the logical `/workspace`,
+/// `/mnt`, and outputs roots so an explicit local `--workdir` binds both `.`
+/// and `/workspace` directly to the user directory while keeping `/mnt` and
+/// `/mnt/session/outputs` confined inside the Awaken-owned sandbox root.
+pub(crate) struct RootedHandLayout {
+    pub(crate) workdir: PathBuf,
+    pub(crate) workspace_projection: PathBuf,
+    pub(crate) mnt_projection: PathBuf,
+    pub(crate) host_outputs: PathBuf,
+}
+
+impl RootedHandLayout {
+    pub(crate) fn isolated(root: &IsolatedRoot, host_outputs: PathBuf) -> Self {
+        Self {
+            workdir: root.root().to_path_buf(),
+            workspace_projection: root.root().join("workspace"),
+            mnt_projection: root.root().join("mnt"),
+            host_outputs,
+        }
+    }
+
+    pub(crate) fn external_workspace(
+        sandbox_root: &IsolatedRoot,
+        external_workspace: PathBuf,
+        host_outputs: PathBuf,
+    ) -> Self {
+        Self {
+            workdir: external_workspace.clone(),
+            workspace_projection: external_workspace,
+            mnt_projection: sandbox_root.root().join("mnt"),
+            host_outputs,
+        }
+    }
+}
+
 /// The built-in hand tools, each jailed to `root`. Internal: the local provider's
 /// way to bind [`HandTool`]s to an environment; a distributed provider builds its
 /// own relay `HandTool`s instead.
+#[cfg(test)]
 pub(crate) fn rooted_hand_tools(
     root: IsolatedRoot,
     host_outputs: PathBuf,
     runtime_paths: RuntimePathEnv,
     deny_egress: bool,
 ) -> Vec<Arc<dyn HandTool>> {
-    let mut context = HandToolContext::new(root.root())
-        .with_path_projection("/workspace", root.root().join("workspace"))
-        .with_path_projection("/mnt", root.root().join("mnt"))
-        .with_path_projection("/outputs", &host_outputs)
-        .with_path_projection("outputs", &host_outputs)
+    rooted_hand_tools_with_layout(
+        RootedHandLayout::isolated(&root, host_outputs),
+        runtime_paths,
+        deny_egress,
+    )
+}
+
+pub(crate) fn rooted_hand_tools_with_layout(
+    layout: RootedHandLayout,
+    runtime_paths: RuntimePathEnv,
+    deny_egress: bool,
+) -> Vec<Arc<dyn HandTool>> {
+    let mut context = HandToolContext::new(&layout.workdir)
+        .with_path_projection(
+            awaken_provisioning_contract::WorkspaceLayout::ROOT,
+            &layout.workspace_projection,
+        )
+        .with_path_projection("/mnt", &layout.mnt_projection)
+        .with_path_projection(
+            awaken_provisioning_contract::WorkspaceLayout::OUTPUTS_ROOT,
+            &layout.host_outputs,
+        )
+        .with_path_projection("/outputs", &layout.host_outputs)
+        .with_path_projection("outputs", &layout.host_outputs)
         .with_bash_env(runtime_paths.bash_env());
     if deny_egress {
         context = match awaken_local_process::resolve_operator_launcher("bwrap") {
             Ok(launcher) => context.with_bash_launcher(
                 launcher,
-                workdir_shell::bwrap_persistent_bash(&root.root().to_string_lossy()),
+                workdir_shell::bwrap_persistent_bash(&layout.workdir.to_string_lossy()),
             ),
             Err(cause) => context.with_bash_launcher_failure(cause.to_string()),
         }
@@ -1417,6 +1578,7 @@ pub(crate) fn scan_skill_dir_at(
 /// `Runtime::with_tool` — the full capability surface the host composes (ADR-0035 D8),
 /// path-jailed to `root` with egress optionally denied. The pc-model counterpart of
 /// [`Environment::tools`]; the kernel sees a uniform `RawTool` set with no mount concept.
+#[cfg(test)]
 pub(crate) fn rooted_raw_tools(
     root: IsolatedRoot,
     host_outputs: PathBuf,
@@ -1424,6 +1586,17 @@ pub(crate) fn rooted_raw_tools(
     deny_egress: bool,
 ) -> Vec<Arc<dyn RawTool>> {
     rooted_hand_tools(root, host_outputs, runtime_paths, deny_egress)
+        .into_iter()
+        .map(hand_tool_as_raw)
+        .collect()
+}
+
+pub(crate) fn rooted_raw_tools_with_layout(
+    layout: RootedHandLayout,
+    runtime_paths: RuntimePathEnv,
+    deny_egress: bool,
+) -> Vec<Arc<dyn RawTool>> {
+    rooted_hand_tools_with_layout(layout, runtime_paths, deny_egress)
         .into_iter()
         .map(hand_tool_as_raw)
         .collect()

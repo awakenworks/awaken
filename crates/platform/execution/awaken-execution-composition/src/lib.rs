@@ -100,10 +100,16 @@ impl PreparedCheckpointStore {
     }
 }
 
-pub use container::{ContainerTierPolicy, build_container_environment_for_realization};
+pub use awaken_sandbox_local::{EMBEDDED_SANDBOX_ARG, SandboxCompanion};
+pub use container::{
+    ContainerTierPolicy, build_container_environment_for_realization,
+    probe_container_tier_readiness,
+};
 pub use local::{
-    local_tier_readiness, resolve_sandbox_tier, select_local_session_environment,
-    with_backend_owned_environment, with_workdir_fallback,
+    installed_namespace_companion, local_tier_readiness, probe_namespace_companion,
+    resolve_namespace_companion, resolve_sandbox_tier, select_local_session_environment,
+    select_local_session_environment_with_companion, with_backend_owned_environment,
+    with_workdir_fallback,
 };
 
 /// The one container-environment realization assembled from a deployment by
@@ -276,11 +282,13 @@ pub async fn with_session_environment_from_deployment(
     hand_factory: Option<Arc<dyn HandExecutorFactory>>,
     policy: &ContainerTierPolicy,
 ) -> Result<SessionExecutorBuilder, String> {
-    with_session_environment_from_deployment_at(
+    let prepared_checkpoint_store = PreparedCheckpointStore::open_from_deployment(deployment)?;
+    with_prepared_session_environment_with_companion(
         host,
         deployment,
+        prepared_checkpoint_store,
         hand_factory,
-        local::installed_namespace_hand_path(),
+        None,
         policy,
     )
     .await
@@ -297,12 +305,12 @@ pub async fn with_prepared_session_environment(
     hand_factory: Option<Arc<dyn HandExecutorFactory>>,
     policy: &ContainerTierPolicy,
 ) -> Result<SessionExecutorBuilder, String> {
-    with_prepared_session_environment_at(
+    with_prepared_session_environment_with_companion(
         host,
         deployment,
         prepared_checkpoint_store,
         hand_factory,
-        local::installed_namespace_hand_path(),
+        None,
         policy,
     )
     .await
@@ -320,23 +328,23 @@ pub async fn with_session_environment_from_deployment_at(
     policy: &ContainerTierPolicy,
 ) -> Result<SessionExecutorBuilder, String> {
     let prepared_checkpoint_store = PreparedCheckpointStore::open_from_deployment(deployment)?;
-    with_prepared_session_environment_at(
+    with_prepared_session_environment_with_companion(
         host,
         deployment,
         prepared_checkpoint_store,
         hand_factory,
-        namespace_hand_path,
+        Some(SandboxCompanion::standalone(namespace_hand_path)),
         policy,
     )
     .await
 }
 
-async fn with_prepared_session_environment_at(
+async fn with_prepared_session_environment_with_companion(
     host: SessionExecutorBuilder,
     deployment: &DeploymentConfig,
     prepared_checkpoint_store: PreparedCheckpointStore,
     hand_factory: Option<Arc<dyn HandExecutorFactory>>,
-    namespace_hand_path: std::path::PathBuf,
+    namespace_companion: Option<SandboxCompanion>,
     policy: &ContainerTierPolicy,
 ) -> Result<SessionExecutorBuilder, String> {
     // One process owner for both warm and rebuilt Session MCP projections.
@@ -352,9 +360,13 @@ async fn with_prepared_session_environment_at(
         host.with_mcp_process_support(Arc::new(awaken_run_executor_acp::Supervisor), discovery);
     let host =
         install_container_environment(host, deployment, hand_factory.clone(), policy).await?;
-    let host =
-        select_local_session_environment(host, deployment, hand_factory, namespace_hand_path)
-            .await?;
+    let host = select_local_session_environment_with_companion(
+        host,
+        deployment,
+        hand_factory,
+        namespace_companion,
+    )
+    .await?;
     let host = prepared_checkpoint_store.install_into(host);
     Ok(if deployment.acp.is_some() {
         with_backend_owned_environment(host, deployment)

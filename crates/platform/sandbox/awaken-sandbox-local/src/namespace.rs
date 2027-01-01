@@ -44,10 +44,10 @@ use control::{
 };
 #[cfg(target_os = "linux")]
 pub(crate) use process::attach_syscall_profile as attach_workload_syscall_profile;
-use seatbelt::projected_runtime_roots_for_command;
 pub use seatbelt::sandbox_exec_argv;
 #[cfg(all(test, unix))]
 use seatbelt::{is_projectable_runtime_root, projected_runtime_roots};
+use seatbelt::{projected_runtime_roots_for_command, single_file_executable_mount};
 pub use warm_pool::{WarmNamespacePool, WarmNamespacePoolConfig};
 
 /// Probe the actual launch profile, not only the presence of a user namespace.
@@ -384,10 +384,20 @@ pub fn bubblewrap_argv(input: &RenderInput) -> Vec<String> {
     // roots above (NVM, ~/.local/bin, etc.). Expose only those explicitly
     // allowlisted PATH roots read-only. NVM's bin entries symlink into the
     // sibling lib tree, so bind the complete version root.
-    for root in projected_runtime_roots_for_command(input.env, input.argv) {
+    let runtime_roots = projected_runtime_roots_for_command(input.env, input.argv);
+    for root in &runtime_roots {
         a.push(s("--ro-bind-try"));
         a.push(root.clone());
-        a.push(root);
+        a.push(root.clone());
+    }
+    // Single-binary self-reexec (e.g. `~/awaken` or `/tmp/awaken`): when the
+    // executable's parent directory is not a projectable runtime root, expose
+    // ONLY that exact file read-only without exposing sibling host files.
+    if let Some(executable) = single_file_executable_mount(input.argv, &runtime_roots) {
+        let path = executable.to_string_lossy().into_owned();
+        a.push(s("--ro-bind-try"));
+        a.push(path.clone());
+        a.push(path);
     }
     a.push(s("--bind"));
     a.push(input.host_workspace.to_string_lossy().into_owned());
@@ -436,6 +446,9 @@ pub struct NamespaceProvider {
     allowed_local_repository_roots: Arc<[PathBuf]>,
     /// Optional pre-warmed Bubblewrap sandbox pool implementing `SandboxCapacity`.
     warm_pool: Option<Arc<WarmNamespacePool>>,
+    /// Optional user-selected external host directory (`--workdir`) bound as
+    /// `/workspace`. Never created inside or deleted with the sandbox root.
+    external_workspace: Option<PathBuf>,
 }
 
 impl NamespaceProvider {
@@ -463,6 +476,31 @@ impl NamespaceProvider {
             abandoned: Arc::default(),
             allowed_local_repository_roots: Arc::from([]),
             warm_pool: None,
+            external_workspace: None,
+        }
+    }
+
+    /// Bind a user-selected host directory directly as `/workspace` inside the
+    /// Namespace sandbox. Awaken-owned state stays under `self.base` and
+    /// disposal NEVER deletes the external workspace.
+    #[must_use]
+    pub fn with_external_workspace(mut self, path: impl Into<PathBuf>) -> Self {
+        self.external_workspace = Some(path.into());
+        self
+    }
+
+    /// The configured external working directory, if any.
+    #[must_use]
+    pub fn external_workspace(&self) -> Option<&std::path::Path> {
+        self.external_workspace.as_deref()
+    }
+
+    fn resolve_host_workspace(&self, root: &IsolatedRoot) -> Result<PathBuf, pc::SandboxError> {
+        match &self.external_workspace {
+            Some(external) => crate::validate_external_workspace_disjoint(root.root(), external),
+            None => root
+                .resolve(pc::WorkspaceLayout::ROOT)
+                .map_err(pc::SandboxError::from),
         }
     }
 
@@ -834,9 +872,7 @@ impl NamespaceProvider {
                 ));
             }
             let root = IsolatedRoot::new(canonical_root);
-            let host_workspace = root
-                .resolve(pc::WorkspaceLayout::ROOT)
-                .map_err(pc::SandboxError::from)?;
+            let host_workspace = self.resolve_host_workspace(&root)?;
             let host_outputs = root
                 .resolve(&spec.outputs_path)
                 .map_err(pc::SandboxError::from)?;
@@ -944,9 +980,7 @@ impl NamespaceProvider {
                 ));
             }
             let root = IsolatedRoot::new(canonical_root);
-            let host_workspace = root
-                .resolve(pc::WorkspaceLayout::ROOT)
-                .map_err(pc::SandboxError::from)?;
+            let host_workspace = self.resolve_host_workspace(&root)?;
             let secret_paths = spec
                 .mounts
                 .iter()
@@ -959,6 +993,7 @@ impl NamespaceProvider {
             let mut prewarmed_hand = None;
             let mut dirs_from_warm_pool = false;
             if source_handle.is_none()
+                && self.external_workspace.is_none()
                 && let Some(pool) = self.warm_pool.as_ref()
                 && warm_pool::poolable_namespace_shape(spec).is_some()
             {
@@ -1001,14 +1036,16 @@ impl NamespaceProvider {
                 }
             }
             if !dirs_from_warm_pool {
-                realization_guard.with_mutation(|| {
-                    awaken_fs_durability::create_relative_directory_all(
-                        root.root(),
-                        raw_identity,
-                        std::path::Path::new(pc::WorkspaceLayout::ROOT.trim_start_matches('/')),
-                    )
-                    .map_err(|error| pc::SandboxError::backend("create_sandbox_inner", error))
-                })?;
+                if self.external_workspace.is_none() {
+                    realization_guard.with_mutation(|| {
+                        awaken_fs_durability::create_relative_directory_all(
+                            root.root(),
+                            raw_identity,
+                            std::path::Path::new(pc::WorkspaceLayout::ROOT.trim_start_matches('/')),
+                        )
+                        .map_err(|error| pc::SandboxError::backend("create_sandbox_inner", error))
+                    })?;
+                }
                 realization_guard.with_mutation(|| {
                     awaken_fs_durability::create_relative_directory_all(
                         root.root(),
@@ -1244,9 +1281,7 @@ impl NamespaceProvider {
             Err(_) => raw_root.clone(),
         };
         let root = IsolatedRoot::new(canonical_root);
-        let host_workspace = root
-            .resolve(pc::WorkspaceLayout::ROOT)
-            .map_err(pc::SandboxError::from)?;
+        let host_workspace = self.resolve_host_workspace(&root)?;
         let host_outputs = root
             .resolve(&outputs_path)
             .map_err(pc::SandboxError::from)?;
@@ -1394,9 +1429,7 @@ impl NamespaceProvider {
             ));
         }
         let root = IsolatedRoot::new(canonical_root);
-        let host_workspace = root
-            .resolve(pc::WorkspaceLayout::ROOT)
-            .map_err(pc::SandboxError::from)?;
+        let host_workspace = self.resolve_host_workspace(&root)?;
         let host_outputs = root
             .resolve(&outputs_path)
             .map_err(pc::SandboxError::from)?;

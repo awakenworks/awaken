@@ -292,6 +292,25 @@ impl awaken_session_execution_contract::SessionAgentCoordination for RecordingSe
         Ok(())
     }
 
+    async fn list_session_child_threads(
+        &self,
+        _session_id: &awaken_session_types::SessionId,
+        _include_archived: bool,
+    ) -> Result<
+        Vec<awaken_session_execution_contract::SessionChildThreadSummary>,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        Ok(Vec::new())
+    }
+
+    async fn archive_session_thread(
+        &self,
+        _session_id: &awaken_session_types::SessionId,
+        _child_thread_id: &ThreadId,
+    ) -> Result<(), awaken_runtime_contract::runs::RunError> {
+        Ok(())
+    }
+
     async fn reply_session_thread_tool(
         &self,
         _command: awaken_session_contract::SessionThreadToolReplyCommand,

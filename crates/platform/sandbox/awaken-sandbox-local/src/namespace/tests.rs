@@ -1929,3 +1929,74 @@ async fn pre_go_gate_cancelled_future_and_nonempty_runtime_roots_preserve_invari
         "C4 projected runtime root readable inside bwrap"
     );
 }
+
+#[test]
+fn bwrap_and_seatbelt_render_standalone_and_embedded_companion_argv_and_mounts() {
+    let ws = PathBuf::from("/host/user-project");
+    let out = PathBuf::from("/host/state/outputs");
+
+    let standalone = crate::SandboxCompanion::standalone("/opt/awaken/bin/awaken-sandbox");
+    let embedded_opt = crate::SandboxCompanion::self_reexec("/opt/awaken/bin/awaken");
+    let embedded_tmp = crate::SandboxCompanion::self_reexec("/tmp/awaken");
+
+    for (companion, expect_single_file_mount) in [
+        (&standalone, false),
+        (&embedded_opt, false),
+        (&embedded_tmp, true),
+    ] {
+        let argv = companion.role_argv(
+            "hand",
+            ["--stdio".into(), "--mount-root".into(), "/mnt".into()],
+        );
+        let rendered_input = RenderInput {
+            host_workspace: &ws,
+            host_outputs: &out,
+            outputs_path: pc::WorkspaceLayout::OUTPUTS_ROOT,
+            mounts: &[],
+            env: &[],
+            network: &pc::NetworkPolicy::None,
+            cwd: pc::WorkspaceLayout::ROOT,
+            argv: &argv,
+        };
+
+        let bwrap = bubblewrap_argv(&rendered_input);
+        let tail_start = bwrap.iter().position(|a| a == "--").unwrap() + 1;
+        assert_eq!(&bwrap[tail_start..], argv.as_slice());
+        assert!(
+            bwrap
+                .windows(3)
+                .any(|w| w == ["--bind", "/host/user-project", "/workspace"]),
+            "bwrap must bind user workspace to /workspace"
+        );
+        if expect_single_file_mount {
+            assert!(
+                bwrap
+                    .windows(3)
+                    .any(|w| w == ["--ro-bind-try", "/tmp/awaken", "/tmp/awaken"]),
+                "single-file executable outside runtime roots must be ro-bound alone: {bwrap:?}"
+            );
+            assert!(
+                !bwrap
+                    .windows(3)
+                    .any(|w| w == ["--ro-bind-try", "/tmp", "/tmp"]),
+                "parent /tmp must NOT be exposed"
+            );
+        }
+
+        let seatbelt = sandbox_exec_argv(&rendered_input);
+        let sb_tail = seatbelt.iter().position(|a| a == "--").unwrap() + 1;
+        assert_eq!(&seatbelt[sb_tail..], argv.as_slice());
+        let profile = &seatbelt[2];
+        assert!(profile.contains("/host/user-project"));
+        if expect_single_file_mount {
+            assert!(
+                profile.contains("(allow file-read* (literal \"/tmp/awaken\"))"),
+                "Seatbelt must grant exact literal read for single binary: {profile}"
+            );
+            assert!(
+                !profile.contains("(subpath \"/tmp\")"),
+                "Seatbelt must NOT expose parent /tmp"
+            );
+        }
+    }
+}

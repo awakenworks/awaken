@@ -176,7 +176,10 @@ pub(super) fn execute_tool_search(
         input.max_results,
     );
     if matches.is_empty() {
-        return ToolOutput::ok(&call.call_id, "No deferred tools matched the query.");
+        return ToolOutput::ok(
+            &call.call_id,
+            "No deferred tools matched the query. Do not retry synonymous tool_search queries for an unavailable capability; report the missing capability directly.",
+        );
     }
     for found in &matches {
         discovery.reveal(&found.canonical_id, found.descriptor.content_hash());
@@ -625,6 +628,52 @@ pub(crate) enum ToolExecutorOutcome {
     Polled(ToolTaskPoll),
 }
 
+#[inline(never)]
+fn prepare_validated_tool_call(
+    runtime: &Runtime,
+    env: &ResolvedExecutionEnv,
+    resolved: &ResolvedRun,
+    context: &RuntimeRunContext,
+    call: &ToolCall,
+) -> std::result::Result<Option<Box<ToolCall>>, ToolError> {
+    let Some(descriptor) = executable_tool_descriptors(&resolved.spec, &env.dynamic_descriptors())
+        .into_iter()
+        .find(|tool| tool.id == call.tool_id)
+    else {
+        return Ok(None);
+    };
+    let normalized_args =
+        super::tool_arg_validation::normalize_tool_arguments(&descriptor, &call.arguments);
+    if let Err(message) =
+        super::tool_arg_validation::validate_tool_arguments(&descriptor, normalized_args.as_ref())
+    {
+        let local = LocalToolExecutor {
+            runtime,
+            env: Some(env),
+        };
+        let routed = local.routed_executor(context, &call.tool_id);
+        let accepted_by_typed_tool = routed
+            .accepts_arguments(&call.tool_id, normalized_args.as_ref())
+            || runtime
+                .tools
+                .get(&call.tool_id)
+                .cloned()
+                .or_else(|| env.dynamic_tool(&call.tool_id))
+                .is_some_and(|tool| tool.accepts_arguments(normalized_args.as_ref()));
+        if !accepted_by_typed_tool {
+            return Err(ToolError::InvalidArguments(message));
+        }
+    }
+    Ok(match normalized_args {
+        std::borrow::Cow::Borrowed(_) => None,
+        std::borrow::Cow::Owned(arguments) => Some(Box::new(ToolCall {
+            call_id: call.call_id.clone(),
+            tool_id: call.tool_id.clone(),
+            arguments,
+        })),
+    })
+}
+
 // Keeping every execution coordinate explicit here makes this the one invoke,
 // start, poll, and cancel confluence; an argument-wrapper type would duplicate
 // RuntimeRunContext and ToolExecutionOrigin solely to appease this lint.
@@ -658,6 +707,17 @@ async fn execute_tool_action(
             "mcp_tool_schema_changed: MCP tool definitions were refreshed. This call was not sent. Choose a tool and generate arguments using the current definitions.".into(),
         )));
     }
+    let normalized_call = if matches!(&action, ToolExecutorAction::Invoke)
+        && let Some((env, resolved)) = env.zip(resolved)
+    {
+        match prepare_validated_tool_call(runtime, env, resolved, context, call) {
+            Ok(normalized) => normalized,
+            Err(error) => return Ok(Err(error)),
+        }
+    } else {
+        None
+    };
+    let call = normalized_call.as_deref().unwrap_or(call);
     let local = LocalToolExecutor { runtime, env };
     let executor = local.routed_executor(context, &call.tool_id);
     let _admission = match context.tool_execution_admission.as_ref() {
@@ -839,7 +899,7 @@ pub(crate) async fn execute_tool(
     let span = tracing::Span::current();
     let (output, error_type) = match cancellable_tool_phase(
         context,
-        execute_tool_action(
+        Box::pin(execute_tool_action(
             runtime,
             env,
             resolved,
@@ -848,7 +908,7 @@ pub(crate) async fn execute_tool(
             origin,
             state,
             ToolExecutorAction::Invoke,
-        ),
+        )),
     )
     .await??
     {
@@ -901,7 +961,7 @@ pub(crate) async fn execute_detached_tool_action(
     state: &Store,
     action: DetachedToolAction<'_>,
 ) -> Result<std::result::Result<ToolExecutorOutcome, ToolError>> {
-    execute_tool_action(
+    Box::pin(execute_tool_action(
         runtime,
         Some(env),
         Some(resolved),
@@ -910,7 +970,7 @@ pub(crate) async fn execute_detached_tool_action(
         origin,
         state,
         ToolExecutorAction::Detached(action),
-    )
+    ))
     .await
 }
 
@@ -1080,6 +1140,11 @@ impl ToolExecutor for LocalToolExecutor<'_> {
     fn concurrency(&self, tool_id: &str, arguments: &serde_json::Value) -> ToolConcurrency {
         self.tool(tool_id)
             .map_or_else(ToolConcurrency::default, |tool| tool.concurrency(arguments))
+    }
+
+    fn accepts_arguments(&self, tool_id: &str, arguments: &serde_json::Value) -> bool {
+        self.tool(tool_id)
+            .is_some_and(|tool| tool.accepts_arguments(arguments))
     }
 
     async fn invoke(&self, call: &ToolCall) -> std::result::Result<ToolOutput, ToolError> {

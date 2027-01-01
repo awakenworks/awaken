@@ -6846,3 +6846,103 @@ fn native_only_lazy_provisioning_decision_table() {
         );
     }
 }
+
+#[tokio::test]
+async fn session_coordination_lists_and_archives_child_threads_excluding_advisors_and_rejecting_foreign_targets()
+ {
+    use awaken_session_execution_contract::{
+        CoordinatedThreadLink, CoordinatedThreadTarget, SessionAgentCoordination as _,
+        SessionChildThreadStatus,
+    };
+
+    let session_id = SessionId::from("coord-child-lifecycle");
+    let repo = authority_repository("coord-child-lifecycle").await;
+    create(repo.as_ref(), coordinated_session(session_id.as_str())).await;
+    let runtime = Arc::new(RecordingAgentAdmissionRuntime::new([]));
+
+    let active_child = ThreadId("sthr_active_agent".into());
+    let archived_child = ThreadId("sthr_archived_agent".into());
+    let advisor_child = ThreadId("sthr_advisor_1".into());
+
+    runtime.commit_link(CoordinatedThreadLink {
+        session_id: session_id.clone(),
+        thread_id: active_child.clone(),
+        target: CoordinatedThreadTarget::Agent {
+            agent_id: "auditor".into(),
+        },
+        created_by_operation_id: "op-active".into(),
+        latest_run_id: Some(RunId("run-active".into())),
+    });
+    runtime.commit_link(CoordinatedThreadLink {
+        session_id: session_id.clone(),
+        thread_id: archived_child.clone(),
+        target: CoordinatedThreadTarget::Agent {
+            agent_id: "reviewer".into(),
+        },
+        created_by_operation_id: "op-archived".into(),
+        latest_run_id: Some(RunId("run-archived".into())),
+    });
+    runtime.archive_thread(session_id.as_str(), &archived_child);
+    runtime.commit_link(CoordinatedThreadLink {
+        session_id: session_id.clone(),
+        thread_id: advisor_child.clone(),
+        target: CoordinatedThreadTarget::Advisor {
+            model: "advisor-model".into(),
+        },
+        created_by_operation_id: "op-advisor".into(),
+        latest_run_id: Some(RunId("run-advisor".into())),
+    });
+
+    let app = configured_admission_application(repo, runtime.clone());
+
+    // include_archived=false returns only active Agent threads (never Advisors or Archived).
+    let active_only = app
+        .coordination
+        .list_session_child_threads(&session_id, false)
+        .await
+        .expect("list active child threads");
+    assert_eq!(active_only.len(), 1);
+    assert_eq!(active_only[0].thread_id, active_child);
+    assert_eq!(active_only[0].agent_id, "auditor");
+    assert_eq!(active_only[0].status, SessionChildThreadStatus::Active);
+
+    // include_archived=true returns both active and archived Agent threads, still excluding Advisors.
+    let all_agents = app
+        .coordination
+        .list_session_child_threads(&session_id, true)
+        .await
+        .expect("list all child threads");
+    assert_eq!(all_agents.len(), 2);
+    assert!(all_agents.iter().all(|t| t.thread_id != advisor_child));
+    assert!(all_agents.iter().any(|t| {
+        t.thread_id == archived_child && t.status == SessionChildThreadStatus::Archived
+    }));
+
+    // Archiving primary session or unknown/foreign thread fails closed with BadRequest.
+    for invalid in [
+        ThreadId(session_id.as_str().to_owned()),
+        ThreadId("sthr_unknown".into()),
+    ] {
+        let err = app
+            .coordination
+            .archive_session_thread(&session_id, &invalid)
+            .await
+            .expect_err("invalid archive target must fail closed");
+        assert_eq!(
+            err.kind,
+            awaken_runtime_contract::runs::RunErrorKind::BadRequest
+        );
+    }
+
+    // Valid child archives cleanly and immediately disappears from active listing.
+    app.coordination
+        .archive_session_thread(&session_id, &active_child)
+        .await
+        .expect("archive active child thread");
+    let remaining_active = app
+        .coordination
+        .list_session_child_threads(&session_id, false)
+        .await
+        .expect("list remaining active threads");
+    assert!(remaining_active.is_empty());
+}

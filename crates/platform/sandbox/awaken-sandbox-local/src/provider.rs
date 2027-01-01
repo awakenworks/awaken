@@ -34,8 +34,8 @@ use awaken_tool_contract::tool::RawTool;
 use crate::FilesystemHandleCodec as _;
 use crate::read_only_tree::materialize_read_only_tree_at;
 use crate::{
-    DiscoveredSkillFile, IsolatedRoot, list_files_at, provision_repo_at_with_roots,
-    push_repo_to_at, rooted_raw_tools, scan_skill_dir_at,
+    DiscoveredSkillFile, IsolatedRoot, RootedHandLayout, list_files_at,
+    provision_repo_at_with_roots, push_repo_to_at, rooted_raw_tools_with_layout, scan_skill_dir_at,
 };
 use awaken_resource_contract::content_id;
 
@@ -135,6 +135,9 @@ pub struct LocalProvider {
     memory_mounts: crate::MemoryMountRegistry,
     /// Roots named by a creation claim that was dropped before it settled.
     abandoned: Arc<crate::AbandonedRealizations>,
+    /// Optional user-selected external host directory (`--workdir`). Never
+    /// created inside or deleted with the Awaken-owned sandbox root.
+    external_workspace: Option<PathBuf>,
 }
 
 impl LocalProvider {
@@ -152,7 +155,23 @@ impl LocalProvider {
             memory_mounter: Arc::new(awaken_sync::LeafRwLock::new(None)),
             memory_mounts: crate::MemoryMountRegistry::default(),
             abandoned: Arc::default(),
+            external_workspace: None,
         }
+    }
+
+    /// Execute tools directly in a user-selected host directory (`--workdir`)
+    /// while keeping Awaken-owned markers, mounts, and outputs inside `base`.
+    /// Disposal NEVER deletes the external workspace.
+    #[must_use]
+    pub fn with_external_workspace(mut self, path: impl Into<PathBuf>) -> Self {
+        self.external_workspace = Some(path.into());
+        self
+    }
+
+    /// The configured external working directory, if any.
+    #[must_use]
+    pub fn external_workspace(&self) -> Option<&std::path::Path> {
+        self.external_workspace.as_deref()
     }
 
     /// Every sandbox root a cancelled creation left behind on this provider,
@@ -404,6 +423,7 @@ impl LocalProvider {
             memory_mounter: Arc::clone(&self.memory_mounter),
             memory_mounts: self.memory_mounts.clone(),
             abandoned: Arc::clone(&self.abandoned),
+            external_workspace: self.external_workspace.clone(),
         }
     }
 
@@ -491,6 +511,12 @@ impl LocalProvider {
         }
 
         let mut sandbox = self.build(&spec.scope, &spec.outputs_path);
+        if let Some(external) = &self.external_workspace {
+            sandbox.external_workspace = Some(crate::validate_external_workspace_disjoint(
+                sandbox.root.root(),
+                external,
+            )?);
+        }
         let realization_fingerprint = pc::SandboxRealizationFingerprint::from_spec(spec);
         if let Some((request, _)) = restore {
             sandbox.continuation_excluded_paths = request
@@ -1210,6 +1236,7 @@ impl LocalProvider {
             terminal_removal: tokio::sync::Mutex::new(None),
             owned_paths: awaken_sync::LeafLock::new(Vec::new()),
             adopted_handle,
+            external_workspace: self.external_workspace.clone(),
             #[cfg(target_os = "linux")]
             execution: std::sync::OnceLock::new(),
         }
@@ -1559,6 +1586,9 @@ pub struct LocalSandbox {
     /// Exact restore-bound handle retained only for the unpublished/restored
     /// physical target. Ordinary P/V2 handles remain derived from the marker.
     adopted_handle: Option<pc::SandboxHandle>,
+    /// Optional user-selected host working directory (`--workdir`). Outside
+    /// `self.root` so disposal never touches user files.
+    external_workspace: Option<PathBuf>,
     /// Selected before the first spawn. `Unsupervised` freezes the explicitly weaker
     /// path, so installing supervision later cannot overlook earlier children.
     #[cfg(target_os = "linux")]
@@ -1601,6 +1631,23 @@ impl LocalSandbox {
     /// Session tree even though the process itself was launched here.
     pub fn workspace_path(&self) -> &std::path::Path {
         self.root.root()
+    }
+
+    /// Optional user-selected external host working directory (`--workdir`).
+    #[must_use]
+    pub fn external_workspace(&self) -> Option<&std::path::Path> {
+        self.external_workspace.as_deref()
+    }
+
+    /// Host directory serving logical `/workspace` for Hand and rooted tools:
+    /// the explicit `--workdir` when configured, otherwise `<root>/workspace`.
+    #[must_use]
+    pub fn effective_workspace_dir(&self) -> PathBuf {
+        self.external_workspace.clone().unwrap_or_else(|| {
+            self.root
+                .root()
+                .join(pc::WorkspaceLayout::ROOT.trim_start_matches('/'))
+        })
     }
 
     /// Materialize a runtime-owned, read-only file tree below the sandbox root.
@@ -1741,13 +1788,16 @@ impl LocalSandbox {
             .root
             .resolve(&self.outputs_path)
             .expect("validated Sandbox outputs path");
-        rooted_raw_tools(
-            self.root.clone(),
-            outputs.clone(),
-            crate::RuntimePathEnv::new(
-                self.root.root().to_string_lossy().into_owned(),
-                outputs.to_string_lossy().into_owned(),
-            ),
+        let layout = match &self.external_workspace {
+            Some(external) => {
+                RootedHandLayout::external_workspace(&self.root, external.clone(), outputs.clone())
+            }
+            None => RootedHandLayout::isolated(&self.root, outputs.clone()),
+        };
+        let project_dir = layout.workdir.to_string_lossy().into_owned();
+        rooted_raw_tools_with_layout(
+            layout,
+            crate::RuntimePathEnv::new(project_dir, outputs.to_string_lossy().into_owned()),
             self.deny_egress,
         )
     }

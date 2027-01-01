@@ -178,6 +178,7 @@ awaken-tool-relay = { path = "crates/platform/sandbox/awaken-tool-relay" }
 awaken-file-store = { path = "crates/platform/resources/awaken-file-store" }
 awaken-resource-application = { path = "crates/platform/resources/awaken-resource-application" }
 awaken-resource-persistence = { path = "crates/platform/resources/awaken-resource-persistence" }
+awaken-sandbox = { path = "crates/apps/awaken-sandbox" }
 awaken-sandbox-local = { path = "crates/platform/sandbox/awaken-sandbox-local" }
 awaken-sandbox-memoryd = { path = "crates/platform/sandbox/awaken-sandbox-memoryd" }
 awaken-sandbox-container = { path = "crates/platform/sandbox/awaken-sandbox-container" }

@@ -479,7 +479,7 @@ fn hand_launch_environment(workdir: bool, host_path: Option<String>) -> Vec<pc::
 async fn launch_hand(
     launcher: Arc<SessionAgentLauncher>,
     factory: Arc<dyn HandExecutorFactory>,
-    hand_bin: String,
+    hand_companion: awaken_sandbox_local::SandboxCompanion,
     operation_scope: String,
     mode: HandMode,
 ) -> Result<HandBinding, pc::SandboxError> {
@@ -519,7 +519,7 @@ async fn launch_hand(
         });
     }
 
-    let mut argv = vec![hand_bin, "hand".into(), "--stdio".into()];
+    let mut argv = hand_companion.role_argv("hand", ["--stdio".into()]);
     if let SessionAgentLauncher::Workdir(sandbox) = launcher.as_ref() {
         // The same provider-resolved paths serve native file tools and ACP.
         // These are CLI argv, not shell interpolation or model-controlled roots.
@@ -532,8 +532,7 @@ async fn launch_hand(
                 .into_owned(),
             "--workspace-root".into(),
             sandbox
-                .workspace_path()
-                .join(pc::WorkspaceLayout::ROOT.trim_start_matches('/'))
+                .effective_workspace_dir()
                 .to_string_lossy()
                 .into_owned(),
         ]);
@@ -579,7 +578,8 @@ async fn launch_hand(
 pub struct SessionHandExecutor {
     launcher: Arc<SessionAgentLauncher>,
     factory: Arc<dyn HandExecutorFactory>,
-    hand_bin: String,
+    hand_companion: awaken_sandbox_local::SandboxCompanion,
+    hand_program: String,
     operation_scope: String,
     lifecycle: Arc<HandLifecycle>,
     projection_update: Mutex<()>,
@@ -598,26 +598,33 @@ impl SessionHandExecutor {
         self.launcher.execution_domain().await
     }
 
-    pub(super) fn workdir(
+    pub(super) fn workdir_companion(
         sandbox: Arc<LocalSandbox>,
         factory: Arc<dyn HandExecutorFactory>,
-        hand_bin: impl Into<String>,
+        hand_companion: awaken_sandbox_local::SandboxCompanion,
         idle_after: Duration,
     ) -> Self {
         Self::new(
             Arc::new(SessionAgentLauncher::Workdir(sandbox)),
             factory,
-            hand_bin.into(),
+            hand_companion,
             idle_after,
             awaken_session_environment_contract::ContainerHandResidency::AttachedExec,
             None,
         )
     }
+
     /// Exact in-sandbox execution binary selected by deployment configuration.
     /// Internal container effects must reuse this path so custom images have
     /// one capability contract instead of a second hard-coded binary location.
     pub(super) fn binary_path(&self) -> &str {
-        &self.hand_bin
+        &self.hand_program
+    }
+
+    /// Fixed leading arguments placed before the helper role name (`[]` for a
+    /// standalone `awaken-sandbox`, `["__sandbox"]` for embedded `awaken`).
+    pub(super) fn prefix_args(&self) -> &[String] {
+        self.hand_companion.prefix_args()
     }
 
     #[cfg(test)]
@@ -633,10 +640,10 @@ impl SessionHandExecutor {
         self.lifecycle.availability() == HandAvailability::ProjectionUpdate
     }
 
-    pub(super) fn namespace(
+    pub(super) fn namespace_companion(
         sandbox: Arc<NamespaceSandbox>,
         factory: Arc<dyn HandExecutorFactory>,
-        hand_bin: impl Into<String>,
+        hand_companion: awaken_sandbox_local::SandboxCompanion,
         idle_after: Duration,
     ) -> Self {
         // Namespace adoption must rebuild its bind layout from the frozen Session
@@ -645,7 +652,7 @@ impl SessionHandExecutor {
         Self::new(
             Arc::new(SessionAgentLauncher::Namespace(sandbox)),
             factory,
-            hand_bin.into(),
+            hand_companion,
             idle_after,
             awaken_session_environment_contract::ContainerHandResidency::AttachedExec,
             None,
@@ -663,11 +670,11 @@ impl SessionHandExecutor {
         let launcher = Arc::new(SessionAgentLauncher::Container {
             sandbox: sandbox.clone(),
         });
-        let hand_bin = hand_bin.into();
+        let hand_companion = awaken_sandbox_local::SandboxCompanion::standalone(hand_bin.into());
         Self::new(
             launcher,
             factory,
-            hand_bin,
+            hand_companion,
             idle_after,
             residency,
             Some((sandbox, skills)),
@@ -677,7 +684,7 @@ impl SessionHandExecutor {
     fn new(
         launcher: Arc<SessionAgentLauncher>,
         factory: Arc<dyn HandExecutorFactory>,
-        hand_bin: String,
+        hand_companion: awaken_sandbox_local::SandboxCompanion,
         idle_after: Duration,
         residency: awaken_session_environment_contract::ContainerHandResidency,
         container_skills: Option<(
@@ -687,11 +694,13 @@ impl SessionHandExecutor {
     ) -> Self {
         let operation_scope = launcher.operation_scope();
         let mode = residency;
+        let hand_program = hand_companion.program_string();
         let (activity, observed_activity) = tokio::sync::watch::channel(0);
         let executor = Self {
             launcher,
             factory,
-            hand_bin,
+            hand_companion,
+            hand_program,
             operation_scope,
             lifecycle: Arc::new(HandLifecycle {
                 binding: Mutex::new(HandBindingState::Vacant),
@@ -718,12 +727,13 @@ impl SessionHandExecutor {
     fn start_owned_launch(&self) {
         let launcher = self.launcher.clone();
         let factory = self.factory.clone();
-        let hand_bin = self.hand_bin.clone();
+        let hand_companion = self.hand_companion.clone();
         let operation_scope = self.operation_scope.clone();
         let mode = self.mode;
         let lifecycle = self.lifecycle.clone();
         tokio::spawn(async move {
-            let result = launch_hand(launcher, factory, hand_bin, operation_scope, mode).await;
+            let result =
+                launch_hand(launcher, factory, hand_companion, operation_scope, mode).await;
             let mut state = lifecycle.binding.lock().await;
             match result {
                 Ok(binding) => {
@@ -1007,6 +1017,10 @@ impl ToolExecutor for SessionHandExecutor {
 
     fn recovery_capability(&self, _tool_id: &str) -> ToolRecoveryCapability {
         self.mode.recovery_capability()
+    }
+
+    fn accepts_arguments(&self, tool_id: &str, arguments: &serde_json::Value) -> bool {
+        awaken_ext_builtin_tools::hand_tool_accepts_arguments(tool_id, arguments)
     }
 
     async fn invoke(&self, call: &ToolCall) -> Result<ToolOutput, ToolError> {

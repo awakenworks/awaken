@@ -10,6 +10,9 @@ pub struct ServiceArgs {
     pub no_browser: bool,
     pub identity_mode: Option<awaken_control::ManagementIdentityMode>,
     pub cloud_models: Option<crate::config::CloudModelMode>,
+    pub sandbox: Option<awaken_deployment_config::SandboxTier>,
+    pub workdir: Option<std::path::PathBuf>,
+    pub container_image: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -46,10 +49,16 @@ pub enum Command {
     Config {
         json: bool,
         config_path: Option<std::path::PathBuf>,
+        sandbox: Option<awaken_deployment_config::SandboxTier>,
+        workdir: Option<std::path::PathBuf>,
+        container_image: Option<String>,
     },
     Doctor {
         json: bool,
         config_path: Option<std::path::PathBuf>,
+        sandbox: Option<awaken_deployment_config::SandboxTier>,
+        workdir: Option<std::path::PathBuf>,
+        container_image: Option<String>,
     },
     DoctorAcp {
         json: bool,
@@ -169,17 +178,39 @@ fn parse_doctor_args(args: &[String]) -> Result<Command, String> {
             .cloned()
             .collect();
         return parse_config_args(&remaining).map(|command| match command {
-            Command::Config { json, config_path } => Command::DoctorAcp {
+            Command::Config {
+                json,
+                config_path,
+                sandbox: None,
+                workdir: None,
+                container_image: None,
+            } => Ok(Command::DoctorAcp {
                 json,
                 probe,
                 config_path,
-            },
-            Command::Help => Command::Help,
+            }),
+            Command::Config { .. } => Err(
+                "--sandbox, --no-sandbox, --workdir, and --container-image are not accepted by `doctor acp`"
+                    .into(),
+            ),
+            Command::Help => Ok(Command::Help),
             _ => unreachable!("config parser returns only Config or Help"),
-        });
+        })?;
     }
     parse_config_args(args).map(|command| match command {
-        Command::Config { json, config_path } => Command::Doctor { json, config_path },
+        Command::Config {
+            json,
+            config_path,
+            sandbox,
+            workdir,
+            container_image,
+        } => Command::Doctor {
+            json,
+            config_path,
+            sandbox,
+            workdir,
+            container_image,
+        },
         Command::Help => Command::Help,
         _ => unreachable!("config parser returns only Config or Help"),
     })
@@ -187,10 +218,51 @@ fn parse_doctor_args(args: &[String]) -> Result<Command, String> {
 
 fn parse_service_args(args: &[String]) -> Result<ServiceArgs, String> {
     let mut parsed = ServiceArgs::default();
+    let mut explicit_sandbox: Option<awaken_deployment_config::SandboxTier> = None;
+    let mut no_sandbox = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "--no-browser" => parsed.no_browser = true,
+            "--no-sandbox" => {
+                no_sandbox = true;
+            }
+            "--sandbox" => {
+                index += 1;
+                let tier = parse_sandbox_tier(args.get(index).map(String::as_str))?;
+                apply_explicit_sandbox(&mut explicit_sandbox, tier)?;
+            }
+            value if value.starts_with("--sandbox=") => {
+                let tier = parse_sandbox_tier(Some(&value[10..]))?;
+                apply_explicit_sandbox(&mut explicit_sandbox, tier)?;
+            }
+            "--workdir" => {
+                index += 1;
+                let path = parse_path(args.get(index).map(String::as_str), "--workdir")?;
+                if parsed.workdir.replace(path).is_some() {
+                    return Err("duplicate option --workdir".to_owned());
+                }
+            }
+            value if value.starts_with("--workdir=") => {
+                let path = parse_path(Some(&value[10..]), "--workdir")?;
+                if parsed.workdir.replace(path).is_some() {
+                    return Err("duplicate option --workdir".to_owned());
+                }
+            }
+            "--container-image" => {
+                index += 1;
+                let image =
+                    parse_exact_value(args.get(index).map(String::as_str), "--container-image")?;
+                if parsed.container_image.replace(image).is_some() {
+                    return Err("duplicate option --container-image".to_owned());
+                }
+            }
+            value if value.starts_with("--container-image=") => {
+                let image = parse_exact_value(Some(&value[18..]), "--container-image")?;
+                if parsed.container_image.replace(image).is_some() {
+                    return Err("duplicate option --container-image".to_owned());
+                }
+            }
             "--identity-mode" => {
                 index += 1;
                 parsed.identity_mode =
@@ -236,6 +308,7 @@ fn parse_service_args(args: &[String]) -> Result<ServiceArgs, String> {
         }
         index += 1;
     }
+    parsed.sandbox = resolve_cli_sandbox_flags(explicit_sandbox, no_sandbox)?;
     Ok(parsed)
 }
 
@@ -245,10 +318,53 @@ fn parse_config_args(args: &[String]) -> Result<Command, String> {
     }
     let mut json = false;
     let mut config_path = None;
+    let mut explicit_sandbox: Option<awaken_deployment_config::SandboxTier> = None;
+    let mut no_sandbox = false;
+    let mut workdir = None;
+    let mut container_image = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
             "--json" => json = true,
+            "--no-sandbox" => {
+                no_sandbox = true;
+            }
+            "--sandbox" => {
+                index += 1;
+                let tier = parse_sandbox_tier(args.get(index).map(String::as_str))?;
+                apply_explicit_sandbox(&mut explicit_sandbox, tier)?;
+            }
+            value if value.starts_with("--sandbox=") => {
+                let tier = parse_sandbox_tier(Some(&value[10..]))?;
+                apply_explicit_sandbox(&mut explicit_sandbox, tier)?;
+            }
+            "--workdir" => {
+                index += 1;
+                let path = parse_path(args.get(index).map(String::as_str), "--workdir")?;
+                if workdir.replace(path).is_some() {
+                    return Err("duplicate option --workdir".to_owned());
+                }
+            }
+            value if value.starts_with("--workdir=") => {
+                let path = parse_path(Some(&value[10..]), "--workdir")?;
+                if workdir.replace(path).is_some() {
+                    return Err("duplicate option --workdir".to_owned());
+                }
+            }
+            "--container-image" => {
+                index += 1;
+                let image =
+                    parse_exact_value(args.get(index).map(String::as_str), "--container-image")?;
+                if container_image.replace(image).is_some() {
+                    return Err("duplicate option --container-image".to_owned());
+                }
+            }
+            value if value.starts_with("--container-image=") => {
+                let image = parse_exact_value(Some(&value[18..]), "--container-image")?;
+                if container_image.replace(image).is_some() {
+                    return Err("duplicate option --container-image".to_owned());
+                }
+            }
             "--config" => {
                 index += 1;
                 config_path = Some(parse_path(args.get(index).map(String::as_str), "--config")?);
@@ -260,7 +376,14 @@ fn parse_config_args(args: &[String]) -> Result<Command, String> {
         }
         index += 1;
     }
-    Ok(Command::Config { json, config_path })
+    let sandbox = resolve_cli_sandbox_flags(explicit_sandbox, no_sandbox)?;
+    Ok(Command::Config {
+        json,
+        config_path,
+        sandbox,
+        workdir,
+        container_image,
+    })
 }
 
 fn parse_database_args(args: &[String]) -> Result<Command, String> {
@@ -800,6 +923,57 @@ fn parse_identity_mode(
         .ok_or_else(|| "--identity-mode expects no-login, self-managed, or awaken-cloud".to_owned())
 }
 
+fn parse_sandbox_tier(
+    value: Option<&str>,
+) -> Result<awaken_deployment_config::SandboxTier, String> {
+    let raw = value
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| {
+            "--sandbox needs a mode: namespace, docker, podman, k8s, local, none, off, or disabled"
+                .to_owned()
+        })?;
+    raw.trim()
+        .to_ascii_lowercase()
+        .parse::<awaken_deployment_config::SandboxTier>()
+        .map_err(|_| {
+            format!(
+                "invalid --sandbox={raw:?}; expected namespace, docker, podman, k8s, local, none, off, or disabled"
+            )
+        })
+}
+
+fn apply_explicit_sandbox(
+    slot: &mut Option<awaken_deployment_config::SandboxTier>,
+    tier: awaken_deployment_config::SandboxTier,
+) -> Result<(), String> {
+    if let Some(previous) = *slot
+        && previous != tier
+    {
+        return Err(format!(
+            "conflicting --sandbox options: {} and {}",
+            previous.as_str(),
+            tier.as_str()
+        ));
+    }
+    *slot = Some(tier);
+    Ok(())
+}
+
+fn resolve_cli_sandbox_flags(
+    explicit: Option<awaken_deployment_config::SandboxTier>,
+    no_sandbox: bool,
+) -> Result<Option<awaken_deployment_config::SandboxTier>, String> {
+    match (explicit, no_sandbox) {
+        (Some(tier), true) if tier != awaken_deployment_config::SandboxTier::Local => Err(format!(
+            "--no-sandbox conflicts with --sandbox {}",
+            tier.as_str()
+        )),
+        (_, true) => Ok(Some(awaken_deployment_config::SandboxTier::Local)),
+        (Some(tier), false) => Ok(Some(tier)),
+        (None, false) => Ok(None),
+    }
+}
+
 fn parse_cloud_models(value: Option<&str>) -> Result<crate::config::CloudModelMode, String> {
     crate::config::CloudModelMode::parse(
         value.ok_or_else(|| "--cloud-models needs disabled or enabled".to_owned())?,
@@ -826,7 +1000,7 @@ fn is_help(value: &str) -> bool {
 
 pub fn print_help() {
     println!(
-        "Awaken\n\nUSAGE:\n    awaken [COMMAND] [OPTIONS]\n\nRunning `awaken` without a command is the same as `awaken all-in-one`.\nLocal startup defaults to embedded IAM and BYOK; Cloud access is explicitly selected.\n\nCOMMANDS:\n    console                         Reopen and authorize the running local console (no restart)\n    all-in-one                      Run Control, Coordinator, and the local Worker together\n    control                         Run only the authoring and publication service\n    coordinator                     Run only Session, Run, Dispatch, and Worker coordination\n    control iam profile             Print the compiled Workspace IAM profile\n    control iam profile runtime     Print the compiled Hosted Runtime IAM profile\n    control surface profile runtime Print the hosted Control-to-Coordinator route profile\n    database migrate                Verify installation identity, apply deployment schema migrations, and exit\n                                    (a Local all-in-one with an empty data directory initializes itself)\n    data status [--json]            Inspect local data layout, SQLite state, checkpoints, and disk usage\n    data archive --output PATH [--online]\n                                    Physical local SQLite backup (VACUUM INTO .db pages; requires stopped instance unless --online)\n    data restore --input PATH --data-dir PATH\n                                    Restore a physical SQLite archive into a verified empty target directory\n    data prune [--dry-run] [--older-than-days N]\n                                    Reclaim expired local checkpoints and orphaned runtime scratch directories (requires stopped instance)\n    data migrate-layout             Convert a stopped Layout v1 flat data directory into Layout v2 4-layer / 6-DB layout\n    data export --output PATH [--data-dir PATH | --config PATH | --database-url-file PATH] [--online]\n                                    Portable streaming cross-backend logical snapshot (SQLite or PostgreSQL + ObjectFileStore + Skills)\n    data import --input PATH (--data-dir PATH | --database-url-file PATH | --config PATH) [--dry-run]\n                                    Import a portable snapshot into an empty Layout v2 SQLite dir or pre-migrated PostgreSQL (+ ObjectFileStore)\n    doctor [--json]                 Check configuration, storage, and listener readiness\n    doctor acp [--json] [--probe] [--config PATH]\n                                    Discover local agents; optionally negotiate an installed adapter\n    config [--json]                 Print effective, redacted configuration\n    version                         Print the installed version\n\nOPTIONS:\n    --config PATH                  Read typed configuration from PATH\n    --port PORT                    Override the listen port\n    --data-dir PATH                Override the persistent data root (default ~/.awaken; also database migrate / data)\n    --no-browser                   Do not open the browser; console prints a one-time handoff\n    --path PATH                    Console-only target page (default /)\n    --token-file PATH              Console-only current Org administrator credential file\n    --identity-mode MODE           no-login, self-managed, or awaken-cloud\n    --cloud-models MODE            disabled or enabled (requires awaken-cloud identity)\n    --initialize-installation      Database-migrate-only first-install switch\n    --initialization-reference REF Required operator reference authorizing initialization\n    --adopt-unbound-existing       Database-migrate-only legacy adoption switch\n    --adoption-reference REF       Required operator reference authorizing legacy adoption\n    -h, --help                     Print this help\n\nThe execution service is the separate `awaken-worker` binary."
+        "Awaken\n\nUSAGE:\n    awaken [COMMAND] [OPTIONS]\n\nRunning `awaken` without a command is the same as `awaken all-in-one`.\nLocal startup defaults to embedded IAM and BYOK; Cloud access is explicitly selected.\n\nCOMMANDS:\n    console                         Reopen and authorize the running local console (no restart)\n    all-in-one                      Run Control, Coordinator, and the local Worker together\n    control                         Run only the authoring and publication service\n    coordinator                     Run only Session, Run, Dispatch, and Worker coordination\n    control iam profile             Print the compiled Workspace IAM profile\n    control iam profile runtime     Print the compiled Hosted Runtime IAM profile\n    control surface profile runtime Print the hosted Control-to-Coordinator route profile\n    database migrate                Verify installation identity, apply deployment schema migrations, and exit\n                                    (a Local all-in-one with an empty data directory initializes itself)\n    data status [--json]            Inspect local data layout, SQLite state, checkpoints, and disk usage\n    data archive --output PATH [--online]\n                                    Physical local SQLite backup (VACUUM INTO .db pages; requires stopped instance unless --online)\n    data restore --input PATH --data-dir PATH\n                                    Restore a physical SQLite archive into a verified empty target directory\n    data prune [--dry-run] [--older-than-days N]\n                                    Reclaim expired local checkpoints and orphaned runtime scratch directories (requires stopped instance)\n    data migrate-layout             Convert a stopped Layout v1 flat data directory into Layout v2 4-layer / 6-DB layout\n    data export --output PATH [--data-dir PATH | --config PATH | --database-url-file PATH] [--online]\n                                    Portable streaming cross-backend logical snapshot (SQLite or PostgreSQL + ObjectFileStore + Skills)\n    data import --input PATH (--data-dir PATH | --database-url-file PATH | --config PATH) [--dry-run]\n                                    Import a portable snapshot into an empty Layout v2 SQLite dir or pre-migrated PostgreSQL (+ ObjectFileStore)\n    doctor [--json]                 Check configuration, storage, and listener readiness\n    doctor acp [--json] [--probe] [--config PATH]\n                                    Discover local agents; optionally negotiate an installed adapter\n    config [--json]                 Print effective, redacted configuration\n    version                         Print the installed version\n\nOPTIONS:\n    --config PATH                  Read typed configuration from PATH\n    --port PORT                    Override the listen port\n    --data-dir PATH                Override the persistent data root (default ~/.awaken; also database migrate / data)\n    --sandbox MODE                 Select sandbox backend: namespace, docker, podman, k8s, local, none, off, or disabled\n    --no-sandbox                   Explicitly disable OS/container sandbox isolation (alias for --sandbox none)\n    --workdir PATH                 Execute local sessions directly in host directory PATH (namespace or --no-sandbox only)\n    --container-image IMAGE        OCI image reference (e.g. ghcr.io/.../awaken-sandbox@sha256:...) for docker/podman/k8s tiers\n    --no-browser                   Do not open the browser; console prints a one-time handoff\n    --path PATH                    Console-only target page (default /)\n    --token-file PATH              Console-only current Org administrator credential file\n    --identity-mode MODE           no-login, self-managed, or awaken-cloud\n    --cloud-models MODE            disabled or enabled (requires awaken-cloud identity)\n    --initialize-installation      Database-migrate-only first-install switch\n    --initialization-reference REF Required operator reference authorizing initialization\n    --adopt-unbound-existing       Database-migrate-only legacy adoption switch\n    --adoption-reference REF       Required operator reference authorizing legacy adoption\n    -h, --help                     Print this help\n\nThe execution service is the separate `awaken-worker` binary."
     );
 }
 
@@ -1049,6 +1223,9 @@ mod tests {
             Command::Doctor {
                 json: false,
                 config_path: None,
+                sandbox: None,
+                workdir: None,
+                container_image: None,
             }
         );
         assert_eq!(
@@ -1061,6 +1238,9 @@ mod tests {
             Command::Doctor {
                 json: true,
                 config_path: Some("/etc/awaken/config.toml".into()),
+                sandbox: None,
+                workdir: None,
+                container_image: None,
             }
         );
         assert!(parse_args(["doctor".into(), "providers".into()]).is_err());
@@ -1424,6 +1604,120 @@ mod tests {
             assert!(
                 parse_args(invalid.into_iter().map(String::from)).is_err(),
                 "invalid data invocation must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn sandbox_workdir_and_container_image_flags_parse_and_refuse_conflicts() {
+        use awaken_deployment_config::SandboxTier;
+
+        for (raw, expected) in [
+            ("namespace", SandboxTier::Namespace),
+            ("docker", SandboxTier::Docker),
+            ("podman", SandboxTier::Podman),
+            ("k8s", SandboxTier::K8s),
+            ("kubernetes", SandboxTier::K8s),
+            ("local", SandboxTier::Local),
+            ("none", SandboxTier::Local),
+            ("off", SandboxTier::Local),
+            ("disabled", SandboxTier::Local),
+        ] {
+            let Command::AllInOne(args) =
+                parse_args(["all-in-one", "--sandbox", raw].map(String::from)).unwrap()
+            else {
+                panic!("expected AllInOne");
+            };
+            assert_eq!(args.sandbox, Some(expected), "--sandbox {raw}");
+        }
+
+        let Command::AllInOne(no_sb) = parse_args(
+            ["all-in-one", "--no-sandbox", "--workdir", "/tmp/project"].map(String::from),
+        )
+        .unwrap() else {
+            panic!("expected AllInOne");
+        };
+        assert_eq!(no_sb.sandbox, Some(SandboxTier::Local));
+        assert_eq!(
+            no_sb.workdir,
+            Some(std::path::PathBuf::from("/tmp/project"))
+        );
+
+        let Command::Config {
+            json,
+            sandbox,
+            workdir,
+            container_image,
+            ..
+        } = parse_args(
+            [
+                "config",
+                "--json",
+                "--sandbox=docker",
+                "--container-image=ghcr.io/awakenworks/awaken-sandbox:latest",
+            ]
+            .map(String::from),
+        )
+        .unwrap()
+        else {
+            panic!("expected Config");
+        };
+        assert!(json);
+        assert_eq!(sandbox, Some(SandboxTier::Docker));
+        assert_eq!(workdir, None);
+        assert_eq!(
+            container_image.as_deref(),
+            Some("ghcr.io/awakenworks/awaken-sandbox:latest")
+        );
+
+        let Command::Doctor {
+            json,
+            sandbox,
+            container_image,
+            ..
+        } = parse_args(
+            [
+                "doctor",
+                "--json",
+                "--sandbox",
+                "k8s",
+                "--container-image",
+                "ghcr.io/awakenworks/awaken-sandbox@sha256:0123456789abcdef",
+            ]
+            .map(String::from),
+        )
+        .unwrap()
+        else {
+            panic!("expected Doctor");
+        };
+        assert!(json);
+        assert_eq!(sandbox, Some(SandboxTier::K8s));
+        assert_eq!(
+            container_image.as_deref(),
+            Some("ghcr.io/awakenworks/awaken-sandbox@sha256:0123456789abcdef")
+        );
+
+        for conflict in [
+            vec!["all-in-one", "--no-sandbox", "--sandbox", "docker"],
+            vec!["all-in-one", "--no-sandbox", "--sandbox=podman"],
+            vec!["all-in-one", "--no-sandbox", "--sandbox=k8s"],
+            vec!["all-in-one", "--no-sandbox", "--sandbox=namespace"],
+            vec!["all-in-one", "--sandbox", "docker", "--sandbox", "podman"],
+            vec!["config", "--no-sandbox", "--sandbox", "docker"],
+            vec!["doctor", "--no-sandbox", "--sandbox", "namespace"],
+            vec!["all-in-one", "--sandbox", "unknown-tier"],
+            vec!["all-in-one", "--workdir", "/a", "--workdir", "/b"],
+            vec![
+                "all-in-one",
+                "--container-image",
+                "a",
+                "--container-image",
+                "b",
+            ],
+        ] {
+            assert!(
+                parse_args(conflict.iter().copied().map(String::from)).is_err(),
+                "expected conflict/invalid refusal for {conflict:?}"
             );
         }
     }

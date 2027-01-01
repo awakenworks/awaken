@@ -215,6 +215,16 @@ impl SessionAgentCoordination for RecordingApplication {
     async fn interrupt_session_thread(&self, _: &SessionId, _: &ThreadId) -> Result<(), RunError> {
         unreachable!("dispatch observation does not control execution")
     }
+    async fn list_session_child_threads(
+        &self,
+        _: &SessionId,
+        _: bool,
+    ) -> Result<Vec<awaken_session_execution_contract::SessionChildThreadSummary>, RunError> {
+        unreachable!("dispatch observation does not list child threads")
+    }
+    async fn archive_session_thread(&self, _: &SessionId, _: &ThreadId) -> Result<(), RunError> {
+        unreachable!("dispatch observation does not archive threads")
+    }
     async fn reply_session_thread_tool(
         &self,
         _: SessionThreadToolReplyCommand,

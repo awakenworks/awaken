@@ -794,3 +794,114 @@ fn invalid_typed_tool_schema_is_a_fallible_registration_error() {
     let error = ToolRegistration::new("app", InvalidTool).err().unwrap();
     assert!(error.to_string().contains("object"));
 }
+
+#[tokio::test]
+async fn runtime_coerces_stringified_array_and_integer_args_for_typed_tool_and_rejects_malformed() {
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    struct SliceArgs {
+        #[serde(rename = "file_path", alias = "path")]
+        file_path: String,
+        #[serde(default)]
+        view_range: Option<[i64; 2]>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    }
+
+    struct SliceTool(Arc<AtomicUsize>);
+    #[async_trait::async_trait]
+    impl Tool for SliceTool {
+        type Args = SliceArgs;
+        type Output = String;
+        const ID: &'static str = "slice_read";
+        const DESCRIPTION: &'static str = "read a line slice";
+        async fn call(&self, args: SliceArgs) -> Result<String, ToolError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(format!(
+                "{}:{:?}:{:?}",
+                args.file_path, args.view_range, args.timeout_ms
+            ))
+        }
+    }
+
+    struct StringifiedModel;
+    #[async_trait::async_trait]
+    impl LlmExecutor for StringifiedModel {
+        async fn infer(
+            &self,
+            request: ChatRequest,
+        ) -> awaken_runtime_contract::llm::Result<ChatResponse> {
+            if let Some(tool_msg) = request
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == awaken_agent_contract::agent::message::Role::Tool)
+            {
+                return Ok(ChatResponse {
+                    output: AssistantOutput::text(tool_msg.text_content()),
+                    usage: None,
+                    stop_reason: None,
+                });
+            }
+            Ok(ChatResponse {
+                output: AssistantOutput::from_tool_calls(vec![ToolCall {
+                    call_id: "c1".into(),
+                    tool_id: "slice_read".into(),
+                    // Simulates MoE/OpenAI-compatible stringified array & integer + alias `path`.
+                    arguments: serde_json::json!({
+                        "path": "src/main.rs",
+                        "view_range": "[2, 5]",
+                        "timeout_ms": "1500"
+                    }),
+                }]),
+                usage: None,
+                stop_reason: None,
+            })
+        }
+    }
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let reg = ToolRegistration::new("app", SliceTool(hits.clone())).unwrap();
+    let schema = reg.descriptor().model_parameters();
+    assert_eq!(schema["properties"]["view_range"]["type"], "array");
+    assert!(schema["properties"]["view_range"]["items"].is_object());
+    assert_eq!(schema["properties"]["timeout_ms"]["type"], "integer");
+
+    let clock = Arc::new(ManualClock::new(10));
+    let snapshot = ExecutableAgentSnapshot::builder("slice-agent")
+        .model(ModelBinding::parse("p", "m", "b").expect("fixture"))
+        .tools(vec![reg.descriptor().clone()])
+        .build();
+    let runtime = reg
+        .install(
+            Runtime::new()
+                .with_llm(Arc::new(StringifiedModel))
+                .with_clock(clock.clone()),
+        )
+        .unwrap();
+    let store = Arc::new(MemoryCommitCoordinator::new(clock));
+    let outcome = runtime
+        .conversation(
+            &snapshot,
+            "slice-thread",
+            RuntimeRunContext::new().with_store(store.clone()),
+        )
+        .unwrap()
+        .run("read lines 2..5")
+        .await
+        .unwrap();
+    assert_eq!(outcome.end_cause(), Some(&EndCause::NaturalEnd));
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "coerced & dispatched in 1 turn"
+    );
+    assert!(
+        store
+            .committed()
+            .messages
+            .iter()
+            .any(|m| m.text_content() == "src/main.rs:Some([2, 5]):Some(1500)"),
+        "typed tool received coerced [2, 5] and 1500"
+    );
+}

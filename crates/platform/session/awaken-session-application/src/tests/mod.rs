@@ -2334,9 +2334,11 @@ impl awaken_session_execution_contract::ChildRunCoordination for RecordingAgentA
         session_id: &awaken_session_types::SessionId,
         thread_id: &str,
     ) -> Result<(), awaken_runtime_contract::runs::RunError> {
-        awaken_session_execution_contract::NeutralRuntime
-            .archive_session_thread(session_id, thread_id)
-            .await
+        self.archive_thread(
+            session_id.as_str(),
+            &awaken_agent_contract::agent::thread::Id(thread_id.to_owned()),
+        );
+        Ok(())
     }
 }
 

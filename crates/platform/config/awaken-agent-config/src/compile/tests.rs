@@ -222,6 +222,77 @@ fn provider_server_tool_with_always_ask_is_rejected_before_publication() {
 }
 
 #[test]
+fn plugin_owned_web_tools_are_withheld_from_agent_toolset_unless_plugin_enabled() {
+    // Cause/effect decision table:
+    // C1 member = {hand (read, bash), plugin-owned web (web_search, web_fetch), absent}
+    // C2 plugin_ids includes matching web plugin = {false, true}
+    // C3 provider_server_tool = {None, Some}
+    // Rules:
+    // R1: hand member + !plugin_ids -> enabled & included in tool_descriptors
+    // R2: web_search/web_fetch + !plugin_ids + None -> disabled & withheld (no phantom unknown tool)
+    // R3: web_search enabled via plugin_ids=["web_search"] -> web_search included, web_fetch withheld
+    // R4: absent tool -> disabled & withheld
+    use awaken_agent_contract::{
+        ToolExecutionPolicy, ToolPolicyOverride, ToolsetPolicy, ToolsetSource,
+    };
+
+    let catalog = vec![
+        tool("read"),
+        tool("bash"),
+        tool("web_search"),
+        tool("web_fetch"),
+    ];
+    let make_toolset = || {
+        vec![ToolsetPolicy {
+            source: ToolsetSource::Agent,
+            default: ToolExecutionPolicy::default(),
+            overrides: ["read", "bash", "web_search", "web_fetch", "missing"]
+                .into_iter()
+                .map(|name| ToolPolicyOverride::new(name, ToolExecutionPolicy::default()))
+                .collect(),
+        }]
+    };
+
+    // R1 + R2 + R4: no web plugins configured -> only hand tools enter snapshot.
+    let mut no_plugins = config(&[]);
+    no_plugins.toolsets = make_toolset();
+    let snap_none = compile(&no_plugins, &catalog).expect("R1/R2/R4 compile");
+    let ids_none: Vec<&str> = snap_none
+        .resolved_spec
+        .tool_descriptors
+        .iter()
+        .map(|d| d.id.as_str())
+        .collect();
+    assert_eq!(ids_none, vec!["read", "bash"], "R1/R2/R4 descriptors");
+    let ts_none = &snap_none.resolved_spec.plugin_config.agent.toolsets[0];
+    assert!(ts_none.policy_for("read").enabled, "R1 read");
+    assert!(ts_none.policy_for("bash").enabled, "R1 bash");
+    assert!(!ts_none.policy_for("web_search").enabled, "R2 web_search");
+    assert!(!ts_none.policy_for("web_fetch").enabled, "R2 web_fetch");
+    assert!(!ts_none.policy_for("missing").enabled, "R4 missing");
+
+    // R3: enabling only web_search plugin exposes web_search while still withholding web_fetch.
+    let mut only_search = config(&[]);
+    only_search.toolsets = make_toolset();
+    only_search.plugin_ids = vec!["web_search".into()];
+    let snap_search = compile(&only_search, &catalog).expect("R3 compile");
+    let ids_search: Vec<&str> = snap_search
+        .resolved_spec
+        .tool_descriptors
+        .iter()
+        .map(|d| d.id.as_str())
+        .collect();
+    assert_eq!(
+        ids_search,
+        vec!["read", "bash", "web_search"],
+        "R3 selective plugin enablement"
+    );
+    let ts_search = &snap_search.resolved_spec.plugin_config.agent.toolsets[0];
+    assert!(ts_search.policy_for("web_search").enabled, "R3 web_search");
+    assert!(!ts_search.policy_for("web_fetch").enabled, "R3 web_fetch");
+}
+
+#[test]
 fn competing_or_unresolvable_toolset_authoring_fails_closed() {
     // Decision table:
     // | cause                         | result |

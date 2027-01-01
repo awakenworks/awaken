@@ -1,3 +1,7 @@
+// @formal surface requirement=worker.remote_execution.remote_protocol
+// @formal reason: Pure provider-relative path and workspace-anchor projection consumed by
+// @formal reason: Native/ACP prompt rendering; preserves sandbox isolation boundaries without
+// @formal reason: performing I/O or granting new filesystem authority.
 //! How an Agent sees the Session environment's filesystem.
 
 /// Provider-relative view of a sandbox-logical path presented to an Agent.
@@ -104,6 +108,54 @@ pub struct AgentFilesystemView {
     pub prompt_paths: AgentPathView,
 }
 
+/// Model-visible workspace and outputs anchors derived from the realized
+/// Session Environment's isolation tier.
+///
+/// Three explicit modes prevent both provider-private host-root leakage and
+/// persistent-shell `cd` anchor drift:
+/// - `SandboxAbsolute` (Container / mount-namespace isolation): logical
+///   `/workspace` and `/mnt/session/outputs` match both `bash` (`pwd`) and file
+///   tools verbatim.
+/// - `AuthorizedLocalWorkdir` (explicit local `--workdir` without mount
+///   namespace): exposes the user-authorized host directory as `workspace_cwd`
+///   so `bash` stack traces, `cd`, and file tools share one anchor while
+///   keeping sandbox internals and outputs isolated (`$AWAKEN_OUTPUTS_DIR`).
+/// - `IsolatedWorkdirRelative` (platform-owned Workdir without mount
+///   namespace): never discloses the operator-private host root; supplies
+///   `$AWAKEN_PROJECT_DIR` and `$AWAKEN_OUTPUTS_DIR` as stable `bash` anchors
+///   alongside logical `/workspace` and `/mnt/session/outputs` tool paths.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub enum AgentWorkspaceContext {
+    SandboxAbsolute {
+        workspace_cwd: String,
+        outputs_dir: String,
+    },
+    AuthorizedLocalWorkdir {
+        workspace_cwd: String,
+    },
+    IsolatedWorkdirRelative,
+}
+
+impl AgentWorkspaceContext {
+    /// Render concise, deterministic key-value lines appended to the Session's
+    /// authoritative `Awaken environment context` system message.
+    #[must_use]
+    pub fn render_lines(&self) -> String {
+        match self {
+            Self::SandboxAbsolute {
+                workspace_cwd,
+                outputs_dir,
+            } => format!("workspace_cwd={workspace_cwd}\noutputs_dir={outputs_dir}"),
+            Self::AuthorizedLocalWorkdir { workspace_cwd } => format!(
+                "workspace_cwd={workspace_cwd}\noutputs_dir=$AWAKEN_OUTPUTS_DIR\nworkspace_note=Paths inside workspace_cwd (or /workspace) are directly accessible; write session deliverables to /mnt/session/outputs or $AWAKEN_OUTPUTS_DIR."
+            ),
+            Self::IsolatedWorkdirRelative => {
+                "workspace_cwd=$AWAKEN_PROJECT_DIR\noutputs_dir=$AWAKEN_OUTPUTS_DIR\nworkspace_note=Use relative paths or /workspace/... in file tools, `cd \"$AWAKEN_PROJECT_DIR\"` to return to the workspace root in bash, and write session deliverables to /mnt/session/outputs or $AWAKEN_OUTPUTS_DIR.".into()
+            }
+        }
+    }
+}
+
 /// The component that will interpret a model-visible resource path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AgentFilesystemClient {
@@ -112,4 +164,34 @@ pub enum AgentFilesystemClient {
     /// An ACP CLI consumes paths relative to its protocol working directory on
     /// TrustedHost and sandbox-absolute paths in Namespace/Container.
     AcpProcess,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AgentWorkspaceContext;
+
+    #[test]
+    fn workspace_context_renders_three_distinct_isolation_tiers() {
+        let abs = AgentWorkspaceContext::SandboxAbsolute {
+            workspace_cwd: "/workspace".into(),
+            outputs_dir: "/mnt/session/outputs".into(),
+        }
+        .render_lines();
+        assert_eq!(
+            abs,
+            "workspace_cwd=/workspace\noutputs_dir=/mnt/session/outputs"
+        );
+
+        let local = AgentWorkspaceContext::AuthorizedLocalWorkdir {
+            workspace_cwd: "/home/alice/my-repo".into(),
+        }
+        .render_lines();
+        assert!(local.contains("workspace_cwd=/home/alice/my-repo"));
+        assert!(local.contains("outputs_dir=$AWAKEN_OUTPUTS_DIR"));
+
+        let isolated = AgentWorkspaceContext::IsolatedWorkdirRelative.render_lines();
+        assert!(isolated.contains("workspace_cwd=$AWAKEN_PROJECT_DIR"));
+        assert!(isolated.contains("outputs_dir=$AWAKEN_OUTPUTS_DIR"));
+        assert!(!isolated.contains("/home/"));
+    }
 }

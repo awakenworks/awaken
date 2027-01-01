@@ -26,7 +26,7 @@ pub enum SandboxEnvironmentProvider {
     Namespace {
         provider: NamespaceProvider,
         hand_factory: Arc<dyn HandExecutorFactory>,
-        hand_bin: String,
+        hand_companion: awaken_sandbox_local::SandboxCompanion,
         hand_idle_after: std::time::Duration,
     },
     Container {
@@ -52,7 +52,7 @@ pub enum SandboxEnvironmentProvider {
 #[derive(Clone)]
 pub struct WorkdirHandConfig {
     pub(super) factory: Arc<dyn HandExecutorFactory>,
-    pub(super) binary: String,
+    pub(super) companion: awaken_sandbox_local::SandboxCompanion,
     pub(super) idle_after: std::time::Duration,
 }
 
@@ -119,16 +119,47 @@ impl SandboxEnvironmentProvider {
         self
     }
 
+    /// Bind a user-selected host working directory (`--workdir`) on local host
+    /// tiers (`Workdir` / `Namespace`). Never affects container tiers.
+    #[must_use]
+    pub fn with_external_workspace(mut self, path: std::path::PathBuf) -> Self {
+        match &mut self {
+            Self::Workdir { provider, .. } => {
+                let owned = std::mem::replace(provider, LocalProvider::new(""));
+                *provider = owned.with_external_workspace(path);
+            }
+            Self::Namespace { provider, .. } => {
+                let owned = std::mem::replace(provider, NamespaceProvider::new(""));
+                *provider = owned.with_external_workspace(path);
+            }
+            Self::Container { .. } => {}
+        }
+        self
+    }
+
     pub fn install_workdir_hand(
         &mut self,
         factory: Arc<dyn HandExecutorFactory>,
         binary: String,
         idle_after: std::time::Duration,
     ) {
+        self.install_workdir_hand_companion(
+            factory,
+            awaken_sandbox_local::SandboxCompanion::standalone(binary),
+            idle_after,
+        );
+    }
+
+    pub fn install_workdir_hand_companion(
+        &mut self,
+        factory: Arc<dyn HandExecutorFactory>,
+        companion: awaken_sandbox_local::SandboxCompanion,
+        idle_after: std::time::Duration,
+    ) {
         if let Self::Workdir { hand, .. } = self {
             *hand = Some(WorkdirHandConfig {
                 factory,
-                binary,
+                companion,
                 idle_after,
             });
         }
@@ -169,10 +200,26 @@ impl SandboxEnvironmentProvider {
         hand_bin: impl Into<String>,
         hand_idle_after: std::time::Duration,
     ) -> Self {
+        Self::namespace_with_companion(
+            base,
+            inherit,
+            hand_factory,
+            awaken_sandbox_local::SandboxCompanion::standalone(hand_bin.into()),
+            hand_idle_after,
+        )
+    }
+
+    pub fn namespace_with_companion(
+        base: impl Into<std::path::PathBuf>,
+        inherit: bool,
+        hand_factory: Arc<dyn HandExecutorFactory>,
+        hand_companion: awaken_sandbox_local::SandboxCompanion,
+        hand_idle_after: std::time::Duration,
+    ) -> Self {
         Self::Namespace {
             provider: NamespaceProvider::new(base).with_agent_stderr(inherit),
             hand_factory,
-            hand_bin: hand_bin.into(),
+            hand_companion,
             hand_idle_after,
         }
     }
@@ -185,12 +232,30 @@ impl SandboxEnvironmentProvider {
         hand_idle_after: std::time::Duration,
         warm_pool: Arc<awaken_sandbox_local::WarmNamespacePool>,
     ) -> Self {
+        Self::namespace_with_warm_pool_companion(
+            base,
+            inherit,
+            hand_factory,
+            awaken_sandbox_local::SandboxCompanion::standalone(hand_bin.into()),
+            hand_idle_after,
+            warm_pool,
+        )
+    }
+
+    pub fn namespace_with_warm_pool_companion(
+        base: impl Into<std::path::PathBuf>,
+        inherit: bool,
+        hand_factory: Arc<dyn HandExecutorFactory>,
+        hand_companion: awaken_sandbox_local::SandboxCompanion,
+        hand_idle_after: std::time::Duration,
+        warm_pool: Arc<awaken_sandbox_local::WarmNamespacePool>,
+    ) -> Self {
         Self::Namespace {
             provider: NamespaceProvider::new(base)
                 .with_agent_stderr(inherit)
                 .with_warm_pool(warm_pool),
             hand_factory,
-            hand_bin: hand_bin.into(),
+            hand_companion,
             hand_idle_after,
         }
     }
@@ -255,13 +320,13 @@ impl SandboxEnvironmentProvider {
             Self::Namespace {
                 provider,
                 hand_factory,
-                hand_bin,
+                hand_companion,
                 hand_idle_after,
-            } => Self::namespace_with_agent_stderr(
+            } => Self::namespace_with_companion(
                 base,
                 provider.inherits_agent_stderr(),
                 hand_factory.clone(),
-                hand_bin.clone(),
+                hand_companion.clone(),
                 *hand_idle_after,
             ),
             Self::Container {
@@ -355,7 +420,7 @@ impl SandboxEnvironmentProvider {
             Self::Namespace {
                 provider,
                 hand_factory,
-                hand_bin,
+                hand_companion,
                 hand_idle_after,
             } => match effect {
                 SandboxEffect::Fenced { fence, authority } => {
@@ -366,10 +431,10 @@ impl SandboxEnvironmentProvider {
                 SandboxEffect::Unattached => provider.create_sandbox(spec).await,
             }
             .map(|sandbox| {
-                SandboxEnvironment::namespace(
+                SandboxEnvironment::namespace_companion(
                     sandbox,
                     hand_factory.clone(),
-                    hand_bin,
+                    hand_companion.clone(),
                     *hand_idle_after,
                 )
             }),
@@ -682,15 +747,15 @@ impl SandboxEnvironmentProvider {
             (
                 Self::Namespace {
                     hand_factory,
-                    hand_bin,
+                    hand_companion,
                     hand_idle_after,
                     ..
                 },
                 SandboxEnvironment::Namespace { sandbox, .. },
-            ) => Ok(SandboxEnvironment::namespace_shared(
+            ) => Ok(SandboxEnvironment::namespace_shared_companion(
                 sandbox.clone(),
                 hand_factory.clone(),
-                hand_bin,
+                hand_companion.clone(),
                 *hand_idle_after,
             )),
             (
@@ -768,7 +833,7 @@ impl SandboxEnvironmentProvider {
             Self::Namespace {
                 provider,
                 hand_factory,
-                hand_bin,
+                hand_companion,
                 hand_idle_after,
             } => match effect {
                 SandboxEffect::Fenced { fence, authority } => {
@@ -783,10 +848,10 @@ impl SandboxEnvironmentProvider {
                 }
             }
             .map(|sandbox| {
-                SandboxEnvironment::namespace(
+                SandboxEnvironment::namespace_companion(
                     sandbox,
                     hand_factory.clone(),
-                    hand_bin,
+                    hand_companion.clone(),
                     *hand_idle_after,
                 )
             }),
@@ -922,7 +987,7 @@ impl SandboxEnvironmentProvider {
             Self::Namespace {
                 provider,
                 hand_factory,
-                hand_bin,
+                hand_companion,
                 hand_idle_after,
             } => provider
                 .prepare_terminal_sandbox_for_effect(
@@ -935,10 +1000,10 @@ impl SandboxEnvironmentProvider {
                 .await
                 .map(|sandbox| {
                     sandbox.map(|sandbox| {
-                        SandboxEnvironment::namespace(
+                        SandboxEnvironment::namespace_companion(
                             sandbox,
                             hand_factory.clone(),
-                            hand_bin,
+                            hand_companion.clone(),
                             *hand_idle_after,
                         )
                     })

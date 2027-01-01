@@ -4,16 +4,20 @@
 //! Single-dependency ergonomic facade for embedding Awaken Agents in Rust.
 //!
 //! Re-exports [`awaken_runtime`] core types, live streaming & committed folding
-//! (`events`), and wall clock ([`WallClock`], [`system_clock`]). Enable
-//! optional Cargo features as needed:
+//! (`events`), oversized tool-output spill policies (`tools`), freely
+//! composable [`RuntimeBuilder`] assembly, and wall clock ([`WallClock`],
+//! [`system_clock`]). Enable optional Cargo features as needed:
 //! - `providers` — real LLM provider adapters (`awaken-provider-genai`)
 //! - `coding-tools` — built-in `read/write/edit/glob/grep/bash` tools + rule-based approval preset
-//! - `full` — enables both `providers` and `coding-tools`
+//! - `compact` — context compaction & zero-LLM-token micro-compaction plugin (`awaken-ext-compact`)
+//! - `full` — enables `providers`, `coding-tools`, and `compact`
 //! - `test-support` — exposes `MemoryCommitCoordinator` for in-memory tests and prototypes
+
+mod builder;
 
 pub use awaken_runtime::{
     ApprovalError, ApprovalOptions, CancellationToken, CircuitBreakerConfig, ConfigurationError,
-    Conversation, EndCause, Error, ExecutableAgentSnapshot, ModelBinding, PermissionGate,
+    Conversation, EndCause, Error, ExecutableAgentSnapshot, ModelBinding, PermissionGate, Plugin,
     PromptCacheControl, ResponseFormat, ResumeResult, RetryPolicy, RunBudget, RunInput, RunOutcome,
     RunOutcomeError, RunState, Runtime, RuntimeErrorKind, RuntimeRunContext, events, model,
     permission, scope_run_budget, tools, validate_configuration,
@@ -21,10 +25,34 @@ pub use awaken_runtime::{
 #[cfg(feature = "test-support")]
 pub use awaken_store_inmem::MemoryCommitCoordinator;
 pub use awaken_time::{WallClock, system_clock};
+pub use builder::{AssembledRuntime, RuntimeBuilder};
 
 #[cfg(feature = "providers")]
 pub mod providers {
     pub use awaken_provider_genai::{AdapterKind, GenaiExecutor};
+}
+
+#[cfg(feature = "compact")]
+pub mod compact {
+    pub use awaken_ext_compact::{
+        COMPACT_PLUGIN_ID, CompactArtifact, CompactBackend, CompactConfig, CompactPlugin,
+        CompactRequest, MicroCompactConfig, MicroCompactPlan, plan_micro_compact,
+    };
+
+    /// Construct a [`CompactPlugin`] configured for zero-LLM-token
+    /// micro-compaction of bulky stale tool results (no LLM summarizer backend
+    /// required).
+    #[must_use]
+    pub fn micro_compact_plugin(
+        config: MicroCompactConfig,
+        max_tokens: Option<u32>,
+    ) -> CompactPlugin {
+        CompactPlugin::new(CompactConfig {
+            max_tokens,
+            micro_compact: Some(config),
+            ..CompactConfig::default()
+        })
+    }
 }
 
 #[cfg(feature = "coding-tools")]
@@ -37,7 +65,10 @@ pub mod coding {
         ToolPermissionBehavior, coding_read_allow_write_ask,
     };
 
-    use crate::{PermissionGate, Runtime, WallClock, model::LlmExecutor};
+    use crate::{
+        PermissionGate, Runtime, RuntimeRunContext, WallClock, model::LlmExecutor,
+        tools::WorkdirToolOutputSpiller,
+    };
 
     /// Register every executable Hand tool from `toolset` onto `runtime`.
     #[must_use]
@@ -50,8 +81,9 @@ pub mod coding {
 
     /// Assemble a ready-to-run coding [`Runtime`] sharing the caller's single
     /// [`WallClock`] authority (e.g. `system_clock()` passed to both the store
-    /// and runtime), with `coding_read_allow_write_ask()` permission gate and
-    /// all 6 coding Hand tools installed.
+    /// and runtime), with `coding_read_allow_write_ask()` permission gate, the
+    /// cloud-parity [`WorkdirToolOutputSpiller`] rooted at `toolset.workdir()`,
+    /// and all 6 coding Hand tools installed.
     #[must_use]
     pub fn coding_runtime(
         llm: Arc<dyn LlmExecutor>,
@@ -63,8 +95,21 @@ pub mod coding {
             Runtime::new()
                 .with_clock(clock)
                 .with_llm(llm)
-                .with_gate(Arc::new(gate)),
+                .with_gate(Arc::new(gate))
+                .with_tool_output_spiller(Arc::new(WorkdirToolOutputSpiller::new(
+                    toolset.workdir(),
+                ))),
             toolset,
         )
+    }
+
+    /// Build a [`RuntimeRunContext`] pre-wired with `toolset`'s tool executor
+    /// and the cloud-parity [`WorkdirToolOutputSpiller`] rooted at
+    /// `toolset.workdir()`.
+    #[must_use]
+    pub fn coding_run_context(toolset: &CodingToolset) -> RuntimeRunContext {
+        RuntimeRunContext::new()
+            .with_tool_executor(toolset.tool_executor())
+            .with_tool_output_spiller(Arc::new(WorkdirToolOutputSpiller::new(toolset.workdir())))
     }
 }

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use awaken_deployment_config::{DeploymentConfig, SandboxTier};
+use awaken_sandbox_local::SandboxCompanion;
 use awaken_session_environment::SandboxEnvironmentProvider;
 use awaken_session_environment_contract::HandExecutorFactory;
 use awaken_session_executor::SessionExecutorBuilder;
@@ -102,7 +103,14 @@ fn companion_metadata_error(path: &Path, error: &std::io::Error) -> String {
     )
 }
 
-async fn validate_namespace_hand_bin(path: &Path) -> Result<(), String> {
+async fn validate_namespace_hand_bin(companion: &SandboxCompanion) -> Result<(), String> {
+    let path = companion.program();
+    if path.to_string_lossy().ends_with(" (deleted)") {
+        return Err(format!(
+            "namespace Session environment companion executable was deleted on disk: {}",
+            path.display()
+        ));
+    }
     let metadata =
         std::fs::metadata(path).map_err(|error| companion_metadata_error(path, &error))?;
     if !metadata.is_file() {
@@ -112,8 +120,9 @@ async fn validate_namespace_hand_bin(path: &Path) -> Result<(), String> {
         ));
     }
 
+    let check_args = companion.role_args("hand", ["--check".to_owned()]);
     let child = tokio::process::Command::new(path)
-        .args(["hand", "--check"])
+        .args(&check_args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -133,6 +142,24 @@ async fn validate_namespace_hand_bin(path: &Path) -> Result<(), String> {
         return Ok(());
     }
     let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    if companion.is_embedded() {
+        let sibling =
+            path.with_file_name(format!("awaken-sandbox{}", std::env::consts::EXE_SUFFIX));
+        return Err(format!(
+            "namespace hand companion check failed for embedded `{}` (`{} {}`): {}; \
+             no sibling awaken-sandbox was found at {} (in a checkout run tests with \
+             `scripts/ci/test.sh -p <crate> [nextest arguments]`)",
+            path.display(),
+            path.display(),
+            check_args.join(" "),
+            if detail.is_empty() {
+                "non-zero exit status"
+            } else {
+                &detail
+            },
+            sibling.display(),
+        ));
+    }
     Err(if detail.is_empty() {
         format!("namespace hand companion check failed: {}", path.display())
     } else {
@@ -140,14 +167,67 @@ async fn validate_namespace_hand_bin(path: &Path) -> Result<(), String> {
     })
 }
 
+/// Resolve the host sandbox companion from `current_exe` (never searching `$PATH`):
+/// 1. Sibling `awaken-sandbox` beside `current_exe` (if present on disk, even if
+///    broken so validation fails closed without bypassing an installed companion).
+/// 2. Cargo's profile-level `awaken-sandbox` for test/example binaries under
+///    `deps/` or `examples/`.
+/// 3. Self-reexec of `current_exe` with `prefix_args = ["__sandbox"]` when
+///    `current_exe` is an existing non-deleted regular file.
+pub fn resolve_namespace_companion(current_exe: &Path) -> Result<SandboxCompanion, String> {
+    let binary_name = format!("awaken-sandbox{}", std::env::consts::EXE_SUFFIX);
+    let sibling = current_exe.with_file_name(&binary_name);
+    if std::fs::symlink_metadata(&sibling).is_ok() {
+        return Ok(SandboxCompanion::standalone(sibling));
+    }
+    if let Some(parent) = current_exe.parent()
+        && matches!(
+            parent.file_name().and_then(std::ffi::OsStr::to_str),
+            Some("deps" | "examples")
+        )
+        && let Some(profile_dir) = parent.parent()
+    {
+        let cargo_companion = profile_dir.join(&binary_name);
+        if std::fs::symlink_metadata(&cargo_companion).is_ok() {
+            return Ok(SandboxCompanion::standalone(cargo_companion));
+        }
+    }
+    if !current_exe.is_absolute()
+        || current_exe.to_string_lossy().ends_with(" (deleted)")
+        || !std::fs::metadata(current_exe).is_ok_and(|metadata| metadata.is_file())
+    {
+        return Err(companion_metadata_error(
+            &sibling,
+            &std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "current executable unavailable for embedded __sandbox self-reexec",
+            ),
+        ));
+    }
+    Ok(SandboxCompanion::self_reexec(current_exe))
+}
+
+/// Resolve the host sandbox companion for this process (never searching `$PATH`).
+pub fn installed_namespace_companion() -> Result<SandboxCompanion, String> {
+    let current_exe = std::env::current_exe().map_err(|error| {
+        format!("resolve current executable for namespace sandbox companion: {error}")
+    })?;
+    resolve_namespace_companion(&current_exe)
+}
+
+/// Probe and validate the host sandbox companion for `awaken doctor`.
+pub async fn probe_namespace_companion() -> Result<SandboxCompanion, String> {
+    let companion = installed_namespace_companion()?;
+    validate_namespace_hand_bin(&companion).await?;
+    Ok(companion)
+}
+
 /// The installed Hand companion beside `current_exe`: the release sibling, or
 /// Cargo's profile-level artifact for a test or example binary.
+#[cfg(test)]
 pub(crate) fn namespace_hand_path(current_exe: &Path) -> PathBuf {
     let binary_name = format!("awaken-sandbox{}", std::env::consts::EXE_SUFFIX);
     let sibling = current_exe.with_file_name(&binary_name);
-    // A release bundle (including an example's explicit snapshot) owns its
-    // adjacent Hand bytes. A profile-level Cargo artifact may be stale or
-    // feature-unqualified and must not shadow that exact sibling.
     if sibling.is_file() {
         return sibling;
     }
@@ -167,7 +247,8 @@ pub(crate) fn namespace_hand_path(current_exe: &Path) -> PathBuf {
     sibling
 }
 
-/// The installed Hand companion of this process.
+/// The installed Hand companion of this process (standalone path helper for tests).
+#[cfg(test)]
 pub(crate) fn installed_namespace_hand_path() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -189,24 +270,32 @@ fn local_tier_provider(
     base: PathBuf,
     inherit_agent_stderr: bool,
     allowed_local_repository_roots: Vec<PathBuf>,
+    external_workdir: Option<PathBuf>,
     hand_factory: Option<Arc<dyn HandExecutorFactory>>,
-    namespace_hand_bin: String,
+    namespace_companion: SandboxCompanion,
     hand_idle_after: std::time::Duration,
     warm_pool_config: awaken_sandbox_local::WarmNamespacePoolConfig,
 ) -> Result<Option<LocalTierProvider>, String> {
     Ok(match tier {
-        SandboxTier::Local => Some((
-            SandboxEnvironmentProvider::workdir_with_agent_stderr(base, inherit_agent_stderr)
-                .with_allowed_local_repository_roots(allowed_local_repository_roots),
-            None,
-        )),
+        SandboxTier::Local => {
+            let mut provider =
+                SandboxEnvironmentProvider::workdir_with_agent_stderr(base, inherit_agent_stderr)
+                    .with_allowed_local_repository_roots(allowed_local_repository_roots);
+            if let Some(workdir) = external_workdir {
+                provider = provider.with_external_workspace(workdir);
+            }
+            Some((provider, None))
+        }
         SandboxTier::Namespace => {
             let hand_factory = hand_factory
                 .ok_or("namespace Session environments require a hand executor factory")?;
-            if cfg!(target_os = "linux") && warm_pool_config.per_shape_target > 0 {
-                let pool = Arc::new(awaken_sandbox_local::WarmNamespacePool::new(
+            if external_workdir.is_none()
+                && cfg!(target_os = "linux")
+                && warm_pool_config.per_shape_target > 0
+            {
+                let pool = Arc::new(awaken_sandbox_local::WarmNamespacePool::with_companion(
                     base.clone(),
-                    namespace_hand_bin.clone(),
+                    namespace_companion.clone(),
                     inherit_agent_stderr,
                     warm_pool_config,
                 ));
@@ -236,11 +325,11 @@ fn local_tier_provider(
                 pool.ensure_auto_warm(&default_spec);
                 let capacity: Arc<dyn awaken_provisioning_contract::SandboxCapacity> = pool.clone();
                 Some((
-                    SandboxEnvironmentProvider::namespace_with_warm_pool(
+                    SandboxEnvironmentProvider::namespace_with_warm_pool_companion(
                         base,
                         inherit_agent_stderr,
                         hand_factory,
-                        namespace_hand_bin,
+                        namespace_companion,
                         hand_idle_after,
                         pool,
                     )
@@ -248,17 +337,18 @@ fn local_tier_provider(
                     Some(capacity),
                 ))
             } else {
-                Some((
-                    SandboxEnvironmentProvider::namespace_with_agent_stderr(
-                        base,
-                        inherit_agent_stderr,
-                        hand_factory,
-                        namespace_hand_bin,
-                        hand_idle_after,
-                    )
-                    .with_allowed_local_repository_roots(allowed_local_repository_roots),
-                    None,
-                ))
+                let mut provider = SandboxEnvironmentProvider::namespace_with_companion(
+                    base,
+                    inherit_agent_stderr,
+                    hand_factory,
+                    namespace_companion,
+                    hand_idle_after,
+                )
+                .with_allowed_local_repository_roots(allowed_local_repository_roots);
+                if let Some(workdir) = external_workdir {
+                    provider = provider.with_external_workspace(workdir);
+                }
+                Some((provider, None))
             }
         }
         SandboxTier::Docker | SandboxTier::Podman | SandboxTier::K8s => None,
@@ -275,6 +365,24 @@ pub async fn select_local_session_environment(
     deployment: &DeploymentConfig,
     hand_factory: Option<Arc<dyn HandExecutorFactory>>,
     namespace_hand_path: PathBuf,
+) -> Result<SessionExecutorBuilder, String> {
+    select_local_session_environment_with_companion(
+        host,
+        deployment,
+        hand_factory,
+        Some(SandboxCompanion::standalone(namespace_hand_path)),
+    )
+    .await
+}
+
+/// Same as [`select_local_session_environment`], accepting a typed
+/// [`SandboxCompanion`] (or resolving the installed sibling / embedded
+/// `__sandbox` companion when `None`).
+pub async fn select_local_session_environment_with_companion(
+    host: SessionExecutorBuilder,
+    deployment: &DeploymentConfig,
+    hand_factory: Option<Arc<dyn HandExecutorFactory>>,
+    explicit_companion: Option<SandboxCompanion>,
 ) -> Result<SessionExecutorBuilder, String> {
     deployment.validate_local_execution()?;
     let explicit = host.session_environment_provider_installed();
@@ -293,6 +401,30 @@ pub async fn select_local_session_environment(
         .await
         .map_err(|error| format!("configure the Session sandbox tier: {error}"))?
     };
+    if !explicit && tier == SandboxTier::Local && deployment.sandbox_tier == SandboxTier::Local {
+        eprintln!(
+            "awaken: sandbox isolation is explicitly disabled (sandbox_tier=local); \
+             tools execute directly on the host without OS or container isolation."
+        );
+    }
+    let external_workdir = match &deployment.sandbox.workdir {
+        Some(workdir) => {
+            let canonical = std::fs::canonicalize(workdir).map_err(|error| {
+                format!(
+                    "configure --workdir {}: directory does not exist or is not accessible: {error}",
+                    workdir.display()
+                )
+            })?;
+            if !canonical.is_dir() {
+                return Err(format!(
+                    "configure --workdir {}: path is not a directory",
+                    canonical.display()
+                ));
+            }
+            Some(canonical)
+        }
+        None => None,
+    };
     // Namespace and TrustedHost validate and install the same local companion.
     let trusted_hand_factory = if deployment.trusted_host_enabled() {
         Some(
@@ -303,10 +435,20 @@ pub async fn select_local_session_environment(
     } else {
         None
     };
-    if (!explicit && tier == SandboxTier::Namespace) || trusted_hand_factory.is_some() {
-        validate_namespace_hand_bin(&namespace_hand_path).await?;
-    }
-    let namespace_hand_bin = namespace_hand_path.to_string_lossy().into_owned();
+    let needs_companion =
+        (!explicit && tier == SandboxTier::Namespace) || trusted_hand_factory.is_some();
+    let namespace_companion = if needs_companion {
+        let companion = match explicit_companion {
+            Some(companion) => companion,
+            None => installed_namespace_companion()?,
+        };
+        validate_namespace_hand_bin(&companion).await?;
+        companion
+    } else {
+        explicit_companion.unwrap_or_else(|| {
+            SandboxCompanion::standalone(format!("awaken-sandbox{}", std::env::consts::EXE_SUFFIX))
+        })
+    };
     let hand_idle_after =
         std::time::Duration::from_secs(deployment.sandbox.container_hand_idle_secs);
     let mut host = host;
@@ -331,14 +473,22 @@ pub async fn select_local_session_environment(
         .with_allowed_local_repository_roots(
             deployment.sandbox.allowed_local_repository_roots.clone(),
         );
+        if let Some(workdir) = external_workdir.clone() {
+            provider = provider.with_external_workspace(workdir);
+        }
         if let Some(factory) = trusted_hand_factory {
-            provider.install_workdir_hand(factory, namespace_hand_bin.clone(), hand_idle_after);
+            provider.install_workdir_hand_companion(
+                factory,
+                namespace_companion.clone(),
+                hand_idle_after,
+            );
         }
         #[cfg(target_os = "linux")]
         if deployment.sandbox.trusted_host_scoped_execution {
-            let execution =
-                awaken_sandbox_local::LocalExecutionDeployment::discover(namespace_hand_path)
-                    .map_err(|error| format!("configure TrustedHost execution: {error}"))?;
+            let execution = awaken_sandbox_local::LocalExecutionDeployment::discover_companion(
+                namespace_companion.clone(),
+            )
+            .map_err(|error| format!("configure TrustedHost execution: {error}"))?;
             provider
                 .install_scoped_execution(execution)
                 .await
@@ -361,8 +511,9 @@ pub async fn select_local_session_environment(
             base,
             deployment.sandbox.inherit_agent_stderr,
             deployment.sandbox.allowed_local_repository_roots.clone(),
+            external_workdir,
             hand_factory,
-            namespace_hand_bin,
+            namespace_companion,
             hand_idle_after,
             warm_pool_config,
         )?
@@ -395,10 +546,15 @@ pub fn with_backend_owned_environment(
     {
         return host;
     }
-    let provider = SandboxEnvironmentProvider::trusted_host_workdir_with_agent_stderr(
+    let mut provider = SandboxEnvironmentProvider::trusted_host_workdir_with_agent_stderr(
         awaken_deployment_config::session_sandbox_base(deployment).join("backend-owned"),
         deployment.sandbox.inherit_agent_stderr,
-    );
+    )
+    .with_allowed_local_repository_roots(deployment.sandbox.allowed_local_repository_roots.clone());
+    if let Some(workdir) = &deployment.sandbox.workdir {
+        let resolved = std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.clone());
+        provider = provider.with_external_workspace(resolved);
+    }
     host.with_backend_owned_environment_provider(provider.into_provider_roles())
 }
 
@@ -560,6 +716,66 @@ mod tests {
             deps.join(companion_name),
             "missing profile companion preserves fail-closed sibling validation"
         );
+    }
+
+    #[tokio::test]
+    async fn companion_resolution_decision_table_is_fail_closed_and_never_uses_path() {
+        // Decision table:
+        // R1 sibling present (valid or broken) -> standalone sibling (prefix_args = []);
+        //    broken sibling fails closed in validate_namespace_hand_bin (no bypass to self).
+        // R2 sibling missing + self exists as file -> self_reexec (prefix_args = ["__sandbox"]).
+        // R3 sibling missing + self missing / deleted / relative -> Err (fail closed, never $PATH).
+        let root = tempfile::tempdir().unwrap();
+        let bin_dir = root.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let exe_name = format!("awaken{}", std::env::consts::EXE_SUFFIX);
+        let companion_name = format!("awaken-sandbox{}", std::env::consts::EXE_SUFFIX);
+        let self_exe = bin_dir.join(&exe_name);
+        std::fs::write(&self_exe, b"not-an-elf").unwrap();
+
+        // R2: no sibling -> self_reexec with ["__sandbox"]
+        let resolved = resolve_namespace_companion(&self_exe).expect("R2 self_reexec");
+        assert_eq!(resolved, SandboxCompanion::self_reexec(&self_exe));
+        assert!(resolved.is_embedded());
+        assert_eq!(
+            resolved.prefix_args(),
+            &[awaken_sandbox_local::EMBEDDED_SANDBOX_ARG]
+        );
+
+        // R1: sibling present -> standalone sibling even if broken; validation fails closed.
+        let sibling = bin_dir.join(&companion_name);
+        std::fs::write(&sibling, b"broken-companion").unwrap();
+        let resolved = resolve_namespace_companion(&self_exe).expect("R1 sibling wins");
+        assert_eq!(resolved, SandboxCompanion::standalone(&sibling));
+        assert!(!resolved.is_embedded());
+        assert!(
+            validate_namespace_hand_bin(&resolved).await.is_err(),
+            "R1 broken sibling must fail closed"
+        );
+
+        // R3: deleted / missing / relative exe -> fail closed (never searches $PATH).
+        std::fs::remove_file(&sibling).unwrap();
+        let deleted = bin_dir.join("awaken (deleted)");
+        assert!(resolve_namespace_companion(&deleted).is_err(), "R3 deleted");
+        assert!(
+            resolve_namespace_companion(Path::new("awaken")).is_err(),
+            "R3 relative path never searches PATH"
+        );
+        std::fs::remove_file(&self_exe).unwrap();
+        assert!(
+            resolve_namespace_companion(&self_exe).is_err(),
+            "R3 missing self"
+        );
+    }
+
+    #[test]
+    fn container_tiers_keep_container_hand_bin_isolated_from_host_embedded_sandbox() {
+        // Container tiers (Docker, Podman, K8s) must keep container_hand_bin
+        // pointing at the container image path (`/usr/local/bin/awaken-sandbox`)
+        // and never conflate it with host `awaken __sandbox`.
+        let settings = awaken_deployment_config::SandboxSettings::default();
+        assert_eq!(settings.container_hand_bin, "/usr/local/bin/awaken-sandbox");
+        assert!(!settings.container_hand_bin.contains("__sandbox"));
     }
 }
 
@@ -799,5 +1015,96 @@ mod startup_tests {
             .expect("S5/S6 explicit invalid artifact must fail startup");
             assert!(error.contains(reason), "S5/S6 expected {reason}: {error}");
         }
+    }
+
+    #[tokio::test]
+    async fn backend_owned_environment_forwards_external_workdir_and_preserves_user_files() {
+        // Cause/effect decision table for BackendOwned ACP `--workdir` forwarding:
+        // R1: `deployment.sandbox.workdir = Some(host_dir)` -> BackendOwned provider
+        //     realizes its sandbox directly at canonical `host_dir`, ACP `workspace_cwd`
+        //     matches canonical `host_dir`, and disposing the sandbox NEVER deletes user files.
+        // R2: `deployment.sandbox.workdir = None` -> BackendOwned provider realizes an
+        //     isolated per-session workspace under `<base>/backend-owned/`.
+        let sandbox_base = tempfile::tempdir().unwrap();
+        let user_project = tempfile::tempdir().unwrap();
+        let marker = user_project.path().join("acp_marker.txt");
+        std::fs::write(&marker, "AWAKEN_WORKDIR_OK\n").unwrap();
+        let canonical_project = std::fs::canonicalize(user_project.path()).unwrap();
+
+        let mut with_wd = DeploymentConfig::ephemeral();
+        with_wd.storage_dir = Some(sandbox_base.path().to_path_buf());
+        with_wd.sandbox_tier = SandboxTier::Namespace;
+        with_wd.sandbox.workdir = Some(user_project.path().to_path_buf());
+        let builder_r1 = with_backend_owned_environment(host(with_wd.clone()).await, &with_wd);
+        let provider_r1 = builder_r1
+            .installed_backend_owned_environment_provider()
+            .expect("R1 backend-owned provider installed")
+            .clone();
+        let spec_r1 = awaken_provisioning_contract::SandboxSpec {
+            process_tree_supervision: false,
+            scope: "acp-workdir-r1".into(),
+            isolation: awaken_provisioning_contract::IsolationClass::Workdir,
+            mounts: Vec::new(),
+            env: Vec::new(),
+            packages: Default::default(),
+            network: awaken_provisioning_contract::NetworkPolicy::Unrestricted,
+            outputs_path: awaken_provisioning_contract::WorkspaceLayout::OUTPUTS_ROOT.into(),
+            requests: Default::default(),
+            limits: Default::default(),
+            filesystem_continuity: awaken_provisioning_contract::FilesystemContinuity::Retained,
+            lease_ttl_secs: None,
+            control_services: Default::default(),
+            environment: None,
+            command: Vec::new(),
+            deny_tool_egress: false,
+        };
+        let env_r1 = provider_r1
+            .realizer()
+            .create_unattached(&spec_r1)
+            .await
+            .expect("R1 create sandbox");
+        let view_r1 = env_r1.agent_process().filesystem_view(None);
+        assert_eq!(
+            PathBuf::from(&view_r1.protocol_cwd),
+            canonical_project,
+            "R1 ACP protocol_cwd must point to canonical --workdir"
+        );
+        env_r1.lifecycle().dispose().await.expect("R1 dispose");
+        assert!(
+            marker.exists(),
+            "R1 disposing BackendOwned sandbox must NEVER delete external --workdir files"
+        );
+
+        let mut without_wd = DeploymentConfig::ephemeral();
+        without_wd.storage_dir = Some(sandbox_base.path().to_path_buf());
+        without_wd.sandbox_tier = SandboxTier::Namespace;
+        without_wd.sandbox.workdir = None;
+        let builder_r2 =
+            with_backend_owned_environment(host(without_wd.clone()).await, &without_wd);
+        let provider_r2 = builder_r2
+            .installed_backend_owned_environment_provider()
+            .expect("R2 backend-owned provider installed")
+            .clone();
+        let spec_r2 = awaken_provisioning_contract::SandboxSpec {
+            scope: "acp-workdir-r2".into(),
+            ..spec_r1
+        };
+        let env_r2 = provider_r2
+            .realizer()
+            .create_unattached(&spec_r2)
+            .await
+            .expect("R2 create sandbox");
+        let view_r2 = env_r2.agent_process().filesystem_view(None);
+        assert_ne!(
+            PathBuf::from(&view_r2.protocol_cwd),
+            canonical_project,
+            "R2 without --workdir stays isolated under backend-owned base"
+        );
+        assert!(
+            view_r2.protocol_cwd.contains("backend-owned"),
+            "R2 path under backend-owned: {}",
+            view_r2.protocol_cwd
+        );
+        env_r2.lifecycle().dispose().await.expect("R2 dispose");
     }
 }

@@ -122,6 +122,29 @@ impl awaken_session_execution_contract::SessionAgentCoordination for RecordingSe
         ))
     }
 
+    async fn list_session_child_threads(
+        &self,
+        _session_id: &SessionId,
+        _include_archived: bool,
+    ) -> Result<
+        Vec<awaken_session_execution_contract::SessionChildThreadSummary>,
+        awaken_runtime_contract::runs::RunError,
+    > {
+        Err(awaken_runtime_contract::runs::RunError::internal(
+            "signed Worker transport does not own public child-thread listing",
+        ))
+    }
+
+    async fn archive_session_thread(
+        &self,
+        _session_id: &SessionId,
+        _child_thread_id: &ThreadId,
+    ) -> Result<(), awaken_runtime_contract::runs::RunError> {
+        Err(awaken_runtime_contract::runs::RunError::internal(
+            "signed Worker transport does not own public Thread archiving",
+        ))
+    }
+
     async fn reply_session_thread_tool(
         &self,
         _command: awaken_session_contract::SessionThreadToolReplyCommand,

@@ -565,8 +565,15 @@ pub(super) mod tests {
                     },
                     supervisor.clone(),
                 ));
-                let runtime =
-                    Arc::new(Runtime::new().with_plugin(plugin).with_tool(remote.clone()));
+                // B1/B2 asserts that an in-flight tool effect completes after
+                // takeover without a post-effect spill ownership check; lost
+                // authority fencing a spiller is verified separately.
+                let runtime = Arc::new(
+                    Runtime::new()
+                        .without_tool_output_spiller()
+                        .with_plugin(plugin)
+                        .with_tool(remote.clone()),
+                );
                 let commit = local_commit();
                 let observer = BackgroundTaskTerminalObserver::new(
                     runtime.clone(),

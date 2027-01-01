@@ -145,6 +145,7 @@ pub fn awaken_tool_contract::tool::RawToolRegistry::cancel_task<'life0, 'life1, 
 pub fn awaken_tool_contract::tool::RawToolRegistry::poll_task<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 awaken_tool_contract::tool::ToolCall, &'life2 awaken_tool_contract::tool::ToolTaskHandle) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_tool_contract::tool::ToolTaskPoll, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
 pub fn awaken_tool_contract::tool::RawToolRegistry::start_task<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 awaken_tool_contract::tool::ToolCall) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_tool_contract::tool::ToolTaskStart, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 impl awaken_tool_contract::tool::ToolExecutor for awaken_tool_contract::tool::RawToolRegistry
+pub fn awaken_tool_contract::tool::RawToolRegistry::accepts_arguments(&self, &str, &serde_json::value::Value) -> bool
 pub fn awaken_tool_contract::tool::RawToolRegistry::concurrency(&self, &str, &serde_json::value::Value) -> awaken_tool_contract::tool::ToolConcurrency
 pub fn awaken_tool_contract::tool::RawToolRegistry::durable_tasks(&self) -> core::option::Option<&dyn awaken_tool_contract::tool::DurableTaskExecutor>
 pub fn awaken_tool_contract::tool::RawToolRegistry::execution_domain<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 awaken_tool_contract::tool::ToolCall) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_tool_contract::tool_batch::ToolExecutionDomain, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
@@ -226,6 +227,7 @@ pub fn awaken_tool_contract::tool::DurableTaskTool::cancel_task<'life0, 'life1, 
 pub fn awaken_tool_contract::tool::DurableTaskTool::poll_task<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 awaken_tool_contract::tool::ToolCall, &'life2 awaken_tool_contract::tool::ToolTaskHandle) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_tool_contract::tool::ToolTaskPoll, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
 pub fn awaken_tool_contract::tool::DurableTaskTool::start_task<'life0, 'async_trait>(&'life0 self, awaken_tool_contract::tool::ToolCall) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_tool_contract::tool::ToolTaskStart, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub trait awaken_tool_contract::tool::RawTool: core::marker::Send + core::marker::Sync
+pub fn awaken_tool_contract::tool::RawTool::accepts_arguments(&self, &serde_json::value::Value) -> bool
 pub fn awaken_tool_contract::tool::RawTool::concurrency(&self, &serde_json::value::Value) -> awaken_tool_contract::tool::ToolConcurrency
 pub fn awaken_tool_contract::tool::RawTool::durable_tasks(&self) -> core::option::Option<&dyn awaken_tool_contract::tool::DurableTaskTool>
 pub fn awaken_tool_contract::tool::RawTool::execution_domain(&self) -> awaken_tool_contract::tool_batch::ToolExecutionDomain
@@ -234,6 +236,7 @@ pub fn awaken_tool_contract::tool::RawTool::id(&self) -> &str
 pub fn awaken_tool_contract::tool::RawTool::invoke<'life0, 'async_trait>(&'life0 self, awaken_tool_contract::tool::ToolCall) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_tool_contract::tool::ToolOutput, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub fn awaken_tool_contract::tool::RawTool::recovery_capability(&self) -> awaken_tool_contract::tool::ToolRecoveryCapability
 impl<T: awaken_tool_contract::tool::Tool> awaken_tool_contract::tool::RawTool for awaken_tool_contract::typed::Erased<T>
+pub fn awaken_tool_contract::typed::Erased<T>::accepts_arguments(&self, &serde_json::value::Value) -> bool
 pub fn awaken_tool_contract::typed::Erased<T>::concurrency(&self, &serde_json::value::Value) -> awaken_tool_contract::tool::ToolConcurrency
 pub fn awaken_tool_contract::typed::Erased<T>::durable_tasks(&self) -> core::option::Option<&dyn awaken_tool_contract::tool::DurableTaskTool>
 pub fn awaken_tool_contract::typed::Erased<T>::execution_domain(&self) -> awaken_tool_contract::tool_batch::ToolExecutionDomain
@@ -255,12 +258,14 @@ pub trait awaken_tool_contract::tool::ToolExecutionFactsResolver: core::marker::
 pub fn awaken_tool_contract::tool::ToolExecutionFactsResolver::resolve(&self, &awaken_tool_contract::tool::ToolCall) -> core::result::Result<awaken_tool_contract::tool::ToolExecutionFacts, awaken_tool_contract::tool::ToolError>
 pub trait awaken_tool_contract::tool::ToolExecutionPermit: core::marker::Send
 pub trait awaken_tool_contract::tool::ToolExecutor: core::marker::Send + core::marker::Sync
+pub fn awaken_tool_contract::tool::ToolExecutor::accepts_arguments(&self, &str, &serde_json::value::Value) -> bool
 pub fn awaken_tool_contract::tool::ToolExecutor::concurrency(&self, &str, &serde_json::value::Value) -> awaken_tool_contract::tool::ToolConcurrency
 pub fn awaken_tool_contract::tool::ToolExecutor::durable_tasks(&self) -> core::option::Option<&dyn awaken_tool_contract::tool::DurableTaskExecutor>
 pub fn awaken_tool_contract::tool::ToolExecutor::execution_domain<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 awaken_tool_contract::tool::ToolCall) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_tool_contract::tool_batch::ToolExecutionDomain, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn awaken_tool_contract::tool::ToolExecutor::invoke<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 awaken_tool_contract::tool::ToolCall) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_tool_contract::tool::ToolOutput, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn awaken_tool_contract::tool::ToolExecutor::recovery_capability(&self, &str) -> awaken_tool_contract::tool::ToolRecoveryCapability
 impl awaken_tool_contract::tool::ToolExecutor for awaken_tool_contract::tool::RawToolRegistry
+pub fn awaken_tool_contract::tool::RawToolRegistry::accepts_arguments(&self, &str, &serde_json::value::Value) -> bool
 pub fn awaken_tool_contract::tool::RawToolRegistry::concurrency(&self, &str, &serde_json::value::Value) -> awaken_tool_contract::tool::ToolConcurrency
 pub fn awaken_tool_contract::tool::RawToolRegistry::durable_tasks(&self) -> core::option::Option<&dyn awaken_tool_contract::tool::DurableTaskExecutor>
 pub fn awaken_tool_contract::tool::RawToolRegistry::execution_domain<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 awaken_tool_contract::tool::ToolCall) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_tool_contract::tool_batch::ToolExecutionDomain, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
@@ -481,6 +486,7 @@ pub struct awaken_tool_contract::tool_discovery::ToolSearchLimitError(_)
 pub mod awaken_tool_contract::typed
 pub struct awaken_tool_contract::typed::Erased<T>
 impl<T: awaken_tool_contract::tool::Tool> awaken_tool_contract::tool::RawTool for awaken_tool_contract::typed::Erased<T>
+pub fn awaken_tool_contract::typed::Erased<T>::accepts_arguments(&self, &serde_json::value::Value) -> bool
 pub fn awaken_tool_contract::typed::Erased<T>::concurrency(&self, &serde_json::value::Value) -> awaken_tool_contract::tool::ToolConcurrency
 pub fn awaken_tool_contract::typed::Erased<T>::durable_tasks(&self) -> core::option::Option<&dyn awaken_tool_contract::tool::DurableTaskTool>
 pub fn awaken_tool_contract::typed::Erased<T>::execution_domain(&self) -> awaken_tool_contract::tool_batch::ToolExecutionDomain
@@ -583,6 +589,7 @@ pub fn awaken_tool_contract::tool::RawToolRegistry::cancel_task<'life0, 'life1, 
 pub fn awaken_tool_contract::tool::RawToolRegistry::poll_task<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 awaken_tool_contract::tool::ToolCall, &'life2 awaken_tool_contract::tool::ToolTaskHandle) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_tool_contract::tool::ToolTaskPoll, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
 pub fn awaken_tool_contract::tool::RawToolRegistry::start_task<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 awaken_tool_contract::tool::ToolCall) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_tool_contract::tool::ToolTaskStart, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 impl awaken_tool_contract::tool::ToolExecutor for awaken_tool_contract::tool::RawToolRegistry
+pub fn awaken_tool_contract::tool::RawToolRegistry::accepts_arguments(&self, &str, &serde_json::value::Value) -> bool
 pub fn awaken_tool_contract::tool::RawToolRegistry::concurrency(&self, &str, &serde_json::value::Value) -> awaken_tool_contract::tool::ToolConcurrency
 pub fn awaken_tool_contract::tool::RawToolRegistry::durable_tasks(&self) -> core::option::Option<&dyn awaken_tool_contract::tool::DurableTaskExecutor>
 pub fn awaken_tool_contract::tool::RawToolRegistry::execution_domain<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 awaken_tool_contract::tool::ToolCall) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_tool_contract::tool_batch::ToolExecutionDomain, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
@@ -719,6 +726,7 @@ pub fn awaken_tool_contract::DurableTaskTool::cancel_task<'life0, 'life1, 'life2
 pub fn awaken_tool_contract::DurableTaskTool::poll_task<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 awaken_tool_contract::tool::ToolCall, &'life2 awaken_tool_contract::tool::ToolTaskHandle) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_tool_contract::tool::ToolTaskPoll, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
 pub fn awaken_tool_contract::DurableTaskTool::start_task<'life0, 'async_trait>(&'life0 self, awaken_tool_contract::tool::ToolCall) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_tool_contract::tool::ToolTaskStart, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub trait awaken_tool_contract::RawTool: core::marker::Send + core::marker::Sync
+pub fn awaken_tool_contract::RawTool::accepts_arguments(&self, &serde_json::value::Value) -> bool
 pub fn awaken_tool_contract::RawTool::concurrency(&self, &serde_json::value::Value) -> awaken_tool_contract::tool::ToolConcurrency
 pub fn awaken_tool_contract::RawTool::durable_tasks(&self) -> core::option::Option<&dyn awaken_tool_contract::tool::DurableTaskTool>
 pub fn awaken_tool_contract::RawTool::execution_domain(&self) -> awaken_tool_contract::tool_batch::ToolExecutionDomain
@@ -727,6 +735,7 @@ pub fn awaken_tool_contract::RawTool::id(&self) -> &str
 pub fn awaken_tool_contract::RawTool::invoke<'life0, 'async_trait>(&'life0 self, awaken_tool_contract::tool::ToolCall) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_tool_contract::tool::ToolOutput, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub fn awaken_tool_contract::RawTool::recovery_capability(&self) -> awaken_tool_contract::tool::ToolRecoveryCapability
 impl<T: awaken_tool_contract::tool::Tool> awaken_tool_contract::tool::RawTool for awaken_tool_contract::typed::Erased<T>
+pub fn awaken_tool_contract::typed::Erased<T>::accepts_arguments(&self, &serde_json::value::Value) -> bool
 pub fn awaken_tool_contract::typed::Erased<T>::concurrency(&self, &serde_json::value::Value) -> awaken_tool_contract::tool::ToolConcurrency
 pub fn awaken_tool_contract::typed::Erased<T>::durable_tasks(&self) -> core::option::Option<&dyn awaken_tool_contract::tool::DurableTaskTool>
 pub fn awaken_tool_contract::typed::Erased<T>::execution_domain(&self) -> awaken_tool_contract::tool_batch::ToolExecutionDomain
@@ -748,12 +757,14 @@ pub trait awaken_tool_contract::ToolExecutionAdmission: core::marker::Send + cor
 pub fn awaken_tool_contract::ToolExecutionAdmission::acquire<'async_trait>(alloc::sync::Arc<Self>, awaken_tool_contract::tool::ToolConcurrency) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::boxed::Box<dyn awaken_tool_contract::tool::ToolExecutionPermit>, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait
 pub trait awaken_tool_contract::ToolExecutionPermit: core::marker::Send
 pub trait awaken_tool_contract::ToolExecutor: core::marker::Send + core::marker::Sync
+pub fn awaken_tool_contract::ToolExecutor::accepts_arguments(&self, &str, &serde_json::value::Value) -> bool
 pub fn awaken_tool_contract::ToolExecutor::concurrency(&self, &str, &serde_json::value::Value) -> awaken_tool_contract::tool::ToolConcurrency
 pub fn awaken_tool_contract::ToolExecutor::durable_tasks(&self) -> core::option::Option<&dyn awaken_tool_contract::tool::DurableTaskExecutor>
 pub fn awaken_tool_contract::ToolExecutor::execution_domain<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 awaken_tool_contract::tool::ToolCall) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_tool_contract::tool_batch::ToolExecutionDomain, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn awaken_tool_contract::ToolExecutor::invoke<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 awaken_tool_contract::tool::ToolCall) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_tool_contract::tool::ToolOutput, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn awaken_tool_contract::ToolExecutor::recovery_capability(&self, &str) -> awaken_tool_contract::tool::ToolRecoveryCapability
 impl awaken_tool_contract::tool::ToolExecutor for awaken_tool_contract::tool::RawToolRegistry
+pub fn awaken_tool_contract::tool::RawToolRegistry::accepts_arguments(&self, &str, &serde_json::value::Value) -> bool
 pub fn awaken_tool_contract::tool::RawToolRegistry::concurrency(&self, &str, &serde_json::value::Value) -> awaken_tool_contract::tool::ToolConcurrency
 pub fn awaken_tool_contract::tool::RawToolRegistry::durable_tasks(&self) -> core::option::Option<&dyn awaken_tool_contract::tool::DurableTaskExecutor>
 pub fn awaken_tool_contract::tool::RawToolRegistry::execution_domain<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 awaken_tool_contract::tool::ToolCall) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_tool_contract::tool_batch::ToolExecutionDomain, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait

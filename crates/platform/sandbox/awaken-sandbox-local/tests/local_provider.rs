@@ -298,6 +298,165 @@ async fn rooted_bash_reuses_the_process_runtime_paths_and_publishes_outputs() {
 }
 
 #[tokio::test]
+async fn external_workdir_rooted_tools_project_workspace_to_user_dir_and_mnt_to_sandbox_root() {
+    // Cause/effect decision table for LocalProvider::with_external_workspace (`--workdir`):
+    // R1: relative `note.txt`, logical `/workspace/note.txt`, and absolute `<external>/note.txt`
+    //     all resolve to `<external>/note.txt` (never creating a phantom `<external>/workspace/`).
+    // R2: `/mnt/input.txt`, `/mnt/session/outputs/a.txt`, and `outputs/b.txt` land inside
+    //     `<sandbox_root>/mnt/...` (never polluting `<external>/mnt/`) and are harvested by artifacts().
+    // R3: paths escaping `<external>` (relative `../outside.txt` or outside absolute path) fail closed.
+    // R4: bash starts in `<external>` with AWAKEN_PROJECT_DIR == <external>.
+    // R5: disposing the sandbox never deletes `<external>` or its files.
+    let sandbox_base = tempfile::tempdir().unwrap();
+    let user_parent = tempfile::tempdir().unwrap();
+    let user_dir = user_parent.path().join("my-repo");
+    std::fs::create_dir(&user_dir).unwrap();
+    let canonical_user = std::fs::canonicalize(&user_dir).unwrap();
+    let outside = user_parent.path().join("outside.txt");
+    std::fs::write(&outside, b"secret").unwrap();
+
+    let provider = LocalProvider::new(sandbox_base.path()).with_external_workspace(&user_dir);
+    let sandbox = provider
+        .create_sandbox(&spec("t-ext-workdir-proj"))
+        .await
+        .unwrap();
+    let tools = sandbox.rooted_tools();
+    let find = |id: &str| tools.iter().find(|t| t.id() == id).unwrap();
+
+    // R1: `/workspace/note.txt`, relative `note.txt`, and `<external>/note.txt` are identical.
+    find("write")
+        .invoke(ToolCall {
+            call_id: "w1".into(),
+            tool_id: "write".into(),
+            arguments: serde_json::json!({"file_path": "/workspace/note.txt", "content": "v1"}),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(canonical_user.join("note.txt")).unwrap(),
+        "v1",
+        "R1 /workspace maps directly to external user_dir"
+    );
+    assert!(
+        !canonical_user.join("workspace").exists(),
+        "R1 must never create phantom <external>/workspace subdir"
+    );
+    find("edit")
+        .invoke(ToolCall {
+            call_id: "e1".into(),
+            tool_id: "edit".into(),
+            arguments: serde_json::json!({
+                "file_path": "note.txt",
+                "old_string": "v1",
+                "new_string": "v2"
+            }),
+        })
+        .await
+        .unwrap();
+    let abs_read = find("read")
+        .invoke(ToolCall {
+            call_id: "r1".into(),
+            tool_id: "read".into(),
+            arguments: serde_json::json!({"file_path": canonical_user.join("note.txt")}),
+        })
+        .await
+        .unwrap();
+    assert!(abs_read.text().contains("v2"), "R1 abs read sees edit");
+
+    // R2: `/mnt/session/outputs/...` and `outputs/...` land inside sandbox_root, not user_dir.
+    find("write")
+        .invoke(ToolCall {
+            call_id: "w-out-1".into(),
+            tool_id: "write".into(),
+            arguments: serde_json::json!({
+                "file_path": "/mnt/session/outputs/a.txt",
+                "content": "deliverable-a"
+            }),
+        })
+        .await
+        .unwrap();
+    find("write")
+        .invoke(ToolCall {
+            call_id: "w-out-2".into(),
+            tool_id: "write".into(),
+            arguments: serde_json::json!({
+                "file_path": "outputs/b.txt",
+                "content": "deliverable-b"
+            }),
+        })
+        .await
+        .unwrap();
+    assert!(
+        !canonical_user.join("mnt").exists(),
+        "R2 must never pollute <external>/mnt"
+    );
+    assert!(
+        !canonical_user.join("outputs").exists(),
+        "R2 must never pollute <external>/outputs"
+    );
+    let artifacts = pc::Sandbox::artifacts(&sandbox).await.unwrap();
+    let artifact_paths: Vec<&str> = artifacts.iter().map(|a| a.path.as_str()).collect();
+    assert!(
+        artifact_paths.iter().any(|p| p.ends_with("/a.txt")),
+        "R2 harvested /mnt/session/outputs/a.txt: {artifact_paths:?}"
+    );
+    assert!(
+        artifact_paths.iter().any(|p| p.ends_with("/b.txt")),
+        "R2 harvested outputs/b.txt: {artifact_paths:?}"
+    );
+
+    // R3: escape outside user_dir fails closed.
+    for bad in [
+        serde_json::json!({"file_path": "../outside.txt"}),
+        serde_json::json!({"file_path": outside}),
+    ] {
+        assert!(
+            find("read")
+                .invoke(ToolCall {
+                    call_id: "r-bad".into(),
+                    tool_id: "read".into(),
+                    arguments: bad,
+                })
+                .await
+                .is_err(),
+            "R3 outside path must fail closed"
+        );
+    }
+
+    // R4: bash runs in canonical_user with AWAKEN_PROJECT_DIR == canonical_user.
+    let bash_out = find("bash")
+        .invoke(ToolCall {
+            call_id: "b1".into(),
+            tool_id: "bash".into(),
+            arguments: serde_json::json!({"command": "pwd && printf '%s' \"$AWAKEN_PROJECT_DIR\""}),
+        })
+        .await
+        .unwrap();
+    assert!(!bash_out.is_error, "R4: {}", bash_out.text());
+    let bash_text = bash_out.text();
+    let lines: Vec<&str> = bash_text.lines().collect();
+    assert_eq!(lines.len(), 2, "R4 output lines: {:?}", lines);
+    assert_eq!(
+        std::fs::canonicalize(lines[0]).unwrap(),
+        canonical_user,
+        "R4 pwd"
+    );
+    assert_eq!(
+        std::fs::canonicalize(lines[1]).unwrap(),
+        canonical_user,
+        "R4 AWAKEN_PROJECT_DIR"
+    );
+
+    // R5: disposing sandbox preserves external user files.
+    pc::Sandbox::dispose_unattached(&sandbox).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(canonical_user.join("note.txt")).unwrap(),
+        "v2",
+        "R5 user files preserved after dispose"
+    );
+}
+
+#[tokio::test]
 async fn file_mount_is_realized_and_readable_by_a_process() {
     let tmp = tempfile::tempdir().unwrap();
     let provider = LocalProvider::new(tmp.path()).with_blob("file_x", b"data123".to_vec());

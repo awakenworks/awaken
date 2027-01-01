@@ -1010,7 +1010,7 @@ impl RawTool for FailingExecTool {
 #[tokio::test]
 async fn an_execution_error_yields_a_model_visible_error_result_and_continues() {
     let runtime = Runtime::new()
-        .with_llm(Arc::new(CallsTool("echo")))
+        .with_llm(Arc::new(ToolThenText::new()))
         .with_tool(Arc::new(FailingExecTool))
         .with_gate(Arc::new(ConstGate(GateOutcome::Allow)));
 
@@ -1226,7 +1226,7 @@ async fn every_prepared_tool_action_preserves_return_evidence_and_drop_uncertain
             let call = ToolCall {
                 call_id: "observed".into(),
                 tool_id: "echo".into(),
-                arguments: serde_json::json!({}),
+                arguments: serde_json::json!({"text": "observed"}),
             };
             let handle = ToolTaskHandle {
                 owner: "fixture".into(),
@@ -1332,7 +1332,7 @@ async fn fresh_and_recovered_tool_uncertainty_use_the_same_terminal_decision() {
                     ToolCall {
                         call_id: "recovery".into(),
                         tool_id: "echo".into(),
-                        arguments: serde_json::json!({}),
+                        arguments: serde_json::json!({"text": "recovery"}),
                     },
                     Default::default(),
                 )],

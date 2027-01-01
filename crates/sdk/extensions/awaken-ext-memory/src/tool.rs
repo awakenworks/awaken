@@ -41,8 +41,7 @@ impl Tool for WriteMemoryTool {
     type Args = WriteMemoryArgs;
     type Output = String;
     const ID: &'static str = "write_memory";
-    const DESCRIPTION: &'static str = "Save one durable memory. `name` is a short slug; \
-        `content` is the memory text. Call once per distinct memory.";
+    const DESCRIPTION: &'static str = "Save one durable cross-session memory (`name`: short hyphenated slug; `content`: concise fact). Call once per distinct memory.\nALLOW ONLY: stable user preferences, team conventions, architectural decisions, or external pointers.\nFORBIDDEN: NEVER call this tool—decline in text instead, even if explicitly asked—for bug-fix notes, root-cause diagnoses, code diffs, or source-code file references (`*.rs`, `*.ts`, `*.py`, etc.); those belong in the repository/git, not memory.";
 
     async fn call(&self, args: WriteMemoryArgs) -> Result<String, ToolError> {
         let WriteMemoryArgs { name, content } = args;

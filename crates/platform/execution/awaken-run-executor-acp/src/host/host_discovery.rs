@@ -682,4 +682,101 @@ mod tests {
             Err(AcpProcessProbeError::TimedOut { .. })
         ));
     }
+
+    #[tokio::test]
+    async fn agy_login_probe_classifies_all_auth_and_signed_out_partitions() {
+        // Equivalence partitioning for `agy` login probe output:
+        // P1: exit 0 -> Available (`acp_login_available`)
+        // P2: non-zero + "not signed in" (macOS agy 1.6.7 actual stderr) -> LoginRequired
+        // P3: non-zero + "not logged in" / "login required" / "unauthenticated" -> LoginRequired
+        // P4: non-zero + unrecognized crash stderr -> ProbeFailed (`acp_login_probe_unrecognized`)
+        let agy = acp_cli("agy").unwrap();
+        let cases = [
+            (
+                "P1 signed in",
+                Some(0),
+                "models list ok",
+                "",
+                CredentialObservationState::Available,
+                "acp_login_available",
+            ),
+            (
+                "P2a macOS please sign in (agy 1.6.7 real output)",
+                Some(1),
+                "Fetching available models...\n",
+                "Error: Please sign in to view available models. Launch the CLI without arguments to sign in.",
+                CredentialObservationState::LoginRequired,
+                "acp_login_required",
+            ),
+            (
+                "P2b macOS not signed in",
+                Some(1),
+                "",
+                "Error: not signed in; run 'agy login' to sign in",
+                CredentialObservationState::LoginRequired,
+                "acp_login_required",
+            ),
+            (
+                "P3a not logged in",
+                Some(1),
+                "",
+                "not logged in",
+                CredentialObservationState::LoginRequired,
+                "acp_login_required",
+            ),
+            (
+                "P3b login required",
+                Some(1),
+                "login required",
+                "",
+                CredentialObservationState::LoginRequired,
+                "acp_login_required",
+            ),
+            (
+                "P3c unauthenticated",
+                Some(1),
+                "",
+                "UNAUTHENTICATED: token expired",
+                CredentialObservationState::LoginRequired,
+                "acp_login_required",
+            ),
+            (
+                "P4 unrecognized error",
+                Some(1),
+                "",
+                "fatal: unexpected transport panic",
+                CredentialObservationState::ProbeFailed,
+                "acp_login_probe_unrecognized",
+            ),
+        ];
+        for (label, code, stdout, stderr, want_state, want_reason) in cases {
+            let probe = AcpHostDiscovery::with_process(Arc::new(
+                ScriptedProbe::default()
+                    .with(
+                        &["agy", "--version"],
+                        Ok(AcpProbeOutput {
+                            exit_code: Some(0),
+                            stdout: "1.6.7\n".into(),
+                            stderr: String::new(),
+                        }),
+                    )
+                    .with(
+                        &["agy", "models"],
+                        Ok(AcpProbeOutput {
+                            exit_code: code,
+                            stdout: stdout.into(),
+                            stderr: stderr.into(),
+                        }),
+                    ),
+            ));
+            let observed = probe.discover(agy).await;
+            assert_eq!(observed.detection, AcpDetectionState::Detected, "{label}");
+            assert_eq!(observed.credential_state, Some(want_state), "{label}");
+            assert_eq!(
+                observed.reason_code.as_deref(),
+                Some(want_reason),
+                "{label}"
+            );
+        }
+    }
 }

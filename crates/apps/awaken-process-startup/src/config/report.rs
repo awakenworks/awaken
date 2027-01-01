@@ -102,6 +102,11 @@ impl ResolvedDeployment {
                 "browser_origins": self.ai_sdk_browser_cors.ag_ui_origins(),
                 "client_base_url": self.ai_sdk_browser_cors.client_base_url(),
                 "run_local_pool": self.run_local_pool,
+                "sandbox_tier": self.runtime.sandbox_tier.as_str(),
+                "sandbox_isolated": self.runtime.sandbox_tier.is_isolated(),
+                "sandbox_workdir": self.runtime.sandbox.workdir,
+                "container_image": self.runtime.container_image,
+                "container_hand_bin": self.runtime.sandbox.container_hand_bin,
                 "identity_mode": identity_mode_name(self.identity_mode),
                 "cloud_models": self.cloud_models.as_str(),
                 "cloud_identity": {
@@ -124,8 +129,29 @@ impl ResolvedDeployment {
             }))
             .expect("configuration report is serializable");
         }
+        let sandbox_summary = match &self.runtime.sandbox.workdir {
+            Some(dir) => format!(
+                "{} ({}, workdir: {})",
+                self.runtime.sandbox_tier.as_str(),
+                if self.runtime.sandbox_tier.is_isolated() {
+                    "isolated"
+                } else {
+                    "UNSANDBOXED"
+                },
+                dir.display()
+            ),
+            None => format!(
+                "{} ({})",
+                self.runtime.sandbox_tier.as_str(),
+                if self.runtime.sandbox_tier.is_isolated() {
+                    "isolated"
+                } else {
+                    "UNSANDBOXED"
+                },
+            ),
+        };
         let mut report = format!(
-            "Awaken configuration\n\n  role                 {role}\n  mode                 {mode}\n  bind                 {bind}\n  internal bind        {internal_bind}\n  data directory       {data}\n  first installation   {first_installation}\n  config file          {config} ({exists})\n  local worker pool    {pool}\n  AI SDK browser CORS  {browser_cors}\n  identity mode        {identity}\n  cloud models         {cloud_models}\n  Cloud issuer         {cloud_issuer}\n  OAuth client         {oauth_client}\n  OAuth callback       {oauth_callback}\n  credential source    {credential_source}\n  runtime dispatch     {runtime}\n  Resources backend    {resources}\n  control seal key     {key}\n\nSources: command line --config or standard config.toml, then defaults.\n",
+            "Awaken configuration\n\n  role                 {role}\n  mode                 {mode}\n  bind                 {bind}\n  internal bind        {internal_bind}\n  data directory       {data}\n  first installation   {first_installation}\n  config file          {config} ({exists})\n  local worker pool    {pool}\n  sandbox              {sandbox_summary}\n  AI SDK browser CORS  {browser_cors}\n  identity mode        {identity}\n  cloud models         {cloud_models}\n  Cloud issuer         {cloud_issuer}\n  OAuth client         {oauth_client}\n  OAuth callback       {oauth_callback}\n  credential source    {credential_source}\n  runtime dispatch     {runtime}\n  Resources backend    {resources}\n  control seal key     {key}\n\nSources: command line options, environment, --config or standard config.toml, then defaults.\n",
             role = self.role.as_str(),
             mode = self.mode.as_str(),
             bind = self.bind,
@@ -183,6 +209,16 @@ impl ResolvedDeployment {
     /// Keep the machine-readable verdict alongside its presentation so callers
     /// do not mistake a successfully rendered blocked report for readiness.
     pub async fn doctor_diagnostics(&self, json: bool) -> DoctorReport {
+        self.doctor_diagnostics_with_sandbox(json, None).await
+    }
+
+    /// Same as [`Self::doctor_diagnostics`], incorporating a caller-supplied
+    /// live sandbox backend / companion probe (supplied by `awaken doctor`).
+    pub async fn doctor_diagnostics_with_sandbox(
+        &self,
+        json: bool,
+        sandbox_probe: Option<SandboxDoctorCheck>,
+    ) -> DoctorReport {
         let mut data_directory = data_directory_readiness(&self.data_dir);
         let postgres_installation = if data_directory.ready {
             match crate::installation_binding::admit_ordinary_start(self).await {
@@ -218,7 +254,9 @@ impl ResolvedDeployment {
             }
             Err(error) => Readiness::blocked(format!("{}: {error}", self.bind)),
         };
-        let ready = data_directory.ready && postgres_installation.ready && listener.ready;
+        let sandbox = sandbox_probe.unwrap_or_else(|| self.default_sandbox_doctor_check());
+        let ready =
+            data_directory.ready && postgres_installation.ready && listener.ready && sandbox.ready;
         if json {
             return DoctorReport {
                 ready,
@@ -232,6 +270,7 @@ impl ResolvedDeployment {
                     "data_directory": data_directory.as_json(),
                     "postgres_installation": postgres_installation.as_json(),
                     "listener": listener.as_json(),
+                    "sandbox": sandbox.as_json(),
                     "next": if ready {
                         "start Awaken, then validate a model or provider in Console"
                     } else {
@@ -243,7 +282,7 @@ impl ResolvedDeployment {
         }
 
         let output = format!(
-            "Awaken doctor\n\n  configuration       ready ({config})\n  data directory      {data_status} ({data_detail})\n  PostgreSQL identity {postgres_status} ({postgres_detail})\n  listener            {listener_status} ({listener_detail})\n\nResult: {result}\nNext: {next}\n",
+            "Awaken doctor\n\n  configuration       ready ({config})\n  data directory      {data_status} ({data_detail})\n  PostgreSQL identity {postgres_status} ({postgres_detail})\n  listener            {listener_status} ({listener_detail})\n  sandbox             {sandbox_status} ({sandbox_detail})\n\nResult: {result}\nNext: {next}\n",
             config = self.config_path.display(),
             data_status = data_directory.status,
             data_detail = data_directory.detail,
@@ -251,6 +290,8 @@ impl ResolvedDeployment {
             postgres_detail = postgres_installation.detail,
             listener_status = listener.status,
             listener_detail = listener.detail,
+            sandbox_status = sandbox.status,
+            sandbox_detail = sandbox.detail,
             result = if ready { "ready to start" } else { "blocked" },
             next = if ready {
                 "start Awaken, then validate a model or provider in Console"
@@ -259,6 +300,115 @@ impl ResolvedDeployment {
             },
         );
         DoctorReport { ready, output }
+    }
+
+    fn default_sandbox_doctor_check(&self) -> SandboxDoctorCheck {
+        let tier = self.runtime.sandbox_tier;
+        let workdir = self.runtime.sandbox.workdir.clone();
+        match tier {
+            awaken_deployment_config::SandboxTier::Local => {
+                let mut detail =
+                    "sandbox isolation explicitly disabled (local unsandboxed execution)"
+                        .to_owned();
+                if let Some(dir) = &workdir {
+                    detail.push_str(&format!("; workdir={}", dir.display()));
+                }
+                SandboxDoctorCheck {
+                    ready: true,
+                    status: "disabled",
+                    tier: tier.as_str(),
+                    isolated: false,
+                    companion_mode: None,
+                    container_hand_bin: None,
+                    workdir,
+                    detail,
+                }
+            }
+            awaken_deployment_config::SandboxTier::Namespace => {
+                let mut detail = "OS-native namespace isolation configured".to_owned();
+                if let Some(dir) = &workdir {
+                    detail.push_str(&format!("; workdir={}", dir.display()));
+                }
+                SandboxDoctorCheck {
+                    ready: true,
+                    status: "ready",
+                    tier: tier.as_str(),
+                    isolated: true,
+                    companion_mode: None,
+                    container_hand_bin: None,
+                    workdir,
+                    detail,
+                }
+            }
+            awaken_deployment_config::SandboxTier::Docker
+            | awaken_deployment_config::SandboxTier::Podman
+            | awaken_deployment_config::SandboxTier::K8s => {
+                let image = self
+                    .runtime
+                    .container_image
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty());
+                let hand_bin = self.runtime.sandbox.container_hand_bin.clone();
+                if let Some(image) = image {
+                    SandboxDoctorCheck {
+                        ready: true,
+                        status: "ready",
+                        tier: tier.as_str(),
+                        isolated: true,
+                        companion_mode: Some("container_image".to_owned()),
+                        container_hand_bin: Some(hand_bin.clone()),
+                        workdir: None,
+                        detail: format!(
+                            "container tier {} (image={}, container_hand_bin={})",
+                            tier.as_str(),
+                            image,
+                            hand_bin
+                        ),
+                    }
+                } else {
+                    SandboxDoctorCheck {
+                        ready: false,
+                        status: "blocked",
+                        tier: tier.as_str(),
+                        isolated: true,
+                        companion_mode: Some("container_image".to_owned()),
+                        container_hand_bin: Some(hand_bin),
+                        workdir: None,
+                        detail: format!(
+                            "container tier {} requires container_image (AWAKEN_CONTAINER_IMAGE)",
+                            tier.as_str()
+                        ),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Live or static sandbox readiness report included in `awaken doctor`.
+#[derive(Debug, Clone)]
+pub struct SandboxDoctorCheck {
+    pub ready: bool,
+    pub status: &'static str,
+    pub tier: &'static str,
+    pub isolated: bool,
+    pub companion_mode: Option<String>,
+    pub container_hand_bin: Option<String>,
+    pub workdir: Option<std::path::PathBuf>,
+    pub detail: String,
+}
+
+impl SandboxDoctorCheck {
+    fn as_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "status": self.status,
+            "tier": self.tier,
+            "isolated": self.isolated,
+            "companion_mode": self.companion_mode,
+            "container_hand_bin": self.container_hand_bin,
+            "workdir": self.workdir,
+            "detail": self.detail,
+        })
     }
 }
 
@@ -606,5 +756,152 @@ mod tests {
             "SD4 stable malformed diagnostic: {report}"
         );
         assert_eq!(std::fs::read(sessions).unwrap(), truncated, "SD4/E3");
+    }
+
+    #[tokio::test]
+    async fn config_and_doctor_report_sandbox_tier_workdir_container_image_and_guards() {
+        use crate::config::{ConfigOverrides, FileConfig, ResolvedDeployment};
+        use awaken_deployment_config::SandboxTier;
+
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = tempfile::tempdir().unwrap();
+
+        // Precedence: CLI override wins over config.toml.
+        let file = FileConfig {
+            sandbox_tier: Some("docker".into()),
+            container_image: Some("ghcr.io/awakenworks/awaken-sandbox:from-file".into()),
+            ..Default::default()
+        };
+        let mut overrides = ConfigOverrides {
+            data_dir: Some(dir.path().to_path_buf()),
+            sandbox_tier: Some(SandboxTier::Local),
+            sandbox_workdir: Some(workdir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let local = ResolvedDeployment::resolve_file(
+            overrides.clone(),
+            Some(dir.path().to_path_buf()),
+            dir.path().join("config.toml"),
+            file.clone(),
+            awaken_time::system_clock(),
+        )
+        .unwrap();
+        assert_eq!(local.runtime.sandbox_tier, SandboxTier::Local);
+        assert_eq!(
+            local.runtime.sandbox.workdir,
+            Some(std::fs::canonicalize(workdir.path()).unwrap())
+        );
+        let cfg_json: serde_json::Value = serde_json::from_str(&local.report(true)).unwrap();
+        assert_eq!(cfg_json["sandbox_tier"], "local");
+        assert_eq!(cfg_json["sandbox_isolated"], false);
+        assert_eq!(cfg_json["origins"]["sandbox_tier"], "command line");
+        assert_eq!(cfg_json["origins"]["sandbox_workdir"], "command line");
+
+        // Container tier via CLI override with --container-image reports isolated container_hand_bin.
+        overrides.sandbox_tier = Some(SandboxTier::Docker);
+        overrides.sandbox_workdir = None;
+        overrides.container_image =
+            Some("ghcr.io/awakenworks/awaken-sandbox@sha256:0123456789abcdef".into());
+        let mut docker = ResolvedDeployment::resolve_file(
+            overrides,
+            Some(dir.path().to_path_buf()),
+            dir.path().join("config.toml"),
+            file.clone(),
+            awaken_time::system_clock(),
+        )
+        .unwrap();
+        docker.bind = "127.0.0.1:0".into();
+        let docker_cfg: serde_json::Value = serde_json::from_str(&docker.report(true)).unwrap();
+        assert_eq!(docker_cfg["sandbox_tier"], "docker");
+        assert_eq!(docker_cfg["sandbox_isolated"], true);
+        assert_eq!(
+            docker_cfg["container_image"],
+            "ghcr.io/awakenworks/awaken-sandbox@sha256:0123456789abcdef"
+        );
+        assert_eq!(
+            docker_cfg["container_hand_bin"],
+            "/usr/local/bin/awaken-sandbox"
+        );
+        let docker_doc: serde_json::Value =
+            serde_json::from_str(&docker.doctor_diagnostics(true).await.output).unwrap();
+        assert_eq!(docker_doc["sandbox"]["tier"], "docker");
+        assert_eq!(docker_doc["sandbox"]["companion_mode"], "container_image");
+        assert_eq!(
+            docker_doc["sandbox"]["container_hand_bin"],
+            "/usr/local/bin/awaken-sandbox"
+        );
+
+        // Hosted/server mode refuses --no-sandbox / sandbox_tier=local and --workdir.
+        let server_file = FileConfig {
+            mode: Some("server".into()),
+            ..Default::default()
+        };
+        let err_server_local = ResolvedDeployment::resolve_file(
+            ConfigOverrides {
+                data_dir: Some(dir.path().to_path_buf()),
+                sandbox_tier: Some(SandboxTier::Local),
+                ..Default::default()
+            },
+            Some(dir.path().to_path_buf()),
+            dir.path().join("config.toml"),
+            server_file.clone(),
+            awaken_time::system_clock(),
+        )
+        .expect_err("server mode must refuse unsandboxed local execution");
+        assert!(
+            err_server_local.contains("server/hosted mode"),
+            "{err_server_local}"
+        );
+
+        let err_server_workdir = ResolvedDeployment::resolve_file(
+            ConfigOverrides {
+                data_dir: Some(dir.path().to_path_buf()),
+                sandbox_workdir: Some(workdir.path().to_path_buf()),
+                ..Default::default()
+            },
+            Some(dir.path().to_path_buf()),
+            dir.path().join("config.toml"),
+            server_file,
+            awaken_time::system_clock(),
+        )
+        .expect_err("server mode must refuse --workdir");
+        assert!(
+            err_server_workdir.contains("server/hosted mode"),
+            "{err_server_workdir}"
+        );
+
+        // Container tiers refuse --workdir fail-closed.
+        for tier in [SandboxTier::Docker, SandboxTier::Podman, SandboxTier::K8s] {
+            let err = ResolvedDeployment::resolve_file(
+                ConfigOverrides {
+                    data_dir: Some(dir.path().to_path_buf()),
+                    sandbox_tier: Some(tier),
+                    sandbox_workdir: Some(workdir.path().to_path_buf()),
+                    ..Default::default()
+                },
+                Some(dir.path().to_path_buf()),
+                dir.path().join("config.toml"),
+                FileConfig::default(),
+                awaken_time::system_clock(),
+            )
+            .expect_err("container tier must refuse --workdir");
+            assert!(err.contains(tier.as_str()), "{err}");
+        }
+
+        // Missing --workdir fails closed at startup.
+        let err_missing = ResolvedDeployment::resolve_file(
+            ConfigOverrides {
+                data_dir: Some(dir.path().to_path_buf()),
+                sandbox_tier: Some(SandboxTier::Local),
+                sandbox_workdir: Some(dir.path().join("does-not-exist")),
+                ..Default::default()
+            },
+            Some(dir.path().to_path_buf()),
+            dir.path().join("config.toml"),
+            FileConfig::default(),
+            awaken_time::system_clock(),
+        )
+        .expect_err("missing --workdir must fail closed");
+        assert!(err_missing.contains("does not exist"), "{err_missing}");
     }
 }

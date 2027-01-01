@@ -533,7 +533,7 @@ impl Tool for WebSearchTool {
     type Args = WebSearchArgs;
     type Output = String;
     const ID: &'static str = WEB_SEARCH_TOOL_ID;
-    const DESCRIPTION: &'static str = "Search the web through the configured platform provider";
+    const DESCRIPTION: &'static str = "Search the live web for up-to-date information, external documentation, or unknown URLs. Prefer `web_search` over `web_fetch` when you do not yet have an exact URL, and prefer local `read`/`grep` for workspace files. Use concise targeted queries, respect configured domain filters, and cite returned URLs verbatim without fabricating sources.";
 
     async fn call(&self, args: WebSearchArgs) -> Result<String, ToolError> {
         if self
@@ -1045,7 +1045,7 @@ impl Tool for ProviderServerWebSearchTool {
     type Args = WebSearchArgs;
     type Output = String;
     const ID: &'static str = WEB_SEARCH_TOOL_ID;
-    const DESCRIPTION: &'static str = "Search the web through the selected model provider";
+    const DESCRIPTION: &'static str = "Search the live web through the selected model provider for up-to-date information, external documentation, or unknown URLs. Prefer `web_search` over `web_fetch` when no exact URL is known, and prefer local `read`/`grep` for workspace files. Cite returned URLs verbatim without fabricating sources.";
 
     async fn call(&self, _args: WebSearchArgs) -> Result<String, ToolError> {
         Err(ToolError::DefinitiveFailure(

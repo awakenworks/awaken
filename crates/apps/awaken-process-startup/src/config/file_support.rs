@@ -14,10 +14,55 @@ use super::{ConfigOverrides, FileConfig, OperatingMode, ResolvedDeployment, Role
 // File selection and decoding stay with the existing file mechanics owner;
 // resolve_file remains the sole typed deployment composition path.
 impl ResolvedDeployment {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "process bootstrap reads AWAKEN_SANDBOX_TIER and AWAKEN_WORKDIR with CLI > env > config.toml > default precedence"
+    )]
     pub fn load(
-        overrides: ConfigOverrides,
+        mut overrides: ConfigOverrides,
         clock: std::sync::Arc<dyn awaken_time::WallClock>,
     ) -> Result<Self, String> {
+        if overrides.sandbox_tier.is_some() && overrides.sandbox_tier_origin.is_none() {
+            overrides.sandbox_tier_origin = Some("command line".to_owned());
+        } else if overrides.sandbox_tier.is_none()
+            && let Some(raw) = std::env::var_os("AWAKEN_SANDBOX_TIER")
+        {
+            let value = raw.to_string_lossy();
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                let tier = trimmed
+                    .to_ascii_lowercase()
+                    .parse::<awaken_deployment_config::SandboxTier>()
+                    .map_err(|error| format!("AWAKEN_SANDBOX_TIER: {error}"))?;
+                overrides.sandbox_tier = Some(tier);
+                overrides.sandbox_tier_origin = Some("environment".to_owned());
+            }
+        }
+        if overrides.sandbox_workdir.is_some() && overrides.sandbox_workdir_origin.is_none() {
+            overrides.sandbox_workdir_origin = Some("command line".to_owned());
+        } else if overrides.sandbox_workdir.is_none()
+            && let Some(raw) = std::env::var_os("AWAKEN_WORKDIR")
+        {
+            let value = raw.to_string_lossy();
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Err("AWAKEN_WORKDIR must not be empty".to_owned());
+            }
+            overrides.sandbox_workdir = Some(PathBuf::from(trimmed));
+            overrides.sandbox_workdir_origin = Some("environment".to_owned());
+        }
+        if overrides.container_image.is_some() && overrides.container_image_origin.is_none() {
+            overrides.container_image_origin = Some("command line".to_owned());
+        } else if overrides.container_image.is_none()
+            && let Some(raw) = std::env::var_os("AWAKEN_CONTAINER_IMAGE")
+        {
+            let value = raw.to_string_lossy();
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                overrides.container_image = Some(trimmed.to_owned());
+                overrides.container_image_origin = Some("environment".to_owned());
+            }
+        }
         let home = home_dir();
         let explicit_path = overrides.config_path.is_some();
         let config_path = overrides

@@ -262,7 +262,7 @@ impl Tool for RoutedWebFetchTool {
     type Args = WebFetchArgs;
     type Output = String;
     const ID: &'static str = WEB_FETCH_TOOL_ID;
-    const DESCRIPTION: &'static str = "Fetch a URL through the configured platform provider";
+    const DESCRIPTION: &'static str = "Fetch and extract readable content from one specific `http://` or `https://` URL. Requires a concrete URL (never pass a search query—call `web_search` first to discover URLs, and never guess or fabricate URLs). Prefer `web_fetch` over shell `curl`/`wget` for web pages. Subject to configured domain and `url_sources` policies.";
 
     async fn call(&self, args: WebFetchArgs) -> Result<String, ToolError> {
         let blocks = self.call_blocks(args).await?;
