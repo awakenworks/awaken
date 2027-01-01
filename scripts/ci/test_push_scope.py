@@ -48,17 +48,35 @@ def _init_repo(repo: Path) -> None:
 class PushScopeTests(unittest.TestCase):
     def test_evaluate_paths_domain_isolation(self) -> None:
         # Docs-only edit triggers only docs
-        for domain, expected in (("docs", True), ("rust", False), ("public-api", False), ("frontend", False)):
+        for domain, expected in (
+            ("docs", True),
+            ("rust", False),
+            ("public-api", False),
+            ("frontend", False),
+            ("sdk-smoke", False),
+        ):
             decision = push_scope.evaluate_paths(domain, ["docs/design/foo.md"], "abc1234567")
             self.assertEqual(decision.should_run, expected, f"docs edit -> {domain}")
 
-        # Rust crate edit triggers rust and public-api, not docs or frontend
-        for domain, expected in (("docs", False), ("rust", True), ("public-api", True), ("frontend", False)):
+        # Rust crate edit triggers rust and public-api, not docs, frontend, or sdk-smoke
+        for domain, expected in (
+            ("docs", False),
+            ("rust", True),
+            ("public-api", True),
+            ("frontend", False),
+            ("sdk-smoke", False),
+        ):
             decision = push_scope.evaluate_paths(domain, ["crates/sdk/foo/src/lib.rs"], "abc1234567")
             self.assertEqual(decision.should_run, expected, f"rust edit -> {domain}")
 
         # Frontend web edit triggers only frontend
-        for domain, expected in (("docs", False), ("rust", False), ("public-api", False), ("frontend", True)):
+        for domain, expected in (
+            ("docs", False),
+            ("rust", False),
+            ("public-api", False),
+            ("frontend", True),
+            ("sdk-smoke", False),
+        ):
             decision = push_scope.evaluate_paths(domain, ["web/src/App.tsx"], "abc1234567")
             self.assertEqual(decision.should_run, expected, f"web edit -> {domain}")
 
@@ -84,9 +102,9 @@ class PushScopeTests(unittest.TestCase):
                 self.assertIn("root/workspace/CI config", decision.reason)
 
     def test_infra_and_workflow_changes_skip_unrelated_heavy_domains(self) -> None:
-        # Runner IaC and workflow edits must not trigger heavy Rust/public-api/frontend builds
+        # Runner IaC and workflow edits must not trigger heavy Rust/public-api/frontend/sdk-smoke builds
         for path in ("infra/github-runners/manifest.toml", ".github/workflows/quality.yml", "scripts/ci/check_runner_disk.py"):
-            for domain in ("docs", "rust", "public-api", "frontend"):
+            for domain in ("docs", "rust", "public-api", "frontend", "sdk-smoke"):
                 decision = push_scope.evaluate_paths(domain, [path], "abc1234567")
                 self.assertFalse(decision.should_run, f"{path} should not trigger {domain}")
 
@@ -293,6 +311,93 @@ class PushScopeTests(unittest.TestCase):
             self.assertTrue(
                 push_scope.evaluate_paths("public-api", internal_edit, "abc1234", root=repo).should_run
             )
+
+    def test_sdk_smoke_domain_triggers_isolation_and_fail_closed(self) -> None:
+        # TS & Python SDK dependency, canary, toolset, oracle, and smoke-script paths trigger sdk-smoke.
+        for path in (
+            "e2e/package.json",
+            "e2e/package-lock.json",
+            "e2e/managed_agent_toolset_semantics_e2e.mjs",
+            "e2e/conformance/sdk_latest_canary.mjs",
+            "e2e/conformance/sdk_latest_canary_lib.mjs",
+            "e2e/conformance/sdk_latest_canary.test.mjs",
+            "packages/managed-sdk-oracle/package.json",
+            "packages/managed-sdk-oracle/src/cli.mjs",
+            "packages/managed-sdk-oracle/python/oracle.py",
+            "packages/managed-sdk-oracle/python/requirements.lock",
+            "packages/managed-sdk-oracle/config/python-anchors.json",
+            "contracts/anthropic-managed/python-upstream-oracle.generated.json",
+            "crates/platform/protocols/awaken-protocol-managed/contracts/sdk-support.generated.json",
+            "scripts/ci/check-sdk-toolset-smoke.sh",
+        ):
+            decision = push_scope.evaluate_paths("sdk-smoke", [path], "abc1234567")
+            self.assertTrue(decision.should_run, f"{path} must trigger sdk-smoke")
+            self.assertIn("sdk-smoke", decision.reason)
+
+        # Unrelated docs, Rust, web, E2E, and gate-script edits skip sdk-smoke.
+        for path in (
+            "docs/design/foo.md",
+            "crates/sdk/foo/src/lib.rs",
+            "crates/platform/protocols/awaken-protocol-managed/src/lib.rs",
+            "web/src/App.tsx",
+            "e2e/managed_e2e.mjs",
+            "scripts/ci/check-rust.sh",
+            "scripts/ci/check-frontend.sh",
+            "scripts/ci/check-docs.sh",
+        ):
+            decision = push_scope.evaluate_paths("sdk-smoke", [path], "abc1234567")
+            self.assertFalse(decision.should_run, f"{path} must skip sdk-smoke")
+
+        # Global config edits fail closed for sdk-smoke too.
+        for global_path in (
+            "package.json",
+            "pnpm-lock.yaml",
+            "pnpm-workspace.yaml",
+            "lefthook.yml",
+            "scripts/ci/hooks.yml",
+            "scripts/ci/push_scope.py",
+        ):
+            decision = push_scope.evaluate_paths("sdk-smoke", [global_path], "abc1234567")
+            self.assertTrue(decision.should_run, f"{global_path} must fail closed for sdk-smoke")
+            self.assertIn("root/workspace/CI config", decision.reason)
+
+        # Real git repo merge-base check: e2e/package-lock.json runs sdk-smoke, skips docs/rust/frontend.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            _init_repo(repo)
+            (repo / "e2e").mkdir()
+            (repo / "docs").mkdir()
+            (repo / "e2e" / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
+            (repo / "docs" / "intro.md").write_text("# Intro\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "--quiet", "-m", "initial")
+            _git(repo, "update-ref", "refs/remotes/origin/main", _git(repo, "rev-parse", "HEAD"))
+
+            (repo / "e2e" / "package-lock.json").write_text('{"lockfileVersion": 3, "name": "e2e"}\n', encoding="utf-8")
+            _git(repo, "add", "e2e/package-lock.json")
+            _git(repo, "commit", "--quiet", "-m", "bump e2e sdk lock")
+
+            self.assertTrue(push_scope.decide(repo, "sdk-smoke").should_run)
+            self.assertFalse(push_scope.decide(repo, "docs").should_run)
+            self.assertFalse(push_scope.decide(repo, "rust").should_run)
+            self.assertFalse(push_scope.decide(repo, "frontend").should_run)
+
+            # Reset to docs-only commit and verify CLI skips sdk-smoke cleanly.
+            _git(repo, "reset", "--hard", "--quiet", "refs/remotes/origin/main")
+            (repo / "docs" / "intro.md").write_text("# Updated\n", encoding="utf-8")
+            _git(repo, "add", "docs/intro.md")
+            _git(repo, "commit", "--quiet", "-m", "docs only")
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = push_scope.main([
+                    "--root", str(repo),
+                    "--domain", "sdk-smoke",
+                    "--",
+                    sys.executable, "-c", "import sys; sys.exit(9)",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertIn("↷ push-scope: sdk-smoke unaffected", out.getvalue())
 
     def test_strict_arguments_refuse_unknown_and_abbreviated(self) -> None:
         for bad in (["--awaken-gate-argument-probe"], ["--domai", "rust"], ["--domain", "rust"]):

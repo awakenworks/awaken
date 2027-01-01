@@ -160,16 +160,19 @@ jobs:
           # the quality bundle never dirties the clean release checkout required
           # by formal_run_evidence.validate_record().
           path: target/quality-evidence
-      # Native execution, before packaging, shares the PR/formal suite owner.
-      - name: Test native non-Windows Session observations and MCP recovery
-        id: session_observations
+      - name: Install the existing ACP E2E dependencies
         if: runner.os != 'Windows'
         shell: bash
         run: |
           if [ "${GITHUB_ACTIONS:-}" = "true" ]; then echo "::group::Install E2E dependencies"; fi
           npm ci --prefix e2e --prefer-offline
           if [ "${GITHUB_ACTIONS:-}" = "true" ]; then echo "::endgroup::"; fi
-          scripts/ci/check-reliability.sh --session-observations
+      # Native execution, before packaging, shares the PR/formal suite owner.
+      - name: Test native non-Windows Session observations and MCP recovery
+        id: session_observations
+        if: runner.os != 'Windows'
+        shell: bash
+        run: scripts/ci/check-reliability.sh --session-observations
       - name: Retain native Session validation evidence
         if: always() && runner.os != 'Windows' && steps.session_observations.outcome != 'skipped'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

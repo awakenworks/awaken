@@ -188,3 +188,82 @@ python3 infra/github-runners/runner_doctor.py --validate-manifest
 # Run complete offline unit test suite
 python3 infra/github-runners/runner_doctor.py --self-test
 ```
+
+## Multi-Platform Runner Health & Auto-Reclaim (`runner_health.py`)
+
+[runner_health.py](runner_health.py) provides unified health checks, runner service liveness probing, OS-tailored stale build/container/temp diagnostics, and safe auto-reclaim across all four runner environments defined in [manifest.toml](manifest.toml) (`linux-native-heavy` / `linux-base`, `linux-wsl2`, `macos-arm64`, and `windows-x64`).
+
+### Safety Invariants
+
+- **Safe by default**: `--dry-run` is the default mode and never mutates the filesystem. Pass `--apply` to enable active cleanup only when free space is below `--warn-free-gb` (defaulting to each profile's `warn_free_disk_gb` in [manifest.toml](manifest.toml), or `40 / 60 GiB` fallback).
+- **Reuses `scripts/ci/check_runner_disk.py` primitives**: active reclaim is strictly contained inside `<runner_root>/_diag` and `<runner_root>/_work`, never follows symlinks, never deletes files or workspace `target/` trees modified within the 1-hour active grace window, and refuses paths outside `<runner_root>/_work`.
+- **Clean exit codes**: `0` healthy (or `warn` without `--fail-on-warn`), `1` unhealthy / below `--min-free-gb`, `2` warning when `--fail-on-warn` is enabled (or invalid CLI arguments under `allow_abbrev=False`).
+
+### Quick Usage
+
+```bash
+# List all profiles and thresholds loaded from manifest.toml
+python3 infra/github-runners/runner_health.py --list-profiles
+
+# Safe dry-run JSON health check (default mode)
+python3 infra/github-runners/runner_health.py --profile linux-base --path . --dry-run --json
+
+# Active safe reclaim when free space drops below warn threshold
+python3 infra/github-runners/runner_health.py \
+  --profile linux-native-heavy \
+  --runner-root /build/scratch/actions-runner \
+  --path /build/scratch/actions-runner \
+  --apply
+```
+
+### Installing Daily Scheduled Maintenance
+
+Ready-to-install templates live under `infra/github-runners/templates/` for all four runner environments:
+
+| Runner Environment | Profile(s) | Maintenance Template(s) |
+| --- | --- | --- |
+| Linux bare-metal | `linux-native-heavy`, `linux-base` | [awaken-runner-health.service](templates/awaken-runner-health.service), [awaken-runner-health.timer](templates/awaken-runner-health.timer) |
+| Linux WSL2 | `linux-wsl2` | [awaken-runner-health.service](templates/awaken-runner-health.service), [awaken-runner-health.timer](templates/awaken-runner-health.timer) |
+| macOS arm64 | `macos-arm64` | [com.awaken.runner-health.plist](templates/com.awaken.runner-health.plist) |
+| Windows x64 | `windows-x64` | [install-runner-health-task.ps1](templates/install-runner-health-task.ps1) |
+
+#### Linux Bare-Metal & Linux WSL2 (systemd daily timer)
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp infra/github-runners/templates/awaken-runner-health.service ~/.config/systemd/user/
+cp infra/github-runners/templates/awaken-runner-health.timer ~/.config/systemd/user/
+
+# Configure profile and runner paths (use linux-wsl2 on WSL2, linux-native-heavy or linux-base on bare-metal)
+cat <<'EOF' > ~/.config/awaken-runner-health.env
+AWAKEN_RUNNER_PROFILE=linux-wsl2
+AWAKEN_RUNNER_ROOT=/srv/awaken-runner
+AWAKEN_REPO_ROOT=/srv/awaken-runner/_work/awaken/awaken
+EOF
+
+systemctl --user daemon-reload
+systemctl --user enable --now awaken-runner-health.timer
+systemctl --user list-timers awaken-runner-health.timer
+```
+
+#### macOS arm64 (`launchd` daily LaunchAgent)
+
+```bash
+mkdir -p ~/Library/LaunchAgents
+cp infra/github-runners/templates/com.awaken.runner-health.plist ~/Library/LaunchAgents/
+# Edit paths inside ~/Library/LaunchAgents/com.awaken.runner-health.plist if your runner root differs from /Users/Shared/awaken-runner
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.awaken.runner-health.plist
+launchctl list | grep com.awaken.runner-health
+```
+
+#### Windows x64 (Task Scheduler daily job)
+
+```powershell
+# Preview first
+.\infra\github-runners\templates\install-runner-health-task.ps1 -DryRun
+
+# Install daily maintenance task (runs runner_health.py --apply at 03:15 local time)
+.\infra\github-runners\templates\install-runner-health-task.ps1 `
+  -RunnerRoot C:\actions-runner `
+  -RepoRoot C:\actions-runner\_work\awaken\awaken
+```

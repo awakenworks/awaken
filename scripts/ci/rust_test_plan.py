@@ -134,6 +134,272 @@ def affected_packages(metadata: dict, changed: list[str], root: Path = ROOT) -> 
     return sorted(packages[identity]["name"] for identity in selected), "changed owners and transitive consumers, including test dependencies"
 
 
+# 1-hop reverse-dependency fast unit test planning (Mechanism G).
+# Bounds pre-push and PR-fast unit execution to changed workspace crates plus
+# their direct 1-hop reverse dependents, keeping latency bounded while catching
+# cross-crate behavioral regressions before full CI.
+REVDEP_DEFAULT_MAX_PACKAGES = 25
+REVDEP_FAST_UNIT_FILTER = "not test(/(?i)postgres|k3d|bwrap|soak/)"
+
+
+def _has_lib_target(package: dict) -> bool:
+    """Whether a Cargo metadata package declares a unit-testable library target."""
+    targets = package.get("targets")
+    if targets is None:
+        return True
+    return any(
+        target.get("test", True)
+        and any(kind in ("lib", "rlib", "proc-macro") for kind in target.get("kind", ()))
+        for target in targets
+    )
+
+
+def _relevant_rust_paths(changed: list[str]) -> list[str]:
+    """Deduplicated changed paths that belong to Rust build inputs (excluding docs)."""
+    rust = rust_inputs()
+    return sorted({
+        path for path in changed
+        if path
+        and not (path.startswith("docs/") and path.endswith(".md"))
+        and any(generate_hooks.glob_matches(glob, path) for glob in rust)
+    })
+
+
+def revdep_unit_command(selected_packages: list[str], *, locked: bool = True) -> list[str]:
+    """Bounded cargo-nextest command for 1-hop reverse-dependency fast unit tests."""
+    if not selected_packages:
+        return []
+    command = ["cargo", "nextest", "run"]
+    if locked:
+        command.append("--locked")
+    command.extend(("--lib", "--no-tests=pass"))
+    for package in selected_packages:
+        command.extend(("-p", package))
+    command.extend(("-E", REVDEP_FAST_UNIT_FILTER))
+    return command
+
+
+def _empty_revdep_plan(*, max_packages: int, status: str, reason: str,
+                       changed_crates: list[str] | None = None,
+                       reverse_dependents: list[str] | None = None,
+                       excluded_packages: list[str] | None = None,
+                       global_inputs: list[str] | None = None) -> dict:
+    return {
+        "schema_version": 1,
+        "kind": "revdep-fast-unit",
+        "status": status,
+        "reason": reason,
+        "changed_crates": changed_crates or [],
+        "reverse_dependents": reverse_dependents or [],
+        "selected_packages": [],
+        "excluded_packages": excluded_packages or [],
+        "omitted_packages": [],
+        "global_inputs": global_inputs or [],
+        "capped": False,
+        "max_packages": max_packages,
+        "filter": REVDEP_FAST_UNIT_FILTER,
+        "command": [],
+    }
+
+
+def revdep_unit_plan(
+    metadata: dict,
+    changed: list[str],
+    root: Path = ROOT,
+    *,
+    max_packages: int = REVDEP_DEFAULT_MAX_PACKAGES,
+) -> dict:
+    """Compute changed_crates U direct_1hop_reverse_dependents(changed_crates) for fast --lib unit tests.
+
+    Derived dynamically from Cargo workspace metadata across all workspace crates:
+    - Non-Rust inputs produce an empty set (status="none").
+    - Global/unowned Rust inputs alone (e.g. Cargo.lock without member edits)
+      defer cleanly to --full (status="deferred").
+    - Pure binary-only crates without a library unit-test target are excluded
+      from `--lib` execution and recorded in `excluded_packages`.
+    - Fan-out is capped deterministically at `max_packages` with priority:
+      changed crates first, then direct normal/build 1-hop dependents, then
+      direct dev-only 1-hop dependents (each sorted lexicographically).
+    """
+    if max_packages < 1:
+        raise ValueError(f"max_packages must be >= 1, got {max_packages}")
+    packages = {p["id"]: p for p in crate_test._members(metadata).values()}
+    members = set(packages)
+    nodes = metadata["resolve"]["nodes"]
+    relevant = _relevant_rust_paths(changed)
+    if not relevant:
+        return _empty_revdep_plan(
+            max_packages=max_packages,
+            status="none",
+            reason="no Rust crate input changed",
+        )
+    owners = sorted(
+        ((Path(p["manifest_path"]).parent.relative_to(root).as_posix(), identity)
+         for identity, p in packages.items()),
+        reverse=True,
+    )
+    changed_ids: set[str] = set()
+    global_inputs: list[str] = []
+    for path in relevant:
+        owner = next(
+            (identity for directory, identity in owners
+             if path == directory or path.startswith(directory + "/")),
+            None,
+        )
+        if owner is None:
+            global_inputs.append(path)
+        else:
+            changed_ids.add(owner)
+    if not changed_ids:
+        return _empty_revdep_plan(
+            max_packages=max_packages,
+            status="deferred",
+            reason=f"workspace-wide or unowned Rust input ({global_inputs[0]}); deferred to --full",
+            global_inputs=global_inputs,
+        )
+
+    reverse_normal: dict[str, set[str]] = {identity: set() for identity in members}
+    reverse_dev: dict[str, set[str]] = {identity: set() for identity in members}
+    for node in nodes:
+        node_id = node["id"]
+        if node_id not in members:
+            continue
+        for dependency in node["deps"]:
+            dep_id = dependency["pkg"]
+            if dep_id not in members or dep_id == node_id:
+                continue
+            dep_kinds = dependency.get("dep_kinds")
+            if not dep_kinds or any(kind.get("kind") in (None, "build") for kind in dep_kinds):
+                reverse_normal[dep_id].add(node_id)
+            else:
+                reverse_dev[dep_id].add(node_id)
+
+    direct_normal_ids: set[str] = set()
+    direct_dev_ids: set[str] = set()
+    for changed_id in changed_ids:
+        direct_normal_ids.update(reverse_normal[changed_id])
+        direct_dev_ids.update(reverse_dev[changed_id])
+    direct_normal_ids -= changed_ids
+    direct_dev_ids -= changed_ids | direct_normal_ids
+
+    changed_names = sorted(packages[identity]["name"] for identity in changed_ids)
+    all_revdep_names = sorted(packages[identity]["name"] for identity in (direct_normal_ids | direct_dev_ids))
+
+    changed_testable: list[str] = []
+    normal_revdep_testable: list[str] = []
+    dev_revdep_testable: list[str] = []
+    excluded_set: set[str] = set()
+
+    for bucket_ids, target_list in (
+        (changed_ids, changed_testable),
+        (direct_normal_ids, normal_revdep_testable),
+        (direct_dev_ids, dev_revdep_testable),
+    ):
+        for identity in sorted(bucket_ids, key=lambda pid: packages[pid]["name"]):
+            name = packages[identity]["name"]
+            if _has_lib_target(packages[identity]):
+                target_list.append(name)
+            else:
+                excluded_set.add(name)
+
+    excluded_names = sorted(excluded_set)
+    ordered_candidates = list(dict.fromkeys([
+        *changed_testable,
+        *normal_revdep_testable,
+        *dev_revdep_testable,
+    ]))
+    if not ordered_candidates:
+        return _empty_revdep_plan(
+            max_packages=max_packages,
+            status="none",
+            reason=(
+                "no library unit-test target in changed/1-hop crates "
+                f"(excluded binary-only: {', '.join(excluded_names)})"
+            ),
+            changed_crates=changed_names,
+            reverse_dependents=all_revdep_names,
+            excluded_packages=excluded_names,
+            global_inputs=global_inputs,
+        )
+
+    capped = len(ordered_candidates) > max_packages
+    selected_packages = sorted(ordered_candidates[:max_packages])
+    omitted_packages = sorted(ordered_candidates[max_packages:])
+    status = "capped" if capped else "selected"
+    if capped:
+        reason = (
+            f"changed crates plus 1-hop reverse dependents capped at "
+            f"{len(selected_packages)}/{len(ordered_candidates)} "
+            f"({len(omitted_packages)} deferred to --full)"
+        )
+    else:
+        suffix = f"; excluded {len(excluded_names)} binary-only" if excluded_names else ""
+        reason = (
+            f"changed crates and direct 1-hop reverse dependents "
+            f"({len(selected_packages)} package(s){suffix})"
+        )
+    return {
+        "schema_version": 1,
+        "kind": "revdep-fast-unit",
+        "status": status,
+        "reason": reason,
+        "changed_crates": changed_names,
+        "reverse_dependents": all_revdep_names,
+        "selected_packages": selected_packages,
+        "excluded_packages": excluded_names,
+        "omitted_packages": omitted_packages,
+        "global_inputs": global_inputs,
+        "capped": capped,
+        "max_packages": max_packages,
+        "filter": REVDEP_FAST_UNIT_FILTER,
+        "command": revdep_unit_command(selected_packages),
+    }
+
+
+def format_revdep_unit_lines(plan: dict) -> str:
+    """Render a 1-hop revdep unit-test plan as LF-delimited key=value + package lines."""
+    lines = [
+        f"status={plan['status']}",
+        f"reason={plan['reason']}",
+        f"changed_count={len(plan['changed_crates'])}",
+        f"revdep_count={len(plan['reverse_dependents'])}",
+        f"selected_count={len(plan['selected_packages'])}",
+        f"capped={'true' if plan['capped'] else 'false'}",
+        f"max_packages={plan['max_packages']}",
+        f"omitted_count={len(plan['omitted_packages'])}",
+        f"excluded_count={len(plan['excluded_packages'])}",
+        f"filter={plan['filter']}",
+    ]
+    for name in plan["changed_crates"]:
+        lines.append(f"changed={name}")
+    for name in plan["excluded_packages"]:
+        lines.append(f"excluded={name}")
+    for name in plan["omitted_packages"]:
+        lines.append(f"omitted={name}")
+    for name in plan["selected_packages"]:
+        lines.append(name)
+    return "\n".join(lines) + "\n"
+
+
+def _resolve_revdep_max_packages(flag_value: int | None,
+                                 env: dict[str, str] | os._Environ[str] | None = None) -> int:
+    if flag_value is not None:
+        if flag_value < 1:
+            raise ValueError(f"--max-packages must be >= 1, got {flag_value}")
+        return flag_value
+    environ = os.environ if env is None else env
+    raw = environ.get("AWAKEN_REVDEP_MAX_PACKAGES", "").strip()
+    if not raw:
+        return REVDEP_DEFAULT_MAX_PACKAGES
+    try:
+        parsed = int(raw)
+    except ValueError as error:
+        raise ValueError(f"AWAKEN_REVDEP_MAX_PACKAGES must be a positive integer, got {raw!r}") from error
+    if parsed < 1:
+        raise ValueError(f"AWAKEN_REVDEP_MAX_PACKAGES must be >= 1, got {parsed}")
+    return parsed
+
+
 # Scope decision table for the separate-graph gate steps (check-rust.sh and the
 # public API gate). Three scopes, plus the gate scripts a change reaches:
 # P1 no Rust build input (R) and no gate script (G) changed -> "none".
@@ -995,6 +1261,236 @@ else:
         self.assertIn("explain: docs/note-00.md: not a Rust gate input -> ignored", err)
         self.assertNotIn("non-Rust paths ignored", err)
 
+    _workspace_metadata_cache: dict | None = None
+
+    @classmethod
+    def workspace_metadata(cls) -> dict:
+        if cls._workspace_metadata_cache is None:
+            from formal_sources import detached_git_environment
+            environment = {
+                **detached_git_environment(),
+                "CARGO_TARGET_DIR": str(ROOT / "target"),
+                "CARGO_BUILD_BUILD_DIR": str(ROOT / "target"),
+            }
+            cls._workspace_metadata_cache = json.loads(subprocess.check_output(
+                crate_test.native_command(
+                    ["cargo", "metadata", "--locked", "--format-version", "1", "--all-features"],
+                    environment,
+                ),
+                cwd=ROOT,
+                env=environment,
+            ))
+        return cls._workspace_metadata_cache
+
+    def test_revdep_unit_plan_workspace_awaken_runtime_includes_session_executor_and_1hop(self) -> None:
+        metadata = self.workspace_metadata()
+        plan = revdep_unit_plan(
+            metadata,
+            ["crates/sdk/runtime/awaken-runtime/src/engine/tool_execution.rs"],
+            ROOT,
+        )
+        self.assertEqual(plan["status"], "selected")
+        self.assertFalse(plan["capped"])
+        self.assertEqual(plan["changed_crates"], ["awaken-runtime"])
+        self.assertIn("awaken-runtime", plan["selected_packages"])
+        self.assertIn("awaken-session-executor", plan["selected_packages"])
+        self.assertIn("awaken-session-executor", plan["reverse_dependents"])
+        self.assertIn("awaken-coordinator", plan["selected_packages"])
+        # Pure binary-only dependent is excluded cleanly from --lib execution.
+        self.assertIn("awaken-sdk-server", plan["excluded_packages"])
+        self.assertNotIn("awaken-sdk-server", plan["selected_packages"])
+        # Strictly 1-hop: awaken-cli depends on awaken-session-executor/awaken-coordinator,
+        # not directly on awaken-runtime.
+        self.assertNotIn("awaken-cli", plan["selected_packages"])
+        self.assertEqual(plan["selected_packages"], sorted(set(plan["selected_packages"])))
+        self.assertEqual(plan["command"][:5], ["cargo", "nextest", "run", "--locked", "--lib"])
+        self.assertIn("--no-tests=pass", plan["command"])
+        self.assertEqual(plan["command"][-2:], ["-E", REVDEP_FAST_UNIT_FILTER])
+
+    def test_revdep_unit_plan_workspace_awaken_sqlite_pool_includes_coordinator_and_1hop(self) -> None:
+        metadata = self.workspace_metadata()
+        plan = revdep_unit_plan(
+            metadata,
+            ["crates/platform/storage/awaken-sqlite-pool/src/pool.rs"],
+            ROOT,
+        )
+        self.assertEqual(plan["status"], "selected")
+        self.assertFalse(plan["capped"])
+        self.assertEqual(plan["changed_crates"], ["awaken-sqlite-pool"])
+        self.assertIn("awaken-sqlite-pool", plan["selected_packages"])
+        self.assertIn("awaken-coordinator", plan["selected_packages"])
+        self.assertIn("awaken-coordinator", plan["reverse_dependents"])
+        self.assertIn("awaken-store-sqlite", plan["selected_packages"])
+        self.assertNotIn("awaken-cli", plan["selected_packages"])
+        self.assertEqual(plan["selected_packages"], sorted(set(plan["selected_packages"])))
+
+    def test_revdep_unit_plan_leaf_app_crate_selects_only_itself(self) -> None:
+        metadata = self.workspace_metadata()
+        # Leaf app/bootstrap crate with a library target and 0 reverse dependents.
+        leaf = revdep_unit_plan(metadata, ["crates/apps/awaken-sandbox/src/lib.rs"], ROOT)
+        self.assertEqual(leaf["status"], "selected")
+        self.assertEqual(leaf["changed_crates"], ["awaken-sandbox"])
+        self.assertEqual(leaf["reverse_dependents"], [])
+        self.assertEqual(leaf["selected_packages"], ["awaken-sandbox"])
+        # Pure binary-only leaf app crate with 0 reverse dependents is excluded from --lib.
+        bin_only = revdep_unit_plan(metadata, ["crates/apps/awaken-control-process/src/main.rs"], ROOT)
+        self.assertEqual(bin_only["status"], "none")
+        self.assertEqual(bin_only["changed_crates"], ["awaken-control-process"])
+        self.assertEqual(bin_only["excluded_packages"], ["awaken-control-process"])
+        self.assertEqual(bin_only["selected_packages"], [])
+        self.assertEqual(bin_only["command"], [])
+
+    def test_revdep_unit_plan_non_rust_and_global_inputs(self) -> None:
+        metadata = self.workspace_metadata()
+        for non_rust in (
+            [],
+            ["docs/design/architecture.md", "README.md", "web/src/App.tsx", "e2e/scenario.mjs"],
+        ):
+            with self.subTest(changed=non_rust):
+                plan = revdep_unit_plan(metadata, non_rust, ROOT)
+                self.assertEqual(plan["status"], "none")
+                self.assertEqual(plan["changed_crates"], [])
+                self.assertEqual(plan["reverse_dependents"], [])
+                self.assertEqual(plan["selected_packages"], [])
+                self.assertEqual(plan["command"], [])
+
+        global_only = revdep_unit_plan(metadata, ["Cargo.lock"], ROOT)
+        self.assertEqual(global_only["status"], "deferred")
+        self.assertEqual(global_only["global_inputs"], ["Cargo.lock"])
+        self.assertEqual(global_only["selected_packages"], [])
+        self.assertEqual(global_only["command"], [])
+
+        # Mixed global + owned crate still tests the owned crate and its 1-hop dependents.
+        mixed = revdep_unit_plan(
+            metadata,
+            ["Cargo.lock", "crates/apps/awaken-sandbox/src/lib.rs"],
+            ROOT,
+        )
+        self.assertEqual(mixed["status"], "selected")
+        self.assertEqual(mixed["selected_packages"], ["awaken-sandbox"])
+        self.assertEqual(mixed["global_inputs"], ["Cargo.lock"])
+
+    def test_revdep_unit_plan_fanout_budget_priority_determinism_and_no_duplicates(self) -> None:
+        root = Path("/repository")
+
+        def pkg(name: str, kind: str = "lib") -> dict:
+            return {
+                "id": name,
+                "name": name,
+                "manifest_path": str(root / "crates" / name / "Cargo.toml"),
+                "targets": [{"name": name, "kind": [kind], "test": True}],
+            }
+
+        def dep(target: str, kind: str | None = None) -> dict:
+            return {"pkg": target, "dep_kinds": [{"kind": kind}]}
+
+        metadata = {
+            "workspace_members": [
+                "core", "norm_a", "norm_b", "norm_c", "norm_d",
+                "dev_a", "dev_b", "bin_consumer", "two_hop", "unrelated",
+            ],
+            "packages": [
+                pkg("core"), pkg("norm_a"), pkg("norm_b"), pkg("norm_c"), pkg("norm_d"),
+                pkg("dev_a"), pkg("dev_b"), pkg("bin_consumer", kind="bin"),
+                pkg("two_hop"), pkg("unrelated"),
+            ],
+            "resolve": {
+                "nodes": [
+                    {"id": "core", "deps": []},
+                    {"id": "norm_a", "deps": [dep("core", None)]},
+                    {"id": "norm_b", "deps": [dep("core", None), dep("core", "dev")]},
+                    {"id": "norm_c", "deps": [dep("core", "build")]},
+                    {"id": "norm_d", "deps": [dep("core", None)]},
+                    {"id": "dev_a", "deps": [dep("core", "dev")]},
+                    {"id": "dev_b", "deps": [dep("core", "dev")]},
+                    {"id": "bin_consumer", "deps": [dep("core", None)]},
+                    {"id": "two_hop", "deps": [dep("norm_a", None)]},
+                    {"id": "unrelated", "deps": []},
+                ],
+            },
+        }
+        # Budget of 4 keeps changed ("core") + first 3 normal/build dependents,
+        # omitting norm_d and dev-only dependents, excluding bin_consumer and two_hop.
+        plan_a = revdep_unit_plan(
+            metadata,
+            ["crates/core/src/a.rs", "crates/core/src/b.rs", "crates/core/src/a.rs"],
+            root,
+            max_packages=4,
+        )
+        plan_b = revdep_unit_plan(
+            metadata,
+            ["crates/core/src/b.rs", "crates/core/src/a.rs"],
+            root,
+            max_packages=4,
+        )
+        self.assertEqual(plan_a, plan_b)
+        self.assertEqual(plan_a["status"], "capped")
+        self.assertTrue(plan_a["capped"])
+        self.assertEqual(plan_a["selected_packages"], ["core", "norm_a", "norm_b", "norm_c"])
+        self.assertEqual(plan_a["omitted_packages"], ["dev_a", "dev_b", "norm_d"])
+        self.assertEqual(plan_a["excluded_packages"], ["bin_consumer"])
+        self.assertNotIn("two_hop", plan_a["selected_packages"])
+        self.assertNotIn("two_hop", plan_a["omitted_packages"])
+        self.assertNotIn("unrelated", plan_a["selected_packages"])
+
+        # Real workspace core leaf crate (awaken-sync) cleanly caps at default budget.
+        sync_plan = revdep_unit_plan(
+            self.workspace_metadata(),
+            ["crates/sdk/support/awaken-sync/src/lib.rs"],
+            ROOT,
+        )
+        self.assertEqual(sync_plan["status"], "capped")
+        self.assertTrue(sync_plan["capped"])
+        self.assertEqual(len(sync_plan["selected_packages"]), REVDEP_DEFAULT_MAX_PACKAGES)
+        self.assertEqual(
+            sync_plan["selected_packages"],
+            sorted(set(sync_plan["selected_packages"])),
+        )
+        self.assertIn("awaken-sync", sync_plan["selected_packages"])
+        self.assertGreater(len(sync_plan["omitted_packages"]), 0)
+
+    def test_revdep_unit_plan_cli_json_lines_and_fast_non_rust_path(self) -> None:
+        # Non-Rust changed path returns empty selection without invoking Cargo.
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(
+            sys, "argv", [__file__, "--revdep-unit-plan", "--changed-path", "docs/guide.md"]
+        ), mock.patch.object(
+            subprocess, "check_output", side_effect=AssertionError("Cargo must not run for non-Rust paths")
+        ), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = main()
+        self.assertEqual(rc, 0, err.getvalue())
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["status"], "none")
+        self.assertEqual(payload["selected_packages"], [])
+
+        # Real CLI lines output for awaken-runtime is LF-delimited and parseable by bash.
+        raw = subprocess.check_output(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--revdep-unit-plan",
+                "--changed-path",
+                "crates/sdk/runtime/awaken-runtime/src/engine/tool_execution.rs",
+                "--format",
+                "lines",
+            ],
+            cwd=ROOT,
+        )
+        self.assertNotIn(b"\r", raw)
+        lines = raw.decode("utf-8").splitlines()
+        self.assertIn("status=selected", lines)
+        self.assertIn(f"filter={REVDEP_FAST_UNIT_FILTER}", lines)
+        pkgs = [line for line in lines if "=" not in line]
+        self.assertIn("awaken-runtime", pkgs)
+        self.assertIn("awaken-session-executor", pkgs)
+
+        # AWAKEN_REVDEP_MAX_PACKAGES env var overrides the default budget.
+        self.assertEqual(_resolve_revdep_max_packages(None, {"AWAKEN_REVDEP_MAX_PACKAGES": "7"}), 7)
+        with self.assertRaises(ValueError):
+            _resolve_revdep_max_packages(None, {"AWAKEN_REVDEP_MAX_PACKAGES": "0"})
+        with self.assertRaises(ValueError):
+            _resolve_revdep_max_packages(None, {"AWAKEN_REVDEP_MAX_PACKAGES": "not-an-int"})
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(allow_abbrev=False)
@@ -1006,6 +1502,14 @@ def main() -> int:
     parser.add_argument("--base")
     parser.add_argument("--run", action="store_true")
     parser.add_argument("--gate-scope", action="store_true")
+    parser.add_argument("--revdep-unit-plan", action="store_true",
+                        help="plan 1-hop reverse-dependency fast unit tests for changed Rust crates")
+    parser.add_argument("--changed-path", action="append", default=None,
+                        help="explicit repo-relative changed path for --revdep-unit-plan (repeatable)")
+    parser.add_argument("--max-packages", type=int, default=None,
+                        help=f"maximum package count for --revdep-unit-plan (default {REVDEP_DEFAULT_MAX_PACKAGES})")
+    parser.add_argument("--format", choices=("json", "lines"), default="json",
+                        help="output format for --revdep-unit-plan (json or lines)")
     parser.add_argument("--entry", default=GATE, help="gate script whose scope is planned (default check-rust.sh)")
     parser.add_argument("--explain", action="store_true", help="also print why each changed path counts (stderr)")
     parser.add_argument("--verbose", action="store_true",
@@ -1019,8 +1523,48 @@ def main() -> int:
         # Preserve LF framing when a native Windows Python feeds Git Bash.
         sys.stdout.buffer.write(("\n".join(production_selection()) + "\n").encode("utf-8"))
         return 0
+    if args.revdep_unit_plan:
+        if (args.run or args.features or args.self_test or args.source_digest
+                or args.gate_scope or args.mode or args.explain or args.verbose):
+            parser.error("--revdep-unit-plan takes only --base or --changed-path, --max-packages and --format")
+        if bool(args.base) == (args.changed_path is not None):
+            parser.error("--revdep-unit-plan requires exactly one of --base or --changed-path")
+        try:
+            max_packages = _resolve_revdep_max_packages(args.max_packages)
+            if args.changed_path is not None:
+                changed = [p.replace("\\", "/").removeprefix("./") for p in args.changed_path if p]
+            else:
+                base = git_output("rev-parse", "--verify", "--end-of-options", args.base + "^{commit}").decode().strip()
+                changed = changed_sources(base)
+            if not _relevant_rust_paths(changed):
+                plan = _empty_revdep_plan(
+                    max_packages=max_packages,
+                    status="none",
+                    reason="no Rust crate input changed",
+                )
+            else:
+                environment = crate_test.environment(ROOT)
+                metadata = json.loads(subprocess.check_output(crate_test.native_command(
+                    ["cargo", "metadata", "--locked", "--format-version", "1", "--all-features"], environment),
+                    cwd=ROOT, env=environment))
+                plan = revdep_unit_plan(metadata, changed, ROOT, max_packages=max_packages)
+        except subprocess.CalledProcessError as error:
+            status = error.returncode if error.returncode >= 0 else 128 - error.returncode
+            if error.output:
+                print(os.fsdecode(error.output), file=sys.stderr, end="")
+            print(f"Cannot establish the revdep unit test plan (status {status}): {error.cmd}", file=sys.stderr)
+            return status
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print(f"Cannot establish the revdep unit test plan: {error}", file=sys.stderr)
+            return 1
+        if args.format == "lines":
+            sys.stdout.buffer.write(format_revdep_unit_lines(plan).encode("utf-8"))
+        else:
+            print(json.dumps(plan, indent=2), flush=True)
+        return 0
     if args.gate_scope:
-        if not args.base or args.run or args.features or args.self_test or args.source_digest:
+        if (not args.base or args.run or args.features or args.self_test or args.source_digest
+                or args.changed_path is not None or args.max_packages is not None or args.format != "json"):
             parser.error("--gate-scope takes only --base, --entry, --mode, --explain and --verbose")
         try:
             base = git_output("rev-parse", "--verify", "--end-of-options", args.base + "^{commit}").decode().strip()
@@ -1052,7 +1596,9 @@ def main() -> int:
             print(package)
         return 0
     if args.features or args.self_test or args.source_digest:
-        if args.base or args.run or args.verbose or sum((args.features, args.self_test, args.source_digest)) != 1:
+        if (args.base or args.run or args.verbose or args.changed_path is not None
+                or args.max_packages is not None or args.format != "json"
+                or sum((args.features, args.self_test, args.source_digest)) != 1):
             parser.error("--features, --source-digest and --self-test are standalone modes")
         if args.source_digest:
             print(source_snapshot()[0])
@@ -1061,6 +1607,8 @@ def main() -> int:
             print(workspace_features())
             return 0
         return int(not unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(PlanTests)).wasSuccessful())
+    if args.changed_path is not None or args.max_packages is not None or args.format != "json":
+        parser.error("--changed-path, --max-packages and --format require --revdep-unit-plan")
     if not args.base:
         parser.error("--base is required for an affected plan")
     try:

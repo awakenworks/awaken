@@ -555,6 +555,11 @@ push-qualification:
     frontend-quick:
       run: python3 scripts/ci/push_scope.py --domain frontend -- python3 scripts/ci/_native_shell.py scripts/ci/check-frontend.sh --quick
 
+    # Official TS SDK toolset semantics and offline TS/Python Managed SDK
+    # Oracle checks; runs on SDK dependency, canary, or oracle changes.
+    sdk-smoke:
+      run: python3 scripts/ci/push_scope.py --domain sdk-smoke -- python3 scripts/ci/_native_shell.py scripts/ci/check-sdk-toolset-smoke.sh
+
 # main stays linear and moves only from the integration worktree. That guard is
 # the standalone `reference-transaction` hook installed by
 # `scripts/ci/install_receive_hooks.py --install` (one owner: it must run for

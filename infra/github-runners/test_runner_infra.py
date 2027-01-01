@@ -3,16 +3,19 @@
 
 from __future__ import annotations
 
+import configparser
 import io
 import json
 import os
+import plistlib
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import xml.etree.ElementTree as ET
 from collections import namedtuple
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -21,6 +24,7 @@ REPO_ROOT = INFRA_DIR.parent.parent
 
 sys.path.insert(0, str(INFRA_DIR))
 import runner_doctor as doctor  # noqa: E402
+import runner_health as health  # noqa: E402
 
 
 class RunnerInfraManifestTests(unittest.TestCase):
@@ -767,6 +771,424 @@ class ProvisionDryRunTests(unittest.TestCase):
         self.assertIn("repos/example-org/example-repo/actions/runners/99/labels", proc_sync.stdout)
         for cap in ("cap-base", "cap-podman", "cap-cluster", "cap-formal", "awaken-heavy"):
             self.assertIn(f"labels[]={cap}", proc_sync.stdout)
+
+
+def _age_tree(path: Path, timestamp: float) -> None:
+    for root, dirs, files in os.walk(path, topdown=False, followlinks=False):
+        root_p = Path(root)
+        for name in files:
+            p = root_p / name
+            if not p.is_symlink():
+                os.utime(p, (timestamp, timestamp))
+        for name in dirs:
+            p = root_p / name
+            if not p.is_symlink():
+                os.utime(p, (timestamp, timestamp))
+    if not path.is_symlink():
+        os.utime(path, (timestamp, timestamp))
+
+
+class RunnerHealthTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.manifest = health.load_manifest(INFRA_DIR / "manifest.toml")
+        self.gib = health.GIB
+
+    def test_all_four_runner_environments_and_manifest_profiles_produce_valid_json(self) -> None:
+        expected_platforms = {
+            "linux-native-heavy": ("linux-bare-metal", "linux_cargo_intermediates"),
+            "linux-base": ("linux-bare-metal", "linux_stale_temp"),
+            "linux-wsl2": ("linux-wsl2", "wsl2_vhdx_and_storage"),
+            "macos-arm64": ("macos-arm64", "macos_build_caches"),
+            "windows-x64": ("windows-x64", "windows_temp_and_cargo_cache"),
+        }
+        seen_platforms: set[str] = set()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for profile_name, (platform_kind, expected_diag) in expected_platforms.items():
+                runner_root = root / profile_name / "runner"
+                (runner_root / "_work").mkdir(parents=True)
+                code, report = health.run_health_check(
+                    self.manifest,
+                    profile_name,
+                    path=runner_root,
+                    runner_root=runner_root,
+                    home_dir=root / profile_name / "home",
+                    apply=False,
+                    usage_fn=lambda _p: (120 * self.gib, 250 * self.gib),
+                    liveness_probe=lambda p, k, _r, _cfg: health.CheckResult(
+                        "runner_liveness", "PASS", f"mock active {p}/{k}"
+                    ),
+                    env={"TMPDIR": str(root / "tmp"), "TEMP": str(root / "tmp")},
+                    which_fn=lambda _name: None,
+                )
+                self.assertEqual(code, 0, report)
+                parsed = json.loads(json.dumps(report))
+                self.assertEqual(parsed["profile"], profile_name)
+                self.assertEqual(parsed["platform_kind"], platform_kind)
+                self.assertEqual(parsed["status"], "ok")
+                self.assertEqual(parsed["mode"], "dry-run")
+                self.assertEqual(parsed["labels"], self.manifest["profiles"][profile_name]["labels"])
+                diag_names = {d["name"] for d in parsed["diagnostics"]}
+                self.assertIn(expected_diag, diag_names)
+                seen_platforms.add(platform_kind)
+
+        self.assertEqual(seen_platforms, {"linux-bare-metal", "linux-wsl2", "macos-arm64", "windows-x64"})
+        self.assertEqual(health.resolve_profile_name("linux-bare-metal", self.manifest), "linux-native-heavy")
+        self.assertEqual(health.resolve_profile_name("wsl2", self.manifest), "linux-wsl2")
+        self.assertEqual(health.detect_host_profile(self.manifest, host_platform="darwin"), "macos-arm64")
+        self.assertEqual(health.detect_host_profile(self.manifest, host_platform="win32"), "windows-x64")
+        self.assertEqual(
+            health.detect_host_profile(self.manifest, host_platform="linux", proc_version="Linux microsoft-standard-WSL2"),
+            "linux-wsl2",
+        )
+        # Fallback to 40/60 GiB when a manifest omits explicit thresholds.
+        self.assertEqual(health.resolve_thresholds({"fleet": {}}, {}), (40.0, 60.0))
+
+    def test_dry_run_reports_reclaimable_bytes_without_deleting_anything(self) -> None:
+        now = 1_750_000_000.0
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = root / "actions-runner"
+            diag = runner / "_diag"
+            pages = diag / "pages"
+            pages.mkdir(parents=True)
+            temp_dir = runner / "_work" / "_temp"
+            temp_dir.mkdir(parents=True)
+            checkout = runner / "_work" / "awaken" / "awaken"
+            target = checkout / "target" / "debug"
+            target.mkdir(parents=True)
+
+            old_worker = diag / "Worker_old.log"
+            old_worker.write_bytes(b"w" * 4096)
+            os.utime(old_worker, (now - 10 * 86400, now - 10 * 86400))
+
+            old_page = pages / "old_page.log"
+            old_page.write_bytes(b"p" * 2048)
+            os.utime(old_page, (now - 10 * 86400, now - 10 * 86400))
+
+            old_temp = temp_dir / "stale-job"
+            old_temp.mkdir()
+            (old_temp / "junk.bin").write_bytes(b"t" * 1024)
+            _age_tree(old_temp, now - 7200)
+
+            target_blob = target / "artifact.bin"
+            target_blob.write_bytes(b"a" * 8192)
+            _age_tree(checkout / "target", now - 7200)
+
+            code, report = health.run_health_check(
+                self.manifest,
+                "linux-base",
+                path=checkout,
+                runner_root=runner,
+                home_dir=root / "home",
+                apply=False,
+                usage_fn=lambda _p: (35 * self.gib, 200 * self.gib),
+                now=now,
+                liveness_probe=lambda *_args: health.CheckResult("runner_liveness", "PASS", "mock active"),
+                env={"TMPDIR": str(root / "tmp")},
+                which_fn=lambda _n: None,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(report["status"], "warn")
+            self.assertTrue(report["reclaim"]["dry_run"])
+            self.assertTrue(report["reclaim"]["triggered"])
+            self.assertEqual(report["reclaim"]["reclaimable_bytes"], 4096 + 2048 + 1024 + 8192)
+            self.assertEqual(report["reclaim"]["reclaimed_bytes"], 0)
+            self.assertTrue(all(not item["deleted"] for item in report["reclaim"]["items"]))
+            for surviving in (old_worker, old_page, old_temp, target_blob):
+                self.assertTrue(surviving.exists(), f"--dry-run must never delete {surviving}")
+
+    def test_apply_prunes_stale_and_enforces_symlinks_active_grace_and_containment(self) -> None:
+        now = 1_750_000_000.0
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = root / "actions-runner"
+            diag = runner / "_diag"
+            diag.mkdir(parents=True)
+            temp_dir = runner / "_work" / "_temp"
+            temp_dir.mkdir(parents=True)
+
+            # 1. Stale vs active (<1h) vs symlink inside _diag
+            stale_worker = diag / "Worker_stale.log"
+            stale_worker.write_bytes(b"s" * 4096)
+            os.utime(stale_worker, (now - 10 * 86400, now - 10 * 86400))
+
+            active_worker = diag / "Worker_active.log"
+            active_worker.write_bytes(b"a" * 512)
+            os.utime(active_worker, (now - 600, now - 600))
+
+            precious_file = root / "precious.txt"
+            precious_file.write_text("do-not-delete", encoding="utf-8")
+            diag_symlink = diag / "Worker_link.log"
+            diag_symlink.symlink_to(precious_file)
+
+            # 2. Stale vs active (<1h) vs symlink inside _work/_temp
+            stale_temp = temp_dir / "old-temp"
+            stale_temp.mkdir()
+            (stale_temp / "old.bin").write_bytes(b"o" * 2048)
+            _age_tree(stale_temp, now - 7200)
+
+            fresh_temp = temp_dir / "fresh-temp"
+            fresh_temp.write_bytes(b"fresh")
+            os.utime(fresh_temp, (now - 300, now - 300))
+
+            temp_symlink = temp_dir / "link-temp"
+            temp_symlink.symlink_to(precious_file)
+
+            # 3. Stale runner-contained target/, active (<1h) runner target/, and symlink target/
+            stale_checkout = runner / "_work" / "awaken" / "stale-repo"
+            (stale_checkout / "target" / "debug").mkdir(parents=True)
+            (stale_checkout / "target" / "debug" / "big.rlib").write_bytes(b"b" * 16384)
+            (stale_checkout / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+            _age_tree(stale_checkout / "target", now - 7200)
+
+            active_checkout = runner / "_work" / "awaken" / "active-repo"
+            (active_checkout / "target" / "debug").mkdir(parents=True)
+            active_obj = active_checkout / "target" / "debug" / "live.rlib"
+            active_obj.write_bytes(b"l" * 1024)
+            _age_tree(active_checkout / "target", now - 7200)
+            os.utime(active_obj, (now - 120, now - 120))  # nested file modified 2m ago
+
+            precious_dir = root / "precious-target"
+            precious_dir.mkdir()
+            (precious_dir / "keep.txt").write_text("safe", encoding="utf-8")
+            sym_checkout = runner / "_work" / "awaken" / "sym-repo"
+            sym_checkout.mkdir(parents=True)
+            (sym_checkout / "target").symlink_to(precious_dir)
+
+            # 4. Path outside <runner_root>/_work with its own target/
+            outside_repo = root / "developer-checkout"
+            (outside_repo / "target").mkdir(parents=True)
+            outside_obj = outside_repo / "target" / "keep.o"
+            outside_obj.write_bytes(b"outside")
+            _age_tree(outside_repo / "target", now - 10 * 86400)
+
+            # Above warn threshold -> --apply must NOT touch anything.
+            code_ok, rep_ok = health.run_health_check(
+                self.manifest,
+                "linux-base",
+                path=outside_repo,
+                runner_root=runner,
+                home_dir=root / "home",
+                apply=True,
+                usage_fn=lambda _p: (90 * self.gib, 200 * self.gib),
+                now=now,
+                liveness_probe=lambda *_args: health.CheckResult("runner_liveness", "PASS", "mock active"),
+                env={"TMPDIR": str(root / "tmp")},
+                which_fn=lambda _n: None,
+            )
+            self.assertEqual(code_ok, 0)
+            self.assertFalse(rep_ok["reclaim"]["attempted"])
+            self.assertTrue(stale_worker.exists())
+
+            # Below warn threshold -> --apply prunes stale runner artifacts only.
+            readings = iter([
+                (35 * self.gib, 200 * self.gib),  # before
+                (38 * self.gib, 200 * self.gib),  # after tier 1 (still < 50 GiB warn)
+                (65 * self.gib, 200 * self.gib),  # after pruning stale_checkout/target
+            ])
+            code_apply, rep_apply = health.run_health_check(
+                self.manifest,
+                "linux-base",
+                path=outside_repo,
+                runner_root=runner,
+                home_dir=root / "home",
+                apply=True,
+                usage_fn=lambda _p: next(readings),
+                now=now,
+                liveness_probe=lambda *_args: health.CheckResult("runner_liveness", "PASS", "mock active"),
+                env={"TMPDIR": str(root / "tmp")},
+                which_fn=lambda _n: None,
+            )
+            self.assertEqual(code_apply, 0)
+            self.assertEqual(rep_apply["status"], "ok")
+            self.assertTrue(rep_apply["reclaim"]["attempted"])
+            self.assertEqual(rep_apply["reclaim"]["reclaimed_bytes"], 4096 + 2048 + 16384)
+            # Pruned stale runner items
+            self.assertFalse(stale_worker.exists())
+            self.assertFalse(stale_temp.exists())
+            self.assertFalse((stale_checkout / "target").exists())
+            self.assertTrue((stale_checkout / "Cargo.toml").exists())
+            # Preserved active (<1h), symlinks, and outside-work paths
+            self.assertTrue(active_worker.exists())
+            self.assertTrue(fresh_temp.exists())
+            self.assertTrue(active_obj.exists())
+            self.assertTrue(diag_symlink.is_symlink())
+            self.assertTrue(temp_symlink.is_symlink())
+            self.assertTrue((sym_checkout / "target").is_symlink())
+            self.assertEqual(precious_file.read_text(encoding="utf-8"), "do-not-delete")
+            self.assertEqual((precious_dir / "keep.txt").read_text(encoding="utf-8"), "safe")
+            self.assertTrue(outside_obj.exists())
+            self.assertTrue(any("outside runner _work root" in msg for msg in rep_apply["reclaim"]["skipped_items"]))
+
+    def test_apply_preserves_warm_target_when_tier1_reclaim_restores_warn_headroom(self) -> None:
+        now = 1_750_000_000.0
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = root / "actions-runner"
+            diag = runner / "_diag"
+            diag.mkdir(parents=True)
+            old_worker = diag / "Worker_old.log"
+            old_worker.write_bytes(b"w" * 2048)
+            os.utime(old_worker, (now - 10 * 86400, now - 10 * 86400))
+
+            checkout = runner / "_work" / "awaken" / "awaken"
+            (checkout / "target").mkdir(parents=True)
+            warm_obj = checkout / "target" / "warm.rlib"
+            warm_obj.write_bytes(b"warm")
+            _age_tree(checkout / "target", now - 7200)
+
+            readings = iter([
+                (35 * self.gib, 200 * self.gib),  # before reclaim (< 50 GiB warn)
+                (55 * self.gib, 200 * self.gib),  # after tier 1 (>= 50 GiB warn -> keep warm target)
+            ])
+            code, report = health.run_health_check(
+                self.manifest,
+                "linux-base",
+                path=checkout,
+                runner_root=runner,
+                home_dir=root / "home",
+                apply=True,
+                usage_fn=lambda _p: next(readings),
+                now=now,
+                liveness_probe=lambda *_a: health.CheckResult("runner_liveness", "PASS", "mock active"),
+                env={"TMPDIR": str(root / "tmp")},
+                which_fn=lambda _n: None,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(report["status"], "ok")
+            self.assertFalse(old_worker.exists())
+            self.assertTrue(warm_obj.exists(), "must preserve warm target when Tier 1 restored headroom")
+
+    def test_liveness_probes_exit_codes_and_strict_cli_parsing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = root / "runner"
+            runner.mkdir()
+            (runner / ".runner").write_text('{"agentName": "r1", "workFolder": "_work"}\n', encoding="utf-8")
+
+            # Mocked liveness per OS: Windows running service -> PASS; registered dead macOS -> FAIL.
+            win_prof = self.manifest["profiles"]["windows-x64"]
+            win_ok = health.probe_runner_liveness(
+                "windows-x64",
+                "windows-x64",
+                runner,
+                win_prof,
+                host_platform="win32",
+                which_fn=lambda name: "powershell.exe" if name == "powershell" else None,
+                run_fn=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout="actions.runner.awaken.win\n", stderr=""),
+            )
+            self.assertEqual(win_ok.status, "PASS")
+
+            mac_prof = self.manifest["profiles"]["macos-arm64"]
+            mac_dead = health.probe_runner_liveness(
+                "macos-arm64",
+                "macos-arm64",
+                runner,
+                mac_prof,
+                host_platform="darwin",
+                which_fn=lambda name: "/bin/launchctl" if name == "launchctl" else None,
+                run_fn=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout="-\t0\tcom.apple.Finder\n", stderr=""),
+            )
+            self.assertEqual(mac_dead.status, "FAIL")
+
+            # Warning exit code: 0 by default, 2 with --fail-on-warn; below-min -> 1.
+            isolated_env = {"TMPDIR": str(root / "tmp")}
+            rc_warn_0, _ = health.run_health_check(
+                self.manifest,
+                "linux-base",
+                path=runner,
+                runner_root=runner,
+                home_dir=root / "home",
+                fail_on_warn=False,
+                usage_fn=lambda _p: (40 * self.gib, 200 * self.gib),
+                liveness_probe=lambda *_a: health.CheckResult("runner_liveness", "PASS", "ok"),
+                env=isolated_env,
+                which_fn=lambda _n: None,
+            )
+            rc_warn_2, _ = health.run_health_check(
+                self.manifest,
+                "linux-base",
+                path=runner,
+                runner_root=runner,
+                home_dir=root / "home",
+                fail_on_warn=True,
+                usage_fn=lambda _p: (40 * self.gib, 200 * self.gib),
+                liveness_probe=lambda *_a: health.CheckResult("runner_liveness", "PASS", "ok"),
+                env=isolated_env,
+                which_fn=lambda _n: None,
+            )
+            rc_fail_1, _ = health.run_health_check(
+                self.manifest,
+                "linux-base",
+                path=runner,
+                runner_root=runner,
+                home_dir=root / "home",
+                usage_fn=lambda _p: (10 * self.gib, 200 * self.gib),
+                liveness_probe=lambda *_a: health.CheckResult("runner_liveness", "PASS", "ok"),
+                env=isolated_env,
+                which_fn=lambda _n: None,
+            )
+            self.assertEqual((rc_warn_0, rc_warn_2, rc_fail_1), (0, 2, 1))
+
+            # CLI JSON output + allow_abbrev=False + mutually exclusive --dry-run/--apply
+            out = io.StringIO()
+            with mock.patch.object(
+                health.runner_disk, "disk_usage_bytes", return_value=(120 * self.gib, 250 * self.gib)
+            ), mock.patch.object(
+                health, "probe_runner_liveness", return_value=health.CheckResult("runner_liveness", "PASS", "ok")
+            ), redirect_stdout(out):
+                cli_rc = health.main(["--profile", "linux-base", "--path", tmp, "--dry-run", "--json"])
+            self.assertEqual(cli_rc, 0)
+            self.assertEqual(json.loads(out.getvalue())["profile"], "linux-base")
+
+            for bad_argv in (["--min-free-g", "10"], ["--dry-run", "--apply"], ["--min-free-gb", "-1"]):
+                with self.assertRaises(SystemExit) as ctx, redirect_stderr(io.StringIO()):
+                    health.main(bad_argv)
+                self.assertEqual(ctx.exception.code, 2)
+
+    def test_scheduled_maintenance_templates_exist_and_parse_cleanly(self) -> None:
+        templates_dir = INFRA_DIR / "templates"
+
+        # 1 & 2. Linux bare-metal & WSL2 systemd service + daily timer
+        svc_path = templates_dir / "awaken-runner-health.service"
+        timer_path = templates_dir / "awaken-runner-health.timer"
+        self.assertTrue(svc_path.is_file(), f"missing {svc_path}")
+        self.assertTrue(timer_path.is_file(), f"missing {timer_path}")
+
+        svc_parser = configparser.ConfigParser(interpolation=None, strict=True)
+        svc_parser.read_string(svc_path.read_text(encoding="utf-8"))
+        self.assertTrue(svc_parser.has_section("Unit"))
+        self.assertTrue(svc_parser.has_section("Service"))
+        self.assertIn("runner_health.py --apply", svc_parser.get("Service", "ExecStart"))
+
+        timer_parser = configparser.ConfigParser(interpolation=None, strict=True)
+        timer_parser.read_string(timer_path.read_text(encoding="utf-8"))
+        self.assertEqual(timer_parser.get("Timer", "Unit"), "awaken-runner-health.service")
+        self.assertEqual(timer_parser.get("Timer", "OnCalendar"), "daily")
+
+        # 3. macOS arm64 launchd daily plist (valid XML + plistlib)
+        plist_path = templates_dir / "com.awaken.runner-health.plist"
+        self.assertTrue(plist_path.is_file(), f"missing {plist_path}")
+        plist_bytes = plist_path.read_bytes()
+        ET.fromstring(plist_bytes)
+        plist_data = plistlib.loads(plist_bytes)
+        self.assertEqual(plist_data["Label"], "com.awaken.runner-health")
+        self.assertIn("StartCalendarInterval", plist_data)
+        prog_args = plist_data["ProgramArguments"]
+        self.assertTrue(any(a.endswith("runner_health.py") for a in prog_args))
+        self.assertIn("--apply", prog_args)
+        self.assertIn("macos-arm64", prog_args)
+
+        # 4. Windows x64 Task Scheduler PowerShell installer
+        ps1_path = templates_dir / "install-runner-health-task.ps1"
+        self.assertTrue(ps1_path.is_file(), f"missing {ps1_path}")
+        ps1_text = ps1_path.read_text(encoding="utf-8")
+        self.assertIn("runner_health.py", ps1_text)
+        self.assertIn("--apply", ps1_text)
+        self.assertIn("runner_health.py --apply", ps1_text)
+        self.assertIn("New-ScheduledTaskTrigger -Daily", ps1_text)
+        self.assertIn("windows-x64", ps1_text)
 
 
 if __name__ == "__main__":

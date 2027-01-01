@@ -1133,6 +1133,7 @@ async fn postgres_session_snapshot(pool: &sqlx::postgres::PgPool) -> PostgresSes
     }
 }
 
+awaken_reliability_testkit::dual_runtime_test! {
 #[tokio::test]
 async fn sqlite_existing_probe_accepts_migratable_history_and_rejects_invalid_storage_read_only() {
     /* Cause/effect graph: C1 an existing file has the current published and
@@ -1230,7 +1231,9 @@ async fn sqlite_existing_probe_accepts_migratable_history_and_rejects_invalid_st
     );
     assert_eq!(directory_snapshot(directory.path()), before, "SP3/E3");
 }
+}
 
+awaken_reliability_testkit::dual_runtime_test! {
 #[cfg(unix)]
 #[tokio::test]
 async fn sqlite_existing_probe_rejects_filesystem_aliases_read_only() {
@@ -1271,7 +1274,9 @@ async fn sqlite_existing_probe_rejects_filesystem_aliases_read_only() {
     assert!(error.contains("hard links"), "AL3/E2: {error}");
     assert_eq!(directory_snapshot(directory.path()), before, "AL3/E3");
 }
+}
 
+awaken_reliability_testkit::dual_runtime_test! {
 #[tokio::test]
 async fn sqlite_existing_probe_validates_the_foundation_ledger_generation_read_only() {
     /* Cause/effect decision table derived from the ledger-generation graph:
@@ -1399,7 +1404,9 @@ async fn sqlite_existing_probe_validates_the_foundation_ledger_generation_read_o
         );
     }
 }
+}
 
+awaken_reliability_testkit::dual_runtime_test! {
 #[tokio::test]
 async fn sqlite_existing_probe_rejects_receipt_schema_disagreement_read_only() {
     /* Cause/effect graph: C1 exact original receipts through V13 are present;
@@ -1449,6 +1456,7 @@ async fn sqlite_existing_probe_rejects_receipt_schema_disagreement_read_only() {
             .is_err(),
         "RS2/E1 canonical opener cannot read the forged shape"
     );
+}
 }
 
 #[tokio::test]

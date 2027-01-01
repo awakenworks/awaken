@@ -74,11 +74,13 @@ decision — finish the conversion, or re-argue the allowance and re-date it.
 
 from __future__ import annotations
 
-import datetime as dt
 import argparse
+import datetime as dt
 import json
+import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 import _crate_boundary_workspace as workspace
@@ -88,12 +90,11 @@ INPUT_GLOBS: tuple[str, ...] = (
     # The clock-port crate is located by its package name, so a manifest edit
     # can move the one place the real clock may be read.
     "crates/**/Cargo.toml",
-    "scripts/ci/fabricated_facts_baseline.json",
-    # The production projection every rule reads is the shared lexer's.
-    "scripts/ci/_crate_boundary_workspace.py",
-    # The expiry rule below reads the other gate's ratchet record, so an edit
-    # there must re-run this check.
-    "scripts/ci/check_degrading_defaults.py",
+    # Covers fabricated_facts_baseline.json, _crate_boundary_workspace.py,
+    # check_degrading_defaults.py, and scans all scripts/ci ratchets so no
+    # unmanaged `"expires"` deadline can land silently without expiry warnings.
+    "scripts/ci/*.json",
+    "scripts/ci/*.py",
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -464,44 +465,118 @@ def ratchet_errors(
     return errors
 
 
-def external_ratchet_errors(root: Path) -> list[str]:
+def _read_external_ratchet(
+    root: Path, relpath: str, number_name: str, ratchet_name: str
+) -> tuple[tuple[str, str, dt.date] | None, list[str]]:
+    """Parse one external ratchet record and return `(owner, raw_expires, date)` or errors."""
+    path = root / relpath
+    if not path.exists():
+        return None, [f"{relpath}: named by EXTERNAL_RATCHETS but missing"]
+    text = path.read_text(encoding="utf-8", errors="ignore")
+    if not re.search(rf"^{number_name}\b", text, re.MULTILINE):
+        return None, [f"{relpath}: no {number_name} to hold an owner and an expiry"]
+    match = re.search(
+        rf"^{ratchet_name}\s*(?::[^=]*)?=\s*\{{.*?"
+        r"\"owner\"\s*:\s*\"(?P<owner>[^\"]*)\".*?"
+        r"\"expires\"\s*:\s*\"(?P<expires>[^\"]*)\"",
+        text,
+        re.MULTILINE | re.DOTALL,
+    )
+    if match is None:
+        return None, [
+            f"{relpath}: {number_name} has no {ratchet_name} recording an owner and an "
+            "expiry beside it. A ratchet nobody owns and nothing dates is permanent debt"
+        ]
+    raw_expires = match.group("expires")
+    try:
+        expires = dt.date.fromisoformat(raw_expires)
+    except ValueError:
+        return None, [f"{relpath}: {ratchet_name} expiry is not an ISO date"]
+    return (match.group("owner"), raw_expires, expires), []
+
+
+def external_ratchet_warnings(
+    root: Path, today: dt.date, warn_days: int = EXPIRY_WARN_DAYS
+) -> list[str]:
+    """Warn ahead of expiry on external ratchets so none ambush CI on a calendar rollover."""
+    warnings: list[str] = []
+    for relpath, number_name, ratchet_name in EXTERNAL_RATCHETS:
+        parsed, _ = _read_external_ratchet(root, relpath, number_name, ratchet_name)
+        if parsed is None:
+            continue
+        owner, raw_expires, expires = parsed
+        days_left = (expires - today).days
+        if 0 <= days_left <= warn_days:
+            warnings.append(
+                f"WARNING: {relpath}:{ratchet_name}: baseline expires in {days_left} day(s) "
+                f"on {raw_expires} (owner {owner})"
+            )
+    return warnings
+
+
+def external_ratchet_errors(root: Path, today: dt.date | None = None) -> list[str]:
     """Every other ratchet in scripts/ci must carry an owner and an expiry too."""
+    effective_today = _today() if today is None else today
     errors: list[str] = []
     for relpath, number_name, ratchet_name in EXTERNAL_RATCHETS:
-        path = root / relpath
-        if not path.exists():
-            errors.append(f"{relpath}: named by EXTERNAL_RATCHETS but missing")
+        parsed, parse_errors = _read_external_ratchet(root, relpath, number_name, ratchet_name)
+        if parsed is None:
+            errors.extend(parse_errors)
             continue
-        text = path.read_text(encoding="utf-8", errors="ignore")
-        if not re.search(rf"^{number_name}\b", text, re.MULTILINE):
-            errors.append(f"{relpath}: no {number_name} to hold an owner and an expiry")
-            continue
-        match = re.search(
-            rf"^{ratchet_name}\s*(?::[^=]*)?=\s*\{{.*?"
-            r"\"owner\"\s*:\s*\"(?P<owner>[^\"]*)\".*?"
-            r"\"expires\"\s*:\s*\"(?P<expires>[^\"]*)\"",
-            text,
-            re.MULTILINE | re.DOTALL,
-        )
-        if match is None:
-            errors.append(
-                f"{relpath}: {number_name} has no {ratchet_name} recording an owner and an "
-                "expiry beside it. A ratchet nobody owns and nothing dates is permanent debt"
-            )
-            continue
-        try:
-            expires = dt.date.fromisoformat(match.group("expires"))
-        except ValueError:
-            errors.append(f"{relpath}: {ratchet_name} expiry is not an ISO date")
-            continue
-        if not match.group("owner").strip():
+        owner, raw_expires, expires = parsed
+        if not owner.strip():
             errors.append(f"{relpath}: {ratchet_name} has no owner")
-        if expires < _today():
+        if expires < effective_today:
             errors.append(
-                f"{relpath}: {ratchet_name} expired on {match.group('expires')} "
-                f"(owner {match.group('owner')}). Convert the remainder or re-date it"
+                f"{relpath}: {ratchet_name} expired on {raw_expires} "
+                f"(owner {owner}). Convert the remainder or re-date it"
             )
     return errors
+
+
+UNMANAGED_EXPIRES_LITERAL = re.compile(r'"expires"\s*:\s*"\d{4}-\d{2}-\d{2}"')
+
+
+def unmanaged_ratchet_expiry_errors(root: Path) -> list[str]:
+    """Refuse any `"expires": "YYYY-MM-DD"` ratchet under `scripts/ci/` not registered here.
+
+    Every date-gated ratchet must be owned either by `fabricated_facts_baseline.json`
+    or `EXTERNAL_RATCHETS` so all of them receive UTC expiry validation and 14-day
+    early warnings without silently breaking CI on a calendar rollover.
+    """
+    ci_dir = root / "scripts/ci"
+    if not ci_dir.is_dir():
+        return []
+    managed = {Path(rel).name for rel, _, _ in EXTERNAL_RATCHETS} | {
+        "check_fabricated_facts.py",
+        "fabricated_facts_baseline.json",
+    }
+    errors: list[str] = []
+    candidates = sorted(ci_dir.glob("*.json")) + sorted(ci_dir.glob("*.py"))
+    for path in candidates:
+        if path.name in managed or path.name.startswith("test_"):
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if path.suffix == ".py":
+            # Exclude self-test fixture functions while still scanning module-level ratchets.
+            test_def = re.search(r"^def\s+(?:_?self_?test)\b", text, re.MULTILINE)
+            if test_def is not None:
+                text = text[: test_def.start()]
+        for match in UNMANAGED_EXPIRES_LITERAL.finditer(text):
+            line = text[: match.start()].count("\n") + 1
+            rel = path.relative_to(root).as_posix()
+            errors.append(
+                f"{rel}:{line}: unmanaged ratchet deadline `{match.group(0)}`; "
+                "register it in scripts/ci/check_fabricated_facts.py:EXTERNAL_RATCHETS "
+                "so it receives UTC expiry validation and 14-day warnings"
+            )
+    return errors
+
+
+def _emit_expiry_warning(warning: str) -> None:
+    print(warning, file=sys.stderr)
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::warning::{warning}", file=sys.stderr)
 
 
 def _sources(root: Path) -> dict[str, str]:
@@ -715,7 +790,7 @@ def selftest() -> None:
 
     def rule(**overrides: object) -> dict[str, dict]:
         record = {
-            "owner": "chaizhenhua",
+            "owner": "ci-owner",
             "expires": "2099-01-01",
             "reason": "pre-existing",
             "files": {"a.rs": 1},
@@ -734,10 +809,63 @@ def selftest() -> None:
     assert expiring_soon_warnings(rule(expires="2026-10-03"), today), "W2/14d warns"
     assert expiring_soon_warnings(rule(expires="2026-09-19"), today), "W3/0d warns"
     assert not expiring_soon_warnings(rule(expires="2026-09-18"), today), "W4/expired is error"
-    # The live baseline must itself satisfy the rule it enforces, and date
-    # every rule this gate enforces.
+    # BVA for external ratchets (e.g. DEGRADING_DEFAULT_RATCHET) over the same
+    # 14-day warning window: 15d silent, 14d warns, 0d warns, -1d errors.
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        ext_root = Path(tmp_dir)
+        ext_rel, ext_num, ext_ratchet = EXTERNAL_RATCHETS[0]
+        ext_file = ext_root / ext_rel
+        ext_file.parent.mkdir(parents=True, exist_ok=True)
+
+        def write_external(expires: str, owner: str = "ci-owner") -> None:
+            ext_file.write_text(
+                f'{ext_num} = 1\n'
+                f'{ext_ratchet} = {{\n'
+                f'    "owner": "{owner}",\n'
+                f'    "expires": "{expires}",\n'
+                f'}}\n',
+                encoding="utf-8",
+            )
+
+        write_external("2026-10-04")
+        assert not external_ratchet_warnings(ext_root, today), "EW1/15d silent"
+        assert not external_ratchet_errors(ext_root, today), "EW1/15d valid"
+        write_external("2026-10-03")
+        assert external_ratchet_warnings(ext_root, today), "EW2/14d warns"
+        assert not external_ratchet_errors(ext_root, today), "EW2/14d valid"
+        write_external("2026-09-19")
+        assert external_ratchet_warnings(ext_root, today), "EW3/0d warns"
+        assert not external_ratchet_errors(ext_root, today), "EW3/0d valid"
+        write_external("2026-09-18")
+        assert not external_ratchet_warnings(ext_root, today), "EW4/-1d is error, not warning"
+        assert external_ratchet_errors(ext_root, today), "EW4/-1d errors"
+        write_external("soon")
+        assert not external_ratchet_warnings(ext_root, today), "EW5/malformed not warning"
+        assert external_ratchet_errors(ext_root, today), "EW5/malformed errors"
+        write_external("2099-01-01", owner="  ")
+        assert external_ratchet_errors(ext_root, today), "EW6/empty owner errors"
+    # The live baseline and external ratchets must themselves satisfy the rules.
     live = load_baseline(BASELINE_PATH)
     assert not expired_entries(live, today), "the shipped baseline"
+    assert not external_ratchet_errors(ROOT, today), "the shipped external ratchets"
+    assert not unmanaged_ratchet_expiry_errors(ROOT), "no unmanaged scripts/ci ratchets in repo"
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_ci = Path(tmpdir) / "scripts/ci"
+        tmp_ci.mkdir(parents=True)
+        (tmp_ci / "rogue_baseline.json").write_text('{"expires": "2027-06-30"}\n', encoding="utf-8")
+        (tmp_ci / "rogue_checker.py").write_text(
+            'R = {"expires": "2027-06-30"}\ndef selftest():\n    x = {"expires": "2099-01-01"}\n',
+            encoding="utf-8",
+        )
+        (tmp_ci / "clean_checker.py").write_text(
+            'def selftest():\n    x = {"expires": "2099-01-01"}\n',
+            encoding="utf-8",
+        )
+        unmanaged_hits = unmanaged_ratchet_expiry_errors(Path(tmpdir))
+        assert len(unmanaged_hits) == 2, f"U1/U2 unmanaged JSON+Py ratchets caught: {unmanaged_hits}"
+        assert any("rogue_baseline.json" in h for h in unmanaged_hits), "U1 JSON caught"
+        assert any("rogue_checker.py" in h for h in unmanaged_hits), "U2 Py module-level caught"
+        assert not any("clean_checker.py" in h for h in unmanaged_hits), "U3 selftest-only fixture ignored"
     assert set(live) == {key for key, _ in RULES} - HARD_RULES, \
         "every ratcheted rule has a dated baseline and no hard rule has one"
 
@@ -784,10 +912,11 @@ def main() -> int:
         allowed = {path: int(n) for path, n in baseline.get(key, {}).get("files", {}).items()}
         problems += ratchet_errors(label, findings[key], allowed)
     today = _today()
-    for warning in expiring_soon_warnings(baseline, today):
-        print(warning, file=sys.stderr)
+    for warning in expiring_soon_warnings(baseline, today) + external_ratchet_warnings(ROOT, today):
+        _emit_expiry_warning(warning)
     problems += expired_entries(baseline, today)
-    problems += external_ratchet_errors(ROOT)
+    problems += external_ratchet_errors(ROOT, today)
+    problems += unmanaged_ratchet_expiry_errors(ROOT)
     if problems:
         for problem in problems:
             print(problem if problem.startswith("ERROR: ") else f"ERROR: {problem}", file=sys.stderr)

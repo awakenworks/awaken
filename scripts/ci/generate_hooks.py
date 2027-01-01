@@ -609,6 +609,7 @@ def hook_entry_errors(hooks: str) -> list[str]:
             ("rust", "scripts/ci/check-rust.sh --push"),
             ("public-api", "scripts/ci/check_public_api.sh --require-tools --affected-upstream"),
             ("frontend", "scripts/ci/check-frontend.sh --quick"),
+            ("sdk-smoke", "scripts/ci/check-sdk-toolset-smoke.sh"),
         )
     ]
     if (re.findall(r"(?m)^source_dir:\s*(\S+)\s*$", hooks) != ["scripts/ci"]

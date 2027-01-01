@@ -1,0 +1,13 @@
+# Ready-to-install daily systemd timer for awaken-runner-health.service
+# (Linux bare-metal and Linux WSL2 self-hosted GitHub Actions runners).
+[Unit]
+Description=Daily health check and safe auto-reclaim timer for Awaken GitHub Actions runner
+
+[Timer]
+Unit=awaken-runner-health.service
+OnCalendar=daily
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

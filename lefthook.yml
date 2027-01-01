@@ -449,7 +449,7 @@ commit-checks:
           # carries the owner and expiry that stop it becoming permanent.
           - name: fabricated-facts
             # >>> generated glob from check_fabricated_facts.py INPUT_GLOBS — do not edit
-            glob: "{crates/**/*.rs,crates/**/Cargo.toml,scripts/ci/_crate_boundary_workspace.py,scripts/ci/_crate_dependency_fitness.py,scripts/ci/check_degrading_defaults.py,scripts/ci/check_fabricated_facts.py,scripts/ci/fabricated_facts_baseline.json}"
+            glob: "{crates/**/*.rs,crates/**/Cargo.toml,scripts/ci/*.json,scripts/ci/*.py}"
             # <<< generated glob
             tags: [read-only]
             run: python3 scripts/ci/parallel_check.py --hook-label fabricated-facts --timeout 600 --read-only --shell 'python3 scripts/ci/check_fabricated_facts.py --self-test && python3 scripts/ci/check_fabricated_facts.py' --
@@ -741,6 +741,11 @@ push-qualification:
 
     frontend-quick:
       run: python3 scripts/ci/push_scope.py --domain frontend -- python3 scripts/ci/_native_shell.py scripts/ci/check-frontend.sh --quick
+
+    # Official TS SDK toolset semantics and offline TS/Python Managed SDK
+    # Oracle checks; runs on SDK dependency, canary, or oracle changes.
+    sdk-smoke:
+      run: python3 scripts/ci/push_scope.py --domain sdk-smoke -- python3 scripts/ci/_native_shell.py scripts/ci/check-sdk-toolset-smoke.sh
 
 # main stays linear and moves only from the integration worktree. That guard is
 # the standalone `reference-transaction` hook installed by

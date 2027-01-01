@@ -464,6 +464,8 @@ run static "CI performance artifact policy" python3 scripts/ci/ci_performance.py
 run static "required Rust run (nextest JUnit) self-test" python3 scripts/ci/nextest_execution.py --self-test
 run static "ordinary Rust benchmark evidence self-test" python3 scripts/ci/benchmark_rust_build.py --self-test
 run static "SDK consumer admission self-test" python3 scripts/ci/check_sdk_consumer.py --self-test
+run static "sdk-toolset-smoke self-test" scripts/ci/check-sdk-toolset-smoke.sh --self-test
+run static "runner infra & health tests" python3 -m unittest infra/github-runners/test_runner_infra.py
 run static "parallel static check tests" python3 scripts/ci/test_parallel_checks.py
 run static "combined coverage gate tests" python3 scripts/ci/test_combined_coverage.py
 run static "unit-test CLI decision table" python3 scripts/ci/test_strict_unittest.py
@@ -598,6 +600,7 @@ run api "sdk-semver" python3 scripts/ci/check_sdk_semver.py
 # silently unless a gate regenerates and compares them.
 run contracts "generated-contracts" scripts/contract/generate-contracts.sh --check
 run contracts "managed-sdk-oracle" pnpm --filter @awaken/managed-sdk-oracle check
+run contracts "sdk-toolset-smoke" scripts/ci/check-sdk-toolset-smoke.sh
 # A harness can be green and constrain nothing. This walks every #[kani::proof]
 # in the tree and refuses a proof-only fork inside a production entrypoint, a
 # harness that restates its callee's body, and a free symbol standing in for a

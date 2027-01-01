@@ -85,6 +85,7 @@ awaken-agent-contract.workspace = true
 awaken-credential-vault = { workspace = true, features = ["test-support"] }
 tempfile = "3"
 awaken-data-governance-contract.workspace = true
+awaken-reliability-testkit.workspace = true
 
 [lints]
 workspace = true

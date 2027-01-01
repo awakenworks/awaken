@@ -47,6 +47,7 @@ jobs:
           "TMPDIR=$taskTemp" >> $env:GITHUB_ENV
       - name: Require publicly reachable locked dependencies from empty stores
         run: python scripts/ci/check_dependency_fetch.py --output target/test-timings/native-dependency-fetch
+        id: dependency_fetch
       - name: Install the locked served-E2E client dependencies
         run: npm ci --prefix e2e --ignore-scripts
       - name: Verify served PostgreSQL runner decision tables
@@ -81,7 +82,7 @@ jobs:
       - name: Require S3 admission, least privilege and real credential rotation
         run: python scripts/ci/check_native_services.py --service s3 --minio-bin target/windows-s3/minio/minio.exe --mc-bin target/windows-s3/mc/mc.exe --output target/test-timings/native-s3
       - name: Retain exact-source service and execution receipts
-        if: always()
+        if: always() && steps.dependency_fetch.outcome != 'skipped'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows-services-${{ github.sha }}-${{ github.run_attempt }}

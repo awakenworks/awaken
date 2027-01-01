@@ -20,6 +20,10 @@ F5  `#[serde(default)]` on a non-optional identity field (a name ending in
     An absent identity must be spelled `Option<...>`.
 F6  `Arc<()>` outside the kernel is a hard error: an allocation identity is a
     `SlotToken`.
+F7  Move-only linear ownership handles wrapping `Tenure<...>` (or newly added
+    `*Lease` / `*Guard` structs wrapping `Tenure` / `EffectFence`) must never
+    derive or implement `Clone`: duplicating an active lease handle breaks
+    single-consumption fencing.
 
 F2 and F3 never read a hand-edited baseline. The ceiling is the same count at
 the reference commit: `HEAD` for a local (pre-commit) run, and the merge-base
@@ -53,6 +57,15 @@ SERDE_DEFAULT_FIELD = re.compile(
     r"#\[serde\((?P<args>[^\]]*)\)\]\s*(?:#\[[^\]]*\]\s*)*"
     r"(?:pub(?:\([a-z:]+\))?\s+)?(?P<name>[a-z_][a-z0-9_]*)\s*:\s*(?P<type>[^,\n]+)"
 )
+STRUCT_WITH_ATTRS = re.compile(
+    r"(?P<attrs>(?:#\[[^\]]*\]\s*)*)"
+    r"(?:pub(?:\([^)]*\))?\s+)?struct\s+(?P<name>[A-Z]\w*)\b"
+)
+DERIVE_CLONE = re.compile(r"#\[derive\([^\]]*\bClone\b[^\]]*\)\]")
+IMPL_CLONE = re.compile(r"\bimpl\b[^{;]*\bClone\s+for\s+(?P<name>[A-Z]\w*)\b")
+TENURE_FIELD = re.compile(r"\bTenure\s*<")
+LINEAR_HANDLE_NAME = re.compile(r"(?:Lease|Guard)$")
+TENURE_OR_EFFECT_FENCE = re.compile(r"\b(?:Tenure\s*<|EffectFence\b)")
 IDENTITY_FIELD = re.compile(r"(?:^|_)(?:epoch|owner|incarnation|token|generation)$")
 OPTIONAL_TYPE = re.compile(r"^(?:Option|Vec|BTreeMap|HashMap|BTreeSet|HashSet)\s*<")
 
@@ -161,6 +174,54 @@ def unit_arcs(projected: dict[str, str]) -> list[str]:
     return found
 
 
+def _ownership_structs(projected: dict[str, str]) -> dict[tuple[str, str], tuple[bool, bool]]:
+    """Every struct outside the kernel wrapping `Tenure<` or `EffectFence`.
+
+    Maps `(path, name)` -> `(wraps_tenure, is_clone)`.
+    """
+
+    found: dict[tuple[str, str], tuple[bool, bool]] = {}
+    for path, code in projected.items():
+        explicit_clones = {m.group("name") for m in IMPL_CLONE.finditer(code)}
+        for match in STRUCT_WITH_ATTRS.finditer(code):
+            body = code[match.end() : _item_end(code, match.end())]
+            if not TENURE_OR_EFFECT_FENCE.search(body):
+                continue
+            name = match.group("name")
+            wraps_tenure = bool(TENURE_FIELD.search(body))
+            is_clone = bool(DERIVE_CLONE.search(match.group("attrs"))) or name in explicit_clones
+            found[(path, name)] = (wraps_tenure, is_clone)
+    return found
+
+
+def linear_lease_clone_violations(
+    reference: dict[str, str], projected: dict[str, str]
+) -> list[str]:
+    """Refuse adding `Clone` to linear `Tenure` structs or new `*Lease`/`*Guard` handles (F7)."""
+
+    ref_structs = _ownership_structs(reference)
+    cur_structs = _ownership_structs(projected)
+    errors: list[str] = []
+    for (path, name), (wraps_tenure, is_clone) in sorted(cur_structs.items()):
+        if not is_clone:
+            continue
+        prev = ref_structs.get((path, name))
+        if prev is not None:
+            prev_wraps_tenure, prev_is_clone = prev
+            if (prev_wraps_tenure or wraps_tenure) and not prev_is_clone:
+                errors.append(
+                    f"F7 {path}: linear ownership struct `{name}` wrapping `Tenure` gained "
+                    "`Clone`; active lease/tenure handles must remain move-only so consumption "
+                    "cannot be duplicated"
+                )
+        elif LINEAR_HANDLE_NAME.search(name):
+            errors.append(
+                f"F7 {path}: new `{name}` wrapping `Tenure`/`EffectFence` derives or implements "
+                "`Clone`; active lease/guard handles must be move-only"
+            )
+    return errors
+
+
 def ownership_fence_violations(
     reference: dict[str, str], current: dict[str, str]
 ) -> list[str]:
@@ -200,6 +261,7 @@ def ownership_fence_violations(
             f"F6 {location}: Arc<()> is an allocation identity; use "
             "awaken_lease_contract::fence::SlotToken"
         )
+    errors.extend(linear_lease_clone_violations(reference, projected))
     return errors
 
 
@@ -381,3 +443,52 @@ def selftest() -> None:
     assert not violations(
         {"crates/b.rs": "// struct NewLease; epoch: u64; epoch += 1; Arc<()>\nconst S: &str = \"epoch: u64\";"}
     ), "C1"
+    # F7: move-only linear Tenure handles & new *Lease/*Guard handles cannot be Clone.
+    linear_base = {
+        "crates/a/src/lib.rs": (
+            "#[must_use]\n#[derive(Debug)]\npub struct ActiveRunLease(Tenure<RunScope>);\n"
+            "#[derive(Clone)]\npub struct LegacyLease(Tenure<OldScope>);\n"
+        )
+    }
+    assert any(
+        "F7" in e
+        for e in ownership_fence_violations(
+            linear_base,
+            {
+                "crates/a/src/lib.rs": (
+                    "#[must_use]\n#[derive(Debug, Clone)]\npub struct ActiveRunLease(Tenure<RunScope>);\n"
+                    "#[derive(Clone)]\npub struct LegacyLease(Tenure<OldScope>);\n"
+                )
+            },
+        )
+    ), "F7a deriving Clone on existing linear Tenure struct refused"
+    assert any(
+        "F7" in e
+        for e in ownership_fence_violations(
+            linear_base,
+            {
+                "crates/a/src/lib.rs": (
+                    "#[must_use]\n#[derive(Debug)]\npub struct ActiveRunLease(Tenure<RunScope>);\n"
+                    "impl Clone for ActiveRunLease { fn clone(&self) -> Self { todo!() } }\n"
+                    "#[derive(Clone)]\npub struct LegacyLease(Tenure<OldScope>);\n"
+                )
+            },
+        )
+    ), "F7b explicit impl Clone on existing linear Tenure struct refused"
+    assert any(
+        "F7" in e
+        for e in ownership_fence_violations(
+            linear_base,
+            {
+                **linear_base,
+                "crates/b/src/lib.rs": "#[derive(Clone)]\npub struct NewRunLease(Tenure<S>);\n",
+            },
+        )
+    ), "F7c new cloneable *Lease over Tenure refused"
+    assert not ownership_fence_violations(
+        linear_base,
+        {
+            **linear_base,
+            "crates/b/src/lib.rs": "#[must_use]\npub struct NewRunLease(Tenure<S>);\n",
+        },
+    ), "F7d new move-only *Lease over Tenure and untouched legacy Clone admitted"

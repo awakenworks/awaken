@@ -443,8 +443,15 @@ async fn scoped_cutoff_refresh_preserves_authorization_and_eventual_tree_exit() 
         let mut calls = 0;
         let expired = ExecutionDeadline::after(Duration::from_millis(1)).unwrap();
         tokio::time::sleep(Duration::from_millis(5)).await;
+        let refresh_timeout = if rule == "timeout" {
+            // awaken-allow(short-ttl): intentional backpressure timeout probe on rule == "timeout"
+            Duration::from_millis(80)
+        } else {
+            // Keep healthy IPC roundtrips decoupled from host/llvm-cov scheduling jitter.
+            Duration::from_secs(1)
+        };
         let result = process
-            .refresh_deadline_authorized(Duration::from_millis(30), |grant| {
+            .refresh_deadline_authorized(refresh_timeout, |grant| {
                 calls += 1;
                 match rule {
                     "renew" => grant.commit(ExecutionDeadline::after(Duration::from_secs(4))?),

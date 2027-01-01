@@ -43,13 +43,23 @@ async fn close(
 
 impl Drop for AttachedTools {
     fn drop(&mut self) {
-        // Cancellation of source.open can occur between any two awaits. Retain
-        // the process handle and export until the same cleanup finishes; the
-        // Session Environment remains the ultimate physical teardown authority.
+        // awaken-allow(async-drop): cancellation between awaits requires async
+        // process reap; admission is revoked synchronously when uncontended and
+        // Session Environment retains ultimate physical teardown authority.
+        if let Ok(mut guard) = self.state.try_lock() {
+            guard.export.take();
+            if guard.stopped {
+                return;
+            }
+        }
         let process = self.process.clone();
         let state = self.state.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move { if let Err(error) = close(process.as_ref(), &state).await { tracing::warn!(%error, "attached MCP cleanup failed; Environment disposal remains required"); } });
+            runtime.spawn(async move {
+                if let Err(error) = close(process.as_ref(), &state).await {
+                    tracing::warn!(%error, "attached MCP cleanup failed; Environment disposal remains required");
+                }
+            });
         }
     }
 }
@@ -186,6 +196,7 @@ mod tests {
     #[derive(Default)]
     struct RecoverableHelper {
         may_exit: AtomicBool,
+        exit_on_term: AtomicBool,
         signals: Mutex<Vec<pc::Signal>>,
     }
 
@@ -218,6 +229,9 @@ mod tests {
 
         async fn signal(&self, signal: pc::Signal) -> Result<(), pc::SandboxError> {
             self.signals.lock().unwrap().push(signal);
+            if signal == pc::Signal::Term && self.exit_on_term.load(Ordering::SeqCst) {
+                self.may_exit.store(true, Ordering::SeqCst);
+            }
             Ok(())
         }
     }
@@ -265,5 +279,42 @@ mod tests {
             .expect("terminal cleanup is idempotent");
         assert!(state.lock().await.stopped);
         assert_eq!(process.signals.lock().unwrap().len(), 2);
+    }
+
+    awaken_reliability_testkit::dual_runtime_test! {
+        async fn implicit_drop_revokes_and_reaps_helper_without_explicit_close() {
+            let process = Arc::new(RecoverableHelper::default());
+            process.exit_on_term.store(true, Ordering::SeqCst);
+            let state = Arc::new(tokio::sync::Mutex::new(State::default()));
+            let attached = AttachedTools {
+                server: awaken_acp_contract::SessionMcpServer {
+                    name: "awaken_session".into(),
+                    command: Some("helper".into()),
+                    args: Vec::new(),
+                    url: None,
+                    auth: None,
+                },
+                process: process.clone(),
+                state: state.clone(),
+            };
+
+            drop(attached);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if state.lock().await.stopped {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("implicit AttachedTools::drop must converge on both runtime flavors");
+            assert!(state.lock().await.stopped);
+            assert_eq!(
+                process.signals.lock().unwrap().as_slice(),
+                &[pc::Signal::Term],
+                "implicit drop must send Term and observe helper exit"
+            );
+        }
     }
 }

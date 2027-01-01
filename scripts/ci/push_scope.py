@@ -34,7 +34,7 @@ INPUT_GLOBS: tuple[str, ...] = (
 )
 
 ROOT = Path(__file__).resolve().parents[2]
-DOMAINS = ("docs", "rust", "public-api", "frontend")
+DOMAINS = ("docs", "rust", "public-api", "frontend", "sdk-smoke")
 
 
 @dataclass(frozen=True)
@@ -135,6 +135,17 @@ def _domain_globs(domain: str) -> tuple[str, ...]:
             "biome*",
             "prettier*",
             "vite*",
+        )
+    if domain == "sdk-smoke":
+        return (
+            "e2e/package.json",
+            "e2e/package-lock.json",
+            "e2e/managed_agent_toolset_semantics_e2e.mjs",
+            "e2e/conformance/sdk_latest_canary*.mjs",
+            "packages/managed-sdk-oracle/**",
+            "contracts/anthropic-managed/**",
+            "crates/platform/protocols/awaken-protocol-managed/contracts/**",
+            "scripts/ci/check-sdk-toolset-smoke.sh",
         )
     raise ValueError(f"unknown domain: {domain}")
 
@@ -457,7 +468,7 @@ def _run_self_test() -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="push_scope.py",
-        usage="%(prog)s [--domain {docs,rust,public-api,frontend}] [--base REV] [--root PATH] [--explain] [--self-test] [-- COMMAND ...]",
+        usage=f"%(prog)s [--domain {{{','.join(DOMAINS)}}}] [--base REV] [--root PATH] [--explain] [--self-test] [-- COMMAND ...]",
         description=__doc__,
         allow_abbrev=False,
     )

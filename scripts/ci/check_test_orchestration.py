@@ -158,10 +158,56 @@ RUST_FN = re.compile(r"\bfn\s+(\w+)")
 TUPLE_HELPER = re.compile(r"->\s*\((?:axum::http::)?StatusCode\s*,")
 UNBOUNDED_WAIT = re.compile(r"\.(?:notified|recv|acquire|changed)\(\)\s*\.await")
 BOUNDED_WAIT = re.compile(r"time::timeout|tokio::select!|select!|signaled\(")
+REAL_SUBPROCESS_MARKER = re.compile(
+    r"\bbwrap\b|\bCommand::new\b|\bspawn_agent\b|\btree_command\b"
+)
+DETERMINISTIC_CLOCK_MARKER = re.compile(
+    r"start_paused\s*=\s*true|\badvance_ms\b|\bManualMonotonicSource\b|\bManualClock\b|\bFakeClock\b|\bMockClock\b"
+)
+SHORT_SUBPROCESS_TTL = re.compile(
+    r"(?:\b(?:idle_ttl|lease_ttl|reap_ttl|ttl)\s*:|\brefresh_deadline_authorized\s*\()\s*"
+    r"(?:(?:std|tokio)::time::)?Duration::from_(millis|micros|nanos)\(\s*(\d[\d_]*)\s*\)"
+)
+SHORT_TTL_ALLOW = re.compile(r"awaken-allow\(short-ttl\):[ \t]*\S")
+IMPL_DROP = re.compile(r"\bimpl\b[^{;]*\bDrop\s+for\s+([A-Za-z0-9_<>:, ']+)\s*\{")
+ASYNC_DROP_SPAWN = re.compile(r"\b(?:Handle::try_current|tokio::spawn)\b|\.\s*spawn\s*\(")
+ASYNC_DROP_ALLOW = re.compile(r"awaken-allow\(async-drop\):[ \t]*\S")
 QUALITY_WORKFLOW = ".github/workflows/quality.yml"
 RELEASE_WORKFLOW = ".github/workflows/release.yml"
 SDK_DRIFT_WORKFLOW = ".github/workflows/sdk-drift-canary.yml"
 PR_FAST_WORKFLOW = ".github/workflows/pr-fast.yml"
+WINDOWS_NATIVE_WORKFLOW = ".github/workflows/windows-native-services.yml"
+# Uploads with `if: always()` + `if-no-files-found: error` that are
+# intentionally unconditional because they run on GitHub-hosted runners with no
+# preflight gates before their producer and have bare `if: always()` locked by
+# their owning policy checks.
+UNCONDITIONAL_ALWAYS_UPLOAD_EXCEPTIONS: dict[tuple[str, str, str], str] = {
+    (
+        QUALITY_WORKFLOW,
+        "dependency_fetch",
+        "Retain cold dependency evidence",
+    ): (
+        "GitHub-hosted cold fetch starts build observations immediately after "
+        "checkout/setup-python with no self-hosted preflight, and "
+        "check_dependency_fetch.py locks bare `if: always()`."
+    ),
+    (
+        QUALITY_WORKFLOW,
+        "quality_gate_aggregate",
+        "Retain exact-SHA quality evidence",
+    ): (
+        "GitHub-hosted aggregate job gated by `needs:` on all 12 stages whose "
+        "summary producer runs under `if: always()`; W10 locks bare `if: always()`."
+    ),
+    (
+        QUALITY_WORKFLOW,
+        "performance_summary",
+        "Retain workflow performance observations",
+    ): (
+        "GitHub-hosted summary job whose immediate producer runs with "
+        "`if: always()`; ci_performance.py locks bare `if: always()`."
+    ),
+}
 # A workflow suite command either comes from check-all.sh or has a distinct
 # documented owner here. Resolve upstream versions only in the drift workflow.
 #
@@ -724,6 +770,99 @@ def workflow_gate_errors(workflows: dict[str, str]) -> list[str]:
                     errors.append(f"{path}: Rust cache must run only on GitHub-hosted runners")
     errors += workflow_only_registry_errors(workflows)
     errors += workflow_action_pin_errors(workflows)
+    errors += workflow_always_upload_guard_errors(workflows)
+    return errors
+
+
+def workflow_always_upload_guard_errors(workflows: dict[str, str]) -> list[str]:
+    """Require producer guards on `always()` + `if-no-files-found: error` uploads.
+
+    When an early step fails (e.g. runner disk headroom, tool doctor, or lock
+    install) before an artifact producer runs, an unguarded `if: always()`
+    upload with `if-no-files-found: error` raises a secondary missing-files
+    failure that masks the root cause. Every such upload across all workflows
+    must either guard on a preceding producer step/env (`steps.<id>.outcome !=
+    'skipped'`, `steps.<id>.conclusion != 'skipped'`, `steps.<id>.outputs.* !=
+    ''`, `env.<VAR> != ''`, or `hashFiles(...) != ''`) or be registered in
+    `UNCONDITIONAL_ALWAYS_UPLOAD_EXCEPTIONS`.
+    """
+
+    errors: list[str] = []
+    step_split = re.compile(
+        r"(?m)(?=^      - (?:name|id|if|uses|run|shell|with|env|continue-on-error|timeout-minutes|working-directory):)"
+    )
+    upload_uses_re = re.compile(r"(?m)^(?:      - |        )uses:\s*actions/upload-artifact@")
+    step_name_re = re.compile(r"(?m)^(?:      - |        )name:\s*(.+?)\s*(?:#.*)?$")
+    step_id_re = re.compile(r"(?m)^(?:      - |        )id:\s*([A-Za-z0-9_-]+)\s*(?:#.*)?$")
+    step_if_re = re.compile(r"(?m)^(?:      - |        )if:\s*(.+?)\s*(?:#.*)?$")
+    no_files_error_re = re.compile(r"(?m)^          if-no-files-found:\s*error\s*(?:#.*)?$")
+    step_guard_re = re.compile(
+        r"\bsteps\.([A-Za-z0-9_-]+)\.(?:outcome|conclusion)\s*!=\s*['\"]skipped['\"]"
+        r"|\bsteps\.([A-Za-z0-9_-]+)\.outputs\.[A-Za-z0-9_-]+\s*!=\s*['\"]['\"]"
+    )
+    env_guard_re = re.compile(r"\benv\.([A-Z][A-Z0-9_]*)\s*!=\s*['\"]['\"]")
+    hashfiles_guard_re = re.compile(r"\bhashFiles\s*\([^)]+\)\s*!=\s*['\"]['\"]")
+    github_env_assign_re = re.compile(r"\b([A-Z][A-Z0-9_]*)=")
+
+    for relative, workflow in sorted(workflows.items()):
+        jobs_match = re.search(r"(?m)^jobs:\n", workflow)
+        if not jobs_match:
+            continue
+        jobs_text = workflow[jobs_match.end():]
+        for job_match in re.finditer(
+            r"(?ms)^  ([A-Za-z0-9_-]+):\n(.*?)(?=^  [A-Za-z0-9_-]+:|\Z)",
+            jobs_text,
+        ):
+            job_name, job_body = job_match.group(1), job_match.group(2)
+            steps_match = re.search(r"(?m)^    steps:\n", job_body)
+            if not steps_match:
+                continue
+            steps_text = job_body[steps_match.end():]
+            seen_step_ids: set[str] = set()
+            seen_env_producers: set[str] = set()
+            for step_block in step_split.split(steps_text):
+                if not step_block.startswith("      - "):
+                    continue
+                if upload_uses_re.search(step_block) and no_files_error_re.search(step_block):
+                    if_match = step_if_re.search(step_block)
+                    if if_match and re.search(r"\balways\s*\(\s*\)", if_match.group(1)):
+                        name_match = step_name_re.search(step_block)
+                        step_name = name_match.group(1) if name_match else "<unnamed>"
+                        if (relative, job_name, step_name) not in UNCONDITIONAL_ALWAYS_UPLOAD_EXCEPTIONS:
+                            if_expr = if_match.group(1)
+                            referenced_ids = [
+                                first or second
+                                for first, second in step_guard_re.findall(if_expr)
+                            ]
+                            referenced_envs = env_guard_re.findall(if_expr)
+                            has_hashfiles = bool(hashfiles_guard_re.search(if_expr))
+                            if not referenced_ids and not referenced_envs and not has_hashfiles:
+                                errors.append(
+                                    f"{relative}: job `{job_name}` upload step `{step_name}` "
+                                    "uses `always()` with `if-no-files-found: error` without "
+                                    "guarding on a preceding producer (`steps.<id>.outcome != 'skipped'` "
+                                    "or `env.<VAR> != ''`)"
+                                )
+                            else:
+                                for step_id in referenced_ids:
+                                    if step_id not in seen_step_ids:
+                                        errors.append(
+                                            f"{relative}: job `{job_name}` upload step `{step_name}` "
+                                            f"guards on `steps.{step_id}`, which is not declared by any preceding step"
+                                        )
+                                for env_var in referenced_envs:
+                                    if env_var not in seen_env_producers:
+                                        errors.append(
+                                            f"{relative}: job `{job_name}` upload step `{step_name}` "
+                                            f"guards on `env.{env_var}`, which is not populated by any preceding step"
+                                        )
+                id_match = step_id_re.search(step_block)
+                if id_match:
+                    seen_step_ids.add(id_match.group(1))
+                if "ci_performance.py begin" in step_block and "--github" in step_block:
+                    seen_env_producers.update(("AWAKEN_BUILD_RUN_ID", "AWAKEN_BUILD_RUN_DIRECTORY"))
+                if "GITHUB_ENV" in step_block:
+                    seen_env_producers.update(github_env_assign_re.findall(step_block))
     return errors
 
 
@@ -1171,6 +1310,131 @@ def unbounded_wait_errors(sources: dict[str, str]) -> list[str]:
     return []
 
 
+def subprocess_short_ttl_errors(sources: dict[str, str]) -> list[str]:
+    """Refuse real-subprocess tests with unannotated sub-second wall-clock TTL/deadlines.
+
+    Spawning real subprocesses (`bwrap`, `Command::new`, `spawn_agent`,
+    `tree_command`) alongside a short real wall-clock TTL or refresh deadline
+    (`< 1000ms`) without a deterministic/manual clock races main assertions under
+    loaded or instrumented (`llvm-cov`) CI runners. Either decouple with a
+    deterministic clock / `>= 1s` budget or isolate the short-TTL case and
+    justify it with `awaken-allow(short-ttl): <reason>`.
+    """
+
+    errors: list[str] = []
+    for relative, text in sorted(sources.items()):
+        if not SHORT_SUBPROCESS_TTL.search(text):
+            continue
+        for match in TEST_ATTRIBUTE.finditer(text):
+            opening = text.find("{", match.end())
+            if opening < 0:
+                continue
+            end = _crate_boundary_workspace._balanced_end(text, opening, "{", "}")
+            if end is None:
+                continue
+            body = text[opening:end]
+            body_lines = body.splitlines()
+            code_text = "\n".join(
+                line for line in body_lines if not line.lstrip().startswith("//")
+            )
+            if not REAL_SUBPROCESS_MARKER.search(code_text):
+                continue
+            fn_header_ctx = text[max(0, match.start() - 300) : match.end()]
+            if DETERMINISTIC_CLOCK_MARKER.search(fn_header_ctx) or DETERMINISTIC_CLOCK_MARKER.search(code_text):
+                continue
+            fn_start_line = text[:opening].count("\n") + 1
+            for idx, line in enumerate(body_lines):
+                if line.lstrip().startswith("//"):
+                    continue
+                for ttl_match in SHORT_SUBPROCESS_TTL.finditer(line):
+                    unit = ttl_match.group(1)
+                    raw_val = int(ttl_match.group(2).replace("_", ""))
+                    scale = 1_000_000 if unit == "millis" else 1_000 if unit == "micros" else 1
+                    ttl_ns = raw_val * scale
+                    if ttl_ns == 0 or ttl_ns >= 1_000_000_000:
+                        continue
+                    local_ctx = "\n".join(body_lines[max(0, idx - 8) : min(len(body_lines), idx + 2)])
+                    if (
+                        SHORT_TTL_ALLOW.search(local_ctx)
+                        or SHORT_TTL_ALLOW.search(fn_header_ctx)
+                    ):
+                        continue
+                    abs_line = fn_start_line + idx
+                    ms_display = f"{ttl_ns / 1_000_000:g}ms"
+                    errors.append(
+                        f"{relative}:{abs_line}: test `{match.group(1)}` spawns real "
+                        f"subprocesses with short wall-clock TTL/deadline ({ms_display} < 1000ms); "
+                        "decouple with a deterministic clock or >= 1s, or isolate and annotate with "
+                        "`awaken-allow(short-ttl): <justification>`"
+                    )
+    return errors
+
+
+def _crate_root_of(relative: str) -> str:
+    if "/src/" in relative:
+        return relative.split("/src/", 1)[0]
+    if "/tests/" in relative:
+        return relative.split("/tests/", 1)[0]
+    return relative.rsplit("/", 1)[0] if "/" in relative else relative
+
+
+def async_drop_dual_runtime_errors(sources: dict[str, str]) -> list[str]:
+    """Require explicit rationale + `dual_runtime_test!` for any production async `Drop`.
+
+    A `Drop` impl that spawns teardown onto Tokio (`Handle::try_current` /
+    `.spawn(...)`) leaves cleanup queued behind the current task on
+    `current_thread` runtimes while racing peers on `multi_thread` runtimes.
+    Every production async `Drop` must carry `awaken-allow(async-drop): <reason>`
+    and its owning crate must invoke `dual_runtime_test!` so both scheduler
+    flavors stay permanently verified.
+    """
+
+    crates_with_dual_runtime = {
+        _crate_root_of(relative)
+        for relative, text in sources.items()
+        if "dual_runtime_test!" in text
+    }
+    errors: list[str] = []
+    for relative, text in sorted(sources.items()):
+        parts = relative.split("/")
+        if "tests" in parts or parts[-1] == "tests.rs" or parts[-1].endswith("_tests.rs"):
+            continue
+        if "Drop" not in text:
+            continue
+        cfg_test_at = text.find("#[cfg(test)]")
+        prod_text = text[:cfg_test_at] if cfg_test_at >= 0 else text
+        for match in IMPL_DROP.finditer(prod_text):
+            opening = prod_text.find("{", match.start())
+            if opening < 0:
+                continue
+            end = _crate_boundary_workspace._balanced_end(prod_text, opening, "{", "}")
+            if end is None:
+                continue
+            body = prod_text[opening:end]
+            code_text = "\n".join(
+                line for line in body.splitlines() if not line.lstrip().startswith("//")
+            )
+            if not ASYNC_DROP_SPAWN.search(code_text):
+                continue
+            drop_type = " ".join(match.group(1).split())
+            line_no = prod_text[: match.start()].count("\n") + 1
+            context = prod_text[max(0, match.start() - 300) : end]
+            crate_root = _crate_root_of(relative)
+            if not ASYNC_DROP_ALLOW.search(context):
+                errors.append(
+                    f"{relative}:{line_no}: production `Drop for {drop_type}` spawns async "
+                    "cleanup onto Tokio without `awaken-allow(async-drop): <justification>` "
+                    "explaining synchronous revocation and settlement bounds"
+                )
+            if crate_root not in crates_with_dual_runtime:
+                errors.append(
+                    f"{relative}:{line_no}: crate `{crate_root}` has production async "
+                    f"`Drop for {drop_type}` without any `dual_runtime_test!` covering both "
+                    "`current_thread` and `multi_thread` Tokio runtimes"
+                )
+    return errors
+
+
 def status_tuple_errors(sources: dict[str, str]) -> list[str]:
     """Refuse an HTTP test helper that returns a status tuple."""
 
@@ -1264,16 +1528,15 @@ def validate(root: Path) -> list[str]:
             }
         )
     )
-    errors.extend(
-        unbounded_wait_errors(
-            {
-                path.relative_to(root).as_posix(): path.read_text(
-                    encoding="utf-8", errors="replace"
-                )
-                for path in (root / "crates").rglob("*.rs")
-            }
+    all_rust_sources = {
+        path.relative_to(root).as_posix(): path.read_text(
+            encoding="utf-8", errors="replace"
         )
-    )
+        for path in (root / "crates").rglob("*.rs")
+    }
+    errors.extend(unbounded_wait_errors(all_rust_sources))
+    errors.extend(subprocess_short_ttl_errors(all_rust_sources))
+    errors.extend(async_drop_dual_runtime_errors(all_rust_sources))
     errors.extend(
         shared_conformance_errors(
             (root / STORE_CONFORMANCE).read_text(encoding="utf-8"),
@@ -1318,6 +1581,131 @@ def self_test() -> None:
     assert not unbounded_wait_errors({"crates/x/src/ok.rs": bounded}), "W2 bounded"
     assert not unbounded_wait_errors({"crates/x/src/p.rs": paused}), "W3 paused clock"
     assert not unbounded_wait_errors({}), "W1 nothing waiting unbounded"
+    # Real-subprocess short-TTL wall-clock guard (D-2b):
+    # S1 uncoupled bwrap / Command::new / spawn_agent + idle_ttl < 1000ms => reject;
+    # S2 annotated with `awaken-allow(short-ttl): <reason>` => accept;
+    # S3 idle_ttl >= 1000ms, Duration::from_secs, disabled (0ms), or pure unit test => accept.
+    short_bwrap = (
+        "#[tokio::test]\nasync fn real_bwrap_race() {\n"
+        '    let _ = Command::new("bwrap");\n'
+        "    let cfg = PoolCfg { idle_ttl: Duration::from_millis(250) };\n"
+        "}\n"
+    )
+    short_cmd = (
+        "#[tokio::test]\nasync fn cmd_race() {\n"
+        '    let _ = Command::new("sh");\n'
+        "    let cfg = PoolCfg { idle_ttl: std::time::Duration::from_millis(500) };\n"
+        "}\n"
+    )
+    short_spawn_unrelated_wait = (
+        "#[tokio::test]\nasync fn spawn_race() {\n"
+        "    let _ = sandbox.spawn_agent(cmd).await;\n"
+        "    let cfg = PoolCfg { idle_ttl: Duration::from_millis(999) };\n"
+        "    // awaken-allow(wait): unrelated sleep\n"
+        "}\n"
+    )
+    short_micros = (
+        "#[tokio::test]\nasync fn micros_race() {\n"
+        '    let _ = Command::new("bwrap");\n'
+        "    let cfg = PoolCfg { idle_ttl: Duration::from_micros(500_000) };\n"
+        "}\n"
+    )
+    short_empty_allow = (
+        "#[tokio::test]\nasync fn empty_allow() {\n"
+        '    let _ = Command::new("bwrap");\n'
+        "    // awaken-allow(short-ttl):\n"
+        "    let cfg = PoolCfg { idle_ttl: Duration::from_millis(250) };\n"
+        "}\n"
+    )
+    annotated_short = (
+        "#[tokio::test]\nasync fn isolated_reap() {\n"
+        '    let _ = Command::new("bwrap");\n'
+        "    // awaken-allow(short-ttl): isolated reap pool decoupled from checkout assertions\n"
+        "    let cfg = PoolCfg { idle_ttl: Duration::from_millis(250) };\n"
+        "}\n"
+    )
+    safe_one_sec = (
+        "#[tokio::test]\nasync fn safe_1000ms() {\n"
+        '    let _ = Command::new("bwrap");\n'
+        "    let cfg = PoolCfg { idle_ttl: Duration::from_millis(1000) };\n"
+        "}\n"
+    )
+    safe_secs = (
+        "#[tokio::test]\nasync fn safe_30s() {\n"
+        '    let _ = Command::new("bwrap");\n'
+        "    let cfg = PoolCfg { idle_ttl: Duration::from_secs(30) };\n"
+        "}\n"
+    )
+    safe_disabled = (
+        "#[tokio::test]\nasync fn disabled_ttl() {\n"
+        '    let _ = Command::new("bwrap");\n'
+        "    let cfg = PoolCfg { idle_ttl: Duration::from_millis(0) };\n"
+        "}\n"
+    )
+    pure_unit_short = (
+        "#[tokio::test]\nasync fn pure_unit() {\n"
+        "    let cfg = PoolCfg { idle_ttl: Duration::from_millis(50) };\n"
+        "}\n"
+    )
+    assert subprocess_short_ttl_errors({"crates/x/src/a.rs": short_bwrap}), "S1 bwrap + 250ms rejected"
+    assert subprocess_short_ttl_errors({"crates/x/src/a.rs": short_cmd}), "S1 Command::new + 500ms rejected"
+    assert subprocess_short_ttl_errors({"crates/x/src/a.rs": short_spawn_unrelated_wait}), "S1 unrelated wait comment rejected"
+    assert subprocess_short_ttl_errors({"crates/x/src/a.rs": short_micros}), "S1 sub-second micros rejected"
+    assert subprocess_short_ttl_errors({"crates/x/src/a.rs": short_empty_allow}), "S1 empty justification rejected"
+    short_legacy_wait = (
+        "#[tokio::test]\nasync fn legacy_wait() {\n"
+        '    let _ = Command::new("bwrap");\n'
+        "    let cfg = PoolCfg { idle_ttl: Duration::from_millis(250) };\n"
+        "    // awaken-allow(wait): real wall-clock idle_ttl (250ms) poll\n"
+        "}\n"
+    )
+    short_refresh_deadline = (
+        "#[tokio::test]\nasync fn scoped_refresh() {\n"
+        "    let _ = tree_command(8080);\n"
+        "    let _ = process.refresh_deadline_authorized(Duration::from_millis(30), |g| g).await;\n"
+        "}\n"
+    )
+    deterministic_clock_short = (
+        "#[tokio::test]\nasync fn manual_clock_ttl() {\n"
+        '    let _ = Command::new("bwrap");\n'
+        "    let cfg = GrantSpec { ttl: Duration::from_millis(100) };\n"
+        "    clock.advance_ms(99);\n"
+        "}\n"
+    )
+    assert subprocess_short_ttl_errors({"crates/x/src/a.rs": short_legacy_wait}), "S1 legacy wait comment no longer exempts short-ttl"
+    assert subprocess_short_ttl_errors({"crates/x/src/a.rs": short_refresh_deadline}), "S1 subprocess refresh_deadline_authorized < 1s rejected"
+    assert not subprocess_short_ttl_errors({"crates/x/src/a.rs": deterministic_clock_short}), "S3 deterministic clock admitted"
+    assert not subprocess_short_ttl_errors({"crates/x/src/a.rs": annotated_short}), "S2 annotated short-ttl admitted"
+    assert not subprocess_short_ttl_errors({"crates/x/src/a.rs": safe_one_sec}), "S3 1000ms admitted"
+    assert not subprocess_short_ttl_errors({"crates/x/src/a.rs": safe_secs}), "S3 Duration::from_secs admitted"
+    assert not subprocess_short_ttl_errors({"crates/x/src/a.rs": safe_disabled}), "S3 disabled 0ms admitted"
+    assert not subprocess_short_ttl_errors({"crates/x/src/a.rs": pure_unit_short}), "S3 pure unit test admitted"
+    # Production async Drop guard (AD1-AD5):
+    async_drop_bare = (
+        "impl Drop for Foo {\n"
+        "    fn drop(&mut self) {\n"
+        "        if let Ok(h) = tokio::runtime::Handle::try_current() { h.spawn(async {}); }\n"
+        "    }\n"
+        "}\n"
+    )
+    async_drop_annotated = (
+        "impl Drop for Foo {\n"
+        "    fn drop(&mut self) {\n"
+        "        // awaken-allow(async-drop): bounded async cleanup with synchronous revocation\n"
+        "        if let Ok(h) = tokio::runtime::Handle::try_current() { h.spawn(async {}); }\n"
+        "    }\n"
+        "}\n"
+    )
+    dual_test_file = "awaken_reliability_testkit::dual_runtime_test! { async fn f() {} }\n"
+    sync_drop = "impl Drop for Bar { fn drop(&mut self) { self.close(); } }\n"
+    cfg_test_async_drop = "#[cfg(test)]\nmod tests {\n" + async_drop_bare + "}\n"
+    assert len(async_drop_dual_runtime_errors({"crates/x/src/a.rs": async_drop_bare})) == 2, "AD1 bare async Drop missing allow + dual_runtime_test!"
+    assert len(async_drop_dual_runtime_errors({"crates/x/src/a.rs": async_drop_annotated})) == 1, "AD2 annotated async Drop still requires dual_runtime_test!"
+    assert not async_drop_dual_runtime_errors(
+        {"crates/x/src/a.rs": async_drop_annotated, "crates/x/src/tests.rs": dual_test_file}
+    ), "AD3 annotated async Drop + dual_runtime_test! admitted"
+    assert not async_drop_dual_runtime_errors({"crates/x/src/a.rs": sync_drop}), "AD4 sync Drop admitted"
+    assert not async_drop_dual_runtime_errors({"crates/x/src/a.rs": cfg_test_async_drop}), "AD5 cfg(test) async Drop ignored"
     # Status tuples (plain deny). T1 a helper returns (StatusCode, Value) ->
     # reject; T2 a helper returns support::Call -> accept.
     tuple_helper = "async fn get(app: &App) -> (StatusCode, Value) { todo!() }\n"
@@ -2099,6 +2487,66 @@ def self_test() -> None:
         changed = dict(workflows)
         changed[QUALITY_WORKFLOW] = broken
         assert any("portability upload step" in error for error in workflow_gate_errors(changed)), "W11c upload guard"
+    # W16 whole-repo `always()` + `if-no-files-found: error` upload guard:
+    # Stripping the producer guard from any stage upload, sdk-drift-canary,
+    # windows-native-services, or release binary_packages upload must fail, as
+    # must an undeclared step id or unpopulated env variable in any workflow.
+    assert not workflow_always_upload_guard_errors(workflows), "W16 live workflows pass upload guard"
+    for stage_label in ("core-static", "core-rust", "formal-kani-1", "frontend", "sandbox"):
+        broken_stage = quality.replace(
+            f"      - name: Retain stage {stage_label} evidence\n        if: always() && env.AWAKEN_BUILD_RUN_ID != ''",
+            f"      - name: Retain stage {stage_label} evidence\n        if: always()",
+            1,
+        )
+        assert workflow_always_upload_guard_errors({QUALITY_WORKFLOW: broken_stage}), f"W16 unguarded stage {stage_label}"
+    assert workflow_always_upload_guard_errors({
+        SDK_DRIFT_WORKFLOW: workflows[SDK_DRIFT_WORKFLOW].replace(
+            "if: always() && (steps.typescript.outcome != 'skipped' || steps.python.outcome != 'skipped')",
+            "if: always()",
+            1,
+        )
+    }), "W16 unguarded sdk-drift-canary upload"
+    assert workflow_always_upload_guard_errors({
+        WINDOWS_NATIVE_WORKFLOW: workflows[WINDOWS_NATIVE_WORKFLOW].replace(
+            "if: always() && steps.dependency_fetch.outcome != 'skipped'",
+            "if: always()",
+            1,
+        )
+    }), "W16 unguarded windows-native-services upload"
+    assert workflow_always_upload_guard_errors({
+        RELEASE_WORKFLOW: workflows[RELEASE_WORKFLOW].replace(
+            " && steps.session_observations.outcome != 'skipped'",
+            "",
+            1,
+        )
+    }), "W16 platform-only guard on release upload is insufficient"
+    synthetic_upload = (
+        "jobs:\n"
+        "  sample:\n"
+        "    steps:\n"
+        "      - name: Produce\n"
+        "        id: prod\n"
+        "        run: echo ok\n"
+        "      - name: Upload\n"
+        "        if: always() && steps.prod.outcome != 'skipped'\n"
+        "        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02\n"
+        "        with:\n"
+        "          path: out/\n"
+        "          if-no-files-found: error\n"
+    )
+    assert not workflow_always_upload_guard_errors({".github/workflows/s.yml": synthetic_upload}), "W16 valid step guard"
+    assert workflow_always_upload_guard_errors({
+        ".github/workflows/s.yml": synthetic_upload.replace("steps.prod.outcome != 'skipped'", "steps.missing.outcome != 'skipped'")
+    }), "W16 undeclared step id rejected"
+    assert workflow_always_upload_guard_errors({
+        ".github/workflows/s.yml": synthetic_upload.replace("steps.prod.outcome != 'skipped'", "env.AWAKEN_BUILD_RUN_ID != ''")
+    }), "W16 unpopulated env var rejected"
+    assert not workflow_always_upload_guard_errors({
+        ".github/workflows/s.yml": synthetic_upload.replace("if-no-files-found: error", "if-no-files-found: warn").replace(" && steps.prod.outcome != 'skipped'", "")
+    }), "W16 warn mode admitted"
+    assert not workflow_always_upload_guard_errors({
+        ".github/workflows/s.yml": synthetic_upload.replace("        if: always() && steps.prod.outcome != 'skipped'\n", "")
+    }), "W16 default success() upload admitted"
     prefix, gate_aggregate = quality.split("  quality_gate_aggregate:\n", 1)
     workflow_mutations = (
         quality.replace('test "$(git rev-parse HEAD)" = "$source_revision"', "true", 1),

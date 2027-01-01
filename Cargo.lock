@@ -1676,6 +1676,7 @@ dependencies = [
  "awaken-package-image",
  "awaken-protocol-mcp",
  "awaken-provisioning-contract",
+ "awaken-reliability-testkit",
  "awaken-resource-contract",
  "awaken-run-executor-acp",
  "awaken-runtime-contract",

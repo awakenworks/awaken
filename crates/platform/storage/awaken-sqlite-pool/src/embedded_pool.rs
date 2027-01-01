@@ -70,6 +70,9 @@ impl Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        // awaken-allow(async-drop): SQLite WAL reader-before-writer pool close
+        // is async; EmbeddedSqlite::open auto-settles dropped handles before
+        // opening so read-only/read-write transitions remain deterministic.
         let reader = self.reader.take();
         let writer = self.pool.take();
         // Release the handle's live count synchronously so `settled()` sees

@@ -427,49 +427,51 @@ mod tests {
         transaction.rollback().await.unwrap();
     }
 
-    #[tokio::test]
-    async fn a_read_only_database_is_neither_written_nor_switched_to_wal() {
-        // R1 an existing rollback-journal file opened read-only keeps its journal
-        // mode; R2 a write through the pool fails; R3 a missing file is not created.
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("foreign.db");
-        {
-            let owner = SqlitePoolOptions::new()
-                .max_connections(1)
-                .connect_with(
-                    SqliteConnectOptions::new()
-                        .filename(&path)
-                        .create_if_missing(true),
-                )
-                .await
-                .unwrap();
-            sqlx::query("CREATE TABLE t (id INTEGER)")
-                .execute(&owner)
-                .await
-                .unwrap();
-            owner.close().await;
+    awaken_reliability_testkit::dual_runtime_test! {
+        #[tokio::test]
+        async fn a_read_only_database_is_neither_written_nor_switched_to_wal() {
+            // R1 an existing rollback-journal file opened read-only keeps its journal
+            // mode; R2 a write through the pool fails; R3 a missing file is not created.
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("foreign.db");
+            {
+                let owner = SqlitePoolOptions::new()
+                    .max_connections(1)
+                    .connect_with(
+                        SqliteConnectOptions::new()
+                            .filename(&path)
+                            .create_if_missing(true),
+                    )
+                    .await
+                    .unwrap();
+                sqlx::query("CREATE TABLE t (id INTEGER)")
+                    .execute(&owner)
+                    .await
+                    .unwrap();
+                owner.close().await;
+            }
+            let reader = EmbeddedSqlite::read_only(&path).open().await.unwrap();
+            assert_eq!(
+                pragma_text(&reader, "journal_mode")
+                    .await
+                    .to_ascii_lowercase(),
+                "delete",
+                "R1"
+            );
+            assert!(
+                sqlx::query("INSERT INTO t VALUES (1)")
+                    .execute(&reader)
+                    .await
+                    .is_err(),
+                "R2"
+            );
+            let missing = directory.path().join("missing.db");
+            assert!(
+                EmbeddedSqlite::read_only(&missing).open().await.is_err(),
+                "R3"
+            );
+            assert!(!missing.exists(), "R3");
         }
-        let reader = EmbeddedSqlite::read_only(&path).open().await.unwrap();
-        assert_eq!(
-            pragma_text(&reader, "journal_mode")
-                .await
-                .to_ascii_lowercase(),
-            "delete",
-            "R1"
-        );
-        assert!(
-            sqlx::query("INSERT INTO t VALUES (1)")
-                .execute(&reader)
-                .await
-                .is_err(),
-            "R2"
-        );
-        let missing = directory.path().join("missing.db");
-        assert!(
-            EmbeddedSqlite::read_only(&missing).open().await.is_err(),
-            "R3"
-        );
-        assert!(!missing.exists(), "R3");
     }
 
     #[tokio::test]
@@ -1440,41 +1442,43 @@ mod tests {
         store.settled().await;
     }
 
-    #[tokio::test]
-    async fn close_and_settle_releases_file_handles_for_immediate_rename_and_delete() {
-        // Cross-platform handle-hygiene proof (especially strict on Windows):
-        // after writer + shared reader activity, closing and awaiting `settled()`
-        // must release every OS file handle so immediate `rename` and `remove_file`
-        // succeed without EBUSY / ERROR_SHARING_VIOLATION.
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("handle-hygiene.db");
-        let renamed = directory.path().join("handle-hygiene-renamed.db");
-        let store = EmbeddedSqlite::file(&path);
-        let pool = store.open().await.unwrap();
-        sqlx::query("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO notes VALUES (1, 'hello')")
-            .execute(&pool)
-            .await
-            .unwrap();
-        let mut read_tx = pool.begin_read().await.unwrap();
-        let body: String = sqlx::query_scalar("SELECT body FROM notes WHERE id = 1")
-            .fetch_one(&mut *read_tx)
-            .await
-            .unwrap();
-        assert_eq!(body, "hello");
-        read_tx.rollback().await.unwrap();
+    awaken_reliability_testkit::dual_runtime_test! {
+        #[tokio::test]
+        async fn close_and_settle_releases_file_handles_for_immediate_rename_and_delete() {
+            // Cross-platform handle-hygiene proof (especially strict on Windows):
+            // after writer + shared reader activity, closing and awaiting `settled()`
+            // must release every OS file handle so immediate `rename` and `remove_file`
+            // succeed without EBUSY / ERROR_SHARING_VIOLATION.
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("handle-hygiene.db");
+            let renamed = directory.path().join("handle-hygiene-renamed.db");
+            let store = EmbeddedSqlite::file(&path);
+            let pool = store.open().await.unwrap();
+            sqlx::query("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO notes VALUES (1, 'hello')")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let mut read_tx = pool.begin_read().await.unwrap();
+            let body: String = sqlx::query_scalar("SELECT body FROM notes WHERE id = 1")
+                .fetch_one(&mut *read_tx)
+                .await
+                .unwrap();
+            assert_eq!(body, "hello");
+            read_tx.rollback().await.unwrap();
 
-        pool.close().await;
-        store.settled().await;
+            pool.close().await;
+            store.settled().await;
 
-        std::fs::rename(&path, &renamed)
-            .expect("settled SQLite file must be immediately renamable");
-        std::fs::remove_file(&renamed).expect("renamed SQLite file must be immediately removable");
-        assert!(!path.exists());
-        assert!(!renamed.exists());
+            std::fs::rename(&path, &renamed)
+                .expect("settled SQLite file must be immediately renamable");
+            std::fs::remove_file(&renamed).expect("renamed SQLite file must be immediately removable");
+            assert!(!path.exists());
+            assert!(!renamed.exists());
+        }
     }
 
     awaken_reliability_testkit::dual_runtime_test! {

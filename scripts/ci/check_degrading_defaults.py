@@ -604,6 +604,20 @@ def main(argv: list[str] | None = None) -> int:
         for problem in errors:
             print(f"ERROR: {problem}", file=sys.stderr)
         return 1
+    import datetime as _dt
+    import os as _os
+
+    utc_today = _dt.datetime.now(_dt.timezone.utc).date()
+    expires = _dt.date.fromisoformat(DEGRADING_DEFAULT_RATCHET["expires"])
+    days_left = (expires - utc_today).days
+    if 0 <= days_left <= 14:
+        warning = (
+            f"WARNING: DEGRADING_DEFAULT_RATCHET expires in {days_left} day(s) on "
+            f"{DEGRADING_DEFAULT_RATCHET['expires']} (owner {DEGRADING_DEFAULT_RATCHET['owner']})"
+        )
+        print(warning, file=sys.stderr)
+        if _os.environ.get("GITHUB_ACTIONS") == "true":
+            print(f"::warning::{warning}", file=sys.stderr)
     print(
         f"OK - degrading defaults held at the baseline of {UNTRIAGED_BASELINE} "
         f"(owner {DEGRADING_DEFAULT_RATCHET['owner']}, expires "

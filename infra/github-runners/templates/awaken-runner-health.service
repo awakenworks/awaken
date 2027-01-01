@@ -1,0 +1,21 @@
+# Ready-to-install systemd service unit for Awaken self-hosted Linux runners
+# (Linux bare-metal: linux-native-heavy / linux-base, and Linux WSL2: linux-wsl2).
+#
+# Customize profile and paths via ~/.config/awaken-runner-health.env (user unit)
+# or a systemd drop-in (`systemctl --user edit awaken-runner-health.service`):
+#   AWAKEN_RUNNER_PROFILE=linux-native-heavy   # or linux-wsl2 / linux-base
+#   AWAKEN_RUNNER_ROOT=/srv/awaken-runner      # or /build/scratch/actions-runner
+#   AWAKEN_REPO_ROOT=/srv/awaken-runner/_work/awaken/awaken
+[Unit]
+Description=Awaken GitHub Actions Runner Health Check and Safe Auto-Reclaim
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment="AWAKEN_RUNNER_PROFILE=linux-native-heavy" "AWAKEN_RUNNER_ROOT=/srv/awaken-runner" "AWAKEN_REPO_ROOT=/srv/awaken-runner/_work/awaken/awaken"
+EnvironmentFile=-%h/.config/awaken-runner-health.env
+ExecStart=/usr/bin/env python3 ${AWAKEN_REPO_ROOT}/infra/github-runners/runner_health.py --apply --profile ${AWAKEN_RUNNER_PROFILE} --runner-root ${AWAKEN_RUNNER_ROOT} --path ${AWAKEN_RUNNER_ROOT}
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=30m

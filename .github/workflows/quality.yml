@@ -445,14 +445,14 @@ jobs:
         if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         run: python3 scripts/ci/ci_performance.py finish --conclusion "${{ job.status }}"
       - name: Summarize stage build observations
-        if: always()
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         run: python3 scripts/ci/ci_performance.py report --output target/test-timings/performance-core-static.json
       - name: Write stage summary card
         if: always()
         shell: bash
         run: python3 scripts/ci/ci_stage_summary.py --stage quality_core_static --receipt target/test-timings/stage-core-static.receipt.json --timings target/test-timings/check-all-core-static.tsv --job-status "${{ job.status }}"
       - name: Retain stage core-static evidence
-        if: always()
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: quality-stage-core-static-${{ github.sha }}-${{ github.run_id }}
@@ -606,14 +606,14 @@ jobs:
         if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         run: python3 scripts/ci/ci_performance.py finish --conclusion "${{ job.status }}"
       - name: Summarize stage build observations
-        if: always()
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         run: python3 scripts/ci/ci_performance.py report --output target/test-timings/performance-core-rust.json
       - name: Write stage summary card
         if: always()
         shell: bash
         run: python3 scripts/ci/ci_stage_summary.py --stage quality_core_rust --receipt target/test-timings/stage-core-rust.receipt.json --timings target/test-timings/check-all-core-rust.tsv --job-status "${{ job.status }}"
       - name: Retain stage core-rust evidence
-        if: always()
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: quality-stage-core-rust-${{ github.sha }}-${{ github.run_id }}
@@ -769,14 +769,14 @@ jobs:
         if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         run: python3 scripts/ci/ci_performance.py finish --conclusion "${{ job.status }}"
       - name: Summarize stage build observations
-        if: always()
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         run: python3 scripts/ci/ci_performance.py report --output target/test-timings/performance-core-reliability.json
       - name: Write stage summary card
         if: always()
         shell: bash
         run: python3 scripts/ci/ci_stage_summary.py --stage quality_core_reliability --receipt target/test-timings/stage-core-reliability.receipt.json --timings target/test-timings/check-all-core-reliability.tsv --job-status "${{ job.status }}"
       - name: Retain stage core-reliability evidence
-        if: always()
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: quality-stage-core-reliability-${{ github.sha }}-${{ github.run_id }}
@@ -918,14 +918,14 @@ jobs:
         if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         run: python3 scripts/ci/ci_performance.py finish --conclusion "${{ job.status }}"
       - name: Summarize stage build observations
-        if: always()
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         run: python3 scripts/ci/ci_performance.py report --output target/test-timings/performance-formal-kani-1.json
       - name: Write stage summary card
         if: always()
         shell: bash
         run: python3 scripts/ci/ci_stage_summary.py --stage quality_formal_kani_1 --receipt target/test-timings/stage-formal-kani-1.receipt.json --timings target/test-timings/check-all-formal-kani-1.tsv --job-status "${{ job.status }}"
       - name: Retain stage formal-kani-1 evidence
-        if: always()
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: quality-stage-formal-kani-1-${{ github.sha }}-${{ github.run_id }}
@@ -1067,14 +1067,14 @@ jobs:
         if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         run: python3 scripts/ci/ci_performance.py finish --conclusion "${{ job.status }}"
       - name: Summarize stage build observations
-        if: always()
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         run: python3 scripts/ci/ci_performance.py report --output target/test-timings/performance-formal-kani-2.json
       - name: Write stage summary card
         if: always()
         shell: bash
         run: python3 scripts/ci/ci_stage_summary.py --stage quality_formal_kani_2 --receipt target/test-timings/stage-formal-kani-2.receipt.json --timings target/test-timings/check-all-formal-kani-2.tsv --job-status "${{ job.status }}"
       - name: Retain stage formal-kani-2 evidence
-        if: always()
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: quality-stage-formal-kani-2-${{ github.sha }}-${{ github.run_id }}
@@ -1216,14 +1216,14 @@ jobs:
         if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         run: python3 scripts/ci/ci_performance.py finish --conclusion "${{ job.status }}"
       - name: Summarize stage build observations
-        if: always()
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         run: python3 scripts/ci/ci_performance.py report --output target/test-timings/performance-formal-tla-1.json
       - name: Write stage summary card
         if: always()
         shell: bash
         run: python3 scripts/ci/ci_stage_summary.py --stage quality_formal_tla_1 --receipt target/test-timings/stage-formal-tla-1.receipt.json --timings target/test-timings/check-all-formal-tla-1.tsv --job-status "${{ job.status }}"
       - name: Retain stage formal-tla-1 evidence
-        if: always()
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: quality-stage-formal-tla-1-${{ github.sha }}-${{ github.run_id }}
@@ -1365,14 +1365,14 @@ jobs:
         if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         run: python3 scripts/ci/ci_performance.py finish --conclusion "${{ job.status }}"
       - name: Summarize stage build observations
-        if: always()
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         run: python3 scripts/ci/ci_performance.py report --output target/test-timings/performance-formal-tla-2.json
       - name: Write stage summary card
         if: always()
         shell: bash
         run: python3 scripts/ci/ci_stage_summary.py --stage quality_formal_tla_2 --receipt target/test-timings/stage-formal-tla-2.receipt.json --timings target/test-timings/check-all-formal-tla-2.tsv --job-status "${{ job.status }}"
       - name: Retain stage formal-tla-2 evidence
-        if: always()
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: quality-stage-formal-tla-2-${{ github.sha }}-${{ github.run_id }}
@@ -1523,14 +1523,14 @@ jobs:
         if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         run: python3 scripts/ci/ci_performance.py finish --conclusion "${{ job.status }}"
       - name: Summarize stage build observations
-        if: always()
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         run: python3 scripts/ci/ci_performance.py report --output target/test-timings/performance-cluster-pg.json
       - name: Write stage summary card
         if: always()
         shell: bash
         run: python3 scripts/ci/ci_stage_summary.py --stage quality_cluster_pg --receipt target/test-timings/stage-cluster-pg.receipt.json --timings target/test-timings/check-all-cluster-pg.tsv --job-status "${{ job.status }}"
       - name: Retain stage cluster-pg evidence
-        if: always()
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: quality-stage-cluster-pg-${{ github.sha }}-${{ github.run_id }}
@@ -1680,14 +1680,14 @@ jobs:
         if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         run: python3 scripts/ci/ci_performance.py finish --conclusion "${{ job.status }}"
       - name: Summarize stage build observations
-        if: always()
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         run: python3 scripts/ci/ci_performance.py report --output target/test-timings/performance-cluster-k3d.json
       - name: Write stage summary card
         if: always()
         shell: bash
         run: python3 scripts/ci/ci_stage_summary.py --stage quality_cluster_k3d --receipt target/test-timings/stage-cluster-k3d.receipt.json --timings target/test-timings/check-all-cluster-k3d.tsv --job-status "${{ job.status }}"
       - name: Retain stage cluster-k3d evidence
-        if: always()
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: quality-stage-cluster-k3d-${{ github.sha }}-${{ github.run_id }}
@@ -1839,14 +1839,14 @@ jobs:
         if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         run: python3 scripts/ci/ci_performance.py finish --conclusion "${{ job.status }}"
       - name: Summarize stage build observations
-        if: always()
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         run: python3 scripts/ci/ci_performance.py report --output target/test-timings/performance-frontend.json
       - name: Write stage summary card
         if: always()
         shell: bash
         run: python3 scripts/ci/ci_stage_summary.py --stage quality_frontend --receipt target/test-timings/stage-frontend.receipt.json --timings target/test-timings/check-all-frontend.tsv --job-status "${{ job.status }}"
       - name: Retain stage frontend evidence
-        if: always()
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: quality-stage-frontend-${{ github.sha }}-${{ github.run_id }}
@@ -1998,14 +1998,14 @@ jobs:
         if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         run: python3 scripts/ci/ci_performance.py finish --conclusion "${{ job.status }}"
       - name: Summarize stage build observations
-        if: always()
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         run: python3 scripts/ci/ci_performance.py report --output target/test-timings/performance-e2e.json
       - name: Write stage summary card
         if: always()
         shell: bash
         run: python3 scripts/ci/ci_stage_summary.py --stage quality_e2e --receipt target/test-timings/stage-e2e.receipt.json --timings target/test-timings/check-all-e2e.tsv --job-status "${{ job.status }}"
       - name: Retain stage e2e evidence
-        if: always()
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: quality-stage-e2e-${{ github.sha }}-${{ github.run_id }}
@@ -2156,14 +2156,14 @@ jobs:
         if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         run: python3 scripts/ci/ci_performance.py finish --conclusion "${{ job.status }}"
       - name: Summarize stage build observations
-        if: always()
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         run: python3 scripts/ci/ci_performance.py report --output target/test-timings/performance-sandbox.json
       - name: Write stage summary card
         if: always()
         shell: bash
         run: python3 scripts/ci/ci_stage_summary.py --stage quality_sandbox --receipt target/test-timings/stage-sandbox.receipt.json --timings target/test-timings/check-all-sandbox.tsv --job-status "${{ job.status }}"
       - name: Retain stage sandbox evidence
-        if: always()
+        if: always() && env.AWAKEN_BUILD_RUN_ID != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: quality-stage-sandbox-${{ github.sha }}-${{ github.run_id }}

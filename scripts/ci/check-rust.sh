@@ -237,7 +237,7 @@ if [ "$mode" = "--self-test" ]; then
     'printf "python3 %s\n" "$*" >> "$AWAKEN_LINT_FIXTURE_LOG"' > "$lint_fixture/bin/python3" || exit 1
   chmod +x "$lint_fixture/bin/cargo" "$lint_fixture/bin/python3" || exit 1
   lint_fixture_python=$(command -v python3) || exit 1
-  # lint_fixture_gate <mode> <scope plan> <run name>: the Cargo half under that plan.
+  # lint_fixture_gate <mode> <scope plan> <run name> [revdep plan]: the Cargo half under that plan.
   lint_fixture_gate() {
     mkdir -p "$lint_fixture/$3" || return 1
     : > "$lint_fixture/$3/calls"
@@ -245,14 +245,42 @@ if [ "$mode" = "--self-test" ]; then
       PATH="$lint_fixture/bin:$PATH" AWAKEN_LINT_FIXTURE_LOG="$lint_fixture/$3/calls" \
       AWAKEN_LINT_FIXTURE_PYTHON="$lint_fixture_python" AWAKEN_RUST_GATE_PHASE=cargo \
       AWAKEN_RUST_GATE_EVIDENCE="$lint_fixture/$3" AWAKEN_RUST_GATE_PLAN="$2" \
+      AWAKEN_RUST_GATE_REVDEP_PLAN="${4:-}" \
       scripts/ci/check-rust.sh "$1" > "$lint_fixture/$3/out" 2>&1
   }
   affected_plan=$'scope=packages\nreason=self-test change\nawaken-dispatch\nawaken-self-test-leaf'
   whole_plan=$'scope=whole\nreason=manifest input: Cargo.toml'
-  if ! lint_fixture_gate --quick "$affected_plan" quick \
-      || ! lint_fixture_gate --quick "$whole_plan" quick-whole \
-      || ! lint_fixture_gate --push "$affected_plan" push; then
+  revdep_selected_plan=$'status=selected\nreason=self-test 1-hop revdep\nfilter=not test(/(?i)postgres|k3d|bwrap|soak/)\nawaken-runtime\nawaken-session-executor'
+  revdep_deferred_plan=$'status=deferred\nreason=workspace-wide input (Cargo.lock); deferred to --full\nfilter=not test(/(?i)postgres|k3d|bwrap|soak/)'
+  revdep_unavailable_plan=$'status=unavailable\nreason=self-test planner refusal'
+  if ! lint_fixture_gate --quick "$affected_plan" quick "$revdep_selected_plan" \
+      || ! lint_fixture_gate --quick "$whole_plan" quick-whole "$revdep_selected_plan" \
+      || ! lint_fixture_gate --push "$affected_plan" push "$revdep_selected_plan"; then
     echo "check-rust self-test: L1 the Cargo half failed under recording Cargo (see $lint_fixture)" >&2
+    exit 1
+  fi
+  # R1 --push runs bounded nextest --lib over the 1-hop revdep plan; --quick never runs revdep-unit.
+  if [ ! -s "$lint_fixture/push/revdep-unit.arguments.txt" ] \
+      || ! grep -Fxq -- "nextest" "$lint_fixture/push/revdep-unit.arguments.txt" \
+      || ! grep -Fxq -- "--lib" "$lint_fixture/push/revdep-unit.arguments.txt" \
+      || ! grep -Fxq -- "--no-tests=pass" "$lint_fixture/push/revdep-unit.arguments.txt" \
+      || ! grep -Fxq -- "awaken-runtime" "$lint_fixture/push/revdep-unit.arguments.txt" \
+      || ! grep -Fxq -- "awaken-session-executor" "$lint_fixture/push/revdep-unit.arguments.txt" \
+      || ! grep -Fxq -- "not test(/(?i)postgres|k3d|bwrap|soak/)" "$lint_fixture/push/revdep-unit.arguments.txt" \
+      || [ -e "$lint_fixture/quick/revdep-unit.arguments.txt" ]; then
+    echo "check-rust self-test: R1 --push must run revdep-unit over the 1-hop plan and --quick must not" >&2
+    exit 1
+  fi
+  # R2 --push with deferred/empty revdep plan skips nextest with one "↷ revdep-unit" line.
+  if ! lint_fixture_gate --push "$whole_plan" push-deferred "$revdep_deferred_plan" \
+      || [ -e "$lint_fixture/push-deferred/revdep-unit.arguments.txt" ] \
+      || [ "$(grep -c '^↷ revdep-unit ' "$lint_fixture/push-deferred/out")" -ne 1 ]; then
+    echo "check-rust self-test: R2 --push with deferred revdep plan must skip nextest and say so once" >&2
+    exit 1
+  fi
+  # R3 --push with unavailable revdep plan fails closed.
+  if lint_fixture_gate --push "$affected_plan" push-unavailable "$revdep_unavailable_plan"; then
+    echo "check-rust self-test: R3 --push with unavailable revdep plan must fail closed" >&2
     exit 1
   fi
   if [ ! -s "$lint_fixture/quick/lint-affected.arguments.txt" ] \
@@ -377,6 +405,25 @@ if [ "$scope" = whole ] || [ -n "$scoped_packages" ]; then
   rust_changed=1
 fi
 
+revdep_plan=""
+if [ -n "${AWAKEN_RUST_GATE_REVDEP_PLAN:-}" ]; then
+  revdep_plan="$AWAKEN_RUST_GATE_REVDEP_PLAN"
+else
+  if [ "$mode" = "--push" ]; then
+    if [ "$rust_changed" -eq 1 ]; then
+      revdep_rc=0
+      revdep_plan=$(python3 scripts/ci/rust_test_plan.py --revdep-unit-plan --base "$scope_base" --format lines) || revdep_rc=$?
+      if [ "$revdep_rc" -eq 75 ]; then
+        echo "resource qualification unavailable; remaining Rust checks were not started" >&2
+        exit 75
+      fi
+      if [ "$revdep_rc" -ne 0 ]; then
+        revdep_plan=$'status=unavailable\nreason=failed to compute 1-hop reverse-dependency unit test plan'
+      fi
+    fi
+  fi
+fi
+
 # runs_reached <command...>: whether a step's command (or the shell function it
 # names) executes a gate script this change reached.
 runs_reached() {
@@ -463,6 +510,7 @@ if [ "${AWAKEN_RUST_GATE_PHASE:-}" != cargo ] && [ "${AWAKEN_CARGO_ADMITTED:-}" 
   echo "[admission] one host build admission for every Cargo step; now: $(awaken_admission_holder 2>/dev/null || echo 'holder unknown')"
   PATH="$host_cargo_directory:$PATH" AWAKEN_RUST_GATE_PHASE=cargo AWAKEN_RUST_GATE_EVIDENCE="$rust_step_evidence" \
     AWAKEN_RUST_GATE_PLAN="$scope_plan" AWAKEN_RUST_GATE_BASE="$scope_base" \
+    AWAKEN_RUST_GATE_REVDEP_PLAN="$revdep_plan" \
     AWAKEN_RUST_GATE_ADMITTED_MARKER="$admitted_marker" \
     run_with_deadline --admit "$gate_budget" scripts/ci/check-rust.sh "$mode"
   status=$?
@@ -612,15 +660,16 @@ case "$mode" in
         [ -n "$pkg" ] && scoped_pkg_args+=(-p "$pkg")
       done <<< "$scoped_packages"
     fi
+    check_failed=0
     if [ "$rust_changed" -eq 0 ]; then
       echo "↷ check (unaffected: $scope_reason)"
     else
       if [ "$mode" = "--quick" ] && [ "${#scoped_pkg_args[@]}" -gt 0 ]; then
         step "check" "fix the compile errors shown above" \
-          cargo check "${scoped_pkg_args[@]}" --tests "${locked[@]}" --timings
+          cargo check "${scoped_pkg_args[@]}" --tests "${locked[@]}" --timings || check_failed=1
       else
         step "check" "fix the compile errors shown above" \
-          cargo check --workspace --all-targets --features "$workspace_features" "${locked[@]}" --timings
+          cargo check --workspace --all-targets --features "$workspace_features" "${locked[@]}" --timings || check_failed=1
       fi
     fi
     if [ "$mode" = "--push" ]; then
@@ -652,6 +701,41 @@ case "$mode" in
       fi
     fi
     if [ "$mode" = "--push" ]; then
+      # 1-hop reverse-dependency fast unit test closure: run bounded nextest
+      # --lib unit tests across changed crates and their direct 1-hop consumers
+      # so cross-crate regressions fail at pre-push instead of after CI.
+      if [ "$rust_changed" -eq 0 ]; then
+        echo "↷ revdep-unit (unaffected: $scope_reason)"
+      else
+        revdep_status=$(printf '%s\n' "$revdep_plan" | sed -n 's/^status=//p')
+        revdep_reason=$(printf '%s\n' "$revdep_plan" | sed -n 's/^reason=//p')
+        revdep_filter=$(printf '%s\n' "$revdep_plan" | sed -n 's/^filter=//p')
+        revdep_pkg_args=()
+        while IFS= read -r pkg; do
+          [ -n "$pkg" ] && revdep_pkg_args+=(-p "$pkg")
+        done <<< "$(printf '%s\n' "$revdep_plan" | grep -v '=' || true)"
+        if [ "$revdep_status" = "unavailable" ] || [ -z "$revdep_status" ]; then
+          echo "✗ revdep-unit: ${revdep_reason:-1-hop reverse-dependency unit test plan unavailable}" >&2
+          fail=1
+        elif [ "${#revdep_pkg_args[@]}" -eq 0 ]; then
+          echo "↷ revdep-unit ($revdep_reason)"
+        elif [ "$check_failed" -ne 0 ]; then
+          echo "   (deferring revdep-unit until workspace check compiles)" >&2
+        elif ! cargo nextest --version >/dev/null 2>&1; then
+          echo "ERROR: cargo-nextest is required for pre-push reverse-dependency unit tests." >&2
+          echo "       Install it with: cargo install cargo-nextest --locked" >&2
+          fail=1
+        else
+          echo "Revdep fast unit test scope: $revdep_reason"
+          if [ -n "$revdep_filter" ]; then
+            step "revdep-unit" "reproduce one failure with: scripts/ci/test.sh -p <package> --lib" \
+              cargo nextest run "${locked[@]}" --lib --no-tests=pass "${revdep_pkg_args[@]}" -E "$revdep_filter"
+          else
+            step "revdep-unit" "reproduce one failure with: scripts/ci/test.sh -p <package> --lib" \
+              cargo nextest run "${locked[@]}" --lib --no-tests=pass "${revdep_pkg_args[@]}"
+          fi
+        fi
+      fi
       # P2 a Kani harness cannot be planned (no @obligation anchor, a bad
       # @kani tag, unreachable from its Cargo target) -> the formal group fails
       # hours later; the ledger check derives the plan in seconds, so it runs

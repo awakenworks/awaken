@@ -176,6 +176,37 @@ jobs:
           echo "PR base unavailable; running quick Rust checks across workspace"
           AWAKEN_RUST_GATE_PLAN=$'scope=whole\nreason=PR base unavailable; every quick step runs' \
             scripts/ci/check-rust.sh --quick
+      - name: Run PR-scoped 1-hop reverse-dependency fast unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          pr_base="$(git merge-base HEAD "origin/${{ github.base_ref }}" 2>/dev/null || git rev-parse "${{ github.event.pull_request.base.sha }}^{commit}" 2>/dev/null || true)"
+          if [ -z "$pr_base" ]; then
+            echo "PR base unavailable; deferring 1-hop reverse-dependency fast unit tests to full quality gate"
+            exit 0
+          fi
+          revdep_plan="$(python3 scripts/ci/rust_test_plan.py --revdep-unit-plan --base "$pr_base" --format lines)"
+          revdep_status="$(printf '%s\n' "$revdep_plan" | sed -n 's/^status=//p')"
+          revdep_reason="$(printf '%s\n' "$revdep_plan" | sed -n 's/^reason=//p')"
+          revdep_filter="$(printf '%s\n' "$revdep_plan" | sed -n 's/^filter=//p')"
+          pkg_args=()
+          pkg_count=0
+          while IFS= read -r pkg; do
+            if [ -n "$pkg" ]; then
+              pkg_args+=(-p "$pkg")
+              pkg_count=$((pkg_count + 1))
+            fi
+          done <<< "$(printf '%s\n' "$revdep_plan" | grep -v '=' || true)"
+          if [ "$pkg_count" -eq 0 ]; then
+            echo "↷ revdep-unit ($revdep_reason)"
+            exit 0
+          fi
+          echo "Running 1-hop reverse-dependency fast unit tests (${pkg_count} crate(s); status=${revdep_status}): ${revdep_reason}"
+          if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+            echo "::group::cargo nextest run --lib (${pkg_count} crates)"
+            trap 'echo "::endgroup::"' EXIT
+          fi
+          cargo nextest run --locked --lib --no-tests=pass "${pkg_args[@]}" -E "$revdep_filter"
       - name: Run PR-scoped changed Rust line coverage
         shell: bash
         run: |
@@ -210,4 +241,47 @@ jobs:
             echo "| Job | Runner | sccache Tier | sccache Stats | Status |"
             echo "| --- | --- | --- | --- | --- |"
             echo "| Rust Quick | \`ubuntu-22.04\` | \`${tier}\` | ${stats} | \`${{ job.status }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  sdk_smoke:
+    name: PR Fast / SDK Toolset & Oracle Smoke [ubuntu-22.04]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out candidate revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 11.6.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install workspace and E2E SDK dependencies
+        shell: bash
+        run: |
+          if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+            echo "::group::Install workspace and E2E SDK dependencies"
+            trap 'echo "::endgroup::"' EXIT
+          fi
+          pnpm install --frozen-lockfile
+          npm ci --prefix e2e
+      - name: Run offline SDK toolset and Managed SDK Oracle smoke checks
+        shell: bash
+        run: scripts/ci/check-sdk-toolset-smoke.sh
+      - name: Publish PR Fast summary
+        if: always() && env.GITHUB_STEP_SUMMARY != ''
+        shell: bash
+        run: |
+          {
+            echo "### PR Fast / SDK Toolset & Oracle Smoke"
+            echo ""
+            echo "| Job | Runner | Command | Status |"
+            echo "| --- | --- | --- | --- |"
+            echo "| SDK Smoke | \`ubuntu-22.04\` | \`scripts/ci/check-sdk-toolset-smoke.sh\` | \`${{ job.status }}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
