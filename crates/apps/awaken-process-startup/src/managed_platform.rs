@@ -319,6 +319,9 @@ pub struct CoordinatorServiceAdapters {
     pub worker_authenticator:
         Option<Arc<dyn awaken_worker_transport_security::WorkerRequestAuthenticator>>,
     pub worker_placement_policy: Option<Arc<dyn awaken_dispatch::PlacementPolicy>>,
+    pub execution_capacity_policy:
+        Option<Arc<dyn awaken_dispatch_contract::WorkspaceCapacitySource>>,
+    pub execution_slot_store: Option<Arc<dyn awaken_dispatch_contract::ExecutionSlotStore>>,
     pub cloud_native_credential_realization:
         Option<awaken_credential_contract::CredentialRealizationProfile>,
     pub repository_transport_authorizer:
@@ -403,6 +406,24 @@ impl CoordinatorServiceAdapters {
         policy: Arc<dyn awaken_dispatch::PlacementPolicy>,
     ) -> Self {
         self.worker_placement_policy = Some(policy);
+        self
+    }
+
+    #[must_use]
+    pub fn with_execution_capacity_policy(
+        mut self,
+        policy: Arc<dyn awaken_dispatch_contract::WorkspaceCapacitySource>,
+    ) -> Self {
+        self.execution_capacity_policy = Some(policy);
+        self
+    }
+
+    #[must_use]
+    pub fn with_execution_slot_store(
+        mut self,
+        store: Arc<dyn awaken_dispatch_contract::ExecutionSlotStore>,
+    ) -> Self {
+        self.execution_slot_store = Some(store);
         self
     }
 

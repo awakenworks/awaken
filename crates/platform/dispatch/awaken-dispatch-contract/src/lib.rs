@@ -38,6 +38,14 @@
 //! `awaken-session-application`, `awaken-session-executor`, `awaken-session-realization`,
 //! `awaken-session-run-delivery`.
 
+pub mod capacity;
+pub use capacity::{
+    CapacityDenyReason, CapacityError, CapacityPolicyError, DEFAULT_FAIRNESS_KEY,
+    DEFAULT_WAITER_SIGNAL_TTL_MS, ExecutionSlotStore, MAX_FAIRNESS_KEY_LEN, SlotAcquireOutcome,
+    SlotAcquireRequest, SlotGrant, SlotRenewOutcome, SlotStoreError, StaticWorkspaceCapacityPolicy,
+    WorkspaceCapacityPolicy, WorkspaceCapacitySource, WorkspaceSlotLedger, WorkspaceSlotSnapshot,
+    default_per_key_cap, normalize_fairness_key,
+};
 mod work_parking;
 pub use work_parking::{
     CommitEpochObservation, ConditionalSessionWorkRelease, session_work_release_is_authorized,

@@ -51,6 +51,9 @@ pub(super) struct ProcessStartup {
         Option<executable_environment_registration::ExecutableEnvironmentWiring>,
     pub(super) worker_transport: Option<super::worker_transport_security::WorkerTransport>,
     pub(super) worker_placement_policy: Option<Arc<dyn awaken_dispatch::PlacementPolicy>>,
+    pub(super) execution_capacity_policy:
+        Option<Arc<dyn awaken_dispatch_contract::WorkspaceCapacitySource>>,
+    pub(super) execution_slot_store: Option<Arc<dyn awaken_dispatch_contract::ExecutionSlotStore>>,
     pub(super) cloud_native_credential_realization:
         Option<awaken_credential_contract::CredentialRealizationProfile>,
     pub(super) repository_transport_authorizer:

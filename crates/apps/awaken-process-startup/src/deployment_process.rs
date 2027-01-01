@@ -309,6 +309,8 @@ pub(super) async fn prepare_runtime_process_with_coordinator_services_and_instal
             executable_environment_wiring: Some(executable_environment_wiring),
             worker_transport: Some(worker_transport),
             worker_placement_policy: coordinator_services.worker_placement_policy,
+            execution_capacity_policy: coordinator_services.execution_capacity_policy,
+            execution_slot_store: coordinator_services.execution_slot_store,
             cloud_native_credential_realization: coordinator_services
                 .cloud_native_credential_realization,
             repository_transport_authorizer: coordinator_services.repository_transport_authorizer,

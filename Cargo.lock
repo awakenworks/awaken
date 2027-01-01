@@ -1191,6 +1191,7 @@ dependencies = [
  "awaken-session-contract",
  "awaken-session-execution-contract",
  "awaken-session-types",
+ "awaken-sync",
  "awaken-tenancy",
  "awaken-time",
  "awaken-worker-contract",

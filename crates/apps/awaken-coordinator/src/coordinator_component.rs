@@ -68,6 +68,9 @@ pub struct CoordinatorDependencies {
     pub dream_process_store: Arc<dyn DreamProcessStore>,
     pub worker_authenticator: Arc<dyn WorkerRequestAuthenticator>,
     pub worker_placement_policy: Option<Arc<dyn awaken_worker_contract::PlacementPolicy>>,
+    pub execution_capacity_policy:
+        Option<Arc<dyn awaken_dispatch_contract::WorkspaceCapacitySource>>,
+    pub execution_slot_store: Option<Arc<dyn awaken_dispatch_contract::ExecutionSlotStore>>,
     /// Trusted provider composition, not Worker-authored manifest metadata.
     pub worker_execution_bindings: Option<Arc<dyn awaken_dispatch::WorkerExecutionBindingSource>>,
     pub worker_execution_stops: Option<Arc<dyn awaken_dispatch::WorkerExecutionStopSource>>,
@@ -333,6 +336,8 @@ pub async fn build_coordinator_component(
         dream_process_store,
         worker_authenticator,
         worker_placement_policy,
+        execution_capacity_policy,
+        execution_slot_store,
         worker_execution_bindings,
         worker_execution_stops,
         worker_relay_targets,
@@ -405,6 +410,8 @@ pub async fn build_coordinator_component(
                 worker_skill_bundles,
                 worker_authenticator,
                 worker_placement_policy,
+                execution_capacity_policy,
+                execution_slot_store,
                 worker_execution_bindings,
                 worker_execution_stops,
                 worker_create_broker_router,

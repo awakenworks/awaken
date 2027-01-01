@@ -418,6 +418,8 @@ pub async fn mount_with_managed_and_application_access_and_models(
                 awaken_worker_transport_security::HeaderWorkerAuthenticator,
             ),
             worker_placement_policy: None,
+            execution_capacity_policy: None,
+            execution_slot_store: None,
             worker_execution_bindings: None,
             worker_execution_stops: None,
             worker_create_broker_router: None,
@@ -461,6 +463,9 @@ pub struct ManagedRoutingExtensions {
     >,
     pub worker_authenticator: Arc<dyn awaken_worker_transport_security::WorkerRequestAuthenticator>,
     pub worker_placement_policy: Option<Arc<dyn awaken_worker_contract::PlacementPolicy>>,
+    pub execution_capacity_policy:
+        Option<Arc<dyn awaken_dispatch_contract::WorkspaceCapacitySource>>,
+    pub execution_slot_store: Option<Arc<dyn awaken_dispatch_contract::ExecutionSlotStore>>,
     pub worker_execution_bindings: Option<Arc<dyn awaken_dispatch::WorkerExecutionBindingSource>>,
     pub worker_execution_stops: Option<Arc<dyn awaken_dispatch::WorkerExecutionStopSource>>,
     pub worker_create_broker_router: Option<Router>,
@@ -1054,6 +1059,8 @@ async fn mount_with_managed_over(
                     awaken_worker_transport_security::HeaderWorkerAuthenticator,
                 ),
                 worker_placement_policy: None,
+                execution_capacity_policy: None,
+                execution_slot_store: None,
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "test-support scenario harness reads optional scenario binding toggle from environment"
@@ -1221,6 +1228,8 @@ async fn mount_with_managed_over_and_models(
         worker_skill_bundles,
         worker_authenticator,
         worker_placement_policy,
+        execution_capacity_policy,
+        execution_slot_store,
         worker_execution_bindings,
         worker_execution_stops,
         worker_create_broker_router,
@@ -1441,6 +1450,20 @@ async fn mount_with_managed_over_and_models(
             max_attempts: awaken_dispatch_http::WORKER_DISPATCH_MAX_ATTEMPTS,
         },
     );
+    if let Some(capacity_policy) = execution_capacity_policy {
+        let slot_store = execution_slot_store.unwrap_or_else(|| {
+            Arc::new(awaken_dispatch::MemoryExecutionSlotStore::new(
+                worker_clock.clone(),
+            ))
+        });
+        worker_dispatch = worker_dispatch.with_execution_capacity(
+            awaken_dispatch_http::ExecutionCapacityGate::new(
+                capacity_policy,
+                slot_store,
+                local_workspace.clone(),
+            ),
+        );
+    }
     if matches!(
         &execution.worker_claim_persistence,
         awaken_dispatch_http::WorkerClaimPersistence::Object(_)

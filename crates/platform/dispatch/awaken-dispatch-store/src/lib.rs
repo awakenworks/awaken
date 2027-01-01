@@ -7,6 +7,8 @@
 //! `SessionDispatchState` remain solely owned by `awaken-dispatch`.
 
 mod any_factory;
+pub mod capacity_slots;
+mod capacity_slots_schema;
 mod dispatch_schema;
 mod postgres;
 mod postgres_checkpoint;
@@ -234,6 +236,10 @@ pub use any_factory::{
 pub use any_factory::{
     connect_postgres_existing_with_nats_wake as connect_postgres_existing_dispatch_store_with_nats_wake,
     connect_postgres_with_nats_wake as connect_postgres_dispatch_store_with_nats_wake,
+};
+pub use capacity_slots::{
+    PostgresExecutionSlotStore, SLOT_LEDGER_BUNDLE_ID, SLOT_LEDGER_NAMESPACE,
+    SqliteExecutionSlotStore, execution_slot_bundle,
 };
 pub use dispatch_schema::{
     converged_dispatch_bundle, dispatch_bundle, selected_converged_dispatch_bundle,

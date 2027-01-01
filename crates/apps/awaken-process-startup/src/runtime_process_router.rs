@@ -1097,6 +1097,8 @@ async fn assemble_coordinator(
         dream_process_store: execution.dream_process_store.clone(),
         worker_authenticator: base.worker_transport.authenticator(),
         worker_placement_policy: base.process.worker_placement_policy.take(),
+        execution_capacity_policy: base.process.execution_capacity_policy.take(),
+        execution_slot_store: base.process.execution_slot_store.take(),
         worker_execution_bindings: base.worker_transport.binding_source(),
         worker_execution_stops: base.worker_transport.stop_source(),
         worker_relay_targets: base.worker_transport.relay_target_source(),

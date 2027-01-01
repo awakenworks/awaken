@@ -35,6 +35,8 @@ pub use awaken_dispatch_execution::{
     NativeAttemptFootprint, NativeAttemptTermination, NativeAttemptTerminationError,
     classify_native_attempt_termination,
 };
+pub mod capacity_slots;
+pub use capacity_slots::MemoryExecutionSlotStore;
 mod application;
 mod claim_request;
 mod clock;

@@ -18,6 +18,7 @@ separation = "contract"
 md-5 = "0.11"
 awaken-session-application-contract.workspace = true
 awaken-credential-contract.workspace = true
+awaken-sync.workspace = true
 awaken-time.workspace = true
 awaken-lease-contract.workspace = true
 awaken-agent-contract.workspace = true

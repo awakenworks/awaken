@@ -391,3 +391,154 @@ async fn startup_rejects_conflicting_agent_persistence_and_worker_directory_over
         "unexpected Case 2 error: {err2}"
     );
 }
+
+#[tokio::test]
+async fn coordinator_service_adapters_wire_execution_capacity_policy_and_slot_store_end_to_end() {
+    use awaken_agent_contract::agent::message::{Id as MessageId, Message, Role};
+    use awaken_agent_contract::agent::run::Id as RunId;
+    use awaken_agent_contract::agent::thread::Id as ThreadId;
+    use awaken_agent_contract::{ExecutionScopeRef, ScopeId};
+    use awaken_dispatch::{MemoryExecutionSlotStore, RunDispatch};
+    use awaken_dispatch_contract::{
+        ExecutionSlotStore, StaticWorkspaceCapacityPolicy, WorkspaceCapacityPolicy,
+    };
+    use awaken_dispatch_testkit::worker_http::{fixed_identity, ready_workers};
+    use awaken_runtime_contract::activation::RunActivation;
+    use awaken_runtime_contract::resolved::{CatalogFingerprint, ModelBinding, ResolvedSpec};
+    use awaken_runtime_contract::snapshot::{
+        AgentId, ExecutableAgentSnapshot, ExecutableAgentSnapshotId,
+    };
+    use awaken_worker_transport_security::HeaderWorkerAuthenticator;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut deployment = local_deployment(root.path().to_path_buf());
+    deployment.run_local_pool = false;
+    deployment.runtime.disable_local_pool = true;
+    let key = [11_u8; 32];
+    migrate_deployment_schema(&deployment, Some(&key))
+        .await
+        .expect("initialize local installation");
+
+    let clock = awaken_time::system_clock();
+    let slots: Arc<dyn ExecutionSlotStore> = Arc::new(MemoryExecutionSlotStore::new(clock));
+    let policy = Arc::new(StaticWorkspaceCapacityPolicy::new(
+        WorkspaceCapacityPolicy::static_cap(1, Some(1)),
+    ));
+
+    let prepared = prepare_all_in_one_process_with_services(
+        &deployment,
+        &key,
+        ManagedServiceAdapters::default(),
+        CoordinatorServiceAdapters::default()
+            .with_worker_directory(ready_workers(&["worker-1"]))
+            .with_worker_authenticator(Arc::new(HeaderWorkerAuthenticator))
+            .with_execution_capacity_policy(policy)
+            .with_execution_slot_store(slots.clone()),
+    )
+    .await
+    .expect("prepare AllInOne with execution capacity adapters");
+
+    let make_dispatch = |run: &str, thread: &str| {
+        let activation = RunActivation::new(
+            RunId(run.into()),
+            ThreadId(thread.into()),
+            ExecutableAgentSnapshot {
+                id: ExecutableAgentSnapshotId("snap".into()),
+                metadata: Default::default(),
+                root_agent_id: AgentId("agent".into()),
+                resolved_spec: ResolvedSpec {
+                    model_candidates: Vec::new(),
+                    catalog_fingerprint: CatalogFingerprint("fp".into()),
+                    instructions: "help".into(),
+                    max_steps: Some(2),
+                    delegation_limits: Default::default(),
+                    model_binding: awaken_runtime_contract::resolved::ResolvedModelCandidate::host(
+                        ModelBinding::parse("prov", "model", "acp:test").unwrap(),
+                    ),
+                    tool_descriptors: Vec::new(),
+                    plugin_ids: Vec::new(),
+                    plugin_config: Default::default(),
+                    context_policy: Default::default(),
+                    tool_presentation: Default::default(),
+                },
+                fingerprint: CatalogFingerprint("fp".into()),
+            },
+            vec![Message::text(MessageId("u1".into()), Role::User, "go")],
+        );
+        let mut req = RunDispatch::new(activation).with_fairness_key("proj:assembled");
+        req.placement.runtime_protocol_version = awaken_dispatch::CURRENT_RUNTIME_PROTOCOL_VERSION;
+        req.execution_scope = Some(ExecutionScopeRef(ScopeId("ws-assembled".into())));
+        req.with_worker_codec_requirements()
+    };
+
+    for (run, thread) in [("asm-1", "t-asm-1"), ("asm-2", "t-asm-2")] {
+        let enqueue_req = Request::builder()
+            .method("POST")
+            .uri("/v1/worker/dispatch/enqueue")
+            .header("content-type", "application/json")
+            .header("x-awaken-worker-id", "worker-1")
+            .body(Body::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "request": make_dispatch(run, thread),
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let enqueue_resp = prepared
+            .private_router
+            .clone()
+            .oneshot(enqueue_req)
+            .await
+            .unwrap();
+        assert_eq!(enqueue_resp.status(), StatusCode::OK);
+    }
+
+    let claim_body = serde_json::to_vec(&serde_json::json!({
+        "identity": fixed_identity("worker-1"),
+    }))
+    .unwrap();
+
+    let req1 = Request::builder()
+        .method("POST")
+        .uri("/v1/worker/dispatch/claim")
+        .header("content-type", "application/json")
+        .header("x-awaken-worker-id", "worker-1")
+        .body(Body::from(claim_body.clone()))
+        .unwrap();
+    let resp1 = prepared.private_router.clone().oneshot(req1).await.unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let body1: serde_json::Value =
+        serde_json::from_slice(&resp1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body1["claimed"]["request"]["activation"]["run_id"], "asm-1");
+    assert_eq!(
+        slots.snapshot("ws-assembled").await.unwrap().active_total,
+        1
+    );
+
+    // Second claim must be deferred by the assembled ExecutionCapacityGate (W=1).
+    let req2 = Request::builder()
+        .method("POST")
+        .uri("/v1/worker/dispatch/claim")
+        .header("content-type", "application/json")
+        .header("x-awaken-worker-id", "worker-1")
+        .body(Body::from(claim_body))
+        .unwrap();
+    let resp2 = prepared.private_router.clone().oneshot(req2).await.unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let body2: serde_json::Value =
+        serde_json::from_slice(&resp2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(
+        body2["claimed"].is_null(),
+        "second claim must be deferred by W=1 capacity gate: {body2}"
+    );
+    assert_eq!(
+        slots.snapshot("ws-assembled").await.unwrap().active_total,
+        1
+    );
+
+    prepared
+        .service_lifecycle
+        .shutdown(std::time::Duration::from_secs(5))
+        .await
+        .expect("clean shutdown");
+}

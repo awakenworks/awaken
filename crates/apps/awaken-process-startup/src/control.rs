@@ -400,6 +400,8 @@ async fn prepare_control_process_with_model_supply_and_installations(
             executable_environment_wiring: Some(executable_environment_wiring),
             worker_transport: None,
             worker_placement_policy: None,
+            execution_capacity_policy: None,
+            execution_slot_store: None,
             cloud_native_credential_realization: None,
             repository_transport_authorizer: None,
             inference_materializer: None,

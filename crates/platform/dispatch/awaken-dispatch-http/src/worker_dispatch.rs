@@ -55,6 +55,8 @@ use registry_endpoints::{
     deregister_worker, drain_worker, heartbeat_worker, quiesce_worker, register_worker,
 };
 
+mod execution_capacity;
+pub use execution_capacity::{DEFAULT_CAPACITY_DEFER_MS, ExecutionCapacityGate};
 mod preparation_work;
 mod ready_shards;
 mod run_dispatch_endpoints;
@@ -378,6 +380,7 @@ pub struct WorkerDispatchService {
     execution_bindings: Option<Arc<dyn awaken_dispatch::WorkerExecutionBindingSource>>,
     execution_stops: Option<Arc<dyn awaken_dispatch::WorkerExecutionStopSource>>,
     permission_evaluator: Option<Arc<dyn awaken_dispatch_contract::WorkerPermissionEvaluator>>,
+    execution_capacity: Option<ExecutionCapacityGate>,
 }
 
 impl WorkerDispatchService {
@@ -448,6 +451,7 @@ impl WorkerDispatchService {
             execution_bindings,
             execution_stops,
             permission_evaluator: None,
+            execution_capacity: None,
         }
     }
 
@@ -460,6 +464,14 @@ impl WorkerDispatchService {
         evaluator: Arc<dyn awaken_dispatch_contract::WorkerPermissionEvaluator>,
     ) -> Self {
         self.permission_evaluator = Some(evaluator);
+        self
+    }
+
+    /// Attach a workspace execution capacity gate enforcing concurrency quotas
+    /// and fairness-key caps on Worker claim, renew, relinquish, and settle.
+    #[must_use]
+    pub fn with_execution_capacity(mut self, gate: ExecutionCapacityGate) -> Self {
+        self.execution_capacity = Some(gate);
         self
     }
 
@@ -1997,6 +2009,19 @@ async fn settle(
             .map_err(|error| {
                 RealizationHttpError::from(ApplicationError::internal(error.to_string()))
             })?;
+        if outcome.applied()
+            && let (Some(gate), Ok(attempt_epoch)) = (
+                &service.execution_capacity,
+                awaken_lease_contract::fence::Epoch::try_from(claim.epoch),
+            )
+        {
+            let workspace = dispatch
+                .execution_scope
+                .as_ref()
+                .map(|scope| scope.0.0.as_str());
+            gate.release_slot(workspace, &claim.run_id.0, attempt_epoch)
+                .await;
+        }
         if outcome.applied()
             && let Some(state) = committed_state.as_ref()
         {

@@ -214,6 +214,12 @@ pub struct RunDispatch {
         skip_serializing_if = "PlacementRequirements::is_legacy_default"
     )]
     pub placement: PlacementRequirements,
+    /// Optional opaque grouping key for intra-workspace concurrency fairness
+    /// (for example, a product's project or actor grouping). Absent on older
+    /// rows and ordinary Anthropic Managed Agents requests, which normalize to
+    /// [`crate::DEFAULT_FAIRNESS_KEY`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fairness_key: Option<String>,
 }
 
 /// Replay evidence extracted at the first claimed commit of a Managed Run.
@@ -451,7 +457,16 @@ impl RunDispatch {
             private_task_input: None,
             inference_plaintext_holder: None,
             placement: PlacementRequirements::default(),
+            fairness_key: None,
         }
+    }
+
+    /// Attach an opaque fairness grouping key used by execution capacity
+    /// admission without introducing product-specific scopes into Dispatch.
+    #[must_use]
+    pub fn with_fairness_key(mut self, key: impl Into<String>) -> Self {
+        self.fairness_key = Some(key.into());
+        self
     }
 
     /// Stable dispatch identity for caller-owned Run ids. Distributed tracing is

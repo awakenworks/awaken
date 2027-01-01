@@ -85,26 +85,89 @@ async fn attach_claim_credential_deliveries(
     Ok(Some(claimed))
 }
 
+async fn admit_execution_capacity(
+    service: &WorkerDispatchService,
+    authority: &ClaimAuthority,
+    claimed: Option<awaken_dispatch::Claimed>,
+) -> Result<Option<awaken_dispatch::Claimed>, ApplicationError> {
+    let Some(claimed) = claimed else {
+        return Ok(None);
+    };
+    let Some(gate) = &service.execution_capacity else {
+        return Ok(Some(claimed));
+    };
+    let claim = awaken_dispatch::RunClaim::from(&claimed.lease);
+    match gate.admit_claim(&claimed, authority.lease_ms).await {
+        Ok(super::execution_capacity::CapacityClaimDecision::Admitted(_)) => Ok(Some(claimed)),
+        Ok(super::execution_capacity::CapacityClaimDecision::Deferred {
+            reason,
+            retry_after_ms,
+        }) => {
+            tracing::debug!(
+                run_id = %claim.run_id.0,
+                ?reason,
+                retry_after_ms,
+                "deferring claimed Run due to workspace execution capacity limit"
+            );
+            service
+                .dispatch
+                .defer_claim(&claim, retry_after_ms)
+                .await
+                .map_err(|release| ApplicationError::unavailable(release.to_string()))?;
+            Ok(None)
+        }
+        Err(error) => {
+            let _ = service.dispatch.relinquish_claim(&claim).await;
+            Err(error)
+        }
+    }
+}
+
+async fn release_slot_for_claimed(
+    service: &WorkerDispatchService,
+    workspace: Option<&str>,
+    claim: &awaken_dispatch::RunClaim,
+) {
+    if let (Some(gate), Ok(attempt_epoch)) = (
+        &service.execution_capacity,
+        awaken_lease_contract::fence::Epoch::try_from(claim.epoch),
+    ) {
+        gate.release_slot(workspace, &claim.run_id.0, attempt_epoch)
+            .await;
+    }
+}
+
 async fn finalize_claim(
     service: &WorkerDispatchService,
     authority: &ClaimAuthority,
     claimed: Option<awaken_dispatch::Claimed>,
 ) -> Result<Option<awaken_dispatch::Claimed>, ApplicationError> {
-    let claim = claimed
+    let Some(claimed) = admit_execution_capacity(service, authority, claimed).await? else {
+        return Ok(None);
+    };
+    let claim = awaken_dispatch::RunClaim::from(&claimed.lease);
+    let workspace = claimed
+        .request
+        .execution_scope
         .as_ref()
-        .map(|claimed| awaken_dispatch::RunClaim::from(&claimed.lease));
-    match attach_claim_credential_deliveries(service, claimed).await {
+        .map(|scope| scope.0.0.clone());
+    match attach_claim_credential_deliveries(service, Some(claimed)).await {
         Ok(claimed) => {
-            bind_claimed_session_work_authority(service, authority, claimed, false).await
+            match bind_claimed_session_work_authority(service, authority, claimed, false).await {
+                Ok(claimed) => Ok(claimed),
+                Err(error) => {
+                    release_slot_for_claimed(service, workspace.as_deref(), &claim).await;
+                    Err(error)
+                }
+            }
         }
         Err(error) => {
-            if let Some(claim) = claim {
-                service
-                    .dispatch
-                    .relinquish_claim(&claim)
-                    .await
-                    .map_err(|release| ApplicationError::unavailable(release.to_string()))?;
-            }
+            release_slot_for_claimed(service, workspace.as_deref(), &claim).await;
+            service
+                .dispatch
+                .relinquish_claim(&claim)
+                .await
+                .map_err(|release| ApplicationError::unavailable(release.to_string()))?;
             Err(error)
         }
     }
@@ -243,9 +306,16 @@ pub(super) async fn claim_for_request(
             ClaimRequestOutcome::Unsupported => Ok(None),
             ClaimRequestOutcome::Empty => Ok(Some(json!({ "claimed": null }))),
             ClaimRequestOutcome::Claimed(claimed) => {
+                // Enforce workspace capacity before returning the claim; if
+                // deferred, the Run stays queued with retry budget intact.
+                let Some(claimed) =
+                    admit_execution_capacity(&service, &authority, Some(*claimed)).await?
+                else {
+                    return Ok(Some(json!({ "claimed": null })));
+                };
                 // Leave the persisted receipt live across a transient response
                 // preparation error so the same request can finish preparation.
-                let claim = attach_claim_credential_deliveries(&service, Some(*claimed)).await?;
+                let claim = attach_claim_credential_deliveries(&service, Some(claimed)).await?;
                 let claim =
                     bind_claimed_session_work_authority(&service, &authority, claim, true).await?;
                 Ok(Some(json!({ "claimed": claim })))
@@ -458,12 +528,14 @@ pub(super) async fn renew(
     let result = async {
         let authority =
             claim_authority(&service, &worker, request.identity.as_ref(), false).await?;
+        let run_id = request.run_id.clone();
         let claim = RunClaim {
             run_id: RunId(request.run_id),
             owner: authority.owner,
             epoch: request.lease_epoch,
         };
-        let outcome = if let Some(wait_ms) = request.wait_ms.filter(|ms| *ms > 0) {
+        let wait_only = request.wait_ms.filter(|ms| *ms > 0);
+        let outcome = if let Some(wait_ms) = wait_only {
             let wait = std::time::Duration::from_millis(wait_ms.min(2_000));
             service
                 .dispatch
@@ -478,6 +550,25 @@ pub(super) async fn renew(
                 .await
                 .map_err(|error| ApplicationError::internal(error.to_string()))?
         };
+        if let (Some(gate), Ok(attempt_epoch)) = (
+            &service.execution_capacity,
+            awaken_lease_contract::fence::Epoch::try_from(request.lease_epoch),
+        ) {
+            match outcome {
+                awaken_dispatch_contract::LeaseRenewalOutcome::Current
+                | awaken_dispatch_contract::LeaseRenewalOutcome::CancellationRequested
+                    if wait_only.is_none() =>
+                {
+                    gate.renew_slot(&run_id, attempt_epoch, authority.lease_ms)
+                        .await;
+                }
+                awaken_dispatch_contract::LeaseRenewalOutcome::Lost => {
+                    gate.release_slot(None, &run_id, attempt_epoch).await;
+                }
+                awaken_dispatch_contract::LeaseRenewalOutcome::Current
+                | awaken_dispatch_contract::LeaseRenewalOutcome::CancellationRequested => {}
+            }
+        }
         Ok(json!({ "outcome": outcome }))
     }
     .await;
@@ -717,6 +808,15 @@ pub(super) async fn relinquish(
         let observation = observation?;
         tracing::debug!(?observation, "backoff predecessor process stop observation");
         parked?;
+        if relinquished
+            && let (Some(gate), Ok(attempt_epoch)) = (
+                &service.execution_capacity,
+                awaken_lease_contract::fence::Epoch::try_from(request.claim.epoch),
+            )
+        {
+            gate.release_slot(None, &request.claim.run_id.0, attempt_epoch)
+                .await;
+        }
         Ok(json!({ "relinquished": relinquished }))
     }
     .await;
