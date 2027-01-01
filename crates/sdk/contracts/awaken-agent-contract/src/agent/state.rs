@@ -215,16 +215,18 @@ impl Store {
     /// Iterate one typed plugin namespace without exposing or cloning the
     /// complete materialized map. Namespace ownership is still enforced when
     /// the plugin declares its state-key capability; this is only a read view.
-    pub fn scan_prefix(
-        &self,
+    pub fn scan_prefix<'a>(
+        &'a self,
         scope: Scope,
-        prefix: &str,
-    ) -> impl Iterator<Item = (&Key, &serde_json::Value)> {
+        prefix: &'a str,
+    ) -> impl Iterator<Item = (&'a Key, &'a serde_json::Value)> {
+        let lower = (scope, Key(prefix.to_owned()));
         self.entries
-            .iter()
-            .filter_map(move |((entry_scope, key), value)| {
-                (*entry_scope == scope && key.0.starts_with(prefix)).then_some((key, value))
+            .range(lower..)
+            .take_while(move |((entry_scope, key), _)| {
+                *entry_scope == scope && key.0.starts_with(prefix)
             })
+            .map(|((_, key), value)| (key, value))
     }
 
     /// Build the immutable executor view admitted by one plugin capability.

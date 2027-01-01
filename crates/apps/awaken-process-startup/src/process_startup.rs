@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub use awaken_service_lifecycle::MiMalloc;
 pub use awaken_service_lifecycle::block_on_service;
 
 use super::{

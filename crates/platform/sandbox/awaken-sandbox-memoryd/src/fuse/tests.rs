@@ -349,6 +349,7 @@ fn open_fd_count_tracks_allocated_handles() {
             generation: MemoryGeneration::new("m1", 1, sha256_hex("one")),
             buffer: b"one".to_vec(),
             dirty: false,
+            last_dirty_seq: 0,
         })
         .unwrap();
     let b = fs
@@ -357,6 +358,7 @@ fn open_fd_count_tracks_allocated_handles() {
             generation: MemoryGeneration::new("m2", 1, sha256_hex("two")),
             buffer: b"two".to_vec(),
             dirty: false,
+            last_dirty_seq: 0,
         })
         .unwrap();
     assert_eq!(fs.mount_state.open_fds.load(Ordering::SeqCst), 2);
@@ -376,6 +378,7 @@ fn dirty_fd_budget_fails_closed_at_the_limit() {
                 generation: MemoryGeneration::new(format!("m{index}"), 1, sha256_hex("clean")),
                 buffer: Vec::new(),
                 dirty: false,
+                last_dirty_seq: 0,
             })
             .unwrap();
         fs.write_fh_bytes(fh, 0, b"x").expect("dirty fd admitted");
@@ -386,6 +389,7 @@ fn dirty_fd_budget_fails_closed_at_the_limit() {
             generation: MemoryGeneration::new("blocked", 1, sha256_hex("blocked")),
             buffer: Vec::new(),
             dirty: false,
+            last_dirty_seq: 0,
         })
         .unwrap();
     assert!(

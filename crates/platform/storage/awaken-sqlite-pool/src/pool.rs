@@ -154,8 +154,15 @@ impl EmbeddedSqlite {
         }
         .busy_timeout(WRITE_WAIT)
         .foreign_keys(true)
-        .pragma("cache_size", SQLITE_CACHE_SIZE_PRAGMA);
+        .pragma("cache_size", SQLITE_CACHE_SIZE_PRAGMA)
+        .pragma("temp_store", "MEMORY");
         let file = self.file_path().map(file_key);
+        // Acquire `LiveFile` before `ConnectedFile` so an in-progress `open()`
+        // never transiently observes `connected > live` and blocks concurrent
+        // openers inside `settled(path).await`. If `open()` errors after
+        // connecting, `live` drops on unwind/return and `settled(path)` tracks
+        // the closing connection accurately.
+        let live = file.clone().map(LiveFile::new);
         let options = match &file {
             Some(file) => {
                 let connected = ConnectedFile::new(file.clone());
@@ -224,12 +231,7 @@ impl EmbeddedSqlite {
         let database = DatabaseIdentity::observe(&pool, private_memory)
             .await
             .map_err(SqlitePoolError::Configure)?;
-        Ok(EmbeddedPool::new(
-            pool,
-            reader,
-            file.map(LiveFile::new),
-            database,
-        ))
+        Ok(EmbeddedPool::new(pool, reader, live, database))
     }
 }
 
@@ -278,15 +280,16 @@ async fn shared_or_open_reader(
         .busy_timeout(WRITE_WAIT)
         .foreign_keys(true)
         .pragma("query_only", "1")
-        .pragma("cache_size", SQLITE_CACHE_SIZE_PRAGMA);
+        .pragma("cache_size", SQLITE_CACHE_SIZE_PRAGMA)
+        .pragma("temp_store", "MEMORY");
     let mut live_reader = None;
     if let Some(key) = file {
+        live_reader = Some(LiveFile::new(key.clone()));
         let connected = ConnectedFile::new(key.clone());
         read_options = read_options.collation(COLLATION, move |left: &str, right: &str| {
             let _connected = &connected;
             left.cmp(right)
         });
-        live_reader = Some(LiveFile::new(key.clone()));
     }
     let read_pool = SqlitePoolOptions::new()
         .max_connections(4)
@@ -1590,6 +1593,40 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(count, 2);
+        }
+    }
+
+    awaken_reliability_testkit::dual_runtime_test! {
+        async fn concurrent_open_does_not_deadlock_on_settle() {
+            // Regression guard: an in-progress `EmbeddedSqlite::open()` must
+            // never register `ConnectedFile` before `LiveFile` (nor omit
+            // `notify_waiters` on `LiveFile`), otherwise a concurrent opener
+            // entering `settled(path).await` observes `connected > live` and
+            // parks forever waiting for a notification that never fires.
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("concurrent-open.db");
+            let barrier = Arc::new(tokio::sync::Barrier::new(4));
+            let mut tasks = Vec::new();
+            for _ in 0..4 {
+                let path = path.clone();
+                let barrier = barrier.clone();
+                tasks.push(tokio::spawn(async move {
+                    barrier.wait().await;
+                    EmbeddedSqlite::file(&path).open().await
+                }));
+            }
+            let pools = tokio::time::timeout(Duration::from_secs(10), async {
+                let mut opened = Vec::with_capacity(tasks.len());
+                for task in tasks {
+                    opened.push(task.await.unwrap().expect("concurrent open succeeds"));
+                }
+                opened
+            })
+            .await
+            .expect("concurrent opens must converge without settle deadlock");
+            for pool in pools {
+                pool.close().await;
+            }
         }
     }
 }

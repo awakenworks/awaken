@@ -24,51 +24,98 @@ import {
  * material parts must appear after its originating user message. SDK step
  * markers and streaming state are presentation-only.
  */
+function partsCoverReply(
+  history: readonly AgentUIMessage[],
+  start: number,
+  end: number,
+  reply: AgentUIMessage,
+): boolean {
+  if (start >= end) return false;
+  for (let i = start; i < end; i += 1) {
+    if (history[i]!.role !== "assistant") return false;
+  }
+  let textSet: Set<string> | undefined;
+  let reasoningSet: Set<string> | undefined;
+  let toolsByCallId: Map<string, ReturnType<typeof Array.prototype.slice>[number][]> | undefined;
+  let otherParts: AgentUIMessage["parts"][number][] | undefined;
+
+  for (let i = start; i < end; i += 1) {
+    for (const stored of history[i]!.parts) {
+      if (isTextUIPart(stored)) {
+        (textSet ??= new Set()).add(stored.text);
+      } else if (isReasoningUIPart(stored)) {
+        (reasoningSet ??= new Set()).add(stored.text);
+      } else if (isToolUIPart(stored)) {
+        const map = (toolsByCallId ??= new Map());
+        const bucket = map.get(stored.toolCallId);
+        if (bucket) bucket.push(stored);
+        else map.set(stored.toolCallId, [stored]);
+      } else {
+        (otherParts ??= []).push(stored);
+      }
+    }
+  }
+
+  for (const part of reply.parts) {
+    if (part.type === "step-start") continue;
+    if (isTextUIPart(part)) {
+      if (!textSet?.has(part.text)) return false;
+      continue;
+    }
+    if (isReasoningUIPart(part)) {
+      if (!reasoningSet?.has(part.text)) return false;
+      continue;
+    }
+    if (isToolUIPart(part)) {
+      const candidates = toolsByCallId?.get(part.toolCallId);
+      if (!candidates) return false;
+      const partName = getToolName(part);
+      const outputState = part.state.startsWith("output-");
+      let matched = false;
+      for (const stored of candidates) {
+        if (
+          isToolUIPart(stored) &&
+          getToolName(stored) === partName &&
+          part.state === stored.state &&
+          part.providerExecuted === stored.providerExecuted &&
+          isDeepEqualData(part.input, stored.input) &&
+          isDeepEqualData(part.output, stored.output) &&
+          part.errorText === stored.errorText &&
+          (outputState || isDeepEqualData(part.approval, stored.approval))
+        ) {
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) return false;
+      continue;
+    }
+    if (!otherParts?.some((stored) => isDeepEqualData(stored, part))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function historyCoversReply(
   history: readonly AgentUIMessage[],
   reply: AgentUIMessage,
   userId?: string,
 ): boolean {
-  const position = history.findIndex((message) =>
-    userId
-      ? message.id === userId && message.role === "user"
-      : message.id === reply.id && message.role === "assistant",
-  );
-  if (position < 0) return false;
-  const following = history.slice(position + (userId ? 1 : 0));
-  if (!following.length || following.some((message) => message.role !== "assistant")) {
-    return false;
+  let position = -1;
+  for (let i = 0; i < history.length; i += 1) {
+    const message = history[i]!;
+    if (
+      userId
+        ? message.id === userId && message.role === "user"
+        : message.id === reply.id && message.role === "assistant"
+    ) {
+      position = i;
+      break;
+    }
   }
-  const parts = following.flatMap((message) => message.parts);
-  return reply.parts.every(
-    (part) =>
-      part.type === "step-start" ||
-      parts.some((stored) => {
-        if (isTextUIPart(part) || isReasoningUIPart(part)) {
-          return (
-            stored.type === part.type &&
-            "text" in stored &&
-            stored.text === part.text
-          );
-        }
-        if (isToolUIPart(part) && isToolUIPart(stored)) {
-          return (
-            part.toolCallId === stored.toolCallId &&
-            getToolName(part) === getToolName(stored) &&
-            part.state === stored.state &&
-            part.providerExecuted === stored.providerExecuted &&
-            isDeepEqualData(part.input, stored.input) &&
-            isDeepEqualData(part.output, stored.output) &&
-            part.errorText === stored.errorText &&
-            // A completed owner result supersedes transient approval fields
-            // retained by the SDK; pending decisions must still match exactly.
-            (part.state.startsWith("output-") ||
-              isDeepEqualData(part.approval, stored.approval))
-          );
-        }
-        return isDeepEqualData(stored, part);
-      }),
-  );
+  if (position < 0) return false;
+  return partsCoverReply(history, position + (userId ? 1 : 0), history.length, reply);
 }
 
 /**
@@ -79,40 +126,52 @@ export function committedHistoryCanReplace(
   local: readonly AgentUIMessage[],
   committed: readonly AgentUIMessage[],
 ): boolean {
-  const lastUser = [...local].reverse().find((message) => message.role === "user");
-  if (
-    lastUser &&
-    !committed.some((message) => message.id === lastUser.id && message.role === "user")
-  ) {
-    return false;
+  const userPosById = new Map<string, number>();
+  const assistantPosById = new Map<string, number>();
+  const nextUserFrom = new Int32Array(committed.length);
+  let nextUser = committed.length;
+  for (let i = committed.length - 1; i >= 0; i -= 1) {
+    nextUserFrom[i] = nextUser;
+    const msg = committed[i]!;
+    if (msg.role === "user") {
+      userPosById.set(msg.id, i);
+      nextUser = i;
+    } else if (msg.role === "assistant") {
+      assistantPosById.set(msg.id, i);
+    }
   }
-  return local.every((message, index) => {
-    if (message.role !== "assistant") return true;
-    const userId = local
-      .slice(0, index)
-      .reverse()
-      .find((previous) => previous.role === "user")?.id;
-    const assistantPosition = committed.findIndex(
-      (stored) => stored.id === message.id && stored.role === "assistant",
-    );
-    const position =
-      assistantPosition >= 0
-        ? assistantPosition
-        : userId
-          ? committed.findIndex(
-              (stored) => stored.id === userId && stored.role === "user",
-            )
-          : -1;
-    if (position < 0) return false;
-    const nextUser = committed.findIndex(
-      (stored, offset) => offset > position && stored.role === "user",
-    );
-    return historyCoversReply(
-      committed.slice(position, nextUser < 0 ? undefined : nextUser),
-      message,
-      assistantPosition < 0 ? userId : undefined,
-    );
-  });
+
+  for (let i = local.length - 1; i >= 0; i -= 1) {
+    const msg = local[i]!;
+    if (msg.role === "user") {
+      if (!userPosById.has(msg.id)) return false;
+      break;
+    }
+  }
+
+  let currentUserId: string | undefined;
+  for (let i = 0; i < local.length; i += 1) {
+    const message = local[i]!;
+    if (message.role === "user") {
+      currentUserId = message.id;
+      continue;
+    }
+    if (message.role !== "assistant") continue;
+    const assistantPosition = assistantPosById.get(message.id);
+    const hasAssistant = assistantPosition !== undefined;
+    const position = hasAssistant
+      ? assistantPosition
+      : currentUserId !== undefined
+        ? userPosById.get(currentUserId)
+        : undefined;
+    if (position === undefined) return false;
+    const sliceEnd = nextUserFrom[position]!;
+    const start = hasAssistant ? position : position + 1;
+    if (!partsCoverReply(committed, start, sliceEnd, message)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**

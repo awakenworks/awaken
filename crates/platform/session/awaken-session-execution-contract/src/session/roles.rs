@@ -669,6 +669,19 @@ pub trait ThreadReads: Send + Sync {
             .map(|snapshot| snapshot.map_or(0, |snapshot| snapshot.store_cursor))
     }
 
+    /// Optional O(1) prefix-unchanged proof for append-only commit stores.
+    /// Returns `Ok(Some(true))` when the committed Thread prefix is proven
+    /// unchanged since `observed`, `Ok(Some(false))` when it moved, or
+    /// `Ok(None)` when the backend requires a full snapshot comparison.
+    async fn session_thread_prefix_unchanged(
+        &self,
+        _session_id: &crate::SessionId,
+        _thread_id: &str,
+        _observed: Option<&awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
+    ) -> Result<Option<bool>, RunError> {
+        Ok(None)
+    }
+
     async fn transcript_seek_page(
         &self,
         _session: &crate::SessionId,

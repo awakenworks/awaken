@@ -143,7 +143,7 @@ impl SessionWorkAssignments {
         &self,
         observed: &PersistedSession,
     ) -> Result<(), RunError> {
-        let current = match self.repository.get(&observed.session_id).await {
+        let current = match self.repository.get_shared(&observed.session_id).await {
             Ok(session) => session,
             Err(SessionRepositoryError::NotFound) => return Ok(()),
             Err(error) => return Err(RunError::unavailable(error.to_string())),
@@ -340,7 +340,7 @@ impl awaken_session_execution_contract::SessionPreparationWorkRelease for Sessio
         command: awaken_session_execution_contract::FinishSessionPreparation,
         worker_owner: &str,
     ) -> Result<bool, awaken_session_execution_contract::SessionRealizationControlFailure> {
-        let current = match self.repository.get(&command.session_id).await {
+        let current = match self.repository.get_shared(&command.session_id).await {
             Ok(current) => current,
             Err(SessionRepositoryError::NotFound) => return Ok(false),
             Err(error) => return Err(crate::realization::repository_control(error)),

@@ -17,6 +17,12 @@ pub fn coordinator_data_capture_bundle() -> Result<MigrationBundle, MigrationErr
                 "Coordinator capture fence for erased data subjects",
                 include_str!("migrations/V0002__capture_fence.sql").trim(),
             )?,
+            Migration::new(
+                3,
+                "index captured content by subject and unrestricted retention timestamp",
+                "CREATE INDEX {prefix}_captured_subject_restricted ON {prefix}_captured (subject, restricted); \
+                 CREATE INDEX {prefix}_captured_unrestricted_recorded_at ON {prefix}_captured (recorded_at) WHERE restricted = 0",
+            )?,
         ],
     )
 }

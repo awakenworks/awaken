@@ -54,12 +54,32 @@ export function retainProtocolEvents(
   limit: number,
 ): PreviewProtocolEvent[] {
   if (events.length <= limit) return events;
-  const anchors = events.filter(isProtocolEventAnchor).slice(-Math.min(24, limit));
-  const anchorIds = new Set(anchors.map((event) => event.id));
-  const recent = events
-    .filter((event) => !anchorIds.has(event.id))
-    .slice(-(limit - anchors.length));
-  return [...anchors, ...recent].sort((left, right) => left.id - right.id);
+  const maxAnchors = Math.min(24, limit);
+  const allAnchors: PreviewProtocolEvent[] = [];
+  const allNonAnchors: PreviewProtocolEvent[] = [];
+  for (const event of events) {
+    if (isProtocolEventAnchor(event)) allAnchors.push(event);
+    else allNonAnchors.push(event);
+  }
+  const anchors = allAnchors.length > maxAnchors
+    ? allAnchors.slice(allAnchors.length - maxAnchors)
+    : allAnchors;
+  const recentCap = Math.max(0, limit - anchors.length);
+  const recent = allNonAnchors.length > recentCap
+    ? allNonAnchors.slice(allNonAnchors.length - recentCap)
+    : allNonAnchors;
+  // Both slices preserve the monotonic `id` order of `events`; merge in O(L)
+  // without sorting unless input ids were out of order.
+  const merged: PreviewProtocolEvent[] = new Array(anchors.length + recent.length);
+  let i = 0;
+  let j = 0;
+  let k = 0;
+  while (i < anchors.length && j < recent.length) {
+    merged[k++] = anchors[i]!.id <= recent[j]!.id ? anchors[i++]! : recent[j++]!;
+  }
+  while (i < anchors.length) merged[k++] = anchors[i++]!;
+  while (j < recent.length) merged[k++] = recent[j++]!;
+  return merged;
 }
 
 export function protocolEventType(payload: unknown): string {

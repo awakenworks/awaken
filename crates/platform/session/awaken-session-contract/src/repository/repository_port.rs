@@ -79,6 +79,29 @@ pub trait SessionRepositoryReads: Send + Sync {
     async fn get(&self, session_id: &SessionId)
     -> Result<PersistedSession, SessionRepositoryError>;
 
+    /// Shared immutable view of `session_id`, avoiding a deep `PersistedSession`
+    /// clone when the backing store hits its verified decode cache.
+    async fn get_shared(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<std::sync::Arc<PersistedSession>, SessionRepositoryError>;
+
+    /// Single-query `(owner_scope, shared_root)` read for projection refreshes
+    /// and read-only admission checks, avoiding a second round-trip for `owner`.
+    async fn get_shared_with_owner(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<(String, std::sync::Arc<PersistedSession>), SessionRepositoryError>;
+
+    /// Current durable revision of `session_id` without loading or decoding its
+    /// aggregate payload. Used by read-only projection source fences.
+    async fn revision(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<awaken_session_types::SessionRevision, SessionRepositoryError> {
+        self.get_shared(session_id).await.map(|root| root.revision)
+    }
+
     /// Revision and Environment from one root snapshot for the admission
     /// projection fence. It grants no authority to run continuation effects.
     async fn activity_environment(
@@ -91,8 +114,8 @@ pub trait SessionRepositoryReads: Send + Sync {
         ),
         SessionRepositoryError,
     > {
-        let root = self.get(session_id).await?;
-        Ok((root.revision, root.environment))
+        let root = self.get_shared(session_id).await?;
+        Ok((root.revision, root.environment.clone()))
     }
 
     /// Current owner and activity membership for a settlement. The view can
@@ -101,9 +124,8 @@ pub trait SessionRepositoryReads: Send + Sync {
         &self,
         session_id: &SessionId,
     ) -> Result<(String, crate::SessionActivityBoundary), SessionRepositoryError> {
-        let owner = self.owner(session_id).await?;
-        let root = self.get(session_id).await?;
-        Ok((owner, (&root).into()))
+        let (owner, root) = self.get_shared_with_owner(session_id).await?;
+        Ok((owner, root.as_ref().into()))
     }
 
     /// A positive proof of the exact retained named activity and the current

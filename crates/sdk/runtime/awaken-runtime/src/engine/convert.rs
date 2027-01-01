@@ -250,41 +250,53 @@ pub(crate) fn apply_context_policy(
 /// reused provider call id in a later conversational round therefore cannot
 /// borrow an earlier result. Incomplete calls/results are removed from the
 /// request view only; committed transcript truth remains untouched (G13).
-fn retain_complete_tool_rounds(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
-    use std::collections::BTreeSet;
+fn retain_complete_tool_rounds(mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    use std::collections::HashSet;
 
     let mut output = Vec::with_capacity(messages.len());
     let mut index = 0;
     while index < messages.len() {
-        let message = &messages[index];
-        if message.role == Role::Tool {
+        let role = messages[index].role;
+        if role == Role::Tool {
             // An orphan result (including one exposed by KeepLast) is never sent
             // to a provider.
             index += 1;
             continue;
         }
-        if message.role != Role::Assistant {
-            output.push(message.clone());
+        if role != Role::Assistant {
+            output.push(std::mem::replace(
+                &mut messages[index],
+                ChatMessage {
+                    role: Role::System,
+                    content: Vec::new(),
+                },
+            ));
             index += 1;
             continue;
         }
 
-        let call_ids = message
+        let call_ids = messages[index]
             .content
             .iter()
             .filter_map(|block| match block {
                 ContentBlock::ToolUse { id, .. } => Some(id.clone()),
                 _ => None,
             })
-            .collect::<BTreeSet<_>>();
+            .collect::<HashSet<_>>();
         if call_ids.is_empty() {
-            output.push(message.clone());
+            output.push(std::mem::replace(
+                &mut messages[index],
+                ChatMessage {
+                    role: Role::System,
+                    content: Vec::new(),
+                },
+            ));
             index += 1;
             continue;
         }
 
         let mut end = index + 1;
-        let mut result_ids = BTreeSet::new();
+        let mut result_ids = HashSet::new();
         while end < messages.len() && matches!(messages[end].role, Role::System | Role::Tool) {
             if messages[end].role == Role::Tool {
                 for block in &messages[end].content {
@@ -298,7 +310,13 @@ fn retain_complete_tool_rounds(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
             end += 1;
         }
 
-        let mut assistant = message.clone();
+        let mut assistant = std::mem::replace(
+            &mut messages[index],
+            ChatMessage {
+                role: Role::System,
+                content: Vec::new(),
+            },
+        );
         assistant.content.retain(
             |block| !matches!(block, ContentBlock::ToolUse { id, .. } if !result_ids.contains(id)),
         );
@@ -306,13 +324,19 @@ fn retain_complete_tool_rounds(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
             output.push(assistant);
         }
 
-        let mut emitted = BTreeSet::new();
-        for result_message in &messages[index + 1..end] {
+        let mut emitted = HashSet::new();
+        for msg in &mut messages[index + 1..end] {
+            let mut result_message = std::mem::replace(
+                msg,
+                ChatMessage {
+                    role: Role::System,
+                    content: Vec::new(),
+                },
+            );
             if result_message.role == Role::System {
-                output.push(result_message.clone());
+                output.push(result_message);
                 continue;
             }
-            let mut result_message = result_message.clone();
             result_message.content.retain(|block| match block {
                 ContentBlock::ToolResult { tool_use_id, .. } => {
                     call_ids.contains(tool_use_id)
@@ -389,14 +413,24 @@ fn escape_xml_attr(value: &str) -> String {
 /// `</untrusted_external_data` inside untrusted text so payloads cannot spoof a
 /// closing tag while keeping bytes 100% identical across turns (Prompt Cache safe).
 fn neutralize_envelope_tags(raw: &str) -> String {
+    const OPEN_PAT: &[u8] = b"<untrusted_external_data";
+    const CLOSE_PAT: &[u8] = b"</untrusted_external_data";
+    let bytes = raw.as_bytes();
+    // Fast path: scan for `<` without allocating a lowercased copy of `raw`.
+    let has_tag = bytes.iter().enumerate().any(|(i, &b)| {
+        b == b'<'
+            && ((bytes.len() - i >= OPEN_PAT.len()
+                && bytes[i..i + OPEN_PAT.len()].eq_ignore_ascii_case(OPEN_PAT))
+                || (bytes.len() - i >= CLOSE_PAT.len()
+                    && bytes[i..i + CLOSE_PAT.len()].eq_ignore_ascii_case(CLOSE_PAT)))
+    });
+    if !has_tag {
+        return raw.to_string();
+    }
     let lower = raw.to_ascii_lowercase();
     let open_pat = "<untrusted_external_data";
     let close_pat = "</untrusted_external_data";
-    if !lower.contains(open_pat) && !lower.contains(close_pat) {
-        return raw.to_string();
-    }
     let mut out = String::with_capacity(raw.len() + 16);
-    let bytes = raw.as_bytes();
     let lower_bytes = lower.as_bytes();
     let mut i = 0;
     while i < bytes.len() {

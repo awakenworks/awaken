@@ -40,8 +40,9 @@ function columns(m: SmMachine, states: string[]): Map<string, number> {
   const col = new Map<string, number>();
   const queue: string[] = [m.initial];
   col.set(m.initial, 0);
-  while (queue.length) {
-    const u = queue.shift()!;
+  let head = 0;
+  while (head < queue.length) {
+    const u = queue[head++]!;
     for (const v of adj.get(u) ?? []) {
       if (!col.has(v)) {
         col.set(v, (col.get(u) ?? 0) + 1);

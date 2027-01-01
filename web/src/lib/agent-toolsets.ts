@@ -181,9 +181,10 @@ export function mcpIntegrationStatus(config: AgentConfig) {
     ? server.command.trim().length === 0
     : server.url.trim().length === 0);
   const policyNames = config.tools.filter(isMcpToolset).map((toolset) => toolset.mcp_server_name);
-  const uniquePolicies = new Set(policyNames).size === policyNames.length;
+  const policyNameSet = new Set(policyNames);
+  const uniquePolicies = policyNameSet.size === policyNames.length;
   const paired = policyNames.length === names.length && uniquePolicies
-    && names.every((name) => policyNames.includes(name));
+    && names.every((name) => policyNameSet.has(name));
   const legacyPermission = Object.hasOwn(config.plugin_config ?? {}, "permission");
   return {
     valid: namesValid && targetsValid && paired && !legacyPermission,
@@ -203,12 +204,6 @@ export function controlledModificationMemberNames(
   return members
     .filter((member) => member.controlled_modification)
     .map((member) => member.name);
-}
-
-function effectiveEnabled(toolset: AgentManagedToolset, member: string): boolean {
-  return toolset.configs?.find((config) => config.name === member)?.enabled
-    ?? toolset.default_config?.enabled
-    ?? true;
 }
 
 function effectivePermission(
@@ -266,17 +261,33 @@ export function selectedAgentToolIds(
 ): string[] {
   const memberNames = members.map((member) => member.name);
   const memberSet = new Set(memberNames);
-  const exact = tools.filter((tool): tool is string => typeof tool === "string");
-  const selected = new Set(exact.filter((id) => memberSet.has(id)));
-  for (const toolset of tools.filter(isAgentToolset)) {
-    for (const member of memberNames) {
-      if (effectiveEnabled(toolset, member)) selected.add(member);
+  const selected = new Set<string>();
+  const extraExact: string[] = [];
+  const seenExtra = new Set<string>();
+  for (const tool of tools) {
+    if (typeof tool === "string") {
+      if (memberSet.has(tool)) selected.add(tool);
+      else if (!seenExtra.has(tool)) {
+        seenExtra.add(tool);
+        extraExact.push(tool);
+      }
+    } else if (isAgentToolset(tool)) {
+      const defaultEnabled = tool.default_config?.enabled ?? true;
+      const overrides = tool.configs?.length
+        ? new Map(tool.configs.map((cfg) => [cfg.name, cfg.enabled]))
+        : undefined;
+      for (const member of memberNames) {
+        const enabled = overrides?.get(member) ?? defaultEnabled;
+        if (enabled) selected.add(member);
+      }
     }
   }
-  return [
-    ...memberNames.filter((member) => selected.has(member)),
-    ...exact.filter((id, index) => !memberSet.has(id) && exact.indexOf(id) === index),
-  ];
+  const out: string[] = [];
+  for (const member of memberNames) {
+    if (selected.has(member)) out.push(member);
+  }
+  for (const id of extraExact) out.push(id);
+  return out;
 }
 
 function canonicalAgentToolset(
@@ -331,10 +342,16 @@ export function withSelectedAgentTools(
   advertisedDefaultPermission: AgentToolPermissionPolicy,
 ): AgentTool[] {
   const memberSet = new Set(members.map((member) => member.name));
-  const selected = new Set(selectedIds.filter((id) => memberSet.has(id)));
-  const exact = selectedIds.filter(
-    (id, index) => !memberSet.has(id) && selectedIds.indexOf(id) === index,
-  );
+  const selected = new Set<string>();
+  const exact: string[] = [];
+  const seenExact = new Set<string>();
+  for (const id of selectedIds) {
+    if (memberSet.has(id)) selected.add(id);
+    else if (!seenExact.has(id)) {
+      seenExact.add(id);
+      exact.push(id);
+    }
+  }
   const previous = tools.find(isAgentToolset);
   const nonAgentObjects = tools.filter(
     (tool): tool is Exclude<AgentTool, string | AgentManagedToolset> =>

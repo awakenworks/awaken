@@ -20,13 +20,26 @@ use awaken_provisioning_contract::BlobSource;
 
 type Key = (String, String);
 
+#[derive(Debug)]
+struct LruNode {
+    key: Key,
+    value: Arc<[u8]>,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
 /// The shared LRU store; multiple per-workspace caches can point at one instance so a
 /// fleet shares a single bounded cache while staying tenant-isolated by key.
+/// Backed by a safe slab doubly-linked list + HashMap for strict O(1) get/insert/evict.
 #[derive(Debug)]
 pub struct BlobLru {
-    map: HashMap<Key, Vec<u8>>,
-    /// LRU order, oldest first.
-    order: Vec<Key>,
+    index: HashMap<Key, usize>,
+    nodes: Vec<Option<LruNode>>,
+    free: Vec<usize>,
+    /// Oldest (least-recently-used) node index.
+    head: Option<usize>,
+    /// Newest (most-recently-used) node index.
+    tail: Option<usize>,
     capacity: usize,
 }
 
@@ -35,37 +48,92 @@ impl BlobLru {
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         Self {
-            map: HashMap::new(),
-            order: Vec::new(),
+            index: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
             capacity: capacity.max(1),
         }
     }
 
-    fn touch(&mut self, key: &Key) {
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            let k = self.order.remove(pos);
-            self.order.push(k); // move to newest
+    fn detach(&mut self, idx: usize) {
+        let (prev, next) = {
+            let node = self.nodes[idx].as_ref().expect("live LRU node");
+            (node.prev, node.next)
+        };
+        match prev {
+            Some(p) => self.nodes[p].as_mut().expect("prev node").next = next,
+            None => self.head = next,
         }
+        match next {
+            Some(n) => self.nodes[n].as_mut().expect("next node").prev = prev,
+            None => self.tail = prev,
+        }
+        let node = self.nodes[idx].as_mut().expect("live LRU node");
+        node.prev = None;
+        node.next = None;
     }
 
-    fn get(&mut self, key: &Key) -> Option<Vec<u8>> {
-        let hit = self.map.get(key).cloned();
-        if hit.is_some() {
-            self.touch(key);
-        }
-        hit
-    }
-
-    fn insert(&mut self, key: Key, bytes: Vec<u8>) {
-        if self.map.insert(key.clone(), bytes).is_none() {
-            self.order.push(key);
+    fn push_tail(&mut self, idx: usize) {
+        let old_tail = self.tail;
+        if let Some(t) = old_tail {
+            self.nodes[t].as_mut().expect("tail node").next = Some(idx);
         } else {
-            self.touch(&key);
+            self.head = Some(idx);
         }
-        while self.order.len() > self.capacity {
-            let oldest = self.order.remove(0);
-            self.map.remove(&oldest);
+        let node = self.nodes[idx].as_mut().expect("live LRU node");
+        node.prev = old_tail;
+        node.next = None;
+        self.tail = Some(idx);
+    }
+
+    fn move_to_tail(&mut self, idx: usize) {
+        if self.tail == Some(idx) {
+            return;
         }
+        self.detach(idx);
+        self.push_tail(idx);
+    }
+
+    fn get(&mut self, key: &Key) -> Option<Arc<[u8]>> {
+        let &idx = self.index.get(key)?;
+        self.move_to_tail(idx);
+        Some(Arc::clone(&self.nodes[idx].as_ref()?.value))
+    }
+
+    fn insert(&mut self, key: Key, bytes: Arc<[u8]>) {
+        if let Some(&idx) = self.index.get(&key) {
+            self.nodes[idx].as_mut().expect("live LRU node").value = bytes;
+            self.move_to_tail(idx);
+            return;
+        }
+        while self.index.len() >= self.capacity {
+            let Some(oldest_idx) = self.head else {
+                break;
+            };
+            self.detach(oldest_idx);
+            if let Some(evicted) = self.nodes[oldest_idx].take() {
+                self.index.remove(&evicted.key);
+                self.free.push(oldest_idx);
+            }
+        }
+        let node = LruNode {
+            key: key.clone(),
+            value: bytes,
+            prev: None,
+            next: None,
+        };
+        let idx = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = Some(node);
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            slot
+        };
+        self.push_tail(idx);
+        self.index.insert(key, idx);
     }
 }
 
@@ -104,18 +172,32 @@ impl WorkspaceBlobCache {
             lru,
         }
     }
+    /// Fetch the blob as a shared `Arc<[u8]>` without copying cached bytes.
+    pub async fn get_shared(&self, id: &str) -> Option<Arc<[u8]>> {
+        let key = (self.workspace_id.clone(), id.to_string());
+        if let Some(shared) = self.lru.lock().get(&key) {
+            return Some(shared);
+        }
+        // Miss: fetch from the backing store and cache under the tenant-scoped key.
+        let bytes = self.inner.get(id).await?;
+        let shared: Arc<[u8]> = Arc::from(bytes);
+        self.lru.lock().insert(key, Arc::clone(&shared));
+        Some(shared)
+    }
 }
 
 #[async_trait]
 impl BlobSource for WorkspaceBlobCache {
     async fn get(&self, id: &str) -> Option<Vec<u8>> {
         let key = (self.workspace_id.clone(), id.to_string());
-        if let Some(bytes) = self.lru.lock().get(&key) {
-            return Some(bytes);
+        if let Some(shared) = self.lru.lock().get(&key) {
+            // Clone outside the mutex lock to minimize contention.
+            return Some(shared.as_ref().to_vec());
         }
         // Miss: fetch from the backing store and cache under the tenant-scoped key.
         let bytes = self.inner.get(id).await?;
-        self.lru.lock().insert(key, bytes.clone());
+        let shared: Arc<[u8]> = Arc::from(bytes.as_slice());
+        self.lru.lock().insert(key, shared);
         Some(bytes)
     }
 }

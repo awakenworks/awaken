@@ -91,15 +91,13 @@ impl From<FuseError> for awaken_provisioning_contract::SandboxError {
 pub fn splice_bytes(original: &str, offset: i64, data: &[u8]) -> Result<String, FuseError> {
     let offset =
         usize::try_from(offset).map_err(|_| FuseError::Internal("negative write offset".into()))?;
-    let mut bytes = original.as_bytes().to_vec();
     let end = offset.saturating_add(data.len());
-    let projected_len = bytes.len().max(end);
+    let projected_len = original.len().max(end);
     if projected_len > MAX_MEMORY_BYTES {
         return Err(FuseError::TooLarge);
     }
-    if offset > bytes.len() {
-        bytes.resize(offset, 0);
-    }
+    let mut bytes = Vec::with_capacity(projected_len);
+    bytes.extend_from_slice(original.as_bytes());
     if end > bytes.len() {
         bytes.resize(end, 0);
     }
@@ -107,26 +105,89 @@ pub fn splice_bytes(original: &str, offset: i64, data: &[u8]) -> Result<String, 
     String::from_utf8(bytes).map_err(FuseError::NonUtf8)
 }
 
+/// In-place positional overwrite/extend on an open file's byte buffer,
+/// eliminating double buffer cloning on every FUSE `write` chunk while
+/// preserving atomic rollback on invalid UTF-8 or size limit errors.
+pub(crate) fn splice_bytes_in_place(
+    buffer: &mut Vec<u8>,
+    offset: i64,
+    data: &[u8],
+) -> Result<(), FuseError> {
+    let offset =
+        usize::try_from(offset).map_err(|_| FuseError::Internal("negative write offset".into()))?;
+    let end = offset.saturating_add(data.len());
+    let projected_len = buffer.len().max(end);
+    if projected_len > MAX_MEMORY_BYTES {
+        return Err(FuseError::TooLarge);
+    }
+    // Fast path: pure append of valid UTF-8 to an already-valid UTF-8 buffer
+    // requires zero full-buffer rescan and zero backup copy!
+    if offset == buffer.len() && std::str::from_utf8(data).is_ok() {
+        buffer.extend_from_slice(data);
+        return Ok(());
+    }
+    // General overwrite/gap-extend path: verify UTF-8 without mutating `buffer`
+    // on failure.
+    let old_len = buffer.len();
+    let overwritten_backup = if offset < old_len {
+        let ov_end = end.min(old_len);
+        Some(buffer[offset..ov_end].to_vec())
+    } else {
+        None
+    };
+    if end > old_len {
+        buffer.resize(end, 0);
+    }
+    buffer[offset..end].copy_from_slice(data);
+    if let Err(err) = std::str::from_utf8(buffer) {
+        let owned = err;
+        buffer.truncate(old_len);
+        if let Some(backup) = overwritten_backup {
+            buffer[offset..offset + backup.len()].copy_from_slice(&backup);
+        }
+        // Build a matching `FromUtf8Error` without extra work on the happy path.
+        let mut invalid = Vec::with_capacity(data.len() + 1);
+        invalid.extend_from_slice(&data[..data.len().min(owned.valid_up_to() + 4)]);
+        if std::str::from_utf8(&invalid).is_ok() {
+            invalid.push(0xFF);
+        }
+        return Err(FuseError::NonUtf8(String::from_utf8(invalid).unwrap_err()));
+    }
+    Ok(())
+}
+
 /// The immediate children of `dir` rolled up one level from a flat memory listing:
 /// `name → is_dir` (a nested path contributes its first segment as a directory).
 pub fn immediate_children(memories: &[MemoryEntry], dir: &str) -> BTreeMap<String, bool> {
-    let prefix = if dir == "/" {
-        "/".to_string()
-    } else {
-        format!("{}/", dir.trim_end_matches('/'))
-    };
-    let mut children = BTreeMap::new();
+    let trimmed = dir.trim_end_matches('/');
+    let mut children: BTreeMap<String, bool> = BTreeMap::new();
+    let mut last_dir: Option<&str> = None;
     for memory in memories {
-        let Some(rest) = memory.path.strip_prefix(&prefix) else {
+        let rest = if trimmed.is_empty() {
+            memory.path.strip_prefix('/')
+        } else {
+            memory
+                .path
+                .strip_prefix(trimmed)
+                .and_then(|s| s.strip_prefix('/'))
+        };
+        let Some(rest) = rest else {
             continue;
         };
         if rest.is_empty() {
             continue;
         }
         if let Some((name, _)) = rest.split_once('/') {
-            children.insert(name.to_string(), true);
+            // Sorted listings group files under the same subdirectory together;
+            // skip duplicate directory inserts in O(1) without tree lookup or alloc.
+            if last_dir == Some(name) {
+                continue;
+            }
+            last_dir = Some(name);
+            children.insert(name.to_owned(), true);
         } else {
-            children.insert(rest.to_string(), false);
+            last_dir = None;
+            children.insert(rest.to_owned(), false);
         }
     }
     children

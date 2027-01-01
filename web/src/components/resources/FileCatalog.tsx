@@ -32,17 +32,31 @@ interface FileTreeRow {
   file?: FileArtifact;
 }
 
+const FILE_PATH_COLLATOR = new Intl.Collator();
+
 export function fileTreeRows(files: readonly FileArtifact[]): FileTreeRow[] {
-  const directories = new Set<string>();
-  const paths = files.map((file) => ({ file, path: file.filename.replace(/^\/+/, "") }));
-  for (const { path } of paths) {
+  const directories = new Map<string, number>();
+  const rows: FileTreeRow[] = [];
+  for (const file of files) {
+    const path = file.filename.replace(/^\/+/, "");
     const parts = path.split("/").filter(Boolean);
-    for (let index = 1; index < parts.length; index += 1) directories.add(parts.slice(0, index).join("/"));
+    let prefix = "";
+    for (let index = 0; index < parts.length - 1; index += 1) {
+      prefix = index === 0 ? parts[index]! : `${prefix}/${parts[index]!}`;
+      if (!directories.has(prefix)) directories.set(prefix, index);
+    }
+    rows.push({
+      key: file.id,
+      path,
+      depth: Math.max(0, parts.length - 1),
+      directory: false,
+      file,
+    });
   }
-  return [
-    ...Array.from(directories, (path) => ({ key: `dir:${path}`, path, depth: path.split("/").length - 1, directory: true })),
-    ...paths.map(({ file, path }) => ({ key: file.id, path, depth: Math.max(0, path.split("/").length - 1), directory: false, file })),
-  ].sort((left, right) => left.path.localeCompare(right.path));
+  for (const [path, depth] of directories) {
+    rows.push({ key: `dir:${path}`, path, depth, directory: true });
+  }
+  return rows.sort((left, right) => FILE_PATH_COLLATOR.compare(left.path, right.path));
 }
 
 export function filesForPurpose(files: readonly FileArtifact[], purpose: "input" | "artifact") {
@@ -144,7 +158,7 @@ export default function FileCatalog({ purpose }: { purpose: "input" | "artifact"
       : []),
   ];
 
-  const rows = filesForPurpose(files.data ?? [], purpose);
+  const rows = useMemo(() => filesForPurpose(files.data ?? [], purpose), [files.data, purpose]);
   const tree = useMemo(() => fileTreeRows(rows), [rows]);
   return (
     <>

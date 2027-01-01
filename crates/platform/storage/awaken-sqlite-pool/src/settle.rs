@@ -43,11 +43,16 @@ enum Count {
 
 impl Files {
     fn add(&self, file: &Path, count: Count) {
-        let mut counts = self.counts.lock();
-        let entry = counts.entry(file.to_path_buf()).or_default();
-        match count {
-            Count::Live => entry.live += 1,
-            Count::Connected => entry.connected += 1,
+        {
+            let mut counts = self.counts.lock();
+            let entry = counts.entry(file.to_path_buf()).or_default();
+            match count {
+                Count::Live => entry.live += 1,
+                Count::Connected => entry.connected += 1,
+            }
+        }
+        if matches!(count, Count::Live) {
+            self.changed.notify_waiters();
         }
     }
 

@@ -23,6 +23,8 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
+pub use mimalloc::MiMalloc;
+
 pub mod release_admission;
 
 /// Run a service future on the canonical Awaken process runtime.

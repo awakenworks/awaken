@@ -238,6 +238,8 @@ proptest = "1"
 # multi-host TCP network simulation (MIT) for L1/L2 concurrency & fault testing.
 fail = "0.5.1"
 turmoil = "0.7.2"
+# High-throughput thread-local global allocator for process executables.
+mimalloc = { version = "0.1", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

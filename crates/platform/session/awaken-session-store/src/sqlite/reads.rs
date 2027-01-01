@@ -5,7 +5,7 @@
 use super::{
     EncodedSessionRow, PersistedSession, ScopedPersistedSession, SessionRepositoryError,
     SessionRepositoryReads, SessionScan, SqliteManagedSessionRepository, corrupt, decode,
-    referenced_mcp_credential_source_ids, storage,
+    decode_shared, referenced_mcp_credential_source_ids, storage,
 };
 
 #[async_trait::async_trait]
@@ -37,6 +37,13 @@ impl SessionRepositoryReads for SqliteManagedSessionRepository {
         &self,
         session_id: &awaken_session_types::SessionId,
     ) -> Result<PersistedSession, SessionRepositoryError> {
+        self.get_shared(session_id).await.map(|arc| (*arc).clone())
+    }
+
+    async fn get_shared(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+    ) -> Result<std::sync::Arc<PersistedSession>, SessionRepositoryError> {
         let raw = sqlx::query_as::<_, (String, i64)>(
             "SELECT aggregate_json, revision
                      FROM managed_session WHERE session_id = ?1",
@@ -48,11 +55,51 @@ impl SessionRepositoryReads for SqliteManagedSessionRepository {
         let Some((aggregate_json, revision)) = raw else {
             return Err(SessionRepositoryError::NotFound);
         };
-        decode(EncodedSessionRow {
+        decode_shared(EncodedSessionRow {
             aggregate_json,
             revision,
         })
         .map_err(corrupt)
+    }
+
+    async fn get_shared_with_owner(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+    ) -> Result<(String, std::sync::Arc<PersistedSession>), SessionRepositoryError> {
+        let raw = sqlx::query_as::<_, (String, String, i64)>(
+            "SELECT scope_id, aggregate_json, revision
+                     FROM managed_session WHERE session_id = ?1",
+        )
+        .bind(session_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage)?;
+        let Some((owner_scope, aggregate_json, revision)) = raw else {
+            return Err(SessionRepositoryError::NotFound);
+        };
+        let session = decode_shared(EncodedSessionRow {
+            aggregate_json,
+            revision,
+        })
+        .map_err(corrupt)?;
+        Ok((owner_scope, session))
+    }
+
+    async fn revision(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+    ) -> Result<awaken_session_types::SessionRevision, SessionRepositoryError> {
+        let revision = sqlx::query_scalar::<_, i64>(
+            "SELECT revision FROM managed_session WHERE session_id = ?1",
+        )
+        .bind(session_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage)?
+        .ok_or(SessionRepositoryError::NotFound)?;
+        let revision =
+            u64::try_from(revision).map_err(|_| corrupt("negative managed Session revision"))?;
+        Ok(awaken_session_types::SessionRevision(revision))
     }
 
     async fn owner(

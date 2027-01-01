@@ -36,8 +36,20 @@ pub(crate) const MAX_BACKLOG_BYTES: usize = 1 << 20;
 
 #[derive(Default)]
 pub(crate) struct PreviewBacklogs {
-    threads: HashMap<String, Backlog>,
-    clock: u64,
+    index: HashMap<String, usize>,
+    nodes: Vec<Option<BacklogNode>>,
+    free: Vec<usize>,
+    /// Least recently touched Thread node.
+    head: Option<usize>,
+    /// Most recently touched Thread node.
+    tail: Option<usize>,
+}
+
+struct BacklogNode {
+    thread: String,
+    backlog: Backlog,
+    prev: Option<usize>,
+    next: Option<usize>,
 }
 
 struct Backlog {
@@ -48,10 +60,56 @@ struct Backlog {
     entries: Vec<ThreadLiveObservation>,
     bytes: usize,
     overflowed: bool,
-    touched: u64,
 }
 
 impl PreviewBacklogs {
+    fn detach(&mut self, idx: usize) {
+        let (prev, next) = {
+            let node = self.nodes[idx].as_ref().expect("live backlog node");
+            (node.prev, node.next)
+        };
+        match prev {
+            Some(p) => self.nodes[p].as_mut().expect("prev node").next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.nodes[n].as_mut().expect("next node").prev = prev,
+            None => self.tail = prev,
+        }
+        let node = self.nodes[idx].as_mut().expect("live backlog node");
+        node.prev = None;
+        node.next = None;
+    }
+
+    fn push_tail(&mut self, idx: usize) {
+        let old_tail = self.tail;
+        if let Some(t) = old_tail {
+            self.nodes[t].as_mut().expect("tail node").next = Some(idx);
+        } else {
+            self.head = Some(idx);
+        }
+        let node = self.nodes[idx].as_mut().expect("live backlog node");
+        node.prev = old_tail;
+        node.next = None;
+        self.tail = Some(idx);
+    }
+
+    fn move_to_tail(&mut self, idx: usize) {
+        if self.tail == Some(idx) {
+            return;
+        }
+        self.detach(idx);
+        self.push_tail(idx);
+    }
+
+    fn remove_thread(&mut self, thread: &str) {
+        if let Some(idx) = self.index.remove(thread) {
+            self.detach(idx);
+            self.nodes[idx] = None;
+            self.free.push(idx);
+        }
+    }
+
     /// Apply one publication for `thread` (rules B1–B7).
     pub(crate) fn record(&mut self, thread: &str, event: &ThreadEvent) {
         match event {
@@ -64,7 +122,7 @@ impl PreviewBacklogs {
             ),
             ThreadEvent::ClaimedLive(live) => self.append(thread, live.clone()),
             ThreadEvent::Committed(_) | ThreadEvent::StepEnded { .. } => {
-                self.threads.remove(thread);
+                self.remove_thread(thread);
             }
             ThreadEvent::AgentLaunch { .. } => {}
         }
@@ -72,11 +130,17 @@ impl PreviewBacklogs {
 
     /// The retained preview, in publication order; empty after overflow.
     pub(crate) fn snapshot(&self, thread: &str) -> Vec<ThreadLiveObservation> {
-        self.threads
-            .get(thread)
-            .filter(|backlog| !backlog.overflowed)
-            .map(|backlog| backlog.entries.clone())
-            .unwrap_or_default()
+        let Some(&idx) = self.index.get(thread) else {
+            return Vec::new();
+        };
+        let Some(node) = self.nodes[idx].as_ref() else {
+            return Vec::new();
+        };
+        if node.backlog.overflowed {
+            Vec::new()
+        } else {
+            node.backlog.entries.clone()
+        }
     }
 
     fn append(&mut self, thread: &str, live: ThreadLiveObservation) {
@@ -89,23 +153,39 @@ impl PreviewBacklogs {
         let size = delta_len(delta);
         let run_id = live.observation.event.run_id.0.as_str();
         let epoch = live.epoch;
-        self.clock += 1;
-        let clock = self.clock;
-        if !self.threads.contains_key(thread) && self.threads.len() >= MAX_BACKLOG_THREADS {
-            self.evict_oldest();
-        }
-        let backlog = self
-            .threads
-            .entry(thread.to_owned())
-            .or_insert_with(|| Backlog {
-                run_id: run_id.to_owned(),
-                step: response.step,
-                epoch,
-                entries: Vec::new(),
-                bytes: 0,
-                overflowed: false,
-                touched: clock,
-            });
+        let idx = if let Some(&existing_idx) = self.index.get(thread) {
+            existing_idx
+        } else {
+            if self.index.len() >= MAX_BACKLOG_THREADS {
+                self.evict_oldest();
+            }
+            let node = BacklogNode {
+                thread: thread.to_owned(),
+                backlog: Backlog {
+                    run_id: run_id.to_owned(),
+                    step: response.step,
+                    epoch,
+                    entries: Vec::new(),
+                    bytes: 0,
+                    overflowed: false,
+                },
+                prev: None,
+                next: None,
+            };
+            let new_idx = if let Some(slot) = self.free.pop() {
+                self.nodes[slot] = Some(node);
+                slot
+            } else {
+                let slot = self.nodes.len();
+                self.nodes.push(Some(node));
+                slot
+            };
+            self.push_tail(new_idx);
+            self.index.insert(thread.to_owned(), new_idx);
+            new_idx
+        };
+
+        let backlog = &mut self.nodes[idx].as_mut().expect("live backlog node").backlog;
         let same_run = backlog.run_id == run_id;
         if same_run && (response.step < backlog.step || epoch < backlog.epoch) {
             return;
@@ -118,39 +198,38 @@ impl PreviewBacklogs {
             backlog.bytes = 0;
             backlog.overflowed = false;
         }
-        backlog.touched = clock;
-        if backlog.overflowed {
-            return;
+        if !backlog.overflowed {
+            if backlog.bytes + size > MAX_BACKLOG_BYTES {
+                backlog.overflowed = true;
+                backlog.entries.clear();
+                backlog.bytes = 0;
+            } else {
+                backlog.bytes += size;
+                let merged = backlog
+                    .entries
+                    .last_mut()
+                    .is_some_and(|last| merge(last, &live));
+                if !merged {
+                    backlog.entries.push(live);
+                }
+            }
         }
-        if backlog.bytes + size > MAX_BACKLOG_BYTES {
-            backlog.overflowed = true;
-            backlog.entries.clear();
-            backlog.bytes = 0;
-            return;
-        }
-        backlog.bytes += size;
-        if let Some(last) = backlog.entries.last_mut()
-            && merge(last, &live)
-        {
-            return;
-        }
-        backlog.entries.push(live);
+        self.move_to_tail(idx);
     }
 
     fn evict_oldest(&mut self) {
-        if let Some(oldest) = self
-            .threads
-            .iter()
-            .min_by_key(|(_, backlog)| backlog.touched)
-            .map(|(thread, _)| thread.clone())
-        {
-            self.threads.remove(&oldest);
+        if let Some(oldest_idx) = self.head {
+            self.detach(oldest_idx);
+            if let Some(node) = self.nodes[oldest_idx].take() {
+                self.index.remove(&node.thread);
+                self.free.push(oldest_idx);
+            }
         }
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.threads.len()
+        self.index.len()
     }
 }
 

@@ -199,6 +199,11 @@ pub struct RenewRequest {
     pub lease_epoch: u64,
     #[serde(default)]
     pub identity: Option<WorkerIdentity>,
+    /// Optional long-poll duration (ms) for read-only early cancellation/loss
+    /// observation without extending the lease deadline. Absent or 0 performs
+    /// the standard immediate lease renewal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -380,6 +385,7 @@ mod tests {
             run_id: "run-renew".into(),
             lease_epoch: 7,
             identity: Some(WorkerIdentity::new("worker", "incarnation", 1)),
+            wait_ms: None,
         };
         let value = serde_json::to_value(&request).expect("R1 encode");
         assert_eq!(value["lease_epoch"], 7, "R1 exact epoch on wire");

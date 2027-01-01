@@ -640,6 +640,12 @@ impl RunRecoverySource for SqliteCommitCoordinator {
         use awaken_agent_contract::thread::read::recovery::{
             LoadedRunRecovery, ReusedRunRecovery, ThreadPrefixRef,
         };
+        if let Some(cached_prefix) = cached
+            && let Some(reused) =
+                try_reuse_recovery(&self.pool, thread_id, claimed_run_id, cached_prefix).await?
+        {
+            return Ok(LoadedRunRecovery::Reuse { reused });
+        }
         let snapshot = self.recovery_snapshot(thread_id, claimed_run_id).await?;
         // The timestamps are keyed by every commit of this Thread in the
         // same SQLite snapshot. The global store cursor includes other Threads.
@@ -677,6 +683,107 @@ impl RunRecoverySource for SqliteCommitCoordinator {
     }
 }
 
+/// Fast path for [`RunRecoverySource::load_recovery`] when the caller already
+/// holds a cached prefix. Verifies `(last_commit, thread_version)` in one
+/// indexed query and returns `ReusedRunRecovery` without reading or
+/// deserializing `runtime_message`, `runtime_state_command`, or `runtime_event`.
+async fn try_reuse_recovery(
+    pool: &EmbeddedPool,
+    thread_id: &ThreadId,
+    claimed_run_id: &RunId,
+    cached_prefix: awaken_agent_contract::thread::read::recovery::ThreadPrefixRef,
+) -> Result<Option<awaken_agent_contract::thread::read::recovery::ReusedRunRecovery>, RecoveryError>
+{
+    use awaken_agent_contract::thread::read::recovery::{ReusedRunRecovery, ThreadPrefixRef};
+    let mut tx = pool.begin_read().await.map_err(recovery_reject)?;
+    let (last_commit, thread_version): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(MAX(sequence), 0), COUNT(*) FROM runtime_commit WHERE thread_id = ?1",
+    )
+    .bind(&thread_id.0)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(recovery_reject)?;
+    let observed = ThreadPrefixRef {
+        last_commit: StoredU64::try_from(last_commit)
+            .map(StoredU64::domain_value)
+            .map_err(recovery_reject)?,
+        thread_version: StoredU64::try_from(thread_version)
+            .map(StoredU64::domain_value)
+            .map_err(recovery_reject)?,
+    };
+    if observed != cached_prefix {
+        return Ok(None);
+    }
+    let store_cursor: i64 =
+        sqlx::query_scalar("SELECT COALESCE(MAX(sequence), 0) FROM runtime_commit")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(recovery_reject)?;
+    let next_commit_ordinal: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM runtime_commit WHERE run_id = ?1")
+            .bind(&claimed_run_id.0)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(recovery_reject)?;
+    let waiting_rows = sqlx::query_as::<_, (String, String)>(
+        "SELECT waiting.run_id, waiting.ticket \
+         FROM runtime_waiting AS waiting \
+         WHERE waiting.run_id IN (SELECT run_id FROM runtime_commit WHERE thread_id = ?1) \
+         ORDER BY waiting.run_id",
+    )
+    .bind(&thread_id.0)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(recovery_reject)?;
+    let mut resume_tickets = Vec::with_capacity(waiting_rows.len());
+    if !waiting_rows.is_empty() {
+        let commit_rows = sqlx::query_as::<_, (String, String)>(
+            "SELECT run_id, phase FROM runtime_commit WHERE thread_id = ?1 ORDER BY sequence",
+        )
+        .bind(&thread_id.0)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(recovery_reject)?;
+        let (runs, _) = project_committed_run_records(
+            thread_id,
+            commit_rows.into_iter().map(|(run_id, state)| {
+                let state = serde_json::from_str::<RunState>(&state).map_err(recovery_reject)?;
+                Ok::<_, RecoveryError>((RunId(run_id), state))
+            }),
+        )?;
+        for (run_id, ticket) in waiting_rows {
+            let run_id = RunId(run_id);
+            let is_awaiting = runs
+                .iter()
+                .any(|run| run.id == run_id && matches!(run.state, RunState::Awaiting));
+            if !is_awaiting {
+                tracing::error!(
+                    awaken.run.id = %run_id.0,
+                    awaken.thread.id = %thread_id.0,
+                    "quarantining a stale waiting row whose Run is not Awaiting"
+                );
+                continue;
+            }
+            if let Some(ticket) = decode_resume_ticket(&run_id, thread_id, &ticket) {
+                resume_tickets.push(RunResumeTicket { run_id, ticket });
+            }
+        }
+    }
+    tx.commit().await.map_err(recovery_reject)?;
+    Ok(Some(ReusedRunRecovery {
+        prefix: observed,
+        thread_id: thread_id.clone(),
+        run_id: claimed_run_id.clone(),
+        store_cursor: StoredU64::try_from(store_cursor)
+            .map(StoredU64::domain_value)
+            .map_err(recovery_reject)?,
+        next_commit_ordinal: StoredU64::try_from(next_commit_ordinal)
+            .map(StoredU64::domain_value)
+            .map_err(recovery_reject)?,
+        resume_tickets,
+    }))
+}
+
 async fn read_recovery_snapshot(
     pool: &EmbeddedPool,
     thread_id: ThreadId,
@@ -688,12 +795,6 @@ async fn read_recovery_snapshot(
             .fetch_one(&mut *tx)
             .await
             .map_err(recovery_reject)?;
-    let thread_version: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM runtime_commit WHERE thread_id = ?1")
-            .bind(&thread_id.0)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(recovery_reject)?;
     let next_commit_ordinal: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM runtime_commit WHERE run_id = ?1")
             .bind(&claimed_run_id.0)
@@ -701,23 +802,32 @@ async fn read_recovery_snapshot(
             .await
             .map_err(recovery_reject)?;
 
-    let (runs, latest_run_id) = {
-        let rows = sqlx::query_as::<_, (String, String)>(
-            "SELECT run_id, phase FROM runtime_commit \
-                 WHERE thread_id = ?1 ORDER BY sequence",
-        )
-        .bind(&thread_id.0)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(recovery_reject)?;
-        project_committed_run_records(
-            &thread_id,
-            rows.into_iter().map(|(run_id, state)| {
+    // Single indexed scan of `runtime_commit` for this thread replaces three
+    // separate scans (COUNT, run_id/phase projection, and commit timestamps).
+    let commit_rows = sqlx::query_as::<_, (i64, String, String, i64)>(
+        "SELECT sequence, run_id, phase, \
+                CAST(strftime('%s', committed_at) AS INTEGER) * 1000 \
+                + CAST(substr(strftime('%f', committed_at), 4, 3) AS INTEGER) \
+         FROM runtime_commit WHERE thread_id = ?1 ORDER BY sequence",
+    )
+    .bind(&thread_id.0)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(recovery_reject)?;
+    let thread_version = i64::try_from(commit_rows.len()).map_err(recovery_reject)?;
+    let mut commit_timestamps = std::collections::BTreeMap::new();
+    let (runs, latest_run_id) = project_committed_run_records(
+        &thread_id,
+        commit_rows
+            .into_iter()
+            .map(|(sequence, run_id, state, committed_at)| {
+                let seq = u64::try_from(sequence).map_err(recovery_reject)?;
+                let ts = u64::try_from(committed_at).map_err(recovery_reject)?;
+                commit_timestamps.insert(seq, ts);
                 let state = serde_json::from_str::<RunState>(&state).map_err(recovery_reject)?;
                 Ok::<_, RecoveryError>((RunId(run_id), state))
             }),
-        )?
-    };
+    )?;
 
     let (message_commit_cursors, messages) =
         read_thread_json_rows_with_commit::<Message>(&mut tx, "message", &thread_id).await?;
@@ -738,6 +848,7 @@ async fn read_recovery_snapshot(
         .fetch_all(&mut *tx)
         .await
         .map_err(recovery_reject)?;
+        events.reserve(rows.len());
         for (sequence, run_id, kind, payload) in rows {
             events.push(EventRecord {
                 sequence: StoredU64::try_from(sequence)
@@ -779,19 +890,6 @@ async fn read_recovery_snapshot(
             }
         }
     }
-    let commit_timestamps = sqlx::query_as::<_, (i64, i64)>("SELECT sequence, CAST(strftime('%s', committed_at) AS INTEGER) * 1000 + CAST(substr(strftime('%f', committed_at), 4, 3) AS INTEGER) FROM runtime_commit WHERE thread_id = ?1 ORDER BY sequence")
-    .bind(&thread_id.0)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(recovery_reject)?
-    .into_iter()
-    .map(|(sequence, committed_at)| {
-        Ok((
-            u64::try_from(sequence).map_err(recovery_reject)?,
-            u64::try_from(committed_at).map_err(recovery_reject)?,
-        ))
-    })
-    .collect::<Result<std::collections::BTreeMap<_, _>, RecoveryError>>()?;
     tx.commit().await.map_err(recovery_reject)?;
     Ok(RunRecoverySnapshot {
         commit_timestamps,
@@ -840,8 +938,8 @@ where
         .fetch_all(&mut *tx)
         .await
         .map_err(recovery_reject)?;
-    let mut cursors = Vec::new();
-    let mut values = Vec::new();
+    let mut cursors = Vec::with_capacity(rows.len());
+    let mut values = Vec::with_capacity(rows.len());
     for (cursor, value) in rows {
         cursors.push(
             StoredU64::try_from(cursor)
@@ -1119,11 +1217,12 @@ async fn write_commit_rows(
     let thread_id = &commit.thread_id.0;
     let run_state = commit.run_state();
     let state_json = json(&run_state)?;
+    let next_seq = encode_authority(next)?;
 
     sqlx::query(
         "INSERT INTO runtime_commit (sequence, thread_id, run_id, phase) VALUES (?1,?2,?3,?4)",
     )
-    .bind(encode_authority(next)?)
+    .bind(next_seq)
     .bind(thread_id)
     .bind(run_id)
     .bind(&state_json)
@@ -1131,41 +1230,98 @@ async fn write_commit_rows(
     .await
     .map_err(reject)?;
 
-    for message in &commit.messages {
+    // Batch multi-row inserts to minimize cross-thread sqlx-sqlite flume/futex
+    // round-trips while keeping single-row commits on the prepared statement cache.
+    const SQLITE_BATCH_CHUNK: usize = 200;
+
+    if commit.messages.len() == 1 {
         sqlx::query(
             "INSERT INTO runtime_message (commit_sequence, thread_id, data) VALUES (?1,?2,?3)",
         )
-        .bind(encode_authority(next)?)
+        .bind(next_seq)
         .bind(thread_id)
-        .bind(json(message)?)
+        .bind(json(&commit.messages[0])?)
         .execute(&mut *tx)
         .await
         .map_err(reject)?;
+    } else if commit.messages.len() > 1 {
+        let mut encoded = Vec::with_capacity(commit.messages.len());
+        for message in &commit.messages {
+            encoded.push(json(message)?);
+        }
+        for chunk in encoded.chunks(SQLITE_BATCH_CHUNK) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "INSERT INTO runtime_message (commit_sequence, thread_id, data) ",
+            );
+            qb.push_values(chunk, |mut b, data| {
+                b.push_bind(next_seq).push_bind(thread_id).push_bind(data);
+            });
+            qb.build().execute(&mut *tx).await.map_err(reject)?;
+        }
     }
 
-    for command in &commit.state {
-        sqlx::query("INSERT INTO runtime_state_command (commit_sequence, thread_id, data) VALUES (?1,?2,?3)")
-        .bind(encode_authority(next)?)
+    if commit.state.len() == 1 {
+        sqlx::query(
+            "INSERT INTO runtime_state_command (commit_sequence, thread_id, data) VALUES (?1,?2,?3)",
+        )
+        .bind(next_seq)
         .bind(thread_id)
-        .bind(json(command)?)
+        .bind(json(&commit.state[0])?)
         .execute(&mut *tx)
         .await
         .map_err(reject)?;
+    } else if commit.state.len() > 1 {
+        let mut encoded = Vec::with_capacity(commit.state.len());
+        for command in &commit.state {
+            encoded.push(json(command)?);
+        }
+        for chunk in encoded.chunks(SQLITE_BATCH_CHUNK) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "INSERT INTO runtime_state_command (commit_sequence, thread_id, data) ",
+            );
+            qb.push_values(chunk, |mut b, data| {
+                b.push_bind(next_seq).push_bind(thread_id).push_bind(data);
+            });
+            qb.build().execute(&mut *tx).await.map_err(reject)?;
+        }
     }
 
-    for (offset, draft) in commit.events.iter().enumerate() {
-        let sequence = encode_run_lifecycle_cursor(next, offset)
+    if commit.events.len() == 1 {
+        let sequence = encode_run_lifecycle_cursor(next, 0)
             .map_err(|error| Error::Rejected(error.to_string()))?;
         sqlx::query(
             "INSERT INTO runtime_event (sequence, run_id, kind, payload) VALUES (?1,?2,?3,?4)",
         )
         .bind(encode_authority(sequence.0)?)
         .bind(run_id)
-        .bind(json(&draft.kind)?)
-        .bind(json(&draft.payload)?)
+        .bind(json(&commit.events[0].kind)?)
+        .bind(json(&commit.events[0].payload)?)
         .execute(&mut *tx)
         .await
         .map_err(reject)?;
+    } else if commit.events.len() > 1 {
+        let mut encoded = Vec::with_capacity(commit.events.len());
+        for (offset, draft) in commit.events.iter().enumerate() {
+            let sequence = encode_run_lifecycle_cursor(next, offset)
+                .map_err(|error| Error::Rejected(error.to_string()))?;
+            encoded.push((
+                encode_authority(sequence.0)?,
+                json(&draft.kind)?,
+                json(&draft.payload)?,
+            ));
+        }
+        for chunk in encoded.chunks(SQLITE_BATCH_CHUNK) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "INSERT INTO runtime_event (sequence, run_id, kind, payload) ",
+            );
+            qb.push_values(chunk, |mut b, (seq, kind, payload)| {
+                b.push_bind(*seq)
+                    .push_bind(run_id)
+                    .push_bind(kind)
+                    .push_bind(payload);
+            });
+            qb.build().execute(&mut *tx).await.map_err(reject)?;
+        }
     }
 
     sqlx::query(

@@ -139,7 +139,8 @@ impl ManagedState {
         record.event_times = orders
             .iter()
             .filter_map(|(id, order)| order.processed_at_unix_ms.map(|at| (id.clone(), at)))
-            .collect();
+            .collect::<HashMap<_, _>>()
+            .into();
 
         // Canonicalization is a disposable projection transaction: validate
         // every immutable anchor against a snapshot of the issued prefix, then
@@ -198,82 +199,231 @@ impl ManagedState {
             overlays.is_empty(),
             "every transient overlay has a durable anchor"
         );
+        // Single O(E) pass over `canonical` to summarize per-child timestamps
+        // without cloning every event for every child thread (was O(C * E) clones).
+        #[derive(Default)]
+        struct ChildTimeSummary {
+            created_ms: Option<u64>,
+            created_at: Option<String>,
+            terminated_ms: Option<u64>,
+            terminated_at: Option<String>,
+            last_durable_idx: Option<(usize, Option<u64>)>,
+            last_processed_idx: Option<(usize, String)>,
+        }
+        let mut child_summaries: HashMap<&str, ChildTimeSummary> =
+            HashMap::with_capacity(record.child_threads.len());
+        let mut last_broadcast_durable: Option<(usize, Option<u64>)> = None;
+        let mut last_broadcast_processed: Option<(usize, &str)> = None;
+
+        for (idx, event) in canonical.iter().enumerate() {
+            let is_durable = !is_transient_event_id(&event.id);
+            let event_ms = record.event_times.get(&event.id).copied();
+            match &event.kind {
+                OutboundKind::SessionThreadCreated {
+                    session_thread_id, ..
+                } => {
+                    let entry = child_summaries
+                        .entry(session_thread_id.as_str())
+                        .or_default();
+                    if entry.created_ms.is_none() {
+                        entry.created_ms = event_ms;
+                    }
+                    if entry.created_at.is_none()
+                        && let Some(at) = &event.processed_at
+                    {
+                        entry.created_at = Some(at.clone());
+                    }
+                }
+                OutboundKind::SessionThreadStatusTerminated {
+                    session_thread_id, ..
+                } => {
+                    let entry = child_summaries
+                        .entry(session_thread_id.as_str())
+                        .or_default();
+                    if entry.terminated_ms.is_none() {
+                        entry.terminated_ms = event_ms;
+                    }
+                    if entry.terminated_at.is_none()
+                        && let Some(at) = &event.processed_at
+                    {
+                        entry.terminated_at = Some(at.clone());
+                    }
+                }
+                _ => {}
+            }
+
+            let owner = record
+                .event_thread_owners
+                .get(&event.id)
+                .map(String::as_str);
+            let target_child: Option<&str> = if let Some(owner_thread) = owner {
+                Some(owner_thread)
+            } else {
+                match &event.kind {
+                    OutboundKind::SessionThreadStatusRunning {
+                        session_thread_id, ..
+                    }
+                    | OutboundKind::SessionThreadStatusIdle {
+                        session_thread_id, ..
+                    }
+                    | OutboundKind::SessionThreadStatusRescheduled {
+                        session_thread_id, ..
+                    }
+                    | OutboundKind::SessionThreadStatusTerminated {
+                        session_thread_id, ..
+                    } => Some(session_thread_id.as_str()),
+                    OutboundKind::UserInterrupt { session_thread_id } => {
+                        match session_thread_id.as_deref() {
+                            Some(target) => Some(target),
+                            None => {
+                                if is_durable {
+                                    last_broadcast_durable = Some((idx, event_ms));
+                                }
+                                if let Some(at) = event.processed_at.as_deref() {
+                                    last_broadcast_processed = Some((idx, at));
+                                }
+                                None
+                            }
+                        }
+                    }
+                    OutboundKind::UserToolConfirmation {
+                        session_thread_id: Some(target),
+                        ..
+                    }
+                    | OutboundKind::UserCustomToolResult {
+                        session_thread_id: Some(target),
+                        ..
+                    }
+                    | OutboundKind::UserToolResult {
+                        session_thread_id: Some(target),
+                        ..
+                    } => Some(target.as_str()),
+                    OutboundKind::AgentThreadMessageSent {
+                        to_session_thread_id,
+                        ..
+                    } => Some(to_session_thread_id.as_str()),
+                    OutboundKind::AgentThreadMessageReceived {
+                        from_session_thread_id,
+                        ..
+                    } => Some(from_session_thread_id.as_str()),
+                    _ => None,
+                }
+            };
+            if let Some(target) = target_child {
+                let entry = child_summaries.entry(target).or_default();
+                if is_durable {
+                    entry.last_durable_idx = Some((idx, event_ms));
+                }
+                if let Some(at) = &event.processed_at {
+                    entry.last_processed_idx = Some((idx, at.clone()));
+                }
+            }
+        }
+
         for child in &mut record.child_threads {
-            let visible = canonical
-                .iter()
-                .filter(|event| {
-                    Self::project_event_for_thread(
-                        &record.session.id,
-                        &child.id,
-                        (*event).clone(),
-                        record
-                            .event_thread_owners
-                            .get(&event.id)
-                            .map(String::as_str),
-                        false,
-                    )
-                    .is_some()
-                })
-                .collect::<Vec<_>>();
-            let times = visible
-                .iter()
-                .filter_map(|event| event.processed_at.as_ref())
-                .collect::<Vec<_>>();
-            let lifecycle_time = |created: bool| {
-                canonical.iter().find_map(|event| {
-                    let matches = match &event.kind {
-                        OutboundKind::SessionThreadCreated {
-                            session_thread_id, ..
-                        } => created && session_thread_id == &child.id,
-                        OutboundKind::SessionThreadStatusTerminated {
-                            session_thread_id, ..
-                        } => !created && session_thread_id == &child.id,
-                        _ => false,
-                    };
-                    matches
-                        .then(|| record.event_times.get(&event.id).copied())
-                        .flatten()
-                })
+            if child.id == record.session.id {
+                // Defensive fallback if a child ever aliases the primary id.
+                let visible = canonical
+                    .iter()
+                    .filter(|event| {
+                        Self::project_event_for_thread(
+                            &record.session.id,
+                            &child.id,
+                            (*event).clone(),
+                            record
+                                .event_thread_owners
+                                .get(&event.id)
+                                .map(String::as_str),
+                            false,
+                        )
+                        .is_some()
+                    })
+                    .collect::<Vec<_>>();
+                let summary = child_summaries.get(child.id.as_str());
+                record.child_times.insert(
+                    child.id.clone(),
+                    ThreadTimeEvidence {
+                        created_at_unix_ms: summary.and_then(|s| s.created_ms),
+                        updated_at_unix_ms: visible
+                            .iter()
+                            .rev()
+                            .find(|event| !is_transient_event_id(&event.id))
+                            .and_then(|event| record.event_times.get(&event.id).copied()),
+                        archived_at_unix_ms: (child.status == SessionThreadStatus::Terminated)
+                            .then(|| summary.and_then(|s| s.terminated_ms))
+                            .flatten(),
+                    },
+                );
+                if let Some(at) = summary.and_then(|s| s.created_at.as_ref()) {
+                    child.created_at = at.clone();
+                }
+                if let Some(last) = visible
+                    .iter()
+                    .filter_map(|e| e.processed_at.as_ref())
+                    .next_back()
+                {
+                    child.updated_at = last.clone();
+                }
+                if child.status == SessionThreadStatus::Terminated
+                    && let Some(at) = summary.and_then(|s| s.terminated_at.as_ref())
+                {
+                    child.archived_at = Some(at.clone());
+                }
+                continue;
+            }
+
+            let summary = child_summaries.get(child.id.as_str());
+            let updated_at_unix_ms = match (
+                summary.and_then(|s| s.last_durable_idx),
+                last_broadcast_durable,
+            ) {
+                (Some((a_idx, a_ms)), Some((b_idx, b_ms))) => {
+                    if a_idx >= b_idx {
+                        a_ms
+                    } else {
+                        b_ms
+                    }
+                }
+                (Some((_, a_ms)), None) => a_ms,
+                (None, Some((_, b_ms))) => b_ms,
+                (None, None) => None,
             };
             record.child_times.insert(
                 child.id.clone(),
                 ThreadTimeEvidence {
-                    created_at_unix_ms: lifecycle_time(true),
+                    created_at_unix_ms: summary.and_then(|s| s.created_ms),
                     // A process-local preview is not a committed update. The
                     // last durable visible event owns the v2 observation;
                     // if that event has no time, an older time cannot fill it.
-                    updated_at_unix_ms: visible
-                        .iter()
-                        .rev()
-                        .find(|event| !is_transient_event_id(&event.id))
-                        .and_then(|event| record.event_times.get(&event.id).copied()),
+                    updated_at_unix_ms,
                     archived_at_unix_ms: (child.status == SessionThreadStatus::Terminated)
-                        .then(|| lifecycle_time(false))
+                        .then(|| summary.and_then(|s| s.terminated_ms))
                         .flatten(),
                 },
             );
             // Creation/terminal time comes from the exact lifecycle event;
             // a prior broadcast interrupt or later cleanup cannot replace it.
-            if let Some(at) = canonical.iter().find_map(|event| match &event.kind {
-                OutboundKind::SessionThreadCreated {
-                    session_thread_id, ..
-                } if session_thread_id == &child.id => event.processed_at.clone(),
-                _ => None,
-            }) {
-                child.created_at = at;
+            if let Some(at) = summary.and_then(|s| s.created_at.as_ref()) {
+                child.created_at = at.clone();
             }
-            if let Some(last) = times.last() {
-                child.updated_at = (*last).clone();
+            let last_processed = match (
+                summary.and_then(|s| s.last_processed_idx.as_ref()),
+                last_broadcast_processed,
+            ) {
+                (Some((a_idx, a_at)), Some((b_idx, b_at))) => {
+                    Some(if *a_idx >= b_idx { a_at.as_str() } else { b_at })
+                }
+                (Some((_, a_at)), None) => Some(a_at.as_str()),
+                (None, Some((_, b_at))) => Some(b_at),
+                (None, None) => None,
+            };
+            if let Some(last) = last_processed {
+                child.updated_at = last.to_owned();
             }
             if child.status == SessionThreadStatus::Terminated
-                && let Some(at) = canonical.iter().find_map(|event| match &event.kind {
-                    OutboundKind::SessionThreadStatusTerminated {
-                        session_thread_id, ..
-                    } if session_thread_id == &child.id => event.processed_at.clone(),
-                    _ => None,
-                })
+                && let Some(at) = summary.and_then(|s| s.terminated_at.as_ref())
             {
-                child.archived_at = Some(at);
+                child.archived_at = Some(at.clone());
             }
         }
         record.events = canonical.into();

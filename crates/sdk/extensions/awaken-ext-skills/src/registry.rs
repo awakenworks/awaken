@@ -69,7 +69,18 @@ impl SourceSkillRegistry {
 #[async_trait]
 impl SkillRegistry for SourceSkillRegistry {
     fn get(&self, id: &str) -> Result<Option<SkillSpec>, String> {
-        Ok(self.list()?.into_iter().find(|s| s.id == id))
+        for file in self.source.scan()? {
+            if file.id == id {
+                let mut spec = parse_skill_md(file.id, &file.content);
+                spec.dir = file.dir;
+                if spec.dir.is_some() {
+                    spec.environment = SkillEnvironment::Filesystem;
+                }
+                spec.provenance = self.provenance;
+                return Ok(Some(spec));
+            }
+        }
+        Ok(None)
     }
 
     fn list(&self) -> Result<Vec<SkillSpec>, String> {
@@ -133,8 +144,8 @@ impl SkillRegistry for CompositeSkillRegistry {
         arguments: Option<Value>,
     ) -> Result<Option<SkillSpec>, String> {
         for registry in &self.registries {
-            if registry.get(id)?.is_some() {
-                return registry.resolve(id, arguments).await;
+            if let Some(resolved) = registry.resolve(id, arguments.clone()).await? {
+                return Ok(Some(resolved));
             }
         }
         Ok(None)

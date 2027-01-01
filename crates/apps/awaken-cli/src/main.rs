@@ -5,6 +5,9 @@
 
 use std::process::ExitCode;
 
+#[global_allocator]
+static GLOBAL: awaken_process_startup::MiMalloc = awaken_process_startup::MiMalloc;
+
 use awaken_process_startup::ServiceRole;
 use awaken_process_startup::config::{ConfigOverrides, ResolvedDeployment};
 use awaken_process_startup::console::{self, Command};

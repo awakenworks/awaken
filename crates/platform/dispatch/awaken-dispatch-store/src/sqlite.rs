@@ -347,6 +347,8 @@ pub struct SqliteDispatchStore {
     clock: Arc<dyn awaken_time::WallClock>,
     /// Rows whose untrustworthy claim generation the scans already reported.
     reported: crate::ReportedClaimGenerations,
+    /// Per-Run cancellation wakeup hub for active worker long-poll watchers.
+    cancel_wakes: Arc<crate::CancelWakeHub>,
 }
 
 /// The authority guard and the store's one connection, held together for one
@@ -412,6 +414,7 @@ impl SqliteDispatchStore {
             authority: Arc::new(tokio::sync::Mutex::new(())),
             clock,
             reported: crate::ReportedClaimGenerations::default(),
+            cancel_wakes: Arc::new(crate::CancelWakeHub::default()),
         })
     }
 

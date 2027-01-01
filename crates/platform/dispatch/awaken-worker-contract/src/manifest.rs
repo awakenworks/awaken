@@ -318,8 +318,74 @@ impl WorkerManifest {
     /// Content address of immutable capabilities. BTree collections and struct
     /// field order make the JSON canonical for this version of the contract.
     pub fn fingerprint(&self) -> Result<String, FingerprintError> {
-        let encoded = serde_json::to_vec(self).map_err(FingerprintError::Serialize)?;
-        Ok(format!("sha256:{:x}", Sha256::digest(encoded)))
+        let mut hasher = Sha256Writer(Sha256::new());
+        serde_json::to_writer(&mut hasher, self).map_err(FingerprintError::Serialize)?;
+        Ok(format!("sha256:{:x}", hasher.0.finalize()))
+    }
+
+    /// Verify that `self.fingerprint()` equals `expected` without allocating a
+    /// serialized JSON buffer or hex String, with a thread-local exact-equality
+    /// cache to avoid re-serializing unchanged manifests on hot placement paths.
+    #[must_use]
+    pub(crate) fn fingerprint_matches(&self, expected: &str) -> bool {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        const VERIFIED_CACHE_MAX: usize = 256;
+        thread_local! {
+            static VERIFIED_MANIFESTS: RefCell<HashMap<String, WorkerManifest>> =
+                RefCell::new(HashMap::new());
+        }
+
+        let cache_hit = VERIFIED_MANIFESTS.with(|cell| {
+            cell.borrow()
+                .get(expected)
+                .is_some_and(|cached| cached == self)
+        });
+        if cache_hit {
+            return true;
+        }
+
+        let Some(expected_hex) = expected.strip_prefix("sha256:") else {
+            return false;
+        };
+        if expected_hex.len() != 64 {
+            return false;
+        }
+        let mut hasher = Sha256Writer(Sha256::new());
+        if serde_json::to_writer(&mut hasher, self).is_err() {
+            return false;
+        }
+        let digest = hasher.0.finalize();
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let expected_bytes = expected_hex.as_bytes();
+        for (i, &byte) in digest.iter().enumerate() {
+            if expected_bytes[i * 2] != HEX[(byte >> 4) as usize]
+                || expected_bytes[i * 2 + 1] != HEX[(byte & 0x0f) as usize]
+            {
+                return false;
+            }
+        }
+        VERIFIED_MANIFESTS.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.len() >= VERIFIED_CACHE_MAX {
+                cache.clear();
+            }
+            cache.insert(expected.to_owned(), self.clone());
+        });
+        true
+    }
+}
+
+struct Sha256Writer(Sha256);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 

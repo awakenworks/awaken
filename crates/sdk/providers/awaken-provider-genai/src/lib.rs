@@ -566,21 +566,32 @@ impl GenaiExecutor {
 
 /// One transport policy for both native model dialects. Runtime owns retries;
 /// redirects and HTTP-client retries must not hide another initiating request.
+///
+/// The client is cached once per process so repeated Run materializations reuse
+/// the compiled TLS root certificate store and hyper keep-alive connection pool
+/// instead of re-parsing the OS PEM bundle on every Run.
 fn model_http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        // Establishing a connection shows no response progress, so it gets
-        // the same silence window as a stalled stream. The client outlives any
-        // one request, so the default budget declares it; each request's own
-        // response deadline still bounds the whole exchange.
-        .connect_timeout(
-            awaken_runtime_contract::llm::ModelInferenceBudget::DEFAULT.connect_timeout(),
-        )
-        .retry(reqwest::retry::never())
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|error| {
-            Error::Binding(format!("model transport could not be constructed: {error}"))
-        })
+    static SHARED_CLIENT: std::sync::OnceLock<std::result::Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    let cached = SHARED_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            // Establishing a connection shows no response progress, so it gets
+            // the same silence window as a stalled stream. The client outlives any
+            // one request, so the default budget declares it; each request's own
+            // response deadline still bounds the whole exchange.
+            .connect_timeout(
+                awaken_runtime_contract::llm::ModelInferenceBudget::DEFAULT.connect_timeout(),
+            )
+            // Share the compiled TLS root certificate store across Runs without
+            // parking idle sockets past upstream keep-alive timeouts (which
+            // would fail closed without retry under `retry::never()`).
+            .pool_max_idle_per_host(0)
+            .retry(reqwest::retry::never())
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| format!("model transport could not be constructed: {error}"))
+    });
+    cached.clone().map_err(Error::Binding)
 }
 
 /// The outcome of a live credential probe (ADR-0043 `CredentialValidation`),

@@ -216,10 +216,13 @@ impl OrderIndex<'_> {
     ) -> Result<Vec<(ToolResultSource, Pending, u64)>, ProjectionError> {
         let mut sources = Vec::new();
         let run = message.id.assistant_coordinates().map(|(run, _, _)| run);
-        for awaiting in self.evidence.lifecycle.iter().filter(|event| {
-            event.thread_id == thread.snapshot.thread_id
-                && event.kind == RunLifecycleEventKind::Awaiting
-        }) {
+        let Some(awaitings) = self
+            .awaiting_by_thread
+            .get(thread.snapshot.thread_id.0.as_str())
+        else {
+            return Ok(sources);
+        };
+        for &awaiting in awaitings {
             let Some(pending) = self.evidence.historical_pending.get(&awaiting.cursor) else {
                 continue;
             };
@@ -445,52 +448,54 @@ impl OrderIndex<'_> {
             .and_then(|positions| positions.first())
             .map(|index| &thread.snapshot.messages[*index]);
         let mut synthetic = None;
-        for (await_cursor, pending) in self.evidence.historical_pending {
-            if pending.tool_use_id != call_id {
-                continue;
-            }
-            let Some(awaiting) = self.lifecycle_by_cursor.get(await_cursor).filter(|event| {
-                event.thread_id == thread.snapshot.thread_id
-                    && event.kind == RunLifecycleEventKind::Awaiting
-                    && event.source_commit_cursor <= cursor
-                    && self
-                        .next_run_boundary(event)
-                        .is_none_or(|next| cursor <= next.source_commit_cursor)
-            }) else {
-                continue;
-            };
-            if result_scope.is_some_and(|(run, _, _)| run != awaiting.run_id.0) {
-                continue;
-            }
-            if !crate::historical::needs_synthetic_awaiting_tool(thread.snapshot, awaiting, pending)
-            {
-                continue;
-            }
-            if source_message.is_some_and(|message| {
-                crate::historical_message_await_name(
-                    message,
+        if let Some(candidates) = self.pending_by_call_id.get(call_id) {
+            for &(await_cursor, pending) in candidates {
+                let Some(awaiting) = self.lifecycle_by_cursor.get(await_cursor).filter(|event| {
+                    event.thread_id == thread.snapshot.thread_id
+                        && event.kind == RunLifecycleEventKind::Awaiting
+                        && event.source_commit_cursor <= cursor
+                        && self
+                            .next_run_boundary(event)
+                            .is_none_or(|next| cursor <= next.source_commit_cursor)
+                }) else {
+                    continue;
+                };
+                if result_scope.is_some_and(|(run, _, _)| run != awaiting.run_id.0) {
+                    continue;
+                }
+                if !crate::historical::needs_synthetic_awaiting_tool(
+                    thread.snapshot,
+                    awaiting,
                     pending,
-                    &awaiting.run_id,
-                    message.id.assistant_coordinates().map(|(run, _, _)| run),
-                )
-                .is_none()
-            }) {
-                continue;
+                ) {
+                    continue;
+                }
+                if source_message.is_some_and(|message| {
+                    crate::historical_message_await_name(
+                        message,
+                        pending,
+                        &awaiting.run_id,
+                        message.id.assistant_coordinates().map(|(run, _, _)| run),
+                    )
+                    .is_none()
+                }) {
+                    continue;
+                }
+                let source = ToolResultSource {
+                    source_id: awaiting.run_id.0.clone(),
+                    call_id: call_id.to_string(),
+                    name: pending.name.clone(),
+                };
+                if synthetic
+                    .as_ref()
+                    .is_some_and(|previous| previous != &source)
+                {
+                    return Err(ProjectionError::corrupt(
+                        "tool result matches multiple synthetic Awaiting sources",
+                    ));
+                }
+                synthetic = Some(source);
             }
-            let source = ToolResultSource {
-                source_id: awaiting.run_id.0.clone(),
-                call_id: call_id.to_string(),
-                name: pending.name.clone(),
-            };
-            if synthetic
-                .as_ref()
-                .is_some_and(|previous| previous != &source)
-            {
-                return Err(ProjectionError::corrupt(
-                    "tool result matches multiple synthetic Awaiting sources",
-                ));
-            }
-            synthetic = Some(source);
         }
         // The call id keeps the refusal actionable: it names the result whose
         // ToolUse (or synthetic Awaiting source) is not in this prefix yet.

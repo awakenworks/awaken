@@ -71,6 +71,17 @@ pub trait SessionProjectionSource: Send + Sync {
         thread: &str,
         outcome_id: &str,
     ) -> Result<Option<CommittedOutcomeProjection>, RunError>;
+
+    /// Optional O(1) prefix-unchanged fence for append-only durable commit
+    /// stores. `Ok(None)` falls back to full snapshot comparison.
+    async fn projection_thread_prefix_unchanged(
+        &self,
+        _session_id: &crate::SessionId,
+        _thread_id: &str,
+        _observed: Option<&awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
+    ) -> Result<Option<bool>, RunError> {
+        Ok(None)
+    }
 }
 
 /// The projection port derived from the two read roles it is defined by.
@@ -133,6 +144,17 @@ impl SessionProjectionSource for CommittedSessionProjection {
     ) -> Result<Option<CommittedOutcomeProjection>, RunError> {
         self.thread_reads
             .committed_outcome_projection(thread, outcome_id)
+            .await
+    }
+
+    async fn projection_thread_prefix_unchanged(
+        &self,
+        session_id: &crate::SessionId,
+        thread_id: &str,
+        observed: Option<&awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
+    ) -> Result<Option<bool>, RunError> {
+        self.thread_reads
+            .session_thread_prefix_unchanged(session_id, thread_id, observed)
             .await
     }
 }
@@ -212,5 +234,14 @@ where
         outcome_id: &str,
     ) -> Result<Option<CommittedOutcomeProjection>, RunError> {
         ThreadReads::committed_outcome_projection(self, thread, outcome_id).await
+    }
+
+    async fn projection_thread_prefix_unchanged(
+        &self,
+        session_id: &crate::SessionId,
+        thread_id: &str,
+        observed: Option<&awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
+    ) -> Result<Option<bool>, RunError> {
+        ThreadReads::session_thread_prefix_unchanged(self, session_id, thread_id, observed).await
     }
 }

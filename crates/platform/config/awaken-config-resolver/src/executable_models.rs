@@ -3,8 +3,6 @@ use awaken_credential_vault::CredentialSource;
 use awaken_model_catalog::ProviderCatalog;
 use awaken_runtime_contract::resolved::ProviderAccessKind;
 
-use crate::credential_is_executable_supply;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -102,48 +100,114 @@ pub fn project_executable_models(
     executors: &[ExecutorModelCapability],
     brokered_access_enabled: bool,
 ) -> Vec<ExecutableModelOption> {
-    let mut options = catalog
-        .offerings
-        .iter()
-        .flat_map(|offering| {
-            executors.iter().map(move |executor| {
-                let brokered = offering.source == awaken_model_catalog::OfferingSource::Brokered;
-                let matching_direct_credential = if brokered {
-                    false
+    use awaken_credential_vault::{CredentialAuthorizationScope, CredentialStatus};
+    use std::collections::HashSet;
+
+    // Pre-index executable credentials once in O(C) so the Offering x Executor
+    // projection performs O(1) lookups instead of O(O * E * C) scans.
+    let mut general_providers: HashSet<&str> = HashSet::new();
+    let mut general_endpoints: HashSet<(&str, &str)> = HashSet::new();
+    let mut claude_setup_provider_wide = false;
+    let mut claude_setup_endpoints: HashSet<&str> = HashSet::new();
+
+    for credential in credentials {
+        if credential.status != CredentialStatus::Active
+            || credential.version <= 0
+            || !credential.is_executable_origin()
+            || credential.descriptor.is_some()
+        {
+            continue;
+        }
+        let is_claude_setup = credential.is_claude_code_setup_token();
+        match credential.authorization_scope() {
+            CredentialAuthorizationScope::Provider { provider_id } => {
+                if is_claude_setup {
+                    if provider_id == "anthropic" {
+                        claude_setup_provider_wide = true;
+                    }
                 } else {
-                    credentials.iter().any(|credential| {
-                        credential_is_executable_supply(
-                            offering.provider_id.as_str(),
-                            Some(offering.protocol_endpoint_id.as_str()),
-                            &executor.backend_ref,
-                            credential,
-                        )
-                    })
-                };
-                let readiness = executable_model_readiness(
-                    offering.status == awaken_model_catalog::OfferingStatus::Active,
-                    executor.available,
-                    executor.supports(offering.dialect.as_str()),
-                    brokered,
-                    brokered_access_enabled,
-                    matching_direct_credential,
-                );
-                ExecutableModelOption {
-                    backend_ref: executor.backend_ref.clone(),
-                    provider_id: offering.provider_id.0.clone(),
-                    model_id: offering.model_id.clone(),
-                    endpoint_id: offering.protocol_endpoint_id.0.clone(),
-                    dialect: offering.dialect.as_str().to_string(),
-                    access_kind: if brokered {
-                        ProviderAccessKind::Brokered
-                    } else {
-                        ProviderAccessKind::Direct
-                    },
-                    readiness,
+                    general_providers.insert(provider_id);
                 }
-            })
+            }
+            CredentialAuthorizationScope::ProtocolEndpoint {
+                provider_id,
+                protocol_endpoint_id,
+            } => {
+                if is_claude_setup {
+                    if provider_id == "anthropic" {
+                        claude_setup_endpoints.insert(protocol_endpoint_id);
+                    }
+                } else {
+                    general_endpoints.insert((provider_id, protocol_endpoint_id));
+                }
+            }
+            CredentialAuthorizationScope::Generic | CredentialAuthorizationScope::Invalid => {}
+        }
+    }
+
+    let executor_dialect_sets: Vec<Option<HashSet<&str>>> = executors
+        .iter()
+        .map(|executor| {
+            if executor.model_api_dialects.len() > 8 {
+                Some(
+                    executor
+                        .model_api_dialects
+                        .iter()
+                        .map(String::as_str)
+                        .collect(),
+                )
+            } else {
+                None
+            }
         })
-        .collect::<Vec<_>>();
+        .collect();
+
+    let mut options = Vec::with_capacity(catalog.offerings.len().saturating_mul(executors.len()));
+    for offering in &catalog.offerings {
+        let offering_active = offering.status == awaken_model_catalog::OfferingStatus::Active;
+        let brokered = offering.source == awaken_model_catalog::OfferingSource::Brokered;
+        let provider_str = offering.provider_id.as_str();
+        let endpoint_str = offering.protocol_endpoint_id.as_str();
+        let dialect_str = offering.dialect.as_str();
+        let general_cred_match = !brokered
+            && (general_providers.contains(provider_str)
+                || general_endpoints.contains(&(provider_str, endpoint_str)));
+        let claude_setup_match = !brokered
+            && !general_cred_match
+            && provider_str == "anthropic"
+            && (claude_setup_provider_wide || claude_setup_endpoints.contains(endpoint_str));
+        let access_kind = if brokered {
+            ProviderAccessKind::Brokered
+        } else {
+            ProviderAccessKind::Direct
+        };
+
+        for (executor, dialect_set) in executors.iter().zip(&executor_dialect_sets) {
+            let matching_direct_credential =
+                general_cred_match || (claude_setup_match && executor.backend_ref == "acp:claude");
+            let dialect_supported = match dialect_set {
+                Some(set) => set.contains(dialect_str),
+                None => executor.supports(dialect_str),
+            };
+            let readiness = executable_model_readiness(
+                offering_active,
+                executor.available,
+                dialect_supported,
+                brokered,
+                brokered_access_enabled,
+                matching_direct_credential,
+            );
+            options.push(ExecutableModelOption {
+                backend_ref: executor.backend_ref.clone(),
+                provider_id: offering.provider_id.0.clone(),
+                model_id: offering.model_id.clone(),
+                endpoint_id: offering.protocol_endpoint_id.0.clone(),
+                dialect: dialect_str.to_string(),
+                access_kind,
+                readiness,
+            });
+        }
+    }
     options.sort_by(|left, right| {
         (
             &left.model_id,

@@ -172,9 +172,18 @@ impl SqliteCapturedContentStore {
         reason = "a size or count conversion that predates the SQL-adapter cast rule (guard-consolidation R14)"
     )]
     pub async fn sweep_expired(&self, ttl_millis: i64, now: i64) -> usize {
-        sqlx::query("DELETE FROM coordinator_data_capture_captured WHERE restricted = 0 AND ?1 - recorded_at >= ?2")
-        .bind(now)
-        .bind(ttl_millis)
+        // SARGable rewrite of `now - recorded_at >= ttl_millis` -> `recorded_at <= now - ttl_millis`
+        // using i128 arithmetic to avoid signed overflow while enabling B-tree range scan on
+        // `(recorded_at) WHERE restricted = 0`.
+        let cutoff_i128 = i128::from(now) - i128::from(ttl_millis);
+        if cutoff_i128 < i128::from(i64::MIN) {
+            return 0;
+        }
+        let cutoff = cutoff_i128.min(i128::from(i64::MAX)) as i64;
+        sqlx::query(
+            "DELETE FROM coordinator_data_capture_captured WHERE restricted = 0 AND recorded_at <= ?1",
+        )
+        .bind(cutoff)
         .execute(&self.pool)
         .await
         .map(|r| r.rows_affected() as usize)

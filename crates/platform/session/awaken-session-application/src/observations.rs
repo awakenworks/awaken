@@ -164,6 +164,22 @@ impl SessionObservations {
         }
         let runs = snapshot
             .map(|snapshot| {
+                // Single-pass index of assistant messages by RunId so per-run
+                // projection is O(R + M) instead of O(R * M).
+                let mut assistant_msgs_by_run: std::collections::HashMap<
+                    &str,
+                    Vec<&awaken_agent_contract::agent::message::Message>,
+                > = std::collections::HashMap::new();
+                for message in &snapshot.messages {
+                    if message.role == awaken_agent_contract::agent::message::Role::Assistant
+                        && let Some((run_id, _, _)) = message.id.assistant_coordinates()
+                    {
+                        assistant_msgs_by_run
+                            .entry(run_id)
+                            .or_default()
+                            .push(message);
+                    }
+                }
                 snapshot
                     .runs
                     .iter()
@@ -181,31 +197,30 @@ impl SessionObservations {
                                 ))
                             })?
                             .map(str::to_owned);
-                        let mut observed_tool_uses = std::collections::BTreeSet::new();
+                        let mut observed_tool_uses = std::collections::HashSet::new();
                         let mut tool_uses = Vec::new();
-                        for message in snapshot.messages.iter().filter(|message| {
-                            message.role == awaken_agent_contract::agent::message::Role::Assistant
-                                && message.id.assistant_step_of(&run.id).is_some()
-                        }) {
-                            for block in &message.content {
-                                if let ContentBlock::ToolUse { id, .. } = block {
-                                    if id.trim().is_empty()
-                                        || !observed_tool_uses
-                                            .insert((message.id.0.as_str(), id.as_str()))
-                                    {
-                                        return Err(
-                                            crate::SessionProjectionRecoveryError::Rejected(
-                                                RunError::internal(format!(
-                                                    "invalid committed tool-use identity for Run `{}`",
-                                                    run.id.0
-                                                )),
-                                            ),
-                                        );
+                        if let Some(messages) = assistant_msgs_by_run.get(run.id.0.as_str()) {
+                            for message in messages {
+                                for block in &message.content {
+                                    if let ContentBlock::ToolUse { id, .. } = block {
+                                        if id.trim().is_empty()
+                                            || !observed_tool_uses
+                                                .insert((message.id.0.as_str(), id.as_str()))
+                                        {
+                                            return Err(
+                                                crate::SessionProjectionRecoveryError::Rejected(
+                                                    RunError::internal(format!(
+                                                        "invalid committed tool-use identity for Run `{}`",
+                                                        run.id.0
+                                                    )),
+                                                ),
+                                            );
+                                        }
+                                        tool_uses.push(SessionToolUseObservation {
+                                            source_message_id: message.id.0.clone(),
+                                            call_id: id.clone(),
+                                        });
                                     }
-                                    tool_uses.push(SessionToolUseObservation {
-                                        source_message_id: message.id.0.clone(),
-                                        call_id: id.clone(),
-                                    });
                                 }
                             }
                         }

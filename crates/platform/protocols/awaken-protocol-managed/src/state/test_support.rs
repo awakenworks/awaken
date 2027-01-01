@@ -110,6 +110,34 @@ mod session_repository {
             self.inner.get(session_id).await
         }
 
+        async fn get_shared(
+            &self,
+            session_id: &awaken_session_types::SessionId,
+        ) -> Result<std::sync::Arc<PersistedSession>, awaken_session_contract::SessionRepositoryError>
+        {
+            self.reads.on_read("session").await.map_err(|port| {
+                awaken_session_contract::SessionRepositoryError::AuthorityUnavailable(format!(
+                    "scripted {port} read failure"
+                ))
+            })?;
+            self.inner.get_shared(session_id).await
+        }
+
+        async fn get_shared_with_owner(
+            &self,
+            session_id: &awaken_session_types::SessionId,
+        ) -> Result<
+            (String, std::sync::Arc<PersistedSession>),
+            awaken_session_contract::SessionRepositoryError,
+        > {
+            self.reads.on_read("session").await.map_err(|port| {
+                awaken_session_contract::SessionRepositoryError::AuthorityUnavailable(format!(
+                    "scripted {port} read failure"
+                ))
+            })?;
+            self.inner.get_shared_with_owner(session_id).await
+        }
+
         async fn owner(
             &self,
             session_id: &awaken_session_types::SessionId,

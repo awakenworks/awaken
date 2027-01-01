@@ -1042,7 +1042,7 @@ async fn sqlite_v12_indexes_recovery_ranges_atomically_without_changing_rows() {
             .iter()
             .map(|m| m.version)
             .collect::<Vec<_>>(),
-        [12]
+        [12, 13]
     );
     assert_eq!(
         stored().await,
@@ -1137,7 +1137,7 @@ async fn postgres_v12_indexes_recovery_ranges_atomically_without_changing_rows()
             .iter()
             .map(|m| m.version)
             .collect::<Vec<_>>(),
-        [12]
+        [12, 13]
     );
     for (query, expected) in RECOVERY_STORED_ROWS.into_iter().zip(before) {
         assert_eq!(

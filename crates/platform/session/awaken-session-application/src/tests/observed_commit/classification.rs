@@ -30,6 +30,18 @@ impl SessionRepositoryReads for OwnerFailure {
     async fn get(&self, _: &SessionId) -> Result<PersistedSession, SessionRepositoryError> {
         panic!("failed ownership must not read Session content")
     }
+    async fn get_shared(
+        &self,
+        _: &SessionId,
+    ) -> Result<std::sync::Arc<PersistedSession>, SessionRepositoryError> {
+        panic!("failed ownership must not read Session content")
+    }
+    async fn get_shared_with_owner(
+        &self,
+        _: &SessionId,
+    ) -> Result<(String, std::sync::Arc<PersistedSession>), SessionRepositoryError> {
+        Err(self.0.clone())
+    }
     async fn scan(
         &self,
         _: awaken_session_contract::SessionScanQuery<'_>,

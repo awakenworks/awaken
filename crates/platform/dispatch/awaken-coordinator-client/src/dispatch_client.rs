@@ -964,6 +964,7 @@ impl awaken_dispatch_contract::DispatchExecution for HttpDispatchQueue {
                     run_id: claim.run_id.0.clone(),
                     lease_epoch: claim.epoch,
                     identity: Some(self.worker_identity.clone()),
+                    wait_ms: None,
                 },
                 self.worker_id(),
             )
@@ -975,6 +976,36 @@ impl awaken_dispatch_contract::DispatchExecution for HttpDispatchQueue {
                 .ok_or_else(|| DispatchError::Rejected("renewal response has no outcome".into()))?,
         )
         .map_err(|error| DispatchError::Rejected(format!("invalid renewal outcome: {error}")))
+    }
+
+    async fn wait_for_cancellation(
+        &self,
+        claim: &RunClaim,
+        max_wait: std::time::Duration,
+    ) -> Result<Option<LeaseRenewalOutcome>, DispatchError> {
+        let wait_ms = u64::try_from(max_wait.as_millis())
+            .unwrap_or(2_000)
+            .clamp(1, 2_000);
+        let v = self
+            .post(
+                "/v1/worker/dispatch/renew",
+                &RenewRequest {
+                    run_id: claim.run_id.0.clone(),
+                    lease_epoch: claim.epoch,
+                    identity: Some(self.worker_identity.clone()),
+                    wait_ms: Some(wait_ms),
+                },
+                self.worker_id(),
+            )
+            .await?;
+        let outcome =
+            serde_json::from_value(v.get("outcome").cloned().ok_or_else(|| {
+                DispatchError::Rejected("renewal response has no outcome".into())
+            })?)
+            .map_err(|error| {
+                DispatchError::Rejected(format!("invalid renewal outcome: {error}"))
+            })?;
+        Ok(Some(outcome))
     }
 
     async fn begin_attempt(

@@ -364,8 +364,27 @@ impl SessionUpdateHistory {
         if history.known_after_revision > session.revision {
             return Err(crate::state::SessionMutationValidationError::UpdateHistoryMismatch);
         }
+        let batches = &session.event_batches;
+        let batch_len = batches.len();
+        // Precompute suffix minimum admission revision in O(B) so each fact
+        // verifies its suffix in O(1) instead of rescanning all batches.
+        // A legacy revision-0 batch yields Some(0) <= any positive fact revision.
+        let mut suffix_min_rev: Vec<Option<u64>> = vec![None; batch_len + 1];
+        if !history.facts.is_empty() {
+            let mut running_min: Option<u64> = None;
+            for idx in (0..batch_len).rev() {
+                let rev = batches[idx].admitted_revision.0;
+                running_min = Some(running_min.map_or(rev, |cur| cur.min(rev)));
+                suffix_min_rev[idx] = running_min;
+            }
+        }
+
         let mut previous = history.known_after_revision;
         let mut count = 0;
+        let mut scanned_prefix = 0usize;
+        let mut prefix_max_rev = 0u64;
+        let mut prefix_max_anchor: Option<u64> = None;
+        let mut prefix_last_op: Option<&str> = None;
         for fact in &history.facts {
             if fact.committed_revision <= previous
                 || fact.committed_revision > maximum
@@ -376,32 +395,38 @@ impl SessionUpdateHistory {
                 || fact.changes.agent() != fact.agent.is_some()
                 || fact.changes.budget != fact.budget.is_some()
                 || fact.admitted_batch_count < count
-                || fact.admitted_batch_count > session.event_batches.len() as u64
+                || fact.admitted_batch_count > batch_len as u64
             {
                 return Err(crate::state::SessionMutationValidationError::UpdateHistoryMismatch);
             }
             let admitted = usize::try_from(fact.admitted_batch_count)
                 .map_err(|_| crate::state::SessionMutationValidationError::UpdateHistoryMismatch)?;
-            let (prefix, suffix) = session.event_batches.split_at(admitted);
+            while scanned_prefix < admitted {
+                let batch = &batches[scanned_prefix];
+                if batch.admitted_revision.0 > prefix_max_rev {
+                    prefix_max_rev = batch.admitted_revision.0;
+                }
+                if let Some(anchor) = batch.admission_projection_anchor {
+                    prefix_max_anchor = Some(
+                        prefix_max_anchor.map_or(anchor.source_commit_cursor, |cur| {
+                            cur.max(anchor.source_commit_cursor)
+                        }),
+                    );
+                }
+                if let Some(last_entry) = batch.events.last() {
+                    prefix_last_op = Some(last_entry.event.operation_id());
+                }
+                scanned_prefix += 1;
+            }
             // Positive admission revisions must fall on their original side of
             // this update CAS. Legacy revision-zero batches keep their prefix
             // position; no historical admission is inferred or rewritten.
-            if prefix.iter().any(|batch| {
-                batch.admitted_revision.0 != 0 && batch.admitted_revision >= fact.committed_revision
-            }) || suffix.iter().any(|batch| {
-                batch.admitted_revision.0 == 0 || batch.admitted_revision <= fact.committed_revision
-            }) || fact.predecessor_operation_id.as_deref()
-                != prefix
-                    .iter()
-                    .rev()
-                    .flat_map(|batch| batch.events.iter().rev())
-                    .next()
-                    .map(|entry| entry.event.operation_id())
-                || prefix.iter().any(|batch| {
-                    batch.admission_projection_anchor.is_some_and(|anchor| {
-                        anchor.source_commit_cursor > fact.observed_runtime.source_commit_cursor
-                    })
-                })
+            if (prefix_max_rev != 0 && prefix_max_rev >= fact.committed_revision.0)
+                || suffix_min_rev[admitted]
+                    .is_some_and(|min_rev| min_rev <= fact.committed_revision.0)
+                || fact.predecessor_operation_id.as_deref() != prefix_last_op
+                || prefix_max_anchor
+                    .is_some_and(|max_cur| max_cur > fact.observed_runtime.source_commit_cursor)
             {
                 return Err(crate::state::SessionMutationValidationError::UpdateHistoryMismatch);
             }

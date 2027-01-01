@@ -42,25 +42,105 @@ pub(crate) struct CachedThread {
     pub snapshot: RunRecoverySnapshot,
 }
 
-struct Entry {
+struct EntryNode {
+    key: HistoryKey,
     thread: Arc<CachedThread>,
     last_use: Instant,
     bytes: usize,
+    prev: Option<usize>,
+    next: Option<usize>,
 }
 
-/// Process-local committed bodies, evictable between attempts.
+#[derive(Default)]
+struct LruState {
+    index: HashMap<HistoryKey, usize>,
+    nodes: Vec<Option<EntryNode>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    total_bytes: usize,
+}
+
+impl LruState {
+    fn detach(&mut self, idx: usize) {
+        let (prev, next) = {
+            let n = self.nodes[idx].as_ref().expect("live node");
+            (n.prev, n.next)
+        };
+        match prev {
+            Some(p) => self.nodes[p].as_mut().expect("prev").next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.nodes[n].as_mut().expect("next").prev = prev,
+            None => self.tail = prev,
+        }
+        let node = self.nodes[idx].as_mut().expect("live node");
+        node.prev = None;
+        node.next = None;
+    }
+
+    fn push_tail(&mut self, idx: usize) {
+        let old_tail = self.tail;
+        if let Some(t) = old_tail {
+            self.nodes[t].as_mut().expect("tail").next = Some(idx);
+        } else {
+            self.head = Some(idx);
+        }
+        let node = self.nodes[idx].as_mut().expect("live node");
+        node.prev = old_tail;
+        node.next = None;
+        self.tail = Some(idx);
+    }
+
+    fn move_to_tail(&mut self, idx: usize) {
+        if self.tail == Some(idx) {
+            return;
+        }
+        self.detach(idx);
+        self.push_tail(idx);
+    }
+
+    fn remove_idx(&mut self, idx: usize) {
+        self.detach(idx);
+        if let Some(node) = self.nodes[idx].take() {
+            self.index.remove(&node.key);
+            self.total_bytes = self.total_bytes.saturating_sub(node.bytes);
+            self.free.push(idx);
+        }
+    }
+
+    /// Because nodes are ordered strictly by `last_use`, evicting idle entries
+    /// only pops from `head` in O(expired) = O(1) amortized with a single clock read.
+    fn evict_expired(&mut self, now: Instant) {
+        while let Some(oldest) = self.head {
+            let expired = self.nodes[oldest]
+                .as_ref()
+                .is_some_and(|n| now.saturating_duration_since(n.last_use) >= IDLE);
+            if !expired {
+                break;
+            }
+            self.remove_idx(oldest);
+        }
+    }
+}
+
+/// Process-local committed bodies, evictable between attempts in O(1).
 #[derive(Default)]
 pub struct RecoveryHistoryCache {
-    entries: InvariantLock<HashMap<HistoryKey, Entry>>,
+    entries: InvariantLock<LruState>,
 }
 
 impl RecoveryHistoryCache {
     pub(crate) fn get(&self, key: &HistoryKey) -> Option<Arc<CachedThread>> {
-        let mut entries = self.entries.lock().ok()?;
-        entries.retain(|_, entry| entry.last_use.elapsed() < IDLE);
-        let entry = entries.get_mut(key)?;
-        entry.last_use = mono::now();
-        Some(entry.thread.clone())
+        let now = mono::now();
+        let mut state = self.entries.lock().ok()?;
+        state.evict_expired(now);
+        let &idx = state.index.get(key)?;
+        state.nodes[idx].as_mut()?.last_use = now;
+        let thread = Arc::clone(&state.nodes[idx].as_ref()?.thread);
+        state.move_to_tail(idx);
+        Some(thread)
     }
 
     fn put(&self, key: HistoryKey, thread: CachedThread) {
@@ -68,38 +148,47 @@ impl RecoveryHistoryCache {
         if serde_json::to_writer(&mut counter, &thread.snapshot).is_err() || counter.0 > MAX_BYTES {
             return;
         }
-        let Ok(mut entries) = self.entries.lock() else {
+        let now = mono::now();
+        let Ok(mut state) = self.entries.lock() else {
             return;
         };
-        entries.retain(|_, entry| entry.last_use.elapsed() < IDLE);
-        if entries
-            .get(&key)
-            .is_some_and(|entry| entry.thread.prefix.last_commit > thread.prefix.last_commit)
-        {
-            return;
+        state.evict_expired(now);
+        if let Some(&idx) = state.index.get(&key) {
+            if state.nodes[idx]
+                .as_ref()
+                .is_some_and(|e| e.thread.prefix.last_commit > thread.prefix.last_commit)
+            {
+                return;
+            }
+            state.remove_idx(idx);
         }
-        entries.remove(&key);
-        let mut bytes = entries.values().map(|entry| entry.bytes).sum::<usize>();
-        while entries.len() >= MAX_THREADS || bytes.saturating_add(counter.0) > MAX_BYTES {
-            let Some(oldest) = entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_use)
-                .map(|(key, _)| key.clone())
-            else {
+        while state.index.len() >= MAX_THREADS
+            || state.total_bytes.saturating_add(counter.0) > MAX_BYTES
+        {
+            let Some(oldest) = state.head else {
                 break;
             };
-            if let Some(entry) = entries.remove(&oldest) {
-                bytes -= entry.bytes;
-            }
+            state.remove_idx(oldest);
         }
-        entries.insert(
-            key,
-            Entry {
-                thread: Arc::new(thread),
-                last_use: mono::now(),
-                bytes: counter.0,
-            },
-        );
+        let node = EntryNode {
+            key: key.clone(),
+            thread: Arc::new(thread),
+            last_use: now,
+            bytes: counter.0,
+            prev: None,
+            next: None,
+        };
+        let idx = if let Some(slot) = state.free.pop() {
+            state.nodes[slot] = Some(node);
+            slot
+        } else {
+            let slot = state.nodes.len();
+            state.nodes.push(Some(node));
+            slot
+        };
+        state.total_bytes = state.total_bytes.saturating_add(counter.0);
+        state.push_tail(idx);
+        state.index.insert(key, idx);
     }
 }
 

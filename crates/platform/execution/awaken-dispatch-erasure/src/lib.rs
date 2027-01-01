@@ -305,6 +305,14 @@ macro_rules! worker_roles {
                 delegate!(self, renew_lease(claim, lease_ms))
             }
 
+            async fn wait_for_cancellation(
+                &self,
+                claim: &RunClaim,
+                max_wait: std::time::Duration,
+            ) -> Result<Option<LeaseRenewalOutcome>, DispatchError> {
+                delegate!(self, wait_for_cancellation(claim, max_wait))
+            }
+
             async fn begin_attempt(
                 &self,
                 claim: &RunClaim,

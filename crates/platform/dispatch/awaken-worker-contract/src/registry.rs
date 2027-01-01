@@ -996,7 +996,9 @@ impl WorkerSnapshot {
         if self.in_flight >= self.manifest.capacity.max_concurrent {
             return Err(WorkerEligibilityRejection::Capacity);
         }
-        if self.manifest.fingerprint().ok().as_deref() != Some(self.capability_fingerprint.as_str())
+        if !self
+            .manifest
+            .fingerprint_matches(self.capability_fingerprint.as_str())
         {
             return Err(WorkerEligibilityRejection::Fingerprint);
         }

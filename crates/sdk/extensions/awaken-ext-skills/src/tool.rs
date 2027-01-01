@@ -58,16 +58,16 @@ impl PathActivations {
     }
 }
 
-/// Whether a conditional skill is surfaced: unconditional skills always are; a
-/// skill with `paths` surfaces once one of its globs matches a touched path.
-fn is_surfaced(skill: &SkillSpec, activations: Option<&PathActivations>) -> bool {
+fn is_surfaced_with_touched(skill: &SkillSpec, touched: Option<&[String]>) -> bool {
     if skill.paths.is_empty() {
         return true;
     }
-    let Some(activations) = activations else {
+    let Some(touched) = touched else {
         return false;
     };
-    let touched = activations.touched();
+    if touched.is_empty() {
+        return false;
+    }
     skill.paths.iter().any(|pattern| {
         glob::Pattern::new(pattern)
             .map(|p| touched.iter().any(|path| p.matches(path)))
@@ -84,13 +84,41 @@ pub struct RecordingGate {
     activations: PathActivations,
 }
 
+#[derive(Default)]
+struct CompiledSkillLayer {
+    exact: std::collections::HashSet<String>,
+    globs: Vec<glob::Pattern>,
+}
+
+impl CompiledSkillLayer {
+    fn from_patterns(patterns: &[String]) -> Self {
+        let mut exact = std::collections::HashSet::new();
+        let mut globs = Vec::new();
+        let mut seen_globs = std::collections::BTreeSet::new();
+        for pattern in patterns {
+            if !pattern.contains(['*', '?', '[']) {
+                exact.insert(pattern.clone());
+            } else if seen_globs.insert(pattern.as_str())
+                && let Ok(compiled) = glob::Pattern::new(pattern)
+            {
+                globs.push(compiled);
+            }
+        }
+        Self { exact, globs }
+    }
+
+    fn allows(&self, tool_id: &str) -> bool {
+        self.exact.contains(tool_id) || self.globs.iter().any(|pattern| pattern.matches(tool_id))
+    }
+}
+
 /// Session-local skill capability restrictions. Each activated skill with a
 /// non-empty `allowed_tools` list adds one conjunctive layer, so activation can
 /// only narrow the host/platform gate and can never restore authority removed
 /// by an earlier layer.
 #[derive(Clone, Default)]
 pub struct ActiveSkillTools {
-    layers: Arc<LeafLock<Vec<BTreeSet<String>>>>,
+    layers: Arc<LeafLock<Vec<CompiledSkillLayer>>>,
 }
 
 impl ActiveSkillTools {
@@ -102,17 +130,13 @@ impl ActiveSkillTools {
         if patterns.is_empty() {
             return;
         }
-        self.layers.lock().push(patterns.iter().cloned().collect());
+        self.layers
+            .lock()
+            .push(CompiledSkillLayer::from_patterns(patterns));
     }
 
     pub fn allows(&self, tool_id: &str) -> bool {
-        self.layers.lock().iter().all(|layer| {
-            layer.iter().any(|pattern| {
-                glob::Pattern::new(pattern)
-                    .map(|pattern| pattern.matches(tool_id))
-                    .unwrap_or(false)
-            })
-        })
+        self.layers.lock().iter().all(|layer| layer.allows(tool_id))
     }
 }
 
@@ -443,13 +467,14 @@ impl RawTool for ListSkillsTool {
             .as_deref()
             .map(|q| q.trim().to_lowercase())
             .filter(|q| !q.is_empty());
+        let touched = self.activations.as_ref().map(PathActivations::touched);
         let entries: Vec<serde_json::Value> = self
             .registry
             .list()
             .map_err(ToolError::DefinitiveFailure)?
             .iter()
             .filter(|s| s.model_invocable)
-            .filter(|s| is_surfaced(s, self.activations.as_ref()))
+            .filter(|s| is_surfaced_with_touched(s, touched.as_deref()))
             .filter(|s| query.as_deref().is_none_or(|q| matches_query(s, q)))
             .map(catalog_entry)
             .collect();

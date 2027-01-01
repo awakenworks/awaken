@@ -193,6 +193,20 @@ fn strip_smuggling_chars(text: &str) -> (String, usize) {
     (out, stripped)
 }
 
+fn injection_set() -> &'static regex::RegexSet {
+    static SET: OnceLock<regex::RegexSet> = OnceLock::new();
+    SET.get_or_init(|| {
+        regex::RegexSet::new(injection_patterns().iter().map(|(re, _, _)| re.as_str())).unwrap()
+    })
+}
+
+fn secret_set() -> &'static regex::RegexSet {
+    static SET: OnceLock<regex::RegexSet> = OnceLock::new();
+    SET.get_or_init(|| {
+        regex::RegexSet::new(secret_patterns().iter().map(|(re, _, _)| re.as_str())).unwrap()
+    })
+}
+
 #[async_trait]
 impl WebContentScreener for DefaultWebContentScreener {
     async fn screen(
@@ -226,26 +240,28 @@ impl WebContentScreener for DefaultWebContentScreener {
             });
         }
 
-        for (regex, id, summary) in injection_patterns() {
-            if regex.is_match(&cleaned) {
-                signals.push(WebContentSafetySignal {
-                    category: WebContentSafetyCategory::PromptInjectionAttempt,
-                    severity: WebContentSafetySeverity::High,
-                    pattern_id: (*id).into(),
-                    summary: (*summary).into(),
-                });
-            }
+        let inj_matches = injection_set().matches(&cleaned);
+        let inj_pats = injection_patterns();
+        for idx in inj_matches.iter() {
+            let (_, id, summary) = &inj_pats[idx];
+            signals.push(WebContentSafetySignal {
+                category: WebContentSafetyCategory::PromptInjectionAttempt,
+                severity: WebContentSafetySeverity::High,
+                pattern_id: (*id).into(),
+                summary: (*summary).into(),
+            });
         }
 
-        for (regex, id, summary) in secret_patterns() {
-            if regex.is_match(&cleaned) {
-                signals.push(WebContentSafetySignal {
-                    category: WebContentSafetyCategory::CredentialOrSecretLeak,
-                    severity: WebContentSafetySeverity::High,
-                    pattern_id: (*id).into(),
-                    summary: (*summary).into(),
-                });
-            }
+        let sec_matches = secret_set().matches(&cleaned);
+        let sec_pats = secret_patterns();
+        for idx in sec_matches.iter() {
+            let (_, id, summary) = &sec_pats[idx];
+            signals.push(WebContentSafetySignal {
+                category: WebContentSafetyCategory::CredentialOrSecretLeak,
+                severity: WebContentSafetySeverity::High,
+                pattern_id: (*id).into(),
+                summary: (*summary).into(),
+            });
         }
 
         if signals.is_empty() {
@@ -263,12 +279,14 @@ impl WebContentScreener for DefaultWebContentScreener {
                 signals,
             }),
             WebContentSafetyMode::Redact => {
-                for (regex, _, _) in secret_patterns() {
+                for idx in sec_matches.iter() {
+                    let (regex, _, _) = &sec_pats[idx];
                     cleaned = regex
                         .replace_all(&cleaned, "[REDACTED_SECRET]")
                         .into_owned();
                 }
-                for (regex, _, _) in injection_patterns() {
+                for idx in inj_matches.iter() {
+                    let (regex, _, _) = &inj_pats[idx];
                     cleaned = regex
                         .replace_all(&cleaned, "[REDACTED_UNTRUSTED_DIRECTIVE]")
                         .into_owned();

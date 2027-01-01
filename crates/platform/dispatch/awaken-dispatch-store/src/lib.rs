@@ -15,6 +15,175 @@ mod postgres_identity;
 mod sqlite;
 mod wake;
 
+/// Process-local, notification-only per-Run cancellation wakeup hub.
+/// Retains entries only while a worker claim actively watches for cancellation.
+#[derive(Default)]
+pub(crate) struct CancelWakeHub {
+    waiters: awaken_sync::LeafLock<std::collections::HashMap<String, CancelWakeRegistration>>,
+}
+
+struct CancelWakeRegistration {
+    entry: std::sync::Arc<CancelWakeEntry>,
+    subscribers: usize,
+}
+
+struct CancelWakeEntry {
+    seq: std::sync::atomic::AtomicU64,
+    notify: tokio::sync::Notify,
+}
+
+pub(crate) struct CancelWakeSubscription {
+    hub: std::sync::Arc<CancelWakeHub>,
+    run_id: String,
+    entry: std::sync::Arc<CancelWakeEntry>,
+    seen_seq: u64,
+}
+
+impl CancelWakeHub {
+    pub(crate) fn subscribe(self: &std::sync::Arc<Self>, run_id: &str) -> CancelWakeSubscription {
+        let mut waiters = self.waiters.lock();
+        let registration =
+            waiters
+                .entry(run_id.to_owned())
+                .or_insert_with(|| CancelWakeRegistration {
+                    entry: std::sync::Arc::new(CancelWakeEntry {
+                        seq: std::sync::atomic::AtomicU64::new(0),
+                        notify: tokio::sync::Notify::new(),
+                    }),
+                    subscribers: 0,
+                });
+        registration.subscribers += 1;
+        let entry = std::sync::Arc::clone(&registration.entry);
+        let seen_seq = entry.seq.load(std::sync::atomic::Ordering::Acquire);
+        CancelWakeSubscription {
+            hub: std::sync::Arc::clone(self),
+            run_id: run_id.to_owned(),
+            entry,
+            seen_seq,
+        }
+    }
+
+    pub(crate) fn notify(&self, run_id: &str) {
+        let entry = self
+            .waiters
+            .lock()
+            .get(run_id)
+            .map(|registration| std::sync::Arc::clone(&registration.entry));
+        if let Some(entry) = entry {
+            entry.seq.fetch_add(1, std::sync::atomic::Ordering::Release);
+            entry.notify.notify_waiters();
+        }
+    }
+
+    /// Wait up to `max_wait` for `observe` to report a non-`Current` lease
+    /// renewal outcome, waking immediately whenever `notify(run_id)` fires.
+    pub(crate) async fn wait_until_not_current<F, Fut>(
+        self: &std::sync::Arc<Self>,
+        run_id: &str,
+        max_wait: std::time::Duration,
+        mut observe: F,
+    ) -> Result<
+        Option<awaken_dispatch_contract::LeaseRenewalOutcome>,
+        awaken_dispatch_contract::DispatchError,
+    >
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<
+                Output = Result<
+                    awaken_dispatch_contract::LeaseRenewalOutcome,
+                    awaken_dispatch_contract::DispatchError,
+                >,
+            >,
+    {
+        // Subscribe before the first read so no cancellation committed between
+        // the check and the await can be missed.
+        let mut sub = self.subscribe(run_id);
+        let initial = observe().await?;
+        if initial != awaken_dispatch_contract::LeaseRenewalOutcome::Current || max_wait.is_zero() {
+            return Ok(Some(initial));
+        }
+        let deadline = awaken_time::mono::now() + max_wait;
+        loop {
+            tokio::select! {
+                biased;
+                () = sub.notified() => {
+                    let next = observe().await?;
+                    if next != awaken_dispatch_contract::LeaseRenewalOutcome::Current {
+                        return Ok(Some(next));
+                    }
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    return Ok(Some(observe().await?));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) type DispatchClaimObservationRow = (
+    String,
+    Option<String>,
+    i64,
+    i64,
+    Option<String>,
+    Option<i64>,
+);
+
+/// Classify a read-only `runtime_dispatch` claim observation row for both
+/// SQLite and PostgreSQL `wait_for_cancellation` implementations.
+pub(crate) fn renewal_outcome_from_row(
+    row: Option<DispatchClaimObservationRow>,
+    claim_owner: &str,
+    claim_epoch: i64,
+) -> awaken_dispatch_contract::LeaseRenewalOutcome {
+    let Some((
+        status,
+        owner,
+        persisted_epoch,
+        cancellation_requested,
+        attempt_owner,
+        attempt_epoch,
+    )) = row
+    else {
+        return awaken_dispatch_contract::LeaseRenewalOutcome::Lost;
+    };
+    let current_claim = matches!(status.as_str(), "running" | "reservation_running")
+        && owner.as_deref() == Some(claim_owner)
+        && persisted_epoch == claim_epoch;
+    let cancelled_physical_attempt = cancellation_requested != 0
+        && attempt_owner.as_deref() == Some(claim_owner)
+        && attempt_epoch == Some(claim_epoch);
+    dispatch::decide_lease_renewal(current_claim, cancelled_physical_attempt)
+}
+
+impl CancelWakeSubscription {
+    pub(crate) async fn notified(&mut self) {
+        loop {
+            let notified = self.entry.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let current = self.entry.seq.load(std::sync::atomic::Ordering::Acquire);
+            if current != self.seen_seq {
+                self.seen_seq = current;
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for CancelWakeSubscription {
+    fn drop(&mut self) {
+        let mut waiters = self.hub.waiters.lock();
+        if let Some(registration) = waiters.get_mut(&self.run_id) {
+            registration.subscribers = registration.subscribers.saturating_sub(1);
+            if registration.subscribers == 0 {
+                waiters.remove(&self.run_id);
+            }
+        }
+    }
+}
+
 // Re-export the shared zero-IO domain helpers internally so the moved SQLite
 // and PostgreSQL submodules keep their exact authority calls without duplicating
 // any domain transition rule.

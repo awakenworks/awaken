@@ -1768,7 +1768,9 @@ pub(crate) fn decode_html_entities(input: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'&'
-            && let Some(semi) = input[i + 1..].find(';').filter(|&len| len <= 12)
+            && let Some(semi) = bytes[i + 1..(i + 1 + 13).min(bytes.len())]
+                .iter()
+                .position(|&b| b == b';')
         {
             let entity = &input[i + 1..i + 1 + semi];
             if let Some(decoded) = decode_single_entity(entity) {

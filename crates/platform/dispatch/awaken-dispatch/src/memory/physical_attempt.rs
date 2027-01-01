@@ -123,6 +123,9 @@ impl MemoryDispatchStore {
             row.active_attempt_binding = None;
             row.active_attempt_closing = false;
             row.retired_attempt_epoch = claim.epoch;
+            if row.cancellation_requested {
+                row.retry_not_before_ms = None;
+            }
         }
         Ok(outcome)
     }

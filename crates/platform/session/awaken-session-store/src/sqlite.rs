@@ -699,7 +699,7 @@ impl SqliteManagedSessionRepository {
                     .await
                     .map_err(storage)?;
                 }
-                Self::sync_session_indexes(&mut tx, &scope_id, &session).await?;
+                Self::sync_session_indexes(&mut tx, &scope_id, None, &session).await?;
             } else if let Some(canonical) = canonical {
                 sqlx::query(
                     "UPDATE managed_session SET aggregate_json=?2, revision=?3 WHERE session_id=?1",
@@ -718,26 +718,32 @@ impl SqliteManagedSessionRepository {
     async fn sync_session_indexes(
         tx: &mut SqliteConnection,
         owner_scope: &str,
+        previous: Option<&PersistedSession>,
         session: &PersistedSession,
     ) -> Result<(), SessionRepositoryError> {
-        sqlx::query("DELETE FROM managed_session_vault_reference WHERE session_id = ?1")
-            .bind(session.session_id.as_str())
-            .execute(&mut *tx)
-            .await
-            .map_err(storage)?;
-        for vault_id in referenced_vault_ids(session) {
-            sqlx::query(
-                "INSERT INTO managed_session_vault_reference (session_id, vault_id) \
-                 VALUES (?1, ?2)",
-            )
-            .bind(session.session_id.as_str())
-            .bind(vault_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(storage)?;
+        let next_vaults = referenced_vault_ids(session);
+        let vaults_unchanged =
+            previous.is_some_and(|prev| referenced_vault_ids(prev) == next_vaults);
+        if !vaults_unchanged {
+            sqlx::query("DELETE FROM managed_session_vault_reference WHERE session_id = ?1")
+                .bind(session.session_id.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(storage)?;
+            for vault_id in next_vaults {
+                sqlx::query(
+                    "INSERT INTO managed_session_vault_reference (session_id, vault_id) \
+                     VALUES (?1, ?2)",
+                )
+                .bind(session.session_id.as_str())
+                .bind(vault_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage)?;
+            }
         }
-        Self::sync_credential_source_index(tx, session).await?;
-        crate::catalog_sql::sync_sqlite(tx, owner_scope, session).await?;
+        Self::sync_credential_source_index(tx, previous, session).await?;
+        crate::catalog_sql::sync_sqlite_with_previous(tx, owner_scope, previous, session).await?;
         let obligation = worker_obligation_index(session);
         if session.needs_reconciliation() {
             sqlx::query(
@@ -774,19 +780,28 @@ impl SqliteManagedSessionRepository {
                     "Worker demand root is absent from reconciliation index",
                 ));
             }
-            sqlx::query("DELETE FROM managed_session_reconciliation_work WHERE session_id = ?1")
+            if previous.is_none_or(PersistedSession::needs_reconciliation) {
+                sqlx::query(
+                    "DELETE FROM managed_session_reconciliation_work WHERE session_id = ?1",
+                )
                 .bind(session.session_id.as_str())
                 .execute(&mut *tx)
                 .await
                 .map_err(storage)?;
+            }
         }
         Ok(())
     }
 
     async fn sync_credential_source_index(
         tx: &mut SqliteConnection,
+        previous: Option<&PersistedSession>,
         session: &PersistedSession,
     ) -> Result<(), SessionRepositoryError> {
+        let next_sources = referenced_mcp_credential_source_ids(session);
+        if previous.is_some_and(|prev| referenced_mcp_credential_source_ids(prev) == next_sources) {
+            return Ok(());
+        }
         sqlx::query(
             "DELETE FROM managed_session_credential_source_reference WHERE session_id = ?1",
         )
@@ -794,7 +809,7 @@ impl SqliteManagedSessionRepository {
         .execute(&mut *tx)
         .await
         .map_err(storage)?;
-        for source_id in referenced_mcp_credential_source_ids(session) {
+        for source_id in next_sources {
             sqlx::query(
                 "INSERT INTO managed_session_credential_source_reference \
                     (session_id, credential_source_id) VALUES (?1, ?2)",
@@ -1021,7 +1036,7 @@ impl SessionRepository for SqliteManagedSessionRepository {
                 ));
             }
             Self::adopt_creation_intent(&mut tx, session.session_id.as_str()).await?;
-            Self::sync_session_indexes(&mut tx, owner_scope, &session).await?;
+            Self::sync_session_indexes(&mut tx, owner_scope, None, &session).await?;
             sqlx::query(
                 "INSERT INTO managed_session_idempotency
                 (session_id, idempotency_key, payload_hash, committed_revision)
@@ -1149,7 +1164,8 @@ impl SessionRepository for SqliteManagedSessionRepository {
             if current_owner != owner_scope || current_revision != mutation.expected_revision {
                 return Ok(SessionMutationResult::Conflict { current_revision });
             }
-            let (mut deleted_admissions, private_content, _) = validate_current_mutation(&mutation, current_row)?;
+            let (mut deleted_admissions, private_content, previous_session) =
+                validate_current_mutation(&mutation, current_row)?;
             if matches!(&mutation.payload, SessionMutationPayload::Delete(_)) {
                 let noops = sqlx::query_as::<_, (String, String, i64)>(
                     "SELECT idempotency_key, payload_hash, committed_revision \
@@ -1191,7 +1207,13 @@ impl SessionRepository for SqliteManagedSessionRepository {
                     if affected != 1 {
                         return Ok(SessionMutationResult::Conflict { current_revision });
                     }
-                    Self::sync_session_indexes(&mut tx, owner_scope, &replacement).await?;
+                    Self::sync_session_indexes(
+                        &mut tx,
+                        owner_scope,
+                        Some(&previous_session),
+                        &replacement,
+                    )
+                    .await?;
                 }
                 SessionMutationPayload::Delete(tombstone) => {
                     let affected = sqlx::query(

@@ -3,12 +3,60 @@
 //! Evaluates a pattern against a `(tool_id, tool_args)` pair and returns a
 //! [`MatchResult`] with specificity information for priority-based rule ordering.
 
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use serde_json::Value;
 
 use crate::types::{
     ArgMatcher, FieldCondition, MatchOp, MatchResult, PathSegment, Specificity, ToolCallPattern,
     ToolMatcher,
 };
+
+const PATTERN_CACHE_MAX_ENTRIES: usize = 512;
+
+thread_local! {
+    static REGEX_CACHE: RefCell<HashMap<String, Option<Arc<regex::Regex>>>> =
+        RefCell::new(HashMap::new());
+    static NORMALIZED_GLOB_CACHE: RefCell<HashMap<String, Arc<str>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn cached_regex(pattern: &str) -> Option<Arc<regex::Regex>> {
+    REGEX_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(entry) = cache.get(pattern) {
+            return entry.clone();
+        }
+        let compiled = regex::RegexBuilder::new(pattern)
+            .size_limit(1 << 20)
+            .build()
+            .ok()
+            .map(Arc::new);
+        if cache.len() >= PATTERN_CACHE_MAX_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(pattern.to_owned(), compiled.clone());
+        compiled
+    })
+}
+
+fn cached_normalized_glob(pattern: &str) -> Arc<str> {
+    NORMALIZED_GLOB_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(entry) = cache.get(pattern) {
+            return Arc::clone(entry);
+        }
+        let normalized: Arc<str> = Arc::from(normalize_wildcards(pattern));
+        if cache.len() >= PATTERN_CACHE_MAX_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(pattern.to_owned(), Arc::clone(&normalized));
+        normalized
+    })
+}
 
 /// Evaluate whether a pattern matches a tool call.
 #[must_use]
@@ -118,34 +166,58 @@ pub fn resolve_path<'a>(value: &'a Value, path: &[PathSegment]) -> Vec<&'a Value
     }
 }
 
-/// Infer the "primary" field value from tool args.
-///
-/// - If args is an object with exactly one key, use that value as string.
-/// - Otherwise, stringify the whole args.
-fn infer_primary_value(args: &Value) -> String {
+/// Infer the "primary" field value from tool args without unnecessary cloning.
+fn infer_primary_value(args: &Value) -> Cow<'_, str> {
     if let Some(obj) = args.as_object()
         && obj.len() == 1
         && let Some(v) = obj.values().next()
     {
-        return value_to_string(v);
+        return value_to_cow(v);
     }
-    value_to_string(args)
+    value_to_cow(args)
+}
+
+fn value_to_cow(v: &Value) -> Cow<'_, str> {
+    match v {
+        Value::String(s) => Cow::Borrowed(s.as_str()),
+        Value::Null => Cow::Borrowed(""),
+        Value::Bool(true) => Cow::Borrowed("true"),
+        Value::Bool(false) => Cow::Borrowed("false"),
+        Value::Number(n) => Cow::Owned(n.to_string()),
+        other => Cow::Owned(other.to_string()),
+    }
 }
 
 /// Convert a JSON value to a string for matching.
 pub fn value_to_string(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        Value::Null => String::new(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
-        other => other.to_string(),
-    }
+    value_to_cow(v).into_owned()
 }
 
 // ---------------------------------------------------------------------------
 // Condition evaluation
 // ---------------------------------------------------------------------------
+
+/// Fast zero-allocation lookup for paths that contain no wildcards (`AnyIndex`/`Wildcard`).
+/// Returns `Some(resolved)` if the path is deterministic, or `None` if it contains wildcards.
+fn resolve_deterministic_path<'a>(
+    mut value: &'a Value,
+    path: &[PathSegment],
+) -> Option<Option<&'a Value>> {
+    for seg in path {
+        match seg {
+            PathSegment::Field(name) => match value.get(name.as_str()) {
+                Some(child) => value = child,
+                None => return Some(None),
+            },
+            PathSegment::Index(i) => match value.as_array().and_then(|arr| arr.get(*i)) {
+                Some(child) => value = child,
+                None => return Some(None),
+            },
+            PathSegment::AnyIndex | PathSegment::Wildcard => return None,
+        }
+    }
+    Some(Some(value))
+}
 
 /// Evaluate a single field condition against a JSON value.
 ///
@@ -153,14 +225,49 @@ pub fn value_to_string(v: &Value) -> String {
 /// to `false` regardless of operator polarity.
 #[must_use]
 pub fn evaluate_field_condition(cond: &FieldCondition, args: &Value) -> bool {
+    if let Some(maybe_leaf) = resolve_deterministic_path(args, &cond.path) {
+        let Some(leaf) = maybe_leaf else {
+            return false;
+        };
+        return evaluate_op(&cond.op, &cond.value, &value_to_cow(leaf));
+    }
     let resolved = resolve_path(args, &cond.path);
     if resolved.is_empty() {
         return false;
     }
     // Existential: any resolved value matching -> condition passes.
-    resolved
-        .iter()
-        .any(|v| evaluate_op(&cond.op, &cond.value, &value_to_string(v)))
+    match &cond.op {
+        MatchOp::Regex => {
+            let Some(re) = cached_regex(&cond.value) else {
+                return false;
+            };
+            resolved.iter().any(|v| re.is_match(&value_to_cow(v)))
+        }
+        MatchOp::NotRegex => {
+            let Some(re) = cached_regex(&cond.value) else {
+                return true;
+            };
+            resolved.iter().any(|v| !re.is_match(&value_to_cow(v)))
+        }
+        MatchOp::Glob => {
+            let normalized = cached_normalized_glob(&cond.value);
+            resolved
+                .iter()
+                .any(|v| glob_match::glob_match(&normalized, &value_to_cow(v)))
+        }
+        MatchOp::NotGlob => {
+            let normalized = cached_normalized_glob(&cond.value);
+            resolved
+                .iter()
+                .any(|v| !glob_match::glob_match(&normalized, &value_to_cow(v)))
+        }
+        MatchOp::Exact => resolved
+            .iter()
+            .any(|v| value_to_cow(v).as_ref() == cond.value.as_str()),
+        MatchOp::NotExact => resolved
+            .iter()
+            .any(|v| value_to_cow(v).as_ref() != cond.value.as_str()),
+    }
 }
 
 /// Evaluate a match operator against a string value.
@@ -169,21 +276,17 @@ pub fn evaluate_op(op: &MatchOp, pattern: &str, value: &str) -> bool {
     match op {
         MatchOp::Glob => wildcard_match(pattern, value),
         MatchOp::Exact => pattern == value,
-        MatchOp::Regex => regex::Regex::new(pattern)
-            .map(|re| re.is_match(value))
-            .unwrap_or(false),
+        MatchOp::Regex => cached_regex(pattern).is_some_and(|re| re.is_match(value)),
         MatchOp::NotGlob => !wildcard_match(pattern, value),
         MatchOp::NotExact => pattern != value,
-        MatchOp::NotRegex => regex::Regex::new(pattern)
-            .map(|re| !re.is_match(value))
-            .unwrap_or(true),
+        MatchOp::NotRegex => cached_regex(pattern).is_none_or(|re| !re.is_match(value)),
     }
 }
 
 /// Wildcard match where `*` matches any characters including `/`.
 #[must_use]
 pub fn wildcard_match(pattern: &str, value: &str) -> bool {
-    let normalized = normalize_wildcards(pattern);
+    let normalized = cached_normalized_glob(pattern);
     glob_match::glob_match(&normalized, value)
 }
 

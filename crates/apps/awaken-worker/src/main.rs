@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+#[global_allocator]
+static GLOBAL: awaken_service_lifecycle::MiMalloc = awaken_service_lifecycle::MiMalloc;
+
 fn main() -> ExitCode {
     awaken_service_lifecycle::block_on_service(|| async {
         match run().await {

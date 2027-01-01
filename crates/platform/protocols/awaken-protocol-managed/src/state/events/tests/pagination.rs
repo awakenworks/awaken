@@ -112,7 +112,7 @@ async fn history_time_v2_uses_typed_root_and_event_evidence_without_changing_v1(
     for event in record.events.iter_mut() {
         event.processed_at = Some(LEGACY_UNRECORDED_AT.into());
     }
-    record.event_times = HashMap::from([("known".into(), real_placeholder)]);
+    record.event_times = HashMap::from([("known".into(), real_placeholder)]).into();
     record.rebuild_event_page_index();
     let v1_events =
         ManagedState::project_event_page(&record, &id, &id, None, None, false, |_| true).unwrap();
@@ -208,7 +208,8 @@ async fn history_time_v2_uses_typed_root_and_event_evidence_without_changing_v1(
     record.event_thread_owners = HashMap::from([
         ("known".into(), "child".into()),
         ("unknown".into(), "child".into()),
-    ]);
+    ])
+    .into();
     record.rebuild_event_page_index();
     state
         .sessions
@@ -475,7 +476,8 @@ async fn indexed_pages_match_filtered_directional_visibility_and_cursor_rules() 
             ("hidden".into(), "child".into()),
             ("tool".into(), "child".into()),
             ("thread-tool".into(), "child".into()),
-        ]);
+        ])
+        .into();
         if let Some(owner) = action_owner {
             record
                 .event_thread_owners

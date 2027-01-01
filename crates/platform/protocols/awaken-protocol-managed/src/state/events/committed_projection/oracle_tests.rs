@@ -170,7 +170,7 @@ impl ManagedState {
             ProjectionDeliveryMemo::default(),
         )?;
         match self
-            .build_committed_projection_candidate_over(session_id, persisted, base, started)
+            .build_committed_projection_candidate_over(session_id, &persisted, base, started)
             .await?
         {
             publication::ProjectionRefreshBuild::Complete(candidate) => {
@@ -246,7 +246,7 @@ async fn candidate_uses_committed_prefix_even_when_warm_progress_is_poisoned() {
             .unwrap();
         state.build_committed_projection_candidate_over(
             session_id,
-            persisted.clone(),
+            &persisted,
             fresh,
             awaken_time::mono::Stopwatch::start(),
         )

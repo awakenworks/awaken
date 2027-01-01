@@ -136,6 +136,8 @@ struct ThreadIndex<'a> {
     aligned: bool,
     messages_by_id: HashMap<&'a str, Vec<usize>>,
     messages_by_response: HashMap<(String, usize, usize), Vec<usize>>,
+    audit_events: HashSet<(&'a str, u64)>,
+    run_ids: HashSet<&'a str>,
     transcript: CommittedTranscriptEvidence,
 }
 
@@ -146,12 +148,22 @@ impl<'a> ThreadIndex<'a> {
         for (index, message) in snapshot.messages.iter().enumerate() {
             messages_by_id.entry(&message.id.0).or_default().push(index);
         }
-        let run_ids = snapshot
+        let run_ids_vec = snapshot
             .runs
             .iter()
             .map(|run| run.id.clone())
             .collect::<Vec<_>>();
-        let coordinates = assistant_response_coordinates(&snapshot.messages, &run_ids);
+        let run_ids = snapshot
+            .runs
+            .iter()
+            .map(|run| run.id.0.as_str())
+            .collect::<HashSet<_>>();
+        let audit_events = snapshot
+            .events
+            .iter()
+            .map(|audit| (audit.run_id.0.as_str(), audit.sequence))
+            .collect::<HashSet<_>>();
+        let coordinates = assistant_response_coordinates(&snapshot.messages, &run_ids_vec);
         let mut messages_by_response = HashMap::<(String, usize, usize), Vec<usize>>::new();
         for (index, message) in snapshot.messages.iter().enumerate() {
             if let Some(coordinate) = coordinates.get(&message.id.0) {
@@ -166,6 +178,8 @@ impl<'a> ThreadIndex<'a> {
             aligned,
             messages_by_id,
             messages_by_response,
+            audit_events,
+            run_ids,
             transcript: committed_transcript_evidence(&snapshot.messages),
         }
     }
@@ -225,6 +239,12 @@ pub fn report_commit_cursor(
 pub struct OrderIndex<'a> {
     evidence: OrderEvidence<'a>,
     lifecycle_by_cursor: HashMap<RunLifecycleCursor, &'a RunLifecycleEvent>,
+    /// Run boundary lifecycle events grouped by `(thread_id, run_id)`, sorted by cursor.
+    run_boundaries: HashMap<(&'a str, &'a str), Vec<&'a RunLifecycleEvent>>,
+    /// `Awaiting` lifecycle events grouped by `thread_id` in evidence order.
+    pub(super) awaiting_by_thread: HashMap<&'a str, Vec<&'a RunLifecycleEvent>>,
+    /// Historical pending records grouped by `tool_use_id`.
+    pub(super) pending_by_call_id: HashMap<&'a str, Vec<(&'a RunLifecycleCursor, &'a Pending)>>,
     threads: HashMap<&'a str, ThreadIndex<'a>>,
     /// Answerable pause events keyed by (Thread, Run, call).
     pending_orders: HashMap<(String, String, String), EventPosition>,
@@ -233,11 +253,36 @@ pub struct OrderIndex<'a> {
 impl<'a> OrderIndex<'a> {
     #[must_use]
     pub fn new(evidence: OrderEvidence<'a>) -> Self {
-        let lifecycle_by_cursor = evidence
-            .lifecycle
-            .iter()
-            .map(|event| (event.cursor, event))
-            .collect::<HashMap<_, _>>();
+        let mut lifecycle_by_cursor = HashMap::with_capacity(evidence.lifecycle.len());
+        let mut run_boundaries: HashMap<(&'a str, &'a str), Vec<&'a RunLifecycleEvent>> =
+            HashMap::new();
+        let mut awaiting_by_thread: HashMap<&'a str, Vec<&'a RunLifecycleEvent>> = HashMap::new();
+        for event in evidence.lifecycle {
+            lifecycle_by_cursor.insert(event.cursor, event);
+            if SessionAgentRunBoundary::is_boundary(event.kind) {
+                run_boundaries
+                    .entry((event.thread_id.0.as_str(), event.run_id.0.as_str()))
+                    .or_default()
+                    .push(event);
+            }
+            if event.kind == RunLifecycleEventKind::Awaiting {
+                awaiting_by_thread
+                    .entry(event.thread_id.0.as_str())
+                    .or_default()
+                    .push(event);
+            }
+        }
+        for boundaries in run_boundaries.values_mut() {
+            boundaries.sort_by_key(|event| event.cursor);
+        }
+        let mut pending_by_call_id: HashMap<&'a str, Vec<(&'a RunLifecycleCursor, &'a Pending)>> =
+            HashMap::with_capacity(evidence.historical_pending.len());
+        for (cursor, pending) in evidence.historical_pending {
+            pending_by_call_id
+                .entry(pending.tool_use_id.as_str())
+                .or_default()
+                .push((cursor, pending));
+        }
         let mut threads = HashMap::new();
         if let Some(root) = evidence.root {
             threads.insert(evidence.session_id, ThreadIndex::new(root));
@@ -248,6 +293,9 @@ impl<'a> OrderIndex<'a> {
         let mut index = Self {
             evidence,
             lifecycle_by_cursor,
+            run_boundaries,
+            awaiting_by_thread,
+            pending_by_call_id,
             threads,
             pending_orders: HashMap::new(),
         };
@@ -309,12 +357,13 @@ impl<'a> OrderIndex<'a> {
     // message-qualified id and keeps its own Message cursor. A current ticket
     // cannot re-anchor a historical call to an earlier unaudited wait.
     fn index_pending_orders(&self) -> HashMap<(String, String, String), EventPosition> {
-        let lifecycle = self.evidence.lifecycle;
         let mut orders = HashMap::new();
         for (cursor, pending) in self.evidence.historical_pending {
-            let Some(awaiting) = lifecycle.iter().find(|event| {
-                event.cursor == *cursor && event.kind == RunLifecycleEventKind::Awaiting
-            }) else {
+            let Some(&awaiting) = self
+                .lifecycle_by_cursor
+                .get(cursor)
+                .filter(|event| event.kind == RunLifecycleEventKind::Awaiting)
+            else {
                 continue;
             };
             let next_terminal_source_commit_cursor = self
@@ -340,36 +389,39 @@ impl<'a> OrderIndex<'a> {
     }
 
     fn next_run_boundary(&self, awaiting: &RunLifecycleEvent) -> Option<&RunLifecycleEvent> {
-        self.evidence
-            .lifecycle
-            .iter()
-            .filter(|event| {
-                event.thread_id == awaiting.thread_id
-                    && event.run_id == awaiting.run_id
-                    && event.cursor > awaiting.cursor
-                    && SessionAgentRunBoundary::is_boundary(event.kind)
-            })
-            .min_by_key(|event| event.cursor)
+        let boundaries = self
+            .run_boundaries
+            .get(&(awaiting.thread_id.0.as_str(), awaiting.run_id.0.as_str()))?;
+        let idx = boundaries.partition_point(|event| event.cursor <= awaiting.cursor);
+        boundaries.get(idx).copied()
     }
 
     /// Every accepted inbound command, at its immutable admission fence.
     /// Admission order within the retained batches breaks ties; an entry
     /// without a fence is not public yet.
     pub fn inbound_orders(&self) -> impl Iterator<Item = (&'a str, EventPosition)> + '_ {
+        let facts = self.evidence.updates.map(|history| history.facts());
+        let facts_sorted = facts.is_some_and(|slice| {
+            slice
+                .windows(2)
+                .all(|pair| pair[0].admitted_batch_count() <= pair[1].admitted_batch_count())
+        });
         self.evidence
             .batches
             .iter()
             .enumerate()
             .filter_map(move |(batch_index, batch)| {
                 let anchor = batch.admission_projection_anchor?;
-                let root_rank =
-                    batch_index.checked_add(self.evidence.updates.map_or(0, |history| {
-                        history
-                            .facts()
-                            .iter()
-                            .filter(|fact| fact.admitted_batch_count() <= batch_index as u64)
-                            .count()
-                    }))?;
+                let updates_before = match facts {
+                    Some(slice) if facts_sorted => slice
+                        .partition_point(|fact| fact.admitted_batch_count() <= batch_index as u64),
+                    Some(slice) => slice
+                        .iter()
+                        .filter(|fact| fact.admitted_batch_count() <= batch_index as u64)
+                        .count(),
+                    None => 0,
+                };
+                let root_rank = batch_index.checked_add(updates_before)?;
                 Some(
                     batch
                         .events
@@ -727,11 +779,11 @@ impl<'a> OrderIndex<'a> {
                 FactProvenance::Audit { run_id, sequence },
                 ManagedEventType::ModelRequestStart | ManagedEventType::ModelRequestEnd,
             ) => {
-                let snapshot = self.threads.get(key.thread.as_str())?.snapshot;
-                snapshot
-                    .events
-                    .iter()
-                    .any(|audit| audit.run_id.0 == *run_id && audit.sequence == *sequence)
+                let thread = self.threads.get(key.thread.as_str())?;
+                let snapshot = thread.snapshot;
+                thread
+                    .audit_events
+                    .contains(&(run_id.as_str(), *sequence))
                     .then(|| {
                         let source_commit_cursor =
                             awaken_agent_contract::decode_run_lifecycle_cursor(RunLifecycleCursor(
@@ -750,8 +802,9 @@ impl<'a> OrderIndex<'a> {
                     })
             }
             (FactProvenance::RunState { run_id }, ManagedEventType::RunContextCompacted) => {
-                let snapshot = self.threads.get(key.thread.as_str())?.snapshot;
-                if !snapshot.runs.iter().any(|run| run.id.0 == *run_id) {
+                let thread = self.threads.get(key.thread.as_str())?;
+                let snapshot = thread.snapshot;
+                if !thread.run_ids.contains(run_id.as_str()) {
                     return None;
                 }
                 let source_commit_cursor =

@@ -10,7 +10,7 @@ import { ArrowLeft, ArrowRight, Braces, Check, Copy, Sparkles } from "@awaken/ui
 import { Button, EventItem, EventList } from "@awaken/ui/core";
 import { Drawer, JsonInspector, Pill } from "../ui";
 import type { SessionEvent } from "../../lib/api/types";
-import { isToolUseEvent, pairToolResults, toolIdentity, traceGroups, traceSpans } from "../../lib/session-log";
+import { isToolUseEvent, pairToolResults, traceGroups, traceSpans } from "../../lib/session-log";
 import type { SpanKind, TraceSpan } from "../../lib/session-log";
 import { sessionEventSearch, sessionViewSearch } from "../../lib/session-view";
 import { agentEditorPath } from "../../lib/navigation/paths";
@@ -83,19 +83,25 @@ export default function TraceView({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   useEffect(() => { if (selectedEventId) setInspectedId(selectedEventId); }, [selectedEventId]);
 
-  const allSpans = useMemo(() => traceSpans(log), [log]);
-  const groups = useMemo(() => traceGroups(log), [log]);
-  const tools = useMemo(() => enrichToolDiagnostics(log), [log]);
   const results = useMemo(() => pairToolResults(log), [log]);
+  const resultIdToCallId = useMemo(() => {
+    const rev = new Map<string, string>();
+    for (const [callId, result] of results) rev.set(result.id, callId);
+    return rev;
+  }, [results]);
+  const allSpans = useMemo(() => traceSpans(log, results), [log, results]);
+  const spansById = useMemo(() => new Map(allSpans.map(span => [span.id, span])), [allSpans]);
+  const groups = useMemo(() => traceGroups(log, allSpans), [log, allSpans]);
+  const tools = useMemo(() => enrichToolDiagnostics(log, results), [log, results]);
   const events = useMemo(() => new Map(log.map(event => [event.id, event])), [log]);
-  const summary = useMemo(() => summarizeTrace(log, allSpans), [log, allSpans]);
+  const summary = useMemo(() => summarizeTrace(log, allSpans, tools), [log, allSpans, tools]);
   const firstUserText = useMemo(() => firstUserMessageText(log), [log]);
 
   const selected = selectedEventId ? events.get(selectedEventId) : undefined;
-  const selectedCallId = selected && (isToolUseEvent(selected) ? selected.id : [...results].find(([, result]) => result.id === selected.id)?.[0]);
+  const selectedCallId = selected && (isToolUseEvent(selected) ? selected.id : resultIdToCallId.get(selected.id));
   const selectedCall = selectedCallId ? events.get(selectedCallId) : undefined;
   const selectedResult = selectedCallId ? results.get(selectedCallId) : undefined;
-  const selectedSpan = selectedEventId ? allSpans.find(span => span.id === selectedEventId) : undefined;
+  const selectedSpan = selectedEventId ? spansById.get(selectedEventId) : undefined;
 
   const filter = normalizeFilter(search.get("filter"));
   const setFilter = (nextFilter: TraceFilter) => {
@@ -106,21 +112,6 @@ export default function TraceView({
   };
 
   const normalizedQuery = query.trim().toLowerCase();
-  const matchesFilter = (span: TraceSpan) => (
-    filter === "errors" ? Boolean(span.error)
-      : filter === "tools" ? span.kind === "tool" || span.kind === "tool_result"
-        : filter === "requests" ? span.kind === "model_request"
-          : filter === "outcomes" ? span.kind === "outcome"
-            : true
-  );
-  const matchesSearch = (span: TraceSpan) => {
-    if (!normalizedQuery) return true;
-    const event = events.get(span.id);
-    const server = event && "mcp_server_name" in event && typeof event.mcp_server_name === "string" ? event.mcp_server_name : "";
-    const text = eventText(event);
-    return [span.label, span.id, event?.type ?? "", server, text].some(value => value.toLowerCase().includes(normalizedQuery));
-  };
-  const visible = (span: TraceSpan) => span.id === selectedEventId || (matchesFilter(span) && matchesSearch(span));
 
   const requestIndexById = useMemo(() => {
     const map = new Map<string, number>();
@@ -139,9 +130,30 @@ export default function TraceView({
     outcomes: allSpans.filter(span => span.kind === "outcome").length,
   }), [allSpans]);
 
-  const matchingGroups = groups.map(group => ({ ...group, events: group.events.filter(visible) })).filter(group => group.events.length);
-  const firstVisible = Math.max(0, matchingGroups.length - visibleCount);
-  const displayedGroups = matchingGroups.filter((group, index) => index >= firstVisible || group.events.some(event => event.id === (selectedEventId ?? inspectedId)));
+  const { matchingGroups, firstVisible, displayedGroups } = useMemo(() => {
+    const matchesFilter = (span: TraceSpan) => (
+      filter === "errors" ? Boolean(span.error)
+        : filter === "tools" ? span.kind === "tool" || span.kind === "tool_result"
+          : filter === "requests" ? span.kind === "model_request"
+            : filter === "outcomes" ? span.kind === "outcome"
+              : true
+    );
+    const matchesSearch = (span: TraceSpan) => {
+      if (!normalizedQuery) return true;
+      const event = events.get(span.id);
+      const server = event && "mcp_server_name" in event && typeof event.mcp_server_name === "string" ? event.mcp_server_name : "";
+      const text = eventText(event);
+      return [span.label, span.id, event?.type ?? "", server, text].some(value => value.toLowerCase().includes(normalizedQuery));
+    };
+    const isVisible = (span: TraceSpan) => span.id === selectedEventId || (matchesFilter(span) && matchesSearch(span));
+    const matched = groups
+      .map(group => ({ ...group, events: group.events.filter(isVisible) }))
+      .filter(group => group.events.length);
+    const first = Math.max(0, matched.length - visibleCount);
+    const focusId = selectedEventId ?? inspectedId;
+    const displayed = matched.filter((group, index) => index >= first || group.events.some(event => event.id === focusId));
+    return { matchingGroups: matched, firstVisible: first, displayedGroups: displayed };
+  }, [groups, filter, normalizedQuery, events, selectedEventId, inspectedId, visibleCount]);
   const visibleSpans = useMemo(() => displayedGroups.flatMap(group => group.events), [displayedGroups]);
   const selectedIndex = selectedEventId ? visibleSpans.findIndex(span => span.id === selectedEventId) : -1;
   const prevSpan = selectedIndex > 0 ? visibleSpans[selectedIndex - 1] : undefined;
@@ -157,7 +169,7 @@ export default function TraceView({
       .filter(span => span.error)
       .map(span => {
         const ev = events.get(span.id);
-        const pairedCallId = ev ? [...results].find(([, result]) => result.id === ev.id)?.[0] : undefined;
+        const pairedCallId = ev ? resultIdToCallId.get(ev.id) : undefined;
         const pairedCall = pairedCallId ? events.get(pairedCallId) : undefined;
         const callName = pairedCall && "name" in pairedCall && typeof pairedCall.name === "string" ? pairedCall.name : undefined;
         const text = eventText(ev);
@@ -376,15 +388,18 @@ export default function TraceView({
             </thead>
             <tbody>
               {tools.map(tool => {
-                const matching = log.filter(event => toolIdentity(event) === tool.key);
-                const target = matching.find(event => { const result = results.get(event.id); return result && "is_error" in result && result.is_error; }) ?? matching.at(-1)!;
+                const targetId = tool.targetEventId;
                 const pending = Math.max(0, tool.calls - tool.completed);
                 return (
                   <tr key={tool.key}>
                     <td>
-                      <Link to={`?${sessionEventSearch(search, target.id)}`}>
+                      {targetId ? (
+                        <Link to={`?${sessionEventSearch(search, targetId)}`}>
+                          <code>{tool.server ? `${tool.server} · ` : ""}{tool.name}</code>
+                        </Link>
+                      ) : (
                         <code>{tool.server ? `${tool.server} · ` : ""}{tool.name}</code>
-                      </Link>
+                      )}
                     </td>
                     <td className="mono">{tool.calls}</td>
                     <td className={tool.failures > 0 ? "mono err" : "mono mut"}>{tool.failures}</td>

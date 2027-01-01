@@ -282,7 +282,7 @@ impl SqliteDispatchStore {
             if let Some(fact) = &fact {
                 insert_operation(&mut tx, fact, self.clock.now_ms()).await?;
             }
-            sqlx::query("UPDATE runtime_dispatch SET active_attempt_owner = NULL, active_attempt_epoch = NULL, active_attempt_binding = NULL, active_attempt_closing = FALSE, retired_attempt_epoch = ?3 WHERE run_id = ?1 AND active_attempt_owner = ?2 AND active_attempt_epoch = ?3")
+            sqlx::query("UPDATE runtime_dispatch SET active_attempt_owner = NULL, active_attempt_epoch = NULL, active_attempt_binding = NULL, active_attempt_closing = FALSE, retired_attempt_epoch = ?3, retry_not_before = CASE WHEN cancel_requested <> 0 THEN NULL ELSE retry_not_before END WHERE run_id = ?1 AND active_attempt_owner = ?2 AND active_attempt_epoch = ?3")
                 .bind(&claim.run_id.0).bind(&claim.owner).bind(epoch).execute(&mut *tx).await.map_err(store_error)?;
         }
         tx.commit().await.map_err(store_error)?;

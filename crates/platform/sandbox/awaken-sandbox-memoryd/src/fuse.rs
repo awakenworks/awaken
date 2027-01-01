@@ -5,7 +5,7 @@
 //! [`MemoryFilesystem`] instead of an HTTP client, and reporting the store's real
 //! create/update timestamps in `getattr` (awaken-next reported `now()`).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,7 +26,7 @@ use libc::{EAGAIN, EEXIST, EINVAL, EIO, ENOENT, ENOSPC, ENOSYS, ENOTEMPTY, O_TRU
 use tokio::runtime::Runtime;
 use tokio::sync::broadcast;
 
-use crate::{FuseError, immediate_children, splice_bytes};
+use crate::{FuseError, immediate_children};
 use awaken_resource_contract::Invalidation;
 
 /// Poll cadence for the peer-projection invalidation listener (ADR-0053 D5). An
@@ -345,7 +345,8 @@ struct InodeTable {
     by_path: HashMap<String, u64>,
     by_ino: HashMap<u64, Node>,
     open_files: HashMap<u64, OpenFile>,
-    dirty_order: VecDeque<u64>,
+    dirty_count: usize,
+    dirty_seq: u64,
 }
 
 #[derive(Clone)]
@@ -363,12 +364,23 @@ struct OpenFile {
     generation: MemoryGeneration,
     buffer: Vec<u8>,
     dirty: bool,
+    last_dirty_seq: u64,
+}
+
+struct ContentLruNode {
+    path: String,
+    entry: CachedMemory,
+    prev: Option<usize>,
+    next: Option<usize>,
 }
 
 struct ContentLruCache {
     capacity: usize,
-    entries: HashMap<String, CachedMemory>,
-    order: VecDeque<String>,
+    entries: HashMap<String, usize>,
+    nodes: Vec<Option<ContentLruNode>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
 }
 
 struct CachedMemory {
@@ -381,19 +393,68 @@ impl ContentLruCache {
         Self {
             capacity,
             entries: HashMap::new(),
-            order: VecDeque::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
+    fn detach(&mut self, idx: usize) {
+        let (prev, next) = {
+            let node = self.nodes[idx].as_ref().expect("live cache node");
+            (node.prev, node.next)
+        };
+        match prev {
+            Some(p) => self.nodes[p].as_mut().expect("prev node").next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => self.nodes[n].as_mut().expect("next node").prev = prev,
+            None => self.tail = prev,
+        }
+        let node = self.nodes[idx].as_mut().expect("live cache node");
+        node.prev = None;
+        node.next = None;
+    }
+
+    fn push_tail(&mut self, idx: usize) {
+        let old_tail = self.tail;
+        if let Some(t) = old_tail {
+            self.nodes[t].as_mut().expect("tail node").next = Some(idx);
+        } else {
+            self.head = Some(idx);
+        }
+        let node = self.nodes[idx].as_mut().expect("live cache node");
+        node.prev = old_tail;
+        node.next = None;
+        self.tail = Some(idx);
+    }
+
+    fn move_to_tail(&mut self, idx: usize) {
+        if self.tail == Some(idx) {
+            return;
+        }
+        self.detach(idx);
+        self.push_tail(idx);
+    }
+
+    fn remove_idx(&mut self, idx: usize) {
+        self.detach(idx);
+        if let Some(node) = self.nodes[idx].take() {
+            self.entries.remove(&node.path);
+            self.free.push(idx);
         }
     }
 
     fn get(&mut self, path: &str) -> Option<Memory> {
-        let entry = self.entries.get(path)?;
-        if entry.inserted_at.elapsed() > CONTENT_CACHE_TTL {
-            self.remove_path(path);
+        let &idx = self.entries.get(path)?;
+        if self.nodes[idx].as_ref()?.entry.inserted_at.elapsed() > CONTENT_CACHE_TTL {
+            self.remove_idx(idx);
             return None;
         }
-        let value = entry.memory.clone();
-        self.touch(path);
-        Some(value)
+        self.move_to_tail(idx);
+        Some(self.nodes[idx].as_ref()?.entry.memory.clone())
     }
 
     fn put(&mut self, memory: Memory) {
@@ -401,43 +462,62 @@ impl ContentLruCache {
             return;
         }
         let path = memory.path.clone();
-        self.entries.insert(
-            path.clone(),
-            CachedMemory {
-                memory,
-                inserted_at: awaken_time::mono::now(),
-            },
-        );
-        self.touch(&path);
-        self.evict_over_capacity();
+        let entry = CachedMemory {
+            memory,
+            inserted_at: awaken_time::mono::now(),
+        };
+        if let Some(&idx) = self.entries.get(&path) {
+            self.nodes[idx].as_mut().expect("live cache node").entry = entry;
+            self.move_to_tail(idx);
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            let Some(oldest) = self.head else {
+                break;
+            };
+            self.remove_idx(oldest);
+        }
+        let node = ContentLruNode {
+            path: path.clone(),
+            entry,
+            prev: None,
+            next: None,
+        };
+        let idx = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = Some(node);
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            slot
+        };
+        self.push_tail(idx);
+        self.entries.insert(path, idx);
     }
 
     fn remove_path(&mut self, path: &str) {
-        self.entries.remove(path);
-        self.order.retain(|c| c != path);
+        if let Some(&idx) = self.entries.get(path) {
+            self.remove_idx(idx);
+        }
     }
 
     fn clear(&mut self) {
         self.entries.clear();
-        self.order.clear();
+        self.nodes.clear();
+        self.free.clear();
+        self.head = None;
+        self.tail = None;
     }
 
     fn clear_path_prefix(&mut self, prefix: &str) {
-        self.entries.retain(|path, _| !path.starts_with(prefix));
-        self.order.retain(|path| self.entries.contains_key(path));
-    }
-
-    fn touch(&mut self, path: &str) {
-        self.order.retain(|c| c != path);
-        self.order.push_back(path.to_string());
-    }
-
-    fn evict_over_capacity(&mut self) {
-        while self.entries.len() > self.capacity {
-            let Some(path) = self.order.pop_front() else {
-                break;
-            };
-            self.entries.remove(&path);
+        let to_remove: Vec<usize> = self
+            .entries
+            .iter()
+            .filter(|(path, _)| path.starts_with(prefix))
+            .map(|(_, &idx)| idx)
+            .collect();
+        for idx in to_remove {
+            self.remove_idx(idx);
         }
     }
 }
@@ -684,6 +764,7 @@ impl MemoryFuse {
             generation: memory.generation(),
             buffer,
             dirty: false,
+            last_dirty_seq: 0,
         })?;
         if truncate && let Err(error) = self.mark_fh_dirty(fh) {
             self.remove_fh(fh);
@@ -702,6 +783,7 @@ impl MemoryFuse {
             generation: memory.generation(),
             buffer: Vec::new(),
             dirty: false,
+            last_dirty_seq: 0,
         })?;
         self.cache_put(memory);
         Ok((fh, ino, node))
@@ -725,11 +807,10 @@ impl MemoryFuse {
         // length for this inode so the kernel never resets `i_size` back to the
         // pre-write size.
         if let Some(live_size) = table
-            .dirty_order
-            .iter()
-            .rev()
-            .filter_map(|open_fh| table.open_files.get(open_fh))
-            .find(|open| open.ino == ino && open.dirty)
+            .open_files
+            .values()
+            .filter(|open| open.ino == ino && open.dirty)
+            .max_by_key(|open| open.last_dirty_seq)
             .map(|open| open.buffer.len() as u64)
         {
             node.size = live_size;
@@ -787,6 +868,8 @@ impl MemoryFuse {
             (ino, FileType::Directory, ".".to_string()),
             (ROOT_INO, FileType::Directory, "..".to_string()),
         ];
+        let memories_by_path: HashMap<&str, _> =
+            memories.iter().map(|m| (m.path.as_str(), m)).collect();
         for (name, is_dir) in immediate_children(&memories, &node.path) {
             let path = if node.path == "/" {
                 format!("/{name}")
@@ -796,7 +879,7 @@ impl MemoryFuse {
             let (child_ino, child) = if is_dir {
                 self.intern_dir(&path)
             } else {
-                let mem = memories.iter().find(|m| m.path == path);
+                let mem = memories_by_path.get(path.as_str()).copied();
                 let size = mem.map(|m| m.content_size).unwrap_or(0);
                 let updated = mem.map(|m| m.updated_unix_nanos).unwrap_or(self.mount_time);
                 self.intern(path, FileType::RegularFile, size, updated, updated)
@@ -866,23 +949,30 @@ impl MemoryFuse {
             .get(&fh)
             .ok_or_else(|| FuseError::NotFound(format!("fh {fh}")))?
             .dirty;
-        if !already_dirty && table.dirty_order.len() >= MAX_DIRTY_OPEN_FILES {
-            return Err(FuseError::DirtyFileLimitExceeded);
+        if !already_dirty {
+            if table.dirty_count >= MAX_DIRTY_OPEN_FILES {
+                return Err(FuseError::DirtyFileLimitExceeded);
+            }
+            table.dirty_count += 1;
         }
-        if already_dirty {
-            table.dirty_order.retain(|c| *c != fh);
-        }
-        table.dirty_order.push_back(fh);
+        table.dirty_seq = table.dirty_seq.saturating_add(1);
+        let seq = table.dirty_seq;
         let open = table
             .open_files
             .get_mut(&fh)
             .ok_or_else(|| FuseError::NotFound(format!("fh {fh}")))?;
         open.dirty = true;
+        open.last_dirty_seq = seq;
         Ok(open)
     }
 
     fn mark_fh_clean(table: &mut InodeTable, fh: u64) {
-        table.dirty_order.retain(|c| *c != fh);
+        if let Some(open) = table.open_files.get_mut(&fh)
+            && open.dirty
+        {
+            open.dirty = false;
+            table.dirty_count = table.dirty_count.saturating_sub(1);
+        }
     }
 
     fn read_fh_bytes(&self, fh: u64, offset: i64, size: u32) -> Result<Vec<u8>, FuseError> {
@@ -901,9 +991,7 @@ impl MemoryFuse {
     fn write_fh_bytes(&self, fh: u64, offset: i64, data: &[u8]) -> Result<(), FuseError> {
         let mut table = self.inodes.lock()?;
         let open = Self::dirty_open_file_mut(&mut table, fh)?;
-        let content = String::from_utf8(open.buffer.clone()).map_err(FuseError::NonUtf8)?;
-        open.buffer = splice_bytes(&content, offset, data)?.into_bytes();
-        Ok(())
+        crate::splice_bytes_in_place(&mut open.buffer, offset, data)
     }
 
     fn flush_fh(&self, fh: u64) -> Result<(), FuseError> {
@@ -944,7 +1032,6 @@ impl MemoryFuse {
             let mut table = self.inodes.lock()?;
             if let Some(current) = table.open_files.get_mut(&fh) {
                 current.generation = updated.generation();
-                current.dirty = false;
             }
             Self::mark_fh_clean(&mut table, fh);
         }

@@ -152,7 +152,9 @@ pub(crate) fn renew_claim_while_active<S: Dispatch + 'static>(
         let mut next_attempt = next_regular_renewal;
         let mut proof_deadline = started + proof_window;
         let mut consecutive_failures = 0_u64;
+        let mut cancel_watch_enabled = true;
         loop {
+            let watch_budget = next_attempt.saturating_duration_since(mono::now());
             tokio::select! {
                 biased;
                 _ = task_shutdown.cancelled() => break,
@@ -187,6 +189,7 @@ pub(crate) fn renew_claim_while_active<S: Dispatch + 'static>(
                     match renewal {
                         Ok(Ok(LeaseRenewalOutcome::Current)) => {
                             consecutive_failures = 0;
+                            cancel_watch_enabled = true;
                             // Renewal was applied sometime after dispatch and no
                             // later than receipt. Anchor at dispatch so transport
                             // latency cannot extend the durable lease locally.
@@ -258,6 +261,44 @@ pub(crate) fn renew_claim_while_active<S: Dispatch + 'static>(
                                 "dispatch lease renewal timed out; retrying within safety window"
                             );
                             next_attempt = (mono::now() + retry_delay).min(proof_deadline);
+                        }
+                    }
+                }
+                early = async {
+                    if cancel_watch_enabled && !watch_budget.is_zero() {
+                        store.wait_for_cancellation(&claim, watch_budget).await
+                    } else {
+                        std::future::pending().await
+                    }
+                } => {
+                    match early {
+                        Ok(Some(LeaseRenewalOutcome::CancellationRequested)) => {
+                            task_attempt_cancellation
+                                .cancel(RenewalStop::DurableCancellation.cause());
+                            tracing::info!(
+                                run_id = %claim.run_id.0,
+                                owner = %claim.owner,
+                                lease_epoch = claim.epoch,
+                                "early durable cancellation push received for exact physical attempt"
+                            );
+                            break;
+                        }
+                        Ok(Some(LeaseRenewalOutcome::Lost)) => {
+                            task_attempt_cancellation.cancel(RenewalStop::ClaimLost.cause());
+                            tracing::warn!(
+                                run_id = %claim.run_id.0,
+                                owner = %claim.owner,
+                                lease_epoch = claim.epoch,
+                                "early cancellation watch observed lost exact claim ownership"
+                            );
+                            break;
+                        }
+                        Ok(Some(LeaseRenewalOutcome::Current)) => {}
+                        Ok(None) | Err(_) => {
+                            // Backend does not support early cancellation push or had
+                            // a transient error; rely on the authoritative renewal loop
+                            // until the next regular renewal succeeds.
+                            cancel_watch_enabled = false;
                         }
                     }
                 }

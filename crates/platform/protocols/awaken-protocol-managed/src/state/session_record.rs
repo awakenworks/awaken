@@ -12,6 +12,38 @@ pub(super) mod event_page_index;
 use super::events::ProjectedToolUseFamily;
 use event_page_index::EventPageIndex;
 
+/// Copy-on-write shared container for `SessionRecord` auxiliary maps and
+/// progress state so cloning a candidate record before CAS publication is an
+/// $O(1)$ reference-count bump unless mutated.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(in crate::state) struct CowArc<T>(Arc<T>);
+
+impl<T> Clone for CowArc<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> From<T> for CowArc<T> {
+    fn from(value: T) -> Self {
+        Self(Arc::new(value))
+    }
+}
+
+impl<T> std::ops::Deref for CowArc<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T: Clone> std::ops::DerefMut for CowArc<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
 /// Copy-on-write projection storage. A subscriber holds this exact published
 /// version and visits it incrementally, without copying its payloads.
 #[derive(Clone, Debug, Default)]
@@ -170,7 +202,7 @@ pub(super) struct ManagedProjectionCheckpoint {
     /// Independently versioned durable facts paired with the rendered result.
     pub(super) source: ManagedProjectionSourceVersion,
     /// Disposable progress used only to reduce the next committed suffix.
-    pub(super) progress: ManagedProjectionProgress,
+    pub(super) progress: CowArc<ManagedProjectionProgress>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,8 +313,8 @@ pub(super) struct SessionRecord {
     pub(super) root_time: RootTimeEvidence,
     /// Times from the same canonical committed orders as `events`; absent
     /// means no trustworthy persisted observation for this event identity.
-    pub(super) event_times: HashMap<String, u64>,
-    pub(super) child_times: HashMap<String, ThreadTimeEvidence>,
+    pub(super) event_times: CowArc<HashMap<String, u64>>,
+    pub(super) child_times: CowArc<HashMap<String, ThreadTimeEvidence>>,
     /// Durable source of truth for the runtime's currently applied input projection.
     pub(super) resource_state: awaken_session_contract::SessionResourceState,
     /// Rendered projection result. Durable entries advance only through the one
@@ -307,12 +339,12 @@ pub(super) struct SessionRecord {
     /// inference that read a refusal as a permission.
     /// Recorded gate decisions keyed by `(thread_id, source_id, call_id)`.
     pub(super) permission_decisions:
-        HashMap<(String, String, String), crate::types::session::RecordedPermission>,
+        CowArc<HashMap<(String, String, String), crate::types::session::RecordedPermission>>,
     /// Disposable visibility owner for transcript-derived events. Most entries
     /// name the child whose local stream owns the event; advisor advice names the
     /// primary because the official wire excludes that delivery from the
     /// advisor Thread stream. The event itself remains in the one `events` log.
-    pub(super) event_thread_owners: HashMap<String, String>,
+    pub(super) event_thread_owners: CowArc<HashMap<String, String>>,
     /// Subagent child threads spawned in this Session. Each is announced by a
     /// `session.thread_created` event and remains a projection of durable truth.
     pub(super) child_threads: Vec<SessionThread>,
@@ -355,14 +387,19 @@ impl SessionRecord {
             })
             .cloned()
             .collect::<Vec<_>>();
-        let transient_ids = transient_events
-            .iter()
-            .map(|event| event.id.as_str())
-            .collect::<HashSet<_>>();
-        let transient_owners = event_thread_owners
-            .into_iter()
-            .filter(|(id, _)| transient_ids.contains(id.as_str()))
-            .collect();
+        let transient_owners = if transient_events.is_empty() {
+            HashMap::new()
+        } else {
+            let transient_ids = transient_events
+                .iter()
+                .map(|event| event.id.as_str())
+                .collect::<HashSet<_>>();
+            event_thread_owners
+                .iter()
+                .filter(|(id, _)| transient_ids.contains(id.as_str()))
+                .map(|(id, owner)| (id.clone(), owner.clone()))
+                .collect()
+        };
         ProjectionDeliveryMemo {
             cache_revision,
             transient_events,
@@ -376,34 +413,44 @@ impl SessionRecord {
     /// independent monotonic coordinate, but a changed rendered candidate must
     /// still publish.
     pub(super) fn same_projected_content(&self, other: &Self) -> Result<bool, StateError> {
+        // Fast-exit on cheap metadata and lengths before serializing the wire
+        // payloads so changed projections avoid allocating under the lock.
+        if self.owner_scope != other.owner_scope
+            || self.private_binding != other.private_binding
+            || self.agent_id != other.agent_id
+            || self.committed_projection_ready != other.committed_projection_ready
+            || self.resource_state != other.resource_state
+            || self.checkpoint != other.checkpoint
+            || self.event_thread_owners != other.event_thread_owners
+            || self.root_time != other.root_time
+            || self.event_times != other.event_times
+            || self.child_times != other.child_times
+            || self.events.len() != other.events.len()
+            || self.child_threads.len() != other.child_threads.len()
+            || self.session.status != other.session.status
+            || self.session.archived_at != other.session.archived_at
+            || self.session.updated_at != other.session.updated_at
+        {
+            return Ok(false);
+        }
         // These protocol DTOs intentionally do not define domain equality. Their
-        // serialized wire value is exactly what Managed publishes, so compare
-        // that value instead of spreading PartialEq through the public schema.
-        let self_wire = serde_json::to_value((
+        // serialized wire bytes are deterministic for equal values and avoid
+        // building intermediate `serde_json::Value` / `IndexMap` trees.
+        let self_wire = serde_json::to_vec(&(
             &self.session,
             self.events.as_slice(),
             &self.child_threads,
             &self.primary_thread_usage,
         ))
         .map_err(|error| StateError::Run(RunError::internal(error.to_string())))?;
-        let other_wire = serde_json::to_value((
+        let other_wire = serde_json::to_vec(&(
             &other.session,
             other.events.as_slice(),
             &other.child_threads,
             &other.primary_thread_usage,
         ))
         .map_err(|error| StateError::Run(RunError::internal(error.to_string())))?;
-        Ok(self.owner_scope == other.owner_scope
-            && self.private_binding == other.private_binding
-            && self.agent_id == other.agent_id
-            && self.committed_projection_ready == other.committed_projection_ready
-            && self.resource_state == other.resource_state
-            && self.checkpoint == other.checkpoint
-            && self.event_thread_owners == other.event_thread_owners
-            && self.root_time == other.root_time
-            && self.event_times == other.event_times
-            && self.child_times == other.child_times
-            && self_wire == other_wire)
+        Ok(self_wire == other_wire)
     }
 
     pub(super) fn advance_cache_revision(&mut self) -> Result<(), StateError> {
@@ -506,7 +553,7 @@ impl SessionRecord {
     ) -> Result<(), StateError> {
         let index = crate::types::session::RecordedPermission::project_index(index)
             .map_err(crate::state::events::projection_error)?;
-        self.permission_decisions = index;
+        self.permission_decisions = index.into();
         Ok(())
     }
 
@@ -647,14 +694,14 @@ impl SessionRecord {
             agent_id,
             session,
             root_time: RootTimeEvidence::from(root),
-            event_times: HashMap::new(),
-            child_times: HashMap::new(),
+            event_times: CowArc::default(),
+            child_times: CowArc::default(),
             resource_state: root.resources.clone(),
             events: events.into(),
             event_page_index,
             checkpoint,
-            permission_decisions: HashMap::new(),
-            event_thread_owners: Default::default(),
+            permission_decisions: CowArc::default(),
+            event_thread_owners: CowArc::default(),
             child_threads: Vec::new(),
             primary_thread_usage: None,
         }

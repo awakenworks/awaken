@@ -90,7 +90,7 @@ impl SessionContinuations {
         if owner != owner_scope {
             return Err(SessionRetentionError::NotFound);
         }
-        let session = match self.mutations.repository().get(session_id).await {
+        let session = match self.mutations.repository().get_shared(session_id).await {
             Ok(session) => session,
             Err(awaken_session_contract::SessionRepositoryError::NotFound) => {
                 return Err(SessionRetentionError::NotFound);

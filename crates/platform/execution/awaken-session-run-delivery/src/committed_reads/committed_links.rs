@@ -97,9 +97,20 @@ fn project_coordination(
     ),
     RunError,
 > {
+    let mut runs_by_id: std::collections::HashMap<
+        &str,
+        Option<&awaken_agent_contract::agent::run::Record>,
+    > = std::collections::HashMap::with_capacity(committed.runs.len());
+    for run in &committed.runs {
+        runs_by_id
+            .entry(run.id.0.as_str())
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(run));
+    }
     let mut active = Vec::<PendingCoordinationCall>::new();
     let mut creation_calls = Vec::new();
     let mut links = Vec::<CoordinatedThreadLink>::new();
+    let mut links_by_thread = std::collections::HashMap::<String, usize>::new();
     let mut cleanup = std::collections::BTreeSet::new();
     for message in &committed.messages {
         if message.role == Role::Assistant {
@@ -107,11 +118,14 @@ fn project_coordination(
             let Some((owner, _step, None)) = message.id.assistant_coordinates() else {
                 continue;
             };
-            let Some(run) = committed.run_record(&RunId(owner.into())).map_err(|_| {
-                RunError::internal("committed assistant message has ambiguous Run coordinates")
-            })?
-            else {
-                continue;
+            let run = match runs_by_id.get(owner) {
+                Some(Some(run)) => *run,
+                Some(None) => {
+                    return Err(RunError::internal(
+                        "committed assistant message has ambiguous Run coordinates",
+                    ));
+                }
+                None => continue,
             };
             let run_id = &run.id;
             for block in &message.content {
@@ -140,13 +154,14 @@ fn project_coordination(
                     creation_calls.push(call.clone());
                     active.push(call);
                 } else {
-                    apply_advisor_call(
+                    apply_advisor_call_indexed(
                         session_id,
                         run_id,
                         operation,
                         id,
                         advisor_model.unwrap_or_default(),
                         &mut links,
+                        &mut links_by_thread,
                     )?;
                 }
             }
@@ -177,6 +192,7 @@ fn project_coordination(
                 content,
                 *is_error,
                 &mut links,
+                &mut links_by_thread,
                 require_existing_target,
             )?;
         }
@@ -194,6 +210,7 @@ fn project_coordination(
         &active,
         active_batch.as_ref(),
         &mut links,
+        &mut links_by_thread,
         require_existing_target,
     )?;
     // The original journal precedes dispatch, including a source whose model
@@ -205,7 +222,7 @@ fn project_coordination(
         .iter()
         .filter(|_| purpose == CoordinationReadPurpose::TerminalScope)
     {
-        if committed.run_record(&run.id).is_err() {
+        if matches!(runs_by_id.get(run.id.0.as_str()), Some(None)) {
             return Err(RunError::internal(
                 "coordination source has ambiguous Run identity",
             ));
@@ -273,10 +290,20 @@ pub(super) fn task_callback_coordination_links(
         false,
     )?;
     let mut links = projection.links;
+    let mut links_by_thread: std::collections::HashMap<String, usize> = links
+        .iter()
+        .enumerate()
+        .map(|(i, link)| (link.thread_id.0.clone(), i))
+        .collect();
+    let mut runs_seen = std::collections::HashSet::with_capacity(committed.runs.len());
     for run in &committed.runs {
-        committed
-            .run_record(&run.id)
-            .map_err(|error| RunError::internal(error.to_string()))?;
+        if !runs_seen.insert(run.id.0.as_str()) {
+            return Err(RunError::internal(
+                "run recovery snapshot contains duplicate Run records",
+            ));
+        }
+    }
+    for run in &committed.runs {
         for recorded in ActiveToolBatch::recorded_batches(&committed.state, &run.id) {
             let (_, batch) = recorded.map_err(|error| RunError::internal(error.to_string()))?;
             let Some(batch) = batch else {
@@ -307,32 +334,40 @@ pub(super) fn task_callback_coordination_links(
                 &spawns,
                 Some(&batch),
                 &mut links,
+                &mut links_by_thread,
                 false,
             )?;
         }
+    }
+    let mut calls_by_operation: std::collections::HashMap<&str, Vec<&PendingCoordinationCall>> =
+        std::collections::HashMap::with_capacity(creation_calls.len());
+    for call in &creation_calls {
+        calls_by_operation
+            .entry(call.operation_id.as_str())
+            .or_default()
+            .push(call);
     }
     links
         .into_iter()
         .filter(|link| link.target.agent_id().is_some())
         .map(|link| {
             let mut source = None;
-            for call in creation_calls
-                .iter()
-                .filter(|call| call.operation_id == link.created_by_operation_id)
-            {
-                let origin = awaken_dispatch_execution::coordinated_run_origin(
-                    session_id.as_str(),
-                    &call.operation_id,
-                    call.run_id.clone(),
-                    call.call_id.clone(),
-                    root_agent.to_owned(),
-                );
-                if source.as_ref().is_some_and(|existing| existing != &origin) {
-                    return Err(RunError::unavailable(
-                        "Task callback has ambiguous coordinated creation identity",
-                    ));
+            if let Some(matching) = calls_by_operation.get(link.created_by_operation_id.as_str()) {
+                for call in matching {
+                    let origin = awaken_dispatch_execution::coordinated_run_origin(
+                        session_id.as_str(),
+                        &call.operation_id,
+                        call.run_id.clone(),
+                        call.call_id.clone(),
+                        root_agent.to_owned(),
+                    );
+                    if source.as_ref().is_some_and(|existing| existing != &origin) {
+                        return Err(RunError::unavailable(
+                            "Task callback has ambiguous coordinated creation identity",
+                        ));
+                    }
+                    source = Some(origin);
                 }
-                source = Some(origin);
             }
             source.map(|origin| (link, origin)).ok_or_else(|| {
                 RunError::unavailable(
@@ -348,20 +383,23 @@ pub(crate) fn apply_lifecycle_latest_runs(
     events: &[awaken_agent_contract::RunLifecycleEvent],
     store_cursor: u64,
 ) -> bool {
+    let index_by_thread: std::collections::HashMap<String, usize> = links
+        .iter()
+        .enumerate()
+        .map(|(i, link)| (link.thread_id.0.clone(), i))
+        .collect();
     for event in events {
         if event.source_commit_cursor > store_cursor {
             return true;
         }
-        if let Some(link) = links
-            .iter_mut()
-            .find(|link| link.thread_id == event.thread_id)
-        {
-            link.latest_run_id = Some(event.run_id.clone());
+        if let Some(&idx) = index_by_thread.get(event.thread_id.0.as_str()) {
+            links[idx].latest_run_id = Some(event.run_id.clone());
         }
     }
     false
 }
 
+#[cfg(test)]
 pub(super) fn apply_advisor_call(
     session_id: &awaken_session_types::SessionId,
     run_id: &RunId,
@@ -394,12 +432,48 @@ pub(super) fn apply_advisor_call(
     Ok(())
 }
 
+fn apply_advisor_call_indexed(
+    session_id: &awaken_session_types::SessionId,
+    run_id: &RunId,
+    operation_id: String,
+    call_id: &str,
+    model: &str,
+    links: &mut Vec<CoordinatedThreadLink>,
+    links_by_thread: &mut std::collections::HashMap<String, usize>,
+) -> Result<(), RunError> {
+    let child_run_id = DelegationId::for_parent_call(run_id, call_id).child_run_id();
+    let thread_id = ThreadId(child_run_id.0.clone());
+    if let Some(&idx) = links_by_thread.get(thread_id.0.as_str()) {
+        let existing = &links[idx];
+        if existing.target.advisor_model() != Some(model)
+            || existing.created_by_operation_id != operation_id
+        {
+            return Err(RunError::internal(
+                "one advisor Thread is attributed to conflicting committed calls",
+            ));
+        }
+        return Ok(());
+    }
+    links_by_thread.insert(thread_id.0.clone(), links.len());
+    links.push(CoordinatedThreadLink {
+        session_id: session_id.clone(),
+        thread_id,
+        target: CoordinatedThreadTarget::Advisor {
+            model: model.to_string(),
+        },
+        created_by_operation_id: operation_id,
+        latest_run_id: Some(child_run_id),
+    });
+    Ok(())
+}
+
 fn apply_coordination_result(
     session_id: &awaken_session_types::SessionId,
     call: &PendingCoordinationCall,
     content: &[ContentBlock],
     is_error: bool,
     links: &mut Vec<CoordinatedThreadLink>,
+    links_by_thread: &mut std::collections::HashMap<String, usize>,
     require_existing_target: bool,
 ) -> Result<(), RunError> {
     if is_error {
@@ -430,7 +504,8 @@ fn apply_coordination_result(
                     "committed coordination receipt does not match its deterministic Thread",
                 ));
             }
-            if let Some(existing) = links.iter().find(|link| link.thread_id == thread_id) {
+            if let Some(&idx) = links_by_thread.get(thread_id.0.as_str()) {
+                let existing = &links[idx];
                 if existing.target.agent_id() != Some(agent_id.as_str()) {
                     return Err(RunError::internal(
                         "one coordinated Thread is attributed to multiple Agents",
@@ -438,6 +513,7 @@ fn apply_coordination_result(
                 }
                 return Ok(());
             }
+            links_by_thread.insert(thread_id.0.clone(), links.len());
             links.push(CoordinatedThreadLink {
                 session_id: session_id.clone(),
                 thread_id,
@@ -450,8 +526,7 @@ fn apply_coordination_result(
             session_thread_id: target,
         }) => {
             if thread_id.0 != target
-                || (require_existing_target
-                    && !links.iter().any(|link| link.thread_id == thread_id))
+                || (require_existing_target && !links_by_thread.contains_key(thread_id.0.as_str()))
             {
                 return Err(RunError::internal(
                     "committed follow-up receipt names an unknown coordinated Thread",
@@ -472,6 +547,7 @@ fn apply_active_batch_coordination_results(
     active: &[PendingCoordinationCall],
     batch: Option<&ToolBatch>,
     links: &mut Vec<CoordinatedThreadLink>,
+    links_by_thread: &mut std::collections::HashMap<String, usize>,
     require_existing_target: bool,
 ) -> Result<(), RunError> {
     let Some(batch) = batch else {
@@ -511,6 +587,7 @@ fn apply_active_batch_coordination_results(
                         content,
                         *is_error,
                         links,
+                        links_by_thread,
                         require_existing_target,
                     )?;
                 }

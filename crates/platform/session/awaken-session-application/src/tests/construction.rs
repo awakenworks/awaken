@@ -155,7 +155,7 @@ async fn builder_freezes_normalized_owner_and_preserves_exact_creation_replay() 
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(projection.session, created, "B8 exact durable projection");
+    assert_eq!(*projection.session, created, "B8 exact durable projection");
     assert_eq!(projection.owner_scope, owner, "B8 exact owner");
     assert!(
         matches!(

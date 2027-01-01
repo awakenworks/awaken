@@ -2,7 +2,7 @@
 // @formal reason: Original repository SQL/CAS cores participate in the claim owner's actual transaction;
 // @formal reason: this private view adds no Session state, policy, pool, receipt or retry owner.
 //! Call-scoped repository access over the original PostgreSQL owner.
-use super::{PostgresManagedSessionRepository, postgres_session_root_on};
+use super::PostgresManagedSessionRepository;
 use crate::{storage, write_not_committed};
 use awaken_session_contract::{
     IdempotencyRecord, ManagedLifecycleFact, PersistedSession, SessionCreateResult,
@@ -66,13 +66,51 @@ impl SessionRepositoryReads for ParticipatingRepository {
         &self,
         session_id: &SessionId,
     ) -> Result<PersistedSession, SessionRepositoryError> {
+        self.get_shared(session_id).await.map(|arc| (*arc).clone())
+    }
+
+    async fn get_shared(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<std::sync::Arc<PersistedSession>, SessionRepositoryError> {
         let mut connection = self
             .resource
             .borrow_same_source(&self.repository.pool)
             .await
             .map_err(storage)?;
         let mut savepoint = connection.begin().await.map_err(storage)?;
-        let result = postgres_session_root_on(&mut savepoint, session_id).await;
+        let result = super::postgres_session_root_shared_on(&mut savepoint, session_id).await;
+        finish_read(savepoint, result).await
+    }
+
+    async fn get_shared_with_owner(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<(String, std::sync::Arc<PersistedSession>), SessionRepositoryError> {
+        let mut connection = self
+            .resource
+            .borrow_same_source(&self.repository.pool)
+            .await
+            .map_err(storage)?;
+        let mut savepoint = connection.begin().await.map_err(storage)?;
+        let result = async {
+            let (owner_scope, aggregate_json, revision): (String, String, i64) = sqlx::query_as(
+                "SELECT scope_id, managed_session_expand(session_id, revision, aggregate_json), revision
+                 FROM managed_session WHERE session_id = $1",
+            )
+            .bind(session_id.as_str())
+            .fetch_optional(&mut *savepoint)
+            .await
+            .map_err(storage)?
+            .ok_or(SessionRepositoryError::NotFound)?;
+            let session = crate::row_codec::decode_shared(crate::row_codec::EncodedSessionRow {
+                aggregate_json,
+                revision,
+            })
+            .map_err(super::corrupt)?;
+            Ok((owner_scope, session))
+        }
+        .await;
         finish_read(savepoint, result).await
     }
     async fn owner(&self, session_id: &SessionId) -> Result<String, SessionRepositoryError> {

@@ -968,12 +968,18 @@ impl ProviderCatalog {
             }
         }
 
-        for (model_id, upstream_model) in normalized {
-            if self.offerings.iter().any(|offering| {
-                offering.model_id == model_id
-                    && offering.protocol_endpoint_id == *endpoint_id
+        let manual_models: std::collections::HashSet<String> = self
+            .offerings
+            .iter()
+            .filter(|offering| {
+                offering.protocol_endpoint_id == *endpoint_id
                     && offering.source == OfferingSource::Manual
-            }) {
+            })
+            .map(|offering| offering.model_id.clone())
+            .collect();
+        self.offerings.reserve(normalized.len());
+        for (model_id, upstream_model) in normalized {
+            if manual_models.contains(&model_id) {
                 continue;
             }
             self.offerings.push(Offering {

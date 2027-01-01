@@ -60,6 +60,20 @@ impl awaken_session_execution_contract::ThreadReads for CommittedReads {
         self.committed_messages(thread).await
     }
 
+    async fn session_thread_prefix_unchanged(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+        thread_id: &str,
+        observed: Option<&awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
+    ) -> Result<Option<bool>, RunError> {
+        self.session_thread_prefix_unchanged(
+            session_id.as_str(),
+            &awaken_agent_contract::agent::thread::Id(thread_id.to_string()),
+            observed,
+        )
+        .await
+    }
+
     async fn session_thread_recovery_snapshot(
         &self,
         session_id: &awaken_session_types::SessionId,

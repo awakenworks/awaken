@@ -233,8 +233,67 @@ impl VisibleUrls {
         conversation: &[Message],
         input: &[awaken_runtime_contract::llm::ChatMessage],
     ) {
+        use std::collections::HashMap;
+        use std::hash::{Hash as _, Hasher as _};
+
+        let role_key = |role: Role| -> u8 {
+            match role {
+                Role::System => 0,
+                Role::User => 1,
+                Role::Assistant => 2,
+                Role::Tool => 3,
+            }
+        };
+
+        // Pre-index conversation uniqueness counts in O(M) using a fast content
+        // hash bucketed by role, avoiding an O(M^2) rescan per message.
+        let mut role_buckets: HashMap<(u8, u64), Vec<usize>> =
+            HashMap::with_capacity(conversation.len());
+        let mut content_hashes: Vec<u64> = Vec::with_capacity(conversation.len());
+        for (idx, msg) in conversation.iter().enumerate() {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            msg.content.len().hash(&mut hasher);
+            for block in &msg.content {
+                match block {
+                    ContentBlock::Text { text } => {
+                        0u8.hash(&mut hasher);
+                        text.hash(&mut hasher);
+                    }
+                    ContentBlock::ToolUse { id, name, .. } => {
+                        1u8.hash(&mut hasher);
+                        id.hash(&mut hasher);
+                        name.hash(&mut hasher);
+                    }
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        is_error,
+                        content,
+                    } => {
+                        2u8.hash(&mut hasher);
+                        tool_use_id.hash(&mut hasher);
+                        is_error.hash(&mut hasher);
+                        content.len().hash(&mut hasher);
+                    }
+                    _ => {
+                        3u8.hash(&mut hasher);
+                    }
+                }
+            }
+            let h = hasher.finish();
+            content_hashes.push(h);
+            role_buckets
+                .entry((role_key(msg.role), h))
+                .or_default()
+                .push(idx);
+        }
+
+        let mut input_by_role: [Vec<usize>; 4] = Default::default();
+        for (idx, msg) in input.iter().enumerate() {
+            input_by_role[usize::from(role_key(msg.role))].push(idx);
+        }
+
         let mut calls = BTreeMap::new();
-        for message in conversation {
+        for (msg_idx, message) in conversation.iter().enumerate() {
             if message.id.is_agent_thread_report() || message.id.is_agent_thread_input() {
                 self.observed_messages.insert(message.id.0.clone());
                 continue;
@@ -243,18 +302,22 @@ impl VisibleUrls {
             // data. Refuse ambiguous equal content with no unique message origin.
             // Request-view untrusted-data envelopes preserve the exact committed
             // payload without altering durable transcript truth.
+            let rk = role_key(message.role);
+            let is_unique = role_buckets
+                .get(&(rk, content_hashes[msg_idx]))
+                .is_some_and(|indices| {
+                    indices.len() == 1
+                        || indices
+                            .iter()
+                            .filter(|&&i| conversation[i].content == message.content)
+                            .count()
+                            == 1
+                });
             let shown = !self.observed_messages.contains(&message.id.0)
-                && input.iter().any(|shown| {
-                    shown.role == message.role
-                        && request_view_content_matches(&message.content, &shown.content)
-                })
-                && conversation
+                && is_unique
+                && input_by_role[usize::from(rk)]
                     .iter()
-                    .filter(|candidate| {
-                        candidate.role == message.role && candidate.content == message.content
-                    })
-                    .count()
-                    == 1;
+                    .any(|&i| request_view_content_matches(&message.content, &input[i].content));
             for block in &message.content {
                 match block {
                     ContentBlock::ToolUse { id, name, input }

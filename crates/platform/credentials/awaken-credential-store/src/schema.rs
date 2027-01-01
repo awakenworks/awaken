@@ -163,7 +163,7 @@ WHERE data->'created_at' IS NULL;";
 
 /// Build the credential-schema migration bundle (prefix `credential`).
 pub fn credential_bundle() -> Result<MigrationBundle, MigrationError> {
-    credential_bundle_through(SPECS.len() + 3)
+    credential_bundle_through(SPECS.len() + 4)
 }
 
 /// The bundle as published through `count` migrations. Tests use a prefix to
@@ -201,6 +201,16 @@ fn credential_bundle_through(count: usize) -> Result<MigrationBundle, MigrationE
             "material references: retain absorbing close markers against delayed puts",
             "ALTER TABLE {prefix}_secret ADD COLUMN closed INTEGER NOT NULL DEFAULT 0 \
              CHECK (closed IN (0, 1))",
+        )?);
+    }
+    if count > SPECS.len() + 3 {
+        migrations.push(Migration::new(
+            12,
+            "index workspace-scoped credential, pool, and managed vault reads",
+            "CREATE INDEX {prefix}_source_workspace_id ON {prefix}_source (workspace_id, id); \
+             CREATE INDEX {prefix}_pool_workspace_id ON {prefix}_pool (workspace_id, id); \
+             CREATE INDEX {prefix}_managed_vault_workspace_id ON {prefix}_managed_vault (workspace_id, id); \
+             CREATE INDEX {prefix}_managed_vault_credential_ws_vault_id ON {prefix}_managed_vault_credential (workspace_id, vault_id, id)",
         )?);
     }
     MigrationBundle::new(BUNDLE_ID, migrations)

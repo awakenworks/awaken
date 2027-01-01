@@ -137,6 +137,72 @@ impl CommittedReads {
             })
     }
 
+    /// O(1) prefix-unchanged proof for append-only commit stores using the
+    /// backend's existing `load_recovery(..., Some(cached_prefix))` fast path.
+    /// Avoids reading and deserializing historical messages, state commands,
+    /// and audit events on the trailing projection fence when nothing committed.
+    pub async fn session_thread_prefix_unchanged(
+        &self,
+        session_id: &str,
+        thread_id: &ThreadId,
+        observed: Option<&RunRecoverySnapshot>,
+    ) -> Result<Option<bool>, RunError> {
+        let commit = self.commit_for_read(session_id).await?;
+        let latest_run = commit
+            .authoritative_latest_run(thread_id)
+            .await
+            .map_err(RunError::internal)?;
+        let Some(observed) = observed else {
+            return Ok(Some(latest_run.is_none()));
+        };
+        let Some(latest_run) = latest_run else {
+            return Ok(Some(false));
+        };
+        if latest_run.id != observed.claimed_run_id {
+            return Ok(Some(false));
+        }
+        let last_commit = observed
+            .commit_timestamps
+            .last_key_value()
+            .map_or(0, |(sequence, _)| *sequence);
+        if observed.thread_version > 0 && last_commit == 0 {
+            // Historical journals without commit timestamps fall back to full
+            // snapshot comparison so we never conflate version with content.
+            return Ok(None);
+        }
+        let cached = awaken_agent_contract::thread::read::recovery::ThreadPrefixRef {
+            last_commit,
+            thread_version: observed.thread_version,
+        };
+        let session_thread = ThreadId(session_id.to_owned());
+        match commit
+            .load_recovery(&session_thread, thread_id, &latest_run.id, Some(cached))
+            .await
+            .map_err(|error| {
+                RunError::internal(format!(
+                    "verify Session Thread {:?} prefix from parent partition: {error}",
+                    thread_id.0
+                ))
+            })? {
+            awaken_agent_contract::thread::read::recovery::LoadedRunRecovery::Reuse { reused } => {
+                Ok(Some(
+                    reused.prefix == cached
+                        && reused.next_commit_ordinal == observed.next_commit_ordinal
+                        && reused.resume_tickets == observed.resume_tickets,
+                ))
+            }
+            awaken_agent_contract::thread::read::recovery::LoadedRunRecovery::Full {
+                snapshot,
+                ..
+            } => Ok(Some(
+                awaken_session_execution_contract::same_thread_projection_prefix(
+                    Some(observed),
+                    Some(&snapshot),
+                ),
+            )),
+        }
+    }
+
     /// Read the exact claim-selected logical Run through its parent Session's
     /// physical commit partition. Registered-Worker recovery already holds the
     /// guarded [`RunDispatch`](awaken_dispatch_contract::RunDispatch), so it must not

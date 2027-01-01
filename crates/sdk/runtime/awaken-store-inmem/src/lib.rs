@@ -84,19 +84,18 @@ struct CommitState {
     /// Active awaiting tickets keyed by run; present only while a run is awaiting,
     /// so a resume against a terminal/resumed run finds nothing (fail closed).
     resume_tickets: HashMap<RunId, ResumeTicket>,
+    /// Latest commit sequence applied to each thread (exact even when wall-clock
+    /// timestamps are absent).
+    last_commit_sequences: HashMap<ThreadId, u64>,
     /// Durable in the reference store's lifetime; filesystem persistence replays
     /// operation log entries through this same map. The original Thread is kept
     /// with its receipt; a declared hash alone cannot establish that association.
     receipts: HashMap<CommitOperationId, (ThreadId, CommitReceipt)>,
+    /// Secondary O(1) index of the latest committed state of every run.
+    runs: HashMap<RunId, RunRecord>,
 }
 
 impl CommitState {
-    /// The per-thread committed truth for `thread_id`, or an empty view when the
-    /// thread has no commits.
-    fn thread(&self, thread_id: &ThreadId) -> CommittedThread {
-        self.threads.get(thread_id).cloned().unwrap_or_default()
-    }
-
     /// A single flattened view across every thread, in first-commit order — the
     /// backward-compatible shape [`MemoryCommitCoordinator::committed`] exposes. For
     /// a single-thread store this equals the one thread's truth; the flat
@@ -450,6 +449,7 @@ fn apply_commit_locked(
     if !state.threads.contains_key(&thread_id) {
         state.order.push(thread_id.clone());
     }
+    state.last_commit_sequences.insert(thread_id.clone(), next);
     let thread = state.threads.entry(thread_id.clone()).or_default();
     thread.thread_id = Some(thread_id.clone());
     if let Some(at) = committed_at_unix_ms {
@@ -472,11 +472,13 @@ fn apply_commit_locked(
         });
     }
     thread.run_facts.push(run_fact);
-    thread.latest_run = Some(RunRecord {
-        id: run_id,
+    let run_record = RunRecord {
+        id: run_id.clone(),
         thread_id,
         state: run_state,
-    });
+    };
+    state.runs.insert(run_id, run_record.clone());
+    thread.latest_run = Some(run_record);
 
     state.sequence = next;
     CommitRecord { sequence: next }
@@ -491,7 +493,8 @@ impl CommittedThreadView for MemoryCommitCoordinator {
     fn committed_messages(&self, thread_id: &ThreadId) -> Vec<Message> {
         self.state
             .lock()
-            .map(|state| state.thread(thread_id).messages)
+            .ok()
+            .and_then(|state| state.threads.get(thread_id).map(|t| t.messages.clone()))
             .unwrap_or_default()
     }
 
@@ -512,25 +515,7 @@ impl CommittedThreadView for MemoryCommitCoordinator {
 
     fn run(&self, id: &RunId) -> Option<RunRecord> {
         let state = self.state.lock().ok()?;
-        // A run lives in exactly one thread; find the most recent fact for it,
-        // scanning each thread's own fact log so a run in thread B is never
-        // shadowed by thread A's.
-        for thread_id in &state.order {
-            if let Some(thread) = state.threads.get(thread_id)
-                && let Some(fact) = thread
-                    .run_facts
-                    .iter()
-                    .rev()
-                    .find(|fact| &fact.run_id == id)
-            {
-                return Some(RunRecord {
-                    id: fact.run_id.clone(),
-                    thread_id: thread_id.clone(),
-                    state: fact.state.clone(),
-                });
-            }
-        }
-        None
+        state.runs.get(id).cloned()
     }
 
     fn latest_run(&self, thread_id: &ThreadId) -> Option<RunRecord> {
@@ -548,7 +533,8 @@ impl CommittedThreadView for MemoryCommitCoordinator {
     ) -> Vec<awaken_agent_contract::agent::state::Command> {
         self.state
             .lock()
-            .map(|state| state.thread(thread_id).state)
+            .ok()
+            .and_then(|state| state.threads.get(thread_id).map(|t| t.state.clone()))
             .unwrap_or_default()
     }
 }
@@ -565,67 +551,90 @@ impl CheckpointReader for MemoryCommitCoordinator {
         limit: usize,
     ) -> Result<Vec<EventRecord>, String> {
         let after = from.unwrap_or(0);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let state = match self.state.lock() {
             Ok(state) => state,
             Err(_) => return Err("commit store poisoned".to_owned()),
         };
-        let mut events: Vec<EventRecord> = match scope {
-            EventScope::All => state
-                .order
-                .iter()
-                .filter_map(|tid| state.threads.get(tid))
-                .flat_map(|thread| thread.events.iter().cloned())
-                .collect(),
-            EventScope::Run(run_id) => state
-                .order
-                .iter()
-                .filter_map(|tid| state.threads.get(tid))
-                .flat_map(|thread| thread.events.iter())
-                .filter(|event| &event.run_id == run_id)
-                .cloned()
-                .collect(),
-            EventScope::Thread(tid) => state
-                .threads
-                .get(tid)
-                .map(|thread| thread.events.clone())
-                .unwrap_or_default(),
-        };
-        // Committed events carry a globally monotonic sequence; sort so a run whose
-        // events span threads (never, in practice) or a thread scope still reads in
-        // commit order.
-        events.sort_by_key(|event| event.sequence);
-        Ok(events
-            .into_iter()
-            .filter(|event| event.sequence > after)
-            .take(limit)
-            .collect())
+        match scope {
+            EventScope::Thread(tid) => {
+                // Within one thread, events are appended in strictly increasing sequence order.
+                let Some(thread) = state.threads.get(tid) else {
+                    return Ok(Vec::new());
+                };
+                let start = thread.events.partition_point(|e| e.sequence <= after);
+                let end = (start.saturating_add(limit)).min(thread.events.len());
+                Ok(thread.events[start..end].to_vec())
+            }
+            EventScope::Run(run_id) => {
+                if let Some(record) = state.runs.get(run_id)
+                    && let Some(thread) = state.threads.get(&record.thread_id)
+                {
+                    let start = thread.events.partition_point(|e| e.sequence <= after);
+                    return Ok(thread.events[start..]
+                        .iter()
+                        .filter(|event| &event.run_id == run_id)
+                        .take(limit)
+                        .cloned()
+                        .collect());
+                }
+                let mut events: Vec<EventRecord> = state
+                    .order
+                    .iter()
+                    .filter_map(|tid| state.threads.get(tid))
+                    .flat_map(|thread| {
+                        let start = thread.events.partition_point(|e| e.sequence <= after);
+                        thread.events[start..]
+                            .iter()
+                            .filter(|event| &event.run_id == run_id)
+                            .cloned()
+                    })
+                    .collect();
+                events.sort_by_key(|event| event.sequence);
+                events.truncate(limit);
+                Ok(events)
+            }
+            EventScope::All => {
+                let mut events: Vec<EventRecord> = state
+                    .order
+                    .iter()
+                    .filter_map(|tid| state.threads.get(tid))
+                    .flat_map(|thread| {
+                        let start = thread.events.partition_point(|e| e.sequence <= after);
+                        let end = (start.saturating_add(limit)).min(thread.events.len());
+                        thread.events[start..end].iter().cloned()
+                    })
+                    .collect();
+                events.sort_by_key(|event| event.sequence);
+                events.truncate(limit);
+                Ok(events)
+            }
+        }
     }
 }
 
-#[async_trait]
-impl RunRecoverySource for MemoryCommitCoordinator {
-    async fn recovery_snapshot(
-        &self,
+impl MemoryCommitCoordinator {
+    fn snapshot_locked(
+        state: &CommitState,
         thread_id: &ThreadId,
         claimed_run_id: &RunId,
-    ) -> Result<RunRecoverySnapshot, RecoveryError> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| RecoveryError::Rejected("commit store poisoned".to_string()))?;
+    ) -> (RunRecoverySnapshot, u64) {
         let thread = state.threads.get(thread_id);
         let mut runs: Vec<RunRecord> = Vec::new();
         if let Some(thread) = thread {
+            let mut run_index: HashMap<&RunId, usize> = HashMap::new();
             for fact in &thread.run_facts {
-                let record = RunRecord {
-                    id: fact.run_id.clone(),
-                    thread_id: thread_id.clone(),
-                    state: fact.state.clone(),
-                };
-                if let Some(existing) = runs.iter_mut().find(|run| run.id == fact.run_id) {
-                    *existing = record;
+                if let Some(&idx) = run_index.get(&fact.run_id) {
+                    runs[idx].state = fact.state.clone();
                 } else {
-                    runs.push(record);
+                    run_index.insert(&fact.run_id, runs.len());
+                    runs.push(RunRecord {
+                        id: fact.run_id.clone(),
+                        thread_id: thread_id.clone(),
+                        state: fact.state.clone(),
+                    });
                 }
             }
         }
@@ -666,24 +675,117 @@ impl RunRecoverySource for MemoryCommitCoordinator {
             })
             .collect();
         resume_tickets.sort_by(|left, right| left.run_id.0.cmp(&right.run_id.0));
-        Ok(RunRecoverySnapshot {
-            commit_timestamps: thread
-                .map(|thread| thread.commit_timestamps.clone())
-                .unwrap_or_default(),
-            thread_id: thread_id.clone(),
-            claimed_run_id: claimed_run_id.clone(),
-            runs,
-            latest_run_id: thread
-                .and_then(|thread| thread.latest_run.as_ref().map(|run| run.id.clone())),
-            messages,
-            message_commit_cursors,
-            state: committed_state,
-            state_commit_cursors,
-            events,
-            resume_tickets,
-            thread_version,
-            store_cursor: state.sequence,
-            next_commit_ordinal,
+        let last_commit = state
+            .last_commit_sequences
+            .get(thread_id)
+            .copied()
+            .unwrap_or(0);
+        (
+            RunRecoverySnapshot {
+                commit_timestamps: thread
+                    .map(|thread| thread.commit_timestamps.clone())
+                    .unwrap_or_default(),
+                thread_id: thread_id.clone(),
+                claimed_run_id: claimed_run_id.clone(),
+                runs,
+                latest_run_id: thread
+                    .and_then(|thread| thread.latest_run.as_ref().map(|run| run.id.clone())),
+                messages,
+                message_commit_cursors,
+                state: committed_state,
+                state_commit_cursors,
+                events,
+                resume_tickets,
+                thread_version,
+                store_cursor: state.sequence,
+                next_commit_ordinal,
+            },
+            last_commit,
+        )
+    }
+}
+
+#[async_trait]
+impl RunRecoverySource for MemoryCommitCoordinator {
+    async fn recovery_snapshot(
+        &self,
+        thread_id: &ThreadId,
+        claimed_run_id: &RunId,
+    ) -> Result<RunRecoverySnapshot, RecoveryError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| RecoveryError::Rejected("commit store poisoned".to_string()))?;
+        Ok(Self::snapshot_locked(&state, thread_id, claimed_run_id).0)
+    }
+
+    async fn load_recovery(
+        &self,
+        _session_thread_id: &ThreadId,
+        thread_id: &ThreadId,
+        claimed_run_id: &RunId,
+        cached: Option<awaken_agent_contract::thread::read::recovery::ThreadPrefixRef>,
+    ) -> Result<awaken_agent_contract::thread::read::recovery::LoadedRunRecovery, RecoveryError>
+    {
+        use awaken_agent_contract::thread::read::recovery::{
+            LoadedRunRecovery, ReusedRunRecovery, ThreadPrefixRef,
+        };
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| RecoveryError::Rejected("commit store poisoned".to_string()))?;
+        if let Some(cached_prefix) = cached {
+            let thread = state.threads.get(thread_id);
+            let observed = ThreadPrefixRef {
+                last_commit: state
+                    .last_commit_sequences
+                    .get(thread_id)
+                    .copied()
+                    .unwrap_or(0),
+                thread_version: thread
+                    .map(|thread| thread.run_facts.len() as u64)
+                    .unwrap_or(0),
+            };
+            if observed == cached_prefix {
+                let next_commit_ordinal = thread
+                    .map(|thread| {
+                        thread
+                            .run_facts
+                            .iter()
+                            .filter(|fact| &fact.run_id == claimed_run_id)
+                            .count() as u64
+                    })
+                    .unwrap_or(0);
+                let mut resume_tickets: Vec<RunResumeTicket> = state
+                    .resume_tickets
+                    .iter()
+                    .filter(|(_, ticket)| &ticket.thread_id == thread_id)
+                    .map(|(run_id, ticket)| RunResumeTicket {
+                        run_id: run_id.clone(),
+                        ticket: ticket.clone(),
+                    })
+                    .collect();
+                resume_tickets.sort_by(|left, right| left.run_id.0.cmp(&right.run_id.0));
+                return Ok(LoadedRunRecovery::Reuse {
+                    reused: ReusedRunRecovery {
+                        prefix: observed,
+                        thread_id: thread_id.clone(),
+                        run_id: claimed_run_id.clone(),
+                        store_cursor: state.sequence,
+                        next_commit_ordinal,
+                        resume_tickets,
+                    },
+                });
+            }
+        }
+        let (snapshot, last_commit) = Self::snapshot_locked(&state, thread_id, claimed_run_id);
+        let prefix = ThreadPrefixRef {
+            last_commit,
+            thread_version: snapshot.thread_version,
+        };
+        Ok(LoadedRunRecovery::Full {
+            prefix: Some(prefix),
+            snapshot: Box::new(snapshot),
         })
     }
 }

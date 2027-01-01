@@ -19,6 +19,7 @@ awaken-session-configuration-contract.workspace = true
 awaken-session-contract.workspace = true
 awaken-session-dream-contract.workspace = true
 awaken-session-types.workspace = true
+awaken-sync.workspace = true
 awaken-sql-storage = { workspace = true, features = ["postgres"] }
 awaken-sqlite-pool.workspace = true
 awaken-deployment-contract = { workspace = true }

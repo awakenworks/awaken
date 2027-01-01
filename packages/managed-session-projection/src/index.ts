@@ -106,53 +106,106 @@ function reconcileCommittedEvent<T extends { readonly id: string }>(current: T, 
  * history additionally owns ordering; observations retain their arrival order.
  * Unseen concurrent observations remain after the supplied history.
  */
+const validatedHistoryLen = new WeakMap<readonly unknown[], number>();
+
 export function mergeCommittedEvents<T extends { readonly id: string }>(
   current: readonly T[],
   incoming: readonly T[],
   source: "observation" | "authoritative-history" = "observation",
 ): T[] {
-  const result = [...current];
-  const byId = new Map<string, { index: number; event: T }>();
-  for (const [index, event] of current.entries()) {
-    if (byId.has(event.id)) {
-      throw new ManagedProjectionConflictError(event.id, "duplicate id in current history");
+  if (incoming.length === 0) {
+    if (validatedHistoryLen.get(current) !== current.length) {
+      const seen = new Set<string>();
+      for (const event of current) {
+        if (seen.has(event.id)) {
+          throw new ManagedProjectionConflictError(event.id, "duplicate id in current history");
+        }
+        seen.add(event.id);
+      }
+      validatedHistoryLen.set(current, current.length);
     }
-    byId.set(event.id, { index, event });
+    return current as T[];
   }
-  let changed = false;
+
+  // Fast path: single-event incremental observation over an already-validated
+  // immutable history avoids constructing a full O(N) hash table and avoids
+  // copying `current` when the event is a no-op.
+  if (
+    source === "observation"
+    && incoming.length === 1
+    && validatedHistoryLen.get(current) === current.length
+  ) {
+    const event = incoming[0]!;
+    let existingIndex = -1;
+    for (let i = 0; i < current.length; i += 1) {
+      if (current[i]!.id === event.id) {
+        existingIndex = i;
+        break;
+      }
+    }
+    if (existingIndex < 0) {
+      const result = [...current, event];
+      validatedHistoryLen.set(result, result.length);
+      return result;
+    }
+    const existing = current[existingIndex]!;
+    const reconciled = reconcileCommittedEvent(existing, event);
+    if (reconciled === existing) {
+      return current as T[];
+    }
+    const result = [...current];
+    result[existingIndex] = reconciled;
+    validatedHistoryLen.set(result, result.length);
+    return result;
+  }
+
+  const byId = new Map<string, number>();
+  for (let index = 0; index < current.length; index += 1) {
+    const id = current[index]!.id;
+    if (byId.has(id)) {
+      throw new ManagedProjectionConflictError(id, "duplicate id in current history");
+    }
+    byId.set(id, index);
+  }
+  validatedHistoryLen.set(current, current.length);
+
+  let result: T[] | null = null;
   for (const event of incoming) {
-    const existing = byId.get(event.id);
-    if (!existing) {
+    const existingIndex = byId.get(event.id);
+    if (existingIndex === undefined) {
+      if (result === null) result = [...current];
       const index = result.length;
       result.push(event);
-      byId.set(event.id, { index, event });
-      changed = true;
+      byId.set(event.id, index);
       continue;
     }
-    const reconciled = reconcileCommittedEvent(existing.event, event);
-    if (reconciled !== existing.event) {
-      result[existing.index] = reconciled;
-      byId.set(event.id, { ...existing, event: reconciled });
-      changed = true;
+    const currentEvent = (result ?? current)[existingIndex]!;
+    const reconciled = reconcileCommittedEvent(currentEvent, event);
+    if (reconciled !== currentEvent) {
+      if (result === null) result = [...current];
+      result[existingIndex] = reconciled;
     }
   }
-  const merged = changed ? result : current as T[];
-  return source === "authoritative-history"
-    ? orderByAuthoritativeHistory(merged, incoming)
-    : merged;
+  const merged = result ?? (current as T[]);
+  if (result !== null) validatedHistoryLen.set(merged, merged.length);
+  if (source !== "authoritative-history") return merged;
+  const ordered = orderByAuthoritativeHistory(merged, incoming, byId);
+  validatedHistoryLen.set(ordered, ordered.length);
+  return ordered;
 }
 
 function orderByAuthoritativeHistory<T extends { readonly id: string }>(
   merged: T[],
   history: readonly T[],
+  byIdIndex?: Map<string, number>,
 ): T[] {
-  const byId = new Map(merged.map((event) => [event.id, event]));
+  const byId = byIdIndex ?? new Map(merged.map((event, index) => [event.id, index]));
   const ordered: T[] = [];
   const seen = new Set<string>();
   for (const event of history) {
     if (seen.has(event.id)) continue;
-    const reconciled = byId.get(event.id);
-    if (reconciled) ordered.push(reconciled);
+    const idx = byId.get(event.id);
+    if (idx !== undefined) ordered.push(merged[idx]!);
     seen.add(event.id);
   }
   for (const event of merged) {
@@ -169,12 +222,27 @@ export function countCommittedEventUpdates<T extends { readonly id: string }>(
   current: readonly T[],
   incoming: readonly T[],
 ): number {
-  let projected = current;
+  const byId = new Map<string, T>();
+  for (const event of current) {
+    if (byId.has(event.id)) {
+      throw new ManagedProjectionConflictError(event.id, "duplicate id in current history");
+    }
+    byId.set(event.id, event);
+  }
+  validatedHistoryLen.set(current, current.length);
   let count = 0;
   for (const event of incoming) {
-    const next = mergeCommittedEvents(projected, [event]);
-    if (next !== projected) count += 1;
-    projected = next;
+    const existing = byId.get(event.id);
+    if (existing === undefined) {
+      byId.set(event.id, event);
+      count += 1;
+      continue;
+    }
+    const reconciled = reconcileCommittedEvent(existing, event);
+    if (reconciled !== existing) {
+      byId.set(event.id, reconciled);
+      count += 1;
+    }
   }
   return count;
 }

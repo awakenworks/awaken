@@ -526,6 +526,26 @@ mod tests {
                 .ok_or(awaken_session_contract::SessionRepositoryError::NotFound)
         }
 
+        async fn get_shared(
+            &self,
+            session_id: &awaken_session_types::SessionId,
+        ) -> Result<std::sync::Arc<PersistedSession>, awaken_session_contract::SessionRepositoryError>
+        {
+            self.get(session_id).await.map(std::sync::Arc::new)
+        }
+
+        async fn get_shared_with_owner(
+            &self,
+            session_id: &awaken_session_types::SessionId,
+        ) -> Result<
+            (String, std::sync::Arc<PersistedSession>),
+            awaken_session_contract::SessionRepositoryError,
+        > {
+            let root = self.get_shared(session_id).await?;
+            let owner = self.owner(session_id).await?;
+            Ok((owner, root))
+        }
+
         async fn owner(
             &self,
             session_id: &awaken_session_types::SessionId,

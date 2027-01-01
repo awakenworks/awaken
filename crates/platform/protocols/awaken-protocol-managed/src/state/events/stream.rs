@@ -82,7 +82,7 @@ pub(crate) fn preview_was_closed(
     session_id: &str,
     event_id: &str,
 ) -> Result<bool, StateError> {
-    let sessions = state.sessions.lock()?;
+    let sessions = state.sessions.lock_shard(session_id)?;
     let record = sessions.get(session_id).ok_or(StateError::NotFound)?;
     Ok(record.event_page_index.closes_preview(event_id))
 }
@@ -125,7 +125,7 @@ impl ManagedState {
         session_id: &str,
     ) -> Result<(StreamReplay, SessionEventSubscription, u64), StateError> {
         let rx = self.live_receiver(session_id);
-        let sessions = self.sessions.lock()?;
+        let sessions = self.sessions.lock_shard(session_id)?;
         let record = sessions.get(session_id).ok_or(StateError::NotFound)?;
         Ok((
             StreamReplay {
@@ -142,7 +142,7 @@ impl ManagedState {
         session_id: &str,
         after: (u64, usize),
     ) -> Result<CommittedDeliveryPage, StateError> {
-        let sessions = self.sessions.lock()?;
+        let sessions = self.sessions.lock_shard(session_id)?;
         let record = sessions.get(session_id).ok_or(StateError::NotFound)?;
         Ok(record.delivery_page(after, Self::STREAM_DELIVERY_PAGE_SIZE))
     }
@@ -206,7 +206,7 @@ impl ManagedState {
         include: impl Fn(&Event) -> bool,
         could_match_without_time: impl Fn(&Event) -> bool,
     ) -> Result<ListEventsResponse, StateError> {
-        let sessions = self.sessions.lock()?;
+        let sessions = self.sessions.lock_shard(session_id)?;
         let record = sessions.get(session_id).ok_or(StateError::NotFound)?;
         Self::project_event_page_with_time(
             record,

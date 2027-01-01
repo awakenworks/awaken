@@ -240,6 +240,10 @@ impl BashSession {
             let mut stdout_chunk = [0_u8; 8192];
             let mut stderr_chunk = [0_u8; 8192];
             let mut stdout_open = true;
+            // Sliding-head buffer: advances `head` in O(1) and only compacts once
+            // `head >= BASH_OUTPUT_LIMIT`, reducing O((M/C)*L) memmoves to O(M).
+            let mut head = 0usize;
+            let mut scan_from = 0usize;
             loop {
                 if !stdout_open && self.stderr.is_none() {
                     // `exit` and inherited `set -e` can end Bash before its
@@ -249,7 +253,7 @@ impl BashSession {
                     let status = self.child.wait().await.map_err(|error| {
                         ToolError::DefinitiveFailure(format!("bash: wait for shell: {error}"))
                     })?;
-                    let output = render_bash_output(&collected, truncated);
+                    let output = render_bash_output(&collected[head..], truncated);
                     return match status.code() {
                         Some(code) => Ok((output, code)),
                         None => Err(ToolError::DefinitiveFailure(format!(
@@ -281,17 +285,40 @@ impl BashSession {
                     }
                     continue;
                 }
+                let prev_len = collected.len();
                 collected.extend_from_slice(bytes);
-                if collected.len() > BASH_OUTPUT_LIMIT {
-                    let drain = collected.len() - BASH_OUTPUT_LIMIT;
-                    collected.drain(..drain);
+                let live_len = collected.len() - head;
+                if live_len > BASH_OUTPUT_LIMIT {
+                    head = collected.len() - BASH_OUTPUT_LIMIT;
                     truncated = true;
+                    if head >= BASH_OUTPUT_LIMIT {
+                        collected.copy_within(head.., 0);
+                        collected.truncate(BASH_OUTPUT_LIMIT);
+                        scan_from = scan_from.saturating_sub(head);
+                        head = 0;
+                    }
                 }
-                if let Some((index, exit_code)) = bash_completion(&collected, &sentinel) {
+                let search_start = scan_from.max(head).min(
+                    prev_len
+                        .saturating_sub(sentinel.len().saturating_sub(1))
+                        .max(head),
+                );
+                if let Some((rel_index, exit_code)) =
+                    bash_completion(&collected[search_start..], &sentinel)
+                {
+                    let abs_index = search_start + rel_index;
                     return Ok((
-                        render_bash_output(&collected[..index], truncated),
+                        render_bash_output(&collected[head..abs_index], truncated),
                         exit_code,
                     ));
+                }
+                // Advance scan cursor so already-scanned bytes without the sentinel
+                // are not rescanned on subsequent chunks.
+                if find_bytes(&collected[search_start..], sentinel.as_bytes()).is_none() {
+                    scan_from = collected
+                        .len()
+                        .saturating_sub(sentinel.len().saturating_sub(1))
+                        .max(head);
                 }
             }
         };
@@ -322,14 +349,16 @@ fn bash_completion(collected: &[u8], sentinel: &str) -> Option<(usize, i32)> {
 }
 
 fn render_bash_output(bytes: &[u8], truncated: bool) -> String {
-    let mut output = strip_ansi(&String::from_utf8_lossy(bytes));
-    while output.ends_with('\n') {
-        output.pop();
-    }
+    let stripped = strip_ansi(&String::from_utf8_lossy(bytes));
+    let trimmed = stripped.trim_end_matches('\n');
     if truncated {
-        output.insert_str(0, "[output truncated]\n");
+        let mut output = String::with_capacity("[output truncated]\n".len() + trimmed.len());
+        output.push_str("[output truncated]\n");
+        output.push_str(trimmed);
+        output
+    } else {
+        trimmed.to_owned()
     }
-    output
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {

@@ -36,15 +36,24 @@ export default function ModelDirectory({ catalog, options, byok, onConnect, onSe
     ...(catalog?.offerings ?? []).map((offering) => offering.model_id),
     ...options.map((option) => option.model_id),
   ])].sort(), [catalog, options]);
-  const sources = options.filter((option) => option.model_id === detail);
+  const optionsByModel = useMemo(() => {
+    const map = new Map<string, ExecutableModelOption[]>();
+    for (const option of options) {
+      const bucket = map.get(option.model_id);
+      if (bucket) bucket.push(option);
+      else map.set(option.model_id, [option]);
+    }
+    return map;
+  }, [options]);
+  const sources = detail ? (optionsByModel.get(detail) ?? []) : [];
   const selected = sources.find((option) => executableModelKey(option) === source);
   const chooseDetail = (id: string) => {
-    const ready = options.filter((option) => option.model_id === id && option.readiness === "ready");
+    const ready = (optionsByModel.get(id) ?? []).filter((option) => option.readiness === "ready");
     setSource(ready.length === 1 ? executableModelKey(ready[0]) : "");
     setDetail(id);
   };
   const connect = (id: string) => {
-    const providers = [...new Set(options.filter((option) => option.model_id === id && option.access_kind === "direct").map((option) => option.provider_id))];
+    const providers = [...new Set((optionsByModel.get(id) ?? []).filter((option) => option.access_kind === "direct").map((option) => option.provider_id))];
     setDetail(undefined);
     onConnect(providers.length === 1 ? providers[0] : undefined);
   };
@@ -54,7 +63,7 @@ export default function ModelDirectory({ catalog, options, byok, onConnect, onSe
       <p className="mut">{byok ? uiText("Connect a provider to discover models for this Workspace.") : uiText("No managed models are currently available. Contact your workspace administrator.")}</p>
       {!byok && <Button onClick={onRefresh}>{uiText("Try again")}</Button>}
     </div> : models.map((id) => {
-      const choices = options.filter((option) => option.model_id === id);
+      const choices = optionsByModel.get(id) ?? [];
       const ready = choices.filter((option) => option.readiness === "ready");
       const labels = [...new Set(choices.map((option) => modelSourceLabel(option, catalog)))];
       const needsAccess = choices.some((option) => option.access_kind === "direct" && option.readiness === "credential_unavailable");

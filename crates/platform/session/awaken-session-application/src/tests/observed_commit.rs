@@ -38,6 +38,20 @@ impl awaken_session_contract::SessionRepositoryReads for ObservedCommitPort {
         panic!("unexpected repository operation")
     }
 
+    async fn get_shared(
+        &self,
+        _session_id: &SessionId,
+    ) -> Result<std::sync::Arc<PersistedSession>, SessionRepositoryError> {
+        panic!("unexpected repository operation")
+    }
+
+    async fn get_shared_with_owner(
+        &self,
+        _session_id: &SessionId,
+    ) -> Result<(String, std::sync::Arc<PersistedSession>), SessionRepositoryError> {
+        panic!("unexpected repository operation")
+    }
+
     async fn owner(&self, _session_id: &SessionId) -> Result<String, SessionRepositoryError> {
         panic!("unexpected repository operation")
     }

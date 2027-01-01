@@ -270,13 +270,16 @@ impl FileStore for PgFileStore {
         .execute(&mut *connection)
         .await
         .map_err(e)?;
-        Self::completed_write(&mut connection, written.rows_affected() != 0).map_err(e)?;
+        let inserted = written.rows_affected() != 0;
+        Self::completed_write(&mut connection, inserted).map_err(e)?;
         drop(connection);
-        self.get(&id)
-            .await?
-            .ok_or_else(|| FileStoreError::Indeterminate {
-                detail: "content-addressed blob disappeared during idempotent put".into(),
-            })?;
+        if !inserted {
+            self.get(&id)
+                .await?
+                .ok_or_else(|| FileStoreError::Indeterminate {
+                    detail: "content-addressed blob disappeared during idempotent put".into(),
+                })?;
+        }
         Ok(id)
     }
 

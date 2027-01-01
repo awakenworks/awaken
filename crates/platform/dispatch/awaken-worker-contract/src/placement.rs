@@ -73,6 +73,11 @@ pub trait PlacementPolicy: Send + Sync {
         context: &PlacementContext,
         eligible: &[WorkerSnapshot],
     ) -> Result<Vec<RankedWorker>, PlacementError>;
+
+    #[doc(hidden)]
+    fn is_builtin_least_loaded(&self) -> bool {
+        false
+    }
 }
 
 /// Compare normalized utilization (`in_flight / max_concurrent`) using exact
@@ -157,6 +162,10 @@ impl PlacementPolicy for LeastLoadedPolicy {
         "least-loaded"
     }
 
+    fn is_builtin_least_loaded(&self) -> bool {
+        true
+    }
+
     fn rank(
         &self,
         context: &PlacementContext,
@@ -165,50 +174,113 @@ impl PlacementPolicy for LeastLoadedPolicy {
         let preferred = context
             .attributes
             .get(PREFERRED_ENVIRONMENT_SHAPE_ATTRIBUTE);
-        let mut workers = eligible
+        let mut order = eligible
             .iter()
-            .cloned()
-            .map(|worker| {
+            .enumerate()
+            .map(|(idx, worker)| {
                 let warm = preferred
                     .is_some_and(|shape| worker.warm_environment_shapes.contains(shape.as_str()));
                 let weight = hrw_tie_break_weight(&context.run_id, &worker.identity);
-                (worker, warm, weight)
+                (idx, warm, weight)
             })
             .collect::<Vec<_>>();
-        workers.sort_by(
-            |(left, left_warm, left_hrw), (right, right_warm, right_hrw)| {
-                right_warm
-                    .cmp(left_warm)
-                    .then_with(|| {
-                        compare_worker_utilization(
-                            left.in_flight,
-                            left.manifest.capacity.max_concurrent,
-                            right.in_flight,
-                            right.manifest.capacity.max_concurrent,
-                        )
-                    })
-                    .then_with(|| right_hrw.cmp(left_hrw))
-                    .then_with(|| left.identity.cmp(&right.identity))
-            },
-        );
-        Ok(workers
+        order.sort_by(|&(li, left_warm, left_hrw), &(ri, right_warm, right_hrw)| {
+            let left = &eligible[li];
+            let right = &eligible[ri];
+            right_warm
+                .cmp(&left_warm)
+                .then_with(|| {
+                    compare_worker_utilization(
+                        left.in_flight,
+                        left.manifest.capacity.max_concurrent,
+                        right.in_flight,
+                        right.manifest.capacity.max_concurrent,
+                    )
+                })
+                .then_with(|| right_hrw.cmp(&left_hrw))
+                .then_with(|| left.identity.cmp(&right.identity))
+        });
+        Ok(order
             .into_iter()
-            .map(|(worker, warm, _)| RankedWorker {
-                score: if warm { 1_000_000 } else { 0 }
-                    - utilization_basis_points(
-                        worker.in_flight,
-                        worker.manifest.capacity.max_concurrent,
-                    ),
-                reason: if warm {
-                    "ready Environment shape, then lowest utilization"
-                } else {
-                    "lowest utilization, deterministic HRW tie-break"
+            .map(|(idx, warm, _)| {
+                let worker = &eligible[idx];
+                RankedWorker {
+                    score: if warm { 1_000_000 } else { 0 }
+                        - utilization_basis_points(
+                            worker.in_flight,
+                            worker.manifest.capacity.max_concurrent,
+                        ),
+                    reason: if warm {
+                        "ready Environment shape, then lowest utilization"
+                    } else {
+                        "lowest utilization, deterministic HRW tie-break"
+                    }
+                    .to_string(),
+                    identity: worker.identity.clone(),
                 }
-                .to_string(),
-                identity: worker.identity,
             })
             .collect())
     }
+}
+
+/// Fast-path O(M) selection for the built-in `LeastLoadedPolicy` that avoids
+/// cloning `WorkerSnapshot`s, sorting all M workers, or hashing non-tied
+/// candidates with SHA-256.
+fn select_least_loaded<'a>(
+    context: &PlacementContext,
+    eligible: &[&'a WorkerSnapshot],
+) -> Result<RankedWorker, PlacementError> {
+    let preferred = context
+        .attributes
+        .get(PREFERRED_ENVIRONMENT_SHAPE_ATTRIBUTE);
+    let mut best: Option<(&'a WorkerSnapshot, bool, Option<u64>)> = None;
+    for &worker in eligible {
+        let warm =
+            preferred.is_some_and(|shape| worker.warm_environment_shapes.contains(shape.as_str()));
+        match &mut best {
+            None => best = Some((worker, warm, None)),
+            Some((cur, cur_warm, cur_hrw)) => {
+                let primary = warm.cmp(cur_warm).then_with(|| {
+                    compare_worker_utilization(
+                        cur.in_flight,
+                        cur.manifest.capacity.max_concurrent,
+                        worker.in_flight,
+                        worker.manifest.capacity.max_concurrent,
+                    )
+                });
+                match primary {
+                    std::cmp::Ordering::Greater => {
+                        best = Some((worker, warm, None));
+                    }
+                    std::cmp::Ordering::Equal => {
+                        let c_hrw = *cur_hrw.get_or_insert_with(|| {
+                            hrw_tie_break_weight(&context.run_id, &cur.identity)
+                        });
+                        let w_hrw = hrw_tie_break_weight(&context.run_id, &worker.identity);
+                        let tie = w_hrw
+                            .cmp(&c_hrw)
+                            .then_with(|| cur.identity.cmp(&worker.identity));
+                        if tie == std::cmp::Ordering::Greater {
+                            best = Some((worker, warm, Some(w_hrw)));
+                        }
+                    }
+                    std::cmp::Ordering::Less => {}
+                }
+            }
+        }
+    }
+    let (worker, warm, _) = best.ok_or(PlacementError::NoEligibleWorker)?;
+    Ok(RankedWorker {
+        score: if warm { 1_000_000 } else { 0 }
+            - utilization_basis_points(worker.in_flight, worker.manifest.capacity.max_concurrent),
+        reason: if warm {
+            "ready Environment shape, then lowest utilization"
+        } else {
+            "lowest utilization, deterministic HRW tie-break"
+        }
+        .to_string(),
+        identity: worker.identity.clone(),
+    })
 }
 
 /// Filter through the immutable kernel, invoke the extension, then validate its
@@ -220,6 +292,13 @@ pub fn place(
     workers: &[WorkerSnapshot],
     now_ms: u64,
 ) -> Result<RankedWorker, PlacementError> {
+    if policy.is_builtin_least_loaded() {
+        let eligible = workers
+            .iter()
+            .filter(|worker| worker.accepts(&context.requirements, now_ms))
+            .collect::<Vec<_>>();
+        return select_least_loaded(context, &eligible);
+    }
     let eligible = workers
         .iter()
         .filter(|worker| worker.accepts(&context.requirements, now_ms))
@@ -239,6 +318,22 @@ pub fn place_assignment(
     sandbox_bound: bool,
     now_ms: u64,
 ) -> Result<RankedWorker, PlacementError> {
+    if policy.is_builtin_least_loaded() {
+        let eligible = workers
+            .iter()
+            .filter(|worker| {
+                can_assign(
+                    worker,
+                    &context.requirements,
+                    previous,
+                    sandbox_bound,
+                    now_ms,
+                )
+                .is_ok()
+            })
+            .collect::<Vec<_>>();
+        return select_least_loaded(context, &eligible);
+    }
     let eligible = workers
         .iter()
         .filter(|worker| {

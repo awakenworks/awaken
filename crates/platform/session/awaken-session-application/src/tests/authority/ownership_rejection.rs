@@ -56,6 +56,26 @@ impl awaken_session_contract::SessionRepositoryReads for CallerScopedOwnerReposi
         self.inner.get(session_id).await
     }
 
+    async fn get_shared(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<std::sync::Arc<PersistedSession>, awaken_session_contract::SessionRepositoryError>
+    {
+        self.inner.get_shared(session_id).await
+    }
+
+    async fn get_shared_with_owner(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<
+        (String, std::sync::Arc<PersistedSession>),
+        awaken_session_contract::SessionRepositoryError,
+    > {
+        let root = self.inner.get_shared(session_id).await?;
+        let owner = self.owner(session_id).await?;
+        Ok((owner, root))
+    }
+
     async fn owner(
         &self,
         session_id: &SessionId,

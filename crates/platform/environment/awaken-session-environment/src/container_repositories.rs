@@ -213,7 +213,7 @@ async fn read_repository_observation(
     reader: &mut (impl tokio::io::AsyncRead + Unpin),
     limit: usize,
 ) -> Result<RepositoryObservation, ()> {
-    let mut tail = Vec::with_capacity(limit);
+    let mut tail = std::collections::VecDeque::with_capacity(limit);
     let mut truncated = false;
     let mut chunk = [0; 4096];
     loop {
@@ -223,13 +223,20 @@ async fn read_repository_observation(
                 let keep = size.min(limit);
                 let remove = (tail.len() + keep).saturating_sub(limit);
                 truncated |= remove != 0 || size > limit;
-                tail.drain(..remove);
-                tail.extend_from_slice(&chunk[size - keep..size]);
+                if remove >= tail.len() {
+                    tail.clear();
+                } else if remove > 0 {
+                    tail.drain(..remove);
+                }
+                tail.extend(&chunk[size - keep..size]);
             }
             Err(_) => return Err(()),
         }
     }
-    Ok(RepositoryObservation { tail, truncated })
+    Ok(RepositoryObservation {
+        tail: Vec::from(tail),
+        truncated,
+    })
 }
 
 fn clone_failure_diagnosis(observation: Result<RepositoryObservation, ()>) -> &'static str {

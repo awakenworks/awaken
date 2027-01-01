@@ -48,6 +48,20 @@ impl SessionRepositoryReads for CountingSessionStore {
         self.inner.get(session_id).await
     }
 
+    async fn get_shared(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<std::sync::Arc<PersistedSession>, SessionRepositoryError> {
+        self.inner.get_shared(session_id).await
+    }
+
+    async fn get_shared_with_owner(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<(String, std::sync::Arc<PersistedSession>), SessionRepositoryError> {
+        self.inner.get_shared_with_owner(session_id).await
+    }
+
     async fn owner(&self, session_id: &SessionId) -> Result<String, SessionRepositoryError> {
         self.inner.owner(session_id).await
     }

@@ -217,13 +217,9 @@ impl ManagedState {
         id: &str,
         resource_id: &str,
     ) -> Result<crate::types::resource::SessionResource, StateError> {
-        let resource_state = self
-            .read_persisted_session_projection(id)
-            .await?
-            .session
-            .resources;
+        let session = self.read_persisted_session_projection(id).await?.session;
         let binding_id = resource_binding_id(id, resource_id).ok_or(StateError::NotFound)?;
-        Self::resource_dto_for_binding(id, &resource_state, binding_id.as_str())
+        Self::resource_dto_for_binding(id, &session.resources, binding_id.as_str())
             .ok_or(StateError::NotFound)
     }
 

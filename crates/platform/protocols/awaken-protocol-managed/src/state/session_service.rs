@@ -15,7 +15,7 @@ use awaken_environment_application::execution::EnvironmentExecutionApplication;
 use awaken_session_application::SessionApplication;
 #[cfg(any(test, feature = "test-support"))]
 use awaken_session_application_contract::LifecycleFactNotifier;
-use awaken_sync::{InvariantLock, LeafLock};
+use awaken_sync::LeafLock;
 
 use super::ManagedState;
 #[cfg(any(test, feature = "test-support"))]
@@ -104,14 +104,15 @@ impl ManagedState {
         application: Arc<SessionApplication>,
         capture_policy: awaken_data_governance_contract::CapturePolicy,
     ) -> Self {
+        let sse_refreshes = super::sse_refresh::SseRefreshes::default();
         Self {
             roles: super::SessionApplicationRoles::of(&application),
             private_binding: None,
             agent_definition_presentation: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             application,
-            sessions: Arc::new(InvariantLock::new(HashMap::new())),
-            sse_refreshes: Default::default(),
+            sessions: Arc::new(super::managed_state::ShardedSessionCache::new()),
+            sse_refreshes,
             live: Arc::new(LeafLock::new(HashMap::new())),
             inference_geo_policy: None,
             capture_policy,

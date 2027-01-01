@@ -52,6 +52,7 @@ export interface TraceOverviewSummary {
 export interface EnrichedToolDiagnostic extends ToolDiagnostic {
   readonly totalDurationMs?: number;
   readonly sharePct?: number;
+  readonly targetEventId?: string;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -130,9 +131,14 @@ export function extractOutcomeEvaluation(event: SessionEvent | undefined): Outco
 
 /** Aggregate high-level trace KPIs strictly from committed event records.
  * Returns `usage: undefined` when no usage records exist (never fabricates 0). */
-export function summarizeTrace(log: readonly SessionEvent[], spans: readonly TraceSpan[]): TraceOverviewSummary {
-  const diags = toolDiagnostics([...log]);
+export function summarizeTrace(
+  log: readonly SessionEvent[],
+  spans: readonly TraceSpan[],
+  precomputedDiagnostics?: readonly ToolDiagnostic[],
+): TraceOverviewSummary {
+  const diags = precomputedDiagnostics ?? toolDiagnostics(log);
   let modelRequests = 0;
+  let modelRequestStarts = 0;
   let compactions = 0;
   let outcomeCount = 0;
   let latestOutcomeResult: string | undefined;
@@ -154,6 +160,8 @@ export function summarizeTrace(log: readonly SessionEvent[], spans: readonly Tra
         spanCacheRead += usage.cacheReadTokens;
         spanCacheCreation += usage.cacheCreationTokens;
       }
+    } else if (event.type === "span.model_request_start") {
+      modelRequestStarts += 1;
     } else if (event.type === "agent.thread_context_compacted") {
       compactions += 1;
     } else if (event.type === "span.outcome_evaluation_end") {
@@ -166,7 +174,7 @@ export function summarizeTrace(log: readonly SessionEvent[], spans: readonly Tra
     }
   }
   if (modelRequests === 0) {
-    modelRequests = log.filter((event) => event.type === "span.model_request_start").length;
+    modelRequests = modelRequestStarts;
   }
 
   const usage: ModelUsageCounts | undefined = sawSpanUsage
@@ -178,14 +186,24 @@ export function summarizeTrace(log: readonly SessionEvent[], spans: readonly Tra
       }
     : sessionUsage;
 
-  const toolCalls = diags.reduce((sum, item) => sum + item.calls, 0);
-  const toolFailures = diags.reduce((sum, item) => sum + item.failures, 0);
-  const toolPending = diags.reduce((sum, item) => sum + Math.max(0, item.calls - item.completed), 0);
-  const errorCount = spans.filter((span) => span.error).length;
-  const maxToolDurationMs = spans.reduce<number | undefined>((max, span) => {
-    if (span.kind !== "tool" || span.durationMs == null) return max;
-    return max == null || span.durationMs > max ? span.durationMs : max;
-  }, undefined);
+  let toolCalls = 0;
+  let toolFailures = 0;
+  let toolPending = 0;
+  for (const item of diags) {
+    toolCalls += item.calls;
+    toolFailures += item.failures;
+    toolPending += Math.max(0, item.calls - item.completed);
+  }
+  let errorCount = 0;
+  let maxToolDurationMs: number | undefined;
+  for (const span of spans) {
+    if (span.error) errorCount += 1;
+    if (span.kind === "tool" && span.durationMs != null) {
+      if (maxToolDurationMs == null || span.durationMs > maxToolDurationMs) {
+        maxToolDurationMs = span.durationMs;
+      }
+    }
+  }
 
   return {
     totalEvents: log.length,
@@ -204,39 +222,100 @@ export function summarizeTrace(log: readonly SessionEvent[], spans: readonly Tra
 
 /** Enrich canonical tool diagnostics with total duration and share percentage,
  * sorted so failing and slowest tools surface first. */
-export function enrichToolDiagnostics(log: readonly SessionEvent[]): EnrichedToolDiagnostic[] {
-  const base = toolDiagnostics([...log]);
-  if (base.length === 0) return [];
-  const results = pairToolResults([...log]);
-  const totals = new Map<string, number>();
+export function enrichToolDiagnostics(
+  log: readonly SessionEvent[],
+  precomputedResults?: Map<string, SessionEvent>,
+): EnrichedToolDiagnostic[] {
+  const results = precomputedResults ?? pairToolResults(log);
+  const rows = new Map<string, {
+    name: string;
+    server?: string;
+    calls: number;
+    completed: number;
+    failures: number;
+    durations: number[];
+    totalDurationMs: number;
+    hasDuration: boolean;
+    firstErrorEventId?: string;
+    lastEventId: string;
+  }>();
+  let grandTotal = 0;
   for (const event of log) {
     if (!isToolUseEvent(event)) continue;
-    const key = toolIdentity(event);
-    const result = results.get(event.id);
-    if (!key || !result) continue;
-    const duration = spanDurationMs(event.processed_at, result.processed_at);
-    if (duration != null) totals.set(key, (totals.get(key) ?? 0) + duration);
-  }
-  const grandTotal = [...totals.values()].reduce((sum, ms) => sum + ms, 0);
-  return base
-    .map((item) => {
-      const totalDurationMs = totals.get(item.key);
-      const sharePct = totalDurationMs != null && grandTotal > 0
-        ? Math.round((totalDurationMs / grandTotal) * 100)
-        : undefined;
-      return {
-        ...item,
-        ...(totalDurationMs != null ? { totalDurationMs } : {}),
-        ...(sharePct != null ? { sharePct } : {}),
+    const name = "name" in event && typeof event.name === "string" && event.name.trim()
+      ? event.name
+      : "unknown tool";
+    const server = "mcp_server_name" in event && typeof event.mcp_server_name === "string"
+      ? event.mcp_server_name
+      : undefined;
+    const key = toolIdentity(event)!;
+    let row = rows.get(key);
+    if (!row) {
+      row = {
+        name,
+        ...(server ? { server } : {}),
+        calls: 0,
+        completed: 0,
+        failures: 0,
+        durations: [],
+        totalDurationMs: 0,
+        hasDuration: false,
+        lastEventId: event.id,
       };
-    })
-    .sort((left, right) => {
-      if (right.failures !== left.failures) return right.failures - left.failures;
-      const rightTotal = right.totalDurationMs ?? -1;
-      const leftTotal = left.totalDurationMs ?? -1;
-      if (rightTotal !== leftTotal) return rightTotal - leftTotal;
-      return left.name.localeCompare(right.name);
+      rows.set(key, row);
+    }
+    row.calls += 1;
+    row.lastEventId = event.id;
+    const result = results.get(event.id);
+    if (result) {
+      row.completed += 1;
+      if ("is_error" in result && result.is_error === true) {
+        row.failures += 1;
+        if (row.firstErrorEventId === undefined) row.firstErrorEventId = event.id;
+      }
+      const duration = spanDurationMs(event.processed_at, result.processed_at);
+      if (duration != null) {
+        row.durations.push(duration);
+        row.totalDurationMs += duration;
+        row.hasDuration = true;
+        grandTotal += duration;
+      }
+    }
+  }
+  if (rows.size === 0) return [];
+  const enriched: EnrichedToolDiagnostic[] = [];
+  for (const [key, row] of rows) {
+    const durations = row.durations.sort((left, right) => left - right);
+    const middle = Math.floor(durations.length / 2);
+    const medianDurationMs = durations.length === 0
+      ? undefined
+      : durations.length % 2 === 1
+        ? durations[middle]
+        : Math.round((durations[middle - 1]! + durations[middle]!) / 2);
+    const totalDurationMs = row.hasDuration ? row.totalDurationMs : undefined;
+    const sharePct = totalDurationMs != null && grandTotal > 0
+      ? Math.round((totalDurationMs / grandTotal) * 100)
+      : undefined;
+    enriched.push({
+      key,
+      name: row.name,
+      ...(row.server ? { server: row.server } : {}),
+      calls: row.calls,
+      completed: row.completed,
+      failures: row.failures,
+      medianDurationMs,
+      ...(totalDurationMs != null ? { totalDurationMs } : {}),
+      ...(sharePct != null ? { sharePct } : {}),
+      targetEventId: row.firstErrorEventId ?? row.lastEventId,
     });
+  }
+  return enriched.sort((left, right) => {
+    if (right.failures !== left.failures) return right.failures - left.failures;
+    const rightTotal = right.totalDurationMs ?? -1;
+    const leftTotal = left.totalDurationMs ?? -1;
+    if (rightTotal !== leftTotal) return rightTotal - leftTotal;
+    return left.name.localeCompare(right.name);
+  });
 }
 
 const SAFE_TOKEN_KEYS = new Set([

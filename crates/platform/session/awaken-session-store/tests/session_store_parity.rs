@@ -145,6 +145,18 @@ impl SessionRepositoryReads for Divergent {
     async fn get(&self, id: &SessionId) -> Result<PersistedSession, SessionRepositoryError> {
         self.inner.get(id).await
     }
+    async fn get_shared(
+        &self,
+        id: &SessionId,
+    ) -> Result<std::sync::Arc<PersistedSession>, SessionRepositoryError> {
+        self.inner.get_shared(id).await
+    }
+    async fn get_shared_with_owner(
+        &self,
+        id: &SessionId,
+    ) -> Result<(String, std::sync::Arc<PersistedSession>), SessionRepositoryError> {
+        self.inner.get_shared_with_owner(id).await
+    }
     async fn owner(&self, id: &SessionId) -> Result<String, SessionRepositoryError> {
         self.inner.owner(id).await
     }

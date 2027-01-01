@@ -90,7 +90,7 @@ impl ManagedState {
         id: &str,
         purpose: SessionRecoveryPurpose,
     ) -> Result<(), StateError> {
-        if self.sessions.lock()?.contains_key(id) {
+        if self.sessions.lock_shard(id)?.contains_key(id) {
             return Ok(());
         }
         let recovered = self.read_persisted_session_projection(id).await?;
@@ -117,18 +117,17 @@ impl ManagedState {
                             format!("Executable projections could not be refreshed: {error}"),
                         ))
                     })?;
-                admission.enter(|| self.rehydrated_session(id, &owner_scope, persisted.clone()))?
+                admission
+                    .enter(|| self.rehydrated_session(id, &owner_scope, (*persisted).clone()))?
             }
             SessionRecoveryPurpose::CollectionRead | SessionRecoveryPurpose::FrozenControl => {
-                self.rehydrated_session_for(id, &owner_scope, persisted.clone(), purpose)?
+                self.rehydrated_session_for(id, &owner_scope, (*persisted).clone(), purpose)?
             }
         };
         let record = SessionRecord::new(owner_scope, agent_id, session, &persisted, Vec::new());
-        {
-            let mut sessions = self.sessions.lock()?;
-            sessions.entry(id.to_string()).or_insert(record);
-            super::managed_state::evict_disposable_sessions(&mut sessions, &self.live, Some(id));
-        }
+        self.sessions.insert_if_absent(id.to_string(), record)?;
+        self.sessions
+            .evict_disposable_sessions(&self.live, Some(id));
         // The lock publishes owner and content together; no reader can observe
         // a warm record while its authorization projection is still missing.
         #[cfg(test)]

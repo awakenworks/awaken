@@ -49,6 +49,15 @@ pub async fn postgres_session_root_on(
     connection: &mut sqlx::PgConnection,
     session_id: &awaken_session_types::SessionId,
 ) -> Result<PersistedSession, SessionRepositoryError> {
+    postgres_session_root_shared_on(connection, session_id)
+        .await
+        .map(|arc| (*arc).clone())
+}
+
+pub(crate) async fn postgres_session_root_shared_on(
+    connection: &mut sqlx::PgConnection,
+    session_id: &awaken_session_types::SessionId,
+) -> Result<std::sync::Arc<PersistedSession>, SessionRepositoryError> {
     let (aggregate_json, revision) = sqlx::query_as(
         "SELECT managed_session_expand(session_id, revision, aggregate_json), revision
              FROM managed_session WHERE session_id = $1",
@@ -58,7 +67,7 @@ pub async fn postgres_session_root_on(
     .await
     .map_err(storage)?
     .ok_or(SessionRepositoryError::NotFound)?;
-    decode(EncodedSessionRow {
+    decode_shared(EncodedSessionRow {
         aggregate_json,
         revision,
     })
@@ -437,7 +446,7 @@ impl PostgresManagedSessionRepository {
                     .map_err(storage)?;
             }
             if sync_indexes {
-                Self::sync_session_indexes(&mut tx, &scope_id, &session).await?;
+                Self::sync_session_indexes(&mut tx, &scope_id, None, &session).await?;
             }
         }
         tx.commit().await.map_err(storage)
@@ -446,26 +455,32 @@ impl PostgresManagedSessionRepository {
     async fn sync_session_indexes(
         tx: &mut sqlx::PgConnection,
         owner_scope: &str,
+        previous: Option<&PersistedSession>,
         session: &PersistedSession,
     ) -> Result<(), SessionRepositoryError> {
-        sqlx::query("DELETE FROM managed_session_vault_reference WHERE session_id = $1")
-            .bind(session.session_id.as_str())
-            .execute(&mut *tx)
-            .await
-            .map_err(storage)?;
-        for vault_id in referenced_vault_ids(session) {
-            sqlx::query(
-                "INSERT INTO managed_session_vault_reference (session_id, vault_id) \
-                 VALUES ($1, $2)",
-            )
-            .bind(session.session_id.as_str())
-            .bind(vault_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(storage)?;
+        let next_vaults = referenced_vault_ids(session);
+        let vaults_unchanged =
+            previous.is_some_and(|prev| referenced_vault_ids(prev) == next_vaults);
+        if !vaults_unchanged {
+            sqlx::query("DELETE FROM managed_session_vault_reference WHERE session_id = $1")
+                .bind(session.session_id.as_str())
+                .execute(&mut *tx)
+                .await
+                .map_err(storage)?;
+            for vault_id in next_vaults {
+                sqlx::query(
+                    "INSERT INTO managed_session_vault_reference (session_id, vault_id) \
+                     VALUES ($1, $2)",
+                )
+                .bind(session.session_id.as_str())
+                .bind(vault_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage)?;
+            }
         }
-        Self::sync_credential_source_index(tx, session).await?;
-        crate::catalog_sql::sync_postgres(tx, owner_scope, session).await?;
+        Self::sync_credential_source_index(tx, previous, session).await?;
+        crate::catalog_sql::sync_postgres_with_previous(tx, owner_scope, previous, session).await?;
         let obligation = worker_obligation_index(session);
         if session.needs_reconciliation() {
             sqlx::query(
@@ -502,19 +517,28 @@ impl PostgresManagedSessionRepository {
                     "Worker demand root is absent from reconciliation index",
                 ));
             }
-            sqlx::query("DELETE FROM managed_session_reconciliation_work WHERE session_id = $1")
+            if previous.is_none_or(PersistedSession::needs_reconciliation) {
+                sqlx::query(
+                    "DELETE FROM managed_session_reconciliation_work WHERE session_id = $1",
+                )
                 .bind(session.session_id.as_str())
                 .execute(&mut *tx)
                 .await
                 .map_err(storage)?;
+            }
         }
         Ok(())
     }
 
     async fn sync_credential_source_index(
         tx: &mut sqlx::PgConnection,
+        previous: Option<&PersistedSession>,
         session: &PersistedSession,
     ) -> Result<(), SessionRepositoryError> {
+        let next_sources = referenced_mcp_credential_source_ids(session);
+        if previous.is_some_and(|prev| referenced_mcp_credential_source_ids(prev) == next_sources) {
+            return Ok(());
+        }
         sqlx::query(
             "DELETE FROM managed_session_credential_source_reference WHERE session_id = $1",
         )
@@ -522,7 +546,7 @@ impl PostgresManagedSessionRepository {
         .execute(&mut *tx)
         .await
         .map_err(storage)?;
-        for source_id in referenced_mcp_credential_source_ids(session) {
+        for source_id in next_sources {
             sqlx::query(
                 "INSERT INTO managed_session_credential_source_reference \
                     (session_id, credential_source_id) VALUES ($1, $2)",
@@ -945,6 +969,22 @@ impl PostgresManagedSessionRepository {
 
 #[async_trait::async_trait]
 impl SessionRepositoryReads for PostgresManagedSessionRepository {
+    async fn revision(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+    ) -> Result<SessionRevision, SessionRepositoryError> {
+        let revision = sqlx::query_scalar::<_, i64>(
+            "SELECT revision FROM managed_session WHERE session_id = $1",
+        )
+        .bind(session_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage)?
+        .ok_or(SessionRepositoryError::NotFound)?;
+        let revision = u64::try_from(revision).map_err(|_| corrupt("negative Session revision"))?;
+        Ok(SessionRevision(revision))
+    }
+
     async fn matching_activity_revision(
         &self,
         session_id: &awaken_session_types::SessionId,
@@ -1085,6 +1125,35 @@ impl SessionRepositoryReads for PostgresManagedSessionRepository {
     ) -> Result<PersistedSession, SessionRepositoryError> {
         let mut connection = self.pool.acquire().await.map_err(storage)?;
         postgres_session_root_on(&mut connection, session_id).await
+    }
+
+    async fn get_shared(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+    ) -> Result<std::sync::Arc<PersistedSession>, SessionRepositoryError> {
+        let mut connection = self.pool.acquire().await.map_err(storage)?;
+        postgres_session_root_shared_on(&mut connection, session_id).await
+    }
+
+    async fn get_shared_with_owner(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+    ) -> Result<(String, std::sync::Arc<PersistedSession>), SessionRepositoryError> {
+        let (owner_scope, aggregate_json, revision): (String, String, i64) = sqlx::query_as(
+            "SELECT scope_id, managed_session_expand(session_id, revision, aggregate_json), revision
+                 FROM managed_session WHERE session_id = $1",
+        )
+        .bind(session_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(storage)?
+        .ok_or(SessionRepositoryError::NotFound)?;
+        let session = decode_shared(EncodedSessionRow {
+            aggregate_json,
+            revision,
+        })
+        .map_err(corrupt)?;
+        Ok((owner_scope, session))
     }
 
     async fn owner(
@@ -1274,7 +1343,7 @@ impl SessionRepository for PostgresManagedSessionRepository {
                 ));
             }
             Self::adopt_creation_intent(&mut tx, session.session_id.as_str()).await?;
-            Self::sync_session_indexes(&mut tx, owner_scope, &session).await?;
+            Self::sync_session_indexes(&mut tx, owner_scope, None, &session).await?;
             sqlx::query(
                 "UPDATE managed_session
                  SET aggregate_json = managed_session_write_document(session_id, revision, aggregate_json)

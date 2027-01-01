@@ -5191,7 +5191,7 @@ async fn settle_profiled_session(
         awaken_session_contract::SessionExecutionState::Idle,
         "E1 canonical realization converges"
     );
-    recovered.session
+    std::sync::Arc::unwrap_or_clone(recovered.session)
 }
 
 async fn persist_profiled_publication_source(

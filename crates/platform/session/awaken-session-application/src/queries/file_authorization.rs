@@ -19,7 +19,7 @@ impl awaken_session_execution_contract::SessionFileReadAuthorization for Session
         if owner_scope != workspace_id {
             return false;
         }
-        let Ok(session) = self.repository.get(session_id).await else {
+        let Ok(session) = self.repository.get_shared(session_id).await else {
             return false;
         };
         let lease_matches = session.realization.as_ref().is_some_and(|lease| {

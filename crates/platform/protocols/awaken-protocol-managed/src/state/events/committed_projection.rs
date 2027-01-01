@@ -126,14 +126,14 @@ impl ManagedState {
         // rebuilt from this durable root and the fenced Thread evidence.
         let memo = self
             .sessions
-            .lock()?
+            .lock_shard(session_id)?
             .get(session_id)
             .cloned()
             .ok_or(StateError::NotFound)?
             .into_delivery_memo();
         let base =
             self.committed_prefix_base(session_id, &recovered.owner_scope, &persisted, memo)?;
-        self.build_committed_projection_candidate_over(session_id, persisted, base, started)
+        self.build_committed_projection_candidate_over(session_id, &persisted, base, started)
             .await
     }
 
@@ -143,7 +143,7 @@ impl ManagedState {
     async fn build_committed_projection_candidate_over(
         &self,
         session_id: &str,
-        persisted: awaken_session_contract::PersistedSession,
+        persisted: &awaken_session_contract::PersistedSession,
         base: CommittedPrefixBase,
         started: awaken_time::mono::Stopwatch,
     ) -> Result<
@@ -156,16 +156,16 @@ impl ManagedState {
             memo,
         } = base;
         let base_cache_revision = staged_record.cache_revision;
-        let evidence = CandidateEvidence::read(self, session_id, &persisted, started).await?;
+        let evidence = CandidateEvidence::read(self, session_id, persisted, started).await?;
         let selection_done = started.elapsed();
         if self
-            .candidate_source_moved(session_id, &persisted, &evidence)
+            .candidate_source_moved(session_id, persisted, &evidence)
             .await?
         {
             return Ok(publication::ProjectionRefreshBuild::Retry);
         }
         let activation_failure = awaken_managed_session_events::activation_failure_projection(
-            &persisted,
+            persisted,
             &evidence.acceptance.accepted,
         )
         .map_err(projection_error)?;
@@ -188,17 +188,17 @@ impl ManagedState {
             .map(awaken_managed_session_events::CommittedOutcome::as_anchored)
             .collect::<Vec<_>>();
         let budget_reach = BudgetReachAnchor::of(
-            &persisted,
+            persisted,
             &evidence.acceptance.accepted,
             &evidence.historical_pending,
         );
         let order_index = OrderIndex::new(OrderEvidence {
-            updates: awaken_session_contract::SessionUpdateHistory::for_session(&persisted),
+            updates: awaken_session_contract::SessionUpdateHistory::for_session(persisted),
             session_id,
             batches: &persisted.event_batches,
             closed_intervals: &persisted.closed_runtime_intervals,
             budget_reach: &budget_reach,
-            parent_terminal: ParentTerminalEvidence::of(&persisted),
+            parent_terminal: ParentTerminalEvidence::of(persisted),
             lifecycle: &evidence.acceptance.accepted,
             root: evidence.root.as_ref(),
             children: &evidence.children,
@@ -209,7 +209,7 @@ impl ManagedState {
         // One domain plan selects both interval-owned and fallback aggregate
         // facts. The adapter only renders it after root/child tool identities
         // exist; it cannot run a second lifecycle selection walk.
-        let (aggregate_plan, coordination) = evidence.derive_plans(&persisted, &order_index)?;
+        let (aggregate_plan, coordination) = evidence.derive_plans(persisted, &order_index)?;
 
         // Build the complete disposable projection on a private result snapshot. A
         // transcript can be observed between its ToolUse and ToolResult commits,
@@ -218,15 +218,15 @@ impl ManagedState {
         // this process. Durable Session/Runtime facts remain the sole recovery
         // authority; only a fully valid projection replaces the warm cache.
         let record = &mut staged_record;
-        project_root_fields_and_updates(record, &persisted)?;
+        project_root_fields_and_updates(record, persisted)?;
         let root =
-            self.project_root_prefix(record, session_id, &persisted, &evidence, &order_index)?;
+            self.project_root_prefix(record, session_id, persisted, &evidence, &order_index)?;
         let delegation = evidence.delegation(&order_index);
         let mut child_threads =
             self.append_delegation_projections(record, delegation, &coordination)?;
         self.close_aggregate(
             record,
-            &persisted,
+            persisted,
             &evidence,
             &root,
             &aggregate_plan,

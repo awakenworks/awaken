@@ -134,22 +134,19 @@ fn is_pure_read_select(sql: &str) -> bool {
     !trimmed
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .any(|tok| {
-            matches!(
-                tok.to_ascii_uppercase().as_str(),
-                "INSERT"
-                    | "UPDATE"
-                    | "DELETE"
-                    | "REPLACE"
-                    | "CREATE"
-                    | "DROP"
-                    | "ALTER"
-                    | "ATTACH"
-                    | "DETACH"
-                    | "VACUUM"
-                    | "PRAGMA"
-                    | "REINDEX"
-                    | "RETURNING"
-            )
+            tok.eq_ignore_ascii_case("INSERT")
+                || tok.eq_ignore_ascii_case("UPDATE")
+                || tok.eq_ignore_ascii_case("DELETE")
+                || tok.eq_ignore_ascii_case("REPLACE")
+                || tok.eq_ignore_ascii_case("CREATE")
+                || tok.eq_ignore_ascii_case("DROP")
+                || tok.eq_ignore_ascii_case("ALTER")
+                || tok.eq_ignore_ascii_case("ATTACH")
+                || tok.eq_ignore_ascii_case("DETACH")
+                || tok.eq_ignore_ascii_case("VACUUM")
+                || tok.eq_ignore_ascii_case("PRAGMA")
+                || tok.eq_ignore_ascii_case("REINDEX")
+                || tok.eq_ignore_ascii_case("RETURNING")
         })
 }
 

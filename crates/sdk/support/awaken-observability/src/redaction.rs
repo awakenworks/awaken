@@ -43,15 +43,34 @@ fn patterns() -> &'static Patterns {
 impl ContentRedactor for PiiRedactor {
     fn redact<'a>(&self, _kind: ContentKind, text: &'a str) -> Cow<'a, str> {
         let p = patterns();
-        // Fast path: borrow unchanged when nothing matches.
-        if !(p.email.is_match(text) || p.ssn.is_match(text) || p.card.is_match(text)) {
+        // Individual `is_match` preserves SIMD literal prefilters (e.g., `@` for
+        // email), while replacing ONLY matched patterns avoids redundant copies.
+        let has_email = p.email.is_match(text);
+        let has_ssn = p.ssn.is_match(text);
+        let has_card = p.card.is_match(text);
+        if !(has_email || has_ssn || has_card) {
             return Cow::Borrowed(text);
         }
         // SSN before card so the 3-2-4 shape isn't swallowed; email is disjoint.
-        let s = p.email.replace_all(text, "[redacted-email]").into_owned();
-        let s = p.ssn.replace_all(&s, "[redacted-ssn]").into_owned();
-        let s = p.card.replace_all(&s, "[redacted-number]").into_owned();
-        Cow::Owned(s)
+        let mut current: Cow<'a, str> = Cow::Borrowed(text);
+        if has_email {
+            current = Cow::Owned(
+                p.email
+                    .replace_all(&current, "[redacted-email]")
+                    .into_owned(),
+            );
+        }
+        if has_ssn {
+            current = Cow::Owned(p.ssn.replace_all(&current, "[redacted-ssn]").into_owned());
+        }
+        if has_card {
+            current = Cow::Owned(
+                p.card
+                    .replace_all(&current, "[redacted-number]")
+                    .into_owned(),
+            );
+        }
+        current
     }
 }
 

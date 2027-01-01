@@ -268,8 +268,7 @@ where
         loop {
             if refresh_due {
                 refresh_due = false;
-                current = match source.refresh.periodic(&source.state).await
-                {
+                current = match source.refresh.periodic(&source.state).await {
                     Ok(ProjectionObservationDecision::UseRefreshed) => true,
                     Ok(_) => false,
                     Err(_) => {

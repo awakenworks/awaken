@@ -148,6 +148,11 @@ pub(crate) fn converged_memory_store_bundle() -> Result<MigrationBundle, Migrati
                 "retain losing copy proposals within the Memory aggregate",
                 include_str!("migrations/V0002__copy_conflicts.sql").trim(),
             )?,
+            Migration::new(
+                3,
+                "index Memory heads by store and id for CAS updates",
+                "CREATE UNIQUE INDEX {prefix}_memories_store_id ON {prefix}_memories (store_id, id)",
+            )?,
         ],
     )
 }

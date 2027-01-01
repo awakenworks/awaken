@@ -144,25 +144,46 @@ fn original_preparation(
     }
 }
 
+fn snapshot_has_no_tool_use(
+    snapshot: &awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot,
+) -> bool {
+    snapshot.messages.iter().all(|message| {
+        message.content.iter().all(|block| {
+            !matches!(
+                block,
+                awaken_agent_contract::agent::content::ContentBlock::ToolUse { .. }
+            )
+        })
+    })
+}
+
+#[cfg(test)]
 fn response_only_run(
     snapshot: &awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot,
     run: &awaken_agent_contract::agent::run::Id,
 ) -> bool {
     crate::NativeAttemptFootprint::decode_for_run(snapshot, run)
         .is_ok_and(|footprint| footprint.response_only())
-        && snapshot.messages.iter().all(|message| {
-            message.content.iter().all(|block| {
-                !matches!(
-                    block,
-                    awaken_agent_contract::agent::content::ContentBlock::ToolUse { .. }
-                )
-            })
-        })
+        && snapshot_has_no_tool_use(snapshot)
 }
 
+#[cfg(test)]
 fn run_operation_inventory(
     snapshot: &awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot,
     run: &awaken_agent_contract::agent::run::Id,
+) -> Result<SessionExecutionOperationInventory, Gap> {
+    let run_messages: Vec<&awaken_agent_contract::agent::message::Message> = snapshot
+        .messages
+        .iter()
+        .filter(|message| message.id.assistant_step_of(run).is_some())
+        .collect();
+    run_operation_inventory_for_messages(snapshot, run, &run_messages)
+}
+
+fn run_operation_inventory_for_messages(
+    snapshot: &awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot,
+    run: &awaken_agent_contract::agent::run::Id,
+    run_messages: &[&awaken_agent_contract::agent::message::Message],
 ) -> Result<SessionExecutionOperationInventory, Gap> {
     use awaken_agent_contract::agent::content::ContentBlock;
     use awaken_tool_contract::tool_batch::{ActiveToolBatch, ToolCallPhase};
@@ -199,11 +220,7 @@ fn run_operation_inventory(
     }
     // Messages corroborate the journal, but cannot fill a missing ToolBatch.
     // A Requested call with no committed assistant message must remain present.
-    for message in snapshot
-        .messages
-        .iter()
-        .filter(|message| message.id.assistant_step_of(run).is_some())
-    {
+    for message in run_messages {
         for block in &message.content {
             if let ContentBlock::ToolUse { id, name, input } = block {
                 let operation = ActiveToolBatch::operation_for_message(snapshot, message, id)
@@ -475,6 +492,16 @@ fn project_closed_scope_observation(
     closure_records: Vec<SessionExecutionClosureReference>,
     snapshots: BTreeMap<String, awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
 ) -> Observation {
+    let mut entries_by_thread: std::collections::HashMap<&str, std::collections::HashSet<&str>> =
+        std::collections::HashMap::new();
+    for entry in entries {
+        if let Some(entry_thread) = entry.thread_id.as_ref() {
+            entries_by_thread
+                .entry(entry_thread.0.as_str())
+                .or_default()
+                .insert(entry.claim.run_id.0.as_str());
+        }
+    }
     let mut response_only = true;
     let mut inventory = SessionExecutionOperationInventory::Recorded { tools: Vec::new() };
     for (thread, snapshot) in &snapshots {
@@ -483,45 +510,57 @@ fn project_closed_scope_observation(
         {
             return unknown(Gap::IdentityMismatch);
         }
-        if snapshot.runs.iter().any(|run| {
-            !entries.iter().any(|entry| {
-                entry.claim.run_id == run.id
-                    && entry
-                        .thread_id
-                        .as_ref()
-                        .is_some_and(|entry_thread| entry_thread.0 == *thread)
-            })
-        }) {
+        let thread_entries = entries_by_thread.get(thread.as_str());
+        let mut run_ids = std::collections::HashSet::with_capacity(snapshot.runs.len());
+        for run in &snapshot.runs {
+            run_ids.insert(run.id.0.as_str());
+            if !thread_entries.is_some_and(|set| set.contains(run.id.0.as_str())) {
+                return unknown(Gap::InventoryIncomplete);
+            }
+        }
+        if let Some(set) = thread_entries
+            && set.iter().any(|run_id| !run_ids.contains(run_id))
+        {
             return unknown(Gap::InventoryIncomplete);
         }
-        if entries.iter().any(|entry| {
-            entry
-                .thread_id
-                .as_ref()
-                .is_some_and(|entry_thread| entry_thread.0 == *thread)
-                && !snapshot.runs.iter().any(|run| run.id == entry.claim.run_id)
-        }) {
-            return unknown(Gap::InventoryIncomplete);
-        }
-        if snapshot.messages.iter().any(|message| {
-            message.content.iter().any(|block| {
+        let mut assistant_msgs_by_run: std::collections::HashMap<
+            &str,
+            Vec<&awaken_agent_contract::agent::message::Message>,
+        > = std::collections::HashMap::new();
+        for message in &snapshot.messages {
+            let owner_run = message
+                .id
+                .assistant_coordinates()
+                .map(|(run_id, _, _)| run_id)
+                .filter(|run_id| run_ids.contains(run_id));
+            if let Some(run_id) = owner_run {
+                assistant_msgs_by_run
+                    .entry(run_id)
+                    .or_default()
+                    .push(message);
+            } else if message.content.iter().any(|block| {
                 matches!(
                     block,
                     awaken_agent_contract::agent::content::ContentBlock::ToolUse { .. }
                 )
-            }) && !snapshot
-                .runs
-                .iter()
-                .any(|run| message.id.assistant_step_of(&run.id).is_some())
-        }) {
-            return unknown(Gap::InventoryIncomplete);
+            }) {
+                return unknown(Gap::InventoryIncomplete);
+            }
         }
-        response_only &= snapshot
-            .runs
-            .iter()
-            .all(|run| response_only_run(snapshot, &run.id));
+        if response_only {
+            let no_tool_use = snapshot_has_no_tool_use(snapshot);
+            response_only = no_tool_use
+                && snapshot.runs.iter().all(|run| {
+                    crate::NativeAttemptFootprint::decode_for_run(snapshot, &run.id)
+                        .is_ok_and(|footprint| footprint.response_only())
+                });
+        }
         for run in &snapshot.runs {
-            match run_operation_inventory(snapshot, &run.id) {
+            let run_msgs = assistant_msgs_by_run
+                .get(run.id.0.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            match run_operation_inventory_for_messages(snapshot, &run.id, run_msgs) {
                 Ok(SessionExecutionOperationInventory::Recorded { mut tools }) => {
                     if let SessionExecutionOperationInventory::Recorded { tools: all_tools } =
                         &mut inventory

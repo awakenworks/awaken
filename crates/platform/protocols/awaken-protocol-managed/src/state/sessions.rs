@@ -374,15 +374,9 @@ impl ManagedState {
             Vec::new(),
         );
         let session = record.session_projection();
-        {
-            let mut sessions = self.sessions.lock()?;
-            sessions.insert(id.clone(), record);
-            super::managed_state::evict_disposable_sessions(
-                &mut sessions,
-                &self.live,
-                Some(id.as_str()),
-            );
-        }
+        self.sessions.insert(id.clone(), record)?;
+        self.sessions
+            .evict_disposable_sessions(&self.live, Some(id.as_str()));
         Ok(session)
     }
 
@@ -418,7 +412,7 @@ impl ManagedState {
         // A poisoned cache supplies no owner: the guard falls through to the
         // durable owner (`resolve_owner`) or answers `NotFound`.
         self.sessions
-            .lock()
+            .lock_shard(session_id)
             .ok()?
             .get(session_id)
             .map(|record| record.owner_scope().to_owned())
@@ -518,7 +512,7 @@ impl ManagedState {
         ),
         StateError,
     > {
-        let sessions = self.sessions.lock()?;
+        let sessions = self.sessions.lock_shard(id)?;
         sessions
             .get(id)
             .map(|record| {
@@ -533,11 +527,9 @@ impl ManagedState {
 
     /// `GET /v1/sessions` — every session, ascending id (deterministic).
     pub fn list_sessions(&self) -> Result<Vec<Session>, StateError> {
-        let sessions = self.sessions.lock()?;
-        let mut out: Vec<Session> = sessions
-            .values()
-            .map(SessionRecord::session_projection)
-            .collect();
+        let mut out = self
+            .sessions
+            .collect_mapped(|record| Some(record.session_projection()))?;
         out.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(out)
     }
@@ -548,15 +540,11 @@ impl ManagedState {
     /// one coherent snapshot. Mirrors the per-id ownership guard, which the
     /// collection route does not pass through.
     pub fn list_sessions_scoped(&self, scope: &str) -> Result<Vec<Session>, StateError> {
-        let sessions = self.sessions.lock()?;
-        let mut out: Vec<Session> = sessions
-            .values()
-            .filter(|record| {
-                record.owner_scope() == scope
-                    && record.private_binding() == self.private_binding.as_ref()
-            })
-            .map(SessionRecord::session_projection)
-            .collect();
+        let mut out = self.sessions.collect_mapped(|record| {
+            (record.owner_scope() == scope
+                && record.private_binding() == self.private_binding.as_ref())
+            .then(|| record.session_projection())
+        })?;
         out.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(out)
     }
@@ -589,15 +577,14 @@ impl ManagedState {
             None => self.roles.roots.sessions_by_owner(scope).await,
         }
         .map_err(StateError::from)?;
-        let cached = self.sessions.lock()?;
         let mut out = Vec::with_capacity(persisted.len());
         for session in persisted {
             let session_id = session.session_id.clone();
             if session.is_hidden() {
                 continue;
             }
-            if let Some(record) = cached.get(session_id.as_str()) {
-                out.push((record.session_projection(), record.root_time));
+            if let Some(projected) = self.sessions.get_projection_and_time(session_id.as_str())? {
+                out.push(projected);
             } else {
                 let evidence = RootTimeEvidence::from(&session);
                 out.push((
@@ -636,7 +623,7 @@ impl ManagedState {
             .await
             .map_err(Self::map_preparation_error)?;
         {
-            let mut sessions = self.sessions.lock()?;
+            let mut sessions = self.sessions.lock_shard(id)?;
             let record = sessions.get_mut(id).ok_or(StateError::NotFound)?;
             let mut event = super::events::session_deletion_event(&transition.owner_scope, id);
             let delta = super::events::committed_delivery_delta(
@@ -644,7 +631,7 @@ impl ManagedState {
                 std::slice::from_mut(&mut event),
             )?;
             self.broadcast_committed_delta(id, &delta);
-            sessions.remove(id);
+            self.sessions.remove_from_locked_shard(&mut sessions, id);
             let mut live = self.live.lock();
             if live
                 .get(id)
@@ -688,12 +675,13 @@ impl ManagedState {
             .map_err(Self::map_preparation_error)?;
         // Keep the released Session readable for immediate same-process checks
         // while enforcing the disposable cache bound across older terminated entries.
-        if let Ok(mut sessions) = self.sessions.lock() {
-            if let Some(record) = sessions.get_mut(id) {
-                record.session.status = SessionStatus::Terminated;
-            }
-            super::managed_state::evict_disposable_sessions(&mut sessions, &self.live, Some(id));
+        if let Ok(mut sessions) = self.sessions.lock_shard(id)
+            && let Some(record) = sessions.get_mut(id)
+        {
+            record.session.status = SessionStatus::Terminated;
         }
+        self.sessions
+            .evict_disposable_sessions(&self.live, Some(id));
         Ok(())
     }
 }
@@ -893,7 +881,6 @@ pub(crate) async fn list_sessions_page_durable(
         .await
         .map_err(StateError::from)?;
     let (items, has_prev, has_next) = page.into_parts();
-    let cached = state.sessions.lock()?;
     let mut out = Vec::with_capacity(items.len());
     for root in items {
         if root.is_hidden() {
@@ -905,8 +892,11 @@ pub(crate) async fn list_sessions_page_durable(
             continue;
         }
         let session_id = root.session_id.clone();
-        if let Some(record) = cached.get(session_id.as_str()) {
-            out.push((record.session_projection(), record.root_time));
+        if let Some(projected) = state
+            .sessions
+            .get_projection_and_time(session_id.as_str())?
+        {
+            out.push(projected);
         } else {
             let evidence = RootTimeEvidence::from(&root);
             let session = state.rehydrated_session_for(

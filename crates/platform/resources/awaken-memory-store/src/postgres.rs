@@ -256,6 +256,16 @@ async fn next_counter(
     name: &str,
     seed_sql: &'static str,
 ) -> Result<i64, MemErr> {
+    if let Some(next_value) = sqlx::query_scalar::<_, i64>(
+        "UPDATE memory_store_counters SET next_value = next_value + 1 WHERE name = $1 RETURNING next_value",
+    )
+    .bind(name)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(mem_err)?
+    {
+        return Ok(next_value);
+    }
     let seed: i64 = sqlx::query_scalar(seed_sql)
         .fetch_one(&mut **tx)
         .await
@@ -404,14 +414,30 @@ impl PostgresMemoryRepository {
     }
 
     async fn list_inner(&self, store: &str, prefix: &str) -> Result<Vec<MemoryEntry>, MemErr> {
-        let rows = sqlx::query(
-            "SELECT id, path, sha, length(content) AS n, version, updated \
-             FROM memory_store_memories WHERE store_id = $1",
-        )
-        .bind(store)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(mem_err)?;
+        let rows = if prefix.is_empty() || prefix == "/" {
+            sqlx::query(
+                "SELECT id, path, sha, length(content) AS n, version, updated \
+                 FROM memory_store_memories WHERE store_id = $1",
+            )
+            .bind(store)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(mem_err)?
+        } else {
+            let p = prefix.trim_end_matches('/');
+            let dir_prefix = format!("{p}/");
+            sqlx::query(
+                "SELECT id, path, sha, length(content) AS n, version, updated \
+                 FROM memory_store_memories \
+                 WHERE store_id = $1 AND (path = $2 OR starts_with(path, $3))",
+            )
+            .bind(store)
+            .bind(p)
+            .bind(&dir_prefix)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(mem_err)?
+        };
         rows.into_iter()
             .map(|r| {
                 (
@@ -486,23 +512,18 @@ impl PostgresMemoryRepository {
             .execute(&mut *tx)
             .await
             .map_err(mem_err)?;
-        let exists =
-            sqlx::query("SELECT 1 FROM memory_store_memories WHERE store_id = $1 AND path = $2")
-                .bind(store)
-                .bind(path)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(mem_err)?
-                .is_some();
+        let (exists, live_count): (bool, i64) = sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM memory_store_memories WHERE store_id = $1 AND path = $2), \
+                    (SELECT COUNT(*) FROM memory_store_memories WHERE store_id = $1)",
+        )
+        .bind(store)
+        .bind(path)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(mem_err)?;
         if exists {
             return Err(MemErr::PathConflict(path.to_string()));
         }
-        let live_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM memory_store_memories WHERE store_id = $1")
-                .bind(store)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(mem_err)?;
         if live_count >= crate::MAX_MEMORIES_PER_STORE as i64 {
             return Err(MemErr::AtCapacity);
         }

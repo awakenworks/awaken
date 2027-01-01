@@ -5,7 +5,7 @@ import { text as uiText, useTranslationUpdates, RichText as UiText } from "../..
 import { ChevronDown, Plus } from "@awaken/ui/icons";
 import { Button, Card, SegmentedControl as Segmented } from "@awaken/ui/core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useSearchParams } from "react-router";
 import type {
   MemoryEntry,
@@ -32,39 +32,52 @@ interface MemoryTreeRow {
   memory?: MemoryEntry;
 }
 
+const MEMORY_PATH_COLLATOR = new Intl.Collator();
+
 export function memoryTreeRows(memories: readonly MemoryEntry[]): MemoryTreeRow[] {
-  const directories = new Set<string>();
+  const directories = new Map<string, string[]>();
+  const keyed: Array<{ row: MemoryTreeRow; segments: string[] }> = [];
   for (const memory of memories) {
-    const parts = memory.path.split("/").filter(Boolean);
-    for (let index = 1; index < parts.length; index += 1) {
-      directories.add(parts.slice(0, index).join("/"));
+    const cleanPath = memory.path.replace(/^\/+/, "");
+    const parts = cleanPath.split("/").filter(Boolean);
+    let prefix = "";
+    for (let index = 0; index < parts.length - 1; index += 1) {
+      prefix = index === 0 ? parts[index]! : `${prefix}/${parts[index]!}`;
+      if (!directories.has(prefix)) directories.set(prefix, parts.slice(0, index + 1));
     }
+    keyed.push({
+      row: {
+        key: memory.id,
+        path: cleanPath,
+        depth: Math.max(0, parts.length - 1),
+        directory: false,
+        memory,
+      },
+      segments: cleanPath.split("/"),
+    });
   }
-  const rows: MemoryTreeRow[] = [
-    ...Array.from(directories, (path) => ({
-      key: `dir:${path}`,
-      path,
-      depth: path.split("/").length - 1,
-      directory: true,
-    })),
-    ...memories.map((memory) => ({
-      key: memory.id,
-      path: memory.path.replace(/^\/+/, ""),
-      depth: Math.max(0, memory.path.split("/").filter(Boolean).length - 1),
-      directory: false,
-      memory,
-    })),
-  ];
-  return rows.sort((left, right) => {
-    const leftPath = left.path.split("/");
-    const rightPath = right.path.split("/");
+  for (const [path, segments] of directories) {
+    keyed.push({
+      row: {
+        key: `dir:${path}`,
+        path,
+        depth: segments.length - 1,
+        directory: true,
+      },
+      segments,
+    });
+  }
+  keyed.sort((left, right) => {
+    const leftPath = left.segments;
+    const rightPath = right.segments;
     const shared = Math.min(leftPath.length, rightPath.length);
     for (let index = 0; index < shared; index += 1) {
-      const comparison = leftPath[index].localeCompare(rightPath[index]);
+      const comparison = MEMORY_PATH_COLLATOR.compare(leftPath[index]!, rightPath[index]!);
       if (comparison !== 0) return comparison;
     }
     return leftPath.length - rightPath.length;
   });
+  return keyed.map((entry) => entry.row);
 }
 
 function MemoryEditor({
@@ -163,6 +176,7 @@ export default function MemoryStoreDrawer({ store, onClose }: { store: MemorySto
     void qc.invalidateQueries({ queryKey: ["memory-store-versions", base] });
   };
 
+  const memoryRows = useMemo(() => memoryTreeRows(memories.data?.data ?? []), [memories.data?.data]);
   return (
     <Drawer title={uiText("{value0} · {value1}", { values: { value0: store.name || store.id, value1: uiText("Memory Store") } })} onClose={onClose}>
       <div className="stack">
@@ -202,7 +216,7 @@ export default function MemoryStoreDrawer({ store, onClose }: { store: MemorySto
               <thead><tr><th>{uiText("Path")}</th><th>{uiText("Content")}</th><th>{uiText("Size")}</th><th>{uiText("Updated")}</th><th /></tr></thead>
               {(memories.isLoading ? <SkeletonRows rows={4} cols={5} /> : (
                 <tbody>
-                  {memoryTreeRows(memories.data?.data ?? []).map((row) => row.directory ? (
+                  {memoryRows.map((row) => row.directory ? (
                     <tr key={row.key}>
                       <td colSpan={5} className="mono mut" style={{ paddingInlineStart: 12 + row.depth * 18 }}><ChevronDown /> {row.path.split("/").at(-1)}/</td>
                     </tr>

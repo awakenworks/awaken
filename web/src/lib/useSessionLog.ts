@@ -379,6 +379,9 @@ export function useSessionLog(
     sendPending: sendMutation.isPending || Boolean(unknownSend),
   });
 
+  const results = useMemo(() => pairToolResults(log), [log]);
+  const eventIds = useMemo(() => new Set(log.map((event) => event.id)), [log]);
+
   const toolReviews = useSessionExecutionEvidence(base, {
     includeToolReview: true,
     enabled: presentation.admission.canResolveTools && presentation.pendingToolIds.size > 0,
@@ -390,9 +393,9 @@ export function useSessionLog(
     log,
     preview: followLive && live && presentation.active && !loadError
       && previewState.base === base
-      && !log.some((event) => event.id === previewState.value.eventId)
+      && !(previewState.value.eventId != null && eventIds.has(previewState.value.eventId))
       ? previewState.value : EMPTY_LIVE_PREVIEW,
-    results: pairToolResults(log),
+    results,
     runtime,
     presentation,
     freshCount: pendingProjection.count,

@@ -458,18 +458,26 @@ pub(super) async fn renew(
     let result = async {
         let authority =
             claim_authority(&service, &worker, request.identity.as_ref(), false).await?;
-        let outcome = service
-            .dispatch
-            .renew_lease(
-                &RunClaim {
-                    run_id: RunId(request.run_id),
-                    owner: authority.owner,
-                    epoch: request.lease_epoch,
-                },
-                authority.lease_ms,
-            )
-            .await
-            .map_err(|error| ApplicationError::internal(error.to_string()))?;
+        let claim = RunClaim {
+            run_id: RunId(request.run_id),
+            owner: authority.owner,
+            epoch: request.lease_epoch,
+        };
+        let outcome = if let Some(wait_ms) = request.wait_ms.filter(|ms| *ms > 0) {
+            let wait = std::time::Duration::from_millis(wait_ms.min(2_000));
+            service
+                .dispatch
+                .wait_for_cancellation(&claim, wait)
+                .await
+                .map_err(|error| ApplicationError::internal(error.to_string()))?
+                .unwrap_or(awaken_dispatch_contract::LeaseRenewalOutcome::Current)
+        } else {
+            service
+                .dispatch
+                .renew_lease(&claim, authority.lease_ms)
+                .await
+                .map_err(|error| ApplicationError::internal(error.to_string()))?
+        };
         Ok(json!({ "outcome": outcome }))
     }
     .await;
@@ -625,6 +633,9 @@ pub(super) async fn finish_attempt(
             .await
             .map_err(|error| ApplicationError::internal(error.to_string()))?
             .applied();
+        if finished {
+            service.ready_shards.notify(None).await;
+        }
         Ok(json!({ "finished": finished }))
     }
     .await;

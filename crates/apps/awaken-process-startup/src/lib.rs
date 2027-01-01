@@ -139,7 +139,7 @@ pub use managed_platform::{
     CapturedContentAdapters, CoordinatorServiceAdapters, ManagedBackgroundService,
     ManagedServiceAdapters,
 };
-pub use process_startup::block_on_service;
+pub use process_startup::{MiMalloc, block_on_service};
 use process_startup::{ProcessStartup, local_model_supply};
 #[cfg(test)]
 use process_stores::role_hosts_resources;

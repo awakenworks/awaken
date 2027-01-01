@@ -133,6 +133,7 @@ pub struct PostgresDispatchStore {
     discovery: std::sync::Arc<tokio::sync::Semaphore>,
     claim_sequencer:
         tokio::sync::OnceCell<tokio::sync::mpsc::UnboundedSender<claim_batch::PendingClaim>>,
+    cancel_wakes: std::sync::Arc<crate::CancelWakeHub>,
 }
 
 async fn selected_postgres_bundles(
@@ -427,6 +428,7 @@ impl PostgresDispatchStore {
             reported: std::sync::Arc::new(crate::ReportedClaimGenerations::default()),
             discovery,
             claim_sequencer: tokio::sync::OnceCell::new(),
+            cancel_wakes: std::sync::Arc::new(crate::CancelWakeHub::default()),
         }
     }
 
@@ -440,6 +442,7 @@ impl PostgresDispatchStore {
             reported,
             discovery,
             claim_sequencer: tokio::sync::OnceCell::new(),
+            cancel_wakes: std::sync::Arc::new(crate::CancelWakeHub::default()),
         }
     }
 

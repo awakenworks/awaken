@@ -436,6 +436,55 @@ struct EnrolledWorkerCredential {
     secret: Arc<[u8]>,
 }
 
+/// Two-generation rotating replay-nonce window: O(1) amortized insertion and
+/// expiry without scanning the entire seen map on every authenticated RPC.
+#[derive(Default)]
+struct ReplayWindow {
+    window_start_ms: u64,
+    current: HashMap<(String, String), u64>,
+    previous: HashMap<(String, String), u64>,
+}
+
+impl ReplayWindow {
+    fn check_and_record(
+        &mut self,
+        replay_key: (String, String),
+        expires_at_ms: u64,
+        now_ms: u64,
+        retention_window_ms: u64,
+        clock_skew_ms: u64,
+    ) -> bool {
+        let window = retention_window_ms.max(1);
+        if self.window_start_ms == 0 {
+            self.window_start_ms = now_ms;
+        } else if now_ms
+            >= self
+                .window_start_ms
+                .saturating_add(window.saturating_mul(2))
+        {
+            self.current.clear();
+            self.previous.clear();
+            self.window_start_ms = now_ms;
+        } else if now_ms >= self.window_start_ms.saturating_add(window) {
+            self.previous = std::mem::take(&mut self.current);
+            self.window_start_ms = now_ms;
+        }
+
+        if let Some(&prev_exp) = self.current.get(&replay_key)
+            && prev_exp.saturating_add(clock_skew_ms) >= now_ms
+        {
+            return false;
+        }
+        if let Some(&prev_exp) = self.previous.get(&replay_key)
+            && prev_exp.saturating_add(clock_skew_ms) >= now_ms
+        {
+            return false;
+        }
+        self.current.insert(replay_key, expires_at_ms);
+        true
+    }
+}
+
 /// Production authenticator for signed Worker request assertions.
 ///
 /// Credentials can overlap during rotation. Removing a key or revoking one
@@ -444,7 +493,7 @@ struct EnrolledWorkerCredential {
 pub struct SignedWorkerAuthenticator {
     credentials: LeafRwLock<BTreeMap<(String, String), EnrolledWorkerCredential>>,
     revoked_credentials: LeafRwLock<HashSet<String>>,
-    seen_requests: LeafLock<HashMap<(String, String), u64>>,
+    seen_requests: LeafLock<ReplayWindow>,
     clock: Arc<dyn WallClock>,
     max_assertion_ttl_ms: u64,
     clock_skew_ms: u64,
@@ -458,7 +507,7 @@ impl SignedWorkerAuthenticator {
         let authenticator = Self {
             credentials: LeafRwLock::new(BTreeMap::new()),
             revoked_credentials: LeafRwLock::new(HashSet::new()),
-            seen_requests: LeafLock::new(HashMap::new()),
+            seen_requests: LeafLock::new(ReplayWindow::default()),
             clock,
             max_assertion_ttl_ms: 60_000,
             clock_skew_ms: 5_000,
@@ -583,12 +632,18 @@ impl SignedWorkerAuthenticator {
             ));
         }
         let mut seen = self.seen_requests.lock();
-        seen.retain(|_, expires_at_ms| expires_at_ms.saturating_add(self.clock_skew_ms) >= now_ms);
         let replay_key = (
             assertion.credential_id.clone(),
             assertion.request_id.clone(),
         );
-        if seen.insert(replay_key, assertion.expires_at_ms).is_some() {
+        let retention_window_ms = self.max_assertion_ttl_ms.saturating_add(self.clock_skew_ms);
+        if !seen.check_and_record(
+            replay_key,
+            assertion.expires_at_ms,
+            now_ms,
+            retention_window_ms,
+            self.clock_skew_ms,
+        ) {
             return Err(WorkerAuthError::Invalid(
                 "worker request assertion was replayed".into(),
             ));

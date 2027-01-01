@@ -282,6 +282,18 @@ pub trait DispatchExecution: Send + Sync {
         lease_ms: u64,
     ) -> Result<LeaseRenewalOutcome, DispatchError>;
 
+    /// Optionally wait up to `max_wait` for durable cancellation or claim loss
+    /// on one exact active claim without mutating its lease deadline. Returns
+    /// `Ok(None)` when the backend relies solely on regular [`Self::renew_lease`]
+    /// intervals.
+    async fn wait_for_cancellation(
+        &self,
+        _claim: &RunClaim,
+        _max_wait: std::time::Duration,
+    ) -> Result<Option<LeaseRenewalOutcome>, DispatchError> {
+        Ok(None)
+    }
+
     /// Acquire the physical executor slot for one exact, live claim.
     ///
     /// The slot is part of the existing Dispatch aggregate, not a second lease.

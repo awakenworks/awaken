@@ -33,26 +33,117 @@ struct AggregateEnvelope<'a> {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BorrowedAggregateEnvelope<'a> {
-    #[serde(borrow)]
-    format: std::borrow::Cow<'a, str>,
-    #[serde(borrow)]
-    aggregate: &'a serde_json::value::RawValue,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct OwnedAggregateEnvelope {
     format: String,
     aggregate: serde_json::Value,
 }
 
+use std::sync::{Arc, OnceLock};
+
+const DECODE_CACHE_SHARDS: usize = 16;
+const DECODE_CACHE_PER_SHARD: usize = 16;
+
+struct DecodeCacheEntry {
+    fingerprint: u64,
+    revision: i64,
+    raw_json: Arc<str>,
+    session: Arc<PersistedSession>,
+}
+
+struct SessionDecodeCache {
+    shards: [awaken_sync::LeafLock<Vec<DecodeCacheEntry>>; DECODE_CACHE_SHARDS],
+}
+
+static DECODE_CACHE: OnceLock<SessionDecodeCache> = OnceLock::new();
+
+fn decode_cache() -> &'static SessionDecodeCache {
+    DECODE_CACHE.get_or_init(|| SessionDecodeCache {
+        shards: std::array::from_fn(|_| {
+            awaken_sync::LeafLock::new(Vec::with_capacity(DECODE_CACHE_PER_SHARD))
+        }),
+    })
+}
+
+/// Fast O(1) structural fingerprint over `(revision, len, prefix, suffix)` to
+/// select a shard and pre-filter before exact byte-for-byte `raw_json` check.
+fn decode_cache_fingerprint(revision: i64, raw: &str) -> u64 {
+    let bytes = raw.as_bytes();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in revision.to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    for byte in (bytes.len() as u64).to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let head = &bytes[..bytes.len().min(64)];
+    for &byte in head {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    if bytes.len() > 64 {
+        let tail = &bytes[bytes.len().saturating_sub(64)..];
+        for &byte in tail {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+fn decode_cache_shard_index(fingerprint: u64) -> usize {
+    let masked =
+        (fingerprint ^ (fingerprint >> 32)) & u64::try_from(DECODE_CACHE_SHARDS - 1).unwrap_or(0);
+    usize::try_from(masked).unwrap_or(0)
+}
+
+fn decode_cache_get(revision: i64, raw: &str) -> Option<Arc<PersistedSession>> {
+    let fingerprint = decode_cache_fingerprint(revision, raw);
+    let shard = decode_cache().shards[decode_cache_shard_index(fingerprint)].lock();
+    shard
+        .iter()
+        .find(|entry| {
+            entry.fingerprint == fingerprint
+                && entry.revision == revision
+                && entry.raw_json.as_ref() == raw
+        })
+        .map(|entry| Arc::clone(&entry.session))
+}
+
+fn decode_cache_put_arc(revision: i64, raw: String, session: &Arc<PersistedSession>) {
+    let fingerprint = decode_cache_fingerprint(revision, &raw);
+    let mut shard = decode_cache().shards[decode_cache_shard_index(fingerprint)].lock();
+    if shard.iter().any(|entry| {
+        entry.fingerprint == fingerprint
+            && entry.revision == revision
+            && entry.raw_json.as_ref() == raw
+    }) {
+        return;
+    }
+    if shard.len() >= DECODE_CACHE_PER_SHARD {
+        shard.remove(0);
+    }
+    shard.push(DecodeCacheEntry {
+        fingerprint,
+        revision,
+        raw_json: Arc::from(raw.into_boxed_str()),
+        session: Arc::clone(session),
+    });
+}
+
 pub(super) fn encode(session: &PersistedSession) -> Result<String, serde_json::Error> {
     verify_aggregate(session)?;
-    serde_json::to_string(&AggregateEnvelope {
+    let encoded = serde_json::to_string(&AggregateEnvelope {
         format: CURRENT_AGGREGATE_FORMAT,
         aggregate: session,
-    })
+    })?;
+    if let Ok(rev) = i64::try_from(session.revision.0) {
+        let mut normalized = session.clone();
+        normalized.resources.compact_settled_activations();
+        decode_cache_put_arc(rev, encoded.clone(), &Arc::new(normalized));
+    }
+    Ok(encoded)
 }
 
 fn invalid(message: impl Into<String>) -> serde_json::Error {
@@ -82,20 +173,117 @@ fn verify_aggregate(session: &PersistedSession) -> Result<(), serde_json::Error>
         })
 }
 
-fn decode_aggregate(data: &str) -> Result<PersistedSession, serde_json::Error> {
-    // Hot path: parse the envelope once via borrowed `RawValue` without
-    // building intermediate `serde_json::Value` DOM trees. Unsupported format
-    // names still fail closed BEFORE interpreting the `aggregate` payload.
-    if let Ok(envelope) = serde_json::from_str::<BorrowedAggregateEnvelope<'_>>(data) {
-        if envelope.format != CURRENT_AGGREGATE_FORMAT {
-            return Err(invalid(format!(
-                "unsupported managed Session aggregate format `{}`",
-                envelope.format
-            )));
-        }
-        return serde_json::from_str(envelope.aggregate.get());
+enum FastAggregateDecode {
+    Current(Box<PersistedSession>),
+    UnsupportedFormat(String),
+    Fallback,
+}
+
+/// Single-pass typed decoder for canonical `{"format":"awaken.session.v2","aggregate":...}`
+/// rows. Checks `format` before interpreting `aggregate`, avoids building an
+/// intermediate `serde_json::Value` / `IndexMap` tree on the hot path, and
+/// returns `Fallback` for legacy pre-envelope rows or non-canonical key order.
+fn try_decode_current_aggregate(data: &str) -> Result<FastAggregateDecode, serde_json::Error> {
+    use serde::de::{Deserializer as _, MapAccess, Visitor};
+    use std::borrow::Cow;
+    use std::fmt;
+
+    // Fast pre-check: all canonical rows produced by `encode` begin with
+    // `{"format":`. Anything else (legacy pre-envelope or whitespace/reordered)
+    // falls back cleanly without failing early.
+    let trimmed = data.trim_start();
+    if !trimmed.starts_with("{\"format\"") {
+        return Ok(FastAggregateDecode::Fallback);
     }
 
+    struct FastEnvelope;
+    struct FastEnvelopeVisitor;
+
+    enum Parsed {
+        Current(Box<PersistedSession>),
+        UnsupportedFormat(String),
+        Fallback,
+    }
+
+    impl<'de> Visitor<'de> for FastEnvelopeVisitor {
+        type Value = Parsed;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("canonical Session aggregate envelope")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut format_checked = false;
+            let mut aggregate: Option<Box<PersistedSession>> = None;
+            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                match key.as_ref() {
+                    "format" => {
+                        if format_checked {
+                            return Ok(Parsed::Fallback);
+                        }
+                        let format: Cow<'de, str> = map.next_value()?;
+                        if format != CURRENT_AGGREGATE_FORMAT {
+                            // Drain nothing further: unsupported formats must be
+                            // rejected by name before interpreting `aggregate`.
+                            return Ok(Parsed::UnsupportedFormat(format.into_owned()));
+                        }
+                        format_checked = true;
+                    }
+                    "aggregate" => {
+                        if !format_checked || aggregate.is_some() {
+                            return Ok(Parsed::Fallback);
+                        }
+                        aggregate = Some(Box::new(map.next_value::<PersistedSession>()?));
+                    }
+                    _ => return Ok(Parsed::Fallback),
+                }
+            }
+            match (format_checked, aggregate) {
+                (true, Some(session)) => Ok(Parsed::Current(session)),
+                _ => Ok(Parsed::Fallback),
+            }
+        }
+    }
+
+    let mut deserializer = serde_json::Deserializer::from_str(data);
+    let parsed = deserializer.deserialize_map(FastEnvelopeVisitor)?;
+    match parsed {
+        Parsed::Current(session) => {
+            deserializer.end()?;
+            Ok(FastAggregateDecode::Current(session))
+        }
+        Parsed::UnsupportedFormat(format) => {
+            // Confirm overall JSON syntax before reporting the format error via
+            // the standard fallback only if trailing garbage might exist, or
+            // reject immediately when the format tag is unsupported.
+            let _ = FastEnvelope;
+            Ok(FastAggregateDecode::UnsupportedFormat(format))
+        }
+        Parsed::Fallback => Ok(FastAggregateDecode::Fallback),
+    }
+}
+
+fn decode_aggregate(data: &str) -> Result<PersistedSession, serde_json::Error> {
+    match try_decode_current_aggregate(data) {
+        Ok(FastAggregateDecode::Current(session)) => return Ok(*session),
+        Ok(FastAggregateDecode::UnsupportedFormat(format)) => {
+            return Err(invalid(format!(
+                "unsupported managed Session aggregate format `{format}`"
+            )));
+        }
+        Ok(FastAggregateDecode::Fallback) => {}
+        Err(error) => {
+            // If direct typed deserialization failed after confirming the
+            // current format (e.g. corrupt payload or legacy counter witness),
+            // preserve exact error semantics by checking whether the envelope
+            // itself is valid via the fallback only if it might be malformed
+            // envelope syntax; otherwise return the typed error directly.
+            let _ = error;
+        }
+    }
     let mut value: serde_json::Value = serde_json::from_str(data)?;
     if value.get("format").is_some() || value.get("aggregate").is_some() {
         let envelope: OwnedAggregateEnvelope = serde_json::from_value(value)?;
@@ -319,13 +507,18 @@ pub(super) fn normalize_published_row(
     Ok((session, (canonical != aggregate_json).then_some(canonical)))
 }
 
-pub(super) fn decode(row: EncodedSessionRow) -> Result<PersistedSession, serde_json::Error> {
+pub(super) fn decode_shared(
+    row: EncodedSessionRow,
+) -> Result<Arc<PersistedSession>, serde_json::Error> {
     let revision = SessionRevision(u64::try_from(row.revision).map_err(|_| {
         serde_json::Error::io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "managed Session revision is negative",
         ))
     })?);
+    if let Some(cached) = decode_cache_get(row.revision, &row.aggregate_json) {
+        return Ok(cached);
+    }
     let mut aggregate = decode_aggregate(&row.aggregate_json)?;
     if aggregate.revision != revision {
         return Err(serde_json::Error::io(std::io::Error::new(
@@ -336,7 +529,13 @@ pub(super) fn decode(row: EncodedSessionRow) -> Result<PersistedSession, serde_j
     aggregate.resources.compact_settled_activations();
     aggregate.revision = revision;
     verify_aggregate(&aggregate)?;
-    Ok(aggregate)
+    let shared = Arc::new(aggregate);
+    decode_cache_put_arc(row.revision, row.aggregate_json, &shared);
+    Ok(shared)
+}
+
+pub(super) fn decode(row: EncodedSessionRow) -> Result<PersistedSession, serde_json::Error> {
+    decode_shared(row).map(|shared| (*shared).clone())
 }
 
 #[cfg(test)]

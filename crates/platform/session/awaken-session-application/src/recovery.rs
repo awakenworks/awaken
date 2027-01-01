@@ -465,7 +465,7 @@ impl SessionRecovery {
         for candidate in &candidates.sessions {
             if candidate.interests.retention_archive {
                 report.pending += 1;
-                match self.repository.get(&candidate.session_id).await {
+                match self.repository.get_shared(&candidate.session_id).await {
                     Ok(session)
                         if awaken_session_contract::session_retention_archive_due_at(
                             &session,
@@ -513,7 +513,7 @@ impl SessionRecovery {
             }
             if candidate.interests.retention_delete {
                 report.pending += 1;
-                match self.repository.get(&candidate.session_id).await {
+                match self.repository.get_shared(&candidate.session_id).await {
                     Ok(session)
                         if awaken_session_contract::session_retention_delete_due_at(
                             &session,

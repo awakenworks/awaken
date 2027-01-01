@@ -1192,41 +1192,45 @@ impl RelativeGlob {
     }
 
     fn matches(&self, relative: &Path) -> bool {
-        let Some(segments) = relative
+        let Some(path) = relative
             .components()
             .map(|component| component.as_os_str().to_str())
             .collect::<Option<Vec<_>>>()
         else {
             return false;
         };
-        self.matches_from(0, 0, &segments, &mut BTreeMap::new())
-    }
-
-    fn matches_from(
-        &self,
-        pattern_index: usize,
-        path_index: usize,
-        path: &[&str],
-        memo: &mut BTreeMap<(usize, usize), bool>,
-    ) -> bool {
-        if let Some(result) = memo.get(&(pattern_index, path_index)) {
-            return *result;
+        // Two-pointer globstar backtracking: O(P * N) worst-case, O(1) space
+        // with zero per-file BTreeMap allocations.
+        let mut p = 0usize;
+        let mut s = 0usize;
+        let mut star_p: Option<usize> = None;
+        let mut star_s = 0usize;
+        while s < path.len() {
+            match self.segments.get(p) {
+                Some(RelativeGlobSegment::Recursive) => {
+                    star_p = Some(p);
+                    p += 1;
+                    star_s = s;
+                }
+                Some(RelativeGlobSegment::Pattern(pat)) if pat.matches(path[s]) => {
+                    p += 1;
+                    s += 1;
+                }
+                _ => {
+                    if let Some(sp) = star_p {
+                        p = sp + 1;
+                        star_s += 1;
+                        s = star_s;
+                    } else {
+                        return false;
+                    }
+                }
+            }
         }
-        let result = match self.segments.get(pattern_index) {
-            None => path_index == path.len(),
-            Some(RelativeGlobSegment::Recursive) => {
-                self.matches_from(pattern_index + 1, path_index, path, memo)
-                    || (path_index < path.len()
-                        && self.matches_from(pattern_index, path_index + 1, path, memo))
-            }
-            Some(RelativeGlobSegment::Pattern(pattern)) => {
-                path.get(path_index)
-                    .is_some_and(|name| pattern.matches(name))
-                    && self.matches_from(pattern_index + 1, path_index + 1, path, memo)
-            }
-        };
-        memo.insert((pattern_index, path_index), result);
-        result
+        while matches!(self.segments.get(p), Some(RelativeGlobSegment::Recursive)) {
+            p += 1;
+        }
+        p == self.segments.len()
     }
 }
 

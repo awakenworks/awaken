@@ -13,6 +13,26 @@ impl awaken_session_contract::SessionRepositoryReads for FaultingSessionReposito
             .await
     }
 
+    async fn get_shared(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<std::sync::Arc<PersistedSession>, awaken_session_contract::SessionRepositoryError>
+    {
+        self.get(session_id).await.map(std::sync::Arc::new)
+    }
+
+    async fn get_shared_with_owner(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<
+        (String, std::sync::Arc<PersistedSession>),
+        awaken_session_contract::SessionRepositoryError,
+    > {
+        let root = self.get_shared(session_id).await?;
+        let owner = self.owner(session_id).await?;
+        Ok((owner, root))
+    }
+
     async fn get(
         &self,
         session_id: &SessionId,

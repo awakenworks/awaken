@@ -103,22 +103,46 @@ export function spanDurationMs(prev?: string | null, cur?: string | null): numbe
   return d >= 0 ? d : undefined;
 }
 
+const TRACE_EVENT_LABELS: Partial<Record<SessionEvent["type"], string>> = {
+  "user.message": "User request", "user.interrupt": "Interrupt requested",
+  "session.status_running": "Execution started", "session.status_rescheduled": "Waiting to resume",
+  "session.status_terminated": "Stopped", "session.deleted": "Deleted",
+  "session.thread_created": "Child run created", "session.usage": "Usage reported",
+  "agent.thread_context_compacted": "Context compacted",
+  "span.outcome_evaluation_start": "Outcome evaluation started",
+  "span.outcome_evaluation_ongoing": "Outcome evaluation in progress",
+  "span.outcome_evaluation_end": "Outcome evaluation finished",
+};
+
+function parseTimestampMs(iso?: string | null): number {
+  return iso ? Date.parse(iso) : Number.NaN;
+}
+
+function durationFromParsed(prevMs: number, curMs: number): number | undefined {
+  if (Number.isNaN(prevMs) || Number.isNaN(curMs)) return undefined;
+  const d = curMs - prevMs;
+  return d >= 0 ? d : undefined;
+}
+
 /** Project the event log into ordered trace spans with inter-event durations. */
-export function traceSpans(log: SessionEvent[]): TraceSpan[] {
-  const results = pairToolResults(log);
-  const labels: Partial<Record<SessionEvent["type"], string>> = {
-    "user.message": "User request", "user.interrupt": "Interrupt requested",
-    "session.status_running": "Execution started", "session.status_rescheduled": "Waiting to resume",
-    "session.status_terminated": "Stopped", "session.deleted": "Deleted",
-    "session.thread_created": "Child run created", "session.usage": "Usage reported",
-    "agent.thread_context_compacted": "Context compacted",
-    "span.outcome_evaluation_start": "Outcome evaluation started",
-    "span.outcome_evaluation_ongoing": "Outcome evaluation in progress",
-    "span.outcome_evaluation_end": "Outcome evaluation finished",
-  };
-  return log.map((ev, i) => {
+export function traceSpans(
+  log: readonly SessionEvent[],
+  precomputedResults?: Map<string, SessionEvent>,
+): TraceSpan[] {
+  const results = precomputedResults ?? pairToolResults(log);
+  const parsedMs = new Float64Array(log.length);
+  const parsedById = new Map<string, number>();
+  for (let i = 0; i < log.length; i += 1) {
+    const ev = log[i]!;
+    const ms = parseTimestampMs(ev.processed_at);
+    parsedMs[i] = ms;
+    parsedById.set(ev.id, ms);
+  }
+  const out: TraceSpan[] = new Array(log.length);
+  for (let i = 0; i < log.length; i += 1) {
+    const ev = log[i]!;
     const kind = spanKind(ev.type);
-    let label: string = labels[ev.type] ?? ev.type;
+    let label: string = TRACE_EVENT_LABELS[ev.type] ?? ev.type;
     if ((kind === "tool" || kind === "tool_result") && "name" in ev && typeof ev.name === "string") {
       label = ev.name;
     } else if (kind === "inference") {
@@ -134,40 +158,56 @@ export function traceSpans(log: SessionEvent[]): TraceSpan[] {
       label = "Model request finished";
     }
     const result = isToolUseEvent(ev) ? results.get(ev.id) : undefined;
-    // Model span timestamps observe commits, which can batch both anchors.
-    // The public contract has no provider latency; identity is not a clock.
-    const durationMs = result ? spanDurationMs(ev.processed_at, result.processed_at) : undefined;
+    const durationMs = result
+      ? durationFromParsed(parsedMs[i]!, parsedById.get(result.id) ?? parseTimestampMs(result.processed_at))
+      : undefined;
     const detail =
       "input" in ev ? ev.input : "content" in ev ? ev.content : "stop_reason" in ev ? ev.stop_reason : ev.type === "session.error" ? ev.error : undefined;
-    return {
+    out[i] = {
       id: ev.id,
       kind,
       label,
       durationMs,
-      elapsedSincePreviousMs: spanDurationMs(log[i - 1]?.processed_at, ev.processed_at),
+      elapsedSincePreviousMs: i > 0 ? durationFromParsed(parsedMs[i - 1]!, parsedMs[i]!) : undefined,
       detail,
       error: ev.type === "session.error" || ("is_error" in ev && ev.is_error === true),
     };
-  });
+  }
+  return out;
 }
 
 /** A request group needs explicit, unambiguous start/end identity in this
  * Thread's ordered history. Unfinished/orphan/overlapping spans stay ordinary
  * events rather than acquiring a guessed duration or invented membership. */
-export function traceGroups(log: SessionEvent[]): { id: string; request: boolean; events: TraceSpan[] }[] {
-  const spans = traceSpans(log);
+export function traceGroups(
+  log: readonly SessionEvent[],
+  precomputedSpans?: readonly TraceSpan[],
+): { id: string; request: boolean; events: TraceSpan[] }[] {
+  const spans = precomputedSpans ?? traceSpans(log);
   const ends = new Map<string, number>();
-  log.forEach((event, index) => {
-    if (event.type === "span.model_request_end") ends.set(event.model_request_start_id, ends.has(event.model_request_start_id) ? -1 : index);
-  });
+  // Prefix count of model request start/end markers enables O(1) overlap checks.
+  const markerPrefix = new Int32Array(log.length + 1);
+  for (let index = 0; index < log.length; index += 1) {
+    const event = log[index]!;
+    let isMarker = 0;
+    if (event.type === "span.model_request_end") {
+      ends.set(event.model_request_start_id, ends.has(event.model_request_start_id) ? -1 : index);
+      isMarker = 1;
+    } else if (event.type === "span.model_request_start") {
+      isMarker = 1;
+    }
+    markerPrefix[index + 1] = markerPrefix[index]! + isMarker;
+  }
   const groups: ReturnType<typeof traceGroups> = [];
   for (let index = 0; index < log.length; index += 1) {
     const event = log[index]!;
     const end = event.type === "span.model_request_start"
       ? ends.get(event.id) ?? -1
       : -1;
-    const overlaps = end > index && log.slice(index + 1, end).some((candidate) => candidate.type === "span.model_request_start"
-      || (candidate.type === "span.model_request_end" && candidate.model_request_start_id !== event.id));
+    // Any start or end marker strictly between index and end indicates overlap
+    // (since end is the unique matching end for event.id, no other marker in
+    // (index, end) can be a valid same-id end).
+    const overlaps = end > index && markerPrefix[end]! - markerPrefix[index + 1]! > 0;
     if (end > index && !overlaps) {
       groups.push({ id: event.id, request: true, events: spans.slice(index, end + 1) });
       index = end;
@@ -179,8 +219,11 @@ export function traceGroups(log: SessionEvent[]): { id: string; request: boolean
 /** Aggregate committed tool evidence without inventing completion or latency.
  * A result belongs only to its exact tool-use id; missing/invalid timestamps are
  * excluded from the median while the call remains visible as incomplete. */
-export function toolDiagnostics(log: SessionEvent[]): ToolDiagnostic[] {
-  const results = pairToolResults(log);
+export function toolDiagnostics(
+  log: readonly SessionEvent[],
+  precomputedResults?: Map<string, SessionEvent>,
+): ToolDiagnostic[] {
+  const results = precomputedResults ?? pairToolResults(log);
   const rows = new Map<string, { name: string; server?: string; calls: number; completed: number; failures: number; durations: number[] }>();
   for (const event of log) {
     if (!isToolUseEvent(event)) continue;
@@ -189,7 +232,11 @@ export function toolDiagnostics(log: SessionEvent[]): ToolDiagnostic[] {
       : "unknown tool";
     const server = "mcp_server_name" in event && typeof event.mcp_server_name === "string" ? event.mcp_server_name : undefined;
     const key = toolIdentity(event)!;
-    const row = rows.get(key) ?? { name, ...(server ? { server } : {}), calls: 0, completed: 0, failures: 0, durations: [] };
+    let row = rows.get(key);
+    if (!row) {
+      row = { name, ...(server ? { server } : {}), calls: 0, completed: 0, failures: 0, durations: [] };
+      rows.set(key, row);
+    }
     row.calls += 1;
     const result = results.get(event.id);
     if (result) {
@@ -198,12 +245,11 @@ export function toolDiagnostics(log: SessionEvent[]): ToolDiagnostic[] {
       const duration = spanDurationMs(event.processed_at, result.processed_at);
       if (duration != null) row.durations.push(duration);
     }
-    rows.set(key, row);
   }
   return [...rows.entries()]
     .sort(([left], [right]) => left.localeCompare(right))
     .map(([key, row]) => {
-      const durations = [...row.durations].sort((left, right) => left - right);
+      const durations = row.durations.sort((left, right) => left - right);
       const middle = Math.floor(durations.length / 2);
       const medianDurationMs = durations.length === 0
         ? undefined

@@ -57,11 +57,12 @@ pub(crate) struct LeaseAuthoritySnapshot {
 
 impl LeaseBook {
     pub fn record_poll(&self, env_id: &str, worker_id: &str, now_ms: u64) {
-        self.polls
-            .lock()
-            .entry(env_id.to_string())
-            .or_default()
-            .insert(worker_id.to_string(), now_ms);
+        let mut polls = self.polls.lock();
+        let entry = polls.entry(env_id.to_string()).or_default();
+        entry.insert(worker_id.to_string(), now_ms);
+        if entry.len() > 32 {
+            entry.retain(|_, &mut polled_at| now_ms.saturating_sub(polled_at) < POLLER_WINDOW_MS);
+        }
     }
 
     pub fn is_leased(&self, work_id: &str, now_ms: u64) -> bool {

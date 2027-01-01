@@ -34,7 +34,7 @@ use crate::{
 
 pub struct RecoveredSessionProjection {
     pub owner_scope: String,
-    pub session: awaken_session_contract::PersistedSession,
+    pub session: std::sync::Arc<awaken_session_contract::PersistedSession>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -648,7 +648,7 @@ impl SessionRunAdmissions {
             let session = admission
                 .enter(|| {
                     self.resource_reconciliation
-                        .reconcile_persisted_resources(&owner, recovered.session)
+                        .reconcile_persisted_resources(&owner, (*recovered.session).clone())
                 })
                 .await
                 .map_err(|error| {
@@ -692,7 +692,7 @@ impl SessionRunAdmissions {
             };
             Ok(Some(RecoveredSessionProjection {
                 owner_scope: owner,
-                session,
+                session: std::sync::Arc::new(session),
             }))
         })
     }

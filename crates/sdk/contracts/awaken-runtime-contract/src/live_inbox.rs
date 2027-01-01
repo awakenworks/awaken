@@ -209,30 +209,37 @@ impl LiveInbox {
     /// invalid suffix must not leave behind the valid-but-reordered prefix that
     /// was inspected before it.  The helper is generic so the exact production
     /// transition can also be model-checked with small symbolic identities.
-    fn reorder_exactly<T, K: Copy + Eq>(
+    fn reorder_exactly<T, K: Copy + Eq + std::hash::Hash>(
         entries: &mut VecDeque<T>,
         order: &[K],
         key: impl Fn(&T) -> K,
     ) -> bool {
-        if entries.len() != order.len()
-            || entries.iter().any(|entry| {
-                let id = key(entry);
-                order.iter().filter(|candidate| **candidate == id).count() != 1
-            })
-            || order
-                .iter()
-                .any(|id| entries.iter().filter(|entry| key(entry) == *id).count() != 1)
-        {
+        let n = entries.len();
+        if n != order.len() {
             return false;
         }
-
-        let mut remaining = std::mem::take(entries);
+        let mut positions = std::collections::HashMap::with_capacity(n);
+        for (idx, entry) in entries.iter().enumerate() {
+            if positions.insert(key(entry), idx).is_some() {
+                return false;
+            }
+        }
+        let mut seen = vec![false; n];
+        let mut target_indices = Vec::with_capacity(n);
         for id in order {
-            let index = remaining
-                .iter()
-                .position(|entry| key(entry) == *id)
-                .expect("validated reorder identity");
-            entries.push_back(remaining.remove(index).expect("validated reorder index"));
+            let Some(&pos) = positions.get(id) else {
+                return false;
+            };
+            if seen[pos] {
+                return false;
+            }
+            seen[pos] = true;
+            target_indices.push(pos);
+        }
+
+        let mut slots: Vec<Option<T>> = entries.drain(..).map(Some).collect();
+        for pos in target_indices {
+            entries.push_back(slots[pos].take().expect("validated reorder index"));
         }
         true
     }

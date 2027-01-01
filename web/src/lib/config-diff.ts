@@ -17,18 +17,58 @@ export interface Change {
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
-const equal = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) {
+    return false;
+  }
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!deepEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  const aRec = a as Record<string, unknown>;
+  const bRec = b as Record<string, unknown>;
+  const aKeys = Object.keys(aRec);
+  const bKeys = Object.keys(bRec);
+  let aDefined = 0;
+  for (const k of aKeys) {
+    if (aRec[k] === undefined) continue;
+    aDefined += 1;
+    if (!deepEqual(aRec[k], bRec[k])) return false;
+  }
+  let bDefined = 0;
+  for (const k of bKeys) {
+    if (bRec[k] !== undefined) bDefined += 1;
+  }
+  return aDefined === bDefined;
+}
+
+function collectDiff(before: unknown, after: unknown, base: string, out: Change[]): void {
+  if (Object.is(before, after)) return;
+  if (isPlainObject(before) && isPlainObject(after)) {
+    const keySet = new Set<string>(Object.keys(before));
+    for (const k of Object.keys(after)) keySet.add(k);
+    const keys = Array.from(keySet).sort();
+    for (const k of keys) {
+      collectDiff(before[k], after[k], base ? `${base}.${k}` : k, out);
+    }
+    return;
+  }
+  if (deepEqual(before, after)) return;
+  if (before === undefined) out.push({ path: base, kind: "added", after });
+  else if (after === undefined) out.push({ path: base, kind: "removed", before });
+  else out.push({ path: base, kind: "changed", before, after });
+}
 
 /** The ordered leaf-level changes turning `before` into `after`. Empty when equal. */
 export function diffConfig(before: unknown, after: unknown, base = ""): Change[] {
-  if (equal(before, after)) return [];
-  if (isPlainObject(before) && isPlainObject(after)) {
-    const keys = Array.from(new Set([...Object.keys(before), ...Object.keys(after)])).sort();
-    return keys.flatMap((k) => diffConfig(before[k], after[k], base ? `${base}.${k}` : k));
-  }
-  if (before === undefined) return [{ path: base, kind: "added", after }];
-  if (after === undefined) return [{ path: base, kind: "removed", before }];
-  return [{ path: base, kind: "changed", before, after }];
+  const out: Change[] = [];
+  collectDiff(before, after, base, out);
+  return out;
 }
 
 /** Friendly label for a config path — the ubiquitous term, not the field name. Falls back

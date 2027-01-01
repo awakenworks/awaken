@@ -7,11 +7,33 @@ export function modelSourceLabel(option: ExecutableModelOption, catalog?: Provid
   return [provider, option.access_kind === "brokered" ? uiText("Awaken Cloud") : uiText("Your provider connection (BYOK)")].join(" · ");
 }
 
+const sourceCountKey = (option: ExecutableModelOption) =>
+  `${option.model_id}\0${option.provider_id}\0${option.access_kind}`;
+
+function buildSourceCounts(options: readonly ExecutableModelOption[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const candidate of options) {
+    const k = sourceCountKey(candidate);
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+  }
+  return counts;
+}
+
+const sourceCountsCache = new WeakMap<readonly ExecutableModelOption[], Map<string, number>>();
+
+function cachedSourceCounts(options: readonly ExecutableModelOption[]): Map<string, number> {
+  let counts = sourceCountsCache.get(options);
+  if (!counts) {
+    counts = buildSourceCounts(options);
+    sourceCountsCache.set(options, counts);
+  }
+  return counts;
+}
+
 export function modelOptionLabel(option: ExecutableModelOption, options: readonly ExecutableModelOption[]): string {
-  const sameSource = options.filter(candidate => candidate.model_id === option.model_id
-    && candidate.provider_id === option.provider_id && candidate.access_kind === option.access_kind);
+  const count = cachedSourceCounts(options).get(sourceCountKey(option)) ?? 0;
   return [option.model_id, modelSourceLabel(option),
-    ...(option.access_kind === "direct" && sameSource.length > 1 ? [option.dialect, option.endpoint_id] : []),
+    ...(option.access_kind === "direct" && count > 1 ? [option.dialect, option.endpoint_id] : []),
   ].join(" · ");
 }
 
@@ -38,12 +60,35 @@ export function executableModelSelection(option: ExecutableModelOption): ModelSe
  * choice only when those coordinates identify one complete executable route;
  * dropping a second endpoint/dialect would silently widen the user's intent. */
 export function fallbackModelChoices(options: readonly ExecutableModelOption[]): Array<{ key: string; label: string; candidate: ModelCandidate }> {
-  const identity = (option: ExecutableModelOption) => JSON.stringify([option.provider_id, option.model_id, option.backend_ref]);
-  return options.filter(option => option.readiness === "ready"
-    && options.filter(other => identity(other) === identity(option)).length === 1)
-    .map(option => ({ key: identity(option), label: modelOptionLabel(option, options), candidate: {
-      provider_identity_ref: option.provider_id, model_ref: option.model_id, backend_ref: option.backend_ref,
-    } }));
+  const identityKey = (option: ExecutableModelOption) =>
+    `${option.provider_id}\0${option.model_id}\0${option.backend_ref ?? ""}`;
+  const identityCounts = new Map<string, number>();
+  const sourceCounts = cachedSourceCounts(options);
+  for (const option of options) {
+    const k = identityKey(option);
+    identityCounts.set(k, (identityCounts.get(k) ?? 0) + 1);
+  }
+  const choices: Array<{ key: string; label: string; candidate: ModelCandidate }> = [];
+  for (const option of options) {
+    if (option.readiness !== "ready") continue;
+    if (identityCounts.get(identityKey(option)) !== 1) continue;
+    const count = sourceCounts.get(sourceCountKey(option)) ?? 0;
+    const label = [
+      option.model_id,
+      modelSourceLabel(option),
+      ...(option.access_kind === "direct" && count > 1 ? [option.dialect, option.endpoint_id] : []),
+    ].join(" · ");
+    choices.push({
+      key: JSON.stringify([option.provider_id, option.model_id, option.backend_ref]),
+      label,
+      candidate: {
+        provider_identity_ref: option.provider_id,
+        model_ref: option.model_id,
+        backend_ref: option.backend_ref,
+      },
+    });
+  }
+  return choices;
 }
 
 export function selectedModelId(model: AgentConfig["model"]): string {

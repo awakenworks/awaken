@@ -29,7 +29,7 @@ impl crate::SessionRunAdmissions {
         self.queries
             .read_session_projection(session_id.as_str(), Some(owner_scope))
             .await?
-            .map(|projection| projection.session)
+            .map(|projection| (*projection.session).clone())
             .ok_or(SessionProjectionRecoveryError::NotFound)
     }
 

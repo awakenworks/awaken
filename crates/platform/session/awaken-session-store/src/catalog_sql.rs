@@ -234,15 +234,11 @@ where
                 builder
                     .push(" AND (")
                     .push(col)
-                    .push(" > ")
+                    .push(", c.session_id) > (")
                     .push_bind(ms)
-                    .push(" OR (")
-                    .push(col)
-                    .push(" = ")
-                    .push_bind(ms)
-                    .push(" AND c.session_id > ")
+                    .push(", ")
                     .push_bind(bound_id)
-                    .push("))");
+                    .push(")");
             } else {
                 builder.push(" AND ").push(col).push(" > ").push_bind(ms);
             }
@@ -260,15 +256,11 @@ where
                 builder
                     .push(" AND (")
                     .push(col)
-                    .push(" < ")
+                    .push(", c.session_id) < (")
                     .push_bind(ms)
-                    .push(" OR (")
-                    .push(col)
-                    .push(" = ")
-                    .push_bind(ms)
-                    .push(" AND c.session_id < ")
+                    .push(", ")
                     .push_bind(bound_id)
-                    .push("))");
+                    .push(")");
             } else {
                 builder.push(" AND ").push(col).push(" <= ").push_bind(ms);
             }
@@ -333,6 +325,7 @@ fn validate_query(query: &SessionPageQuery) -> Result<bool, SessionRepositoryErr
     Ok(true)
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct ExpectedCatalogRow<'a> {
     pub(crate) scope_id: &'a str,
     pub(crate) sort_created_at_ms: i64,
@@ -386,29 +379,41 @@ pub(crate) fn expected_catalog_row<'a>(
     }))
 }
 
-pub(crate) async fn sync_sqlite(
+pub(crate) async fn sync_sqlite_with_previous(
     tx: &mut sqlx::SqliteConnection,
     owner_scope: &str,
+    previous: Option<&PersistedSession>,
     session: &PersistedSession,
 ) -> Result<(), SessionRepositoryError> {
-    sqlx::query("DELETE FROM managed_session_memory_store_reference WHERE session_id = ?1")
-        .bind(session.session_id.as_str())
-        .execute(&mut *tx)
-        .await
-        .map_err(storage)?;
-    for memory_store_id in session_memory_store_ids(session) {
-        sqlx::query(
-            "INSERT INTO managed_session_memory_store_reference (session_id, memory_store_id) \
-             VALUES (?1, ?2)",
-        )
-        .bind(session.session_id.as_str())
-        .bind(memory_store_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(storage)?;
+    let next_memory_stores = session_memory_store_ids(session);
+    let memory_stores_unchanged =
+        previous.is_some_and(|prev| session_memory_store_ids(prev) == next_memory_stores);
+    if !memory_stores_unchanged {
+        sqlx::query("DELETE FROM managed_session_memory_store_reference WHERE session_id = ?1")
+            .bind(session.session_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+        for memory_store_id in next_memory_stores {
+            sqlx::query(
+                "INSERT INTO managed_session_memory_store_reference (session_id, memory_store_id) \
+                 VALUES (?1, ?2)",
+            )
+            .bind(session.session_id.as_str())
+            .bind(memory_store_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+        }
     }
 
-    let Some(row) = expected_catalog_row(owner_scope, session)? else {
+    let expected = expected_catalog_row(owner_scope, session)?;
+    if let Some(prev) = previous
+        && expected_catalog_row(owner_scope, prev)? == expected
+    {
+        return Ok(());
+    }
+    let Some(row) = expected else {
         sqlx::query("DELETE FROM managed_session_catalog WHERE session_id = ?1")
             .bind(session.session_id.as_str())
             .execute(&mut *tx)
@@ -455,29 +460,41 @@ pub(crate) async fn sync_sqlite(
     Ok(())
 }
 
-pub(crate) async fn sync_postgres(
+pub(crate) async fn sync_postgres_with_previous(
     tx: &mut sqlx::PgConnection,
     owner_scope: &str,
+    previous: Option<&PersistedSession>,
     session: &PersistedSession,
 ) -> Result<(), SessionRepositoryError> {
-    sqlx::query("DELETE FROM managed_session_memory_store_reference WHERE session_id = $1")
-        .bind(session.session_id.as_str())
-        .execute(&mut *tx)
-        .await
-        .map_err(storage)?;
-    for memory_store_id in session_memory_store_ids(session) {
-        sqlx::query(
-            "INSERT INTO managed_session_memory_store_reference (session_id, memory_store_id) \
-             VALUES ($1, $2)",
-        )
-        .bind(session.session_id.as_str())
-        .bind(memory_store_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(storage)?;
+    let next_memory_stores = session_memory_store_ids(session);
+    let memory_stores_unchanged =
+        previous.is_some_and(|prev| session_memory_store_ids(prev) == next_memory_stores);
+    if !memory_stores_unchanged {
+        sqlx::query("DELETE FROM managed_session_memory_store_reference WHERE session_id = $1")
+            .bind(session.session_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+        for memory_store_id in next_memory_stores {
+            sqlx::query(
+                "INSERT INTO managed_session_memory_store_reference (session_id, memory_store_id) \
+                 VALUES ($1, $2)",
+            )
+            .bind(session.session_id.as_str())
+            .bind(memory_store_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+        }
     }
 
-    let Some(row) = expected_catalog_row(owner_scope, session)? else {
+    let expected = expected_catalog_row(owner_scope, session)?;
+    if let Some(prev) = previous
+        && expected_catalog_row(owner_scope, prev)? == expected
+    {
+        return Ok(());
+    }
+    let Some(row) = expected else {
         sqlx::query("DELETE FROM managed_session_catalog WHERE session_id = $1")
             .bind(session.session_id.as_str())
             .execute(&mut *tx)
@@ -552,7 +569,7 @@ pub(crate) async fn list_page_sqlite(
         check.push(" AND c.created_at_known = 0 LIMIT 1");
         if check
             .build()
-            .fetch_optional(pool.sqlx())
+            .fetch_optional(pool)
             .await
             .map_err(storage)?
             .is_some()
@@ -590,7 +607,7 @@ pub(crate) async fn list_page_sqlite(
     qb.push(order_clause(query.sort_field(), query.order(), is_before))
         .push_bind(fetch_limit);
 
-    let raw_rows = qb.build().fetch_all(pool.sqlx()).await.map_err(storage)?;
+    let raw_rows = qb.build().fetch_all(pool).await.map_err(storage)?;
     let has_more_in_scan_dir = raw_rows.len() > query.limit();
     let mut items: Vec<PersistedSession> = raw_rows
         .iter()
@@ -630,7 +647,7 @@ pub(crate) async fn list_page_sqlite(
                 probe.push(" LIMIT 1");
                 probe
                     .build()
-                    .fetch_optional(pool.sqlx())
+                    .fetch_optional(pool)
                     .await
                     .map_err(storage)?
                     .is_some()
@@ -653,7 +670,7 @@ pub(crate) async fn list_page_sqlite(
                 probe.push(" LIMIT 1");
                 probe
                     .build()
-                    .fetch_optional(pool.sqlx())
+                    .fetch_optional(pool)
                     .await
                     .map_err(storage)?
                     .is_some()

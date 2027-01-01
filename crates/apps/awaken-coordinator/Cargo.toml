@@ -195,6 +195,7 @@ awaken-lease-testkit.workspace = true
 tempfile = "3"
 awaken-observability = { workspace = true }
 awaken-environment-contract.workspace = true
+mimalloc.workspace = true
 proptest.workspace = true
 
 [lints]

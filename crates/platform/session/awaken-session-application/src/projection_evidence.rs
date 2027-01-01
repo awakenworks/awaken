@@ -30,8 +30,8 @@ use awaken_session_execution_contract::{
 };
 
 use crate::{
-    RecoveredSessionProjection, SessionMutationError, SessionProjectionReads,
-    SessionProjectionRecoveryError, SessionQueries, SessionRootReads, session_repository_error,
+    RecoveredSessionProjection, SessionProjectionReads, SessionProjectionRecoveryError,
+    SessionQueries, session_repository_error,
 };
 use awaken_session_configuration_contract::SessionBaselineState;
 use awaken_session_contract::SessionRepositoryError;
@@ -187,6 +187,44 @@ impl SessionProjectionReads for SessionQueries {
         prefix: SessionProjectionPrefix<'_>,
     ) -> Result<bool, RunError> {
         let session_id = &persisted.session_id;
+        // O(1) append-only fence fast path: when there are no coordinated child
+        // Threads, proving the root Thread prefix unchanged also proves no
+        // coordinated links or children could have appeared from that root,
+        // avoiding a second full transcript scan and JSON decode per refresh.
+        if prefix.links.is_empty()
+            && prefix.children.is_empty()
+            && let Some(root_unchanged) = self
+                .projection
+                .as_ref()
+                .projection_thread_prefix_unchanged(session_id, session_id.as_str(), prefix.root)
+                .await?
+        {
+            if !root_unchanged {
+                tracing::debug!(
+                    session_id = %session_id,
+                    reason = "root_thread_prefix_fast",
+                    initial_version = ?prefix.root.map(|snapshot| snapshot.thread_version),
+                    "Session projection retry"
+                );
+                return Ok(true);
+            }
+            let final_revision = self
+                .repository
+                .revision(session_id)
+                .await
+                .map_err(session_repository_error)?;
+            let moved = final_revision != persisted.revision;
+            if moved {
+                tracing::debug!(
+                    session_id = %session_id,
+                    reason = "session_revision",
+                    initial_revision = ?persisted.revision,
+                    final_revision = ?final_revision,
+                    "Session projection retry"
+                );
+            }
+            return Ok(moved);
+        }
         let validation_root = self
             .projection_thread_snapshot(session_id, session_id.as_str(), None)
             .await?;
@@ -216,16 +254,15 @@ impl SessionProjectionReads for SessionQueries {
                 "Session projection retry");
             return Ok(true);
         }
-        let final_persisted = self
+        let final_revision = self
             .repository
-            .get(session_id)
+            .revision(session_id)
             .await
             .map_err(session_repository_error)?;
-        let moved = final_persisted.session_id != persisted.session_id
-            || final_persisted.revision != persisted.revision;
+        let moved = final_revision != persisted.revision;
         if moved {
             tracing::debug!(session_id = %session_id, reason = "session_revision",
-                initial_revision = ?persisted.revision, final_revision = ?final_persisted.revision,
+                initial_revision = ?persisted.revision, final_revision = ?final_revision,
                 "Session projection retry");
         }
         Ok(moved)
@@ -312,11 +349,12 @@ impl SessionProjectionReads for SessionQueries {
         thread_id: &str,
         expected_owner: Option<&str>,
     ) -> Result<Option<RecoveredSessionProjection>, SessionProjectionRecoveryError> {
-        let session = match self
-            .session(&awaken_session_types::SessionId::from(thread_id))
+        let (owner, session) = match self
+            .repository
+            .get_shared_with_owner(&awaken_session_types::SessionId::from(thread_id))
             .await
         {
-            Ok(session) => session,
+            Ok(pair) => pair,
             Err(SessionRepositoryError::NotFound) => return Ok(None),
             Err(error) => {
                 return Err(SessionProjectionRecoveryError::Rejected(
@@ -327,25 +365,6 @@ impl SessionProjectionReads for SessionQueries {
         if !session.is_publicly_readable() {
             return Err(SessionProjectionRecoveryError::NotFound);
         }
-        let owner = self
-            .owner(&awaken_session_types::SessionId::from(thread_id))
-            .await
-            .map_err(|error| match error {
-                SessionMutationError::NotFound => SessionProjectionRecoveryError::NotFound,
-                SessionMutationError::Conflict | SessionMutationError::IdempotencyMismatch => {
-                    SessionProjectionRecoveryError::Unavailable(error.to_string())
-                }
-                SessionMutationError::Unavailable(message)
-                | SessionMutationError::NotApplied(message)
-                | SessionMutationError::StaleUsageObservation(message) => {
-                    SessionProjectionRecoveryError::Unavailable(message)
-                }
-                error @ (SessionMutationError::Admission(_)
-                | SessionMutationError::Internal(_)
-                | SessionMutationError::Invalid(_)) => {
-                    SessionProjectionRecoveryError::Rejected(error.into())
-                }
-            })?;
         if expected_owner.is_some_and(|expected| expected != owner) {
             return Err(SessionProjectionRecoveryError::NotFound);
         }

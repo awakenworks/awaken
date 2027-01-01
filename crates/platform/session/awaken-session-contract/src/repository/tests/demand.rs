@@ -24,6 +24,20 @@ impl SessionRepositoryReads for ScriptedRepository {
         panic!("scan already contains authoritative roots")
     }
 
+    async fn get_shared(
+        &self,
+        _: &SessionId,
+    ) -> Result<std::sync::Arc<PersistedSession>, SessionRepositoryError> {
+        panic!("scan already contains authoritative roots")
+    }
+
+    async fn get_shared_with_owner(
+        &self,
+        _: &SessionId,
+    ) -> Result<(String, std::sync::Arc<PersistedSession>), SessionRepositoryError> {
+        panic!("scan already contains authoritative roots")
+    }
+
     async fn owner(&self, _: &SessionId) -> Result<String, SessionRepositoryError> {
         panic!("scan already contains authoritative owners")
     }

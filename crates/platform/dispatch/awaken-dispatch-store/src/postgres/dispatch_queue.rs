@@ -723,6 +723,32 @@ impl awaken_dispatch_contract::DispatchExecution for PostgresDispatchStore {
         Ok(outcome)
     }
 
+    async fn wait_for_cancellation(
+        &self,
+        claim: &RunClaim,
+        max_wait: std::time::Duration,
+    ) -> Result<Option<LeaseRenewalOutcome>, DispatchError> {
+        let claim_epoch = durable_i64("dispatch lease epoch", claim.epoch)?;
+        self.cancel_wakes
+            .wait_until_not_current(&claim.run_id.0, max_wait, || async {
+                let row: Option<crate::DispatchClaimObservationRow> = sqlx::query_as(
+                    "SELECT status, lease_owner, lease_epoch, cancel_requested, \
+                         active_attempt_owner, active_attempt_epoch FROM runtime_dispatch \
+                         WHERE run_id = $1",
+                )
+                .bind(&claim.run_id.0)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(store_error)?;
+                Ok(crate::renewal_outcome_from_row(
+                    row,
+                    &claim.owner,
+                    claim_epoch,
+                ))
+            })
+            .await
+    }
+
     async fn bind_sandbox(
         &self,
         claim: &RunClaim,
@@ -1295,6 +1321,7 @@ impl awaken_dispatch_contract::DispatchAdministration for PostgresDispatchStore 
             .await?;
         }
         tx.commit().await.map_err(store_error)?;
+        self.cancel_wakes.notify(&run_id.0);
         Ok(Some(ThreadId(thread)))
     }
 }

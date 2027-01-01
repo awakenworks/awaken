@@ -50,7 +50,7 @@ mod event_admissions;
 mod extraction;
 mod row_codec;
 mod schema;
-use row_codec::{EncodedSessionRow, decode, encode, normalize_published_row};
+use row_codec::{EncodedSessionRow, decode, decode_shared, encode, normalize_published_row};
 use schema::{BUNDLE_ID, CONVERGED_BUNDLE_ID, converged_session_bundle, selected_session_schema};
 #[cfg(test)]
 use schema::{
@@ -642,10 +642,10 @@ fn classify_mutation_replay(
 fn validate_current_mutation(
     mutation: &SessionMutation,
     current_row: impl Into<CurrentMutationRow>,
-) -> Result<(Option<String>, bool, PersistedSession), SessionRepositoryError> {
+) -> Result<(Option<String>, bool, std::sync::Arc<PersistedSession>), SessionRepositoryError> {
     let current = match current_row.into() {
-        CurrentMutationRow::Encoded(row) => decode(row).map_err(corrupt)?,
-        CurrentMutationRow::Observed(root) => *root,
+        CurrentMutationRow::Encoded(row) => decode_shared(row).map_err(corrupt)?,
+        CurrentMutationRow::Observed(root) => std::sync::Arc::new(*root),
     };
     if current.session_id != mutation.payload.session_id() {
         return Err(corrupt(

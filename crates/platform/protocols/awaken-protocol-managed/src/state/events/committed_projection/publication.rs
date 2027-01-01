@@ -141,7 +141,7 @@ impl ManagedState {
         loop {
             let base = self
                 .sessions
-                .lock()?
+                .lock_shard(session_id)?
                 .get(session_id)
                 .cloned()
                 .ok_or(StateError::NotFound)?;
@@ -160,7 +160,7 @@ impl ManagedState {
         base_cache_revision: u64,
         mut candidate: SessionRecord,
     ) -> Result<bool, StateError> {
-        let mut sessions = self.sessions.lock()?;
+        let mut sessions = self.sessions.lock_shard(session_id)?;
         let current = sessions.get_mut(session_id).ok_or(StateError::NotFound)?;
         let projection_changed = !current.same_projected_content(&candidate)?;
         match decide_projection_publish(

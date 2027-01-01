@@ -6,8 +6,74 @@
 // @formal reason: own the behavior evidence; no whole-selection or liveness proof is claimed.
 //! The reference store's one broad claim selection policy.
 
+use std::collections::{HashMap, HashSet};
+
 #[cfg_attr(not(test), expect(clippy::wildcard_imports))]
 use super::*;
+
+/// Pre-indexed thread peer counts & due-pending run set built once per
+/// `select_where` call in O(N + P), eliminating the O(N^2 + N*P) nested scans.
+struct SelectionIndex<'a> {
+    /// Count of executing (`ReservationLeased` | `Leased`) rows per thread.
+    executing_by_thread: HashMap<&'a ThreadId, usize>,
+    /// Count of `Awaiting` rows per thread.
+    awaiting_by_thread: HashMap<&'a ThreadId, usize>,
+    /// Set of `RunId`s that have at least one due delivery pending input.
+    due_pending_runs: HashSet<&'a RunId>,
+}
+
+impl<'a> SelectionIndex<'a> {
+    fn build(state: &'a State, now_ms: u64) -> Self {
+        let mut executing_by_thread: HashMap<&'a ThreadId, usize> = HashMap::new();
+        let mut awaiting_by_thread: HashMap<&'a ThreadId, usize> = HashMap::new();
+        for row in state.rows.values() {
+            match row.state {
+                DispatchState::ReservationLeased | DispatchState::Leased => {
+                    *executing_by_thread
+                        .entry(row.request.thread_id())
+                        .or_insert(0) += 1;
+                }
+                DispatchState::Awaiting => {
+                    *awaiting_by_thread
+                        .entry(row.request.thread_id())
+                        .or_insert(0) += 1;
+                }
+                _ => {}
+            }
+        }
+        let mut due_pending_runs: HashSet<&'a RunId> = HashSet::new();
+        for p in &state.pending {
+            if p.input.is_delivery() && is_due(&p.input, now_ms) {
+                due_pending_runs.insert(&p.input.run_id);
+            }
+        }
+        Self {
+            executing_by_thread,
+            awaiting_by_thread,
+            due_pending_runs,
+        }
+    }
+
+    fn has_blocking_peer(&self, row: &Row, include_awaiting: bool) -> bool {
+        let tid = row.request.thread_id();
+        let self_exec = usize::from(matches!(
+            row.state,
+            DispatchState::ReservationLeased | DispatchState::Leased
+        ));
+        let exec = self.executing_by_thread.get(tid).copied().unwrap_or(0);
+        if exec > self_exec {
+            return true;
+        }
+        if include_awaiting {
+            let self_await = usize::from(row.state == DispatchState::Awaiting);
+            let awaiting = self.awaiting_by_thread.get(tid).copied().unwrap_or(0);
+            if awaiting > self_await {
+                return true;
+            }
+        }
+        false
+    }
+}
 
 /// Pick the next runnable run, oldest-first within each priority band: reclaim an
 /// expired lease (recovery), then wake an awaiting run with pending input, then a
@@ -18,6 +84,8 @@ pub(super) fn select_where(
     worker: Option<&WorkerSnapshot>,
     mut compatible: impl FnMut(&Row) -> bool,
 ) -> Option<RunId> {
+    let now_ms = crate::clock::normalize_millis(now_ms);
+    let index = SelectionIndex::build(state, now_ms);
     let mut compatible = |row: &Row| {
         row.request
             .worker_codec_admission(worker.map(|worker| &worker.manifest))
@@ -27,18 +95,18 @@ pub(super) fn select_where(
     // An unconfirmed predecessor still needs recovery observation, but cannot
     // monopolize the recovery-priority band while unrelated work is runnable.
     // This changes selection only; exact claim, handoff and ACK remain fenced.
-    select_in_physical_band(state, now_ms, worker, &mut compatible, false)
-        .or_else(|| select_in_physical_band(state, now_ms, worker, &mut compatible, true))
+    select_in_physical_band(state, &index, now_ms, worker, &mut compatible, false)
+        .or_else(|| select_in_physical_band(state, &index, now_ms, worker, &mut compatible, true))
 }
 
 fn select_in_physical_band(
     state: &State,
+    index: &SelectionIndex<'_>,
     now_ms: u64,
     worker: Option<&WorkerSnapshot>,
     compatible: &mut impl FnMut(&Row) -> bool,
     occupied: bool,
 ) -> Option<RunId> {
-    let now_ms = crate::clock::normalize_millis(now_ms);
     // Session admission repair is a distinct claim mode: the resulting Worker
     // lease may call only the root activity authority until it is resolved.
     // Both reservation phases use the same deadline classifier as exact claims.
@@ -52,7 +120,7 @@ fn select_in_physical_band(
                 .worker_codec_admission(worker.map(|worker| &worker.manifest))
                 .is_ok()
             && retry_deadline_is_due(row, now_ms)
-            && !thread_has_claim_blocking_peer(state, run, false)
+            && !index.has_blocking_peer(row, false)
             && claim_generation_admits(&state.reported, row)
         {
             return Some(run.clone());
@@ -68,7 +136,7 @@ fn select_in_physical_band(
             && row.cancellation_requested
             && matches!(row.state, DispatchState::Pending | DispatchState::Awaiting)
             && retry_deadline_is_due(row, now_ms)
-            && !thread_has_claim_blocking_peer(state, run, false)
+            && !index.has_blocking_peer(row, false)
             && compatible(row)
         {
             return Some(run.clone());
@@ -95,10 +163,8 @@ fn select_in_physical_band(
             && row.active_attempt.is_some() == occupied
             && row.state == DispatchState::Awaiting
             && retry_deadline_is_due(row, now_ms)
-            && state.pending.iter().any(|p| {
-                &p.input.run_id == run && (p.input.is_delivery() && is_due(&p.input, now_ms))
-            })
-            && !thread_has_claim_blocking_peer(state, run, true)
+            && index.due_pending_runs.contains(run)
+            && !index.has_blocking_peer(row, true)
             && compatible(row)
         {
             return Some(run.clone());
@@ -112,7 +178,7 @@ fn select_in_physical_band(
             && row.active_attempt.is_some() == occupied
             && row.state == DispatchState::Pending
             && retry_deadline_is_due(row, now_ms)
-            && !thread_has_claim_blocking_peer(state, run, true)
+            && !index.has_blocking_peer(row, true)
             && compatible(row)
             && best.is_none_or(|(_, p)| row.priority > p)
         {
