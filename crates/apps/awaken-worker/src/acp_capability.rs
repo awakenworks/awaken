@@ -12,6 +12,10 @@ use awaken_acp_contract::{
     AcpCapabilityNegotiator, AcpCapabilityObservation, AcpCapabilityObservationSource,
 };
 
+use crate::credential_liveness::{
+    PROBE_FAILURE_SUMMARY_EVERY, ProbeFailureLogDecision, ProbeFailureLogGate,
+};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConfiguredAcpCapabilityTarget {
     pub cli_id: String,
@@ -48,9 +52,29 @@ impl ConfiguredAcpCapabilityTarget {
     }
 }
 
+#[derive(Debug)]
+struct TargetFailureState {
+    log_gate: ProbeFailureLogGate,
+    exhausted: bool,
+}
+
+impl TargetFailureState {
+    fn new() -> Self {
+        Self {
+            log_gate: ProbeFailureLogGate::new(PROBE_FAILURE_SUMMARY_EVERY),
+            exhausted: false,
+        }
+    }
+}
+
 struct CachedAcpCapabilityTarget {
     target: ConfiguredAcpCapabilityTarget,
     verified: tokio::sync::OnceCell<AcpCapabilityObservation>,
+    failure_state: awaken_sync::LeafLock<TargetFailureState>,
+}
+
+fn is_probe_exhausted_error(error: &str) -> bool {
+    error.contains(awaken_session_executor::ACP_PROBE_RETRY_EXHAUSTED_MARKER)
 }
 
 pub(crate) struct ConfiguredAcpCapabilityObservationSource {
@@ -83,6 +107,7 @@ impl ConfiguredAcpCapabilityObservationSource {
                 Arc::new(CachedAcpCapabilityTarget {
                     target,
                     verified: tokio::sync::OnceCell::new(),
+                    failure_state: awaken_sync::LeafLock::new(TargetFailureState::new()),
                 })
             })
             .collect();
@@ -103,9 +128,14 @@ impl ConfiguredAcpCapabilityObservationSource {
         {
             return Ok(cached);
         }
+        let mut observations = Vec::with_capacity(self.targets.len());
         let mut probes = tokio::task::JoinSet::new();
         let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ACP_PROBES));
         for (index, entry) in self.targets.iter().cloned().enumerate() {
+            if let Some(cached) = entry.verified.get().cloned() {
+                observations.push((index, cached));
+                continue;
+            }
             let negotiator = self.negotiator.clone();
             let cwd = self.cwd.clone();
             let clock = self.clock.clone();
@@ -114,8 +144,14 @@ impl ConfiguredAcpCapabilityObservationSource {
                 let _permit = permits
                     .acquire_owned()
                     .await
-                    .map_err(|_| "ACP capability probe concurrency limiter closed".to_string())?;
-                let observation = entry
+                    .map_err(|_| {
+                        (
+                            index,
+                            entry.target.cli_id.clone(),
+                            "ACP capability probe concurrency limiter closed".to_string(),
+                        )
+                    })?;
+                let result = entry
                     .verified
                     .get_or_try_init(|| async {
                         let target = &entry.target;
@@ -145,36 +181,94 @@ impl ConfiguredAcpCapabilityObservationSource {
                             )),
                         }
                     })
-                    .await?
-                    .clone();
-                Ok::<_, String>((index, observation))
+                    .await;
+                match result {
+                    Ok(observation) => {
+                        let mut failure_state = entry.failure_state.lock();
+                        failure_state.log_gate.record_success();
+                        failure_state.exhausted = false;
+                        drop(failure_state);
+                        awaken_observability::set_worker_acp_probe_exhausted(
+                            &entry.target.cli_id,
+                            false,
+                        );
+                        Ok((index, observation.clone()))
+                    }
+                    Err(error) => {
+                        let exhausted = is_probe_exhausted_error(&error);
+                        let (was_exhausted, log_decision) = {
+                            let mut failure_state = entry.failure_state.lock();
+                            let was_exhausted = failure_state.exhausted;
+                            failure_state.exhausted = exhausted;
+                            let log_decision = failure_state.log_gate.record_failure(&error);
+                            (was_exhausted, log_decision)
+                        };
+                        // Record every real probe failure and the initial transition
+                        // into bounded cooldown/exhaustion; avoid inflating the
+                        // failure counter on suppressed local cooldown skips.
+                        if !exhausted || !was_exhausted {
+                            awaken_observability::record_worker_acp_probe_failure(
+                                &entry.target.cli_id,
+                            );
+                        }
+                        awaken_observability::set_worker_acp_probe_exhausted(
+                            &entry.target.cli_id,
+                            exhausted,
+                        );
+                        match log_decision {
+                            ProbeFailureLogDecision::EmitFirst => {
+                                tracing::warn!(
+                                    cli = %entry.target.cli_id,
+                                    exhausted,
+                                    error = %error,
+                                    "ACP capability probe failed for target; isolating failure from verified sibling targets"
+                                );
+                            }
+                            ProbeFailureLogDecision::EmitRepeated { suppressed } => {
+                                tracing::warn!(
+                                    cli = %entry.target.cli_id,
+                                    exhausted,
+                                    suppressed,
+                                    error = %error,
+                                    "ACP capability probe failed for target (repeated); isolating failure from verified sibling targets"
+                                );
+                            }
+                            ProbeFailureLogDecision::Suppress => {}
+                        }
+                        Err((index, entry.target.cli_id.clone(), error))
+                    }
+                }
             });
         }
-        let mut observations = Vec::with_capacity(self.targets.len());
-        let mut failure = None;
+        let mut failures = Vec::new();
         while let Some(result) = probes.join_next().await {
-            // Returning here drops JoinSet and aborts peer create/dispose
-            // futures. Drain the existing batch before returning its first
-            // error; partial batches are never published, while already
-            // verified targets stay cached in their per-target OnceCell.
-            match result
-                .map_err(|error| error.to_string())
-                .and_then(|result| result)
-            {
-                Ok(observation) => observations.push(observation),
-                Err(error) => {
-                    failure.get_or_insert(error);
+            // Returning here would drop JoinSet and abort peer create/dispose
+            // futures. Always drain every in-flight probe before publishing the
+            // verified subset or returning when all targets failed.
+            match result {
+                Ok(Ok(observation)) => observations.push(observation),
+                Ok(Err(failure)) => failures.push(failure),
+                Err(join_error) => {
+                    failures.push((usize::MAX, "unknown".to_string(), join_error.to_string()))
                 }
             }
         }
-        if let Some(error) = failure {
-            return Err(error);
-        }
         observations.sort_by_key(|(index, _)| *index);
-        Ok(observations
-            .into_iter()
-            .map(|(_, observation)| observation)
-            .collect())
+        failures.sort_by_key(|(index, _, _)| *index);
+        // Bulkhead isolation: publish ALL verified targets even when one or
+        // more sibling targets failed (never fabricate or include failed
+        // targets). Only fail the batch when ZERO targets succeeded (N/N failed),
+        // preserving atomic cache non-renewal when no verified evidence exists.
+        if !observations.is_empty() {
+            return Ok(observations
+                .into_iter()
+                .map(|(_, observation)| observation)
+                .collect());
+        }
+        if let Some((_, _, first_error)) = failures.into_iter().next() {
+            return Err(first_error);
+        }
+        Ok(Vec::new())
     }
 }
 
@@ -299,6 +393,7 @@ mod tests {
         started: tokio::sync::Barrier,
         release: tokio::sync::Notify,
         disposed: AtomicUsize,
+        peer_succeeds: bool,
     }
 
     #[async_trait]
@@ -316,49 +411,64 @@ mod tests {
             }
             self.release.notified().await;
             self.disposed.fetch_add(1, Ordering::SeqCst);
-            Ok(negotiated_capabilities())
+            if self.peer_succeeds {
+                Ok(negotiated_capabilities())
+            } else {
+                Err("injected second peer failure".into())
+            }
         }
     }
 
     #[tokio::test]
     async fn failed_batch_waits_for_other_probe_cleanup_before_returning() {
         // C1 two probes started; C2 one fails; C3 the other's disposal has
-        // not returned. R1 C1+C2+C3 -> no batch result and no cache grant;
-        // R2 disposal returns -> the original error, with every peer settled.
-        // A barrier establishes C1; the disposal witness, not a delay, owns E2.
-        let probe = Arc::new(FailingPeerProbe {
-            started: tokio::sync::Barrier::new(2),
-            release: tokio::sync::Notify::new(),
-            disposed: AtomicUsize::new(0),
-        });
-        let source = ConfiguredAcpCapabilityObservationSource::new(
-            vec![
-                configured_target("failure", "fail"),
-                configured_target("peer", "wait"),
-            ],
-            probe.clone(),
-            PathBuf::from("/workspace"),
-            awaken_time::system_clock(),
-        );
-        let operation = source.capability_observations();
-        tokio::pin!(operation);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(50), &mut operation)
+        // not returned. R1 C1+C2+C3 -> no batch result before peer finishes;
+        // R2a peer succeeds after disposal -> bulkhead returns ONLY the
+        // verified peer with disposal complete; R2b peer also fails after
+        // disposal -> returns the first failure with disposal complete.
+        for peer_succeeds in [true, false] {
+            let probe = Arc::new(FailingPeerProbe {
+                started: tokio::sync::Barrier::new(2),
+                release: tokio::sync::Notify::new(),
+                disposed: AtomicUsize::new(0),
+                peer_succeeds,
+            });
+            let source = ConfiguredAcpCapabilityObservationSource::new(
+                vec![
+                    configured_target("failure", "fail"),
+                    configured_target("peer", "wait"),
+                ],
+                probe.clone(),
+                PathBuf::from("/workspace"),
+                awaken_time::system_clock(),
+            );
+            let operation = source.capability_observations();
+            tokio::pin!(operation);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), &mut operation)
+                    .await
+                    .is_err(),
+                "R1 peer cleanup remains owned (peer_succeeds={peer_succeeds})"
+            );
+            probe.release.notify_one();
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), operation)
                 .await
-                .is_err(),
-            "R1 peer cleanup remains owned"
-        );
-        probe.release.notify_one();
-        let error = tokio::time::timeout(std::time::Duration::from_secs(1), operation)
-            .await
-            .unwrap()
-            .unwrap_err();
-        assert!(error.contains("injected peer failure"), "R2 original error");
-        assert_eq!(
-            probe.disposed.load(Ordering::SeqCst),
-            1,
-            "R2 disposal completed"
-        );
+                .unwrap();
+            assert_eq!(
+                probe.disposed.load(Ordering::SeqCst),
+                1,
+                "R2 disposal completed (peer_succeeds={peer_succeeds})"
+            );
+            if peer_succeeds {
+                let verified = outcome.expect("R2a bulkhead publishes verified peer");
+                assert_eq!(verified.len(), 1);
+                assert_eq!(verified[0].backend_ref(), "acp:peer");
+                assert_eq!(verified[0].state(), AcpCapabilityObservationState::Verified);
+            } else {
+                let error = outcome.unwrap_err();
+                assert!(error.contains("injected peer failure"), "R2b {error}");
+            }
+        }
     }
 
     #[async_trait]
@@ -566,11 +676,17 @@ mod tests {
             awaken_time::system_clock(),
         );
 
-        let err = source.capability_observations().await.unwrap_err();
-        assert!(err.contains("acp:flaky capability probe failed"), "{err}");
+        // Round 1: bulkhead isolation immediately publishes verified `acp:good`
+        // while isolating failing `acp:flaky` (never fabricating `acp:flaky`).
+        let first = source.capability_observations().await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].backend_ref(), "acp:good");
+        assert_eq!(first[0].state(), AcpCapabilityObservationState::Verified);
         assert_eq!(probe.good_creates.load(Ordering::SeqCst), 1);
         assert_eq!(probe.flaky_creates.load(Ordering::SeqCst), 1);
 
+        // Round 2: `acp:good` stays cached (zero extra creates); only `acp:flaky`
+        // is retried and joins the verified batch once it succeeds.
         let observations = source.capability_observations().await.unwrap();
         assert_eq!(observations.len(), 2);
         assert_eq!(observations[0].backend_ref(), "acp:flaky");
@@ -581,6 +697,204 @@ mod tests {
             "already verified peer must not recreate its probe environment"
         );
         assert_eq!(probe.flaky_creates.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn bulkhead_matrix_isolates_failing_targets_and_emits_canonical_prometheus_metrics() {
+        // Scientific bulkhead matrix across N = 3 targets:
+        // | Case  | Failing | Verified published        | Return | Failed targets fabricated? |
+        // | 0/N   | 0       | [cli0, cli1, cli2]        | Ok(3)  | never                      |
+        // | 1/N   | 1       | [cli0, cli1]              | Ok(2)  | never                      |
+        // | N-1/N | 2       | [cli0]                    | Ok(1)  | never                      |
+        // | N/N   | 3       | (none; error returned)    | Err    | never                      |
+        awaken_observability::init_meters(&awaken_observability::OtelConfig::default())
+            .expect("install global meter provider");
+
+        struct MatrixProbe;
+        #[async_trait]
+        impl AcpCapabilityNegotiator for MatrixProbe {
+            async fn negotiate_command(
+                &self,
+                argv: &awaken_acp_contract::AcpCommand,
+                _cwd: &Path,
+                _auth_method_id: Option<&str>,
+            ) -> Result<NegotiatedAcpCapabilities, String> {
+                match argv.argv[0].as_str() {
+                    "ok" => Ok(negotiated_capabilities()),
+                    "fail" => Err("agent stream ended before turn end".into()),
+                    "exhausted" => Err(format!(
+                        "probe `x` {} (8); in cooldown (900s) before recovery epoch 1",
+                        awaken_session_executor::ACP_PROBE_RETRY_EXHAUSTED_MARKER
+                    )),
+                    other => panic!("unexpected mode {other}"),
+                }
+            }
+        }
+
+        type BulkheadCase<'a> = (&'a str, [(&'a str, &'a str); 3], Option<&'a [&'a str]>);
+        let cases: [BulkheadCase<'_>; 4] = [
+            (
+                "0/N",
+                [("bm-0-a", "ok"), ("bm-0-b", "ok"), ("bm-0-c", "ok")],
+                Some(&["acp:bm-0-a", "acp:bm-0-b", "acp:bm-0-c"]),
+            ),
+            (
+                "1/N",
+                [("bm-1-a", "ok"), ("bm-1-b", "ok"), ("bm-1-fail", "fail")],
+                Some(&["acp:bm-1-a", "acp:bm-1-b"]),
+            ),
+            (
+                "(N-1)/N",
+                [
+                    ("bm-2-ok", "ok"),
+                    ("bm-2-fail", "fail"),
+                    ("bm-2-exh", "exhausted"),
+                ],
+                Some(&["acp:bm-2-ok"]),
+            ),
+            (
+                "N/N",
+                [
+                    ("bm-3-fail1", "fail"),
+                    ("bm-3-fail2", "fail"),
+                    ("bm-3-exh", "exhausted"),
+                ],
+                None,
+            ),
+        ];
+
+        for (label, specs, expected_verified) in cases {
+            let source = ConfiguredAcpCapabilityObservationSource::new(
+                specs
+                    .iter()
+                    .map(|(id, mode)| configured_target(id, mode))
+                    .collect(),
+                Arc::new(MatrixProbe),
+                PathBuf::from("/workspace"),
+                awaken_time::system_clock(),
+            );
+            let result = source.capability_observations().await;
+            match expected_verified {
+                Some(expected_refs) => {
+                    let obs = result.unwrap_or_else(|e| panic!("{label}: expected Ok, got {e}"));
+                    let actual_refs: Vec<&str> = obs.iter().map(|o| o.backend_ref()).collect();
+                    assert_eq!(actual_refs, expected_refs, "{label}: exact verified subset");
+                    assert!(
+                        obs.iter()
+                            .all(|o| o.state() == AcpCapabilityObservationState::Verified),
+                        "{label}: only Verified observations may enter acp_capabilities"
+                    );
+                }
+                None => {
+                    let err = result.expect_err("N/N failing must return Err");
+                    // Targets are sorted lexicographically by cli_id (`bm-3-exh` < `bm-3-fail1`).
+                    assert!(
+                        err.contains("acp:bm-3-exh capability probe failed"),
+                        "{label}: deterministic first failure preserved: {err}"
+                    );
+                }
+            }
+        }
+
+        // Verify cooldown suppression does not inflate failure counter while
+        // keeping exhausted gauge at 1.0, and recovery resets exhausted to 0.0.
+        struct CooldownThenRecoverProbe {
+            stage: AtomicUsize,
+        }
+        #[async_trait]
+        impl AcpCapabilityNegotiator for CooldownThenRecoverProbe {
+            async fn negotiate_command(
+                &self,
+                argv: &awaken_acp_contract::AcpCommand,
+                _cwd: &Path,
+                _auth_method_id: Option<&str>,
+            ) -> Result<NegotiatedAcpCapabilities, String> {
+                if argv.argv[0] == "ok" {
+                    return Ok(negotiated_capabilities());
+                }
+                match self.stage.load(Ordering::SeqCst) {
+                    0 => Err(format!(
+                        "probe `y` {} (8); in cooldown (900s) before recovery epoch 1",
+                        awaken_session_executor::ACP_PROBE_RETRY_EXHAUSTED_MARKER
+                    )),
+                    _ => Ok(negotiated_capabilities()),
+                }
+            }
+        }
+
+        let probe = Arc::new(CooldownThenRecoverProbe {
+            stage: AtomicUsize::new(0),
+        });
+        let recovering = ConfiguredAcpCapabilityObservationSource::new(
+            vec![
+                configured_target("bm-rec-good", "ok"),
+                configured_target("bm-rec-heal", "heal"),
+            ],
+            probe.clone(),
+            PathBuf::from("/workspace"),
+            awaken_time::system_clock(),
+        );
+        // 3 consecutive cooldown ticks: verified peer stays published every tick,
+        // exhausted=1.0 for cooling peer, failures_total incremented once (not 3x).
+        for _ in 0..3 {
+            let obs = recovering.capability_observations().await.unwrap();
+            assert_eq!(obs.len(), 1);
+            assert_eq!(obs[0].backend_ref(), "acp:bm-rec-good");
+        }
+        let scrape_cooling = awaken_observability::render_prometheus();
+        assert!(
+            scrape_cooling.lines().any(|line| {
+                line.starts_with("awaken_worker_acp_probe_failures_total{")
+                    && line.contains(r#"cli="bm-rec-heal""#)
+                    && line.trim_end().ends_with(" 1")
+            }),
+            "repeated local cooldown ticks must not inflate failures_total:\n{scrape_cooling}"
+        );
+        assert!(
+            scrape_cooling.lines().any(|line| {
+                line.starts_with("awaken_worker_acp_probe_exhausted{")
+                    && line.contains(r#"cli="bm-rec-heal""#)
+                    && line.trim_end().ends_with(" 1")
+            }),
+            "exhausted gauge must be 1 during cooldown:\n{scrape_cooling}"
+        );
+        assert!(
+            scrape_cooling.lines().any(|line| {
+                line.starts_with("awaken_worker_acp_probe_failures_total{")
+                    && line.contains(r#"cli="bm-1-fail""#)
+            }),
+            "failed sibling target must increment failures_total:\n{scrape_cooling}"
+        );
+        assert!(
+            scrape_cooling.lines().any(|line| {
+                line.starts_with("awaken_worker_acp_probe_exhausted{")
+                    && line.contains(r#"cli="bm-2-exh""#)
+                    && line.trim_end().ends_with(" 1")
+            }),
+            "exhausted sibling target must set exhausted=1:\n{scrape_cooling}"
+        );
+        assert!(
+            scrape_cooling.lines().any(|line| {
+                line.starts_with("awaken_worker_acp_probe_exhausted{")
+                    && line.contains(r#"cli="bm-2-ok""#)
+                    && line.trim_end().ends_with(" 0")
+            }),
+            "verified sibling target must set exhausted=0:\n{scrape_cooling}"
+        );
+
+        // Recovery clears exhausted gauge back to 0.
+        probe.stage.store(1, Ordering::SeqCst);
+        let recovered = recovering.capability_observations().await.unwrap();
+        assert_eq!(recovered.len(), 2);
+        let scrape_recovered = awaken_observability::render_prometheus();
+        assert!(
+            scrape_recovered.lines().any(|line| {
+                line.starts_with("awaken_worker_acp_probe_exhausted{")
+                    && line.contains(r#"cli="bm-rec-heal""#)
+                    && line.trim_end().ends_with(" 0")
+            }),
+            "recovered target must reset exhausted gauge to 0:\n{scrape_recovered}"
+        );
     }
 
     #[tokio::test]

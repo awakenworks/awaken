@@ -836,6 +836,22 @@ fn capability_probe_credentials_never_change_the_agent_launch_argv() {
         "the real managed route remains runtime-provisioned"
     );
 
+    let opencode = acp_cli("opencode").unwrap();
+    assert_eq!(opencode.container_argv, ["opencode", "acp"]);
+    assert_eq!(
+        opencode.container_probe_argv.unwrap(),
+        [
+            "/usr/bin/env",
+            "OPENCODE_DISABLE_AUTOUPDATE=true",
+            "OPENCODE_DISABLE_DEFAULT_PLUGINS=true",
+            "OPENCODE_DISABLE_LSP_DOWNLOAD=true",
+            "OPENCODE_DISABLE_MODELS_FETCH=true",
+            "opencode",
+            "acp",
+        ],
+        "opencode container capability probes must inherit offline egress-safety flags"
+    );
+
     for cli in known_acp_clis() {
         for argument in cli.container_probe_argv.unwrap_or_default() {
             if argument.contains("_API_KEY=") {

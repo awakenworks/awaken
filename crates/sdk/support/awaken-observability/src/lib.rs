@@ -36,8 +36,10 @@ pub use config::{
 pub use http::trace_http;
 pub use metrics::{
     OtelMetricsRecorder, add_live_hand, init_meters, record_hand_lifecycle,
-    record_worker_authority_heartbeat, record_worker_authority_loss, render_metrics_for_accept,
-    render_openmetrics, render_prometheus, set_worker_authority_proof_remaining,
+    record_worker_acp_probe_failure, record_worker_authority_heartbeat,
+    record_worker_authority_loss, render_metrics_for_accept, render_openmetrics, render_prometheus,
+    set_worker_acp_capabilities_published, set_worker_acp_probe_exhausted,
+    set_worker_authority_proof_remaining,
 };
 pub use otel::init_otlp_tracer;
 pub use profiling::{

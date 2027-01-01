@@ -387,7 +387,15 @@ const OPENCODE: AcpCli = AcpCli {
         requirement: "opencode-ai@1.18.12",
     }],
     container_argv: &["opencode", "acp"],
-    container_probe_argv: None,
+    container_probe_argv: Some(&[
+        "/usr/bin/env",
+        "OPENCODE_DISABLE_AUTOUPDATE=true",
+        "OPENCODE_DISABLE_DEFAULT_PLUGINS=true",
+        "OPENCODE_DISABLE_LSP_DOWNLOAD=true",
+        "OPENCODE_DISABLE_MODELS_FETCH=true",
+        "opencode",
+        "acp",
+    ]),
     capability_probe_auth_method_id: None,
     model_delivery: Some(ModelDelivery {
         base_url: "OPENAI_BASE_URL",

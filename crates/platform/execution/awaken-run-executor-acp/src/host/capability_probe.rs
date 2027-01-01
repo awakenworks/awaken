@@ -128,24 +128,47 @@ impl AcpCapabilityNegotiator for HostAcpCapabilityNegotiator {
             .map_err(|_| format!("ACP capability probe `{program}` timed out"))
             .and_then(|result| result);
             drop(channel);
-            let _ = child.signal(Signal::Kill).await;
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-            negotiated
+            // Observe premature exit status BEFORE sending SIGKILL so a CLI
+            // that exits immediately with empty stderr (e.g. exit 127 or auth
+            // error) still surfaces its exit code instead of bare EOF.
+            let premature_exit = if negotiated.is_err() {
+                match tokio::time::timeout(Duration::from_millis(250), child.wait()).await {
+                    Ok(Ok(status)) => Some(status),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if premature_exit.is_none() {
+                let _ = child.signal(Signal::Kill).await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            }
+            (negotiated, premature_exit)
         };
         let reading = tokio::time::timeout(
             self.timeout.saturating_add(Duration::from_secs(2)),
             super::process_output::read_pipe(stderr),
         );
-        let (negotiated, stderr) = tokio::join!(negotiation, reading);
+        let ((negotiated, premature_exit), stderr) = tokio::join!(negotiation, reading);
         negotiated.map_err(|error| {
+            let exit_note = premature_exit.map(|status| match (status.code, status.signaled) {
+                (Some(127), _) => {
+                    format!("process `{program}` exited with code 127; executable not found")
+                }
+                (Some(code), _) => format!("process `{program}` exited with code {code}"),
+                (None, true) => format!("process `{program}` terminated by signal"),
+                (None, false) => format!("process `{program}` exited without status"),
+            });
             let summary = stderr
                 .ok()
                 .and_then(Result::ok)
                 .map(|bytes| super::diagnostic_summary(&String::from_utf8_lossy(&bytes)))
                 .filter(|summary| !summary.is_empty());
-            match summary {
-                Some(summary) => format!("{error}; stderr: {summary}"),
-                None => error,
+            match (exit_note, summary) {
+                (Some(exit), Some(summary)) => format!("{error} ({exit}); stderr: {summary}"),
+                (Some(exit), None) => format!("{error} ({exit})"),
+                (None, Some(summary)) => format!("{error}; stderr: {summary}"),
+                (None, None) => error,
             }
         })
     }
@@ -200,6 +223,49 @@ mod tests {
                 "{program}: {error}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn premature_eof_surfaces_host_child_exit_code_even_when_stderr_is_empty() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        struct EofHandshake;
+        #[async_trait]
+        impl AcpCapabilityHandshake for EofHandshake {
+            async fn negotiate(
+                &self,
+                _channel: &mut dyn AgentChannel,
+                _config: &AcpCapabilityProbeConfig,
+            ) -> Result<NegotiatedAcpCapabilities, String> {
+                Err("agent stream ended before turn end".into())
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("silent-fail-cli");
+        std::fs::write(&script, "#!/bin/sh\nexit 127\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let negotiator =
+            HostAcpCapabilityNegotiator::new(Duration::from_secs(5), Arc::new(EofHandshake));
+        let error = negotiator
+            .negotiate(
+                &[script.to_string_lossy().into_owned()],
+                directory.path(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("agent stream ended before turn end"),
+            "original EOF error preserved: {error}"
+        );
+        assert!(
+            error.contains("exited with code 127; executable not found"),
+            "exit code diagnostic surfaced even with empty stderr: {error}"
+        );
     }
 
     fn capabilities() -> NegotiatedAcpCapabilities {

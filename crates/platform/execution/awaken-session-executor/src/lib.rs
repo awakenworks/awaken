@@ -122,7 +122,9 @@ use awaken_dispatch_erasure::LocalCommit;
 #[cfg(test)]
 use awaken_dispatch_erasure::LocalCommitAdapter;
 // The neutral session substrate and its resume vocabulary.
-pub use crate::acp_capability_probe::SessionAcpCapabilityNegotiator;
+pub use crate::acp_capability_probe::{
+    ACP_PROBE_RETRY_EXHAUSTED_MARKER, SessionAcpCapabilityNegotiator,
+};
 pub use crate::cache_volume::{
     CacheVolumeInitializer, CacheVolumeWarmup, SandboxCacheVolumeInitializer,
 };

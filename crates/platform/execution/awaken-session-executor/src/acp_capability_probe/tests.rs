@@ -901,12 +901,15 @@ async fn failed_probe_with_proved_disposal_advances_generation_and_respects_boun
             .contains("exceeded maximum bounded retry generations"),
         "{overflow}"
     );
-    assert_eq!(
-        negotiator
-            .probe
-            .stranded
-            .current_generation_state(&base_scope),
-        ProbeGenerationState::Exhausted
+    assert!(
+        matches!(
+            negotiator
+                .probe
+                .stranded
+                .current_generation_state(&base_scope),
+            ProbeGenerationState::Cooldown { next_epoch, .. } if next_epoch.raw() == 1
+        ),
+        "exhausting epoch 0 must enter bounded Cooldown before epoch 1"
     );
     assert!(
         negotiator.probe.stranded.current_generation(&base_scope) > MAX_PROBE_RETRY_GENERATIONS,
@@ -1218,24 +1221,29 @@ async fn exhausted_failing_probe_stops_creating_after_bounded_generations() {
         assert_eq!(one_shot.duplicate_creates(), 0);
     }
 
-    assert_eq!(
-        negotiator
-            .probe
-            .stranded
-            .current_generation_state(&base_scope),
-        ProbeGenerationState::Exhausted,
-        "retiring MAX_PROBE_RETRY_GENERATIONS must persist Exhausted"
+    assert!(
+        matches!(
+            negotiator
+                .probe
+                .stranded
+                .current_generation_state(&base_scope),
+            ProbeGenerationState::Cooldown { next_epoch, .. } if next_epoch.raw() == 1
+        ),
+        "retiring MAX_PROBE_RETRY_GENERATIONS in epoch 0 must enter Cooldown for epoch 1"
     );
 
-    // Every subsequent retry must fail closed locally with zero provider calls.
+    // Every subsequent retry during cooldown must fail closed locally with zero
+    // provider calls and an identical deterministic error (for log gating).
+    let mut cooldown_errors = std::collections::BTreeSet::new();
     for extra in 0..4 {
         let err = AcpCapabilityNegotiator::negotiate(&negotiator, &argv, probe_cwd(), None)
             .await
             .unwrap_err();
         assert!(
-            err.contains("exceeded maximum bounded retry generations"),
-            "post-exhaustion attempt {extra} must fail closed: {err}"
+            err.contains(ACP_PROBE_RETRY_EXHAUSTED_MARKER) && err.contains("in cooldown"),
+            "post-exhaustion attempt {extra} must fail closed in cooldown: {err}"
         );
+        cooldown_errors.insert(err);
         assert_eq!(
             one_shot.create_count(),
             max_creates,
@@ -1243,6 +1251,11 @@ async fn exhausted_failing_probe_stops_creating_after_bounded_generations() {
         );
         assert_eq!(one_shot.duplicate_creates(), 0);
     }
+    assert_eq!(
+        cooldown_errors.len(),
+        1,
+        "cooldown error string must remain deterministic across ticks for ProbeFailureLogGate"
+    );
 
     let scopes = one_shot.created_scopes();
     let unique: std::collections::BTreeSet<_> = scopes.iter().collect();
@@ -1477,11 +1490,13 @@ async fn deterministic_state_machine_fuzz_never_reuses_retired_oneshot_scopes_or
 
         for step in 0..16 {
             let before_creates = one_shot.create_count();
-            let was_exhausted = negotiator
-                .probe
-                .stranded
-                .current_generation_state(&base_scope)
-                == ProbeGenerationState::Exhausted;
+            let was_paused = !matches!(
+                negotiator
+                    .probe
+                    .stranded
+                    .current_generation_state(&base_scope),
+                ProbeGenerationState::Active(_)
+            );
             let res =
                 AcpCapabilityNegotiator::negotiate(&negotiator, &argv, probe_cwd(), None).await;
             let after_creates = one_shot.create_count();
@@ -1494,26 +1509,26 @@ async fn deterministic_state_machine_fuzz_never_reuses_retired_oneshot_scopes_or
                 after_creates <= max_creates,
                 "seed={seed} step={step}: creates {after_creates} exceeded bound {max_creates}"
             );
-            if was_exhausted {
+            if was_paused {
                 assert_eq!(
                     after_creates, before_creates,
-                    "seed={seed} step={step}: exhausted probe must perform zero creates"
+                    "seed={seed} step={step}: paused/exhausted probe must perform zero creates"
                 );
                 assert!(
                     res.unwrap_err()
                         .contains("exceeded maximum bounded retry generations"),
-                    "seed={seed} step={step}: exhausted probe must return bounded-exhaustion error"
+                    "seed={seed} step={step}: paused/exhausted probe must return bounded-exhaustion error"
                 );
             }
         }
         assert_eq!(one_shot.create_count(), max_creates);
-        assert_eq!(
+        assert!(matches!(
             negotiator
                 .probe
                 .stranded
                 .current_generation_state(&base_scope),
-            ProbeGenerationState::Exhausted
-        );
+            ProbeGenerationState::Cooldown { next_epoch, .. } if next_epoch.raw() == 1
+        ));
     }
 }
 
@@ -1604,13 +1619,284 @@ async fn probe_interleaved_create_and_dispose_faults_never_collide_on_oneshot_br
         }
     }
     assert_eq!(one_shot.create_count(), max_creates);
+    assert!(matches!(
+        negotiator
+            .probe
+            .stranded
+            .current_generation_state(&base_scope),
+        ProbeGenerationState::Cooldown { next_epoch, .. } if next_epoch.raw() == 1
+    ));
+}
+
+struct ManualProbeSource(std::sync::atomic::AtomicU64);
+
+impl ManualProbeSource {
+    fn new(elapsed_ms: u64) -> Arc<Self> {
+        Arc::new(Self(std::sync::atomic::AtomicU64::new(elapsed_ms)))
+    }
+
+    fn set_ms(&self, elapsed_ms: u64) {
+        self.0
+            .store(elapsed_ms, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl ProbeMonotonicSource for ManualProbeSource {
+    fn elapsed_ms(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn all_bounded_epoch_and_generation_slots_map_injectively_to_dns_safe_scopes() {
+    // Exhaustive uniqueness + DNS-1123 proof across every reachable
+    // (epoch, generation) pair: (0..=64) x (0..=8) = 585 distinct scopes.
+    let argv = probe_argv();
+    let base_scope =
+        SessionAcpCapabilityNegotiator::probe_scope("worker-k8s-incarnation", &argv, None);
+    let mut seen = std::collections::BTreeSet::new();
+    for epoch in 0..=MAX_PROBE_RECOVERY_EPOCHS {
+        for generation in 0..=MAX_PROBE_RETRY_GENERATIONS {
+            let scope = SessionAcpCapabilityNegotiator::probe_scope_for_slot(
+                &base_scope,
+                epoch,
+                generation,
+            );
+            if epoch == 0 && generation == 0 {
+                assert_eq!(scope, base_scope);
+            } else if epoch == 0 {
+                assert_eq!(scope, format!("{base_scope}-r{generation}"));
+            } else {
+                assert_eq!(scope, format!("{base_scope}-e{epoch}-r{generation}"));
+            }
+            assert!(
+                scope.len() < 63,
+                "scope exceeds K8s DNS-1123 63-char label bound: {scope} ({})",
+                scope.len()
+            );
+            assert!(
+                scope
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+                "scope must stay DNS-safe: {scope}"
+            );
+            assert!(
+                seen.insert(scope.clone()),
+                "collision detected for epoch={epoch} generation={generation}: {scope}"
+            );
+        }
+    }
+    let expected = (usize::try_from(MAX_PROBE_RECOVERY_EPOCHS).unwrap() + 1)
+        * (usize::try_from(MAX_PROBE_RETRY_GENERATIONS).unwrap() + 1);
+    assert_eq!(seen.len(), expected);
+}
+
+#[tokio::test]
+async fn cooldown_self_healing_bva_recovers_after_cooldown_and_caps_lifetime_epochs() {
+    // BVA + safety/liveness decision table over bounded cooldown recovery:
+    // - Failures 0..=8 in epoch 0 -> enters Cooldown { next_epoch: 1, ready_at: T0 + cooldown }.
+    // - At T0 + cooldown - 1ms -> still fails closed with ZERO Creates.
+    // - At T0 + cooldown with a stranded prior scope -> stays blocked with ZERO Creates.
+    // - Once strand clears at T0 + cooldown -> opens epoch=1, gen=0 (`{base}-e1-r0`),
+    //   distinct from all epoch-0 scopes (zero one-shot collisions), and succeeds!
+    // - Exhausting final epoch MAX_PROBE_RECOVERY_EPOCHS enters permanent Exhausted;
+    //   even advancing monotonic clock by 100 * cooldown performs ZERO Creates.
+    struct FlakyUntilRecovery {
+        failures_remaining: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl AcpCapabilityHandshake for FlakyUntilRecovery {
+        async fn negotiate(
+            &self,
+            channel: &mut dyn awaken_agent_channel::AgentChannel,
+            config: &AcpCapabilityProbeConfig,
+        ) -> Result<NegotiatedAcpCapabilities, String> {
+            let fail = self
+                .failures_remaining
+                .fetch_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |n| n.checked_sub(1),
+                )
+                .is_ok();
+            if fail {
+                Err("transient cluster outage".into())
+            } else {
+                ReadyHandshake.negotiate(channel, config).await
+            }
+        }
+    }
+
+    let base = tempfile::tempdir().unwrap();
+    let slots_per_cycle = usize::try_from(MAX_PROBE_RETRY_GENERATIONS).unwrap() + 1;
+    let clock = ManualProbeSource::new(10_000);
+    let cooldown = PROBE_EXHAUSTION_COOLDOWN;
+    let cooldown_ms = u64::try_from(cooldown.as_millis()).unwrap();
+
+    let mut negotiator = probe_negotiator(
+        base.path(),
+        "probe-cooldown-bva",
+        Arc::new(FlakyUntilRecovery {
+            failures_remaining: std::sync::atomic::AtomicUsize::new(slots_per_cycle),
+        }),
+    )
+    .await;
+    negotiator.probe.stranded = Arc::new(StrandedProbeEnvironments::with_source_and_cooldown(
+        clock.clone(),
+        cooldown,
+    ));
+    let one_shot = OneShotCreateProvider::wrap(negotiator.probe.provider.clone());
+    negotiator.probe.provider =
+        awaken_session_environment_contract::SandboxProviderRoles::new(one_shot.clone());
+
+    let argv = probe_argv();
+    let base_scope = SessionAcpCapabilityNegotiator::probe_scope("probe-cooldown-bva", &argv, None);
+
+    // Exhaust epoch 0 (generations 0..=8).
+    for attempt in 0..slots_per_cycle {
+        let err = AcpCapabilityNegotiator::negotiate(&negotiator, &argv, probe_cwd(), None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("transient cluster outage"),
+            "attempt {attempt}: {err}"
+        );
+    }
+    assert_eq!(one_shot.create_count(), slots_per_cycle);
+    assert_eq!(one_shot.duplicate_creates(), 0);
     assert_eq!(
         negotiator
             .probe
             .stranded
             .current_generation_state(&base_scope),
+        ProbeGenerationState::Cooldown {
+            next_epoch: RecoveryCycle(1),
+            ready_at_ms: 10_000 + cooldown_ms,
+        }
+    );
+
+    // BVA: cooldown - 1ms must still fail closed with ZERO Creates.
+    clock.set_ms(10_000 + cooldown_ms - 1);
+    let err_before = AcpCapabilityNegotiator::negotiate(&negotiator, &argv, probe_cwd(), None)
+        .await
+        .unwrap_err();
+    assert!(
+        err_before.contains(ACP_PROBE_RETRY_EXHAUSTED_MARKER) && err_before.contains("in cooldown"),
+        "cooldown - 1ms must fail closed quietly: {err_before}"
+    );
+    assert_eq!(one_shot.create_count(), slots_per_cycle);
+    assert_eq!(one_shot.duplicate_creates(), 0);
+
+    // BVA: exact cooldown boundary with an unsettled strand on a prior scope must remain blocked.
+    let prior_max_scope = SessionAcpCapabilityNegotiator::probe_scope_for_slot(
+        &base_scope,
+        0,
+        MAX_PROBE_RETRY_GENERATIONS,
+    );
+    negotiator.probe.stranded.record(prior_max_scope.clone());
+    clock.set_ms(10_000 + cooldown_ms);
+    let err_stranded = AcpCapabilityNegotiator::negotiate(&negotiator, &argv, probe_cwd(), None)
+        .await
+        .unwrap_err();
+    assert!(
+        err_stranded.contains("blocked by stranded environment"),
+        "stranded prior scope must block opening epoch 1: {err_stranded}"
+    );
+    assert_eq!(one_shot.create_count(), slots_per_cycle);
+
+    // Settle strand -> epoch 1, gen 0 opens with `{base}-e1-r0` and self-heals!
+    negotiator.probe.stranded.settle(&prior_max_scope);
+    AcpCapabilityNegotiator::negotiate(&negotiator, &argv, probe_cwd(), None)
+        .await
+        .expect("probe must self-heal in epoch 1 once cooldown elapsed and strand cleared");
+    assert_eq!(one_shot.create_count(), slots_per_cycle + 1);
+    assert_eq!(one_shot.duplicate_creates(), 0);
+    let created = one_shot.created_scopes();
+    assert_eq!(
+        created.last().map(String::as_str),
+        Some(format!("{base_scope}-e1-r0").as_str()),
+        "epoch 1 gen 0 must use distinct DNS-safe -e1-r0 scope"
+    );
+
+    // Verify lifetime epoch cap: drive state machine to final epoch and exhaust it.
+    let capped = StrandedProbeEnvironments::with_source_and_cooldown(clock.clone(), cooldown);
+    let cap_scope = "acp-capability-probe-0123456789abcdef0123456789abcdef";
+    let mut now_ms = 0_u64;
+    let mut total_tickets = 0_usize;
+    let mut all_scopes = std::collections::BTreeSet::new();
+    for epoch in 0..=MAX_PROBE_RECOVERY_EPOCHS {
+        for generation in 0..=MAX_PROBE_RETRY_GENERATIONS {
+            clock.set_ms(now_ms);
+            let ticket = capped
+                .checkout(cap_scope)
+                .unwrap_or_else(|e| panic!("epoch={epoch} gen={generation} checkout failed: {e}"));
+            assert!(all_scopes.insert(ticket.scope().to_owned()));
+            total_tickets += 1;
+            capped.retire_failed_create(ticket);
+        }
+        if epoch < MAX_PROBE_RECOVERY_EPOCHS {
+            assert!(matches!(
+                capped.current_generation_state(cap_scope),
+                ProbeGenerationState::Cooldown { .. }
+            ));
+            now_ms = now_ms.saturating_add(cooldown_ms);
+        }
+    }
+    let expected_lifetime_cap =
+        (usize::try_from(MAX_PROBE_RECOVERY_EPOCHS).unwrap() + 1) * slots_per_cycle;
+    assert_eq!(total_tickets, expected_lifetime_cap);
+    assert_eq!(all_scopes.len(), expected_lifetime_cap);
+    assert_eq!(
+        capped.current_generation_state(cap_scope),
         ProbeGenerationState::Exhausted
     );
+    // Even after 100x cooldown, permanent Exhausted never mints another ticket.
+    clock.set_ms(now_ms.saturating_add(cooldown_ms.saturating_mul(100)));
+    let err_cap = capped
+        .checkout(cap_scope)
+        .err()
+        .expect("permanently exhausted");
+    assert!(
+        err_cap.to_string().contains("recovery epochs"),
+        "permanent cap error should report recovery epochs: {err_cap}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn premature_eof_enriches_probe_error_with_child_exit_status() {
+    // Regression for live ACK `acp:agy` premature EOF: when a sandboxed probe
+    // process exits immediately (code 127 missing binary or code 1 auth error)
+    // causing `agent stream ended before turn end`, SessionAcpCapabilityNegotiator
+    // must capture and surface the true exit code before sending SIGKILL.
+    for (exit_code, expected_hint) in [
+        (
+            127,
+            "exited with code 127; executable not found in sandbox image",
+        ),
+        (1, "exited with code 1 before completing ACP handshake"),
+    ] {
+        let base = tempfile::tempdir().unwrap();
+        let negotiator = probe_negotiator(
+            base.path(),
+            &format!("probe-eof-{exit_code}"),
+            Arc::new(AlwaysFailHandshake),
+        )
+        .await;
+        let argv = vec!["/bin/sh".into(), "-c".into(), format!("exit {exit_code}")];
+        let err = AcpCapabilityNegotiator::negotiate(&negotiator, &argv, probe_cwd(), None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("agent stream ended before turn end"),
+            "exit={exit_code}: original handshake error must be preserved: {err}"
+        );
+        assert!(
+            err.contains(expected_hint),
+            "exit={exit_code}: diagnostic hint `{expected_hint}` missing from: {err}"
+        );
+    }
 }
 
 #[tokio::test]

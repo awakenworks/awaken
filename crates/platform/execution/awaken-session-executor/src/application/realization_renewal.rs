@@ -157,8 +157,10 @@ impl crate::RunAssembly {
                     .revoke_session_realization(&session_id, Some((&lease, &realization)))
                     .await?
                 {
-                    eprintln!(
-                        "Session realization authority ended for `{session_id}`; revoked only its unchanged projection: {error}"
+                    tracing::warn!(
+                        %session_id,
+                        error = %error,
+                        "Session realization authority ended; revoked only its unchanged projection"
                     );
                 }
                 Ok(false)

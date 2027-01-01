@@ -120,7 +120,26 @@ impl WorkerObservationCache {
             ttl.as_millis() as u64,
         )
         .ok_or("observation generation exhausted")?;
+        let mut published_verified = 0_u64;
+        for obs in &acp_capabilities {
+            let cli = obs
+                .backend_ref()
+                .strip_prefix("acp:")
+                .unwrap_or_else(|| obs.backend_ref());
+            match obs.state() {
+                awaken_acp_contract::AcpCapabilityObservationState::Verified => {
+                    published_verified = published_verified.saturating_add(1);
+                    awaken_observability::set_worker_acp_probe_exhausted(cli, false);
+                }
+                awaken_acp_contract::AcpCapabilityObservationState::ProbeFailed => {
+                    awaken_observability::record_worker_acp_probe_failure(cli);
+                    awaken_observability::set_worker_acp_probe_exhausted(cli, false);
+                }
+                awaken_acp_contract::AcpCapabilityObservationState::Unavailable => {}
+            }
+        }
         *batch = ObservationBatch::leased(coordinate, credentials, acp_capabilities);
+        awaken_observability::set_worker_acp_capabilities_published(published_verified);
         Ok(())
     }
 
@@ -179,7 +198,7 @@ fn observation_batch_is_single_generation_and_never_wraps() {
     }
 }
 
-const PROBE_FAILURE_SUMMARY_EVERY: u64 = 180;
+pub(crate) const PROBE_FAILURE_SUMMARY_EVERY: u64 = 180;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProbeFailureLogDecision {
@@ -258,13 +277,16 @@ pub(crate) fn spawn_probe(
                 Ok(()) => log_gate.record_success(),
                 Err(error) => match log_gate.record_failure(&error) {
                     ProbeFailureLogDecision::EmitFirst => {
-                        eprintln!(
-                            "worker_observation_probe_failed: {error}; prior observations retain their original deadlines"
+                        tracing::warn!(
+                            error = %error,
+                            "worker_observation_probe_failed; prior observations retain their original deadlines"
                         );
                     }
                     ProbeFailureLogDecision::EmitRepeated { suppressed } => {
-                        eprintln!(
-                            "worker_observation_probe_failed (repeated, suppressed={suppressed}): {error}; prior observations retain their original deadlines"
+                        tracing::warn!(
+                            suppressed,
+                            error = %error,
+                            "worker_observation_probe_failed (repeated); prior observations retain their original deadlines"
                         );
                     }
                     ProbeFailureLogDecision::Suppress => {}
@@ -869,6 +891,114 @@ mod tests {
             gate.record_failure("different error"),
             super::ProbeFailureLogDecision::EmitFirst,
             "S5: error after recovery emits as fresh"
+        );
+    }
+
+    #[tokio::test]
+    async fn bulkhead_capability_batch_publishes_verified_subset_atomically_with_credentials() {
+        // Integration across WorkerObservationCache + ConfiguredAcpCapabilityObservationSource:
+        // when sibling target `agy` fails while `claude` verifies, the atomic
+        // heartbeat batch publishes credentials + verified `acp:claude` under
+        // ONE shared deadline and exports `awaken_worker_acp_capabilities_published`.
+        use crate::acp_capability::{
+            ConfiguredAcpCapabilityObservationSource, ConfiguredAcpCapabilityTarget,
+        };
+        use std::path::{Path, PathBuf};
+
+        struct OneHealthyOneBroken;
+        #[async_trait::async_trait]
+        impl awaken_acp_contract::AcpCapabilityNegotiator for OneHealthyOneBroken {
+            async fn negotiate_command(
+                &self,
+                argv: &awaken_acp_contract::AcpCommand,
+                _cwd: &Path,
+                _auth_method_id: Option<&str>,
+            ) -> Result<NegotiatedAcpCapabilities, String> {
+                if argv.argv[0] == "claude-agent-acp" {
+                    Ok(NegotiatedAcpCapabilities {
+                        protocol_version: "1".into(),
+                        load_session: true,
+                        prompt_image: false,
+                        prompt_audio: false,
+                        prompt_embedded_context: false,
+                        mcp_http: true,
+                        mcp_sse: false,
+                        session_list: false,
+                        modes: Vec::new(),
+                        config_options: Vec::new(),
+                    })
+                } else {
+                    Err(
+                        "agent stream ended before turn end (process `agy` exited with code 127)"
+                            .into(),
+                    )
+                }
+            }
+        }
+
+        awaken_observability::init_meters(&awaken_observability::OtelConfig::default())
+            .expect("install meter provider");
+        let clock = Arc::new(awaken_lease_testkit::ManualClock::new(500));
+        let source = ConfiguredAcpCapabilityObservationSource::new(
+            vec![
+                ConfiguredAcpCapabilityTarget::new(
+                    "claude",
+                    "container-image:v1",
+                    vec!["claude-agent-acp".into()],
+                    None,
+                )
+                .unwrap(),
+                ConfiguredAcpCapabilityTarget::new(
+                    "agy",
+                    "container-image:v1",
+                    vec!["agy".into(), "acp".into(), "--stdio".into()],
+                    None,
+                )
+                .unwrap(),
+            ],
+            Arc::new(OneHealthyOneBroken),
+            PathBuf::from("/workspace"),
+            clock.clone(),
+        );
+        let cache = WorkerObservationCache::default();
+        cache
+            .refresh(
+                Some(&AvailableResolver),
+                Some(&source),
+                clock.as_ref(),
+                Duration::from_secs(30),
+            )
+            .await
+            .expect("verified sibling target must publish despite broken peer");
+
+        let heartbeat = cache.snapshot().into_heartbeat(1, true, 0, BTreeSet::new());
+        assert_eq!(heartbeat.acp_capability_observations.len(), 1);
+        assert_eq!(
+            heartbeat.acp_capability_observations[0]
+                .observation
+                .backend_ref(),
+            "acp:claude"
+        );
+        assert_eq!(
+            heartbeat.acp_capability_observations[0].valid_until_ms,
+            heartbeat
+                .credential_observations
+                .first()
+                .expect("credential")
+                .valid_until_ms,
+            "credentials and verified capabilities share one atomic batch deadline"
+        );
+        let scrape = awaken_observability::render_prometheus();
+        assert!(
+            scrape.contains("awaken_worker_acp_capabilities_published"),
+            "published capability gauge must be exported:\n{scrape}"
+        );
+        assert!(
+            scrape.lines().any(|line| {
+                line.starts_with("awaken_worker_acp_probe_failures_total{")
+                    && line.contains(r#"cli="agy""#)
+            }),
+            "broken sibling target failure counter must be exported:\n{scrape}"
         );
     }
 }

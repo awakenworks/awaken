@@ -427,7 +427,10 @@ impl WorkerSupervisor {
         })
         .await
         {
-            eprintln!("Environment image prewarm failed; cold path retained: {error}");
+            tracing::warn!(
+                error = %error,
+                "Environment image prewarm failed; cold path retained"
+            );
         }
         let (desired, fetch_error) = match fetched {
             Ok(desired) => (desired, None),
@@ -484,12 +487,17 @@ impl WorkerSupervisor {
                     next.remove(&target.shape);
                 }
                 (Ok(_), WarmCapacityDemand::Default) => {}
-                (Err(error), WarmCapacityDemand::Environment(snapshot)) => eprintln!(
-                    "Environment shape prewarm failed for {}@{}; cold path retained: {error}",
-                    snapshot.environment_id, snapshot.revision.0
+                (Err(error), WarmCapacityDemand::Environment(snapshot)) => tracing::warn!(
+                    environment_id = %snapshot.environment_id,
+                    revision = snapshot.revision.0,
+                    error = %error,
+                    "Environment shape prewarm failed; cold path retained"
                 ),
                 (Err(error), WarmCapacityDemand::Default) => {
-                    eprintln!("default Session shape prewarm failed; cold path retained: {error}")
+                    tracing::warn!(
+                        error = %error,
+                        "default Session shape prewarm failed; cold path retained"
+                    );
                 }
             }
         }
@@ -1018,8 +1026,9 @@ pub(crate) fn spawn_session_realization_reconciliation(
                         .boxed()
                         .await
                     {
-                        eprintln!(
-                            "Session realization renewal failed closed; affected projections retain only their existing authority: {error}"
+                        tracing::warn!(
+                            error = %error,
+                            "Session realization renewal failed closed; affected projections retain only their existing authority"
                         );
                     }
                 }
@@ -1041,8 +1050,9 @@ pub(crate) fn spawn_session_realization_reconciliation(
                         .boxed()
                         .await
                     {
-                        eprintln!(
-                            "cold Session terminal cleanup recovery remained pending; Worker reconciliation continues: {error}"
+                        tracing::warn!(
+                            error = %error,
+                            "cold Session terminal cleanup recovery remained pending; Worker reconciliation continues"
                         );
                         return false;
                     }
@@ -1217,9 +1227,12 @@ pub(crate) fn spawn_session_preparation_reconciliation(
                         let err_text = error.to_string();
                         let (next_retry_s, suppressed) =
                             poison_backoff.record_failure_with_detail(&sid, mono::now(), &err_text);
-                        eprintln!(
-                            "Worker Session preparation remained pending for {} (next_retry_s={next_retry_s}, suppressed_repeats={suppressed}): {err_text}",
-                            assignment.session_id
+                        tracing::warn!(
+                            session_id = %assignment.session_id,
+                            next_retry_s,
+                            suppressed_repeats = suppressed,
+                            error = %err_text,
+                            "Worker Session preparation remained pending"
                         );
                         continue;
                     }
@@ -1238,9 +1251,10 @@ pub(crate) fn spawn_session_preparation_reconciliation(
                         )
                         .await
                     {
-                        eprintln!(
-                            "Worker Session preparation finished for {} but its Work release remained pending: {error}",
-                            assignment.session_id
+                        tracing::warn!(
+                            session_id = %assignment.session_id,
+                            error = %error,
+                            "Worker Session preparation finished but its Work release remained pending"
                         );
                     }
                 }
@@ -1270,8 +1284,10 @@ pub(crate) fn spawn_session_preparation_reconciliation(
                         }
                     };
                     if let Some(suppressed) = emit {
-                        eprintln!(
-                            "Worker Session preparation claim remained pending (suppressed_repeats={suppressed}): {msg}"
+                        tracing::warn!(
+                            suppressed_repeats = suppressed,
+                            error = %msg,
+                            "Worker Session preparation claim remained pending"
                         );
                     }
                 }
@@ -1334,8 +1350,10 @@ pub(crate) fn spawn_source_retention_reconciliation(
                         }
                     };
                     if let Some(suppressed) = emit {
-                        eprintln!(
-                            "Worker source retention report not refreshed; the previous report stays (suppressed_repeats={suppressed}): {error}"
+                        tracing::warn!(
+                            suppressed_repeats = suppressed,
+                            error = %error,
+                            "Worker source retention report not refreshed; the previous report stays"
                         );
                     }
                 }
@@ -1385,9 +1403,11 @@ pub(crate) fn spawn_environment_warmup_reconciliation(
                         }
                     };
                     if let Some(suppressed) = emit {
-                        eprintln!(
-                            "Environment warmup reconciliation failed; prior receipts retained (next_retry_s={}, suppressed_repeats={suppressed}): {error}",
-                            delay.as_secs()
+                        tracing::warn!(
+                            next_retry_s = delay.as_secs(),
+                            suppressed_repeats = suppressed,
+                            error = %error,
+                            "Environment warmup reconciliation failed; prior receipts retained"
                         );
                     }
                     delay
@@ -1553,15 +1573,11 @@ pub(crate) async fn revoke_worker_session_authority_before(
         detail,
     } = &outcome
     {
-        eprintln!(
-            "Worker cancellation cleanup remained unconfirmed at {stage:?} after interrupting {} local Sessions{}; unconfirmed physical attempts remain fenced",
-            interrupted.map_or_else(
-                || "an unknown number of".to_string(),
-                |count| count.to_string()
-            ),
-            detail
-                .as_deref()
-                .map_or_else(String::new, |detail| format!(": {detail}")),
+        tracing::warn!(
+            stage = ?stage,
+            interrupted = ?interrupted,
+            detail = ?detail,
+            "Worker cancellation cleanup remained unconfirmed; unconfirmed physical attempts remain fenced"
         );
     }
     outcome

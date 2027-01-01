@@ -8,11 +8,13 @@
 //! traces share one instrumentation point. Export is an OTLP metric pipeline
 //! installed by [`init_meters`], mirroring the tracer wiring in `otel.rs`.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use awaken_runtime_contract::metrics::{InferenceMetric, MetricsRecorder};
+use awaken_sync::LeafRwLock;
 use opentelemetry::KeyValue;
 use opentelemetry::global;
 use opentelemetry::metrics::{Counter, Histogram, ObservableGauge, UpDownCounter};
@@ -23,6 +25,7 @@ use crate::exemplars::{
     ExemplarOtlpMetricExporter, ExemplarStore, OPENMETRICS_CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE,
 };
 
+static INIT_METERS_GUARD: awaken_sync::LeafLock<()> = awaken_sync::LeafLock::new(());
 static METER_PROVIDER: OnceLock<SdkMeterProvider> = OnceLock::new();
 /// The Prometheus registry the global meter provider collects into, so
 /// [`render_prometheus`] can encode a scrape of the whole process's metrics.
@@ -67,6 +70,61 @@ const SUBSECOND_DURATION_BUCKETS: [f64; 13] = [
 const LONG_OPERATION_DURATION_BUCKETS: [f64; 14] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 300.0,
 ];
+
+struct WorkerAcpProbeMetrics {
+    failures: Counter<u64>,
+    _exhausted: ObservableGauge<f64>,
+    _capabilities_published_gauge: ObservableGauge<u64>,
+}
+
+static WORKER_ACP_PROBE_METRICS: OnceLock<WorkerAcpProbeMetrics> = OnceLock::new();
+static WORKER_ACP_EXHAUSTED_BY_CLI: OnceLock<LeafRwLock<BTreeMap<String, f64>>> = OnceLock::new();
+static WORKER_ACP_CAPABILITIES_PUBLISHED: AtomicU64 = AtomicU64::new(0);
+
+fn worker_acp_exhausted_map() -> &'static LeafRwLock<BTreeMap<String, f64>> {
+    WORKER_ACP_EXHAUSTED_BY_CLI.get_or_init(|| LeafRwLock::new(BTreeMap::new()))
+}
+
+/// Bind ACP probe OTel instruments only after `init_meters` has installed the
+/// process meter provider, so calls made before `init_meters` (or in unit tests
+/// racing against initialization) never permanently lock `OnceLock` onto OTel's
+/// no-op meter.
+fn worker_acp_probe_metrics() -> Option<&'static WorkerAcpProbeMetrics> {
+    METER_PROVIDER.get()?;
+    Some(WORKER_ACP_PROBE_METRICS.get_or_init(|| {
+        let meter = global::meter("awaken-observability");
+        WorkerAcpProbeMetrics {
+            failures: meter
+                .u64_counter("awaken.worker.acp.probe.failures")
+                .with_description("ACP capability probe failures by CLI target.")
+                .build(),
+            _exhausted: meter
+                .f64_observable_gauge("awaken.worker.acp.probe.exhausted")
+                .with_description(
+                    "Whether an ACP capability probe target is in bounded exhaustion/cooldown (1.0) or active/healthy (0.0).",
+                )
+                .with_callback(|observer| {
+                    let snapshot = worker_acp_exhausted_map().read().clone();
+                    for (cli, value) in snapshot {
+                        observer.observe(value, &[KeyValue::new("cli", cli)]);
+                    }
+                })
+                .build(),
+            _capabilities_published_gauge: meter
+                .u64_observable_gauge("awaken.worker.acp.capabilities.published")
+                .with_description(
+                    "Number of verified ACP capabilities currently published by this Worker.",
+                )
+                .with_callback(|observer| {
+                    observer.observe(
+                        WORKER_ACP_CAPABILITIES_PUBLISHED.load(Ordering::Relaxed),
+                        &[],
+                    );
+                })
+                .build(),
+        }
+    }))
+}
 
 fn worker_authority_metrics() -> &'static WorkerAuthorityMetrics {
     WORKER_AUTHORITY_METRICS.get_or_init(|| {
@@ -239,6 +297,33 @@ pub(crate) fn record_http_request(method: &str, route: &str, status_code: u16, d
         &HTTP_SERVER_DURATION_BUCKETS,
         &labels,
     );
+}
+
+/// Record one Worker ACP capability probe failure for a bounded catalog `cli`
+/// identifier (e.g. `"claude"`, `"codex"`, `"agy"`).
+pub fn record_worker_acp_probe_failure(cli: &str) {
+    if let Some(metrics) = worker_acp_probe_metrics() {
+        metrics
+            .failures
+            .add(1, &[KeyValue::new("cli", cli.to_owned())]);
+    }
+}
+
+/// Update whether a Worker ACP capability probe target `cli` is currently in
+/// bounded retry exhaustion / cooldown (`1.0`) or active/recovered (`0.0`).
+pub fn set_worker_acp_probe_exhausted(cli: &str, exhausted: bool) {
+    let value = if exhausted { 1.0 } else { 0.0 };
+    worker_acp_exhausted_map()
+        .write()
+        .insert(cli.to_owned(), value);
+    let _ = worker_acp_probe_metrics();
+}
+
+/// Update the number of verified ACP capabilities published in the Worker's
+/// latest atomic observation batch.
+pub fn set_worker_acp_capabilities_published(count: u64) {
+    WORKER_ACP_CAPABILITIES_PUBLISHED.store(count, Ordering::Relaxed);
+    let _ = worker_acp_probe_metrics();
 }
 
 /// OpenTelemetry GenAI semantic-convention histogram boundaries for
@@ -577,8 +662,13 @@ pub fn init_meters(
     use opentelemetry_sdk::metrics::periodic_reader_with_async_runtime::PeriodicReader;
     use opentelemetry_sdk::runtime;
 
-    // Idempotent: `init()` may run more than once (e.g. under tests); install one
-    // provider only, and hand back the existing one on a repeat call.
+    // Idempotent & race-free: serialize first install so concurrent callers
+    // never overwrite `global::set_meter_provider` with a second provider whose
+    // registry diverges from `PROM_REGISTRY`.
+    if let Some(existing) = METER_PROVIDER.get() {
+        return Ok(existing.clone());
+    }
+    let _guard = INIT_METERS_GUARD.lock();
     if let Some(existing) = METER_PROVIDER.get() {
         return Ok(existing.clone());
     }
@@ -625,9 +715,12 @@ pub fn init_meters(
     }
 
     let provider = builder.build();
+    // Publish registry and global meter provider BEFORE setting METER_PROVIDER
+    // so any thread observing METER_PROVIDER.get().is_some() is guaranteed by
+    // OnceLock release/acquire ordering to see both installed.
+    let _ = PROM_REGISTRY.set(registry);
     global::set_meter_provider(provider.clone());
     let _ = METER_PROVIDER.set(provider.clone());
-    let _ = PROM_REGISTRY.set(registry);
     register_process_metrics();
     Ok(provider)
 }
@@ -901,6 +994,10 @@ mod meter_tests {
             Duration::from_millis(20_000),
         );
         record_worker_authority_loss("registry_rejected");
+        record_worker_acp_probe_failure("agy");
+        set_worker_acp_probe_exhausted("agy", true);
+        set_worker_acp_probe_exhausted("claude", false);
+        set_worker_acp_capabilities_published(2);
 
         let scrape = render_prometheus();
 
@@ -933,12 +1030,50 @@ mod meter_tests {
             "awaken_worker_authority_heartbeat_scheduling_lag",
             "awaken_worker_authority_proof_remaining",
             "awaken_worker_authority_loss_count",
+            "awaken_worker_acp_probe_failures_total",
+            "awaken_worker_acp_probe_exhausted",
+            "awaken_worker_acp_capabilities_published",
         ] {
             assert!(
                 scrape.contains(stem),
                 "instrument `{stem}` must appear in the scrape:\n{scrape}"
             );
         }
+
+        // Exact canonical Prometheus metric names & label wiring for Worker ACP probes
+        // (coordinated with PrometheusRules).
+        assert!(
+            scrape.lines().any(|line| {
+                line.starts_with("awaken_worker_acp_probe_failures_total{")
+                    && line.contains(r#"cli="agy""#)
+                    && line.trim_end().ends_with(" 1")
+            }),
+            "exact counter awaken_worker_acp_probe_failures_total{{cli=\"agy\"}} == 1 missing:\n{scrape}"
+        );
+        assert!(
+            scrape.lines().any(|line| {
+                line.starts_with("awaken_worker_acp_probe_exhausted{")
+                    && line.contains(r#"cli="agy""#)
+                    && line.trim_end().ends_with(" 1")
+            }),
+            "exact gauge awaken_worker_acp_probe_exhausted{{cli=\"agy\"}} == 1 missing:\n{scrape}"
+        );
+        assert!(
+            scrape.lines().any(|line| {
+                line.starts_with("awaken_worker_acp_probe_exhausted{")
+                    && line.contains(r#"cli="claude""#)
+                    && line.trim_end().ends_with(" 0")
+            }),
+            "exact gauge awaken_worker_acp_probe_exhausted{{cli=\"claude\"}} == 0 missing:\n{scrape}"
+        );
+        assert!(
+            scrape.lines().any(|line| {
+                line.starts_with("awaken_worker_acp_capabilities_published")
+                    && !line.starts_with('#')
+                    && line.trim_end().ends_with(" 2")
+            }),
+            "exact gauge awaken_worker_acp_capabilities_published == 2 missing:\n{scrape}"
+        );
 
         // Structure-only labels are carried through (model id + outcome), never content.
         assert!(

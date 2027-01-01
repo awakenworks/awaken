@@ -44,10 +44,49 @@ const PROBE_RECONCILER: &str = "SessionAcpCapabilityNegotiator::probe_scope";
 /// probe at its scope to reap.
 const PROBE_DISPOSE_BOUND: Duration = Duration::from_secs(10);
 
-/// Upper bound on retry scope generations per probe input in one Worker
-/// incarnation so a permanently broken CLI cannot exhaust bounded provider
-/// Create ledgers.
+/// Substring emitted when an ACP capability probe is paused in bounded
+/// cooldown or permanently exhausted across all bounded recovery epochs.
+pub const ACP_PROBE_RETRY_EXHAUSTED_MARKER: &str = "exceeded maximum bounded retry generations";
+
+/// Upper bound on retry scope generations per epoch per probe input so a
+/// permanently broken CLI cannot exhaust bounded provider Create ledgers.
 const MAX_PROBE_RETRY_GENERATIONS: u32 = 8;
+
+/// Upper bound on bounded cooldown recovery epochs (`0..=MAX_PROBE_RECOVERY_EPOCHS`)
+/// per Worker incarnation so total lifetime Create ledger entries remain strictly
+/// bounded while allowing automatic self-healing once transient faults clear.
+const MAX_PROBE_RECOVERY_EPOCHS: u32 = 64;
+
+/// Monotonic cooldown window after an epoch's `0..=MAX_PROBE_RETRY_GENERATIONS`
+/// slots are exhausted before opening the next recovery epoch (15 minutes).
+const PROBE_EXHAUSTION_COOLDOWN: Duration = Duration::from_secs(900);
+
+/// Monotonic elapsed-millisecond source used for bounded exhaustion cooldown
+/// windows. Production measures elapsed duration since [`awaken_time::mono::now`];
+/// tests inject a manual monotonic counter for instant deterministic BVA without
+/// wall-clock sleeps.
+trait ProbeMonotonicSource: Send + Sync {
+    fn elapsed_ms(&self) -> u64;
+}
+
+struct TokioMonoSource {
+    origin: awaken_time::mono::Instant,
+}
+
+impl Default for TokioMonoSource {
+    fn default() -> Self {
+        Self {
+            origin: awaken_time::mono::now(),
+        }
+    }
+}
+
+impl ProbeMonotonicSource for TokioMonoSource {
+    fn elapsed_ms(&self) -> u64 {
+        let elapsed = awaken_time::mono::now().saturating_duration_since(self.origin);
+        u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+    }
+}
 
 /// Invariant-preserving bounded retry generation (`0..=MAX_PROBE_RETRY_GENERATIONS`).
 /// Private field makes out-of-range generations unconstructable at compile time.
@@ -72,85 +111,277 @@ impl BoundedGeneration {
     }
 }
 
+/// Invariant-preserving bounded recovery cycle (`0..=MAX_PROBE_RECOVERY_EPOCHS`).
+/// Private field makes out-of-range recovery cycles unconstructable at compile time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct RecoveryCycle(u32);
+
+impl RecoveryCycle {
+    const ZERO: Self = Self(0);
+
+    #[must_use]
+    const fn raw(self) -> u32 {
+        self.0
+    }
+
+    #[must_use]
+    const fn next(self) -> Option<Self> {
+        if self.0 < MAX_PROBE_RECOVERY_EPOCHS {
+            Some(Self(self.0 + 1))
+        } else {
+            None
+        }
+    }
+}
+
+/// One unique `(epoch, generation)` Create slot in the one-shot scope space.
+/// Lexicographic ordering guarantees strict monotonicity across retirements
+/// and cooldown recoveries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ProbeSlot {
+    epoch: RecoveryCycle,
+    generation: BoundedGeneration,
+}
+
+impl ProbeSlot {
+    const ZERO: Self = Self {
+        epoch: RecoveryCycle::ZERO,
+        generation: BoundedGeneration::ZERO,
+    };
+
+    #[must_use]
+    const fn is_ge(self, other: Self) -> bool {
+        self.epoch.raw() > other.epoch.raw()
+            || (self.epoch.raw() == other.epoch.raw()
+                && self.generation.raw() >= other.generation.raw())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProbeGenerationState {
-    Active(BoundedGeneration),
+    Active(ProbeSlot),
+    /// Current epoch exhausted all `0..=MAX_PROBE_RETRY_GENERATIONS` slots;
+    /// waits in bounded monotonic cooldown until `now_ms >= ready_at_ms` AND no
+    /// stranded environment remains for the base scope before opening
+    /// `Active(ProbeSlot { epoch: next_epoch, generation: 0 })`.
+    Cooldown {
+        next_epoch: RecoveryCycle,
+        ready_at_ms: u64,
+    },
+    /// All `0..=MAX_PROBE_RECOVERY_EPOCHS` epochs consumed: permanently
+    /// absorbing for this Worker incarnation.
     Exhausted,
 }
 
 impl ProbeGenerationState {
-    /// Total state transition after a generation is provably disposed.
-    /// Never returns `Result`, so callers cannot swallow an exhaustion error.
+    /// Total state transition after a slot is provably disposed or failed
+    /// post-commit create. Never returns `Result`, so callers cannot swallow an
+    /// exhaustion or cooldown transition.
     #[must_use]
-    const fn retire(self, retired: BoundedGeneration) -> Self {
+    const fn retire(self, retired: ProbeSlot, now_ms: u64, cooldown_ms: u64) -> Self {
         match self {
             Self::Exhausted => Self::Exhausted,
+            Self::Cooldown {
+                next_epoch,
+                ready_at_ms,
+            } => Self::Cooldown {
+                next_epoch,
+                ready_at_ms,
+            },
             Self::Active(current) => {
-                let high = if current.raw() >= retired.raw() {
+                let high = if current.is_ge(retired) {
                     current
                 } else {
                     retired
                 };
-                match high.next() {
-                    Some(next) => Self::Active(next),
-                    None => Self::Exhausted,
+                match high.generation.next() {
+                    Some(next_gen) => Self::Active(ProbeSlot {
+                        epoch: high.epoch,
+                        generation: next_gen,
+                    }),
+                    None => match high.epoch.next() {
+                        Some(next_epoch) => Self::Cooldown {
+                            next_epoch,
+                            ready_at_ms: now_ms.saturating_add(cooldown_ms),
+                        },
+                        None => Self::Exhausted,
+                    },
                 }
             }
+        }
+    }
+
+    /// Resolve whether a `Cooldown` window may open its next recovery epoch.
+    /// Requires BOTH `now_ms >= ready_at_ms` AND no stranded environment for
+    /// this base scope; `Exhausted` remains permanently absorbing.
+    #[must_use]
+    const fn resolve_for_checkout(self, now_ms: u64, has_stranded_for_base_scope: bool) -> Self {
+        match self {
+            Self::Active(slot) => Self::Active(slot),
+            Self::Cooldown {
+                next_epoch,
+                ready_at_ms,
+            } => {
+                if now_ms >= ready_at_ms && !has_stranded_for_base_scope {
+                    Self::Active(ProbeSlot {
+                        epoch: next_epoch,
+                        generation: BoundedGeneration::ZERO,
+                    })
+                } else {
+                    Self::Cooldown {
+                        next_epoch,
+                        ready_at_ms,
+                    }
+                }
+            }
+            Self::Exhausted => Self::Exhausted,
         }
     }
 }
 
 const _: () = {
-    let mut state = ProbeGenerationState::Active(BoundedGeneration::ZERO);
-    let mut step = 0_u32;
-    while step <= MAX_PROBE_RETRY_GENERATIONS {
-        state = state.retire(BoundedGeneration(step));
-        step += 1;
+    let mut state = ProbeGenerationState::Active(ProbeSlot::ZERO);
+    let mut now_ms = 0_u64;
+    let cooldown_ms = 900_000_u64;
+    let mut cycle = 0_u32;
+    while cycle <= MAX_PROBE_RECOVERY_EPOCHS {
+        let mut generation = 0_u32;
+        while generation <= MAX_PROBE_RETRY_GENERATIONS {
+            let ProbeGenerationState::Active(slot) = state else {
+                panic!("expected Active slot during epoch walk");
+            };
+            assert!(slot.epoch.raw() == cycle);
+            assert!(slot.generation.raw() == generation);
+            state = state.retire(slot, now_ms, cooldown_ms);
+            generation += 1;
+        }
+        if cycle < MAX_PROBE_RECOVERY_EPOCHS {
+            let ProbeGenerationState::Cooldown {
+                next_epoch,
+                ready_at_ms,
+            } = state
+            else {
+                panic!("expected Cooldown after exhausting non-final epoch");
+            };
+            assert!(next_epoch.raw() == cycle + 1);
+            assert!(matches!(
+                state.resolve_for_checkout(ready_at_ms - 1, false),
+                ProbeGenerationState::Cooldown { .. }
+            ));
+            assert!(matches!(
+                state.resolve_for_checkout(ready_at_ms, true),
+                ProbeGenerationState::Cooldown { .. }
+            ));
+            now_ms = ready_at_ms;
+            state = state.resolve_for_checkout(now_ms, false);
+        } else {
+            assert!(matches!(state, ProbeGenerationState::Exhausted));
+            assert!(matches!(
+                state.resolve_for_checkout(u64::MAX, false),
+                ProbeGenerationState::Exhausted
+            ));
+        }
+        cycle += 1;
     }
-    assert!(matches!(state, ProbeGenerationState::Exhausted));
 };
 
 #[cfg(kani)]
 /// @obligation worker.acp_capability_is_detected_only_after_a_verified_handshake
 /// @kani profile=solver-kissat-v1 tier=nightly
 #[kani::proof]
-#[kani::unwind(12)]
+#[kani::unwind(16)]
 fn probe_broker_product_never_collides_on_oneshot_scope() {
     // Formal product-automaton verification of ProbeGenerationState × one-shot
-    // Create ledger slots (`0..=MAX_PROBE_RETRY_GENERATIONS`):
-    // Every provably disposed probe calls `retire`, so across ANY arbitrary
-    // sequence of probe outcomes (success, handshake failure, or timeout after
-    // disposal), no two Creates can ever reuse the same generation slot, and
-    // once `MAX_PROBE_RETRY_GENERATIONS + 1` slots are consumed, state is
-    // permanently `Exhausted`.
-    let mut used = [false; (MAX_PROBE_RETRY_GENERATIONS as usize) + 1];
-    let mut state = ProbeGenerationState::Active(BoundedGeneration::ZERO);
+    // Create ledger `(epoch, generation)` tuples:
+    // For ANY symbolic starting epoch `0..=MAX_PROBE_RECOVERY_EPOCHS` and ANY
+    // arbitrary sequence of probe outcomes, monotonic timestamps, cooldown
+    // durations, and strand observations:
+    //   1. Every checked-out `(epoch, generation)` slot is strictly greater in
+    //      lexicographic order than every previously used slot (zero collisions
+    //      across both generations and recovery epochs).
+    //   2. `Cooldown` never admits a Create while `now_ms < ready_at_ms` OR
+    //      while a stranded environment remains for the prior scope.
+    //   3. After `MAX_PROBE_RECOVERY_EPOCHS` is exhausted, `Exhausted` is
+    //      permanently absorbing regardless of clock advance or late retire.
+    let start_epoch_raw: u32 = kani::any();
+    kani::assume(start_epoch_raw <= MAX_PROBE_RECOVERY_EPOCHS);
+    let cooldown_ms: u64 = kani::any();
+    kani::assume(cooldown_ms > 0 && cooldown_ms <= 3_600_000);
+    let mut now_ms: u64 = kani::any();
+    kani::assume(now_ms <= u64::MAX - 10_000_000);
+
+    let start_slot = ProbeSlot {
+        epoch: RecoveryCycle(start_epoch_raw),
+        generation: BoundedGeneration::ZERO,
+    };
+    let mut state = ProbeGenerationState::Active(start_slot);
+    let mut last_used: Option<ProbeSlot> = None;
+
     let mut step = 0_usize;
-    while step <= (MAX_PROBE_RETRY_GENERATIONS as usize) + 2 {
-        match state {
-            ProbeGenerationState::Active(generation) => {
-                let slot = generation.raw() as usize;
-                assert!(slot <= MAX_PROBE_RETRY_GENERATIONS as usize);
+    while step < (MAX_PROBE_RETRY_GENERATIONS as usize) + 5 {
+        let delta: u64 = kani::any();
+        kani::assume(delta <= 1_800_000);
+        now_ms = now_ms.saturating_add(delta);
+        let has_stranded: bool = kani::any();
+
+        let prev_state = state;
+        state = state.resolve_for_checkout(now_ms, has_stranded);
+        if let ProbeGenerationState::Cooldown { ready_at_ms, .. } = prev_state {
+            if now_ms < ready_at_ms || has_stranded {
                 assert!(
-                    !used[slot],
-                    "one-shot broker Create slot must never be reused"
+                    matches!(state, ProbeGenerationState::Cooldown { .. }),
+                    "cooldown must not open next epoch early or while stranded"
                 );
-                used[slot] = true;
+            }
+        }
+
+        match state {
+            ProbeGenerationState::Active(slot) => {
+                assert!(slot.epoch.raw() <= MAX_PROBE_RECOVERY_EPOCHS);
+                assert!(slot.generation.raw() <= MAX_PROBE_RETRY_GENERATIONS);
+                if let Some(prev) = last_used {
+                    assert!(
+                        slot.epoch.raw() > prev.epoch.raw()
+                            || (slot.epoch.raw() == prev.epoch.raw()
+                                && slot.generation.raw() > prev.generation.raw()),
+                        "one-shot broker Create (epoch, generation) slot must strictly increase and never collide"
+                    );
+                }
+                last_used = Some(slot);
                 let disposed: bool = kani::any();
                 if disposed {
-                    state = state.retire(generation);
+                    state = state.retire(slot, now_ms, cooldown_ms);
                 } else {
-                    // Stranded (undisposed) probe: next probe must not silently
-                    // reuse the slot as a fresh Create before disposal proves it gone.
                     break;
                 }
             }
+            ProbeGenerationState::Cooldown { .. } => {
+                // Late retire during cooldown must not regress or clear cooldown.
+                let extra_gen: u32 = kani::any();
+                kani::assume(extra_gen <= MAX_PROBE_RETRY_GENERATIONS);
+                let late = ProbeSlot {
+                    epoch: RecoveryCycle(start_epoch_raw),
+                    generation: BoundedGeneration(extra_gen),
+                };
+                assert_eq!(state.retire(late, now_ms, cooldown_ms), state);
+            }
             ProbeGenerationState::Exhausted => {
-                // Exhausted is absorbing: retiring any generation stays Exhausted.
-                let extra: u32 = kani::any();
-                kani::assume(extra <= MAX_PROBE_RETRY_GENERATIONS);
-                state = state.retire(BoundedGeneration(extra));
-                assert!(matches!(state, ProbeGenerationState::Exhausted));
+                let extra_epoch: u32 = kani::any();
+                let extra_gen: u32 = kani::any();
+                kani::assume(extra_epoch <= MAX_PROBE_RECOVERY_EPOCHS);
+                kani::assume(extra_gen <= MAX_PROBE_RETRY_GENERATIONS);
+                let extra = ProbeSlot {
+                    epoch: RecoveryCycle(extra_epoch),
+                    generation: BoundedGeneration(extra_gen),
+                };
+                assert!(matches!(
+                    state.retire(extra, now_ms, cooldown_ms),
+                    ProbeGenerationState::Exhausted
+                ));
+                assert!(matches!(
+                    state.resolve_for_checkout(u64::MAX, false),
+                    ProbeGenerationState::Exhausted
+                ));
             }
         }
         step += 1;
@@ -164,7 +395,7 @@ fn probe_broker_product_never_collides_on_oneshot_scope() {
 #[must_use = "active probe ticket must be consumed by create or released"]
 struct ActiveProbeTicket {
     base_scope: String,
-    generation: BoundedGeneration,
+    slot: ProbeSlot,
     scope: String,
 }
 
@@ -173,8 +404,8 @@ impl ActiveProbeTicket {
         &self.base_scope
     }
 
-    fn generation(&self) -> BoundedGeneration {
-        self.generation
+    fn slot(&self) -> ProbeSlot {
+        self.slot
     }
 
     fn scope(&self) -> &str {
@@ -182,29 +413,41 @@ impl ActiveProbeTicket {
     }
 }
 
-/// Affine handle tying one realized probe environment to its exact generation
-/// until `dispose_within` either produces a [`DisposedProbeReceipt`] or retains
-/// it as a strand.
+/// Affine handle tying one realized probe environment to its exact slot until
+/// `dispose_within` either produces a [`DisposedProbeReceipt`] or retains it
+/// as a strand.
 #[must_use = "realized probe scope must be disposed"]
 struct RealizedProbeScope {
     base_scope: String,
-    generation: BoundedGeneration,
+    slot: ProbeSlot,
     scope: String,
 }
 
 /// Affine (non-`Clone`, non-`Copy`) proof that one probe environment was
 /// provably disposed. Must be consumed by [`StrandedProbeEnvironments::retire`]
-/// so neither success nor failure paths can forget to advance the generation.
+/// so neither success nor failure paths can forget to advance the slot.
 #[must_use = "disposed probe receipt must retire its generation"]
 struct DisposedProbeReceipt {
     base_scope: String,
-    generation: BoundedGeneration,
+    slot: ProbeSlot,
 }
 
-#[derive(Default)]
 pub(crate) struct StrandedProbeEnvironments {
     scopes: InvariantLock<Vec<StrandedProbe>>,
     generations: InvariantLock<std::collections::BTreeMap<String, ProbeGenerationState>>,
+    mono_source: Arc<dyn ProbeMonotonicSource>,
+    cooldown: Duration,
+}
+
+impl Default for StrandedProbeEnvironments {
+    fn default() -> Self {
+        Self {
+            scopes: InvariantLock::default(),
+            generations: InvariantLock::default(),
+            mono_source: Arc::new(TokioMonoSource::default()),
+            cooldown: PROBE_EXHAUSTION_COOLDOWN,
+        }
+    }
 }
 
 /// One scope this process believes still has an environment standing.
@@ -234,55 +477,149 @@ impl StrandedProbeEnvironments {
         }
     }
 
+    #[cfg(test)]
+    fn with_source_and_cooldown(
+        mono_source: Arc<dyn ProbeMonotonicSource>,
+        cooldown: Duration,
+    ) -> Self {
+        Self {
+            scopes: InvariantLock::default(),
+            generations: InvariantLock::default(),
+            mono_source,
+            cooldown,
+        }
+    }
+
+    fn cooldown_ms(&self) -> u64 {
+        u64::try_from(self.cooldown.as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn scope_belongs_to_base(scope: &str, base_scope: &str) -> bool {
+        scope == base_scope
+            || scope
+                .strip_prefix(base_scope)
+                .is_some_and(|rest| rest.starts_with('-'))
+    }
+
+    #[must_use]
+    fn has_stranded_for_base_scope(&self, base_scope: &str) -> bool {
+        self.lock().is_some_and(|scopes| {
+            scopes
+                .iter()
+                .any(|recorded| Self::scope_belongs_to_base(&recorded.scope, base_scope))
+        })
+    }
+
+    #[cfg(test)]
     fn current_generation_state(&self, base_scope: &str) -> ProbeGenerationState {
         self.generations
             .lock()
             .ok()
             .and_then(|map| map.get(base_scope).copied())
-            .unwrap_or(ProbeGenerationState::Active(BoundedGeneration::ZERO))
+            .unwrap_or(ProbeGenerationState::Active(ProbeSlot::ZERO))
     }
 
     #[cfg(test)]
     fn current_generation(&self, base_scope: &str) -> u32 {
         match self.current_generation_state(base_scope) {
-            ProbeGenerationState::Active(generation) => generation.raw(),
-            ProbeGenerationState::Exhausted => MAX_PROBE_RETRY_GENERATIONS.saturating_add(1),
+            ProbeGenerationState::Active(slot) => slot.generation.raw(),
+            ProbeGenerationState::Cooldown { .. } | ProbeGenerationState::Exhausted => {
+                MAX_PROBE_RETRY_GENERATIONS.saturating_add(1)
+            }
         }
+    }
+
+    fn cooldown_error(
+        base_scope: &str,
+        cooldown: Duration,
+        next_epoch: RecoveryCycle,
+    ) -> pc::SandboxError {
+        pc::SandboxError::backend(
+            "create ACP capability probe environment",
+            format!(
+                "probe `{base_scope}` {ACP_PROBE_RETRY_EXHAUSTED_MARKER} ({MAX_PROBE_RETRY_GENERATIONS}); \
+                 in cooldown ({}s) before recovery epoch {}",
+                cooldown.as_secs(),
+                next_epoch.raw()
+            ),
+        )
+    }
+
+    fn cooldown_stranded_error(base_scope: &str, next_epoch: RecoveryCycle) -> pc::SandboxError {
+        pc::SandboxError::backend(
+            "create ACP capability probe environment",
+            format!(
+                "probe `{base_scope}` {ACP_PROBE_RETRY_EXHAUSTED_MARKER} ({MAX_PROBE_RETRY_GENERATIONS}); \
+                 cooldown recovery epoch {} blocked by stranded environment",
+                next_epoch.raw()
+            ),
+        )
     }
 
     fn exhausted_error(base_scope: &str) -> pc::SandboxError {
         pc::SandboxError::backend(
             "create ACP capability probe environment",
             format!(
-                "probe `{base_scope}` exceeded maximum bounded retry generations ({MAX_PROBE_RETRY_GENERATIONS})"
+                "probe `{base_scope}` {ACP_PROBE_RETRY_EXHAUSTED_MARKER} ({MAX_PROBE_RETRY_GENERATIONS}) \
+                 across all {MAX_PROBE_RECOVERY_EPOCHS} recovery epochs"
             ),
         )
     }
 
-    /// Mint one non-`Clone` [`ActiveProbeTicket`] if `base_scope` is not
-    /// exhausted. Fails closed before any provider effect once `Exhausted`.
+    /// Mint one non-`Clone` [`ActiveProbeTicket`] if `base_scope` is active or
+    /// its bounded cooldown elapsed with no stranded environment. Fails closed
+    /// before any provider effect while in `Cooldown` or `Exhausted`.
     fn checkout(&self, base_scope: &str) -> Result<ActiveProbeTicket, pc::SandboxError> {
-        match self.current_generation_state(base_scope) {
-            ProbeGenerationState::Active(generation) => Ok(ActiveProbeTicket {
+        let now_ms = self.mono_source.elapsed_ms();
+        let has_stranded = self.has_stranded_for_base_scope(base_scope);
+        let state = if let Ok(mut map) = self.generations.lock() {
+            let current = map
+                .get(base_scope)
+                .copied()
+                .unwrap_or(ProbeGenerationState::Active(ProbeSlot::ZERO));
+            let resolved = current.resolve_for_checkout(now_ms, has_stranded);
+            if resolved != current {
+                map.insert(base_scope.to_owned(), resolved);
+            }
+            resolved
+        } else {
+            ProbeGenerationState::Active(ProbeSlot::ZERO)
+        };
+        match state {
+            ProbeGenerationState::Active(slot) => Ok(ActiveProbeTicket {
                 base_scope: base_scope.to_owned(),
-                generation,
-                scope: SessionAcpCapabilityNegotiator::probe_scope_for_generation(
+                slot,
+                scope: SessionAcpCapabilityNegotiator::probe_scope_for_slot(
                     base_scope,
-                    generation.raw(),
+                    slot.epoch.raw(),
+                    slot.generation.raw(),
                 ),
             }),
+            ProbeGenerationState::Cooldown {
+                next_epoch,
+                ready_at_ms,
+            } => {
+                if now_ms >= ready_at_ms && has_stranded {
+                    Err(Self::cooldown_stranded_error(base_scope, next_epoch))
+                } else {
+                    Err(Self::cooldown_error(base_scope, self.cooldown, next_epoch))
+                }
+            }
             ProbeGenerationState::Exhausted => Err(Self::exhausted_error(base_scope)),
         }
     }
 
     /// Consume a [`DisposedProbeReceipt`] and apply the total state transition
-    /// (`Active(g) -> Active(g+1)` or `Exhausted`). Cannot fail or be ignored.
+    /// (`Active(e, g) -> Active(e, g+1) | Cooldown(e+1) | Exhausted`). Cannot
+    /// fail or be ignored.
     fn retire(&self, receipt: DisposedProbeReceipt) {
+        let now_ms = self.mono_source.elapsed_ms();
+        let cooldown_ms = self.cooldown_ms();
         if let Ok(mut map) = self.generations.lock() {
             let entry = map
                 .entry(receipt.base_scope)
-                .or_insert(ProbeGenerationState::Active(BoundedGeneration::ZERO));
-            *entry = entry.retire(receipt.generation);
+                .or_insert(ProbeGenerationState::Active(ProbeSlot::ZERO));
+            *entry = entry.retire(receipt.slot, now_ms, cooldown_ms);
         }
     }
 
@@ -292,7 +629,7 @@ impl StrandedProbeEnvironments {
     fn retire_failed_create(&self, ticket: ActiveProbeTicket) {
         self.retire(DisposedProbeReceipt {
             base_scope: ticket.base_scope,
-            generation: ticket.generation,
+            slot: ticket.slot,
         });
     }
 
@@ -302,6 +639,13 @@ impl StrandedProbeEnvironments {
         base_scope: &str,
         disposed_generation: u32,
     ) -> Result<u32, pc::SandboxError> {
+        let current_epoch = match self.current_generation_state(base_scope) {
+            ProbeGenerationState::Active(slot) => slot.epoch,
+            ProbeGenerationState::Cooldown { next_epoch, .. } => {
+                return Err(Self::cooldown_error(base_scope, self.cooldown, next_epoch));
+            }
+            ProbeGenerationState::Exhausted => return Err(Self::exhausted_error(base_scope)),
+        };
         if disposed_generation > MAX_PROBE_RETRY_GENERATIONS {
             if let Ok(mut map) = self.generations.lock() {
                 map.insert(base_scope.to_owned(), ProbeGenerationState::Exhausted);
@@ -310,10 +654,16 @@ impl StrandedProbeEnvironments {
         }
         self.retire(DisposedProbeReceipt {
             base_scope: base_scope.to_owned(),
-            generation: BoundedGeneration(disposed_generation),
+            slot: ProbeSlot {
+                epoch: current_epoch,
+                generation: BoundedGeneration(disposed_generation),
+            },
         });
         match self.current_generation_state(base_scope) {
-            ProbeGenerationState::Active(generation) => Ok(generation.raw()),
+            ProbeGenerationState::Active(slot) => Ok(slot.generation.raw()),
+            ProbeGenerationState::Cooldown { next_epoch, .. } => {
+                Err(Self::cooldown_error(base_scope, self.cooldown, next_epoch))
+            }
             ProbeGenerationState::Exhausted => Err(Self::exhausted_error(base_scope)),
         }
     }
@@ -415,7 +765,7 @@ impl StrandedProbeEnvironments {
             .await?;
         Ok(DisposedProbeReceipt {
             base_scope: realized.base_scope,
-            generation: realized.generation,
+            slot: realized.slot,
         })
     }
 
@@ -444,7 +794,7 @@ impl StrandedProbeEnvironments {
             })?;
         Ok(Some(DisposedProbeReceipt {
             base_scope: ticket.base_scope().to_owned(),
-            generation: ticket.generation(),
+            slot: ticket.slot(),
         }))
     }
 
@@ -537,16 +887,51 @@ impl SessionAcpCapabilityNegotiator {
         format!("acp-capability-probe-{}", &hex[..32])
     }
 
-    /// Derive the physical scope for retry `generation` of `base_scope`.
-    /// Generation 0 preserves the exact canonical scope name; subsequent
-    /// generations after proved disposal receive a distinct, bounded DNS-safe
-    /// suffix so brokered single-create Kubernetes ledgers admit a fresh Pod.
+    /// Derive the physical scope for retry `generation` of `base_scope` in
+    /// epoch 0. Generation 0 preserves the exact canonical scope name;
+    /// subsequent generations after proved disposal receive a distinct, bounded
+    /// DNS-safe suffix so brokered single-create Kubernetes ledgers admit a
+    /// fresh Pod.
     #[must_use]
     pub(crate) fn probe_scope_for_generation(base_scope: &str, generation: u32) -> String {
         if generation == 0 {
             base_scope.to_owned()
         } else {
             format!("{base_scope}-r{generation}")
+        }
+    }
+
+    /// Derive the physical scope for `(epoch, generation)` of `base_scope`.
+    /// Epoch 0 preserves exact `{base_scope}` / `{base_scope}-r{generation}`;
+    /// recovery epochs `epoch > 0` append `-e{epoch}-r{generation}` (<= 60 chars,
+    /// strictly DNS-1123 safe and injective across all bounded slots).
+    #[must_use]
+    pub(crate) fn probe_scope_for_slot(base_scope: &str, epoch: u32, generation: u32) -> String {
+        if epoch == 0 {
+            Self::probe_scope_for_generation(base_scope, generation)
+        } else {
+            format!("{base_scope}-e{epoch}-r{generation}")
+        }
+    }
+}
+
+fn format_probe_exit_status(argv: &[String], status: &pc::ExitStatus) -> String {
+    let program = argv.first().map_or("agent", String::as_str);
+    match (status.code, status.signaled) {
+        (Some(127), _) => format!(
+            "process `{program}` exited with code 127; executable not found in sandbox image"
+        ),
+        (Some(126), _) => format!(
+            "process `{program}` exited with code 126; executable is not runnable in sandbox image"
+        ),
+        (Some(code), _) => {
+            format!("process `{program}` exited with code {code} before completing ACP handshake")
+        }
+        (None, true) => {
+            format!("process `{program}` terminated by signal before completing ACP handshake")
+        }
+        (None, false) => {
+            format!("process `{program}` exited without status before completing ACP handshake")
         }
     }
 }
@@ -595,7 +980,7 @@ impl AcpProbe {
         Ok((
             RealizedProbeScope {
                 base_scope: ticket.base_scope,
-                generation: ticket.generation,
+                slot: ticket.slot,
                 scope: ticket.scope,
             },
             environment,
@@ -675,15 +1060,42 @@ impl AcpProbe {
             })
             };
             drop(channel);
-            // A runtime signal is external I/O. If it stalls, proceeding to
-            // environment disposal is the only path that can still reap the
-            // container and release Worker capacity.
-            drop(
-                tokio::time::timeout(Duration::from_secs(2), process.signal(pc::Signal::Kill))
-                    .await,
-            );
-            drop(tokio::time::timeout(Duration::from_secs(2), process.wait()).await);
-            negotiated
+            // If the handshake failed before caller cancellation (for example,
+            // premature EOF "agent stream ended before turn end"), observe
+            // whether the child already exited BEFORE sending SIGKILL so we
+            // preserve its real exit status (e.g. 127 missing binary, 1 auth/init
+            // failure) instead of masking it with SIGKILL.
+            let premature_exit = if let Err(error) = &negotiated
+                && !response.is_closed()
+            {
+                if matches!(error, pc::SandboxError::Timeout(_)) {
+                    process.poll().await.ok().flatten()
+                } else {
+                    match tokio::time::timeout(Duration::from_millis(250), process.wait()).await {
+                        Ok(Ok(status)) => Some(status),
+                        _ => None,
+                    }
+                }
+            } else {
+                None
+            };
+            if premature_exit.is_none() {
+                // A runtime signal is external I/O. If it stalls, proceeding to
+                // environment disposal is the only path that can still reap the
+                // container and release Worker capacity.
+                drop(
+                    tokio::time::timeout(Duration::from_secs(2), process.signal(pc::Signal::Kill))
+                        .await,
+                );
+                drop(tokio::time::timeout(Duration::from_secs(2), process.wait()).await);
+            }
+            match (negotiated, premature_exit) {
+                (Err(error), Some(status)) => {
+                    let diagnostic = format_probe_exit_status(argv, &status);
+                    Err(error.map_detail(|detail| format!("{detail} ({diagnostic})")))
+                }
+                (other, _) => other,
+            }
         }
         .await;
         // A disposal that did not prove the environment gone is a strand this
