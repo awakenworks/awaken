@@ -42,14 +42,24 @@ use scheduler::{MAX_JITTER_BOUND_MS, execution_jitter_ms};
 const DEFAULT_SCHEDULED_LIMIT: usize = 1_000;
 const PENDING_RUN_LEASE_MS: u64 = 60_000;
 
-/// Active exclusive launch tenure held by one replica over one pending
-/// DeploymentRun, composed directly over `awaken_lease_contract::fence::Tenure`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Linear (move-only) exclusive launch tenure held by one replica over one
+/// pending DeploymentRun, composed directly over
+/// `awaken_lease_contract::fence::Tenure`.
+///
+/// Intentionally `!Clone`: every minted lease must be consumed either by a
+/// fenced terminal commit (`finish_run_leased`) or by an explicit lease
+/// release (`release_pending_run_lease`).
+#[must_use = "ActiveRunLease must be consumed by finish_run_leased or release_pending_run_lease"]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ActiveRunLease(Tenure<DeploymentRunScope>);
 
 impl ActiveRunLease {
     pub(crate) fn granted(run_id: &str, owner: String, epoch: Epoch) -> Self {
         Self(Tenure::granted(run_id.to_owned(), owner, epoch))
+    }
+
+    pub(crate) fn run_id(&self) -> &str {
+        self.0.subject()
     }
 
     pub(crate) fn owner(&self) -> &str {
@@ -59,6 +69,14 @@ impl ActiveRunLease {
     pub(crate) fn fencing_token(&self) -> Epoch {
         self.0.epoch()
     }
+}
+
+fn matches_active_lease(run: &DeploymentRunRecord, lease: &ActiveRunLease) -> bool {
+    run.session_id.is_none()
+        && run.error.is_none()
+        && run.launch_lease.as_ref().is_some_and(|active| {
+            active.owner == lease.owner() && active.fencing_token == lease.fencing_token()
+        })
 }
 
 fn timestamp(milliseconds: u64) -> String {
@@ -566,7 +584,6 @@ impl DeploymentApplication {
         let admission = self.refresh_executable_projections().await?;
         let run_id = format!("drun_{}", uuid::Uuid::new_v4().simple());
         let now = self.clock.now_ms();
-        let lease = ActiveRunLease::granted(&run_id, self.replica_id.clone(), Epoch::FIRST);
         let run = DeploymentRunRecord {
             created_at: timestamp(now),
             deployment_id: id.to_string(),
@@ -576,15 +593,16 @@ impl DeploymentApplication {
             session_id: None,
             error: None,
             launch_lease: Some(DeploymentRunLease {
-                owner: lease.owner().to_owned(),
+                owner: self.replica_id.clone(),
                 expires_at_ms: now.saturating_add(PENDING_RUN_LEASE_MS),
-                fencing_token: lease.fencing_token(),
+                fencing_token: Epoch::FIRST,
             }),
         };
         let launch = admission.enter(|| launch_for(&deployment, id, &run_id, &run.trigger));
         self.persist_run(&run_id, &run, None).await?;
         self.runs.lock()?.insert(run_id.clone(), run);
-        self.launch_run_leased(&run_id, launch, Some(lease)).await
+        let lease = ActiveRunLease::granted(&run_id, self.replica_id.clone(), Epoch::FIRST);
+        self.launch_run_leased(&run_id, launch, lease).await
     }
 
     pub async fn tick_and_launch(
@@ -670,13 +688,91 @@ impl DeploymentApplication {
         Ok(candidates.len())
     }
 
+    /// Test-only helper for legacy unit tests that intentionally exercise
+    /// unleased pending rows against `finish_failed_scheduled_run` CAS paths.
     #[cfg(test)]
-    async fn launch_run(
+    async fn launch_run_unleased(
         &self,
         run_id: &str,
         launch: DeploymentLaunch,
     ) -> Result<DeploymentRunView, DeploymentApplicationError> {
-        self.launch_run_leased(run_id, launch, None).await
+        let Some(launcher) = self.launcher.lock().clone() else {
+            return Err(DeploymentApplicationError::Unavailable(
+                "Deployment Session launcher is not configured".into(),
+            ));
+        };
+        let outcome = launcher.launch(launch).await;
+        match outcome {
+            DeploymentLaunchOutcome::Unavailable { message } => {
+                Err(DeploymentApplicationError::Unavailable(format!(
+                    "Deployment Session launch remains pending: {message}"
+                )))
+            }
+            terminal_outcome => self.finish_run_unleased(run_id, terminal_outcome).await,
+        }
+    }
+
+    #[cfg(test)]
+    async fn finish_run_unleased(
+        &self,
+        run_id: &str,
+        outcome: DeploymentLaunchOutcome,
+    ) -> Result<DeploymentRunView, DeploymentApplicationError> {
+        let (run, lifecycle) = self.prepare_terminal_run(run_id, outcome)?;
+        if matches!(run.trigger, DeploymentTrigger::Schedule { .. })
+            && let Some(error) = run
+                .error
+                .as_ref()
+                .and_then(DeploymentRunFailure::pause_error)
+        {
+            let mut deployment = self
+                .deployments
+                .lock()?
+                .get(&run.deployment_id)
+                .cloned()
+                .ok_or(DeploymentApplicationError::NotFound("deployment"))?;
+            deployment.status = DeploymentStatus::Paused;
+            deployment.paused_reason = Some(DeploymentPauseReason::Error { error });
+            deployment.updated_at = timestamp(self.clock.now_ms());
+            let expected_revision = deployment.revision;
+            deployment.revision = next_revision(expected_revision)?;
+            if let Some(repository) = &self.repository {
+                let pause_fact = lifecycle_fact(
+                    format!(
+                        "deployment:{}:deployment.paused:{}",
+                        run.deployment_id, deployment.revision
+                    ),
+                    &run.deployment_id,
+                    &run.workspace_id,
+                    "deployment.paused",
+                    self.clock.now_ms(),
+                );
+                apply_write_outcome(
+                    repository
+                        .finish_failed_scheduled_run(
+                            stored_run(run_id, &run)?,
+                            stored_deployment(&run.deployment_id, &deployment)?,
+                            expected_revision,
+                            lifecycle.expect("scheduled Run has a lifecycle fact"),
+                            pause_fact,
+                        )
+                        .await?,
+                    self.scheduled_limit,
+                )?;
+                self.notify_lifecycle();
+            }
+            let mut deployments = self.deployments.lock()?;
+            let mut runs = self.runs.lock()?;
+            deployments.insert(run.deployment_id.clone(), deployment);
+            runs.insert(run_id.to_string(), run.clone());
+        } else {
+            self.persist_run(run_id, &run, lifecycle).await?;
+            self.runs.lock()?.insert(run_id.to_string(), run.clone());
+        }
+        Ok(DeploymentRunView {
+            id: run_id.to_string(),
+            record: run,
+        })
     }
 
     pub(crate) async fn acquire_pending_run_lease(
@@ -686,6 +782,20 @@ impl DeploymentApplication {
     ) -> Result<Option<ActiveRunLease>, DeploymentApplicationError> {
         let lease_until_ms = now_ms.saturating_add(PENDING_RUN_LEASE_MS);
         if let Some(repository) = &self.repository {
+            // Never steal an in-flight lease that this replica itself still
+            // holds (for example, an active manual `run()` overlapping with a
+            // local scheduler tick).
+            if self
+                .runs
+                .lock()?
+                .get(run_id)
+                .and_then(|run| run.launch_lease.as_ref())
+                .is_some_and(|existing| {
+                    existing.owner == self.replica_id && existing.is_live_at(now_ms)
+                })
+            {
+                return Ok(None);
+            }
             match repository
                 .claim_pending_run_lease(run_id, &self.replica_id, now_ms, lease_until_ms)
                 .await?
@@ -717,7 +827,6 @@ impl DeploymentApplication {
                 return Ok(None);
             }
             if let Some(existing) = &run.launch_lease
-                && existing.owner != self.replica_id
                 && existing.is_live_at(now_ms)
             {
                 return Ok(None);
@@ -744,21 +853,22 @@ impl DeploymentApplication {
         }
     }
 
-    pub(crate) async fn release_pending_run_lease(&self, run_id: &str, lease: &ActiveRunLease) {
-        if let Ok(mut runs) = self.runs.lock()
-            && let Some(run) = runs.get_mut(run_id)
-            && run.session_id.is_none()
-            && run.error.is_none()
-            && run.launch_lease.as_ref().is_some_and(|active| {
-                active.owner == lease.owner() && active.fencing_token == lease.fencing_token()
-            })
-        {
-            run.launch_lease = None;
-        }
+    pub(crate) async fn release_pending_run_lease(&self, run_id: &str, lease: ActiveRunLease) {
+        let target_run_id = if lease.run_id() == run_id {
+            run_id
+        } else {
+            lease.run_id()
+        };
         if let Some(repository) = &self.repository {
             let _ = repository
-                .release_pending_run_lease(run_id, lease.owner(), lease.fencing_token())
+                .release_pending_run_lease(target_run_id, lease.owner(), lease.fencing_token())
                 .await;
+        }
+        if let Ok(mut runs) = self.runs.lock()
+            && let Some(run) = runs.get_mut(target_run_id)
+            && matches_active_lease(run, &lease)
+        {
+            run.launch_lease = None;
         }
     }
 
@@ -766,42 +876,59 @@ impl DeploymentApplication {
         &self,
         run_id: &str,
         launch: DeploymentLaunch,
-        lease: Option<ActiveRunLease>,
+        lease: ActiveRunLease,
     ) -> Result<DeploymentRunView, DeploymentApplicationError> {
         let Some(launcher) = self.launcher.lock().clone() else {
-            if let Some(active) = &lease {
-                self.release_pending_run_lease(run_id, active).await;
-            }
+            self.release_pending_run_lease(run_id, lease).await;
             return Err(DeploymentApplicationError::Unavailable(
                 "Deployment Session launcher is not configured".into(),
             ));
         };
         let outcome = launcher.launch(launch).await;
-        let DeploymentLaunchOutcome::Unavailable { message } = &outcome else {
-            let result = self
-                .finish_run_leased(run_id, outcome, lease.as_ref())
-                .await;
-            if let Err(DeploymentApplicationError::Conflict(_)) = &result
-                && let Some(active) = &lease
-            {
-                self.release_pending_run_lease(run_id, active).await;
+        match outcome {
+            DeploymentLaunchOutcome::Unavailable { message } => {
+                self.release_pending_run_lease(run_id, lease).await;
+                Err(DeploymentApplicationError::Unavailable(format!(
+                    "Deployment Session launch remains pending: {message}"
+                )))
             }
-            return result;
-        };
-        if let Some(active) = &lease {
-            self.release_pending_run_lease(run_id, active).await;
+            terminal_outcome => {
+                self.finish_run_leased(run_id, terminal_outcome, lease)
+                    .await
+            }
         }
-        Err(DeploymentApplicationError::Unavailable(format!(
-            "Deployment Session launch remains pending: {message}"
-        )))
     }
 
     pub(crate) async fn finish_run_leased(
         &self,
         run_id: &str,
         outcome: DeploymentLaunchOutcome,
-        lease: Option<&ActiveRunLease>,
+        lease: ActiveRunLease,
     ) -> Result<DeploymentRunView, DeploymentApplicationError> {
+        match self
+            .try_finish_run_with_lease(run_id, outcome, &lease)
+            .await
+        {
+            Ok(view) => {
+                drop(lease);
+                Ok(view)
+            }
+            Err(error) => {
+                // Consume and release our fenced lease (no-op if superseded by
+                // a peer takeover or terminal commit) so no Conflict/Unavailable
+                // error can leave a leaked active lease behind.
+                self.release_pending_run_lease(run_id, lease).await;
+                Err(error)
+            }
+        }
+    }
+
+    fn prepare_terminal_run(
+        &self,
+        run_id: &str,
+        outcome: DeploymentLaunchOutcome,
+    ) -> Result<(DeploymentRunRecord, Option<DeploymentLifecycleFact>), DeploymentApplicationError>
+    {
         let mut run = self
             .runs
             .lock()?
@@ -838,6 +965,21 @@ impl DeploymentApplication {
                 self.clock.now_ms(),
             )
         });
+        Ok((run, lifecycle))
+    }
+
+    async fn try_finish_run_with_lease(
+        &self,
+        run_id: &str,
+        outcome: DeploymentLaunchOutcome,
+        lease: &ActiveRunLease,
+    ) -> Result<DeploymentRunView, DeploymentApplicationError> {
+        if lease.run_id() != run_id {
+            return Err(DeploymentApplicationError::Conflict(
+                "DeploymentRun launch lease subject mismatch".into(),
+            ));
+        }
+        let (run, lifecycle) = self.prepare_terminal_run(run_id, outcome)?;
         if matches!(run.trigger, DeploymentTrigger::Schedule { .. })
             && let Some(error) = run
                 .error
@@ -860,6 +1002,20 @@ impl DeploymentApplication {
             // the next tick reuses this Run id instead of exposing a failed
             // Run while future scheduled fires remain active.
             if let Some(repository) = &self.repository {
+                // Fence against lease takeover before committing a scheduled
+                // failure/pause so a stalled owner cannot clobber a peer's
+                // active takeover or confuse local projections.
+                let durable_lease_matches = repository
+                    .deployment_runs()
+                    .await?
+                    .into_iter()
+                    .find(|view| view.id == run_id)
+                    .is_some_and(|view| matches_active_lease(&view.record, lease));
+                if !durable_lease_matches {
+                    return Err(DeploymentApplicationError::Conflict(
+                        "DeploymentRun launch lease lost before terminal failure commit".into(),
+                    ));
+                }
                 let pause_fact = lifecycle_fact(
                     format!(
                         "deployment:{}:deployment.paused:{}",
@@ -883,19 +1039,40 @@ impl DeploymentApplication {
                     self.scheduled_limit,
                 )?;
                 self.notify_lifecycle();
+                let mut deployments = self.deployments.lock()?;
+                let mut runs = self.runs.lock()?;
+                deployments.insert(run.deployment_id.clone(), deployment);
+                runs.insert(run_id.to_string(), run.clone());
+            } else {
+                let mut deployments = self.deployments.lock()?;
+                let mut runs = self.runs.lock()?;
+                let Some(existing_run) = runs.get(run_id) else {
+                    return Err(DeploymentApplicationError::NotFound("deployment_run"));
+                };
+                if !matches_active_lease(existing_run, lease) {
+                    return Err(DeploymentApplicationError::Conflict(
+                        "DeploymentRun launch lease lost before terminal failure commit".into(),
+                    ));
+                }
+                let Some(existing_deployment) = deployments.get(&run.deployment_id) else {
+                    return Err(DeploymentApplicationError::NotFound("deployment"));
+                };
+                if existing_deployment.revision != expected_revision {
+                    return Err(DeploymentApplicationError::Conflict(
+                        "Deployment changed concurrently; retry the command".into(),
+                    ));
+                }
+                deployments.insert(run.deployment_id.clone(), deployment);
+                runs.insert(run_id.to_string(), run.clone());
             }
-            self.runs.lock()?.insert(run_id.to_string(), run.clone());
-            self.deployments
-                .lock()?
-                .insert(run.deployment_id.clone(), deployment);
         } else {
-            if let (Some(repository), Some(active)) = (&self.repository, lease) {
+            if let Some(repository) = &self.repository {
                 let notify = lifecycle.is_some();
                 let outcome = repository
                     .finish_leased_deployment_run(
                         stored_run(run_id, &run)?,
-                        active.owner(),
-                        active.fencing_token(),
+                        lease.owner(),
+                        lease.fencing_token(),
                         lifecycle,
                     )
                     .await?;
@@ -903,10 +1080,19 @@ impl DeploymentApplication {
                 if notify {
                     self.notify_lifecycle();
                 }
+                self.runs.lock()?.insert(run_id.to_string(), run.clone());
             } else {
-                self.persist_run(run_id, &run, lifecycle).await?;
+                let mut runs = self.runs.lock()?;
+                let Some(existing_run) = runs.get(run_id) else {
+                    return Err(DeploymentApplicationError::NotFound("deployment_run"));
+                };
+                if !matches_active_lease(existing_run, lease) {
+                    return Err(DeploymentApplicationError::Conflict(
+                        "DeploymentRun launch lease lost before terminal commit".into(),
+                    ));
+                }
+                runs.insert(run_id.to_string(), run.clone());
             }
-            self.runs.lock()?.insert(run_id.to_string(), run.clone());
         }
         Ok(DeploymentRunView {
             id: run_id.to_string(),
@@ -1450,7 +1636,10 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poisoned| panic!("{poisoned}"))
                 .insert(run_id.into(), run);
-            let completed = application.launch_run(run_id, launch).await.unwrap();
+            let completed = application
+                .launch_run_unleased(run_id, launch)
+                .await
+                .unwrap();
             let current = application
                 .get("workspace-a", &deployment.id)
                 .await
@@ -1659,7 +1848,7 @@ mod tests {
         let launch = launch_for(&original, &deployment.id, run_id, &pending.trigger);
         assert!(
             matches!(
-                application.launch_run(run_id, launch).await,
+                application.launch_run_unleased(run_id, launch).await,
                 Err(DeploymentApplicationError::Conflict(_))
             ),
             "E1 stale CAS refuses both terminal writes"
@@ -2299,5 +2488,430 @@ mod tests {
             "takeover winner must remain durable truth after stale owner returns"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn transient_unavailable_releases_lease_while_inflight_manual_run_blocks_scheduler_tick()
+    {
+        // Cause/effect graph for linear lease ownership on manual runs:
+        // C1 manual `run()` is paused mid-launch holding epoch 1;
+        // C2 both the same replica and a peer replica run `tick_and_launch`
+        //    at the same wall-clock timestamp;
+        // C3 manual `run()` finishes with transient `Unavailable`.
+        // Effects:
+        // E1 C1+C2 -> neither same-replica nor peer scheduler tick double-launches;
+        // E2 C3 -> `release_pending_run_lease` consumes the linear lease and
+        //    clears `launch_lease` immediately in durable truth;
+        // E3 next `tick_and_launch` at the same timestamp immediately recovers
+        //    the pending run without waiting for `PENDING_RUN_LEASE_MS`.
+        struct UnavailableBarrierLauncher {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl DeploymentSessionLauncher for UnavailableBarrierLauncher {
+            async fn launch(&self, _request: DeploymentLaunch) -> DeploymentLaunchOutcome {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.entered.notify_one();
+                tokio::time::timeout(std::time::Duration::from_secs(5), self.release.notified())
+                    .await
+                    .expect("manual barrier launcher release signal within deadline");
+                DeploymentLaunchOutcome::Unavailable {
+                    message: "transient upstream outage".into(),
+                }
+            }
+        }
+
+        let unique = uuid::Uuid::new_v4();
+        let path = std::env::temp_dir().join(format!("deployment-manual-lease-{unique}.db"));
+        let repository = Arc::new(
+            awaken_session_store::SqliteManagedSessionRepository::open(&path.to_string_lossy())
+                .await
+                .unwrap(),
+        );
+        let primary = Arc::new(
+            DeploymentApplication::from_repository(repository.clone(), awaken_time::system_clock())
+                .await
+                .unwrap(),
+        );
+        let peer =
+            DeploymentApplication::from_repository(repository.clone(), awaken_time::system_clock())
+                .await
+                .unwrap();
+
+        let deployment = primary.create(command(false)).await.unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        primary.bind_launcher(Arc::new(UnavailableBarrierLauncher {
+            entered: entered.clone(),
+            release: release.clone(),
+            calls: calls.clone(),
+        }));
+        peer.bind_launcher(Arc::new(OutcomeLauncher {
+            outcome: DeploymentLaunchOutcome::Created {
+                session_id: "session-recovered-after-release".into(),
+            },
+            calls: calls.clone(),
+        }));
+
+        let primary_runner = primary.clone();
+        let deployment_id = deployment.id.clone();
+        let manual_task =
+            tokio::spawn(async move { primary_runner.run("workspace-a", &deployment_id).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .expect("manual run entered launcher within deadline");
+
+        // E1: While manual `run()` is in-flight, BOTH a same-replica tick and a
+        // peer-replica tick must observe the live lease and skip double-launch.
+        let now = now_ms();
+        assert!(
+            primary.tick_and_launch(now).await.unwrap().is_empty(),
+            "E1 same-replica scheduler tick must not double-launch an in-flight manual run"
+        );
+        assert!(
+            peer.tick_and_launch(now).await.unwrap().is_empty(),
+            "E1 peer-replica scheduler tick must not double-launch an in-flight manual run"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "E1 launcher invoked only once while manual run holds active lease"
+        );
+        let inflight_runs = peer.list_runs("workspace-a").await.unwrap();
+        assert_eq!(inflight_runs.len(), 1);
+        assert!(
+            inflight_runs[0].record.launch_lease.is_some(),
+            "E1 durable pending run holds active lease while manual run is in-flight"
+        );
+
+        // Release barrier -> manual run receives transient `Unavailable`.
+        release.notify_one();
+        assert!(
+            matches!(
+                manual_task.await.unwrap(),
+                Err(DeploymentApplicationError::Unavailable(_))
+            ),
+            "E2 manual run surfaces Unavailable"
+        );
+
+        // E2: Transient `Unavailable` immediately releases the durable lease.
+        let after_unavailable = peer.list_runs("workspace-a").await.unwrap();
+        assert_eq!(after_unavailable.len(), 1);
+        assert!(
+            after_unavailable[0].record.session_id.is_none()
+                && after_unavailable[0].record.error.is_none(),
+            "E2 run remains pending after transient Unavailable"
+        );
+        assert!(
+            after_unavailable[0].record.launch_lease.is_none(),
+            "E2 transient Unavailable must release launch_lease immediately"
+        );
+
+        // E3: Peer recovers immediately at the same timestamp without waiting
+        // for `PENDING_RUN_LEASE_MS`.
+        let recovered = peer.tick_and_launch(now).await.unwrap();
+        assert_eq!(recovered.len(), 1, "E3 immediate recovery on next tick");
+        assert_eq!(
+            recovered[0].record.session_id.as_deref(),
+            Some("session-recovered-after-release")
+        );
+        assert!(recovered[0].record.launch_lease.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn stalled_owner_cannot_overwrite_or_leak_lease_on_failed_scheduled_run_path() {
+        // Covers two safety properties of `finish_failed_scheduled_run` under
+        // linear `ActiveRunLease`:
+        // P1 Stalled owner takeover fence: left claims scheduled run at epoch 1
+        //    and stalls; after lease expiry, right takes over at epoch 2 and is
+        //    itself still mid-launch. Left then returns a persistent
+        //    `AgentArchivedError` (taking the `finish_failed_scheduled_run`
+        //    branch). Left must observe its lost lease, refuse to commit/pause,
+        //    preserve right's epoch-2 lease, and keep local projections clean;
+        //    right then commits `session-right-winner` cleanly.
+        // P2 Revision-CAS conflict lease release: when `finish_failed_scheduled_run`
+        //    hits a Deployment revision conflict while the caller still owns the
+        //    lease, `finish_run_leased` must release the lease immediately so
+        //    the next tick at the same timestamp recovers without waiting 60s.
+        struct ScriptedBarrierLauncher {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            outcome: DeploymentLaunchOutcome,
+        }
+
+        #[async_trait]
+        impl DeploymentSessionLauncher for ScriptedBarrierLauncher {
+            async fn launch(&self, _request: DeploymentLaunch) -> DeploymentLaunchOutcome {
+                self.entered.notify_one();
+                tokio::time::timeout(std::time::Duration::from_secs(5), self.release.notified())
+                    .await
+                    .expect("scripted barrier launcher release signal within deadline");
+                self.outcome.clone()
+            }
+        }
+
+        // --- Part P1: stalled owner returning persistent failure during active peer takeover ---
+        let unique = uuid::Uuid::new_v4();
+        let path = std::env::temp_dir().join(format!("deployment-stale-fail-{unique}.db"));
+        let repository = Arc::new(
+            awaken_session_store::SqliteManagedSessionRepository::open(&path.to_string_lossy())
+                .await
+                .unwrap(),
+        );
+        let setup =
+            DeploymentApplication::from_repository(repository.clone(), awaken_time::system_clock())
+                .await
+                .unwrap();
+        let deployment = setup.create(command(true)).await.unwrap();
+        let scheduled = 1_767_603_600_000_u64;
+        let mut record = setup
+            .get("workspace-a", &deployment.id)
+            .await
+            .unwrap()
+            .record;
+        let expected_revision = record.revision;
+        record.next_fire_ms = Some(scheduled);
+        record.revision = next_revision(expected_revision).unwrap();
+        repository
+            .write_deployment(
+                stored_deployment(&deployment.id, &record).unwrap(),
+                Some(expected_revision),
+                DEFAULT_SCHEDULED_LIMIT,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let left = Arc::new(
+            DeploymentApplication::from_repository(repository.clone(), awaken_time::system_clock())
+                .await
+                .unwrap(),
+        );
+        let right = Arc::new(
+            DeploymentApplication::from_repository(repository.clone(), awaken_time::system_clock())
+                .await
+                .unwrap(),
+        );
+        let left_entered = Arc::new(tokio::sync::Notify::new());
+        let left_release = Arc::new(tokio::sync::Notify::new());
+        left.bind_launcher(Arc::new(ScriptedBarrierLauncher {
+            entered: left_entered.clone(),
+            release: left_release.clone(),
+            outcome: DeploymentLaunchOutcome::Failed {
+                error: DeploymentRunFailure::AgentArchivedError {
+                    message: "stale owner persistent failure".into(),
+                },
+            },
+        }));
+        let right_entered = Arc::new(tokio::sync::Notify::new());
+        let right_release = Arc::new(tokio::sync::Notify::new());
+        right.bind_launcher(Arc::new(ScriptedBarrierLauncher {
+            entered: right_entered.clone(),
+            release: right_release.clone(),
+            outcome: DeploymentLaunchOutcome::Created {
+                session_id: "session-right-winner".into(),
+            },
+        }));
+
+        let due =
+            scheduled.saturating_add(execution_jitter_ms(&deployment.id, scheduled, 15 * 60_000));
+        let left_runner = left.clone();
+        let left_task = tokio::spawn(async move { left_runner.tick_and_launch(due).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), left_entered.notified())
+            .await
+            .expect("left entered launcher within deadline");
+
+        // Advance past lease expiry so right takes over at epoch 2 and pauses mid-launch.
+        let after_expiry = due.saturating_add(PENDING_RUN_LEASE_MS);
+        let right_runner = right.clone();
+        let right_task =
+            tokio::spawn(async move { right_runner.tick_and_launch(after_expiry).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), right_entered.notified())
+            .await
+            .expect("right takeover entered launcher within deadline");
+
+        // Release stalled left WHILE right is still in-flight (run still pending,
+        // Deployment revision unchanged). Left must NOT clobber right's epoch-2
+        // lease or auto-pause the Deployment.
+        left_release.notify_one();
+        let left_runs = left_task.await.unwrap().unwrap();
+        assert!(
+            left_runs.is_empty(),
+            "P1 stalled owner must not report a committed failed run"
+        );
+        assert_eq!(
+            setup
+                .get("workspace-a", &deployment.id)
+                .await
+                .unwrap()
+                .record
+                .status,
+            DeploymentStatus::Active,
+            "P1 stalled owner must not auto-pause Deployment after losing lease"
+        );
+
+        // Now let right finish cleanly.
+        right_release.notify_one();
+        let right_runs = right_task.await.unwrap().unwrap();
+        assert_eq!(right_runs.len(), 1, "P1 takeover owner commits cleanly");
+        assert_eq!(
+            right_runs[0].record.session_id.as_deref(),
+            Some("session-right-winner")
+        );
+        let left_view = left.list_runs("workspace-a").await.unwrap();
+        assert_eq!(left_view.len(), 1);
+        assert_eq!(
+            left_view[0].record.session_id.as_deref(),
+            Some("session-right-winner"),
+            "P1 stalled owner local projection converges to takeover truth"
+        );
+        assert_eq!(
+            left.get("workspace-a", &deployment.id)
+                .await
+                .unwrap()
+                .record
+                .status,
+            DeploymentStatus::Active,
+            "P1 Deployment remains active"
+        );
+
+        let _ = std::fs::remove_file(&path);
+
+        // --- Part P2: revision-CAS conflict during finish_failed_scheduled_run releases lease ---
+        let path2 = std::env::temp_dir().join(format!(
+            "deployment-rev-conflict-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let repository2 = Arc::new(
+            awaken_session_store::SqliteManagedSessionRepository::open(&path2.to_string_lossy())
+                .await
+                .unwrap(),
+        );
+        let setup2 = DeploymentApplication::from_repository(
+            repository2.clone(),
+            awaken_time::system_clock(),
+        )
+        .await
+        .unwrap();
+        let depl2 = setup2.create(command(true)).await.unwrap();
+        let scheduled2 = scheduled + 30 * 60_000;
+        let mut record2 = setup2.get("workspace-a", &depl2.id).await.unwrap().record;
+        let rev2 = record2.revision;
+        record2.next_fire_ms = Some(scheduled2);
+        record2.revision = next_revision(rev2).unwrap();
+        repository2
+            .write_deployment(
+                stored_deployment(&depl2.id, &record2).unwrap(),
+                Some(rev2),
+                DEFAULT_SCHEDULED_LIMIT,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let owner = Arc::new(
+            DeploymentApplication::from_repository(
+                repository2.clone(),
+                awaken_time::system_clock(),
+            )
+            .await
+            .unwrap(),
+        );
+        let p2_entered = Arc::new(tokio::sync::Notify::new());
+        let p2_release = Arc::new(tokio::sync::Notify::new());
+        let persistent_failure = DeploymentRunFailure::AgentArchivedError {
+            message: "subagent archived".into(),
+        };
+        owner.bind_launcher(Arc::new(ScriptedBarrierLauncher {
+            entered: p2_entered.clone(),
+            release: p2_release.clone(),
+            outcome: DeploymentLaunchOutcome::Failed {
+                error: persistent_failure.clone(),
+            },
+        }));
+
+        let due2 =
+            scheduled2.saturating_add(execution_jitter_ms(&depl2.id, scheduled2, 15 * 60_000));
+        let owner_runner = owner.clone();
+        let owner_task = tokio::spawn(async move { owner_runner.tick_and_launch(due2).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), p2_entered.notified())
+            .await
+            .expect("P2 owner entered launcher within deadline");
+
+        // Concurrently advance Deployment revision in the repository so
+        // `finish_failed_scheduled_run` hits a revision-CAS Conflict while
+        // `owner` still holds the active run lease.
+        let mut bumped = setup2.get("workspace-a", &depl2.id).await.unwrap().record;
+        let bumped_expected = bumped.revision;
+        bumped.name = "updated concurrently".into();
+        bumped.revision = next_revision(bumped_expected).unwrap();
+        assert_eq!(
+            repository2
+                .write_deployment(
+                    stored_deployment(&depl2.id, &bumped).unwrap(),
+                    Some(bumped_expected),
+                    DEFAULT_SCHEDULED_LIMIT,
+                    None,
+                )
+                .await
+                .unwrap(),
+            DeploymentWriteOutcome::Applied
+        );
+
+        p2_release.notify_one();
+        let conflict_runs = owner_task.await.unwrap().unwrap();
+        assert!(
+            conflict_runs.is_empty(),
+            "P2 revision-CAS conflict leaves run pending"
+        );
+        let pending_depl2 = setup2.list_runs("workspace-a").await.unwrap();
+        assert_eq!(pending_depl2.len(), 1);
+        assert!(
+            pending_depl2[0].record.error.is_none() && pending_depl2[0].record.session_id.is_none(),
+            "P2 run stays pending on revision-CAS conflict"
+        );
+        assert!(
+            pending_depl2[0].record.launch_lease.is_none(),
+            "P2 revision-CAS conflict must release launch_lease immediately (no 60s leak)"
+        );
+
+        // Next tick at the SAME timestamp immediately recovers and commits the
+        // failed run + auto-pause without waiting for lease expiry.
+        let recoverer = DeploymentApplication::from_repository(
+            repository2.clone(),
+            awaken_time::system_clock(),
+        )
+        .await
+        .unwrap();
+        recoverer.bind_launcher(Arc::new(OutcomeLauncher {
+            outcome: DeploymentLaunchOutcome::Failed {
+                error: persistent_failure.clone(),
+            },
+            calls: Arc::new(AtomicUsize::new(0)),
+        }));
+        let recovered = recoverer.tick_and_launch(due2).await.unwrap();
+        assert_eq!(
+            recovered.len(),
+            1,
+            "P2 immediate recovery at same timestamp after lease release"
+        );
+        assert_eq!(recovered[0].record.error, Some(persistent_failure));
+        assert!(recovered[0].record.launch_lease.is_none());
+        assert_eq!(
+            recoverer
+                .get("workspace-a", &depl2.id)
+                .await
+                .unwrap()
+                .record
+                .status,
+            DeploymentStatus::Paused
+        );
+        let _ = std::fs::remove_file(&path2);
     }
 }

@@ -98,7 +98,7 @@ impl DeploymentApplication {
             if run
                 .launch_lease
                 .as_ref()
-                .is_some_and(|lease| lease.owner != self.replica_id && lease.is_live_at(now_ms))
+                .is_some_and(|lease| lease.is_live_at(now_ms))
             {
                 continue;
             }
@@ -117,6 +117,69 @@ impl DeploymentApplication {
         Ok(pending)
     }
 
+    /// Atomically claim one scheduled occurrence in the durable repository
+    /// (when configured) and mint the linear [`ActiveRunLease`] for its initial
+    /// epoch only after the claim succeeds.
+    async fn claim_scheduled_run(
+        &self,
+        run_id: &str,
+        run: &DeploymentRunRecord,
+        deployment: &DeploymentRecord,
+        expected_revision: u64,
+    ) -> Result<Option<ActiveRunLease>, DeploymentApplicationError> {
+        let Some(lease) = &run.launch_lease else {
+            return Err(DeploymentApplicationError::Invalid(
+                "scheduled run candidate missing initial launch lease".into(),
+            ));
+        };
+        if let Some(repository) = &self.repository {
+            let DeploymentTrigger::Schedule { scheduled_at } = &run.trigger else {
+                return Err(DeploymentApplicationError::Invalid(
+                    "scheduler produced a non-scheduled run".into(),
+                ));
+            };
+            let claim_id = format!("{}:{scheduled_at}", run.deployment_id);
+            match repository
+                .claim_scheduled_run(
+                    &claim_id,
+                    expected_revision,
+                    stored_deployment(&run.deployment_id, deployment)?,
+                    stored_run(run_id, run)?,
+                    lifecycle_fact(
+                        format!("deployment_run:{run_id}:deployment_run.started"),
+                        run_id,
+                        &run.workspace_id,
+                        "deployment_run.started",
+                        self.clock.now_ms(),
+                    ),
+                )
+                .await?
+            {
+                ScheduledRunClaimOutcome::Claimed => {
+                    self.notify_lifecycle();
+                    // `tick` may calculate several overdue occurrences at
+                    // once. Publish only this transaction's committed
+                    // revision before launch so an auto-pause is fenced by
+                    // the database revision it actually follows.
+                    self.deployments
+                        .lock()?
+                        .insert(run.deployment_id.clone(), deployment.clone());
+                }
+                ScheduledRunClaimOutcome::AlreadyClaimed
+                | ScheduledRunClaimOutcome::StaleDeployment => {
+                    self.runs.lock()?.remove(run_id);
+                    self.refresh().await?;
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(ActiveRunLease::granted(
+            run_id,
+            lease.owner.clone(),
+            lease.fencing_token,
+        )))
+    }
+
     pub(super) async fn tick_and_launch_scheduled(
         &self,
         now: u64,
@@ -130,24 +193,34 @@ impl DeploymentApplication {
                 self.refresh().await?;
                 continue;
             };
-            if self
+            match self
                 .primary_agent_missing(&launch.workspace_id, &launch.agent.id)
-                .await?
+                .await
             {
-                let _ = self
-                    .finish_run_leased(
-                        &run_id,
-                        DeploymentLaunchOutcome::Failed {
-                            error: awaken_deployment_contract::DeploymentRunFailure::AgentArchivedError {
-                                message: "Deployment Agent was archived before launch".into(),
+                Ok(true) => {
+                    if let Err(DeploymentApplicationError::Conflict(_)) = self
+                        .finish_run_leased(
+                            &run_id,
+                            DeploymentLaunchOutcome::Failed {
+                                error: awaken_deployment_contract::DeploymentRunFailure::AgentArchivedError {
+                                    message: "Deployment Agent was archived before launch".into(),
+                                },
                             },
-                        },
-                        Some(&lease),
-                    )
-                    .await;
-                continue;
+                            lease,
+                        )
+                        .await
+                    {
+                        self.refresh().await?;
+                    }
+                    continue;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    self.release_pending_run_lease(&run_id, lease).await;
+                    return Err(error);
+                }
             }
-            match self.launch_run_leased(&run_id, launch, Some(lease)).await {
+            match self.launch_run_leased(&run_id, launch, lease).await {
                 Ok(view) => completed.push(view),
                 Err(DeploymentApplicationError::Unavailable(_)) => {}
                 Err(DeploymentApplicationError::Conflict(_)) => {
@@ -159,9 +232,6 @@ impl DeploymentApplication {
         let candidates = admission.enter(|| self.tick(now))?;
         completed.reserve(candidates.len());
         for (run_id, launch, run, deployment, expected_revision) in candidates {
-            let initial_lease = run.launch_lease.as_ref().map(|lease| {
-                ActiveRunLease::granted(&run_id, lease.owner.clone(), lease.fencing_token)
-            });
             if self
                 .primary_agent_missing(&launch.workspace_id, &launch.agent.id)
                 .await?
@@ -174,48 +244,13 @@ impl DeploymentApplication {
                     .await?;
                 continue;
             }
-            if let Some(repository) = &self.repository {
-                let DeploymentTrigger::Schedule { scheduled_at } = &run.trigger else {
-                    return Err(DeploymentApplicationError::Invalid(
-                        "scheduler produced a non-scheduled run".into(),
-                    ));
-                };
-                let claim_id = format!("{}:{scheduled_at}", run.deployment_id);
-                match repository
-                    .claim_scheduled_run(
-                        &claim_id,
-                        expected_revision,
-                        stored_deployment(&run.deployment_id, &deployment)?,
-                        stored_run(&run_id, &run)?,
-                        lifecycle_fact(
-                            format!("deployment_run:{run_id}:deployment_run.started"),
-                            &run_id,
-                            &run.workspace_id,
-                            "deployment_run.started",
-                            self.clock.now_ms(),
-                        ),
-                    )
-                    .await?
-                {
-                    ScheduledRunClaimOutcome::Claimed => {
-                        self.notify_lifecycle();
-                        // `tick` may calculate several overdue occurrences at
-                        // once. Publish only this transaction's committed
-                        // revision before launch so an auto-pause is fenced by
-                        // the database revision it actually follows.
-                        self.deployments
-                            .lock()?
-                            .insert(run.deployment_id.clone(), deployment.clone());
-                    }
-                    ScheduledRunClaimOutcome::AlreadyClaimed
-                    | ScheduledRunClaimOutcome::StaleDeployment => {
-                        self.runs.lock()?.remove(&run_id);
-                        self.refresh().await?;
-                        continue;
-                    }
-                }
-            }
-            match self.launch_run_leased(&run_id, launch, initial_lease).await {
+            let Some(lease) = self
+                .claim_scheduled_run(&run_id, &run, &deployment, expected_revision)
+                .await?
+            else {
+                continue;
+            };
+            match self.launch_run_leased(&run_id, launch, lease).await {
                 Ok(view) => completed.push(view),
                 // Isolate transient launcher unavailability so remaining due
                 // deployments in this tick still run and this pending record is
