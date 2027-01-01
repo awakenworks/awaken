@@ -158,6 +158,49 @@ fn expected_historical_directory_projection(
     Ok(expected)
 }
 
+/// Decode only the historical unfenced canonical Sandbox agent command (missing
+/// the `["/usr/bin/tini", "--"]` prefix) into the expected immutable projection
+/// for N-1 rolling upgrades. New creation never omits `tini`. Exact trailing
+/// executable, arguments, container order, and original realization digest
+/// still have to match byte-for-byte.
+fn expected_historical_unfenced_agent_command(
+    expected: &Pod,
+    observed: &Pod,
+) -> Result<Pod, RuntimeError> {
+    let Some(obs_spec) = observed.spec.as_ref() else {
+        return Ok(expected.clone());
+    };
+    let mut decoded = expected.clone();
+    let Some(dec_spec) = decoded.spec.as_mut() else {
+        return Ok(decoded);
+    };
+    let mut agent_is_legacy = false;
+
+    for (dec_container, obs_container) in dec_spec
+        .containers
+        .iter_mut()
+        .zip(obs_spec.containers.iter())
+    {
+        if dec_container.name != obs_container.name || dec_container.name != "agent" {
+            continue;
+        }
+        if let (Some(exp_cmd), Some(obs_cmd)) = (&dec_container.command, &obs_container.command)
+            && exp_cmd.len() > projection::TINI_PREFIX.len()
+            && exp_cmd[..projection::TINI_PREFIX.len()] == projection::TINI_PREFIX
+            && projection::uses_canonical_sandbox_bin(&exp_cmd[projection::TINI_PREFIX.len()..])
+            && obs_cmd.as_slice() == &exp_cmd[projection::TINI_PREFIX.len()..]
+        {
+            dec_container.command = Some(obs_cmd.clone());
+            agent_is_legacy = true;
+        }
+    }
+
+    if agent_is_legacy {
+        realization::stamp_pod_realization(&mut decoded)?;
+    }
+    Ok(decoded)
+}
+
 pub(super) fn verify_pod_projection(
     expected: &Pod,
     observed: &Pod,
@@ -165,6 +208,7 @@ pub(super) fn verify_pod_projection(
 ) -> Result<(), RuntimeError> {
     let expected = expected_historical_directory_projection(expected, observed)?;
     let expected = expected_historical_projection_gate(&expected, observed)?;
+    let expected = expected_historical_unfenced_agent_command(&expected, observed)?;
     let mut expected_spec = expected
         .spec
         .clone()

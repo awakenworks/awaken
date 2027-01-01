@@ -18,6 +18,7 @@ use tokio::sync::{Notify, Semaphore};
 
 use super::participants::tests::ClosedProjectedRequests;
 
+mod ephemeral_disposing;
 mod original_guard_succession;
 mod retained_plan;
 mod retained_source;

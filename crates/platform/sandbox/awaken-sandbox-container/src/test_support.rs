@@ -123,3 +123,11 @@ pub fn container_plan() -> crate::ContainerPlan {
         rootfs: crate::RootfsPlan::Image("img:latest".into()),
     }
 }
+
+/// Expose the canonical resident-Hand quiescence command to engine-crate
+/// contract tests (`test-support` feature only) so each engine's PID-1
+/// projection is checked directly against the real reaper script.
+#[must_use]
+pub fn resident_hand_quiescence_command(hand_bin: &str) -> pc::MaterializedCommand {
+    crate::exec_attempts::resident_hand_quiescence_command(hand_bin)
+}

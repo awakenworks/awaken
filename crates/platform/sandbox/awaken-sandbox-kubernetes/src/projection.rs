@@ -44,18 +44,63 @@ pub(super) fn projection_fence_value(effect_fence: &SandboxEffectFence) -> Strin
     hasher.finalize().to_hex().to_string()
 }
 
+/// Canonical in-image Sandbox executable whose official OCI image guarantees
+/// `/usr/bin/tini` alongside the binary.
+pub(super) const CANONICAL_SANDBOX_BIN: &str = "/usr/local/bin/awaken-sandbox";
+/// Canonical PID-1 reaper baked into the official Sandbox image.
+pub(super) const TINI_BIN: &str = "/usr/bin/tini";
+/// Exact `tini` prefix restoring the image ENTRYPOINT PID-1 reaper whenever
+/// Kubernetes overrides `spec.containers[0].command`.
+pub(super) const TINI_PREFIX: [&str; 2] = [TINI_BIN, "--"];
+
+/// Single predicate deciding whether `command` invokes the canonical Sandbox
+/// executable (whose image guarantees `/usr/bin/tini`). Shared across fenced
+/// (`gated_agent_command`) and unfenced (`unfenced_agent_command`) projections
+/// so the two paths can never diverge.
+pub(super) fn uses_canonical_sandbox_bin(command: &[String]) -> bool {
+    command
+        .first()
+        .is_some_and(|program| program == CANONICAL_SANDBOX_BIN)
+}
+
 fn agent_launch_tail(command: &[String]) -> &'static str {
     // The official Sandbox image already carries tini, but Kubernetes replaces
     // its ENTRYPOINT with this projection gate. Restore the same PID-1 reaper
     // for the canonical Sandbox role after the fence opens. Arbitrary fixture
     // commands retain their declared executable and need no image capability.
-    if command
-        .first()
-        .is_some_and(|program| program == "/usr/local/bin/awaken-sandbox")
-    {
+    if uses_canonical_sandbox_bin(command) {
         "exec /usr/bin/tini -- \"$@\""
     } else {
         "exec \"$@\""
+    }
+}
+
+/// Unfenced Kubernetes `agent` command (ephemeral/unattached Pods such as ACP
+/// capability probes, restored Pods, and direct `pod_for_plan`). Restores
+/// `["/usr/bin/tini", "--", ...]` for the canonical Sandbox executable so
+/// Kubernetes `spec.containers[0].command` never strips the image `ENTRYPOINT`
+/// and promotes `awaken-sandbox` to PID 1. Arbitrary fixture commands stay
+/// byte-for-byte unchanged, matching [`agent_launch_tail`].
+pub(super) fn unfenced_agent_command(command: &[String]) -> Vec<String> {
+    if uses_canonical_sandbox_bin(command) {
+        let mut wrapped = Vec::with_capacity(TINI_PREFIX.len() + command.len());
+        wrapped.extend(TINI_PREFIX.into_iter().map(String::from));
+        wrapped.extend(command.iter().cloned());
+        wrapped
+    } else {
+        command.to_vec()
+    }
+}
+
+/// Single source of truth for the Kubernetes `agent` container `command` across
+/// both effect-fenced and unfenced Pod projections.
+pub(super) fn agent_command(
+    command: &[String],
+    effect_fence: Option<&SandboxEffectFence>,
+) -> Vec<String> {
+    match effect_fence {
+        Some(effect_fence) => gated_agent_command(command, effect_fence),
+        None => unfenced_agent_command(command),
     }
 }
 
@@ -390,15 +435,23 @@ mod tests {
     #[test]
     fn agent_launch_tail_decision_table_is_total() {
         // Decision table for PID-1 tini restoration vs arbitrary fixture command:
+        let canonical = vec![CANONICAL_SANDBOX_BIN.into(), "hand".into()];
+        let expected_tail = format!("exec {} {} \"$@\"", TINI_PREFIX[0], TINI_PREFIX[1]);
+        assert_eq!(agent_launch_tail(&canonical), expected_tail);
         assert_eq!(
-            agent_launch_tail(&["/usr/local/bin/awaken-sandbox".into(), "hand".into()]),
-            "exec /usr/bin/tini -- \"$@\""
+            unfenced_agent_command(&canonical),
+            vec![
+                TINI_PREFIX[0].to_string(),
+                TINI_PREFIX[1].to_string(),
+                CANONICAL_SANDBOX_BIN.to_string(),
+                "hand".to_string(),
+            ]
         );
-        assert_eq!(
-            agent_launch_tail(&["/usr/bin/env".into(), "sh".into()]),
-            "exec \"$@\""
-        );
+        let fixture = vec!["/usr/bin/env".into(), "sh".into()];
+        assert_eq!(agent_launch_tail(&fixture), "exec \"$@\"");
+        assert_eq!(unfenced_agent_command(&fixture), fixture);
         assert_eq!(agent_launch_tail(&[]), "exec \"$@\"");
+        assert!(unfenced_agent_command(&[]).is_empty());
     }
 
     #[test]

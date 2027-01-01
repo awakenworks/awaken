@@ -366,16 +366,17 @@ pub(super) async fn observed_continuation_disposition_for_claim(
             return Ok(ContinuationObservationDisposition::Incompatible);
         }
     }
-    if !continuation_claim_observation_required(
+    let observed_claim = if continuation_claim_observation_required(
         runtime.continuation_volume.is_some(),
         expected_claim_uid.is_some(),
     ) {
-        return Ok(ContinuationObservationDisposition::Live);
-    }
-    let observed_claim = match runtime.persistent_volume_claims().get(&claim_name).await {
-        Ok(claim) => Some(claim),
-        Err(error) if api_not_found(&error) => None,
-        Err(error) => return Err(backend(error)),
+        match runtime.persistent_volume_claims().get(&claim_name).await {
+            Ok(claim) => Some(claim),
+            Err(error) if api_not_found(&error) => None,
+            Err(error) => return Err(backend(error)),
+        }
+    } else {
+        None
     };
     let cleanup_authorization = pod
         .map(continuation::observed_pod_cleanup_authorization)

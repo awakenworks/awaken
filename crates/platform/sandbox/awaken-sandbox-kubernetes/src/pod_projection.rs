@@ -624,10 +624,7 @@ pub(crate) fn build_pod_with_continuation(
             });
         }
 
-        let agent_command = effect_fence.map_or_else(
-            || plan.command.clone(),
-            |effect_fence| projection::gated_agent_command(&plan.command, effect_fence),
-        );
+        let agent_command = projection::agent_command(&plan.command, effect_fence);
         let mut containers = vec![Container {
             name: "agent".into(),
             image: Some(plan.image.clone()),
@@ -763,5 +760,334 @@ mod tests {
             .expect("K1 PVC mount");
         assert_eq!(mount.mount_path, "/workspace/.cache/build", "K1");
         assert_eq!(mount.read_only, Some(true), "K1/K2");
+    }
+
+    fn plan_with_command(command: Vec<String>) -> ContainerPlan {
+        ContainerPlan {
+            image: "sandbox:1".into(),
+            command,
+            env: Vec::new(),
+            control_services: Default::default(),
+            packages: Default::default(),
+            binds: Vec::new(),
+            outputs_volume: "/mnt/session/outputs".into(),
+            network: NetworkMode::Open,
+            egress_identity: Default::default(),
+            requests: pc::ResourceRequests::default(),
+            limits: pc::ResourceLimits::default(),
+            filesystem_continuity: pc::FilesystemContinuity::Ephemeral,
+            memory_mounts: Vec::new(),
+            rootfs: RootfsPlan::Image("sandbox:1".into()),
+        }
+    }
+
+    #[test]
+    fn agent_command_projection_decision_table_unifies_fenced_and_unfenced_tini_contract() {
+        /* Exhaustive 2 x 6 decision table:
+         *   effect_fence in {None, Some}
+         *   x command in {
+         *       C1: canonical resident Hand (--listen 127.0.0.1:7777),
+         *       C2: canonical resident Hand (--unix /rv/hand.sock),
+         *       C3: non-canonical fixture (sleep 30),
+         *       C4: non-canonical keepalive (/bin/sh -c ...),
+         *       C5: already tini-prefixed command (idempotency guard: no double-wrap),
+         *       C6: empty command [],
+         *     }
+         * Effects:
+         *   E1: effect_fence=None + canonical => ["/usr/bin/tini", "--", command...]
+         *   E2: effect_fence=None + non-canonical/empty => command unchanged
+         *   E3: effect_fence=Some + canonical => projection-gate ending with `exec /usr/bin/tini -- "$@"` + command
+         *   E4: effect_fence=Some + non-canonical/empty => projection-gate ending with `exec "$@"` + command
+         */
+        let fence =
+            SandboxEffectFence::new("op-dt", "owner-dt", "rt-dt", 1, u64::MAX).expect("fence");
+        let expected_hash = projection::projection_fence_value(&fence);
+        let hand_listen = vec![
+            "/usr/local/bin/awaken-sandbox".to_string(),
+            "hand".to_string(),
+            "--listen".to_string(),
+            "127.0.0.1:7777".to_string(),
+        ];
+        let hand_unix = vec![
+            "/usr/local/bin/awaken-sandbox".to_string(),
+            "hand".to_string(),
+            "--unix".to_string(),
+            "/rv/hand.sock".to_string(),
+        ];
+        let fixture = vec!["sleep".to_string(), "30".to_string()];
+        let keepalive = awaken_sandbox_container::engine::environment_keepalive_command();
+        let already_tini = vec![
+            "/usr/bin/tini".to_string(),
+            "--".to_string(),
+            "/usr/local/bin/awaken-sandbox".to_string(),
+            "hand".to_string(),
+            "--listen".to_string(),
+            "127.0.0.1:7777".to_string(),
+        ];
+        let empty: Vec<String> = Vec::new();
+
+        let cases: [(&str, &Vec<String>, bool); 6] = [
+            ("C1_canonical_listen", &hand_listen, true),
+            ("C2_canonical_unix", &hand_unix, true),
+            ("C3_fixture", &fixture, false),
+            ("C4_keepalive", &keepalive, false),
+            ("C5_already_tini", &already_tini, false),
+            ("C6_empty", &empty, false),
+        ];
+
+        for (label, command, is_canonical) in cases {
+            let plan = plan_with_command(command.clone());
+
+            // Unfenced path: build_pod_with_continuation(..., None, ...) AND public pod_for_plan
+            let unfenced_pod = build_pod_with_continuation(
+                "unfenced-dt",
+                &plan,
+                &None,
+                None,
+                &[],
+                None,
+                None,
+                None,
+                None,
+            );
+            let unfenced_cmd = unfenced_pod.spec.as_ref().expect("spec").containers[0]
+                .command
+                .as_ref()
+                .expect("agent command");
+            let public_pod = pod_for_plan("unfenced-dt", &plan);
+            assert_eq!(
+                public_pod.spec.as_ref().unwrap().containers[0]
+                    .command
+                    .as_ref(),
+                Some(unfenced_cmd),
+                "{label}: pod_for_plan must match build_pod_with_continuation"
+            );
+            if is_canonical {
+                let mut expected = vec!["/usr/bin/tini".to_string(), "--".to_string()];
+                expected.extend(command.iter().cloned());
+                assert_eq!(unfenced_cmd, &expected, "{label}/E1 unfenced canonical");
+            } else {
+                assert_eq!(unfenced_cmd, command, "{label}/E2 unfenced non-canonical");
+            }
+
+            // Fenced path: build_pod_with_continuation(..., Some(&fence), ...)
+            let fenced_pod = build_pod_with_continuation(
+                "fenced-dt",
+                &plan,
+                &None,
+                None,
+                &[],
+                None,
+                Some(&fence),
+                None,
+                None,
+            );
+            let fenced_cmd = fenced_pod.spec.as_ref().expect("spec").containers[0]
+                .command
+                .as_ref()
+                .expect("agent command");
+            assert_eq!(fenced_cmd[0..2], ["/bin/sh", "-ec"], "{label} gate shell");
+            assert_eq!(
+                fenced_cmd[3], "awaken-projection-gate",
+                "{label} gate argv0"
+            );
+            assert_eq!(fenced_cmd[4], expected_hash, "{label} gate fence hash");
+            assert_eq!(
+                &fenced_cmd[5..],
+                command.as_slice(),
+                "{label} trailing argv"
+            );
+            if is_canonical {
+                assert!(
+                    fenced_cmd[2].ends_with("shift; exec /usr/bin/tini -- \"$@\""),
+                    "{label}/E3 fenced canonical must exec tini"
+                );
+            } else {
+                assert!(
+                    fenced_cmd[2].ends_with("shift; exec \"$@\""),
+                    "{label}/E4 fenced non-canonical must not inject tini"
+                );
+                assert!(
+                    !fenced_cmd[2].contains("/usr/bin/tini"),
+                    "{label}/E4 fenced non-canonical must not reference tini"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unfenced_pod_projection_satisfies_resident_hand_quiescence_pid1_contract() {
+        /* Cross-crate contract proof:
+         * Feeds the EXACT `spec.containers[0].command` emitted by `pod_projection`
+         * (for both `--listen` and `--unix`, across `build_pod_with_continuation`,
+         * `pod_for_plan`, `pod_for_plan_with_control_forwarder`, and `K8sRuntime::pod`)
+         * directly into the real `/proc/1/exe` + `/proc/1/cmdline` validation block
+         * extracted from `awaken_sandbox_container::exec_attempts::resident_hand_quiescence_command`.
+         *
+         * Also executes the historical buggy unfenced argv (without `/usr/bin/tini --`)
+         * against the exact same script to prove it reproduces `exit 125`.
+         */
+        let quiesce = awaken_sandbox_container::test_support::resident_hand_quiescence_command(
+            "/usr/local/bin/awaken-sandbox",
+        );
+        assert_eq!(quiesce.argv[0..2], ["sh", "-ec"]);
+        assert_eq!(quiesce.argv[3], "awaken-resident-quiescence");
+        assert_eq!(quiesce.argv[4], "/usr/local/bin/awaken-sandbox");
+
+        let full_script = &quiesce.argv[2];
+        let start = full_script
+            .find("hand_bin=$1\n")
+            .expect("quiescence script binds hand_bin=$1");
+        let end = full_script
+            .find("\npid=1; read_identity || exit 125; init_start=$current_start")
+            .expect("quiescence script validates PID 1 before reading init_start");
+        let pid1_preamble = &full_script[start..end];
+        let adapted = format!(
+            "{}\nprintf '%s|%s' \"$expected_mode\" \"$expected_endpoint\"",
+            pid1_preamble
+                .replace("$(readlink /proc/1/exe)", "\"$MOCK_INIT_EXE\"")
+                .replace("/proc/1/cmdline", "\"$MOCK_CMDLINE\"")
+        );
+
+        let run_pid1_check = |pid1_argv: &[String]| -> (Option<i32>, String) {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let cmdline_path = tmp.path().join("cmdline");
+            let mut raw = Vec::new();
+            for arg in pid1_argv {
+                raw.extend_from_slice(arg.as_bytes());
+                raw.push(0);
+            }
+            std::fs::write(&cmdline_path, raw).expect("write mock cmdline");
+            let out = std::process::Command::new(&quiesce.argv[0])
+                .args(["-ec", &adapted, &quiesce.argv[3], &quiesce.argv[4]])
+                .env(
+                    "MOCK_INIT_EXE",
+                    pid1_argv.first().map_or("", String::as_str),
+                )
+                .env("MOCK_CMDLINE", &cmdline_path)
+                .output()
+                .expect("execute quiescence PID-1 contract check");
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+            )
+        };
+
+        let fence =
+            SandboxEffectFence::new("op-contract", "owner-c", "rt-c", 2, u64::MAX).expect("fence");
+        let runtime = crate::K8sRuntime::for_test("127.0.0.1:1".parse().unwrap());
+        let forwarder = K8sSandboxControlForwarder::new(
+            format!("registry.test/awaken-sandbox@sha256:{}", "a".repeat(64)),
+            "/usr/local/bin/awaken-sandbox",
+            DEFAULT_REPOSITORY_GIT_CONTROL_PORT,
+        )
+        .unwrap();
+
+        for (mode, endpoint) in [("--listen", "127.0.0.1:7777"), ("--unix", "/rv/hand.sock")] {
+            let raw_hand_cmd = vec![
+                "/usr/local/bin/awaken-sandbox".to_string(),
+                "hand".to_string(),
+                mode.to_string(),
+                endpoint.to_string(),
+            ];
+            let plan = plan_with_command(raw_hand_cmd.clone());
+
+            // Every unfenced Pod projection entry point must emit the exact 6-arg tini shape.
+            let unfenced_pod = pod_for_plan("probe-pod", &plan);
+            let runtime_pod = runtime.pod("restore-pod", &plan);
+            let mut control_plan = plan.clone();
+            control_plan
+                .control_services
+                .insert(SandboxControlServiceKind::RepositoryGitCredential);
+            let control_pod =
+                pod_for_plan_with_control_forwarder("control-pod", &control_plan, &forwarder);
+
+            for (source, pod) in [
+                ("pod_for_plan", &unfenced_pod),
+                ("K8sRuntime::pod", &runtime_pod),
+                ("pod_for_plan_with_control_forwarder", &control_pod),
+            ] {
+                let cmd = pod.spec.as_ref().unwrap().containers[0]
+                    .command
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(cmd.len(), 6, "{source} ({mode}) must emit 6 argv elements");
+                assert_eq!(cmd[0], "/usr/bin/tini", "{source} ({mode}) $1");
+                assert_eq!(cmd[1], "--", "{source} ({mode}) $2");
+                assert_eq!(
+                    cmd[2], "/usr/local/bin/awaken-sandbox",
+                    "{source} ({mode}) $3"
+                );
+                assert_eq!(cmd[3], "hand", "{source} ({mode}) $4");
+                assert_eq!(cmd[4], mode, "{source} ({mode}) $5");
+                assert_eq!(cmd[5], endpoint, "{source} ({mode}) $6");
+
+                let (code, stdout) = run_pid1_check(cmd);
+                assert_eq!(
+                    code,
+                    Some(0),
+                    "{source} ({mode}) must satisfy resident_hand_quiescence_command PID-1 check"
+                );
+                assert_eq!(stdout, format!("{mode}|{endpoint}"), "{source} ({mode})");
+            }
+
+            // Parity check: fenced projection after gate `exec /usr/bin/tini -- "$@"` yields
+            // the IDENTICAL 6-element PID-1 argv as unfenced projection.
+            let fenced_pod = build_pod_with_continuation(
+                "fenced-pod",
+                &plan,
+                &None,
+                None,
+                &[],
+                None,
+                Some(&fence),
+                None,
+                None,
+            );
+            let fenced_cmd = fenced_pod.spec.as_ref().unwrap().containers[0]
+                .command
+                .as_ref()
+                .unwrap();
+            assert!(fenced_cmd[2].ends_with("shift; exec /usr/bin/tini -- \"$@\""));
+            let mut post_exec_pid1 = vec!["/usr/bin/tini".to_string(), "--".to_string()];
+            post_exec_pid1.extend(fenced_cmd[5..].iter().cloned());
+            assert_eq!(
+                &post_exec_pid1,
+                unfenced_pod.spec.as_ref().unwrap().containers[0]
+                    .command
+                    .as_ref()
+                    .unwrap(),
+                "({mode}) fenced post-exec PID-1 argv and unfenced PID-1 argv must be identical"
+            );
+            let (fenced_code, fenced_out) = run_pid1_check(&post_exec_pid1);
+            assert_eq!(fenced_code, Some(0), "({mode}) fenced post-exec PID-1");
+            assert_eq!(fenced_out, format!("{mode}|{endpoint}"));
+
+            // Negative witness: legacy buggy unfenced command WITHOUT `/usr/bin/tini --`
+            // fails the exact same script with exit 125.
+            let (legacy_code, _) = run_pid1_check(&raw_hand_cmd);
+            assert_eq!(
+                legacy_code,
+                Some(125),
+                "({mode}) bare awaken-sandbox as PID 1 must fail quiescence with exit 125"
+            );
+        }
+
+        // Negative controls for invalid mode & non-canonical fixture under the quiescence contract
+        let (bad_mode_code, _) = run_pid1_check(&[
+            "/usr/bin/tini".into(),
+            "--".into(),
+            "/usr/local/bin/awaken-sandbox".into(),
+            "hand".into(),
+            "--stdio".into(),
+            "-".into(),
+        ]);
+        assert_eq!(
+            bad_mode_code,
+            Some(125),
+            "non-listen/unix mode must exit 125"
+        );
+        let (fixture_code, _) = run_pid1_check(&["sleep".into(), "30".into()]);
+        assert_eq!(fixture_code, Some(125), "fixture command must exit 125");
     }
 }

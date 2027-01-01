@@ -606,6 +606,268 @@ async fn historical_unbounded_projection_gate_keeps_exact_fence_and_digest() {
     );
 }
 
+#[tokio::test]
+async fn historical_unfenced_canonical_agent_command_keeps_exact_args_and_digest() {
+    // Rolling-upgrade N-1 decision table for unfenced canonical Sandbox Pods:
+    // U1 current unfenced canonical Pod carries `["/usr/bin/tini", "--", "/usr/local/bin/awaken-sandbox", ...]`
+    //    and verifies cleanly against itself across `--listen` and `--unix` modes;
+    // U2 exact N-1 legacy unfenced canonical Pod (omitting ONLY `["/usr/bin/tini", "--"]`,
+    //    keeping exact trailing command and its original realization digest) verifies cleanly,
+    //    including compound N-2+N-1 (`continuation-init` + legacy unfenced canonical command);
+    // U3 every tampered executable, altered subcommand/flag/endpoint, extra/missing arg,
+    //    wrong init prefix, copied/foreign/missing digest, reordered container, sidecar drift,
+    //    fenced-expected downgrade, or non-canonical Pod injecting/dropping tini FAILS CLOSED.
+    for (mode, endpoint) in [("--listen", "127.0.0.1:7777"), ("--unix", "/rv/hand.sock")] {
+        let canonical_cmd = vec![
+            "/usr/local/bin/awaken-sandbox".to_string(),
+            "hand".to_string(),
+            mode.to_string(),
+            endpoint.to_string(),
+        ];
+        let mut plan = crate::tests::plan_with_memory(Vec::new());
+        plan.command = canonical_cmd.clone();
+
+        let mut current = crate::pod_projection::build_pod_with_continuation(
+            "historical-unfenced",
+            &plan,
+            &None,
+            None,
+            &[],
+            Some("awc-unfenced"),
+            None,
+            None,
+            None,
+        );
+        realization::stamp_pod_realization(&mut current).unwrap();
+        let expected_cmd: Vec<String> = ["/usr/bin/tini", "--"]
+            .into_iter()
+            .map(String::from)
+            .chain(canonical_cmd.iter().cloned())
+            .collect();
+        assert_eq!(
+            current.spec.as_ref().unwrap().containers[0]
+                .command
+                .as_ref(),
+            Some(&expected_cmd),
+            "U1 ({mode}) current unfenced canonical Pod must carry tini prefix"
+        );
+        assert!(
+            verify_pod_projection(&current, &current, None).is_ok(),
+            "U1 ({mode}) current unfenced Pod verifies against itself"
+        );
+
+        let mut historical = current.clone();
+        historical.spec.as_mut().unwrap().containers[0].command = Some(canonical_cmd.clone());
+        realization::stamp_pod_realization(&mut historical).unwrap();
+        assert!(
+            verify_pod_projection(&current, &historical, None).is_ok(),
+            "U2 ({mode}) exact N-1 legacy unfenced canonical Pod must verify cleanly"
+        );
+
+        // Compound N-2 + N-1: historical continuation-init + historical unfenced canonical command
+        let mut compound = historical.clone();
+        let agent_clone = compound.spec.as_ref().unwrap().containers[0].clone();
+        compound.spec.as_mut().unwrap().init_containers = Some(vec![Container {
+            name: "continuation-init".into(),
+            image: agent_clone.image.clone(),
+            command: Some(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "mkdir -p /state/root-0 /state/root-1 /state/root-2".into(),
+            ]),
+            volume_mounts: Some(vec![VolumeMount {
+                name: "continuation-state".into(),
+                mount_path: "/state".into(),
+                ..Default::default()
+            }]),
+            security_context: agent_clone.security_context.clone(),
+            ..Default::default()
+        }]);
+        realization::stamp_pod_realization(&mut compound).unwrap();
+        assert!(
+            verify_pod_projection(&current, &compound, None).is_ok(),
+            "U2 ({mode}) compound N-2 continuation-init + N-1 legacy unfenced Pod must verify"
+        );
+
+        // U3 negative controls against `current`
+        for cause in [
+            "tampered_executable",
+            "tampered_subcommand",
+            "tampered_mode",
+            "tampered_endpoint",
+            "extra_arg",
+            "missing_arg",
+            "wrong_init_prefix",
+            "copied_current_digest_on_legacy",
+            "copied_legacy_digest_on_current",
+            "missing_digest",
+            "swapped_container_order",
+            "tampered_sidecar_command",
+        ] {
+            let mut changed = if cause == "copied_legacy_digest_on_current" {
+                current.clone()
+            } else {
+                historical.clone()
+            };
+            match cause {
+                "tampered_executable" => {
+                    changed.spec.as_mut().unwrap().containers[0]
+                        .command
+                        .as_mut()
+                        .unwrap()[0] = "/usr/local/bin/foreign-sandbox".into();
+                    realization::stamp_pod_realization(&mut changed).unwrap();
+                }
+                "tampered_subcommand" => {
+                    changed.spec.as_mut().unwrap().containers[0]
+                        .command
+                        .as_mut()
+                        .unwrap()[1] = "acp".into();
+                    realization::stamp_pod_realization(&mut changed).unwrap();
+                }
+                "tampered_mode" => {
+                    changed.spec.as_mut().unwrap().containers[0]
+                        .command
+                        .as_mut()
+                        .unwrap()[2] = if mode == "--listen" {
+                        "--unix".into()
+                    } else {
+                        "--listen".into()
+                    };
+                    realization::stamp_pod_realization(&mut changed).unwrap();
+                }
+                "tampered_endpoint" => {
+                    changed.spec.as_mut().unwrap().containers[0]
+                        .command
+                        .as_mut()
+                        .unwrap()[3] = "0.0.0.0:9999".into();
+                    realization::stamp_pod_realization(&mut changed).unwrap();
+                }
+                "extra_arg" => {
+                    changed.spec.as_mut().unwrap().containers[0]
+                        .command
+                        .as_mut()
+                        .unwrap()
+                        .push("--extra".into());
+                    realization::stamp_pod_realization(&mut changed).unwrap();
+                }
+                "missing_arg" => {
+                    changed.spec.as_mut().unwrap().containers[0]
+                        .command
+                        .as_mut()
+                        .unwrap()
+                        .pop();
+                    realization::stamp_pod_realization(&mut changed).unwrap();
+                }
+                "wrong_init_prefix" => {
+                    let mut prefixed = vec!["/sbin/docker-init".to_string(), "--".to_string()];
+                    prefixed.extend(canonical_cmd.iter().cloned());
+                    changed.spec.as_mut().unwrap().containers[0].command = Some(prefixed);
+                    realization::stamp_pod_realization(&mut changed).unwrap();
+                }
+                "copied_current_digest_on_legacy" => {
+                    changed.metadata.annotations = current.metadata.annotations.clone();
+                }
+                "copied_legacy_digest_on_current" => {
+                    changed.metadata.annotations = historical.metadata.annotations.clone();
+                }
+                "missing_digest" => {
+                    changed.metadata.annotations = None;
+                }
+                "swapped_container_order" => {
+                    changed.spec.as_mut().unwrap().containers.reverse();
+                    realization::stamp_pod_realization(&mut changed).unwrap();
+                }
+                "tampered_sidecar_command" => {
+                    changed.spec.as_mut().unwrap().containers[1].command =
+                        Some(vec!["/bin/sh".into(), "-c".into(), "sleep 9999".into()]);
+                    realization::stamp_pod_realization(&mut changed).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                verify_pod_projection(&current, &changed, None).is_err(),
+                "U3 ({mode}) {cause} must fail closed"
+            );
+        }
+
+        // U3 fenced-expected Pod MUST reject a bare legacy unfenced canonical command
+        let effect_fence =
+            pc::SandboxEffectFence::new("op-fenced-u3", "owner-u3", "rt-u3", 1, 999).unwrap();
+        let mut fenced_expected = crate::pod_projection::build_pod_with_continuation(
+            "historical-unfenced",
+            &plan,
+            &None,
+            None,
+            &[],
+            Some("awc-unfenced"),
+            Some(&effect_fence),
+            None,
+            None,
+        );
+        realization::stamp_pod_realization(&mut fenced_expected).unwrap();
+        let mut raw_downgrade = fenced_expected.clone();
+        raw_downgrade.spec.as_mut().unwrap().containers[0].command = Some(canonical_cmd);
+        realization::stamp_pod_realization(&mut raw_downgrade).unwrap();
+        assert!(
+            verify_pod_projection(&fenced_expected, &raw_downgrade, None).is_err(),
+            "U3 ({mode}) fenced Pod downgrading to bare unfenced command must fail closed"
+        );
+    }
+
+    // U3 non-canonical fixture Pod injecting `/usr/bin/tini --` MUST fail closed
+    let fixture_plan = crate::tests::plan_with_memory(Vec::new());
+    let mut fixture_expected = crate::pod_projection::build_pod_with_continuation(
+        "fixture-unfenced",
+        &fixture_plan,
+        &None,
+        None,
+        &[],
+        None,
+        None,
+        None,
+        None,
+    );
+    realization::stamp_pod_realization(&mut fixture_expected).unwrap();
+    let mut fixture_injected_tini = fixture_expected.clone();
+    let mut injected_cmd = vec!["/usr/bin/tini".to_string(), "--".to_string()];
+    injected_cmd.extend(fixture_plan.command.iter().cloned());
+    fixture_injected_tini.spec.as_mut().unwrap().containers[0].command = Some(injected_cmd);
+    realization::stamp_pod_realization(&mut fixture_injected_tini).unwrap();
+    assert!(
+        verify_pod_projection(&fixture_expected, &fixture_injected_tini, None).is_err(),
+        "U3 non-canonical Pod injecting tini must fail closed"
+    );
+
+    // U3 non-canonical command explicitly starting with tini MUST NOT strip tini on N-1 decode
+    let mut custom_tini_plan = crate::tests::plan_with_memory(Vec::new());
+    custom_tini_plan.command = vec![
+        "/usr/bin/tini".to_string(),
+        "--".to_string(),
+        "/usr/bin/custom-bin".to_string(),
+        "hand".to_string(),
+    ];
+    let mut custom_tini_expected = crate::pod_projection::build_pod_with_continuation(
+        "custom-tini-unfenced",
+        &custom_tini_plan,
+        &None,
+        None,
+        &[],
+        None,
+        None,
+        None,
+        None,
+    );
+    realization::stamp_pod_realization(&mut custom_tini_expected).unwrap();
+    let mut custom_tini_stripped = custom_tini_expected.clone();
+    custom_tini_stripped.spec.as_mut().unwrap().containers[0].command =
+        Some(vec!["/usr/bin/custom-bin".into(), "hand".into()]);
+    realization::stamp_pod_realization(&mut custom_tini_stripped).unwrap();
+    assert!(
+        verify_pod_projection(&custom_tini_expected, &custom_tini_stripped, None).is_err(),
+        "U3 non-canonical tini-prefixed Pod dropping tini must fail closed"
+    );
+}
+
 #[test]
 fn claim_projection_preserves_policy_across_api_defaulting() {
     // Cause/effect table CP: C1 class is delegated or explicitly pinned;

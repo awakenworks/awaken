@@ -285,7 +285,18 @@ pub(super) async fn remove_bound(
         // lost). No mutation remains authorized: await exact A, then
         // re-read and await exact P. A foreign replacement UID ends only
         // the A wait and still cannot redirect the claim fence.
+        //
+        // Ephemeral Pods (`expected_claim_uid.is_none()`) bind no continuation
+        // PVC and hold no cleanup gate; once `deletionTimestamp` is set, finish
+        // any remaining projected objects, release the original Create guard if
+        // held, and converge on exact Pod absence without issuing a redundant
+        // Pod DELETE.
         let pod_uid = persisted_pod_uid.expect("disposing Pod has persisted UID");
+        if expected_claim_uid.is_none()
+            && let Some(projected) = projected
+        {
+            participants::finish_projected(runtime, projected, container_id, true, &admit).await?;
+        }
         return continuation::finish_released_bound_disposal(
             runtime,
             container_id,
