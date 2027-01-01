@@ -985,94 +985,95 @@ async fn sqlite_concurrent_writers_readers_and_idle_gc_incur_zero_busy_errors() 
     );
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn sqlite_write_io_failure_preserves_integrity_and_prior_rows() {
-    // #6 Storage I/O / Read-Only / ENOSPC Failure Atomicity Oracle:
-    // After seeding committed records on disk, revoke write permission on the
-    // SQLite DB file & directory (simulating read-only mount / write I/O error).
-    // Mutations must fail cleanly with explicit storage error (never panic), and
-    // restoring write permission must preserve 100% of prior data intact.
-    use std::os::unix::fs::PermissionsExt;
+awaken_reliability_testkit::dual_runtime_test! {
+    #[cfg(unix)]
+    async fn sqlite_write_io_failure_preserves_integrity_and_prior_rows() {
+        // #6 Storage I/O / Read-Only / ENOSPC Failure Atomicity Oracle:
+        // After seeding committed records on disk, revoke write permission on the
+        // SQLite DB file & directory (simulating read-only mount / write I/O error).
+        // Mutations must fail cleanly with explicit storage error (never panic), and
+        // restoring write permission must preserve 100% of prior data intact.
+        use std::os::unix::fs::PermissionsExt;
 
-    let dir = tempfile::tempdir().expect("tempdir");
-    let db_path = dir.path().join("readonly-fault.db");
-    let repo = SqliteApplicationAccessRepository::open(db_path.to_str().expect("utf8"))
-        .await
-        .expect("open sqlite repo");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("readonly-fault.db");
+        let repo = SqliteApplicationAccessRepository::open(db_path.to_str().expect("utf8"))
+            .await
+            .expect("open sqlite repo");
 
-    let seed = record_at(
-        ApplicationAccessTokenId::new(),
-        "tok-before-fault",
-        100,
-        999_999,
-    );
-    let seed_hash = seed.token_hash.clone();
-    repo.create(seed.clone()).await.expect("seed committed");
-    drop(repo);
-    // Wait for the initial writer's WAL checkpoint/teardown to complete before
-    // simulating a read-only remount at rest; intentionally do NOT call
-    // `settled()` after the read-only fault probe below so this test also
-    // verifies `EmbeddedSqlite::open()` automatically settles dropped handles.
-    awaken_sqlite_pool::EmbeddedSqlite::file(&db_path)
-        .settled()
-        .await;
-
-    // Flip DB files + directory to read-only so any write attempt hits EACCES/EROFS.
-    let mut modified_paths = Vec::new();
-    for entry in std::fs::read_dir(dir.path()).unwrap().flatten() {
-        let p = entry.path();
-        if p.is_file() {
-            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o444));
-            modified_paths.push(p);
-        }
-    }
-    let _ = std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555));
-
-    // Reopening or writing against read-only storage must fail closed cleanly, never panic.
-    if let Ok(ro_repo) =
-        SqliteApplicationAccessRepository::open(db_path.to_str().expect("utf8")).await
-    {
-        let extra = record_at(
+        let seed = record_at(
             ApplicationAccessTokenId::new(),
-            "tok-during-fault",
+            "tok-before-fault",
             100,
             999_999,
         );
-        assert!(
-            ro_repo.create(extra).await.is_err(),
-            "write against read-only SQLite must fail closed"
-        );
-        // Reads of previously committed truth remain intact.
-        assert_eq!(
-            ro_repo.find_by_token_hash(&seed_hash).await,
-            Ok(seed.clone())
-        );
-    }
+        let seed_hash = seed.token_hash.clone();
+        repo.create(seed.clone()).await.expect("seed committed");
+        drop(repo);
+        // Wait for the initial writer's WAL checkpoint/teardown to complete before
+        // simulating a read-only remount at rest; intentionally do NOT call
+        // `settled()` after the read-only fault probe below so this test also
+        // verifies `EmbeddedSqlite::open()` automatically settles dropped handles.
+        awaken_sqlite_pool::EmbeddedSqlite::file(&db_path)
+            .settled()
+            .await;
 
-    // Restore permissions and verify zero corruption + prior row intact.
-    let _ = std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755));
-    for p in modified_paths {
-        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644));
+        // Flip DB files + directory to read-only so any write attempt hits EACCES/EROFS.
+        let mut modified_paths = Vec::new();
+        for entry in std::fs::read_dir(dir.path()).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o444));
+                modified_paths.push(p);
+            }
+        }
+        let _ = std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555));
+
+        // Reopening or writing against read-only storage must fail closed cleanly, never panic.
+        if let Ok(ro_repo) =
+            SqliteApplicationAccessRepository::open(db_path.to_str().expect("utf8")).await
+        {
+            let extra = record_at(
+                ApplicationAccessTokenId::new(),
+                "tok-during-fault",
+                100,
+                999_999,
+            );
+            assert!(
+                ro_repo.create(extra).await.is_err(),
+                "write against read-only SQLite must fail closed"
+            );
+            // Reads of previously committed truth remain intact.
+            assert_eq!(
+                ro_repo.find_by_token_hash(&seed_hash).await,
+                Ok(seed.clone())
+            );
+        }
+
+        // Restore permissions and verify zero corruption + prior row intact.
+        let _ = std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755));
+        for p in modified_paths {
+            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644));
+        }
+        let recovered = SqliteApplicationAccessRepository::open(db_path.to_str().expect("utf8"))
+            .await
+            .expect("reopen after storage recovery");
+        assert_eq!(
+            recovered.find_by_token_hash(&seed_hash).await,
+            Ok(seed),
+            "committed truth before I/O fault must remain 100% intact"
+        );
+        let after = record_at(
+            ApplicationAccessTokenId::new(),
+            "tok-after-recovery",
+            100,
+            999_999,
+        );
+        recovered
+            .create(after)
+            .await
+            .expect("writes resume cleanly after storage recovers");
     }
-    let recovered = SqliteApplicationAccessRepository::open(db_path.to_str().expect("utf8"))
-        .await
-        .expect("reopen after storage recovery");
-    assert_eq!(
-        recovered.find_by_token_hash(&seed_hash).await,
-        Ok(seed),
-        "committed truth before I/O fault must remain 100% intact"
-    );
-    let after = record_at(
-        ApplicationAccessTokenId::new(),
-        "tok-after-recovery",
-        100,
-        999_999,
-    );
-    recovered
-        .create(after)
-        .await
-        .expect("writes resume cleanly after storage recovers");
 }
 
 #[tokio::test]

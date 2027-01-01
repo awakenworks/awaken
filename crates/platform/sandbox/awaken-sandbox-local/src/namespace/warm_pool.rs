@@ -41,6 +41,23 @@ use super::{RenderInput, bubblewrap_argv, process};
 static WARM_NS_SEQ: AtomicU64 = AtomicU64::new(0);
 static WARM_POOL_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Monotonic time source for [`WarmNamespacePool`] idle-TTL and burst-cooldown
+/// measurements. Production always uses [`MonoInstantSource`] backed by
+/// [`awaken_time::mono::now`]; tests may inject a deterministic manual source
+/// for 0ms boundary verification without wall-clock sleeps.
+trait MonotonicTimeSource: Send + Sync {
+    /// Current monotonic instant reading.
+    fn current_instant(&self) -> Instant;
+}
+
+struct MonoInstantSource;
+
+impl MonotonicTimeSource for MonoInstantSource {
+    fn current_instant(&self) -> Instant {
+        mono_now()
+    }
+}
+
 /// Pool sizing and idle-reap policy for [`WarmNamespacePool`], sourced directly
 /// from the same `SandboxSettings` fields used by Kubernetes and Docker pools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -376,6 +393,7 @@ struct WarmNamespacePoolInner {
     inherit_agent_stderr: bool,
     incarnation: String,
     config: WarmNamespacePoolConfig,
+    time_source: Arc<dyn MonotonicTimeSource>,
     shutting_down: AtomicBool,
     burst_until: InvariantLock<Option<Instant>>,
     delayed_replenish_scheduled: AtomicBool,
@@ -576,7 +594,7 @@ impl WarmNamespacePoolInner {
                 dir: Some(dir),
                 workspace_dir,
                 outputs_dir,
-                created_at: mono_now(),
+                created_at: self.time_source.current_instant(),
                 hand: Some(PrewarmedNamespaceHand {
                     hand_bin: self.hand_bin.clone(),
                     process: Some(process),
@@ -592,7 +610,7 @@ impl WarmNamespacePoolInner {
         if idle_ttl_ms == 0 {
             return Vec::new();
         }
-        let now = mono_now();
+        let now = self.time_source.current_instant();
         let Ok(mut buckets) = self.buckets.lock() else {
             return Vec::new();
         };
@@ -618,14 +636,14 @@ impl WarmNamespacePoolInner {
         let Ok(guard) = self.burst_until.lock() else {
             return false;
         };
-        guard.is_some_and(|until| mono_now() < until)
+        guard.is_some_and(|until| self.time_source.current_instant() < until)
     }
 
     fn record_foreground_burst_miss(self: &Arc<Self>, shape_id: pc::SandboxCapacityShapeId) {
         if self.config.burst_cooldown.is_zero() || self.shutting_down.load(Ordering::Acquire) {
             return;
         }
-        let deadline = mono_now() + self.config.burst_cooldown;
+        let deadline = self.time_source.current_instant() + self.config.burst_cooldown;
         if let Ok(mut guard) = self.burst_until.lock() {
             *guard = Some(match *guard {
                 Some(existing) if existing > deadline => existing,
@@ -665,7 +683,7 @@ impl WarmNamespacePoolInner {
                     let until = inner.burst_until.lock().ok().and_then(|guard| *guard);
                     match until {
                         Some(deadline) => {
-                            let now = mono_now();
+                            let now = inner.time_source.current_instant();
                             if deadline > now {
                                 Some(deadline.saturating_duration_since(now))
                             } else {
@@ -797,6 +815,45 @@ impl WarmNamespacePool {
         inherit_agent_stderr: bool,
         config: WarmNamespacePoolConfig,
     ) -> Self {
+        Self::new_with_time_source(
+            base,
+            hand_bin,
+            inherit_agent_stderr,
+            config,
+            Arc::new(MonoInstantSource),
+            true,
+        )
+    }
+
+    /// Construct a pool backed by an explicit monotonic time source without
+    /// spawning the wall-clock background reaper task, enabling 0ms deterministic
+    /// TTL/cooldown verification under tests.
+    #[cfg(test)]
+    fn with_time_source(
+        base: impl Into<PathBuf>,
+        hand_bin: impl Into<String>,
+        inherit_agent_stderr: bool,
+        config: WarmNamespacePoolConfig,
+        time_source: Arc<dyn MonotonicTimeSource>,
+    ) -> Self {
+        Self::new_with_time_source(
+            base,
+            hand_bin,
+            inherit_agent_stderr,
+            config,
+            time_source,
+            false,
+        )
+    }
+
+    fn new_with_time_source(
+        base: impl Into<PathBuf>,
+        hand_bin: impl Into<String>,
+        inherit_agent_stderr: bool,
+        config: WarmNamespacePoolConfig,
+        time_source: Arc<dyn MonotonicTimeSource>,
+        spawn_reaper: bool,
+    ) -> Self {
         let instance_id = WARM_POOL_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
         let incarnation = format!("p{}-i{instance_id}", std::process::id());
         let inner = Arc::new(WarmNamespacePoolInner {
@@ -805,12 +862,15 @@ impl WarmNamespacePool {
             inherit_agent_stderr,
             incarnation,
             config,
+            time_source,
             shutting_down: AtomicBool::new(false),
             burst_until: InvariantLock::new(None),
             delayed_replenish_scheduled: AtomicBool::new(false),
             buckets: InvariantLock::new(HashMap::new()),
         });
-        Self::spawn_idle_reaper(Arc::downgrade(&inner));
+        if spawn_reaper {
+            Self::spawn_idle_reaper(Arc::downgrade(&inner));
+        }
         Self { inner }
     }
 
@@ -914,7 +974,10 @@ impl WarmNamespacePool {
                 return None;
             };
 
-            let expired = warm_slot_idle_reap_due(popped.age_ms(mono_now()), idle_ttl_ms);
+            let expired = warm_slot_idle_reap_due(
+                popped.age_ms(self.inner.time_source.current_instant()),
+                idle_ttl_ms,
+            );
             let alive = if expired {
                 false
             } else if let Some(hand) = popped.hand.as_mut() {
@@ -1040,7 +1103,7 @@ impl pc::SandboxCapacity for WarmNamespacePool {
             return 0;
         };
         let idle_ttl_ms = self.inner.idle_ttl_ms();
-        let now = mono_now();
+        let now = self.inner.time_source.current_instant();
         let Ok(buckets) = self.inner.buckets.lock() else {
             return 0;
         };
@@ -1475,6 +1538,7 @@ mod tests {
             WarmNamespacePoolConfig {
                 per_shape_target: 1,
                 total_cap: 2,
+                // awaken-allow(short-ttl): isolated reap-only pool decoupled from checkout assertions
                 idle_ttl: Duration::from_millis(250),
                 ..WarmNamespacePoolConfig::default()
             },
@@ -1486,7 +1550,7 @@ mod tests {
                 .expect("prewarm reap B"),
             1
         );
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while reap_pool.ready_capacity(&spec_b) > 0 && tokio::time::Instant::now() < deadline {
             // awaken-allow(wait): real wall-clock idle_ttl (250ms) expiration poll for warm bwrap slots
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1706,9 +1770,25 @@ mod tests {
             }
             drop(pool);
         }
-        // Give any racing replenish task a brief moment to retire & exit.
-        // awaken-allow(wait): real OS bwrap child-process signal/reap settle window after Drop
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Wait for any racing replenish task to retire & exit cleanly (bounded
+        // poll avoids fragile fixed-sleep races under heavy llvm-cov load).
+        let settle_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        // awaken-allow(wait): real OS bwrap child-process signal/reap settle poll after Drop
+        while tokio::time::Instant::now() < settle_deadline {
+            let all_quiescent = observed_identities
+                .iter()
+                .all(|identity| identity.is_quiescent().unwrap_or(false));
+            let warm_root = base.join(".warmpool");
+            let dirs_clean = !warm_root.exists()
+                || std::fs::read_dir(&warm_root)
+                    .map(|mut entries| entries.next().is_none())
+                    .unwrap_or(false);
+            if all_quiescent && dirs_clean {
+                break;
+            }
+            // awaken-allow(wait): real OS bwrap child-process signal/reap settle poll after Drop
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
 
         // 1. Every captured bwrap/hand namespace must be quiescent (reaped, zero zombies).
         for identity in observed_identities {
@@ -1735,5 +1815,323 @@ mod tests {
             after_fds <= baseline_fds + 6,
             "possible FD leak across warm pool churn: before={baseline_fds}, after={after_fds}"
         );
+    }
+
+    struct ManualMonotonicSource {
+        origin: Instant,
+        elapsed_ms: AtomicU64,
+    }
+
+    impl ManualMonotonicSource {
+        fn new() -> Self {
+            Self {
+                origin: mono_now(),
+                elapsed_ms: AtomicU64::new(0),
+            }
+        }
+
+        fn advance_ms(&self, delta_ms: u64) {
+            self.elapsed_ms.fetch_add(delta_ms, Ordering::SeqCst);
+        }
+    }
+
+    impl MonotonicTimeSource for ManualMonotonicSource {
+        fn current_instant(&self) -> Instant {
+            self.origin + Duration::from_millis(self.elapsed_ms.load(Ordering::SeqCst))
+        }
+    }
+
+    fn insert_synthetic_slot(
+        pool: &WarmNamespacePool,
+        spec: &pc::SandboxSpec,
+        target: usize,
+    ) -> PathBuf {
+        let shape_id = poolable_namespace_shape(spec).expect("poolable spec");
+        let dir = pool.inner.next_warm_dir();
+        let workspace_dir = dir.join("workspace");
+        let outputs_dir = dir.join("outputs");
+        std::fs::create_dir_all(&workspace_dir).expect("mkdir synthetic workspace");
+        std::fs::create_dir_all(&outputs_dir).expect("mkdir synthetic outputs");
+        let slot = WarmNamespaceSlot {
+            dir: Some(dir.clone()),
+            workspace_dir,
+            outputs_dir,
+            created_at: pool.inner.time_source.current_instant(),
+            hand: None,
+        };
+        let mut buckets = pool
+            .inner
+            .buckets
+            .lock()
+            .unwrap_or_else(|e| panic!("lock buckets: {e}"));
+        let bucket = buckets
+            .entry(shape_id)
+            .or_insert_with(|| WarmShapeBucket::new(WarmShapeTemplate::from_spec(spec), target));
+        bucket.ready.push_back(slot);
+        dir
+    }
+
+    #[test]
+    fn warm_pool_deterministic_ttl_bva_ready_capacity_and_reap_expired_now() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path().join("sandboxes");
+        std::fs::create_dir_all(&base).expect("create base");
+        let source = Arc::new(ManualMonotonicSource::new());
+        let pool = WarmNamespacePool::with_time_source(
+            &base,
+            "/bin/true",
+            false,
+            WarmNamespacePoolConfig {
+                per_shape_target: 2,
+                total_cap: 4,
+                idle_ttl: Duration::from_secs(30),
+                max_replenish_inflight: 1,
+                burst_cooldown: Duration::ZERO,
+            },
+            source.clone(),
+        );
+        let spec = base_spec("sess-bva-reap", pc::FilesystemContinuity::Retained);
+
+        // BVA 1: age = 0ms and age = ttl - 1ms (29_999ms) stay ready and are not reaped.
+        let slot_exact_ttl = insert_synthetic_slot(&pool, &spec, 2);
+        assert_eq!(pool.ready_capacity(&spec), 1);
+        assert_eq!(pool.reap_expired_now(), 0);
+        assert!(slot_exact_ttl.exists());
+
+        source.advance_ms(29_999);
+        assert_eq!(
+            pool.ready_capacity(&spec),
+            1,
+            "age = ttl - 1ms must remain ready"
+        );
+        assert_eq!(
+            pool.reap_expired_now(),
+            0,
+            "age = ttl - 1ms must not be reaped"
+        );
+        assert!(slot_exact_ttl.exists());
+
+        // Insert a second slot at t=29_999ms so advancing +1ms tests mixed-age reaping:
+        // first slot reaches age = ttl (30_000ms), second has age = 1ms.
+        let slot_fresh = insert_synthetic_slot(&pool, &spec, 2);
+        assert_eq!(pool.ready_capacity(&spec), 2);
+
+        // BVA 2: age = ttl (30_000ms) is immediately excluded from ready_capacity and reaped.
+        source.advance_ms(1);
+        assert_eq!(
+            pool.ready_capacity(&spec),
+            1,
+            "age = ttl slot must be excluded from ready_capacity while fresh slot stays ready"
+        );
+        assert_eq!(
+            pool.reap_expired_now(),
+            1,
+            "exactly the age = ttl slot must be reaped"
+        );
+        assert!(!slot_exact_ttl.exists(), "reaped slot dir must be removed");
+        assert!(slot_fresh.exists(), "fresh slot dir must survive reap");
+        assert_eq!(pool.reap_expired_now(), 0);
+
+        // BVA 3: age = ttl + 1ms (30_001ms on slot_fresh, currently age=1ms) -> advance +30_000ms.
+        source.advance_ms(30_000);
+        assert_eq!(
+            pool.ready_capacity(&spec),
+            0,
+            "age = ttl + 1ms must report 0 ready capacity"
+        );
+        assert_eq!(
+            pool.reap_expired_now(),
+            1,
+            "age = ttl + 1ms slot must be reaped"
+        );
+        assert!(!slot_fresh.exists(), "age = ttl + 1ms dir must be removed");
+        assert_eq!(pool.reap_expired_now(), 0);
+
+        // Disabled TTL (Duration::ZERO) never expires regardless of elapsed time.
+        let zero_ttl_pool = WarmNamespacePool::with_time_source(
+            tmp.path().join("sandboxes-zero-ttl"),
+            "/bin/true",
+            false,
+            WarmNamespacePoolConfig {
+                per_shape_target: 1,
+                total_cap: 2,
+                idle_ttl: Duration::ZERO,
+                max_replenish_inflight: 1,
+                burst_cooldown: Duration::ZERO,
+            },
+            source.clone(),
+        );
+        let pinned_dir = insert_synthetic_slot(&zero_ttl_pool, &spec, 1);
+        source.advance_ms(u64::from(u32::MAX));
+        assert_eq!(zero_ttl_pool.ready_capacity(&spec), 1);
+        assert_eq!(zero_ttl_pool.reap_expired_now(), 0);
+        assert!(pinned_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn warm_pool_deterministic_ttl_bva_try_checkout_expiry_and_burst_cooldown() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp.path().join("sandboxes-checkout");
+        std::fs::create_dir_all(&base).expect("create base");
+        let source = Arc::new(ManualMonotonicSource::new());
+        let pool = WarmNamespacePool::with_time_source(
+            &base,
+            "/bin/true",
+            false,
+            WarmNamespacePoolConfig {
+                per_shape_target: 1,
+                total_cap: 2,
+                idle_ttl: Duration::from_secs(30),
+                max_replenish_inflight: 1,
+                burst_cooldown: Duration::from_millis(200),
+            },
+            source.clone(),
+        );
+        let spec = base_spec("sess-bva-checkout", pc::FilesystemContinuity::Ephemeral);
+
+        // At age = ttl (30_000ms), try_checkout must reject, retire the slot dir, and return None.
+        let dir_at_ttl = insert_synthetic_slot(&pool, &spec, 1);
+        source.advance_ms(30_000);
+        assert_eq!(pool.ready_capacity(&spec), 0);
+        assert!(
+            pool.try_checkout(&spec).await.is_none(),
+            "try_checkout must reject slot at exact age = ttl"
+        );
+        assert!(
+            !dir_at_ttl.exists(),
+            "try_checkout must retire expired slot directory at age = ttl"
+        );
+
+        // Foreground miss activates burst cooldown on the injected monotonic source:
+        // active at cooldown - 1ms (199ms), inactive at cooldown (200ms).
+        assert!(pool.inner.burst_is_active());
+        source.advance_ms(199);
+        assert!(
+            pool.inner.burst_is_active(),
+            "burst cooldown must stay active at elapsed = cooldown - 1ms"
+        );
+        source.advance_ms(1);
+        assert!(
+            !pool.inner.burst_is_active(),
+            "burst cooldown must expire at elapsed = cooldown"
+        );
+
+        // At age = ttl + 1ms (30_001ms), try_checkout must also reject and retire cleanly.
+        let dir_past_ttl = insert_synthetic_slot(&pool, &spec, 1);
+        source.advance_ms(30_001);
+        assert_eq!(pool.ready_capacity(&spec), 0);
+        assert!(
+            pool.try_checkout(&spec).await.is_none(),
+            "try_checkout must reject slot at age = ttl + 1ms"
+        );
+        assert!(
+            !dir_past_ttl.exists(),
+            "try_checkout must retire expired slot directory at age = ttl + 1ms"
+        );
+
+        pool.shutdown_capacity().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn real_bwrap_warm_pool_deterministic_ttl_bva_checkout_and_reap() {
+        if !super::super::run_os_native_probe().await {
+            eprintln!("skipping real bwrap deterministic TTL BVA test: bwrap unavailable");
+            return;
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let stub_bin = tmp.path().join("fake-hand.sh");
+        std::fs::write(&stub_bin, "#!/bin/sh\nsleep 30\n").expect("write stub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&stub_bin, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+        let spec = base_spec("sess-bwrap-bva", pc::FilesystemContinuity::Retained);
+
+        // 1. age = ttl - 1ms (29_999ms): real bwrap slot stays ready and succeeds try_checkout (0ms wall time).
+        let source_admit = Arc::new(ManualMonotonicSource::new());
+        let base_admit = tmp.path().join("sandboxes-admit");
+        std::fs::create_dir_all(&base_admit).expect("create base_admit");
+        let pool_admit = WarmNamespacePool::with_time_source(
+            &base_admit,
+            stub_bin.to_string_lossy().into_owned(),
+            false,
+            WarmNamespacePoolConfig {
+                per_shape_target: 1,
+                total_cap: 2,
+                idle_ttl: Duration::from_secs(30),
+                max_replenish_inflight: 1,
+                burst_cooldown: Duration::ZERO,
+            },
+            source_admit.clone(),
+        );
+        assert_eq!(pool_admit.prewarm_to(&spec, 1).await.expect("prewarm"), 1);
+        source_admit.advance_ms(29_999);
+        assert_eq!(pool_admit.ready_capacity(&spec), 1);
+        assert_eq!(pool_admit.reap_expired_now(), 0);
+        let checked_out = pool_admit
+            .try_checkout(&spec)
+            .await
+            .expect("real bwrap slot at age = ttl - 1ms must be checked out");
+        assert!(checked_out.hand.is_some());
+        checked_out.retire();
+        pool_admit.shutdown_capacity().await;
+
+        // 2. age = ttl (30_000ms): real bwrap slot reports 0 ready_capacity and is rejected & retired by try_checkout.
+        let source_exact = Arc::new(ManualMonotonicSource::new());
+        let base_exact = tmp.path().join("sandboxes-exact");
+        std::fs::create_dir_all(&base_exact).expect("create base_exact");
+        let pool_exact = WarmNamespacePool::with_time_source(
+            &base_exact,
+            stub_bin.to_string_lossy().into_owned(),
+            false,
+            WarmNamespacePoolConfig {
+                per_shape_target: 1,
+                total_cap: 2,
+                idle_ttl: Duration::from_secs(30),
+                max_replenish_inflight: 1,
+                burst_cooldown: Duration::ZERO,
+            },
+            source_exact.clone(),
+        );
+        assert_eq!(pool_exact.prewarm_to(&spec, 1).await.expect("prewarm"), 1);
+        source_exact.advance_ms(30_000);
+        assert_eq!(pool_exact.ready_capacity(&spec), 0);
+        assert!(
+            pool_exact.try_checkout(&spec).await.is_none(),
+            "real bwrap slot at age = ttl must be rejected by try_checkout"
+        );
+        assert_eq!(pool_exact.reap_expired_now(), 0);
+        pool_exact.shutdown_capacity().await;
+
+        // 3. age = ttl + 1ms (30_001ms): real bwrap slot reports 0 ready_capacity and is reaped by reap_expired_now.
+        let source_past = Arc::new(ManualMonotonicSource::new());
+        let base_past = tmp.path().join("sandboxes-past");
+        std::fs::create_dir_all(&base_past).expect("create base_past");
+        let pool_past = WarmNamespacePool::with_time_source(
+            &base_past,
+            stub_bin.to_string_lossy().into_owned(),
+            false,
+            WarmNamespacePoolConfig {
+                per_shape_target: 1,
+                total_cap: 2,
+                idle_ttl: Duration::from_secs(30),
+                max_replenish_inflight: 1,
+                burst_cooldown: Duration::ZERO,
+            },
+            source_past.clone(),
+        );
+        assert_eq!(pool_past.prewarm_to(&spec, 1).await.expect("prewarm"), 1);
+        source_past.advance_ms(30_001);
+        assert_eq!(pool_past.ready_capacity(&spec), 0);
+        assert_eq!(
+            pool_past.reap_expired_now(),
+            1,
+            "real bwrap slot at age = ttl + 1ms must be reaped"
+        );
+        assert!(pool_past.try_checkout(&spec).await.is_none());
+        pool_past.shutdown_capacity().await;
     }
 }

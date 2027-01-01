@@ -6,10 +6,16 @@
 //! namespace per admission. Each domain test still owns its durable marker,
 //! tables and behavioral assertions.
 
+mod dual_runtime;
 mod fault_injection;
 #[cfg(feature = "postgres")]
 mod fixture;
 mod nats_fixture;
+
+#[doc(hidden)]
+pub mod __private {
+    pub use pastey;
+}
 pub use fault_injection::{FirstFaultInjector, ScheduledFault, SeededFaultSchedule};
 #[cfg(feature = "postgres")]
 pub use fixture::{

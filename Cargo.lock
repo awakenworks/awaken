@@ -2830,6 +2830,7 @@ dependencies = [
  "awaken-sql-storage",
  "awaken-sync",
  "loom",
+ "pastey",
  "serde_json",
  "sqlx",
  "tokio",
@@ -4045,6 +4046,7 @@ dependencies = [
 name = "awaken-sqlite-pool"
 version = "1.0.1"
 dependencies = [
+ "awaken-reliability-testkit",
  "awaken-sync",
  "futures-core",
  "futures-util",

@@ -566,52 +566,54 @@ mod tests {
         timer.await.unwrap();
     }
 
-    /// Settle decision table:
-    ///
-    /// | Rule | Pools on the file | Effect of `settled` |
-    /// |---|---|---|
-    /// | L1 | one in use | resolves at once |
-    /// | L2 | one in use, one dropped | resolves once the dropped one has closed; the other still works |
-    /// | L3 | all dropped | resolves once closed; the last close checkpointed and removed the WAL |
-    /// | L4 | memory, or an open that failed | resolves at once |
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn settled_waits_only_for_dropped_pools_to_finish_closing() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("settled.db");
-        let store = EmbeddedSqlite::file(&path);
-        let first = store.open().await.unwrap();
-        sqlx::query("CREATE TABLE fact (value INTEGER)")
-            .execute(&first)
-            .await
-            .unwrap();
-        assert!(store.settled().now_or_never().is_some(), "L1");
+    awaken_reliability_testkit::dual_runtime_test! {
+        /// Settle decision table:
+        ///
+        /// | Rule | Pools on the file | Effect of `settled` |
+        /// |---|---|---|
+        /// | L1 | one in use | resolves at once |
+        /// | L2 | one in use, one dropped | resolves once the dropped one has closed; the other still works |
+        /// | L3 | all dropped | resolves once closed; the last close checkpointed and removed the WAL |
+        /// | L4 | memory, or an open that failed | resolves at once |
+        #[tokio::test]
+        async fn settled_waits_only_for_dropped_pools_to_finish_closing() {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("settled.db");
+            let store = EmbeddedSqlite::file(&path);
+            let first = store.open().await.unwrap();
+            sqlx::query("CREATE TABLE fact (value INTEGER)")
+                .execute(&first)
+                .await
+                .unwrap();
+            assert!(store.settled().now_or_never().is_some(), "L1");
 
-        let second = EmbeddedSqlite::file(directory.path().join(".").join("settled.db"))
-            .open()
-            .await
-            .unwrap();
-        drop(first);
-        tokio::time::timeout(Duration::from_secs(10), store.settled())
-            .await
-            .expect("L2 the dropped pool closes");
-        sqlx::query("INSERT INTO fact (value) VALUES (1)")
-            .execute(&second)
-            .await
-            .expect("L2");
+            let second = EmbeddedSqlite::file(directory.path().join(".").join("settled.db"))
+                .open()
+                .await
+                .unwrap();
+            drop(first);
+            tokio::time::timeout(Duration::from_secs(10), store.settled())
+                .await
+                .expect("L2 the dropped pool closes");
+            sqlx::query("INSERT INTO fact (value) VALUES (1)")
+                .execute(&second)
+                .await
+                .expect("L2");
 
-        drop(second);
-        tokio::time::timeout(Duration::from_secs(10), store.settled())
-            .await
-            .expect("L3 the dropped pools close");
-        assert!(!directory.path().join("settled.db-wal").exists(), "L3");
+            drop(second);
+            tokio::time::timeout(Duration::from_secs(10), store.settled())
+                .await
+                .expect("L3 the dropped pools close");
+            assert!(!directory.path().join("settled.db-wal").exists(), "L3");
 
-        assert!(
-            EmbeddedSqlite::memory().settled().now_or_never().is_some(),
-            "L4"
-        );
-        let missing = EmbeddedSqlite::read_only(directory.path().join("missing.db"));
-        assert!(missing.open().await.is_err(), "L4");
-        assert!(missing.settled().now_or_never().is_some(), "L4");
+            assert!(
+                EmbeddedSqlite::memory().settled().now_or_never().is_some(),
+                "L4"
+            );
+            let missing = EmbeddedSqlite::read_only(directory.path().join("missing.db"));
+            assert!(missing.open().await.is_err(), "L4");
+            assert!(missing.settled().now_or_never().is_some(), "L4");
+        }
     }
 
     #[tokio::test]
@@ -1475,122 +1477,115 @@ mod tests {
         assert!(!renamed.exists());
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn drop_after_active_reader_and_writer_always_removes_wal_on_settle() {
-        // Regression guard for the writer-vs-read-only-reader close race:
-        // when the last EmbeddedPool is dropped synchronously after both
-        // read-pool and write-pool activity, reader connections must close
-        // strictly before the final read-write connection so SQLite always
-        // checkpoints and unlinks `-wal` before `settled()` resolves.
-        let directory = tempfile::tempdir().unwrap();
-        for iteration in 0..25 {
-            let path = directory.path().join(format!("drop-wal-{iteration}.db"));
-            let store = EmbeddedSqlite::file(&path);
-            let pool = store.open().await.unwrap();
-            sqlx::query("CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
-                .execute(&pool)
-                .await
-                .unwrap();
-            sqlx::query("INSERT INTO items VALUES (1, 'v1')")
-                .execute(&pool)
-                .await
-                .unwrap();
-            let mut read_tx = pool.begin_read().await.unwrap();
-            let body: String = sqlx::query_scalar("SELECT body FROM items WHERE id = 1")
-                .fetch_one(&mut *read_tx)
-                .await
-                .unwrap();
-            assert_eq!(body, "v1");
-            read_tx.rollback().await.unwrap();
-            sqlx::query("INSERT INTO items VALUES (2, 'v2')")
-                .execute(&pool)
-                .await
-                .unwrap();
+    awaken_reliability_testkit::dual_runtime_test! {
+        async fn drop_after_active_reader_and_writer_always_removes_wal_on_settle() {
+            // Regression guard for the writer-vs-read-only-reader close race:
+            // when the last EmbeddedPool is dropped synchronously after both
+            // read-pool and write-pool activity, reader connections must close
+            // strictly before the final read-write connection so SQLite always
+            // checkpoints and unlinks `-wal` before `settled()` resolves.
+            let directory = tempfile::tempdir().unwrap();
+            for iteration in 0..25 {
+                let path = directory.path().join(format!("drop-wal-{iteration}.db"));
+                let store = EmbeddedSqlite::file(&path);
+                let pool = store.open().await.unwrap();
+                sqlx::query("CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO items VALUES (1, 'v1')")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                let mut read_tx = pool.begin_read().await.unwrap();
+                let body: String = sqlx::query_scalar("SELECT body FROM items WHERE id = 1")
+                    .fetch_one(&mut *read_tx)
+                    .await
+                    .unwrap();
+                assert_eq!(body, "v1");
+                read_tx.rollback().await.unwrap();
+                sqlx::query("INSERT INTO items VALUES (2, 'v2')")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
 
-            drop(pool);
-            tokio::time::timeout(Duration::from_secs(10), store.settled())
-                .await
-                .expect("dropped pool closes within bound");
-            assert!(
-                !directory
-                    .path()
-                    .join(format!("drop-wal-{iteration}.db-wal"))
-                    .exists(),
-                "iteration {iteration}: -wal must be checkpointed and removed after settled()"
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    async fn exercise_readonly_fault_reopen_without_manual_settle() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("readonly-recovery.db");
-        let store = EmbeddedSqlite::file(&path);
-
-        let initial = store.open().await.unwrap();
-        sqlx::query("CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
-            .execute(&initial)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO items VALUES (1, 'seed')")
-            .execute(&initial)
-            .await
-            .unwrap();
-        drop(initial);
-        store.settled().await;
-
-        let mut modified = Vec::new();
-        for entry in std::fs::read_dir(directory.path()).unwrap().flatten() {
-            let p = entry.path();
-            if p.is_file() {
-                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o444)).unwrap();
-                modified.push(p);
+                drop(pool);
+                tokio::time::timeout(Duration::from_secs(10), store.settled())
+                    .await
+                    .expect("dropped pool closes within bound");
+                assert!(
+                    !directory
+                        .path()
+                        .join(format!("drop-wal-{iteration}.db-wal"))
+                        .exists(),
+                    "iteration {iteration}: -wal must be checkpointed and removed after settled()"
+                );
             }
         }
-        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
-
-        if let Ok(ro_pool) = store.open().await {
-            assert!(
-                sqlx::query("INSERT INTO items VALUES (2, 'blocked')")
-                    .execute(&ro_pool)
-                    .await
-                    .is_err(),
-                "writes against a read-only SQLite file must fail closed"
-            );
-            drop(ro_pool);
-        }
-
-        // Restore write permissions and immediately reopen WITHOUT calling
-        // `store.settled().await`: `EmbeddedSqlite::open()` must settle the
-        // dropped read-only handle so SQLite does not inherit a stale
-        // `unixShmNode.isReadonly`.
-        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        for p in modified {
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
-        }
-        let recovered = store.open().await.expect("reopen after storage recovery");
-        sqlx::query("INSERT INTO items VALUES (3, 'after-recovery')")
-            .execute(&recovered)
-            .await
-            .expect("writes must succeed immediately after storage recovery");
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM items")
-            .fetch_one(&recovered)
-            .await
-            .unwrap();
-        assert_eq!(count, 2);
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn open_settles_dropped_readonly_handle_on_current_thread_runtime() {
-        exercise_readonly_fault_reopen_without_manual_settle().await;
-    }
+    awaken_reliability_testkit::dual_runtime_test! {
+        #[cfg(unix)]
+        async fn open_settles_dropped_readonly_handle() {
+            use std::os::unix::fs::PermissionsExt;
 
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn open_settles_dropped_readonly_handle_on_multi_thread_runtime() {
-        exercise_readonly_fault_reopen_without_manual_settle().await;
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("readonly-recovery.db");
+            let store = EmbeddedSqlite::file(&path);
+
+            let initial = store.open().await.unwrap();
+            sqlx::query("CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+                .execute(&initial)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO items VALUES (1, 'seed')")
+                .execute(&initial)
+                .await
+                .unwrap();
+            drop(initial);
+            store.settled().await;
+
+            let mut modified = Vec::new();
+            for entry in std::fs::read_dir(directory.path()).unwrap().flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o444)).unwrap();
+                    modified.push(p);
+                }
+            }
+            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o555))
+                .unwrap();
+
+            if let Ok(ro_pool) = store.open().await {
+                assert!(
+                    sqlx::query("INSERT INTO items VALUES (2, 'blocked')")
+                        .execute(&ro_pool)
+                        .await
+                        .is_err(),
+                    "writes against a read-only SQLite file must fail closed"
+                );
+                drop(ro_pool);
+            }
+
+            // Restore write permissions and immediately reopen WITHOUT calling
+            // `store.settled().await`: `EmbeddedSqlite::open()` must settle the
+            // dropped read-only handle so SQLite does not inherit a stale
+            // `unixShmNode.isReadonly`.
+            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            for p in modified {
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            let recovered = store.open().await.expect("reopen after storage recovery");
+            sqlx::query("INSERT INTO items VALUES (3, 'after-recovery')")
+                .execute(&recovered)
+                .await
+                .expect("writes must succeed immediately after storage recovery");
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM items")
+                .fetch_one(&recovered)
+                .await
+                .unwrap();
+            assert_eq!(count, 2);
+        }
     }
 }
