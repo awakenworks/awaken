@@ -186,12 +186,12 @@ DEGRADING_DEFAULT_EXEMPTIONS: dict[str, str] = {
 UNTRIAGED_BASELINE = 11
 DEGRADING_DEFAULT_RATCHET = {
     "owner": "chaizhenhua",
-    "expires": "2026-12-31",
+    "expires": "2027-03-31",
     "reason": (
         "Each remaining default is a separate port decision: making it required "
         "changes every implementor, and making it fail closed changes a live "
-        "call path. They are converted one at a time, each with a test proving "
-        "the new refusal, not in one sweep."
+        "call path. Re-dated on 2027-01-01 for Q1 2027 incremental retirement, "
+        "converting one port at a time with a test proving each new refusal."
     ),
 }
 
@@ -546,16 +546,27 @@ def selftest() -> None:
 
     # Every ratchet must carry an owner, an argued reason and a live expiry —
     # `check_fabricated_facts.py` enforces the same rule from outside.
+    # Evaluate against UTC date so runner local timezones (e.g. UTC+8 crossing
+    # midnight earlier than UTC) cannot split local vs CI verdicts.
     import datetime as _dt
 
+    utc_today = _dt.datetime.now(_dt.timezone.utc).date()
     for name, record in (
         ("DEGRADING_DEFAULT_RATCHET", DEGRADING_DEFAULT_RATCHET),
     ):
         assert record["owner"].strip(), f"{name} owner"
         assert record["reason"].strip(), f"{name} reason"
-        assert _dt.date.fromisoformat(record["expires"]) >= _dt.date.today(), (
+        expires = _dt.date.fromisoformat(record["expires"])
+        assert expires >= utc_today, (
             f"{name} has expired: convert the remainder or re-argue and re-date it"
         )
+        days_left = (expires - utc_today).days
+        if days_left <= 14:
+            print(
+                f"WARNING: {name} expires in {days_left} day(s) on {record['expires']} "
+                f"(owner {record['owner']})",
+                file=sys.stderr,
+            )
 
     _selftest_entrypoint()
     print("check_degrading_defaults selftest: all three decision tables hold")

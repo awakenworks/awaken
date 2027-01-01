@@ -234,8 +234,31 @@ EXTERNAL_RATCHETS: tuple[tuple[str, str, str], ...] = (
 )
 
 
+EXPIRY_WARN_DAYS = 14
+
+
 def _today() -> dt.date:
-    return dt.date.today()
+    return dt.datetime.now(dt.timezone.utc).date()
+
+
+def expiring_soon_warnings(
+    baseline: dict[str, dict], today: dt.date, warn_days: int = EXPIRY_WARN_DAYS
+) -> list[str]:
+    """Warn ahead of expiry so ratchets never ambush CI on a calendar rollover."""
+    warnings: list[str] = []
+    for rule, record in sorted(baseline.items()):
+        raw = str(record.get("expires", ""))
+        try:
+            expires = dt.date.fromisoformat(raw)
+        except ValueError:
+            continue
+        days_left = (expires - today).days
+        if 0 <= days_left <= warn_days:
+            warnings.append(
+                f"WARNING: {rule}: baseline expires in {days_left} day(s) on {raw} "
+                f"(owner {record.get('owner')})"
+            )
+    return warnings
 
 
 def load_baseline(path: Path) -> dict[str, dict]:
@@ -699,6 +722,12 @@ def selftest() -> None:
     assert expired_entries(rule(expires="soon"), today), "X3/E2"
     assert expired_entries(rule(owner="  "), today), "X4/E2"
     assert expired_entries(rule(reason=""), today), "X5/E2 an unargued allowance"
+    # BVA for 14-day lead-time warning window: expires-15d silent, expires-14d
+    # and expires-0d warn, expires+1d is already an error (not a warning).
+    assert not expiring_soon_warnings(rule(expires="2026-10-04"), today), "W1/15d silent"
+    assert expiring_soon_warnings(rule(expires="2026-10-03"), today), "W2/14d warns"
+    assert expiring_soon_warnings(rule(expires="2026-09-19"), today), "W3/0d warns"
+    assert not expiring_soon_warnings(rule(expires="2026-09-18"), today), "W4/expired is error"
     # The live baseline must itself satisfy the rule it enforces, and date
     # every rule this gate enforces.
     live = load_baseline(BASELINE_PATH)
@@ -748,7 +777,10 @@ def main() -> int:
             problems.append(f"{key}: no baseline record; every rule carries an owner and an expiry")
         allowed = {path: int(n) for path, n in baseline.get(key, {}).get("files", {}).items()}
         problems += ratchet_errors(label, findings[key], allowed)
-    problems += expired_entries(baseline, _today())
+    today = _today()
+    for warning in expiring_soon_warnings(baseline, today):
+        print(warning, file=sys.stderr)
+    problems += expired_entries(baseline, today)
     problems += external_ratchet_errors(ROOT)
     if problems:
         for problem in problems:
